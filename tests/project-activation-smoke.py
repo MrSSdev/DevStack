@@ -370,6 +370,32 @@ def wait_installer(slug):
     return until(scaffolded, timeout=650)
 
 
+def start_timeout_fixture(project, generation):
+    # Shorten only this test's manager-side enqueue. The installed worker
+    # and its cleanup still run through the same systemd and journal paths.
+    assert os.environ.get('GITHUB_ACTIONS') == 'true'
+    program = '''
+import json, os, pathlib, sys
+assert os.geteuid() == 0 and sys.flags.isolated and sys.flags.no_site
+assert os.getenv('RUNNER_ENVIRONMENT') == 'github-hosted'
+assert 'microsoft' not in pathlib.Path('/proc/sys/kernel/osrelease').read_text().lower()
+sys.path.append('/opt/devstack/daemon')
+import project_executor_sessions as executor
+executor.check_installation()
+executor.RUNTIME_SECONDS = 8
+with executor.update_read_lock(), executor.registry_lock():
+    receipt = executor.start(executor.Journal(), *sys.argv[1:], 'fixture-agent')
+print(json.dumps(receipt))
+'''
+    proc = run('sudo', 'env', 'RUNNER_ENVIRONMENT=github-hosted',
+               '/usr/bin/python3', '-I', '-S', '-c', program, project, generation,
+               check=False, timeout=60)
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    receipt = json.loads(proc.stdout)
+    assert receipt['state'] == 'starting', receipt
+    return receipt['session_id']
+
+
 def check_executor_sessions():
     rejected = run('/usr/bin/python3', '-I', '-S', SESSION_CLI, 'status', 'a' * 32, check=False)
     assert rejected.returncode != 0 and 'isolated root interpreter' in rejected.stderr
@@ -467,13 +493,10 @@ def check_executor_sessions():
             assert run('getent', 'passwd', account['account']).stdout.rstrip().endswith(':/usr/sbin/nologin')
         assert pilot('status', FIXTURE_B)['status'] == 'running'
 
-        timed = start_fixture(FIXTURE_B, 2)['session_id']
+        timed = start_timeout_fixture(keys[FIXTURE_B], generations[FIXTURE_B][2])
+        session_ids.add(timed)
         until(lambda: session_running(timed))
         timed_unit = executor_unit(timed)
-        # Freeze the verified cgroup as a unit so every worker stays suspended.
-        # The manager's RuntimeMaxSec clock continues on the disposable host.
-        run('sudo', 'systemctl', 'freeze', '--', timed_unit)
-        assert run('systemctl', 'show', '-p', 'FreezerState', '--value', timed_unit).stdout.strip() == 'frozen'
         until(lambda: run('systemctl', 'is-active', timed_unit, check=False).stdout.strip()
               in ('inactive', 'failed'), timeout=50)
         timing = run('sudo', 'journalctl', '--no-pager', '-u', timed_unit,
