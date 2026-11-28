@@ -497,14 +497,23 @@ def check_executor_sessions():
         session_ids.add(timed)
         until(lambda: session_running(timed))
         timed_unit = executor_unit(timed)
-        until(lambda: run('systemctl', 'is-active', timed_unit, check=False).stdout.strip()
-              in ('inactive', 'failed'), timeout=50)
-        timing = run('sudo', 'journalctl', '--no-pager', '-u', timed_unit,
-                     '--grep', 'Service reached runtime time limit')
-        assert 'Service reached runtime time limit' in timing.stdout
+        limit = run('systemctl', 'show', '-p', 'RuntimeMaxUSec', '--value', timed_unit)
+        assert limit.stdout.strip() == '8s', limit
         receipt = until(lambda: session_ended(timed))
         assert receipt['reason'] == 'proof-incomplete', receipt
         session_cleanup(timed)
+
+        def manager_timeout():
+            event = run('sudo', 'journalctl', '--no-pager', '-u', timed_unit,
+                        '--grep', "Service reached runtime time limit|Failed with result 'timeout'",
+                        check=False)
+            return event.stdout if event.returncode == 0 else None
+
+        try:
+            until(manager_timeout, timeout=8)
+        except AssertionError:
+            journal = run('sudo', 'journalctl', '--no-pager', '-u', timed_unit, '-n', '16', check=False)
+            raise AssertionError((receipt, journal.stdout, journal.stderr)) from None
         print('PASS: three registered sessions, independent stop, cutover, crash, timeout, '
               'restart without replay, update refusal and delete/recreate race', flush=True)
     finally:
