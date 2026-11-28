@@ -153,6 +153,35 @@ class LifecycleTests(unittest.TestCase):
             sessions.refresh(self.journal, self.session)
         stop.assert_called_once_with(self.journal, self.session, 'readiness-lost')
 
+    def test_manager_deactivating_is_observed_without_interrupting_cleanup(self):
+        self.session.entry = {**self.record, 'state': 'running', 'invocation': INVOCATION}
+        with patch.object(self.session, 'observe', return_value=('deactivating', INVOCATION)), \
+             patch.object(sessions, 'stop') as stop:
+            receipt = sessions.refresh(self.journal, self.session)
+        self.assertEqual(receipt['state'], 'stopping')
+        self.journal.save.assert_not_called()
+        stop.assert_not_called()
+
+    def test_collected_manager_snapshot_is_rechecked_before_classifying_exit(self):
+        self.session.entry = {**self.record, 'invocation': INVOCATION}
+        with patch.object(self.session, 'observe', side_effect=[
+                sessions.SessionError('Unit collected during query'), ('absent', None)]), \
+             patch.object(self.session, 'proof', return_value=None), \
+             patch.object(sessions, 'stop') as stop:
+            sessions.refresh(self.journal, self.session)
+        stop.assert_called_once_with(self.journal, self.session, 'proof-incomplete')
+
+    def test_cleanup_rechecks_passive_resources_without_reissuing_stop(self):
+        with patch.object(sessions, 'confirm_cleanup', side_effect=[
+                sessions.SessionError('RuntimeDirectory still present'), None, None]) as check, \
+             patch.object(sessions, 'credentials_in_use', side_effect=[True, False]), \
+             patch.object(sessions.time, 'sleep') as sleep, \
+             patch.object(sessions, 'run') as run:
+            sessions.wait_for_cleanup(self.session, [802, 803])
+        self.assertEqual(check.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+        run.assert_not_called()
+
     def test_foreign_unit_is_never_stopped(self):
         with patch.object(sessions, 'run', return_value=self.unit(ControlGroup='/unrelated')) as run:
             outcome = sessions.stop(self.journal, self.session, 'revoked')

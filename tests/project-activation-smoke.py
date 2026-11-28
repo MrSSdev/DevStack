@@ -338,6 +338,12 @@ def session_running(sid):
     return result if result['state'] == 'running' else None
 
 
+def session_ended(sid):
+    receipt = session_command('status', sid, success=None)
+    assert isinstance(receipt, dict), receipt
+    return receipt if receipt['state'] in ('finished', 'failed', 'recovery_required') else None
+
+
 def executor_unit(sid):
     return 'devstack-executor-session-' + sid + '.service'
 
@@ -427,10 +433,8 @@ def check_executor_sessions():
         session_cleanup(a2)
         assert session_running(b)
         run('sudo', 'systemctl', 'kill', '--signal=SIGKILL', '--kill-whom=all', '--', executor_unit(b))
-        def crashed():
-            receipt = session_command('status', b, success=None)
-            return isinstance(receipt, dict) and receipt['reason'] == 'proof-incomplete'
-        until(crashed)
+        receipt = until(lambda: session_ended(b))
+        assert receipt['reason'] == 'proof-incomplete', receipt
         session_cleanup(b)
 
         reloaded = start_fixture(FIXTURE_B, 1)['session_id']
@@ -475,7 +479,7 @@ def check_executor_sessions():
         timing = run('sudo', 'journalctl', '--no-pager', '-u', timed_unit,
                      '--grep', 'Service reached runtime time limit')
         assert 'Service reached runtime time limit' in timing.stdout
-        receipt = session_command('status', timed, success=False)
+        receipt = until(lambda: session_ended(timed))
         assert receipt['reason'] == 'proof-incomplete', receipt
         session_cleanup(timed)
         print('PASS: three registered sessions, independent stop, cutover, crash, timeout, '

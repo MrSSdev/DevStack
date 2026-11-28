@@ -70,7 +70,8 @@ AGENT = re.compile(r'[a-z0-9][a-z0-9._-]{0,63}\Z')
 STATES = {'reserved', 'starting', 'running', 'stopping', 'finished', 'failed', 'recovery_required'}
 TERMINAL = {'finished', 'failed'}
 REASONS = {'proof-passed', 'proof-incomplete', 'stopped', 'revoked', 'controller-restarted',
-           'binding-changed', 'readiness-lost', 'start-failed', 'cleanup-unconfirmed'}
+           'binding-changed', 'readiness-lost', 'start-failed', 'cleanup-unconfirmed',
+           'unit-unconfirmed', 'identity-unconfirmed', 'output-unconfirmed'}
 RUNTIME = Path('/run')
 CGROUP = Path('/sys/fs/cgroup')
 MAINTENANCE_LOCK = SESSION_STATE.with_name('executor-update.lock')
@@ -307,7 +308,9 @@ class DurableSession(RegisteredSession):
                 or state == 'active' and fields.get('ControlGroup') != self.cgroup
                 or not isinstance(invocation, str) or not re.fullmatch(r'[0-9a-f]{32}', invocation)
                 or state == 'active' and int(invocation, 16) == 0
-                or expected is not None and invocation != expected):
+                or (expected is not None and invocation != expected
+                    and not (state in STOPPED and int(invocation, 16) == 0
+                             and not fields.get('ControlGroup')))):
             raise SessionError('Foreign or ambiguous executor unit')
         return state, invocation
 
@@ -370,25 +373,44 @@ def result(record):
     return {**record['request'], 'state': record['state'], 'reason': record['reason']}
 
 
+def wait_for_cleanup(session, identity):
+    # The manager's inactive reply can precede collection of the transient
+    # cgroup, RuntimeDirectory or a recently killed process. Recheck only
+    # observations here. Never retry the stop or execute a command again.
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            confirm_cleanup(session)
+            if identity is not None and credentials_in_use(*identity):
+                raise SessionError('Executor numeric credentials still in use')
+            return
+        except (SessionError, FileNotFoundError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
+
 def stop(journal, session, reason='stopped'):
     sid, entry = session.session_id, session.entry
     if entry['state'] in TERMINAL:
         return result(entry)
     session.entry = entry = journal.save(sid, {**entry, 'state': 'stopping', 'reason': None})
+    uncertain = 'unit-unconfirmed'
     try:
         if session.observe()[0] not in STOPPED:
             run([SYSTEMCTL, 'stop', '--', session.unit], timeout=8)
-        confirm_cleanup(session)
+        uncertain = 'identity-unconfirmed'
         name = account_name('s', sid)
         identity_path = session.record / 'identity-s.json'
         if os.path.lexists(identity_path):
             identity = session.identity()
-            if credentials_in_use(*identity):
-                raise SessionError('Executor numeric credentials still in use')
         else:
             if entry['identity'] is not None or exists(pwd.getpwnam, name) or exists(grp.getgrnam, name):
                 raise SessionError('Executor allocation is unconfirmed')
             identity = None
+        uncertain = 'cleanup-unconfirmed'
+        wait_for_cleanup(session, identity)
+        uncertain = 'output-unconfirmed'
         if os.path.lexists(session.output):
             private_directory(session.record)
             os.close(private_file(session.output, 65536))
@@ -400,7 +422,7 @@ def stop(journal, session, reason='stopped'):
                                             'proof-passed', 'stopped', 'revoked'} else 'failed'}))
     except ERRORS:
         return result(journal.save(sid, {**entry, 'state': 'recovery_required',
-                                        'reason': 'cleanup-unconfirmed'}))
+                                        'reason': uncertain}))
 
 
 def refresh(journal, session):
@@ -411,9 +433,22 @@ def refresh(journal, session):
         return stop(journal, session, 'start-failed')
     try:
         state, invocation = session.observe()
-        if state in STOPPED | {'deactivating'}:
+    except ERRORS:
+        # A systemctl query can straddle collection. Re-read the manager
+        # before interpreting missing properties as a change in ownership.
+        try:
+            state, invocation = session.observe()
+        except ERRORS:
+            return stop(journal, session, 'proof-incomplete')
+    if state == 'deactivating':
+        return result({**entry, 'state': 'stopping'})
+    if state in STOPPED:
+        try:
             passed = entry['invocation'] is not None and session.proof() == 'passed'
-            return stop(journal, session, 'proof-passed' if passed else 'proof-incomplete')
+        except ERRORS:
+            passed = False
+        return stop(journal, session, 'proof-passed' if passed else 'proof-incomplete')
+    try:
         verified_binding(session, identity_slot='s', expected_binding=entry['binding'])
         ready = (state == 'active' and invocation == entry['invocation']
                  and session.proof() in {'ready', 'passed'})
