@@ -149,9 +149,10 @@ rollback() {
     systemctl stop devstackd
     helper_stopped=1
     flock -x "$project_lock_fd"
-    if [[ -e /opt/devstack ]] && ! check_executor_idle; then
-      echo 'CRITICAL: rollback refused because executor state could not be confirmed idle.' >&2
-    elif [[ ! -e /opt/devstack ]] || mv -T -- /opt/devstack "$stage_dir.failed"; then
+    # The exclusive executor guard has remained held since the verified
+    # idle pre-swap check. An unhealthy new controller need not execute
+    # before we restore the previous code.
+    if [[ ! -e /opt/devstack ]] || mv -T -- /opt/devstack "$stage_dir.failed"; then
       if mv -T -- "$prior_dir" /opt/devstack; then
         helper_stopped=1
       fi

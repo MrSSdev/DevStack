@@ -465,11 +465,18 @@ def check_executor_sessions():
 
         timed = start_fixture(FIXTURE_B, 2)['session_id']
         until(lambda: session_running(timed))
-        run('sudo', 'systemctl', 'kill', '--signal=SIGSTOP', '--kill-whom=all', '--', executor_unit(timed))
-        def timed_out():
-            receipt = session_command('status', timed, success=None)
-            return isinstance(receipt, dict) and receipt['reason'] == 'proof-incomplete'
-        until(timed_out, timeout=50)
+        timed_unit = executor_unit(timed)
+        # Freeze the verified cgroup as a unit so every worker stays suspended.
+        # The manager's RuntimeMaxSec clock continues on the disposable host.
+        run('sudo', 'systemctl', 'freeze', '--', timed_unit)
+        assert run('systemctl', 'show', '-p', 'FreezerState', '--value', timed_unit).stdout.strip() == 'frozen'
+        until(lambda: run('systemctl', 'is-active', timed_unit, check=False).stdout.strip()
+              in ('inactive', 'failed'), timeout=50)
+        timing = run('sudo', 'journalctl', '--no-pager', '-u', timed_unit,
+                     '--grep', 'Service reached runtime time limit')
+        assert 'Service reached runtime time limit' in timing.stdout
+        receipt = session_command('status', timed, success=False)
+        assert receipt['reason'] == 'proof-incomplete', receipt
         session_cleanup(timed)
         print('PASS: three registered sessions, independent stop, cutover, crash, timeout, '
               'restart without replay, update refusal and delete/recreate race', flush=True)
