@@ -144,6 +144,15 @@ class LifecycleTests(unittest.TestCase):
             self.journal.save.assert_not_called()
             self.assertEqual(sessions.refresh(self.journal, self.session)['state'], 'running')
 
+    def test_running_receipt_is_revoked_when_readiness_is_lost(self):
+        self.session.entry = {**self.record, 'state': 'running', 'invocation': INVOCATION}
+        with patch.object(self.session, 'observe', return_value=('active', INVOCATION)), \
+             patch.object(sessions, 'verified_binding'), \
+             patch.object(self.session, 'proof', return_value=None), \
+             patch.object(sessions, 'stop') as stop:
+            sessions.refresh(self.journal, self.session)
+        stop.assert_called_once_with(self.journal, self.session, 'readiness-lost')
+
     def test_foreign_unit_is_never_stopped(self):
         with patch.object(sessions, 'run', return_value=self.unit(ControlGroup='/unrelated')) as run:
             outcome = sessions.stop(self.journal, self.session, 'revoked')

@@ -44,7 +44,8 @@ readiness with the correct UID/GID and the matching unit is active.
 The transient unit uses a random session ID and journal nonce, an exact
 ExecStart, the expected system.slice cgroup and RuntimeDirectory, one
 InvocationID, and the existing systemd/Bubblewrap boundary. The launcher
-checks the root-owned import chain before import using `python3 -I -S`.
+checks the root-owned import chain before import using `python3 -I -S` and
+rechecks the installation under the applicable lock before using it.
 Service output goes to a protected, size-limited file. The administrative
 receipt contains identifiers, state and a fixed reason. It carries no output
 or source path. On cleanup, the controller verifies unit state, empty

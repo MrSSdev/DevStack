@@ -32,17 +32,21 @@ def check_installation():
     files = [*(INSTALLED.parent / name for name in MODULES),
              INSTALLED.parents[1] / 'framework-installers/common.py']
     directories = {*INSTALLED.parents, files[-1].parent}
+    snapshot = {}
     for path in (*sorted(directories, key=lambda p: len(p.parts)), *files):
         info = path.lstat()
         directory = path in directories
         if (not (stat.S_ISDIR if directory else stat.S_ISREG)(info.st_mode)
                 or info.st_uid or info.st_mode & 0o022 or not directory and info.st_nlink != 1):
             raise ValueError('Unprotected session controller installation')
+        snapshot[path] = (info.st_dev, info.st_ino) if directory else (
+            info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+    return snapshot
 
 
 if __name__ == '__main__':
     try:
-        check_installation()
+        INSTALLATION = check_installation()
     except (OSError, ValueError):
         sys.exit('Session controller requires a protected installation and an isolated root interpreter')
     sys.dont_write_bytecode = True
@@ -66,7 +70,7 @@ AGENT = re.compile(r'[a-z0-9][a-z0-9._-]{0,63}\Z')
 STATES = {'reserved', 'starting', 'running', 'stopping', 'finished', 'failed', 'recovery_required'}
 TERMINAL = {'finished', 'failed'}
 REASONS = {'proof-passed', 'proof-incomplete', 'stopped', 'revoked', 'controller-restarted',
-           'binding-changed', 'start-failed', 'cleanup-unconfirmed'}
+           'binding-changed', 'readiness-lost', 'start-failed', 'cleanup-unconfirmed'}
 RUNTIME = Path('/run')
 CGROUP = Path('/sys/fs/cgroup')
 MAINTENANCE_LOCK = SESSION_STATE.with_name('executor-update.lock')
@@ -407,13 +411,16 @@ def refresh(journal, session):
         return stop(journal, session, 'start-failed')
     try:
         state, invocation = session.observe()
-        if state in STOPPED:
+        if state in STOPPED | {'deactivating'}:
             passed = entry['invocation'] is not None and session.proof() == 'passed'
             return stop(journal, session, 'proof-passed' if passed else 'proof-incomplete')
         verified_binding(session, identity_slot='s', expected_binding=entry['binding'])
-        if (state == 'active' and invocation == entry['invocation']
-                and session.proof() in {'ready', 'passed'} and entry['state'] == 'starting'):
+        ready = (state == 'active' and invocation == entry['invocation']
+                 and session.proof() in {'ready', 'passed'})
+        if ready and entry['state'] == 'starting':
             entry = journal.save(session.session_id, {**entry, 'state': 'running'})
+        elif not ready and entry['state'] == 'running':
+            return stop(journal, session, 'readiness-lost')
         return result(entry)
     except ERRORS:
         return stop(journal, session, 'binding-changed')
@@ -549,29 +556,37 @@ def update_read_lock():
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SessionError('Executor start refused during a DevStack update') from None
-        check_installation()
         yield
     finally:
         os.close(fd)
+
+
+def require_current_installation():
+    if __name__ == '__main__' and check_installation() != INSTALLATION:
+        raise SessionError('Installed session controller changed, retry the operation')
 
 
 def main(argv):
     match argv:
         case ['check-update-locked']:
             # The installed updater owns the project operations flock.
+            require_current_installation()
             assert_idle()
             return None
         case ['start', '--disposable', project, generation, agent]:
             with update_read_lock(), registry_lock():
+                require_current_installation()
                 return start(Journal(), project, generation, agent)
         case [action, sid] if action in ('status', 'stop'):
             with registry_lock():
+                require_current_installation()
                 journal = Journal()
                 session = lookup(journal, sid)
                 return refresh(journal, session) if action == 'status' else stop(journal, session)
         case ['launch', sid, nonce]:
             close_inherited_fds()
             with registry_lock():
+                require_current_installation()
                 journal = Journal()
                 launch(journal, lookup(journal, sid), nonce)
         case _:
@@ -589,6 +604,11 @@ if __name__ == '__main__':
     except ERRORS as exc:
         # Administrative invocations get diagnostics. The systemd route can
         # expose only a fixed failure marker, never raw exceptions or paths.
-        detail = 'registered proof preparation failed' if sys.argv[1:2] == ['launch'] else str(exc)
+        if sys.argv[1:2] == ['launch']:
+            detail = 'registered proof preparation failed'
+        elif isinstance(exc, (OSError, KeyError, subprocess.SubprocessError)):
+            detail = 'cannot read or verify protected session state'
+        else:
+            detail = str(exc)
         print('DevStack executor: ' + detail[:400], file=sys.stderr)
         sys.exit(2)
