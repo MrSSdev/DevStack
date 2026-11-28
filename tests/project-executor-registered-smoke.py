@@ -127,6 +127,7 @@ assert source.read_bytes() == b'developer edit\\n'
 s = source.stat()
 assert (s.st_uid, s.st_gid) == (os.getuid(), os.getgid())
 """, marker_directory(generation))
+                assert client.poll() is None, 'Developer edit did not overlap the running proof'
         logs, _ = client.communicate(timeout=100)
         result = output.read_text() if output.exists() else ''
         if client.returncode or 'PASS: isolated registered read-only source' not in result:
@@ -136,7 +137,7 @@ assert (s.st_uid, s.st_gid) == (os.getuid(), os.getgid())
             assert_clean(session)
         finally:
             client.communicate(timeout=20)
-    print('PASS: real systemd, distinct session UID/GID, IDMAP and sealed read-only Bubblewrap view',
+    print('PASS: real systemd, distinct session UID/GID, IDMAP and detached read-only Bubblewrap view',
           flush=True)
 
 
@@ -233,6 +234,14 @@ def accept(project_id, generation, *, hosted):
                 expect_summary(lambda: verified_binding(session), 'Registered proof binding changed')
             check_bound_source(session, registration, generation)
             check_unsafe_source(registration, generation)
+            edit_as_developer(registration, '''
+from pathlib import Path
+import sys
+Path(sys.argv[1], 'source.txt').write_bytes(b'x' * int(sys.argv[2]))
+''', marker_directory(generation), str(len(marker_bytes(generation))))
+            with registry_lock():
+                expect_summary(lambda: verified_binding(session, enroll=True), 'does not match the expected bytes')
+            print('PASS: unapproved same-size marker contents refused', flush=True)
         else:
             with registry_lock():
                 verified_binding(session)

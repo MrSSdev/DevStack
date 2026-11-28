@@ -41,7 +41,7 @@ class RegistrationTests(unittest.TestCase):
              patch.object(executor, 'read_control_json', return_value=records), \
              patch.object(executor, 'installed_core', return_value=core), \
              patch.object(executor, 'protected_parents'), \
-             patch.object(executor.os.path, 'lexists', return_value=runtime_changes.get('legacy', False)), \
+             patch.object(executor, 'legacy_socket_exists', return_value=runtime_changes.get('legacy', False)), \
              patch.object(executor, 'pair_for', return_value=pair), \
              patch.object(executor, 'run', return_value=SimpleNamespace(returncode=0)), \
              patch.object(executor, 'runtime_invocation', side_effect=['a' * 32, 'b' * 32]):
@@ -153,6 +153,26 @@ class SourceTests(unittest.TestCase):
             with executor.source_descriptors(self.registration, GENERATION) as replacement:
                 self.assertNotEqual(executor.source_reference(replacement), reference)
                 self.assertNotEqual(os.fstat(replacement[-1]).st_ino, os.fstat(original[-1]).st_ino)
+
+    def test_component_replacement_after_the_pinned_read_blocks_enrollment(self):
+        session = Mock(record=Path('/unused'))
+        session.request.return_value = REQUEST
+        account = {'account': 'session', 'uid': 2300, 'gid': 2301}
+
+        def replace_after_read(fd, owner, expected):
+            self.assertEqual(self.marker.read_bytes(), expected)
+            self.parent.rename(self.parent.with_suffix('.old'))
+            self.parent.mkdir(mode=0o700)
+            self.marker.write_bytes(expected)
+            self.assertNotEqual(os.fstat(fd).st_ino, self.marker.stat().st_ino)
+
+        with patch.object(executor, 'current_registration', return_value=self.registration), \
+             patch.object(executor, 'verify_binding', return_value=account), \
+             patch.object(executor, 'IdMapping', return_value=SimpleNamespace(runtime_uid=2300,
+                                                                              runtime_gid=2301)), \
+             patch.object(executor, 'match_as_developer', side_effect=replace_after_read):
+            with self.assertRaisesRegex(ValueError, 'source changed during verification'):
+                executor.verified_binding(session, enroll=True)
 
     def test_binding_covers_restart_identity_source_generation_profile_and_session(self):
         account = {'account': 'session', 'uid': 2300, 'gid': 2301}

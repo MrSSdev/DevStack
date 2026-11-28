@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import stat
 
@@ -104,6 +105,24 @@ def runtime_invocation(unit):
     return value
 
 
+def legacy_socket_exists(path):
+    # Ubuntu's PHP-FPM tmpfiles configuration owns /run/php as www-data.
+    # Verify that fixed directory separately from the root-owned pool config.
+    protected_parents(path.parent)
+    parent = os.open(path.parent, DIR_FLAGS)
+    try:
+        info = os.fstat(parent)
+        if info.st_uid not in (0, pwd.getpwnam('www-data').pw_uid) or info.st_mode & 0o022:
+            raise ValueError('Unexpected legacy PHP socket directory')
+        try:
+            os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        return True
+    finally:
+        os.close(parent)
+
+
 def current_registration(project_id):
     # Call only under registry_lock. The pilot takes its lifecycle lock inside
     # that lock, as the existing activate, recovery, stop and delete paths do.
@@ -117,7 +136,7 @@ def current_registration(project_id):
         raise ValueError('Registered proof requires a ready installer-managed Laravel/SQLite project')
     core = installed_core()
     for path in (core.site_path(slug), core.site_link_path(slug), core.pool_path(slug),
-                 core.isolated_site_path(project_id), core.legacy_fpm_socket(slug)):
+                 core.isolated_site_path(project_id)):
         protected_parents(path)
     try:
         expected = core.project_host_configs(slug, record, project_id)[1]
@@ -125,7 +144,7 @@ def current_registration(project_id):
         raise ValueError('Unsupported registered proof hosting settings') from None
     if (not core.isolated_route_matches(slug, project_id, expected)
             or core.site_path(slug).lstat().st_uid or core.site_link_path(slug).lstat().st_uid
-            or os.path.lexists(core.legacy_fpm_socket(slug))):
+            or legacy_socket_exists(core.legacy_fpm_socket(slug))):
         raise ValueError('Protected isolated route or legacy pool state is inconsistent')
     if run([SYSTEMCTL, 'is-active', '--quiet', 'nginx.service']).returncode:
         raise ValueError('HTTPS ingress is unavailable')
