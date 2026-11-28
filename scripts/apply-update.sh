@@ -44,7 +44,7 @@ if [[ -L "$src/framework-installers" || -L "$src/framework-installers/laravel" ]
 fi
 
 for file in backend/public/index.php backend/public/index.html backend/public/sw.js backend/public/manifest.webmanifest backend/public/pwa/icon-192.png backend/public/pwa/icon-512.png backend/public/pwa/devstack.svg backend/security.php backend/mail-preview.php backend/notifications.php \
-    daemon/devstackd.py daemon/extension_manifest.py daemon/extension_instructions.py daemon/extension_instruction_worker.py daemon/wsl_ca.py daemon/project_frameworks.py daemon/project_isolation_preflight.py daemon/project_pilot.py daemon/project_runtime_identity.py daemon/project_idmap.py daemon/project_mounts.py daemon/project_access.py daemon/project_data_views.py daemon/project_runtime.py daemon/project_http.py daemon/project_lifecycle.py daemon/managed_services.py daemon/service-catalog.json framework-installers/README.md framework-installers/laravel/README.md framework-installers/catalog.json framework-installers/common.py framework-installers/registry.py framework-installers/runner.py framework-installers/laravel/__init__.py framework-installers/laravel/adapter.py scripts/list-domains.py scripts/watch-domains.py \
+    daemon/devstackd.py daemon/extension_manifest.py daemon/extension_instructions.py daemon/extension_instruction_worker.py daemon/wsl_ca.py daemon/project_frameworks.py daemon/project_isolation_preflight.py daemon/project_pilot.py daemon/project_executor.py daemon/project_registered_executor.py daemon/project_executor_sessions.py daemon/project_runtime_identity.py daemon/project_idmap.py daemon/project_mounts.py daemon/project_access.py daemon/project_data_views.py daemon/project_runtime.py daemon/project_http.py daemon/project_lifecycle.py daemon/managed_services.py daemon/service-catalog.json framework-installers/README.md framework-installers/laravel/README.md framework-installers/catalog.json framework-installers/common.py framework-installers/registry.py framework-installers/runner.py framework-installers/laravel/__init__.py framework-installers/laravel/adapter.py scripts/list-domains.py scripts/watch-domains.py \
     scripts/set-password.php scripts/configure-auth.php scripts/notifications-worker.php scripts/devstack-notifications.service scripts/devstack-notifications.timer scripts/devstackd.service; do
   if [[ ! -f "$src/$file" || -L "$src/$file" ]]; then
     echo "Missing or unsafe source file: $file" >&2
@@ -59,6 +59,58 @@ if [[ -n "$(find "$src/backend/public/assets" -type l -print -quit)" ]]; then
   echo 'Refusing symlinks inside frontend build assets.' >&2
   exit 1
 fi
+
+# Keep new session starts out of staging, swap, service checks and rollback.
+# Readers take this lock before the existing project operations lock.
+for directory in /var /var/lib /var/lib/devstack; do
+  if [[ ! -d "$directory" || -L "$directory" || "$(stat -c '%u' -- "$directory")" != 0 ||
+        $(( 8#$(stat -c '%a' -- "$directory") & 022 )) -ne 0 ]]; then
+    echo 'Unsafe protected state directory; refusing update.' >&2
+    exit 1
+  fi
+done
+executor_lock=/var/lib/devstack/executor-update.lock
+project_lock=/var/lib/devstack/project-operations.lock
+for lock in "$executor_lock" "$project_lock"; do
+  if [[ -L "$lock" || ( -e "$lock" && ( ! -f "$lock" ||
+         "$(stat -c '%a %u %g %h %s' -- "$lock")" != '600 0 0 1 0' ) ) ]]; then
+    echo 'Unsafe DevStack update lock.' >&2
+    exit 1
+  fi
+done
+exec {executor_lock_fd}<>"$executor_lock"
+exec {project_lock_fd}<>"$project_lock"
+if ! flock -n -x "$executor_lock_fd"; then
+  echo 'Another DevStack update or executor start is in progress.' >&2
+  exit 1
+fi
+
+check_executor_idle() {
+  local controller=/opt/devstack/daemon/project_executor_sessions.py
+  if [[ -e "$controller" || -L "$controller" ]]; then
+    # The bootstrap verifies the remaining installed modules before import.
+    local path
+    for path in /opt /opt/devstack /opt/devstack/daemon; do
+      [[ -d "$path" && ! -L "$path" && "$(stat -c '%u' -- "$path")" == 0 &&
+         $(( 8#$(stat -c '%a' -- "$path") & 022 )) -eq 0 ]] || return 1
+    done
+    [[ -f "$controller" && ! -L "$controller" && "$(stat -c '%u %h' -- "$controller")" == '0 1' &&
+       $(( 8#$(stat -c '%a' -- "$controller") & 022 )) -eq 0 ]] || return 1
+    /usr/bin/python3 -I -S "$controller" check-update-locked
+  else
+    [[ ! -e /var/lib/devstack/executor-sessions && ! -L /var/lib/devstack/executor-sessions ]] || return 1
+    local units
+    units="$(systemctl list-units --all --plain --no-legend 'devstack-executor-session-*.service')" || return 1
+    [[ -z "$units" ]] && ! compgen -G '/run/devstack-executor-session-*' >/dev/null
+  fi
+}
+
+flock -x "$project_lock_fd"
+if ! check_executor_idle; then
+  echo 'Update refused because executor session state could not be confirmed idle.' >&2
+  exit 1
+fi
+flock -u "$project_lock_fd"
 
 if [[ -L /var/backups/devstack ]]; then
   echo 'Unsafe backup directory symlink.' >&2
@@ -75,14 +127,6 @@ core_unit_changed=0
 unit_tmp=''
 notice_timer_was_active=0
 if systemctl is-active --quiet devstack-notifications.timer; then notice_timer_was_active=1; fi
-
-# Serialize code-directory swaps with the installed CLI and registry writer.
-project_lock=/var/lib/devstack/project-operations.lock
-if [[ -L "$project_lock" || ( -e "$project_lock" && ! -f "$project_lock" ) ]]; then
-  echo 'Unsafe project operations lock.' >&2
-  exit 1
-fi
-exec {project_lock_fd}<>"$project_lock"
 
 rollback() {
   local status="$1"
@@ -103,8 +147,11 @@ rollback() {
     # A starting Python helper can recreate the old directory while
     # writing its import cache if it runs between the two renames.
     systemctl stop devstackd
+    helper_stopped=1
     flock -x "$project_lock_fd"
-    if [[ ! -e /opt/devstack ]] || mv -T -- /opt/devstack "$stage_dir.failed"; then
+    if [[ -e /opt/devstack ]] && ! check_executor_idle; then
+      echo 'CRITICAL: rollback refused because executor state could not be confirmed idle.' >&2
+    elif [[ ! -e /opt/devstack ]] || mv -T -- /opt/devstack "$stage_dir.failed"; then
       if mv -T -- "$prior_dir" /opt/devstack; then
         helper_stopped=1
       fi
@@ -152,7 +199,7 @@ install -m 0644 -o root -g root "$src/daemon/extension_manifest.py" "$stage_dir/
 install -m 0644 -o root -g root "$src/daemon/extension_instructions.py" "$stage_dir/daemon/extension_instructions.py"
 install -m 0644 -o root -g root "$src/daemon/extension_instruction_worker.py" "$stage_dir/daemon/extension_instruction_worker.py"
 install -m 0644 -o root -g root "$src/daemon/project_isolation_preflight.py" "$stage_dir/daemon/project_isolation_preflight.py"
-for item in project_pilot.py project_runtime_identity.py project_idmap.py project_mounts.py project_access.py project_data_views.py project_runtime.py project_http.py project_lifecycle.py; do
+for item in project_pilot.py project_executor.py project_registered_executor.py project_executor_sessions.py project_runtime_identity.py project_idmap.py project_mounts.py project_access.py project_data_views.py project_runtime.py project_http.py project_lifecycle.py; do
   install -m 0644 -o root -g root "$src/daemon/$item" "$stage_dir/daemon/$item"
 done
 install -m 0644 -o root -g root "$src/daemon/managed_services.py" "$stage_dir/daemon/managed_services.py"
@@ -189,7 +236,7 @@ python3 - "$stage_dir" <<'PY'
 import pathlib
 import sys
 root = pathlib.Path(sys.argv[1])
-for rel in ('daemon/devstackd.py', 'daemon/extension_manifest.py', 'daemon/extension_instructions.py', 'daemon/extension_instruction_worker.py', 'daemon/wsl_ca.py', 'daemon/project_frameworks.py', 'daemon/project_isolation_preflight.py', 'daemon/project_pilot.py', 'daemon/project_runtime_identity.py', 'daemon/project_idmap.py', 'daemon/project_mounts.py', 'daemon/project_access.py', 'daemon/project_data_views.py', 'daemon/project_runtime.py', 'daemon/project_http.py', 'daemon/project_lifecycle.py', 'daemon/managed_services.py', 'framework-installers/common.py', 'framework-installers/registry.py', 'framework-installers/runner.py', 'framework-installers/laravel/adapter.py', 'scripts/list-domains.py', 'scripts/watch-domains.py'):
+for rel in ('daemon/devstackd.py', 'daemon/extension_manifest.py', 'daemon/extension_instructions.py', 'daemon/extension_instruction_worker.py', 'daemon/wsl_ca.py', 'daemon/project_frameworks.py', 'daemon/project_isolation_preflight.py', 'daemon/project_pilot.py', 'daemon/project_executor.py', 'daemon/project_registered_executor.py', 'daemon/project_executor_sessions.py', 'daemon/project_runtime_identity.py', 'daemon/project_idmap.py', 'daemon/project_mounts.py', 'daemon/project_access.py', 'daemon/project_data_views.py', 'daemon/project_runtime.py', 'daemon/project_http.py', 'daemon/project_lifecycle.py', 'daemon/managed_services.py', 'framework-installers/common.py', 'framework-installers/registry.py', 'framework-installers/runner.py', 'framework-installers/laravel/adapter.py', 'scripts/list-domains.py', 'scripts/watch-domains.py'):
     path = root / rel
     compile(path.read_bytes(), str(path), 'exec')
 print('Staged Python syntax OK')
@@ -249,6 +296,11 @@ runuser -u devstackweb -- mkdir -p -m 0700 /var/lib/devstack-web/sessions
 systemctl stop devstackd
 helper_stopped=1
 flock -x "$project_lock_fd"
+if ! check_executor_idle; then
+  echo 'Update refused because executor session state could not be confirmed idle.' >&2
+  flock -u "$project_lock_fd"
+  false
+fi
 old_moved=1
 mv -T -- /opt/devstack "$prior_dir"
 mv -T -- "$stage_dir" /opt/devstack

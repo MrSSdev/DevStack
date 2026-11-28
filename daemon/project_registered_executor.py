@@ -26,7 +26,7 @@ BOOT = Path('/proc/sys/kernel/random/boot_id')
 SOURCE_HOME = Path('/home')
 INSTALLED_CORE = Path('/opt/devstack/daemon/devstackd.py')
 PROOF = """
-import errno, os, pathlib, subprocess, sys, time
+import errno, os, pathlib, socket, subprocess, sys, time
 source = pathlib.Path('source.txt')
 expected = ('DevStack executor proof ' + sys.argv[1] + '\\n').encode('ascii')
 assert list(pathlib.Path('.').iterdir()) == [source]
@@ -45,8 +45,19 @@ assert all(not pathlib.Path(name).exists() for name in (
     '/home', '/mnt/c', '/opt', '/usr/lib/wsl/libd3d12.so', '/run/devstack', '/run/git'))
 assert subprocess.run(['/usr/bin/git', 'rev-parse', '--git-dir'],
                       capture_output=True, check=False).returncode != 0
+assert not {'SSH_AUTH_SOCK', 'WSL_INTEROP', 'INVOCATION_ID', 'NOTIFY_SOCKET',
+            'GIT_DIR', 'GITHUB_TOKEN'} & os.environ.keys()
+assert pathlib.Path.home() == pathlib.Path('/tmp/home')
+assert not list(pathlib.Path.home().iterdir())
+pathlib.Path.home().joinpath('private').write_text(sys.argv[1])
+try:
+    socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+except OSError as exc:
+    assert exc.errno == errno.EAFNOSUPPORT
+else:
+    raise AssertionError('IPv4 available inside registered proof')
 print('ready', os.getuid(), os.getgid(), flush=True)
-time.sleep(6)
+time.sleep(int(sys.argv[2]))
 assert source.read_bytes() == expected
 print('PASS: isolated registered read-only source', flush=True)
 """
@@ -61,6 +72,8 @@ def marker_bytes(generation):
 
 
 class RegisteredSession(Session):
+    identity_slot = 'e'
+
     def request(self):
         value = read_control_json(self.record / 'launch.json')
         if (set(value) != {'schema', 'session_id', 'project_id', 'agent_id', 'profile', 'generation'}
@@ -228,13 +241,13 @@ def binding_for(request, registration, source, account):
     }
 
 
-def verified_binding(session, *, enroll=False):
+def verified_binding(session, *, enroll=False, identity_slot='e', expected_binding=None):
     # The read and second canonical lookup happen while descriptors stay
     # open, so a rename cannot retarget either the read or the reference.
     request = session.request()
     registration = current_registration(request['project_id'])
     generation = request['generation']
-    account = verify_binding(session.record, 'e')
+    account = verify_binding(session.record, identity_slot)
     mapping = IdMapping(*registration.developer, account['uid'], account['gid'])
     if (mapping.runtime_uid == registration.pilot[0]
             or mapping.runtime_gid == registration.pilot[1]):
@@ -245,6 +258,7 @@ def verified_binding(session, *, enroll=False):
         # Reject drift in enrollment before opening even the approved marker.
         binding = binding_for(request, registration, reference, account)
         if not enroll and json.dumps(binding, sort_keys=True) != json.dumps(
+                expected_binding if expected_binding is not None else
                 read_control_json(session.record / 'binding.json'), sort_keys=True):
             raise ValueError('Registered proof binding changed')
         if os.fstat(fds[-1]).st_size != len(expected):
@@ -260,35 +274,35 @@ def verified_binding(session, *, enroll=False):
 def launch_registered(session):
     close_inherited_fds()
     require_backend()
-    work = private_work_directory(session)
     with registry_lock():
-        binding, mapping, approved = verified_binding(session)
-        # Only known bytes are materialized. The mutable checkout contributes
-        # neither an inode nor data bytes to the detached developer-owned view.
-        # root uses its private systemd RuntimeDirectory, not the host checkout.
-        backing = work / 'backing'
-        backing.mkdir(mode=0o700)
-        source = backing / 'source'
-        source.mkdir(mode=0o700)
-        marker = source / MARKER
-        marker.write_bytes(approved)
-        os.chmod(marker, 0o600)
-        os.chown(marker, *mapping.developer)
-        os.chown(source, *mapping.developer)
-        # Protect the backing view even from the developer, who owns its files.
-        # Bubblewrap resolves the mapped target under work, not this parent.
-        with PinnedProject(source) as pinned:
-            pinned.fds.append(mapped_view(pinned.root, work / 'workspace', mapping, readonly=True))
-            pinned.fds.append(socket_filter())
-            args = sandbox_argv(pinned.fds[0], None, None, pinned.fds[1], {
-                'profile': PROFILE, 'argv': ['/usr/bin/python3', '-I', '-S', '-c',
-                                            PROOF, binding['request']['generation']],
-            })
-            # File/mount drift and runtime changes before launch are blocked.
-            # The registry lock FD is CLOEXEC and is released at exec, before
-            # any Bubblewrap payload can run. The detached view remains stable.
-            if verified_binding(session)[0] != binding:
-                raise ValueError('Registered proof changed before launch')
-            drop_credentials(mapping)
-            os.chdir('/')
-            exec_pinned(args, pinned)
+        launch_registered_locked(session)
+
+
+def launch_registered_locked(session, *, binding=None, hold_seconds=6):
+    work = private_work_directory(session)
+    options = {'identity_slot': session.identity_slot, 'expected_binding': binding}
+    binding, mapping, approved = verified_binding(session, **options)
+    # Only the approved constant bytes and a fresh inode enter the view.
+    backing = work / 'backing'
+    backing.mkdir(mode=0o700)
+    source = backing / 'source'
+    source.mkdir(mode=0o700)
+    marker = source / MARKER
+    marker.write_bytes(approved)
+    os.chmod(marker, 0o600)
+    os.chown(marker, *mapping.developer)
+    os.chown(source, *mapping.developer)
+    # The root-only parent shields the backing view from the developer.
+    with PinnedProject(source) as pinned:
+        pinned.fds.append(mapped_view(pinned.root, work / 'workspace', mapping, readonly=True))
+        pinned.fds.append(socket_filter())
+        args = sandbox_argv(pinned.fds[0], None, None, pinned.fds[1], {
+            'profile': PROFILE, 'argv': ['/usr/bin/python3', '-I', '-S', '-c',
+                                        PROOF, binding['request']['generation'], str(hold_seconds)],
+        })
+        # The registry lock is CLOEXEC, so the payload never holds it.
+        if verified_binding(session, **options)[0] != binding:
+            raise ValueError('Registered proof changed before launch')
+        drop_credentials(mapping)
+        os.chdir('/')
+        exec_pinned(args, pinned)

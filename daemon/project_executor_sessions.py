@@ -1,0 +1,594 @@
+#!/usr/bin/env python3
+"""Durable administrator-only lifecycle for the registered read proof."""
+from contextlib import contextmanager
+import fcntl
+import grp
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import secrets
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+INSTALLED = Path('/opt/devstack/daemon/project_executor_sessions.py')
+MODULES = (
+    'project_executor_sessions.py', 'project_registered_executor.py', 'project_executor.py',
+    'project_pilot.py', 'project_isolation_preflight.py', 'project_runtime_identity.py',
+    'project_idmap.py', 'project_mounts.py', 'project_access.py', 'project_data_views.py',
+    'project_runtime.py', 'project_http.py', 'project_lifecycle.py', 'devstackd.py',
+    'managed_services.py',
+)
+
+
+def check_installation():
+    if (os.geteuid() != 0 or not sys.flags.isolated or not sys.flags.no_site
+            or Path(__file__).absolute() != INSTALLED):
+        raise ValueError('Run the installed session controller as root with python3 -I -S')
+    files = [*(INSTALLED.parent / name for name in MODULES),
+             INSTALLED.parents[1] / 'framework-installers/common.py']
+    directories = {*INSTALLED.parents, files[-1].parent}
+    for path in (*sorted(directories, key=lambda p: len(p.parts)), *files):
+        info = path.lstat()
+        directory = path in directories
+        if (not (stat.S_ISDIR if directory else stat.S_ISREG)(info.st_mode)
+                or info.st_uid or info.st_mode & 0o022 or not directory and info.st_nlink != 1):
+            raise ValueError('Unprotected session controller installation')
+
+
+if __name__ == '__main__':
+    try:
+        check_installation()
+    except (OSError, ValueError):
+        sys.exit('Session controller requires a protected installation and an isolated root interpreter')
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(INSTALLED.parent))
+
+from project_executor import EXECUTOR_PROPERTIES, close_inherited_fds, identifier
+from project_isolation_preflight import protected_parents, read_control_json
+from project_lifecycle import LIVE, STOPPED, SYSTEMCTL, SYSTEMD_RUN, run
+from project_pilot import registry_lock, require_backend
+from project_registered_executor import (PROFILE, RegisteredSession, current_registration,
+                                         installed_core, launch_registered_locked, verified_binding)
+from project_runtime_identity import (SESSION_STATE, account_name, exists, provision_registered_session,
+                                      sync_directory, verify_binding)
+
+MAX_RESERVATIONS = 64
+MAX_LIVE = 4
+MAX_JOURNAL = 128 * 1024
+UNIT_PREFIX = 'devstack-executor-session-'
+FIXTURE = re.compile(r'executor-accept-[a-z0-9][a-z0-9-]{0,23}\Z')
+AGENT = re.compile(r'[a-z0-9][a-z0-9._-]{0,63}\Z')
+STATES = {'reserved', 'starting', 'running', 'stopping', 'finished', 'failed', 'recovery_required'}
+TERMINAL = {'finished', 'failed'}
+REASONS = {'proof-passed', 'proof-incomplete', 'stopped', 'revoked', 'controller-restarted',
+           'binding-changed', 'start-failed', 'cleanup-unconfirmed'}
+RUNTIME = Path('/run')
+CGROUP = Path('/sys/fs/cgroup')
+MAINTENANCE_LOCK = SESSION_STATE.with_name('executor-update.lock')
+ERRORS = (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError, RecursionError)
+
+
+class SessionError(RuntimeError):
+    pass
+
+
+def private_file(path, maximum):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_gid
+                or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_size > maximum):
+            raise SessionError('Invalid protected session file')
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def private_directory(path):
+    protected_parents(path)
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid or info.st_gid
+            or stat.S_IMODE(info.st_mode) != 0o700):
+        raise SessionError('Invalid protected session directory')
+
+
+def numbers(value, count, *, positive=False):
+    return (isinstance(value, list) and len(value) == count
+            and all(type(n) is int and (n > 0 if positive else n >= 0) for n in value))
+
+
+def validate_record(session_id, record):
+    if (not isinstance(record, dict) or set(record) != {
+            'request', 'nonce', 'state', 'binding', 'invocation', 'identity', 'reason'}):
+        raise SessionError('Invalid session record')
+    identifier(session_id)
+    identifier(record['nonce'])
+    request = record['request']
+    if (not isinstance(request, dict) or set(request) != {
+            'schema', 'session_id', 'project_id', 'agent_id', 'profile', 'generation'}
+            or type(request['schema']) is not int or request['schema'] != 1
+            or request['session_id'] != session_id or request['profile'] != PROFILE
+            or not isinstance(request['agent_id'], str) or not AGENT.fullmatch(request['agent_id'])):
+        raise SessionError('Invalid registered proof request')
+    identifier(request['project_id'])
+    identifier(request['generation'])
+    state, reason = record['state'], record['reason']
+    if (not isinstance(state, str) or state not in STATES
+            or (state in TERMINAL | {'recovery_required'}
+                and (not isinstance(reason, str) or reason not in REASONS))
+            or (state not in TERMINAL | {'recovery_required'} and reason is not None)):
+        raise SessionError('Invalid session state')
+    identity = record['identity']
+    if identity is not None and (not numbers(identity, 2, positive=True)
+                                 or any(n >= 2**32 - 1 for n in identity)):
+        raise SessionError('Invalid session credentials')
+    invocation = record['invocation']
+    if invocation is not None:
+        identifier(invocation)
+        if int(invocation, 16) == 0 or identity is None:
+            raise SessionError('Invalid session invocation')
+    binding = record['binding']
+    if state in TERMINAL and (binding is not None or invocation is not None):
+        raise SessionError('Terminal session retains launch evidence')
+    if ((state == 'reserved' and (binding is not None or invocation is not None or identity is not None))
+            or (state in {'starting', 'running'} and binding is None)
+            or (state == 'running' and invocation is None)):
+        raise SessionError('Incomplete launch evidence')
+    if binding is None:
+        return
+    if (not isinstance(binding, dict) or set(binding) != {
+            'request', 'boot', 'path', 'developer', 'pilot', 'routing', 'invocations', 'source', 'executor'}
+            or binding['request'] != request or identity is None
+            or binding['executor'] != [account_name('s', session_id), *identity]
+            or not isinstance(binding['path'], str) or len(binding['path']) > 4096
+            or not Path(binding['path']).is_relative_to('/home') or '..' in Path(binding['path']).parts
+            or not FIXTURE.fullmatch(Path(binding['path']).name)
+            or not all(numbers(binding[key], 2, positive=True) for key in ('developer', 'pilot'))
+            or not isinstance(binding['routing'], list) or len(binding['routing']) != 2
+            or not isinstance(binding['routing'][0], str) or len(binding['routing'][0]) > 253
+            or type(binding['routing'][1]) is not bool
+            or not isinstance(binding['invocations'], list) or len(binding['invocations']) != 2
+            or not isinstance(binding['source'], list) or len(binding['source']) != 3
+            or not all(numbers(item, 8) for item in binding['source'])
+            or not isinstance(binding['boot'], str)
+            or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', binding['boot'])):
+        raise SessionError('Invalid registered proof binding')
+    for value in binding['invocations']:
+        if int(identifier(value), 16) == 0:
+            raise SessionError('Invalid hosting runtime invocation')
+
+
+class Journal:
+    """All readers and writers hold project_pilot.registry_lock."""
+
+    def __init__(self, base=SESSION_STATE):
+        self.base = base
+        self.path = base / 'journal.json'
+        self.records = {}
+        if not os.path.lexists(base):
+            return
+        private_directory(base)
+        try:
+            os.close(private_file(self.path, MAX_JOURNAL))
+            data = read_control_json(self.path)
+            if (set(data) != {'schema', 'records'} or type(data['schema']) is not int
+                    or data['schema'] != 1 or not isinstance(data['records'], dict)
+                    or len(data['records']) > MAX_RESERVATIONS):
+                raise SessionError('Unsupported session journal')
+            generations = set()
+            for sid, record in data['records'].items():
+                validate_record(sid, record)
+                generation = record['request']['generation']
+                if generation in generations:
+                    raise SessionError('Duplicate session generation')
+                generations.add(generation)
+            for child in base.iterdir():
+                if child.name.startswith('session-'):
+                    if child.name[8:] not in data['records']:
+                        raise SessionError('Untracked session resources')
+                    private_directory(child)
+            self.records = data['records']
+        except ERRORS:
+            raise SessionError('Executor journal requires administrator recovery') from None
+
+    def save(self, sid, record):
+        # Normalize tuples from the registered binding to their JSON representation.
+        record = json.loads(json.dumps(record))
+        validate_record(sid, record)
+        records = {**self.records, sid: record}
+        if len(records) > MAX_RESERVATIONS:
+            raise SessionError('Session reservation limit reached')
+        payload = (json.dumps({'schema': 1, 'records': records}, sort_keys=True) + '\n').encode()
+        if len(payload) > MAX_JOURNAL:
+            raise SessionError('Executor journal size limit reached')
+        if not os.path.lexists(self.base):
+            self.base.mkdir(mode=0o700)
+            sync_directory(self.base.parent)
+        private_directory(self.base)
+        fd, temporary = tempfile.mkstemp(prefix='.journal-', dir=self.base)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self.path)
+            sync_directory(self.base)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+        self.records = records
+        return record
+
+
+class DurableSession(RegisteredSession):
+    identity_slot = 's'
+
+    def __init__(self, base, session_id, entry):
+        super().__init__(base, session_id)
+        self.entry = entry
+
+    @property
+    def runtime_directory(self):
+        return UNIT_PREFIX + self.session_id
+
+    @property
+    def description(self):
+        return 'DevStack registered proof ' + self.session_id + ' ' + self.entry['nonce']
+
+    @property
+    def cgroup(self):
+        return '/system.slice/' + self.unit
+
+    @property
+    def output(self):
+        return self.record / 'output'
+
+    def request(self):
+        return self.entry['request']
+
+    def launch_command(self):
+        return ['/usr/bin/python3', '-I', '-S', str(INSTALLED), 'launch',
+                self.session_id, self.entry['nonce']]
+
+    def enqueue(self):
+        return run([SYSTEMD_RUN, '--quiet', '--collect', '--service-type=exec',
+                    '--unit=' + self.unit, '--description=' + self.description,
+                    '--slice=system.slice', *EXECUTOR_PROPERTIES,
+                    '--property=RuntimeMaxSec=35s', '--property=TimeoutStartSec=10s',
+                    '--property=MemoryMax=256M', '--property=CPUQuota=100%',
+                    '--property=LimitFSIZE=64K', '--property=Restart=no',
+                    '--property=RuntimeDirectory=' + self.runtime_directory,
+                    '--property=RuntimeDirectoryMode=0711',
+                    '--property=StandardOutput=file:' + str(self.output),
+                    *self.launch_command()], timeout=12)
+
+    def observe(self):
+        result = run([SYSTEMCTL, 'show', '--no-pager', '--all',
+                      '--property=Id,LoadState,ActiveState,Transient,User,Description,'
+                      'ExecStart,ExecStartPre,ExecStartPost,FragmentPath,DropInPaths,'
+                      'ControlGroup,InvocationID,RuntimeDirectory,KillMode,Restart,'
+                      'PrivateMounts,NoNewPrivileges',
+                      '--', self.unit], timeout=5)
+        pairs = [line.split('=', 1) for line in result.stdout.splitlines() if '=' in line]
+        fields = dict(pairs)
+        state = fields.get('ActiveState')
+        if (len(fields) != len(pairs) or fields.get('Id') != self.unit
+                or state not in (STOPPED - {'absent'}) | LIVE):
+            raise SessionError('Cannot identify executor unit')
+        if (fields.get('LoadState') == 'not-found' and state == 'inactive'
+                and result.returncode in (0, 1)
+                and not fields.get('ControlGroup') and not fields.get('FragmentPath')):
+            return 'absent', None
+        command = '{ path=/usr/bin/python3 ; argv[]=' + ' '.join(self.launch_command())
+        invocation = fields.get('InvocationID')
+        expected = self.entry['invocation']
+        if (result.returncode or fields.get('LoadState') != 'loaded'
+                or fields.get('Transient') != 'yes' or fields.get('User') not in ('', 'root')
+                or fields.get('Description') != self.description
+                or fields.get('FragmentPath') != '/run/systemd/transient/' + self.unit
+                or fields.get('DropInPaths') != ''
+                or fields.get('ExecStartPre', '') or fields.get('ExecStartPost', '')
+                or not re.fullmatch(re.escape(command) + r' ; ignore_errors=no ; [^{}\n]* }',
+                                    fields.get('ExecStart', ''))
+                or fields.get('RuntimeDirectory') != self.runtime_directory
+                or fields.get('KillMode') != 'control-group' or fields.get('Restart') != 'no'
+                or fields.get('PrivateMounts') != 'yes' or fields.get('NoNewPrivileges') != 'yes'
+                or fields.get('ControlGroup') not in ('', self.cgroup)
+                or state == 'active' and fields.get('ControlGroup') != self.cgroup
+                or not isinstance(invocation, str) or not re.fullmatch(r'[0-9a-f]{32}', invocation)
+                or state == 'active' and int(invocation, 16) == 0
+                or expected is not None and invocation != expected):
+            raise SessionError('Foreign or ambiguous executor unit')
+        return state, invocation
+
+    def identity(self):
+        private_directory(self.record)
+        account = verify_binding(self.record, self.identity_slot)
+        numbers = [account['uid'], account['gid']]
+        if self.entry['identity'] is not None and self.entry['identity'] != numbers:
+            raise SessionError('Executor credentials changed')
+        return numbers
+
+    def proof(self):
+        fd = private_file(self.output, 65536)
+        with os.fdopen(fd, 'rb') as stream:
+            proof = stream.read(65537).splitlines()
+        uid, gid = self.entry['identity']
+        ready = f'ready {uid} {gid}'.encode('ascii')
+        if proof == [ready, b'PASS: isolated registered read-only source']:
+            return 'passed'
+        return 'ready' if proof == [ready] else None
+
+
+def credentials_in_use(uid, gid):
+    # The retained account prevents reuse even if detached references elsewhere
+    # cannot be enumerated. Any visible real/effective/saved/fs IDs or group
+    # use is an additional reason to refuse project cutover.
+    for process in Path('/proc').iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            with (process / 'status').open() as stream:
+                for line in stream:
+                    key, _, values = line.partition(':')
+                    if (key == 'Uid' and str(uid) in values.split()
+                            or key in ('Gid', 'Groups') and str(gid) in values.split()):
+                        return True
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return False
+
+
+def confirm_cleanup(session):
+    if session.observe()[0] not in STOPPED or os.path.lexists(RUNTIME / session.runtime_directory):
+        raise SessionError('Executor runtime cleanup unconfirmed')
+    try:
+        events = (CGROUP / session.cgroup.lstrip('/') / 'cgroup.events').read_text().splitlines()
+    except FileNotFoundError:
+        events = ['populated 0']
+    if 'populated 0' not in events:
+        raise SessionError('Executor cgroup still populated')
+    expected_mount = str(RUNTIME / session.runtime_directory)
+    with Path('/proc/self/mountinfo').open() as stream:
+        for line in stream:
+            mountpoint = line.split()[4]
+            if mountpoint == expected_mount or mountpoint.startswith(expected_mount + '/'):
+                raise SessionError('Executor mounts still visible')
+
+
+def result(record):
+    return {**record['request'], 'state': record['state'], 'reason': record['reason']}
+
+
+def stop(journal, session, reason='stopped'):
+    sid, entry = session.session_id, session.entry
+    if entry['state'] in TERMINAL:
+        return result(entry)
+    session.entry = entry = journal.save(sid, {**entry, 'state': 'stopping', 'reason': None})
+    try:
+        if session.observe()[0] not in STOPPED:
+            run([SYSTEMCTL, 'stop', '--', session.unit], timeout=8)
+        confirm_cleanup(session)
+        name = account_name('s', sid)
+        identity_path = session.record / 'identity-s.json'
+        if os.path.lexists(identity_path):
+            identity = session.identity()
+            if credentials_in_use(*identity):
+                raise SessionError('Executor numeric credentials still in use')
+        else:
+            if entry['identity'] is not None or exists(pwd.getpwnam, name) or exists(grp.getgrnam, name):
+                raise SessionError('Executor allocation is unconfirmed')
+            identity = None
+        if os.path.lexists(session.output):
+            private_directory(session.record)
+            os.close(private_file(session.output, 65536))
+            session.output.unlink()
+            sync_directory(session.record)
+        return result(journal.save(sid, {**entry, 'binding': None, 'invocation': None,
+                                        'identity': identity, 'reason': reason,
+                                        'state': 'finished' if reason in {
+                                            'proof-passed', 'stopped', 'revoked'} else 'failed'}))
+    except ERRORS:
+        return result(journal.save(sid, {**entry, 'state': 'recovery_required',
+                                        'reason': 'cleanup-unconfirmed'}))
+
+
+def refresh(journal, session):
+    entry = session.entry
+    if entry['state'] in TERMINAL | {'recovery_required'}:
+        return result(entry)
+    if entry['state'] in {'reserved', 'stopping'}:
+        return stop(journal, session, 'start-failed')
+    try:
+        state, invocation = session.observe()
+        if state in STOPPED:
+            passed = entry['invocation'] is not None and session.proof() == 'passed'
+            return stop(journal, session, 'proof-passed' if passed else 'proof-incomplete')
+        verified_binding(session, identity_slot='s', expected_binding=entry['binding'])
+        if (state == 'active' and invocation == entry['invocation']
+                and session.proof() in {'ready', 'passed'} and entry['state'] == 'starting'):
+            entry = journal.save(session.session_id, {**entry, 'state': 'running'})
+        return result(entry)
+    except ERRORS:
+        return stop(journal, session, 'binding-changed')
+
+
+def lookup(journal, value):
+    sid = identifier(value)
+    entry = journal.records.get(sid)
+    if entry is None:
+        raise SessionError('Unknown executor session')
+    return DurableSession(journal.base, sid, entry)
+
+
+def start(journal, project_id, generation, agent_id):
+    identifier(project_id)
+    identifier(generation)
+    if not isinstance(agent_id, str) or not AGENT.fullmatch(agent_id):
+        raise SessionError('Invalid logical agent ID')
+    for sid, entry in journal.records.items():
+        previous = entry['request']
+        if previous['generation'] == generation:
+            if (previous['project_id'], previous['agent_id']) != (project_id, agent_id):
+                raise SessionError('Proof generation already belongs to another request')
+            return refresh(journal, DurableSession(journal.base, sid, entry))
+    if sum(e['state'] not in TERMINAL for e in journal.records.values()) >= MAX_LIVE:
+        raise SessionError('Executor has reached its active session limit')
+    registration = current_registration(project_id)
+    if not FIXTURE.fullmatch(registration.path.name):
+        raise SessionError('Expected an explicitly named disposable Laravel registration')
+    if installed_core().managed_services.action_pending():
+        raise SessionError('A managed service operation is pending')
+    require_backend()
+    # Never allocate over deleted or drifted reservations. Retaining the
+    # locked accounts protects numbers even beyond the bounded proof journal.
+    for sid, entry in journal.records.items():
+        if entry['identity'] is not None:
+            DurableSession(journal.base, sid, entry).identity()
+    sid = secrets.token_hex(16)
+    if sid in journal.records:
+        raise SessionError('Session ID collision')
+    request = {'schema': 1, 'session_id': sid, 'project_id': project_id,
+               'generation': generation, 'agent_id': agent_id, 'profile': PROFILE}
+    entry = journal.save(sid, {'request': request, 'nonce': secrets.token_hex(16),
+                               'state': 'reserved', 'binding': None, 'invocation': None,
+                               'identity': None, 'reason': None})
+    session = DurableSession(journal.base, sid, entry)
+    try:
+        if session.observe()[0] != 'absent' or os.path.lexists(RUNTIME / session.runtime_directory):
+            raise SessionError('Executor unit or runtime already exists')
+        session.record.mkdir(mode=0o700)
+        sync_directory(journal.base)
+        account = provision_registered_session(session.record, sid)
+        identity = [account['uid'], account['gid']]
+        binding, _, _ = verified_binding(session, enroll=True, identity_slot='s')
+        fd = os.open(session.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+        os.close(fd)
+        sync_directory(session.record)
+        session.entry = journal.save(sid, {**entry, 'identity': identity,
+                                           'binding': binding, 'state': 'starting'})
+        # Type=exec acknowledges Python's exec, before it needs the registry
+        # lock. Only the verified payload can publish readiness afterwards.
+        if session.enqueue().returncode:
+            raise SessionError('Executor launch rejected by systemd')
+        return result(session.entry)
+    except ERRORS:
+        return stop(journal, session, 'start-failed')
+
+
+def launch(journal, session, nonce):
+    require_backend()
+    entry = session.entry
+    if (entry['state'] != 'starting' or entry['invocation'] is not None
+            or nonce != entry['nonce']):
+        raise SessionError('Executor launch is not reserved')
+    state, invocation = session.observe()
+    cgroup = Path('/proc/self/cgroup').read_text().splitlines()
+    if (state != 'active' or invocation != os.getenv('INVOCATION_ID')
+            or cgroup != ['0::' + session.cgroup]):
+        raise SessionError('Executor launch does not match the systemd invocation')
+    fd = private_file(session.output, 65536)
+    try:
+        if any(not os.path.samestat(os.fstat(fd), os.fstat(n)) for n in (1, 2)):
+            raise SessionError('Executor output is not attached to the protected record')
+    finally:
+        os.close(fd)
+    session.entry = journal.save(session.session_id, {**entry, 'invocation': invocation})
+    launch_registered_locked(session, binding=entry['binding'], hold_seconds=20)
+
+
+def reconcile(*, restart=False, project_id=None, revoke=False):
+    """Called with the registry lock, before any conflicting hosting change."""
+    journal = Journal()
+    blocked = []
+    for sid, entry in journal.records.items():
+        if entry['state'] in TERMINAL:
+            continue
+        if project_id is not None and entry['request']['project_id'] != project_id:
+            continue
+        session = DurableSession(journal.base, sid, entry)
+        if restart or revoke:
+            observed = stop(journal, session, 'controller-restarted' if restart else 'revoked')
+        else:
+            observed = refresh(journal, session)
+        if observed['state'] == 'recovery_required':
+            blocked.append(sid)
+    if blocked and (restart or revoke):
+        raise SessionError('Executor cleanup requires administrator recovery: ' + ', '.join(blocked))
+
+
+def assert_idle():
+    journal = Journal()
+    if any(entry['state'] not in TERMINAL for entry in journal.records.values()):
+        raise SessionError('Executor update refused: stop or recover all sessions before swapping code')
+    units = run([SYSTEMCTL, 'list-units', '--all', '--no-legend', '--no-pager',
+                 '--plain', UNIT_PREFIX + '*.service'], timeout=5)
+    if (units.returncode or units.stdout.strip() or
+            any(path.name.startswith(UNIT_PREFIX) for path in RUNTIME.iterdir())):
+        raise SessionError('Executor update refused: transient units or runtime directories remain')
+
+
+@contextmanager
+def update_read_lock():
+    protected_parents(MAINTENANCE_LOCK)
+    fd = os.open(MAINTENANCE_LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        other = private_file(MAINTENANCE_LOCK, 0)
+        try:
+            if not os.path.samestat(os.fstat(fd), os.fstat(other)):
+                raise SessionError('Executor maintenance lock changed')
+        finally:
+            os.close(other)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SessionError('Executor start refused during a DevStack update') from None
+        check_installation()
+        yield
+    finally:
+        os.close(fd)
+
+
+def main(argv):
+    match argv:
+        case ['check-update-locked']:
+            # The installed updater owns the project operations flock.
+            assert_idle()
+            return None
+        case ['start', '--disposable', project, generation, agent]:
+            with update_read_lock(), registry_lock():
+                return start(Journal(), project, generation, agent)
+        case [action, sid] if action in ('status', 'stop'):
+            with registry_lock():
+                journal = Journal()
+                session = lookup(journal, sid)
+                return refresh(journal, session) if action == 'status' else stop(journal, session)
+        case ['launch', sid, nonce]:
+            close_inherited_fds()
+            with registry_lock():
+                journal = Journal()
+                launch(journal, lookup(journal, sid), nonce)
+        case _:
+            raise SessionError('Expected start --disposable PROJECT GENERATION AGENT, status ID or stop ID')
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    try:
+        receipt = main(sys.argv[1:])
+        if receipt is not None:
+            print(json.dumps(receipt, sort_keys=True))
+            if receipt['state'] in {'failed', 'recovery_required'}:
+                sys.exit(2)
+    except ERRORS as exc:
+        # Administrative invocations get diagnostics. The systemd route can
+        # expose only a fixed failure marker, never raw exceptions or paths.
+        detail = 'registered proof preparation failed' if sys.argv[1:2] == ['launch'] else str(exc)
+        print('DevStack executor: ' + detail[:400], file=sys.stderr)
+        sys.exit(2)

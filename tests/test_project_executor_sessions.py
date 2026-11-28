@@ -1,0 +1,200 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
+import project_executor_sessions as sessions
+
+PROJECT, SID, GENERATION, NONCE, INVOCATION = (n * 32 for n in '12345')
+
+
+def reservation(project=PROJECT, session=SID, generation=GENERATION):
+    return {'request': {'schema': 1, 'project_id': project, 'session_id': session,
+                        'agent_id': 'admin-proof', 'generation': generation,
+                        'profile': sessions.PROFILE},
+            'nonce': NONCE, 'state': 'reserved', 'binding': None, 'identity': None,
+            'invocation': None, 'reason': None}
+
+
+def starting():
+    record = reservation()
+    binding = {'request': record['request'], 'path': '/home/developer/projects/executor-accept-a',
+               'boot': '12345678-1234-1234-1234-123456789abc', 'source': [[1] * 8 for _ in range(3)],
+               'developer': [1000, 1000], 'pilot': [801, 801], 'routing': ['a.test', False],
+               'executor': [sessions.account_name('s', SID), 802, 803],
+               'invocations': ['a' * 32, 'b' * 32]}
+    return {**record, 'state': 'starting', 'binding': binding, 'identity': [802, 803]}
+
+
+class JournalTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name) / 'executor-sessions'
+        # Exercise real writes and replacement without assigning root ownership
+        # on a developer's workstation. Permissions are exercised separately.
+        self.enterContext(patch.object(sessions, 'private_directory'))
+        self.enterContext(patch.object(sessions, 'private_file', side_effect=lambda path, max_: (
+            os.open(path, os.O_RDONLY | os.O_NOFOLLOW))))
+        self.enterContext(patch.object(sessions, 'read_control_json',
+                                       side_effect=lambda path: json.loads(path.read_text())))
+        self.journal = sessions.Journal(self.base)
+
+    def test_reservation_atomically_survives_failed_transition(self):
+        self.journal.save(SID, reservation())
+        previous = self.journal.path.read_bytes()
+        self.assertEqual(self.journal.path.stat().st_mode & 0o777, 0o600)
+        with patch.object(sessions.os, 'replace', side_effect=OSError('interrupted before rename')):
+            with self.assertRaises(OSError):
+                self.journal.save(SID, starting())
+        self.assertEqual(self.journal.path.read_bytes(), previous)
+        self.assertEqual(sessions.Journal(self.base).records[SID]['state'], 'reserved')
+        self.assertEqual(list(self.base.iterdir()), [self.journal.path])
+
+    def test_corrupt_unknown_and_duplicate_journals_are_not_replaced(self):
+        self.base.mkdir()
+        path = self.journal.path
+        for bad in ('{garbled', '{"schema":2,"records":{}}',
+                    json.dumps({'schema': 1, 'records': {
+                        SID: reservation(), NONCE: reservation(session=NONCE)}})):
+            path.write_text(bad)
+            with self.assertRaisesRegex(sessions.SessionError, 'administrator recovery'):
+                sessions.Journal(self.base)
+            self.assertEqual(path.read_text(), bad)
+        path.unlink()
+        with self.assertRaises(sessions.SessionError):
+            sessions.Journal(self.base)
+
+    def test_schema_checks_launch_evidence_and_foreign_ids(self):
+        for changes in ({'invocation': INVOCATION}, {'identity': [False, 123]},
+                        {'state': 'starting'}, {'state': 'failed', 'reason': 'invented'},
+                        {'request': {**reservation()['request'], 'project_id': '../other'}},
+                        {'request': {**reservation()['request'], 'session_id': PROJECT}}):
+            with self.subTest(changes=changes), self.assertRaises((ValueError, sessions.SessionError)):
+                sessions.validate_record(SID, {**reservation(), **changes})
+        sessions.validate_record(SID, starting())
+        for field, value in (('path', '/home/developer/real-project'), ('source', [[1], [2], [3]]),
+                             ('boot', 'other'), ('executor', ['foreign', 802, 803])):
+            record = starting()
+            record['binding'][field] = value
+            with self.subTest(field=field), self.assertRaises(sessions.SessionError):
+                sessions.validate_record(SID, record)
+
+    def test_duplicate_generation_returns_same_receipt_without_launch(self):
+        record = {**reservation(), 'state': 'finished', 'reason': 'stopped'}
+        self.journal.save(SID, record)
+        reloaded = sessions.Journal(self.base)
+        with patch.object(sessions, 'current_registration') as register:
+            self.assertEqual(sessions.start(reloaded, PROJECT, GENERATION, 'admin-proof'),
+                             sessions.result(record))
+            with self.assertRaisesRegex(sessions.SessionError, 'another request'):
+                sessions.start(reloaded, 'a' * 32, GENERATION, 'admin-proof')
+            register.assert_not_called()
+
+
+class LifecycleTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.record = starting()
+        self.session = sessions.DurableSession(self.base, SID, self.record)
+        self.journal = Mock(base=self.base, records={SID: self.record})
+        self.journal.save.side_effect = lambda sid, value: value
+
+    def unit(self, **changes):
+        s = self.session
+        fields = {
+            'Id': s.unit, 'LoadState': 'loaded', 'ActiveState': 'active',
+            'Transient': 'yes', 'User': '', 'Description': s.description, 'DropInPaths': '',
+            'ExecStart': '{ path=/usr/bin/python3 ; argv[]=' + ' '.join(s.launch_command())
+                         + ' ; ignore_errors=no ; start_time=[...] ; stop_time=[n/a] ; pid=100 ; code=(null) ; status=0/0 }',
+            'FragmentPath': '/run/systemd/transient/' + s.unit,
+            'ControlGroup': s.cgroup, 'InvocationID': INVOCATION, 'RuntimeDirectory': s.runtime_directory,
+            'KillMode': 'control-group', 'Restart': 'no', 'NoNewPrivileges': 'yes', 'PrivateMounts': 'yes',
+        }
+        return SimpleNamespace(returncode=0, stdout='\n'.join(
+            key + '=' + value for key, value in {**fields, **changes}.items()))
+
+    def test_ownership_requires_command_namespace_and_invocation(self):
+        self.session.entry = {**self.record, 'invocation': INVOCATION}
+        with patch.object(sessions, 'run', return_value=self.unit()):
+            self.assertEqual(self.session.observe(), ('active', INVOCATION))
+        for change in ({'ExecStart': '{ path=/bin/sleep ; argv[]=/bin/sleep 10 }'},
+                       {'ControlGroup': '/unrelated'}, {'InvocationID': 'f' * 32},
+                       {'DropInPaths': '/unrelated'}, {'RuntimeDirectory': 'other'},
+                       {'PrivateMounts': 'no'}, {'KillMode': 'process'}):
+            with self.subTest(change=change), patch.object(sessions, 'run',
+                                                          return_value=self.unit(**change)):
+                with self.assertRaisesRegex(sessions.SessionError, 'Foreign or ambiguous'):
+                    self.session.observe()
+
+    def test_acceptance_is_not_ready_until_verified_proof(self):
+        self.session.entry = {**self.record, 'invocation': INVOCATION}
+        with patch.object(self.session, 'observe', return_value=('active', INVOCATION)), \
+             patch.object(sessions, 'verified_binding'), \
+             patch.object(self.session, 'proof', side_effect=[None, 'ready']):
+            self.assertEqual(sessions.refresh(self.journal, self.session)['state'], 'starting')
+            self.journal.save.assert_not_called()
+            self.assertEqual(sessions.refresh(self.journal, self.session)['state'], 'running')
+
+    def test_foreign_unit_is_never_stopped(self):
+        with patch.object(sessions, 'run', return_value=self.unit(ControlGroup='/unrelated')) as run:
+            outcome = sessions.stop(self.journal, self.session, 'revoked')
+        self.assertEqual(outcome['state'], 'recovery_required')
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args.args[0][1], 'show')
+
+    def test_partial_reservation_and_reset_run_are_cleaned_without_replay(self):
+        self.journal.records[SID] = reservation()
+        with patch.object(sessions, 'Journal', return_value=self.journal), \
+             patch.object(sessions.DurableSession, 'observe', return_value=('absent', None)), \
+             patch.object(sessions, 'confirm_cleanup'), \
+             patch.object(sessions, 'exists', return_value=False), patch.object(sessions, 'run') as run:
+            sessions.reconcile(restart=True)
+        run.assert_not_called()
+        terminal = self.journal.save.call_args.args[1]
+        self.assertEqual((terminal['state'], terminal['reason']), ('failed', 'controller-restarted'))
+
+    def test_allocated_identity_is_retained_after_cleanup(self):
+        self.session.record.mkdir()
+        identity_file = self.session.record / 'identity-s.json'
+        identity_file.touch()
+        with patch.object(self.session, 'observe', return_value=('absent', None)), \
+             patch.object(self.session, 'identity', return_value=[802, 803]), \
+             patch.object(sessions, 'confirm_cleanup'), \
+             patch.object(sessions, 'credentials_in_use', return_value=False):
+            receipt = sessions.stop(self.journal, self.session)
+        self.assertEqual(receipt['state'], 'finished')
+        retained = self.journal.save.call_args.args[1]
+        self.assertEqual(retained['identity'], [802, 803])
+        self.assertIsNone(retained['binding'])
+        self.assertTrue(identity_file.exists())
+
+    def test_timeout_and_identity_drift_block_cutover(self):
+        self.session.record.mkdir()
+        (self.session.record / 'identity-s.json').touch()
+        with patch.object(self.session, 'observe', return_value=('active', INVOCATION)), \
+             patch.object(sessions, 'run', side_effect=subprocess.TimeoutExpired('systemctl', 8)):
+            self.assertEqual(sessions.stop(self.journal, self.session)['state'], 'recovery_required')
+        with patch.object(self.session, 'observe', return_value=('absent', None)), \
+             patch.object(sessions, 'confirm_cleanup'), \
+             patch.object(self.session, 'identity', side_effect=RuntimeError('NSS identity changed')):
+            self.assertEqual(sessions.stop(self.journal, self.session)['state'], 'recovery_required')
+
+    def test_update_refuses_live_journal_without_running_systemctl(self):
+        with patch.object(sessions, 'Journal', return_value=self.journal), \
+             patch.object(sessions, 'run') as run:
+            with self.assertRaisesRegex(sessions.SessionError, 'before swapping code'):
+                sessions.assert_idle()
+        run.assert_not_called()
+
+
+if __name__ == '__main__':
+    unittest.main()

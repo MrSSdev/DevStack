@@ -21,6 +21,7 @@ PROJECT_ID = re.compile(r'[0-9a-f]{32}\Z')
 BASE = re.compile(r'devstack-runtime-probe-[a-zA-Z0-9_]{8}\Z')
 EXECUTOR_FIXTURE = re.compile(r'devstack-executor-probe-[a-zA-Z0-9_]{8}\Z')
 EXECUTOR_SLOTS = {'d': 'developer-', 'e': 'session-'}
+SESSION_STATE = Path('/var/lib/devstack/executor-sessions')
 USER = re.compile(r'dsrt-([ab])-[a-f0-9]{24}\Z')
 HOME = '/nonexistent'
 SHELL = '/usr/sbin/nologin'
@@ -32,7 +33,7 @@ class IdentityError(RuntimeError):
 
 
 def account_name(slot, project_id):
-    if slot not in ('a', 'b', 'p', 'd', 'e') or not isinstance(project_id, str) or not PROJECT_ID.fullmatch(project_id):
+    if slot not in ('a', 'b', 'p', 'd', 'e', 's') or not isinstance(project_id, str) or not PROJECT_ID.fullmatch(project_id):
         raise IdentityError('Invalid registration identity')
     # 31 bytes, within Linux's login-name limit. The record and account
     # comment retain the full ID. Never adopt a truncated-name collision.
@@ -40,6 +41,8 @@ def account_name(slot, project_id):
 
 
 def comment(project_id, slot='a'):
+    if slot == 's':
+        return 'DevStack registered proof session ' + project_id
     if slot in EXECUTOR_SLOTS:
         return 'DevStack executor fixture ' + EXECUTOR_SLOTS[slot] + project_id
     return ('DevStack pilot ' if slot == 'p' else 'DevStack fixture ') + project_id
@@ -71,6 +74,10 @@ def record_path(base, slot):
                 or not base.name.startswith('pilot-')
                 or not PROJECT_ID.fullmatch(base.name[6:])):
             raise IdentityError('Expected protected registered pilot journal')
+    elif slot == 's':
+        if (os.geteuid() != 0 or base.parent != SESSION_STATE
+                or not re.fullmatch(r'session-[0-9a-f]{32}', base.name)):
+            raise IdentityError('Expected protected registered session journal')
     elif slot in EXECUTOR_SLOTS:
         prefix = EXECUTOR_SLOTS[slot]
         if (os.geteuid() != 0 or base.parent.parent != Path('/var/lib')
@@ -103,11 +110,23 @@ def read_record(base, slot):
         record = validate_record(json.loads(raw), slot)
         if slot == 'p' and base.name != 'pilot-' + record['project_id']:
             raise IdentityError('Pilot journal registration mismatch')
+        if slot == 's' and base.name != 'session-' + record['project_id']:
+            raise IdentityError('Registered session identity mismatch')
         if slot in EXECUTOR_SLOTS and base.name != EXECUTOR_SLOTS[slot] + record['project_id']:
             raise IdentityError('Executor fixture journal identity mismatch')
         return record
     except (ValueError, RecursionError):
         raise IdentityError('Unreadable identity record') from None
+
+
+def slot_has_alias(record, group):
+    if record['slot'] != 's':
+        return False
+    name, uid, gid = (record[k] for k in ('account', 'uid', 'gid'))
+    return (bool(group.gr_mem)
+            or any(user.pw_name != name and (user.pw_uid == uid or user.pw_gid == gid)
+                   for user in pwd.getpwall())
+            or any(entry.gr_name != name and entry.gr_gid == gid for entry in grp.getgrall()))
 
 
 def verify_account(record, *, password_lock=False):
@@ -122,7 +141,8 @@ def verify_account(record, *, password_lock=False):
                 or account.pw_gecos != comment(record['project_id'], record['slot'])
                 or pwd.getpwuid(uid).pw_name != name
                 or group.gr_gid != gid or grp.getgrgid(gid).gr_name != name
-                or set(os.getgrouplist(name, gid)) != {gid}):
+                or set(os.getgrouplist(name, gid)) != {gid}
+                or slot_has_alias(record, group)):
             raise IdentityError('Runtime account or group changed')
     except KeyError:
         raise IdentityError('Bound runtime account or group missing') from None
@@ -206,6 +226,21 @@ def provision_executor_fixture(base, slot, identifier):
     return _provision(base, slot, identifier)
 
 
+def provision_registered_session(base, session_id):
+    if base.name != 'session-' + session_id:
+        raise IdentityError('Expected a matching registered session')
+    for phase in ('useradd-pre.d', 'useradd-post.d'):
+        directory = Path('/etc/shadow-maint') / phase
+        if os.path.lexists(directory):
+            for path in (*reversed(directory.parents), directory):
+                info = path.lstat()
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid or info.st_mode & 0o022:
+                    raise IdentityError('Unprotected account-management directory')
+            if any(directory.iterdir()):
+                raise IdentityError('Custom account-creation hooks require administrator review')
+    return _provision(base, 's', session_id)
+
+
 def _provision(base, slot, project_id):
     path = record_path(base, slot)
     name = account_name(slot, project_id)
@@ -218,7 +253,7 @@ def _provision(base, slot, project_id):
                  | os.O_CLOEXEC, 0o600)
     write_record(fd, pending)
     sync_directory(base)
-    fixture_options = ['--no-log-init'] if slot in EXECUTOR_SLOTS else []
+    fixture_options = ['--no-log-init'] if slot in (*EXECUTOR_SLOTS, 's') else []
     result = subprocess.run(['/usr/sbin/useradd', '--system', '--user-group', *fixture_options,
                              '--no-create-home', '--home-dir', HOME,
                              '--shell', SHELL, '--comment', comment(project_id, slot),
