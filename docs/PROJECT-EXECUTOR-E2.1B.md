@@ -100,9 +100,10 @@ isolated project and an empty project for the neighbour. The real
 systemd launch checks the executor UID/GID, IDMAP and view flags, Git
 absence, the absence of host paths, and the exact view. The developer
 atomically replaces the marker while it is mounted. The proof retains
-its approved contents and the old binding rejects subsequent use. Other
-checks exercise checkout replacement, a real nested mount, selected
-links, a FIFO and the old ID after managed delete/re-create. The existing
+its approved contents and a second systemd launch refuses the stale
+binding. Other checks exercise checkout replacement, a real nested
+mount, selected links, a FIFO, an unexpected ACL, unknown marker bytes
+and the old ID after managed delete/re-create. The existing
 Laravel, HTTPS, Mailpit, SQLite, browser and update/rollback regression
 checks remain part of the workflow.
 

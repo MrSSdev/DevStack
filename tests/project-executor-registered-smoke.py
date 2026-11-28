@@ -207,12 +207,34 @@ source = Path(sys.argv[1]) / 'source.txt'
 source.unlink()
 source.with_name('saved.txt').rename(source)
 """, path.name)
-    print('PASS: real nested mount, selected symlink, hardlink and special file refused', flush=True)
+    owner = dict(zip(('uid', 'gid'), registration.developer))
+    as_developer(owner, '/usr/bin/setfacl', '-m', 'u:www-data:r--', '--', MARKER, cwd=path)
+    try:
+        with registry_lock():
+            expect_summary(lambda: inspect_source(registration, generation),
+                           'Unsupported registered proof permissions')
+    finally:
+        as_developer(owner, '/usr/bin/setfacl', '-b', '--', MARKER, cwd=path)
+    print('PASS: real nested mount, selected links, special file and ACL refused', flush=True)
 
 
 def inspect_source(registration, generation):
     with source_descriptors(registration, generation):
         pass
+
+
+def check_stale_launch(session):
+    output = session.record / 'output'
+    output.unlink()
+    try:
+        result = subprocess.run(session.service_argv(), env=ENV, capture_output=True,
+                                timeout=50, check=False, text=True)
+        proof = output.read_text() if output.exists() else ''
+        assert result.returncode and 'Registered proof binding changed' in proof, (result.stderr, proof)
+        assert 'ready ' not in proof
+    finally:
+        assert_clean(session)
+    print('PASS: systemd refused a stale source before launching Bubblewrap', flush=True)
 
 
 def accept(project_id, generation, *, hosted):
@@ -230,8 +252,7 @@ def accept(project_id, generation, *, hosted):
         assert (marker.stat().st_uid, marker.stat().st_gid) == registration.developer
         check_session(session, identity, registration, generation, hosted=hosted)
         if hosted:
-            with registry_lock():
-                expect_summary(lambda: verified_binding(session), 'Registered proof binding changed')
+            check_stale_launch(session)
             check_bound_source(session, registration, generation)
             check_unsafe_source(registration, generation)
             edit_as_developer(registration, '''

@@ -179,7 +179,7 @@ def match_as_developer(fd, owner, expected):
             os.setgroups([])
             os.setresgid(owner[1], owner[1], owner[1])
             os.setresuid(owner[0], owner[0], owner[0])
-            with open(descriptor_path(fd), 'rb') as stream:
+            with open(descriptor_path(fd), 'rb', buffering=0) as stream:
                 matches = stream.read(len(expected) + 1) == expected
             os._exit(0 if matches else 1)
         except BaseException:
@@ -197,13 +197,16 @@ def source_descriptors(registration, generation):
         with directory_chain(root, SOURCE_HOME.parts[1:]) as home:
             expected_mount = mount_id(home)
             with directory_chain(home, project.relative_to(SOURCE_HOME).parts, expected_mount) as checkout:
-                check_source_node(checkout, owner, expected_mount, directory=True, marker=False)
+                device = check_source_node(checkout, owner, expected_mount,
+                                           directory=True, marker=False).st_dev
                 reject_nested_mounts(project)
                 with directory_chain(checkout, (marker_directory(generation),), expected_mount) as parent:
-                    check_source_node(parent, owner, expected_mount, directory=True)
+                    parent_info = check_source_node(parent, owner, expected_mount, directory=True)
                     marker = os.open(MARKER, PATH_FLAGS, dir_fd=parent)
                     try:
-                        check_source_node(marker, owner, expected_mount, directory=False)
+                        marker_info = check_source_node(marker, owner, expected_mount, directory=False)
+                        if parent_info.st_dev != device or marker_info.st_dev != device:
+                            raise ValueError('Unexpected registered source device')
                         yield checkout, parent, marker
                     finally:
                         os.close(marker)
@@ -269,7 +272,7 @@ def launch_registered(session):
         source.mkdir(mode=0o700)
         marker = source / MARKER
         marker.write_bytes(approved)
-        os.chmod(marker, 0o400)
+        os.chmod(marker, 0o600)
         os.chown(marker, *mapping.developer)
         os.chown(source, *mapping.developer)
         # Protect the backing view even from the developer, who owns its files.
