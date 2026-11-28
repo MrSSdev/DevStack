@@ -63,6 +63,7 @@ from project_runtime_identity import (SESSION_STATE, account_name, exists, provi
 
 MAX_RESERVATIONS = 64
 MAX_LIVE = 4
+RUNTIME_SECONDS = 35
 MAX_JOURNAL = 128 * 1024
 UNIT_PREFIX = 'devstack-executor-session-'
 FIXTURE = re.compile(r'executor-accept-[a-z0-9][a-z0-9-]{0,23}\Z')
@@ -71,7 +72,9 @@ STATES = {'reserved', 'starting', 'running', 'stopping', 'finished', 'failed', '
 TERMINAL = {'finished', 'failed'}
 REASONS = {'proof-passed', 'proof-incomplete', 'stopped', 'revoked', 'controller-restarted',
            'binding-changed', 'readiness-lost', 'start-failed', 'cleanup-unconfirmed',
-           'unit-unconfirmed', 'identity-unconfirmed', 'output-unconfirmed'}
+           'unit-unconfirmed', 'identity-unconfirmed', 'output-unconfirmed',
+           'unit-still-active', 'runtime-still-present', 'cgroup-still-populated',
+           'mounts-still-visible', 'credentials-still-in-use'}
 RUNTIME = Path('/run')
 CGROUP = Path('/sys/fs/cgroup')
 MAINTENANCE_LOCK = SESSION_STATE.with_name('executor-update.lock')
@@ -79,6 +82,10 @@ ERRORS = (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessErro
 
 
 class SessionError(RuntimeError):
+    pass
+
+
+class CleanupPending(SessionError):
     pass
 
 
@@ -265,7 +272,7 @@ class DurableSession(RegisteredSession):
         return run([SYSTEMD_RUN, '--quiet', '--collect', '--service-type=exec',
                     '--unit=' + self.unit, '--description=' + self.description,
                     '--slice=system.slice', *EXECUTOR_PROPERTIES,
-                    '--property=RuntimeMaxSec=35s', '--property=TimeoutStartSec=10s',
+                    f'--property=RuntimeMaxSec={RUNTIME_SECONDS}s', '--property=TimeoutStartSec=10s',
                     '--property=MemoryMax=256M', '--property=CPUQuota=100%',
                     '--property=LimitFSIZE=64K', '--property=Restart=no',
                     '--property=RuntimeDirectory=' + self.runtime_directory,
@@ -353,20 +360,22 @@ def credentials_in_use(uid, gid):
 
 
 def confirm_cleanup(session):
-    if session.observe()[0] not in STOPPED or os.path.lexists(RUNTIME / session.runtime_directory):
-        raise SessionError('Executor runtime cleanup unconfirmed')
+    if session.observe()[0] not in STOPPED:
+        raise CleanupPending('unit-still-active')
+    if os.path.lexists(RUNTIME / session.runtime_directory):
+        raise CleanupPending('runtime-still-present')
     try:
         events = (CGROUP / session.cgroup.lstrip('/') / 'cgroup.events').read_text().splitlines()
     except FileNotFoundError:
         events = ['populated 0']
     if 'populated 0' not in events:
-        raise SessionError('Executor cgroup still populated')
+        raise CleanupPending('cgroup-still-populated')
     expected_mount = str(RUNTIME / session.runtime_directory)
     with Path('/proc/self/mountinfo').open() as stream:
         for line in stream:
             mountpoint = line.split()[4]
             if mountpoint == expected_mount or mountpoint.startswith(expected_mount + '/'):
-                raise SessionError('Executor mounts still visible')
+                raise CleanupPending('mounts-still-visible')
 
 
 def result(record):
@@ -382,7 +391,7 @@ def wait_for_cleanup(session, identity):
         try:
             confirm_cleanup(session)
             if identity is not None and credentials_in_use(*identity):
-                raise SessionError('Executor numeric credentials still in use')
+                raise CleanupPending('credentials-still-in-use')
             return
         except (SessionError, FileNotFoundError):
             if time.monotonic() >= deadline:
@@ -420,9 +429,11 @@ def stop(journal, session, reason='stopped'):
                                         'identity': identity, 'reason': reason,
                                         'state': 'finished' if reason in {
                                             'proof-passed', 'stopped', 'revoked'} else 'failed'}))
+    except CleanupPending as exc:
+        uncertain = exc.args[0]
     except ERRORS:
-        return result(journal.save(sid, {**entry, 'state': 'recovery_required',
-                                        'reason': uncertain}))
+        pass
+    return result(journal.save(sid, {**entry, 'state': 'recovery_required', 'reason': uncertain}))
 
 
 def refresh(journal, session):
