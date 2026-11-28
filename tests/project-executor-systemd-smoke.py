@@ -226,8 +226,7 @@ def cgroup_children(session):
 
 def assert_clean(session, processes=None):
     if unit_state(session) != 'absent':
-        args = [PYTHON, '-I', str(session.base / 'launcher/project_executor.py'),
-                str(session.base), session.session_id]
+        args = session.launch_command()
         expected_command = '{ path=' + PYTHON + ' ; argv[]=' + ' '.join(args) + ' ; '
         result = run([SYSTEMCTL, 'show', '--value', '-p', 'ExecStart', '--', session.unit])
         if unit_state(session) != 'absent' and (

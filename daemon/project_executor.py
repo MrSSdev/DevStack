@@ -20,13 +20,14 @@ MODULES = (
 )
 
 
-def check_installation(base):
+def check_installation(base, extra_modules=()):
     if (os.geteuid() != 0 or not sys.flags.isolated or base.parent != Path('/var/lib')
             or not re.fullmatch(r'devstack-executor-probe-[a-zA-Z0-9_]{8}', base.name)
             or Path(__file__).absolute() != base / 'launcher/project_executor.py'):
         raise ValueError('Expected protected disposable executor installation')
     launcher = base / 'launcher'
-    for path in (*reversed(launcher.parents), launcher, *(launcher / n for n in MODULES)):
+    for path in (*reversed(launcher.parents), launcher,
+                 *(launcher / n for n in (*MODULES, *extra_modules))):
         info = path.lstat()
         kind = stat.S_ISREG if path.parent == launcher else stat.S_ISDIR
         if not kind(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
@@ -34,10 +35,11 @@ def check_installation(base):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 3:
+    registered_proof = sys.argv[3:] == ['--registered-proof']
+    if len(sys.argv) != 3 and not registered_proof:
         raise SystemExit('Expected a disposable fixture and session ID')
     fixture = Path(sys.argv[1])
-    check_installation(fixture)
+    check_installation(fixture, ('project_registered_executor.py',) if registered_proof else ())
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(fixture / 'launcher'))
 
@@ -124,6 +126,10 @@ class Session:
         # when a registration identity is present.
         return self.session_id
 
+    def launch_command(self):
+        return ['/usr/bin/python3', '-I', str(self.base / 'launcher/project_executor.py'),
+                str(self.base), self.session_id]
+
     def request(self):
         value = read_control_json(self.record / 'launch.json')
         if (set(value) != {'schema', 'session_id', 'project_id', 'agent_id', 'profile', 'argv'}
@@ -155,8 +161,7 @@ class Session:
                 '--property=RuntimeDirectory=' + self.runtime_directory,
                 '--property=RuntimeDirectoryMode=0711',
                 '--property=StandardOutput=file:' + str(self.record / 'output'),
-                '/usr/bin/python3', '-I',
-                str(self.base / 'launcher/project_executor.py'), str(self.base), self.session_id]
+                *self.launch_command()]
 
     def stop(self):
         # Load the protected session identity even after project removal.
@@ -243,7 +248,7 @@ def socket_filter():
 
 
 def sandbox_argv(view_fd, git_fd, proof_fd, filter_fd, request):
-    bind = '--ro-bind-fd' if request['profile'] == 'read' else '--bind-fd'
+    bind = '--bind-fd' if request['profile'] == 'write-cli' else '--ro-bind-fd'
     args = ['/usr/bin/bwrap', '--unshare-user', '--unshare-pid', '--unshare-net',
             '--unshare-ipc', '--unshare-uts', '--disable-userns', '--cap-drop', 'ALL',
             '--die-with-parent', '--new-session', '--clearenv']
@@ -265,23 +270,27 @@ def sandbox_argv(view_fd, git_fd, proof_fd, filter_fd, request):
              '--size', str(64 * 1024 * 1024), '--tmpfs', '/tmp',
              '--perms', '0700', '--dir', '/tmp/home',
              '--perms', '0700', '--dir', '/tmp/cache',
-             bind, str(view_fd), WORKSPACE,
-             '--ro-bind-fd', str(git_fd), '/run/git',
-             '--ro-bind-data', str(proof_fd), '/run/devstack-proof.py',
-             '--remount-ro', '/', '--chdir', WORKSPACE, '--seccomp', str(filter_fd)]
-    for key, value in {
+             bind, str(view_fd), WORKSPACE]
+    if git_fd is not None:
+        args += ['--ro-bind-fd', str(git_fd), '/run/git']
+    if proof_fd is not None:
+        args += ['--ro-bind-data', str(proof_fd), '/run/devstack-proof.py']
+    args += ['--remount-ro', '/', '--chdir', WORKSPACE, '--seccomp', str(filter_fd)]
+    env = {
         'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'TZ': 'Etc/UTC', 'HOME': '/tmp/home',
         'TMPDIR': '/tmp', 'XDG_CACHE_HOME': '/tmp/cache', 'XDG_CONFIG_HOME': '/tmp/home/.config',
-        'GIT_DIR': '/run/git', 'GIT_WORK_TREE': WORKSPACE, 'GIT_CONFIG_NOSYSTEM': '1',
+        'GIT_CONFIG_NOSYSTEM': '1',
         'GIT_CONFIG_GLOBAL': '/dev/null', 'GIT_OPTIONAL_LOCKS': '0',
-        'GIT_CONFIG_COUNT': '2',
-        'GIT_CONFIG_KEY_0': 'safe.directory', 'GIT_CONFIG_VALUE_0': WORKSPACE,
-        'GIT_CONFIG_KEY_1': 'safe.directory', 'GIT_CONFIG_VALUE_1': '/run/git',
         'GIT_TERMINAL_PROMPT': '0', 'COMPOSER_HOME': '/tmp/cache/composer',
         'COMPOSER_DISABLE_NETWORK': '1', 'npm_config_cache': '/tmp/cache/npm',
         'npm_config_offline': 'true', 'npm_config_update_notifier': 'false',
         'PHP_INI_SCAN_DIR': '/etc/php/devstack-cli',
-    }.items():
+    }
+    if git_fd is not None:
+        env.update(GIT_DIR='/run/git', GIT_WORK_TREE=WORKSPACE, GIT_CONFIG_COUNT='2',
+                   GIT_CONFIG_KEY_0='safe.directory', GIT_CONFIG_VALUE_0=WORKSPACE,
+                   GIT_CONFIG_KEY_1='safe.directory', GIT_CONFIG_VALUE_1='/run/git')
+    for key, value in env.items():
         args += ['--setenv', key, value]
     return [*args, '--', '/usr/bin/python3', '-I', '-S', '-c', EXEC_PAYLOAD, *request['argv']]
 
@@ -316,18 +325,23 @@ def close_inherited_fds():
         raise ValueError('Unexpected executor standard descriptors')
 
 
-def launch(session):
-    close_inherited_fds()
-    require_backend()
-    request = session.request()
-    project_id = request['project_id']
-    reference, mapping = validated_project(session, project_id)
+def private_work_directory(session):
     work = Path('/run') / session.runtime_directory
     protected_parents(work)
     protected_control(work, directory=True)
     if stat.S_IMODE(work.stat().st_mode) != 0o711 or any(work.iterdir()):
         raise ValueError('Expected empty systemd executor directory')
     make_mounts_private()
+    return work
+
+
+def launch(session):
+    close_inherited_fds()
+    require_backend()
+    request = session.request()
+    project_id = request['project_id']
+    reference, mapping = validated_project(session, project_id)
+    work = private_work_directory(session)
     source = session.base / ('project-' + project_id)
     git = session.base / ('git-' + project_id)
     proof = session.base / 'launcher/devstack-proof.py'
@@ -355,7 +369,14 @@ def launch(session):
 
 if __name__ == '__main__':
     try:
-        launch(Session(fixture, sys.argv[2]))
+        if registered_proof:
+            # Share the already verified launcher module with the admin proof.
+            sys.modules['project_executor'] = sys.modules[__name__]
+            from project_registered_executor import RegisteredSession, launch_registered
+
+            launch_registered(RegisteredSession(fixture, sys.argv[2]))
+        else:
+            launch(Session(fixture, sys.argv[2]))
     except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         print('Disposable executor refused: ' + str(exc)[:240], file=sys.stderr)
         raise SystemExit(2)
