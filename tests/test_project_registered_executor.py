@@ -1,0 +1,193 @@
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
+import project_pilot as pilot
+import project_registered_executor as executor
+
+KEY = '1' * 32
+SESSION = '2' * 32
+GENERATION = '3' * 32
+REQUEST = {
+    'schema': 1, 'project_id': KEY, 'session_id': SESSION, 'generation': GENERATION,
+    'agent_id': 'admin-proof', 'profile': executor.PROFILE,
+}
+
+
+class RegistrationTests(unittest.TestCase):
+    def setUp(self):
+        self.cfg = {'dev_user': 'ubuntu', 'projects_dir': '/home/ubuntu/projects'}
+        self.record = {'project_id': KEY, 'isolation_id': KEY, 'path': '/home/ubuntu/projects/proof',
+                       'domain': 'proof.test', 'webroot': 'public', 'https': True, 'database': False,
+                       'engine': 'laravel', 'engine_status': 'ready', 'db_name': '', 'db_user': ''}
+        self.nss = SimpleNamespace(pw_name='ubuntu', pw_dir='/home/ubuntu', pw_uid=1500, pw_gid=1501)
+
+    def resolve(self, records, **runtime_changes):
+        pair = Mock(identity={'uid': 2000, 'gid': 2001}, units=('php', 'http'))
+        pair.status.return_value = runtime_changes.get('status', 'running')
+        link = SimpleNamespace(lstat=lambda: SimpleNamespace(st_uid=runtime_changes.get('uid', 0)))
+        core = Mock()
+        core.site_path.return_value = core.site_link_path.return_value = link
+        core.project_host_configs.return_value = ['ordinary', 'isolated', 'pool']
+        core.isolated_route_matches.return_value = runtime_changes.get('route', True)
+        with patch.object(pilot, 'read_control_json', side_effect=[self.cfg, records]), \
+             patch.object(pilot, 'protected_parents'), \
+             patch.object(pilot.pwd, 'getpwnam', return_value=self.nss), \
+             patch.object(executor, 'read_control_json', return_value=records), \
+             patch.object(executor, 'installed_core', return_value=core), \
+             patch.object(executor, 'protected_parents'), \
+             patch.object(executor, 'legacy_socket_exists', return_value=runtime_changes.get('legacy', False)), \
+             patch.object(executor, 'pair_for', return_value=pair), \
+             patch.object(executor, 'run', return_value=SimpleNamespace(returncode=0)), \
+             patch.object(executor, 'runtime_invocation', side_effect=['a' * 32, 'b' * 32]):
+            return executor.current_registration(KEY)
+
+    def test_current_registered_profile(self):
+        current = self.resolve({'proof': self.record})
+        self.assertEqual(current.path, Path(self.record['path']))
+        self.assertEqual(current.developer, (1500, 1501))
+        self.assertEqual(current.pilot, (2000, 2001))
+
+    def test_missing_legacy_recreated_invalid_and_duplicate(self):
+        for records in ({}, {'proof': {'path': self.record['path']}},
+                        {'proof': {**self.record, 'project_id': '4' * 32}},
+                        {'proof': {**self.record, 'project_id': 'invalid'}},
+                        {'proof': self.record, 'other': self.record}):
+            with self.subTest(records=records), self.assertRaisesRegex(ValueError, 'registration'):
+                self.resolve(records)
+
+    def test_unsupported_or_incomplete_hosting(self):
+        for changes in ({'path': '/tmp/proof'}, {'database': True}, {'https': False},
+                        {'webroot': 'other'}, {'isolation_id': '4' * 32}, {'engine': 'none'},
+                        {'engine_status': 'configuring'}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.resolve({'proof': {**self.record, **changes}})
+        ordinary = {k: v for k, v in self.record.items() if k != 'isolation_id'}
+        with self.assertRaisesRegex(ValueError, 'does not have isolated HTTPS'):
+            self.resolve({'proof': ordinary})
+        for changes in ({'legacy': True}, {'route': False}, {'uid': 1000},
+                        {'status': 'stopped'}, {'status': 'degraded'}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                self.resolve({'proof': self.record}, **changes)
+        self.nss.pw_uid = 0
+        with self.assertRaisesRegex(ValueError, 'developer account'):
+            self.resolve({'proof': self.record})
+
+    def test_request_rejects_unbound_profile_and_launcher_inputs(self):
+        session = executor.RegisteredSession(Path('/unused'), SESSION)
+        for changes in ({'schema': True}, {'project_id': '../sibling'}, {'session_id': KEY},
+                        {'agent_id': '../agent'}, {'profile': 'write-cli'}, {'generation': KEY + '/'},
+                        {'argv': ['/usr/bin/sh']}, {'path': '/home'}, {'uid': 0}, {'unit': 'nginx'}):
+            with self.subTest(changes=changes), patch.object(
+                    executor, 'read_control_json', return_value={**REQUEST, **changes}):
+                with self.assertRaises(ValueError):
+                    session.request()
+        with patch.object(executor, 'read_control_json', return_value=REQUEST):
+            self.assertEqual(session.request(), REQUEST)
+
+
+class SourceTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name).resolve()
+        self.root = home / 'ubuntu/projects/proof'
+        self.root.mkdir(parents=True)
+        self.parent = self.root / executor.marker_directory(GENERATION)
+        self.parent.mkdir(mode=0o700)
+        self.marker = self.parent / executor.MARKER
+        self.marker.write_bytes(executor.marker_bytes(GENERATION))
+        self.developer = (os.getuid(), os.getgid())
+        self.registration = executor.Registration(self.root, self.developer, (2100, 2101),
+                                                   ('proof.test', False), ('a' * 32, 'b' * 32))
+        self.enterContext(patch.object(executor, 'SOURCE_HOME', home))
+
+    def test_representative_layout_is_outside_the_projection(self):
+        for name in ('.agents/skills', 'public', 'node_modules/.bin', 'vendor/bin'):
+            directory = self.root / name
+            directory.mkdir(parents=True)
+            (directory / 'link').symlink_to('/outside')
+        (self.root / '.git').write_text('gitdir: /outside')
+        (self.root / '.env').write_text('SYNTHETIC_SECRET=not-for-the-proof')
+        os.mkfifo(self.root / 'unsupported')
+        with executor.source_descriptors(self.registration, GENERATION) as fds:
+            self.assertEqual(len(fds), 3)
+            self.assertTrue(os.path.samestat(os.fstat(fds[-1]), self.marker.stat()))
+
+    def test_selected_symlink_hardlink_special_file_owner_acl_and_mount(self):
+        backup = self.parent / 'backup'
+        self.marker.rename(backup)
+        for create in (lambda: self.marker.symlink_to(backup), lambda: os.link(backup, self.marker),
+                       lambda: os.mkfifo(self.marker)):
+            create()
+            with self.assertRaisesRegex(ValueError, 'Unsafe registered proof metadata'):
+                with executor.source_descriptors(self.registration, GENERATION):
+                    self.fail('Opened an unapproved source')
+            self.marker.unlink()
+        backup.rename(self.marker)
+        with patch.object(executor, 'has_xattr', return_value=True):
+            with self.assertRaisesRegex(ValueError, 'Unsupported registered proof permissions'):
+                with executor.source_descriptors(self.registration, GENERATION):
+                    self.fail('Accepted ACL')
+        with patch.object(executor, 'reject_nested_mounts', side_effect=ValueError('Nested project mount')):
+            with self.assertRaisesRegex(ValueError, 'Nested project mount'):
+                with executor.source_descriptors(self.registration, GENERATION):
+                    self.fail('Accepted nested mount')
+        with self.assertRaisesRegex(ValueError, 'Unsafe registered proof metadata'):
+            foreign = executor.Registration(self.root, (65534, 65534), self.registration.pilot,
+                                             self.registration.routing, self.registration.invocations)
+            with executor.source_descriptors(foreign, GENERATION):
+                self.fail('Accepted foreign owner')
+
+    def test_replaced_component_is_not_reopened_for_read(self):
+        with executor.source_descriptors(self.registration, GENERATION) as original:
+            reference = executor.source_reference(original)
+            self.parent.rename(self.parent.with_suffix('.old'))
+            self.parent.mkdir(mode=0o700)
+            self.marker.write_bytes(executor.marker_bytes(GENERATION))
+            with executor.source_descriptors(self.registration, GENERATION) as replacement:
+                self.assertNotEqual(executor.source_reference(replacement), reference)
+                self.assertNotEqual(os.fstat(replacement[-1]).st_ino, os.fstat(original[-1]).st_ino)
+
+    def test_component_replacement_after_the_pinned_read_blocks_enrollment(self):
+        session = Mock(record=Path('/unused'))
+        session.request.return_value = REQUEST
+        account = {'account': 'session', 'uid': 2300, 'gid': 2301}
+
+        def replace_after_read(fd, owner, expected):
+            self.assertEqual(self.marker.read_bytes(), expected)
+            self.parent.rename(self.parent.with_suffix('.old'))
+            self.parent.mkdir(mode=0o700)
+            self.marker.write_bytes(expected)
+            self.assertNotEqual(os.fstat(fd).st_ino, self.marker.stat().st_ino)
+
+        with patch.object(executor, 'current_registration', return_value=self.registration), \
+             patch.object(executor, 'verify_binding', return_value=account), \
+             patch.object(executor, 'IdMapping', return_value=SimpleNamespace(runtime_uid=2300,
+                                                                              runtime_gid=2301)), \
+             patch.object(executor, 'match_as_developer', side_effect=replace_after_read):
+            with self.assertRaisesRegex(ValueError, 'source changed during verification'):
+                executor.verified_binding(session, enroll=True)
+
+    def test_binding_covers_restart_identity_source_generation_profile_and_session(self):
+        account = {'account': 'session', 'uid': 2300, 'gid': 2301}
+        original = executor.binding_for(REQUEST, self.registration, [[3, 4]], account)
+        for key in ('project_id', 'generation', 'session_id', 'agent_id', 'profile'):
+            self.assertNotEqual(original, executor.binding_for(
+                {**REQUEST, key: 'changed'}, self.registration, [[3, 4]], account))
+        self.assertNotEqual(original, executor.binding_for(REQUEST, self.registration, [[3, 5]], account))
+        self.assertNotEqual(original, executor.binding_for(REQUEST, self.registration, [[3, 4]],
+                                                          {**account, 'uid': 2400}))
+        with tempfile.NamedTemporaryFile() as other_boot:
+            with patch.object(executor, 'BOOT', Path(other_boot.name)):
+                self.assertNotEqual(original, executor.binding_for(
+                    REQUEST, self.registration, [[3, 4]], account))
+
+
+if __name__ == '__main__':
+    unittest.main()

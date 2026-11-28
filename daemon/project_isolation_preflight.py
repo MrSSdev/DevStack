@@ -106,17 +106,38 @@ def protected_parents(path):
 
 
 def read_control_json(path):
-    protected_parents(path)
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-    with os.fdopen(fd, 'rb') as stream:
-        s = os.fstat(stream.fileno())
-        if (not stat.S_ISREG(s.st_mode) or s.st_uid != 0 or s.st_mode & 0o022
-                or s.st_size > MAX_JSON):
-            raise ValueError('Invalid protected control file')
-        data = stream.read(MAX_JSON + 1)
+    if not path.is_absolute() or '..' in path.parts or not path.name:
+        raise ValueError('Invalid protected control path')
+    parent = os.open('/', DIR_FLAGS)
+    try:
+        for name in (*path.parts[1:-1], None):
+            info = os.fstat(parent)
+            if info.st_uid or info.st_mode & 0o022:
+                raise ValueError('Control directory is not root-protected')
+            if name is not None:
+                child = os.open(name, DIR_FLAGS, dir_fd=parent)
+                os.close(parent)
+                parent = child
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                     dir_fd=parent)
+        with os.fdopen(fd, 'rb') as stream:
+            s = os.fstat(fd)
+            if (not stat.S_ISREG(s.st_mode) or s.st_uid or s.st_mode & 0o022
+                    or s.st_nlink != 1 or s.st_size > MAX_JSON
+                    or mount_id(fd) != mount_id(parent)):
+                raise ValueError('Invalid protected control file')
+            data = stream.read(MAX_JSON + 1)
+    finally:
+        os.close(parent)
     if len(data) > MAX_JSON:
         raise ValueError('Oversized control file')
-    value = json.loads(data)
+    def unique_keys(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError('Duplicate protected control key')
+        return result
+
+    value = json.loads(data, object_pairs_hook=unique_keys)
     if not isinstance(value, dict):
         raise ValueError('Invalid protected control data')
     return value

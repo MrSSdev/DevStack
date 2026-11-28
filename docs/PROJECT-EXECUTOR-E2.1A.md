@@ -101,6 +101,9 @@ production registration/session control. The broker and grants, tool/CA
 integration, Playwright, Mail, native Qwen/Codex, and AI settings are later
 stages.
 
+The first registered-project increment has its own scope and acceptance.
+See [E2.1b.1](PROJECT-EXECUTOR-E2.1B.md) for the read-only source proof.
+
 ## CI and local ASUS acceptance
 
 The existing [authenticated Bubblewrap backport workflow](../.github/workflows/bubblewrap-backport.yml)

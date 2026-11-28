@@ -980,6 +980,17 @@ profiles. It does not enroll a real project or make the executor available
 to any agent. Native Windows permissions and the broker remain distinct
 future boundaries.
 
+## Registered executor source proof (E2.1b.1)
+
+The disposable administrator proof checks a current normal registration,
+active isolated HTTPS, and a protected binding between the project,
+source generation, profile and logical session. Its one-file read-only
+projection carries known test bytes through the existing FD-based IDMAP
+and Bubblewrap path. The developer's checkout, Git, secrets and runtime
+data remain outside this mount. See the threat model, compatibility checks
+and workstation acceptance in [the registered executor source proof](PROJECT-EXECUTOR-E2.1B.md).
+
+
 ## Instruction catalogue and managed agent sessions
 
 The [extension system](EXTENSIONS.md) supplies instruction sources, declared

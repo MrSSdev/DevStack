@@ -22,6 +22,7 @@ REGISTRY = '/var/lib/devstack/projects.json'
 PILOT = '/opt/devstack/daemon/project_pilot.py'
 SUBJECT = 'DevStack isolated smoke ' + secrets.token_hex(8)
 CA = '/usr/local/share/ca-certificates/devstack-activation.crt'
+REGISTERED_EXECUTOR = Path(__file__).with_name('project-executor-registered-smoke.py').resolve()
 
 RPC_CLIENT = '''
 import socket, sys
@@ -299,6 +300,14 @@ def delete(slug):
     rpc('delete_project', slug=slug, confirmation=slug, delete_database=False)
 
 
+def registered_executor(mode, project_id, generation):
+    result = run('sudo', 'env', 'GITHUB_ACTIONS=true', 'RUNNER_ENVIRONMENT=github-hosted',
+                 '/usr/bin/python3', '-I', str(REGISTERED_EXECUTOR), mode, project_id, generation,
+                 check=False, timeout=160)
+    print(result.stdout, end='', flush=True)
+    assert result.returncode == 0, result.stderr
+
+
 def wait_manager():
     until(lambda: read_status('/api/session', slug='devstack')[0] == 200)
     # The static dashboard may be available before the helper socket.
@@ -421,6 +430,18 @@ def main():
     assert 'izolowanego HTTPS' in rpc('update_config', success=False, slug=SLUG, rules='')
     assert 'izolowanego HTTPS' in rpc('update_full_config', success=False, slug=SLUG, full_config=ordinary_config)
 
+    generation = secrets.token_hex(16)
+    marker = PROJECT / ('devstack-executor-proof-' + generation)
+    marker.mkdir(mode=0o700)
+    (marker / 'source.txt').write_text(f'DevStack executor proof {generation}\n', encoding='ascii')
+    try:
+        registered_executor('--ci', key, generation)
+    finally:
+        (marker / 'source.txt').unlink()
+        marker.rmdir()
+    assert json.loads(http('/isolation-probe'))['uid'] == probe['uid']
+    assert json.loads(http(slug=SIBLING)) == {'uid': os.getuid(), 'smtp': True}
+
     browser_error = None
     try:
         browser_acceptance()
@@ -512,6 +533,7 @@ def main():
     assert (PROJECT / 'database/database.sqlite').is_file()
     create(SLUG)
     assert registry()[SLUG]['project_id'] != key and 'isolation_id' not in registry()[SLUG]
+    registered_executor('--ci-missing', key, generation)
     assert json.loads(wait_http('/isolation-probe'))['uid'] == os.getuid()
     print('PASS: fail-closed failure, identity/drift recovery, real update/rollback, deactivation and delete/recreate',
           flush=True)
