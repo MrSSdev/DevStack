@@ -227,8 +227,13 @@ def source_descriptors(registration, generation):
         os.close(root)
 
 
-def source_reference(fds):
-    return [list(fingerprint(os.fstat(fd))) for fd in fds]
+def source_reference(fds, *, live=False):
+    reference = [list(fingerprint(os.fstat(fd))) for fd in fds]
+    if live:
+        # The checkout itself was never mounted into the worker. Entries
+        # outside the selected generation can change its directory timestamps.
+        reference[0] = reference[0][:5]
+    return reference
 
 
 def binding_for(request, registration, source, account):
@@ -241,7 +246,7 @@ def binding_for(request, registration, source, account):
     }
 
 
-def verified_binding(session, *, enroll=False, identity_slot='e', expected_binding=None):
+def verified_binding(session, *, enroll=False, identity_slot='e', expected_binding=None, live=False):
     # The read and second canonical lookup happen while descriptors stay
     # open, so a rename cannot retarget either the read or the reference.
     request = session.request()
@@ -254,18 +259,24 @@ def verified_binding(session, *, enroll=False, identity_slot='e', expected_bindi
         raise ValueError('The session and hosting runtime must have separate credentials')
     expected = marker_bytes(generation)
     with source_descriptors(registration, generation) as fds:
-        reference = source_reference(fds)
+        reference = source_reference(fds, live=live)
         # Reject drift in enrollment before opening even the approved marker.
         binding = binding_for(request, registration, reference, account)
-        if not enroll and json.dumps(binding, sort_keys=True) != json.dumps(
-                expected_binding if expected_binding is not None else
-                read_control_json(session.record / 'binding.json'), sort_keys=True):
-            raise ValueError('Registered proof binding changed')
+        if not enroll:
+            previous = (expected_binding if expected_binding is not None else
+                        read_control_json(session.record / 'binding.json'))
+            if live:
+                root, *selected = previous['source']
+                previous = {**previous, 'source': [root[:5], *selected]}
+            if json.dumps(binding, sort_keys=True) != json.dumps(previous, sort_keys=True):
+                raise ValueError('Registered proof binding changed')
         if os.fstat(fds[-1]).st_size != len(expected):
             raise ValueError('Invalid registered proof marker size')
-        match_as_developer(fds[-1], registration.developer, expected)
+        if not live:
+            match_as_developer(fds[-1], registration.developer, expected)
         with source_descriptors(registration, generation) as current:
-            if (source_reference(current) != reference or source_reference(fds) != reference
+            if (source_reference(current, live=live) != reference
+                    or source_reference(fds, live=live) != reference
                     or tuple(map(mount_id, current)) != tuple(map(mount_id, fds))):
                 raise ValueError('Registered proof source changed during verification')
     return binding, mapping, expected

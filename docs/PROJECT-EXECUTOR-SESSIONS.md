@@ -76,10 +76,12 @@ revoked. Display preferences and instruction operations follow their
 existing contracts.
 
 Daemon startup reconciles unfinished proofs separately from PHP/HTTP
-recovery. It ends owned work and records the outcome; a WSL reboot, missing
+recovery. It ends owned work and records the outcome. A WSL reboot, missing
 unit, or changed runtime invocation never triggers a replay. A periodic
-bounded status check catches drift, including systemd changes made outside
-DevStack. Fresh administrator intent, a current registration, and a fresh
+status check revalidates the hosting, checkout identity and selected proof
+metadata. The detached worker keeps its verified bytes. Unrelated entries
+in the developer checkout can change during a proof. Fresh administrator
+intent, a current registration, and a fresh
 generation are required for any new proof. Inspect a failed receipt with
 the installed status command. An administrator may retry `stop ID` after
 resolving the documented reason in the protected state. A foreign unit stays

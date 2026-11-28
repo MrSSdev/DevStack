@@ -79,6 +79,13 @@ RUNTIME = Path('/run')
 CGROUP = Path('/sys/fs/cgroup')
 MAINTENANCE_LOCK = SESSION_STATE.with_name('executor-update.lock')
 ERRORS = (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError, RecursionError)
+LIVE_DIAGNOSTICS = frozenset({
+    'Registered proof binding changed', 'Registered proof source changed during verification',
+    'Unsafe registered proof metadata', 'Invalid registered proof marker size',
+    'Registered PHP/HTTP runtime is missing or degraded', 'Unknown isolated runtime invocation',
+    'Protected isolated route or legacy pool state is inconsistent', 'HTTPS ingress is unavailable',
+    'Cannot verify private endpoint: php', 'Cannot verify private endpoint: http',
+})
 
 
 class SessionError(RuntimeError):
@@ -337,7 +344,7 @@ class DurableSession(RegisteredSession):
         ready = f'ready {uid} {gid}'.encode('ascii')
         if proof == [ready, b'PASS: isolated registered read-only source']:
             return 'passed'
-        return 'ready' if proof == [ready] else None
+        return 'ready' if proof and proof[0] == ready else None
 
 
 def credentials_in_use(uid, gid):
@@ -460,7 +467,17 @@ def refresh(journal, session):
             passed = False
         return stop(journal, session, 'proof-passed' if passed else 'proof-incomplete')
     try:
-        verified_binding(session, identity_slot='s', expected_binding=entry['binding'])
+        verified_binding(session, identity_slot='s', expected_binding=entry['binding'], live=True)
+    except ERRORS:
+        # Reconcile read-only host evidence once more if a listener probe or
+        # metadata read overlapped a transition. A repeated discrepancy revokes.
+        try:
+            verified_binding(session, identity_slot='s', expected_binding=entry['binding'], live=True)
+        except ERRORS as exc:
+            diagnostic = str(exc) if str(exc) in LIVE_DIAGNOSTICS else type(exc).__name__
+            print(f'Executor {session.session_id} live binding refused ({diagnostic})', file=sys.stderr)
+            return stop(journal, session, 'binding-changed')
+    try:
         ready = (state == 'active' and invocation == entry['invocation']
                  and session.proof() in {'ready', 'passed'})
         if ready and entry['state'] == 'starting':
@@ -469,7 +486,7 @@ def refresh(journal, session):
             return stop(journal, session, 'readiness-lost')
         return result(entry)
     except ERRORS:
-        return stop(journal, session, 'binding-changed')
+        return stop(journal, session, 'readiness-lost')
 
 
 def lookup(journal, value):
