@@ -189,10 +189,13 @@ def legacy_snapshot(tree):
                 if (header[:4] != importlib.util.MAGIC_NUMBER or len(header) != 8
                         or struct.unpack('<I', header[4:])[0] not in (0, 1, 3)):
                     raise ValueError('Unrecognized CPython cache format')
-                stream.seek(0)
-                digest = hashlib.file_digest(stream, 'sha256').digest()
-                if cache_stamp(os.fstat(stream.fileno())) != cache_stamp(info):
+                # Bound the read even if the file grows. Keep the
+                # non-blocking open so a substituted FIFO cannot stall it.
+                remainder = stream.read(info.st_size - len(header) + 1)
+                if (len(header) + len(remainder) != info.st_size
+                        or cache_stamp(os.fstat(stream.fileno())) != cache_stamp(info)):
                     raise ValueError('Python cache changed while being checked')
+                digest = hashlib.sha256(header + remainder).digest()
             cache_entries.append((path.relative_to(tree).as_posix(), repr(cache_stamp(info)).encode() + digest))
         if cache_stamp(protected(directory, directory=True)) != before:
             raise ValueError('Python cache directory changed while being checked')

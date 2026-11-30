@@ -665,14 +665,15 @@ def populate_legacy_cache():
     assert cache.count(tree + '/daemon/__pycache__') == 10, cache
     assert cache.count(tree + '/framework-installers/__pycache__') == 1, cache
     verifier = PROJECTS / 'devstack-source/scripts/devstack-baseline.py'
-    assert 'recognized legacy Python cache' in run(
-        'sudo', '/usr/bin/python3', '-I', '-S', str(verifier), 'verify-installed').stdout
+    result = run('sudo', '/usr/bin/python3', '-I', '-S', str(verifier), 'verify-installed', check=False)
+    assert result.returncode == 0 and 'recognized legacy Python cache' in result.stdout, (result.stdout, result.stderr)
 
 
 def check_clean_installation():
     assert Path(SESSION_CLI).is_file()
-    run('sudo', '/usr/bin/python3', '-I', '-S', '/opt/devstack/scripts/devstack-baseline.py',
-        'check-clean', '/opt/devstack')
+    result = run('sudo', '/usr/bin/python3', '-I', '-S', '/opt/devstack/scripts/devstack-baseline.py',
+                 'check-clean', '/opt/devstack', check=False)
+    assert result.returncode == 0, (result.stdout, result.stderr)
 
 
 def update_and_rollback(*, legacy=False):
