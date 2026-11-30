@@ -278,7 +278,9 @@ def main(argv):
         case ['capture-update', identifier]:
             print(capture_update(INSTALLED, backup_path(identifier) / 'installed'))
         case ['validate-update-source']:
-            legacy_snapshot(INSTALLED)
+            snapshot = legacy_snapshot(INSTALLED)
+            if snapshot is not None:
+                print(f'Verified #{snapshot[0]} source and recognized legacy Python cache')
         case ['verify-update-source', token]:
             verify_update_source(INSTALLED, token)
         case ['check-clean', location]:

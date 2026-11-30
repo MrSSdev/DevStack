@@ -7,7 +7,7 @@ Wants=nginx.service php8.5-fpm.service
 Type=simple
 User=root
 Group=root
-ExecStart=/usr/bin/python3 /opt/devstack/daemon/devstackd.py
+ExecStart=/usr/bin/python3 -B -X pycache_prefix=/dev/null /opt/devstack/daemon/devstackd.py
 Restart=on-failure
 RestartSec=3s
 RuntimeDirectory=devstack

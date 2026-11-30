@@ -155,8 +155,9 @@ Dynamic imports have the same protection. The updater sets both options
 explicitly when invoking an older installed controller. `-B` by itself
 allows cache reads, and isolated mode `-I` ignores `PYTHON*` environment
 variables. The Linux widget bridge compiles the checked source directly.
-The existing systemd unit and developer tool settings keep their usual
-behavior.
+The systemd helper starts Python with `-B -X pycache_prefix=/dev/null`,
+including when it starts the original daemon after an aborted update.
+Developer tool settings keep their usual behavior.
 
 The updater recognizes legacy cache only beside the exact deployed #57
 or #58 code. The permitted cache directories are `daemon/__pycache__`,
@@ -173,12 +174,16 @@ loaded as code during deployment.
 With the exclusive start guard and registry lock, the updater captures a
 source-only backup and checks the live inventory again. It checks the same
 inventory just before the swap, after stopping the helper. It leaves the
-live tree untouched until the normal swap. A failed deployment restores
-the validated source-only predecessor. New seals cover the complete backup
-tree. Existing seals are checked against every entry, including previously
-sealed empty directories. The updater leaves those backups intact. A
-supported #57 rollback may produce legacy caches again, which go through
-the same checks during re-upgrade.
+live tree untouched until the normal swap. Before it stops the helper, the
+updater migrates the recognized systemd unit and verifies the effective
+start command. If the swap is refused after the stop, it restarts the
+helper from source in the original tree. If deployment fails after the
+swap, it restores the validated source-only predecessor. The cache-free
+unit stays in effect in both cases. The previous unit is stored in the
+protected backup. New and existing seals cover every entry in the backup
+tree, including previously sealed empty directories. A supported #57
+rollback may produce legacy caches again, which go through the same checks
+during re-upgrade.
 
 ### Local verification of the cache fix
 

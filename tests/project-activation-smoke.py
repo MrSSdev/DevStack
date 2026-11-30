@@ -7,6 +7,8 @@ import re
 import secrets
 import socket
 import subprocess
+import sys
+from tempfile import TemporaryDirectory
 import time
 import traceback
 from urllib.parse import quote, urlparse
@@ -19,12 +21,15 @@ SIBLING = 'isolation-sibling'
 BASE = f'https://{SLUG}.test'
 PROJECTS = Path.home() / 'projects'
 PROJECT = PROJECTS / SLUG
+DEV_SOURCE = PROJECTS / 'devstack-source'
 REGISTRY = '/var/lib/devstack/projects.json'
 PILOT = '/opt/devstack/daemon/project_pilot.py'
 SESSION_CLI = '/opt/devstack/daemon/project_executor_sessions.py'
 SESSION_ROOT = Path('/var/lib/devstack/executor-sessions')
 ROLLBACK_CLI = '/opt/devstack/scripts/apply-update.sh'
 BASELINE_BACKUPS = Path('/var/backups/devstack')
+HELPER_UNIT = '/etc/systemd/system/devstackd.service'
+CACHE_DIRS = ('/opt/devstack/daemon/__pycache__', '/opt/devstack/framework-installers/__pycache__')
 LEGACY_CACHE_MODULES = (
     'daemon/project_pilot.py', 'daemon/project_isolation_preflight.py', 'daemon/project_idmap.py',
     'daemon/project_mounts.py', 'daemon/project_access.py', 'daemon/project_data_views.py',
@@ -405,7 +410,7 @@ print(json.dumps(receipt))
     return receipt['session_id']
 
 
-def check_executor_sessions(baseline_id):
+def check_executor_sessions(baseline_id, session_source, old_services, earlier_seal):
     rejected = run('/usr/bin/python3', '-I', '-S', SESSION_CLI, 'status', 'a' * 32, check=False)
     assert rejected.returncode != 0 and 'isolated root interpreter' in rejected.stderr
     for op in ('executor_start', 'executor_stop', 'executor_status'):
@@ -528,6 +533,7 @@ def check_executor_sessions(baseline_id):
               'restart without replay, update refusal and delete/recreate race', flush=True)
         guarded_downgrade_and_reupgrade(baseline_id, keys[FIXTURE_B], generations[FIXTURE_B][3],
                                         generations[FIXTURE_B][1], reloaded)
+        check_cached_session_predecessor(session_source, old_services, earlier_seal, keys[FIXTURE_B])
     finally:
         for sid in session_ids:
             session_command('stop', sid, success=None)
@@ -659,15 +665,14 @@ def populate_legacy_cache():
     # installation with genuine CPython output from its deployed sources.
     assert not Path(SESSION_CLI).exists()
     tree = '/opt/devstack'
-    cache_dirs = (tree + '/daemon/__pycache__', tree + '/framework-installers/__pycache__')
     # The hosted runner's shell umask and default ACLs need not match WSL.
-    run('sudo', 'install', '-d', '-o', 'root', '-g', 'root', '-m', '0755', *cache_dirs)
+    run('sudo', 'install', '-d', '-o', 'root', '-g', 'root', '-m', '0755', *CACHE_DIRS)
     run('sudo', 'bash', '-c', 'umask 022; exec /usr/bin/python3 -I -S -m py_compile "$@"', 'py_compile',
         *(tree + '/' + name for name in LEGACY_CACHE_MODULES))
     cache = run('sudo', 'find', tree, '-name', '*.pyc', '-printf', '%h\n').stdout.splitlines()
-    assert cache.count(cache_dirs[0]) == 10, cache
-    assert cache.count(cache_dirs[1]) == 1, cache
-    verifier = PROJECTS / 'devstack-source/scripts/devstack-baseline.py'
+    assert cache.count(CACHE_DIRS[0]) == 10, cache
+    assert cache.count(CACHE_DIRS[1]) == 1, cache
+    verifier = DEV_SOURCE / 'scripts/devstack-baseline.py'
     result = run('sudo', '/usr/bin/python3', '-I', '-S', str(verifier), 'verify-installed', check=False)
     assert result.returncode == 0 and 'recognized legacy Python cache' in result.stdout, (result.stdout, result.stderr)
 
@@ -677,6 +682,151 @@ def check_clean_installation():
     result = run('sudo', '/usr/bin/python3', '-I', '-S', '/opt/devstack/scripts/devstack-baseline.py',
                  'check-clean', '/opt/devstack', check=False)
     assert result.returncode == 0, (result.stdout, result.stderr)
+
+
+def seal_with_empty_caches(session_source):
+    assert not Path(SESSION_CLI).exists()
+    run('sudo', 'install', '-d', '-o', 'root', '-g', 'root', '-m', '0755', *CACHE_DIRS)
+    run('sudo', 'install', '-d', '-o', 'root', '-g', 'root', '-m', '0700', str(BASELINE_BACKUPS))
+    backup = Path(run('sudo', 'mktemp', '-d', str(BASELINE_BACKUPS / 'update-XXXXXXXX')).stdout.strip())
+    run('sudo', 'cp', '-a', '/opt/devstack', str(backup / 'installed'))
+    verifier = str(session_source / 'scripts/devstack-baseline.py')
+    run('sudo', '/usr/bin/python3', '-I', '-S', verifier, 'seal', backup.name)
+    run('sudo', '/usr/bin/python3', '-I', '-S', verifier, 'verify', backup.name)
+    return backup
+
+
+def start_exact_session_predecessor(session_source):
+    # Use the reviewed #58 updater with its exact unit and source at the
+    # canonical path. Restore the current checkout even if the CI setup fails.
+    with TemporaryDirectory(prefix='.devstack-current-', dir=PROJECTS) as temporary:
+        saved = Path(temporary) / DEV_SOURCE.name
+        DEV_SOURCE.rename(saved)
+        try:
+            session_source.rename(DEV_SOURCE)
+            try:
+                run('sudo', 'install', '-m', '0644', '-o', 'root', '-g', 'root',
+                    str(DEV_SOURCE / 'scripts/devstackd.service'), HELPER_UNIT)
+                result = run('sudo', 'bash', 'scripts/apply-update.sh', cwd=DEV_SOURCE, check=False, timeout=120)
+                assert result.returncode == 0, (result.stdout, result.stderr)
+            finally:
+                DEV_SOURCE.rename(session_source)
+        finally:
+            saved.rename(DEV_SOURCE)
+    wait_manager()
+    run('sudo', 'cmp', HELPER_UNIT, str(session_source / 'scripts/devstackd.service'))
+    run('sudo', 'cmp', SESSION_CLI, str(session_source / 'daemon/project_executor_sessions.py'))
+
+
+def seed_session_predecessor_cache(old_services):
+    run('sudo', 'install', '-d', '-o', 'root', '-g', 'root', '-m', '0755', *CACHE_DIRS)
+    # The historic service registry still produces valid metadata, but its
+    # rows lack autostart fields. The cache uses the real interpreter format.
+    program = '''
+from importlib.util import cache_from_source
+import os, py_compile, sys
+os.umask(0o022)
+installed = '/opt/devstack/daemon/managed_services.py'
+cache = cache_from_source(installed)
+py_compile.compile(sys.argv[1], cfile=cache, dfile=installed, doraise=True,
+                   invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
+os.chmod(cache, 0o644)
+for path in ('/opt/devstack/framework-installers/common.py',
+             '/opt/devstack/daemon/project_executor_sessions.py'):
+    py_compile.compile(path, doraise=True)
+print(cache)
+'''
+    return run('sudo', '/usr/bin/python3', '-I', '-S', '-c', program, str(old_services)).stdout.strip()
+
+
+def check_cached_session_predecessor(session_source, old_services, earlier_seal, project):
+    start_exact_session_predecessor(session_source)
+    terminal, accounts = {}, []
+    for _ in range(3):
+        generation = secrets.token_hex(16)
+        marker = PROJECTS / FIXTURE_B / ('devstack-executor-proof-' + generation)
+        marker.mkdir(mode=0o700)
+        proof = marker / 'source.txt'
+        try:
+            proof.write_text(f'DevStack executor proof {generation}\n', encoding='ascii')
+            proof.chmod(0o600)
+            receipt = session_command('start', '--disposable', project, generation, 'fixture-agent')
+            sid = receipt['session_id']
+            try:
+                until(lambda: session_running(sid))
+                identity = SESSION_ROOT / ('session-' + sid) / 'identity-s.json'
+                accounts.append(json.loads(run('sudo', 'cat', str(identity)).stdout)['account'])
+            finally:
+                terminal[sid] = session_command('stop', sid)
+                session_cleanup(sid)
+        finally:
+            proof.unlink(missing_ok=True)
+            marker.rmdir()
+    assert len(set(accounts)) == 3 and all(record['state'] == 'finished' for record in terminal.values())
+
+    seal = earlier_seal / 'baseline-42d4817.sha256'
+    old_seal_hash = run('sudo', 'sha256sum', str(seal)).stdout
+    paths = (REGISTRY, str(SESSION_ROOT / 'journal.json'), f'/etc/devstack/certs/{SLUG}.pem',
+             str(PROJECT / 'database/database.sqlite'))
+
+    def evidence():
+        return (run('sudo', 'sha256sum', *paths).stdout,
+                run('getent', 'passwd', *accounts).stdout,
+                run('getent', 'group', *accounts).stdout)
+
+    installed = Path('/opt/devstack').stat().st_ino
+    previous_pid = run('systemctl', 'show', '-p', 'MainPID', '--value', 'devstackd').stdout.strip()
+    prior = evidence()
+    stale = seed_session_predecessor_cache(old_services)
+    cached_bytes = run('sudo', 'sha256sum', stale).stdout
+    # Change only a recognized cache timestamp after the actual stop. The
+    # pre-swap snapshot check must refuse, preserving the original tree.
+    race = r'''
+set -T
+cache="$1"
+trap '
+  if [[ ${helper_stopped:-0} == 1 && "$BASH_COMMAND" == '\''flock -x "$project_lock_fd"'\'' ]]; then
+    if systemctl is-active --quiet devstackd; then exit 1; fi
+    touch -m -d "2000-01-01 UTC" -- "$cache"
+    echo "Observed stopped helper and touched the legacy cache"
+  fi
+' DEBUG
+source scripts/apply-update.sh
+'''
+    failed = run('sudo', 'bash', '-c', race, 'devstack-pre-swap-probe', stale,
+                 cwd=DEV_SOURCE, check=False, timeout=120)
+    assert failed.returncode and 'Observed stopped helper' in failed.stdout, (failed.stdout, failed.stderr)
+    assert 'Verified #58 source and recognized legacy Python cache' in failed.stdout, failed.stdout
+    assert 'Installed Python cache changed after the protected backup' in failed.stderr, failed.stderr
+    assert Path('/opt/devstack').stat().st_ino == installed
+    assert run('sudo', 'sha256sum', stale).stdout == cached_bytes
+    wait_manager()
+    pid = run('systemctl', 'show', '-p', 'MainPID', '--value', 'devstackd').stdout.strip()
+    assert pid not in ('0', previous_pid)
+    argv = run('sudo', 'cat', f'/proc/{pid}/cmdline').stdout.split('\0')
+    assert argv == ['/usr/bin/python3', '-B', '-X', 'pycache_prefix=/dev/null',
+                    '/opt/devstack/daemon/devstackd.py', ''], argv
+    rows = rpc('status')['managed_services']
+    assert rows and all('autostart' in row and 'autostart_editable' in row for row in rows), rows
+    assert evidence() == prior
+    print('PASS: cached #58 pre-swap abort restarted the old helper from source, '
+          'with healthy HTTPS, the same tree and unchanged terminal sessions', flush=True)
+
+    result = run('sudo', 'bash', 'scripts/apply-update.sh', cwd=DEV_SOURCE, check=False, timeout=120)
+    assert result.returncode == 0 and 'Verified #58 source and recognized legacy Python cache' in result.stdout, (
+        result.stdout, result.stderr)
+    wait_manager()
+    check_clean_installation()
+    assert evidence() == prior
+    for sid, receipt in terminal.items():
+        assert session_command('status', sid) == receipt
+    verifier = '/opt/devstack/scripts/devstack-baseline.py'
+    run('sudo', '/usr/bin/python3', '-I', '-S', verifier, 'verify', earlier_seal.name)
+    assert run('sudo', 'sha256sum', str(seal)).stdout == old_seal_hash
+    empty_dirs = [str(earlier_seal / 'installed' / Path(path).relative_to('/opt/devstack')) for path in CACHE_DIRS]
+    assert set(run('sudo', 'find', *empty_dirs, '-maxdepth', '1', '-type', 'd', '-empty').stdout.splitlines()) == set(empty_dirs)
+    print('PASS: exact cached #58 upgraded with terminal journal and UID/GID intact, '
+          'clean installed code and the original #57 seal including empty cache directories', flush=True)
 
 
 def update_and_rollback(*, legacy=False):
@@ -717,7 +867,7 @@ def update_and_rollback(*, legacy=False):
         return baseline_id[1]
 
 
-def main():
+def main(session_source, old_services):
     assert os.environ.get('GITHUB_ACTIONS') == 'true' and os.getuid() != 0
     for port in (80, 443, 3306, 6379, 8025, 1025):
         with socket.create_connection(('127.0.0.1', port), timeout=3):
@@ -805,6 +955,7 @@ def main():
     assert 'izolowanego HTTPS' in rpc('update_config', success=False, slug=SLUG, rules='')
     assert 'izolowanego HTTPS' in rpc('update_full_config', success=False, slug=SLUG, full_config=ordinary_config)
 
+    earlier_seal = seal_with_empty_caches(session_source)
     baseline_id = update_and_rollback(legacy=True)
     generation = secrets.token_hex(16)
     marker = PROJECT / ('devstack-executor-proof-' + generation)
@@ -885,7 +1036,7 @@ def main():
     assert available.is_symlink()
     assert json.loads(http('/isolation-probe'))['uid'] == probe['uid']
     assert all(str(path) + '/' not in Path('/proc/self/mountinfo').read_text() for path in run_dirs)
-    check_executor_sessions(baseline_id)
+    check_executor_sessions(baseline_id, session_source, old_services, earlier_seal)
     session_journal = str(SESSION_ROOT / 'journal.json')
     before_update = run('sudo', 'sha256sum', session_journal).stdout
     update_and_rollback()
@@ -927,4 +1078,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    main(*map(Path, sys.argv[1:]))
