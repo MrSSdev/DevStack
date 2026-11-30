@@ -192,6 +192,7 @@ class LifecycleTests(unittest.TestCase):
     def test_partial_reservation_and_reset_run_are_cleaned_without_replay(self):
         self.journal.records[SID] = reservation()
         with patch.object(sessions, 'Journal', return_value=self.journal), \
+             patch.object(sessions, 'resource_units', return_value=set()), \
              patch.object(sessions.DurableSession, 'observe', return_value=('absent', None)), \
              patch.object(sessions, 'confirm_cleanup'), \
              patch.object(sessions, 'exists', return_value=False), patch.object(sessions, 'run') as run:
@@ -199,6 +200,16 @@ class LifecycleTests(unittest.TestCase):
         run.assert_not_called()
         terminal = self.journal.save.call_args.args[1]
         self.assertEqual((terminal['state'], terminal['reason']), ('failed', 'controller-restarted'))
+
+    def test_untracked_executor_artifacts_block_recovery_and_code_swap(self):
+        self.journal.records = {}
+        with patch.object(sessions, 'Journal', return_value=self.journal), \
+             patch.object(sessions, 'resource_units', return_value={self.session.unit}), \
+             patch.object(sessions, 'stop') as stop:
+            for operation in (sessions.assert_idle, lambda: sessions.reconcile(project_id=PROJECT, revoke=True)):
+                with self.assertRaisesRegex(sessions.SessionError, 'Untracked executor resources'):
+                    operation()
+            stop.assert_not_called()
 
     def test_allocated_identity_is_retained_after_cleanup(self):
         self.session.record.mkdir()

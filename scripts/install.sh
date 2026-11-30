@@ -66,7 +66,7 @@ cp -a "$SRC/backend/mail-preview.php" /opt/devstack/mail-preview.php
 for item in notifications.php; do
   install -m 0644 -o root -g root "$SRC/backend/$item" "/opt/devstack/$item"
 done
-for item in notifications-worker.php devstack-notifications.service devstack-notifications.timer devstackd.service; do
+for item in notifications-worker.php devstack-notifications.service devstack-notifications.timer devstackd.service apply-update.sh devstack-baseline.py; do
   install -m 0644 -o root -g root "$SRC/scripts/$item" "/opt/devstack/scripts/$item"
 done
 install -m 0644 -o root -g root "$SRC/daemon/devstackd.py" /opt/devstack/daemon/devstackd.py

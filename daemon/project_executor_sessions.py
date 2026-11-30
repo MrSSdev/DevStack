@@ -25,13 +25,18 @@ MODULES = (
 )
 
 
-def check_installation():
+def check_installation(*, staged=False):
+    controller = Path(__file__).absolute()
+    tree = controller.parents[1]
+    allowed_path = (tree.parent == INSTALLED.parents[2]
+                    and re.fullmatch(r'\.devstack-stage\.[a-zA-Z0-9]{8}', tree.name)
+                    and controller == tree / 'daemon' / INSTALLED.name) if staged else controller == INSTALLED
     if (os.geteuid() != 0 or not sys.flags.isolated or not sys.flags.no_site
-            or Path(__file__).absolute() != INSTALLED):
+            or not allowed_path):
         raise ValueError('Run the installed session controller as root with python3 -I -S')
-    files = [*(INSTALLED.parent / name for name in MODULES),
-             INSTALLED.parents[1] / 'framework-installers/common.py']
-    directories = {*INSTALLED.parents, files[-1].parent}
+    files = [*(controller.parent / name for name in MODULES),
+             tree / 'framework-installers/common.py']
+    directories = {*controller.parents, files[-1].parent}
     snapshot = {}
     for path in (*sorted(directories, key=lambda p: len(p.parts)), *files):
         info = path.lstat()
@@ -46,11 +51,12 @@ def check_installation():
 
 if __name__ == '__main__':
     try:
-        INSTALLATION = check_installation()
+        STAGED_CHECK = sys.argv[1:] == ['check-staged-update-locked']
+        INSTALLATION = check_installation(staged=STAGED_CHECK)
     except (OSError, ValueError):
         sys.exit('Session controller requires a protected installation and an isolated root interpreter')
     sys.dont_write_bytecode = True
-    sys.path.insert(0, str(INSTALLED.parent))
+    sys.path.append(str(Path(__file__).absolute().parent))
 
 from project_executor import EXECUTOR_PROPERTIES, close_inherited_fds, identifier
 from project_isolation_preflight import protected_parents, read_control_json
@@ -573,9 +579,45 @@ def launch(journal, session, nonce):
     launch_registered_locked(session, binding=entry['binding'], hold_seconds=20)
 
 
+def resource_units():
+    units = run([SYSTEMCTL, 'list-units', '--all', '--no-legend', '--no-pager',
+                 '--plain', '--full', UNIT_PREFIX + '*.service'], timeout=5)
+    if units.returncode:
+        raise SessionError('Cannot inventory executor units')
+    names = {line.split()[0] for line in units.stdout.splitlines() if line.strip()}
+    for kind, directory in (('runtime', RUNTIME), ('cgroup', CGROUP / 'system.slice')):
+        for path in directory.iterdir():
+            if path.name.startswith(UNIT_PREFIX):
+                names.add(path.name if kind == 'cgroup' else path.name + '.service')
+    with Path('/proc/self/mountinfo').open() as stream:
+        for line in stream:
+            parts = Path(line.split()[4]).parts
+            if len(parts) >= 3 and parts[1] == 'run' and parts[2].startswith(UNIT_PREFIX):
+                names.add(parts[2] + '.service')
+    return names
+
+
+def require_tracked_resources(journal, *, project_id=None):
+    owned = {UNIT_PREFIX + sid + '.service': (sid, entry)
+             for sid, entry in journal.records.items()}
+    resources = resource_units()
+    if resources - owned.keys():
+        raise SessionError('Untracked executor resources require administrator recovery')
+    for unit in resources:
+        sid, entry = owned[unit]
+        if (entry['state'] in TERMINAL
+                and (project_id is None or entry['request']['project_id'] == project_id)):
+            # A collected unit can still briefly have an inactive manager
+            # record. Check its resources, without stopping any terminal unit.
+            confirm_cleanup(DurableSession(journal.base, sid, entry))
+    return resources
+
+
 def reconcile(*, restart=False, project_id=None, revoke=False):
     """Called with the registry lock, before any conflicting hosting change."""
     journal = Journal()
+    if restart or revoke:
+        require_tracked_resources(journal, project_id=project_id)
     blocked = []
     for sid, entry in journal.records.items():
         if entry['state'] in TERMINAL:
@@ -597,11 +639,13 @@ def assert_idle():
     journal = Journal()
     if any(entry['state'] not in TERMINAL for entry in journal.records.values()):
         raise SessionError('Executor update refused: stop or recover all sessions before swapping code')
-    units = run([SYSTEMCTL, 'list-units', '--all', '--no-legend', '--no-pager',
-                 '--plain', UNIT_PREFIX + '*.service'], timeout=5)
-    if (units.returncode or units.stdout.strip() or
-            any(path.name.startswith(UNIT_PREFIX) for path in RUNTIME.iterdir())):
+    if require_tracked_resources(journal):
         raise SessionError('Executor update refused: transient units or runtime directories remain')
+    for sid, entry in journal.records.items():
+        if entry['identity'] is not None:
+            session = DurableSession(journal.base, sid, entry)
+            if credentials_in_use(*session.identity()):
+                raise SessionError('Executor update refused: retired credentials remain in use')
 
 
 @contextmanager
@@ -625,13 +669,13 @@ def update_read_lock():
 
 
 def require_current_installation():
-    if __name__ == '__main__' and check_installation() != INSTALLATION:
+    if __name__ == '__main__' and check_installation(staged=STAGED_CHECK) != INSTALLATION:
         raise SessionError('Installed session controller changed, retry the operation')
 
 
 def main(argv):
     match argv:
-        case ['check-update-locked']:
+        case ['check-update-locked'] | ['check-staged-update-locked']:
             # The installed updater owns the project operations flock.
             require_current_installation()
             assert_idle()

@@ -76,7 +76,16 @@ revoked. Display preferences and instruction operations follow their
 existing contracts.
 
 Daemon startup reconciles unfinished proofs separately from PHP/HTTP
-recovery. It ends owned work and records the outcome. A WSL reboot, missing
+recovery. Before repairing a project's vhost, retiring a legacy pool
+or changing its runtime, recovery checks the journal and confirms revocation
+under the registry lock. A blocked project keeps its hosting and intent.
+Other projects with confirmed state can recover independently, and healthy
+runtimes and the manager remain available. A corrupt journal or executor
+resources with no journal owner block the hosting mutations until an
+administrator resolves them. The controller leaves ownership of foreign
+units with the administrator.
+
+A WSL reboot, missing
 unit, or changed runtime invocation never triggers a replay. A periodic
 status check revalidates the hosting, checkout identity and selected proof
 metadata. The detached worker keeps its verified bytes. Unrelated entries
@@ -96,10 +105,35 @@ covers health checking and automatic rollback, while the old PHP/HTTP
 runtime can recover through the existing path. Application backups under
 `/var/backups/devstack` contain code. Back up protected session state
 separately while idle, and keep it consistent with the host account database.
-Use the session-aware updater's idle check before any deliberate rollback
-to code predating the controller. Archive the protected journal and keep all
-retired accounts reserved. Running an old updater by hand or restoring
-`/opt/devstack` directly falls outside the guarded transaction.
+### Return to the reviewed #57 installation
+
+The first successful update from `42d48173b4e4e89359b05f18a587e7d115c087b8`
+prints a supported backup ID such as `update-AbCd1234`. The updater checks
+the tracked installed files against the pinned version and seals the whole
+protected tree, including generated frontend assets. Installations with
+different deployed files do not produce a supported #57 backup.
+
+Run the installed command with that ID while the session-aware version is
+still installed. Finish or resolve all outstanding sessions first.
+
+```bash
+sudo /usr/bin/bash /opt/devstack/scripts/apply-update.sh --rollback-baseline update-AbCd1234
+```
+
+The updater holds the exclusive start guard through idle checks, verification
+of the backup and its staged copy, replacement of the entire code tree and
+the live health checks. A failure during deployment restores the previous
+tree under the same guard. Active, uncertain or untracked executor resources
+cause a refusal. The registry, certificates, project files and
+`/var/lib/devstack/executor-sessions` stay in place with their existing owners.
+Keep the UID/GID reservations and the backup seal.
+
+To re-upgrade, use `bash scripts/update.sh` from the reviewed checkout. The
+new updater recognizes the installed #57 code and uses the protected staged
+checker to validate the existing journal, retired accounts and executor
+inventory before swapping. Terminal sessions keep their original receipts.
+A missing or incompatible backup, failed health check, or inconsistent
+session state requires review before any further code swap.
 
 ## Local acceptance on the existing Ubuntu 26.04 WSL2
 
@@ -165,6 +199,7 @@ equivalence check after saving work, then use the same status commands.
    original certificate. Allow any status, isolation, or regression failure
    to block advancement. Use the guarded rollback if installed-code health
    fails after a swap. Preserve journal, retired accounts and project data.
+   The predecessor rollback acceptance runs on a disposable CI runner.
 
 For hosted verification, the Bubblewrap backport workflow runs the existing
 synthetic E2.1a RO/RW acceptance and #55 tests, and adds a separate real

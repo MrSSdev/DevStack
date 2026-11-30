@@ -378,11 +378,15 @@ def control(action, target):
     if action != 'start' and not os.path.lexists(base):
         return {'project': target, 'project_id': project_id, 'status': 'not-enrolled'}
     pair = pair_for(spec, project_id, provision=action == 'start' and not spec['isolated'])
-    if spec['isolated'] and (action in ('stop', 'restart') or
-                             action == 'start' and pair.status() != 'running'):
-        revoke_registered_sessions(project_id)
-    state = {'start': pair.start, 'stop': pair.stop, 'status': pair.status,
-             'restart': pair.restart}[action]()
+    state = None
+    if spec['isolated']:
+        if action == 'start' and pair.status() == 'running':
+            state = 'running'
+        elif action in ('start', 'stop', 'restart'):
+            revoke_registered_sessions(project_id)
+    if state is None:
+        state = {'start': pair.start, 'stop': pair.stop, 'status': pair.status,
+                 'restart': pair.restart}[action]()
     return {'project': target, 'project_id': project_id, 'status': state,
             'preview_socket': str(pair.http.endpoint),
             'isolated_https': spec['isolated'],

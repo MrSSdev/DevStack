@@ -838,11 +838,14 @@ def change_project_isolation(slug: str, *, activate: bool) -> dict[str, Any]:
             raise InputError('Niespojna konfiguracja izolowanego projektu.')
         pair = pair_for(spec, project_id)
         if activate:
-            if pair.status() != 'running' or os.path.lexists(legacy_fpm_socket(slug)):
+            status = pair.status()
+            retire_pool = os.path.lexists(legacy_fpm_socket(slug))
+            if status != 'running' or retire_pool:
                 revoke_executor_sessions(project_id)
-            if os.path.lexists(legacy_fpm_socket(slug)):
+            if retire_pool:
                 retire_project_pool(slug)
-            return {'project': slug, 'project_id': project_id, 'status': pair.start(),
+            return {'project': slug, 'project_id': project_id,
+                    'status': status if status == 'running' else pair.start(),
                     'isolated_https': True}
         revoke_executor_sessions(project_id)
         try:
@@ -910,7 +913,8 @@ def recover_isolated_projects() -> None:
         try:
             spec, project_id, _ = registered(slug)
             ordinary, isolated, legacy_pool = project_host_configs(slug, project, project_id)
-            if not isolated_route_matches(slug, project_id, isolated):
+            repair_route = not isolated_route_matches(slug, project_id, isolated)
+            if repair_route:
                 # Recover only known transaction artifacts. A foreign vhost,
                 # enabled link or pool needs an administrator's attention.
                 site, pool = site_path(slug), pool_path(slug)
@@ -923,21 +927,26 @@ def recover_isolated_projects() -> None:
                         and (linked or protected_config_matches(site, ordinary))))
                         or (os.path.lexists(pool) and not protected_config_matches(pool, legacy_pool))):
                     raise InputError('Unrecognized isolated hosting configuration')
+            retire_pool = not repair_route and os.path.lexists(legacy_fpm_socket(slug))
+            pair = pair_for(spec, project_id)
+            status = pair.status()
+            if not (repair_route or retire_pool or status != 'running'):
+                continue
+            # Hold the caller's registry lock from revocation through the
+            # first hosting write and every subsequent repair.
+            revoke_executor_sessions(project_id)
+            if repair_route:
                 set_isolated_route(slug, project_id, isolated)
                 if interrupted_delete:
                     replace_host_config(enabled, link=site)
                 test_project_host_configs()
                 reload_isolated_route(slug)
-            elif os.path.lexists(legacy_fpm_socket(slug)):
+            elif retire_pool:
                 retire_project_pool(slug)
-            pair = pair_for(spec, project_id)
-            status = pair.status()
-            if status != 'running':
-                revoke_executor_sessions(project_id)
-                if status == 'degraded':
-                    pair.restart()
-                else:
-                    pair.start()
+            if status == 'degraded':
+                pair.restart()
+            elif status != 'running':
+                pair.start()
         except (InputError, OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as exc:
             print(f'Isolated project recovery refused for {slug!r}: {exc}', file=sys.stderr)
 

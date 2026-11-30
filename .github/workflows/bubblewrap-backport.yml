@@ -11,6 +11,7 @@ on:
       - 'framework-installers/**'
       - 'scripts/install.sh'
       - 'scripts/apply-update.sh'
+      - 'scripts/devstack-baseline.py'
       - 'tests/project-activation-ci.sh'
       - 'tests/project-activation-smoke.py'
       - 'daemon/project_idmap.py'
@@ -25,6 +26,8 @@ on:
       - 'tests/test_project_executor.py'
       - 'tests/test_project_registered_executor.py'
       - 'tests/test_project_executor_sessions.py'
+      - 'tests/test_hosting_session_recovery.py'
+      - 'tests/test_devstack_baseline.py'
       - 'tests/project-registered-pilot-smoke.py'
       - 'tests/test_project_pilot.py'
       - 'daemon/project_data_views.py'
@@ -55,6 +58,7 @@ on:
       - 'framework-installers/**'
       - 'scripts/install.sh'
       - 'scripts/apply-update.sh'
+      - 'scripts/devstack-baseline.py'
       - 'tests/project-activation-ci.sh'
       - 'tests/project-activation-smoke.py'
       - 'daemon/project_idmap.py'
@@ -69,6 +73,8 @@ on:
       - 'tests/test_project_executor.py'
       - 'tests/test_project_registered_executor.py'
       - 'tests/test_project_executor_sessions.py'
+      - 'tests/test_hosting_session_recovery.py'
+      - 'tests/test_devstack_baseline.py'
       - 'tests/project-registered-pilot-smoke.py'
       - 'tests/test_project_pilot.py'
       - 'daemon/project_data_views.py'
@@ -101,6 +107,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
