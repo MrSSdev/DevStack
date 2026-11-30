@@ -784,6 +784,7 @@ def check_cached_session_predecessor(session_source, old_services, earlier_seal,
     race = r'''
 set -T
 cache="$1"
+shift
 trap '
   if [[ ${helper_stopped:-0} == 1 && "$BASH_COMMAND" == '\''flock -x "$project_lock_fd"'\'' ]]; then
     if systemctl is-active --quiet devstackd; then exit 1; fi
