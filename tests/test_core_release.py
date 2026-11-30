@@ -22,7 +22,7 @@ class CoreReleaseTests(unittest.TestCase):
         (self.source / 'frontend/package.json').write_text('{"version":"0.2.0"}')
         (self.source / 'frontend/package-lock.json').write_text(
             '{"version":"0.2.0","packages":{"":{"version":"0.2.0"}}}')
-        (self.source / '.gitignore').write_text('backend/core-build.json\nbackend/public/*\n!backend/public/index.php\n')
+        (self.source / '.gitignore').write_text('backend/core-build.json\nbackend/public/*\n!backend/public/index.php\nnode_modules/\n*.local\n')
         for name, relative in core.files(()).items():
             if name in {'public/' + item for item in core.STATIC}:
                 continue
@@ -75,6 +75,14 @@ class CoreReleaseTests(unittest.TestCase):
     def test_git_assume_unchanged_does_not_hide_modification(self):
         self.git('update-index', '--assume-unchanged', 'daemon/devstackd.py')
         (self.source / 'daemon/devstackd.py').write_text('Hidden edit')
+        self.assertEqual(core.git_source(self.source), ('modified', None))
+
+    def test_ignored_frontend_input_invalidates_revision_but_dependencies_do_not(self):
+        modules = self.source / 'frontend/node_modules'
+        modules.mkdir()
+        (modules / 'dependency.js').touch()
+        self.assertEqual(core.git_source(self.source), ('git', self.head))
+        (self.source / 'frontend/.env.local').touch()
         self.assertEqual(core.git_source(self.source), ('modified', None))
 
     def test_asset_change_and_invalid_record_are_refused(self):

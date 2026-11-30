@@ -140,6 +140,7 @@ def compare_workdir_dependencies():
 def check_widget_version_transport():
     # The disposable Linux fixture exercises systemd and the protected stdout
     # file. The Windows tests exercise Appx identity and status separately.
+    sys.dont_write_bytecode = True
     sys.path.insert(0, '/opt/devstack/daemon')
     import windows_widgets_version as widgets
 
@@ -165,17 +166,19 @@ assert 'WSL_INTEROP' not in os.environ
             result = widgets.probe(runtime, account.pw_uid, account.pw_gid)
             assert result == expected, (action, result)
             for _ in range(25):
-                unit = ctl('show', 'devstack-windows-widgets-version.service', '-p', 'LoadState', '--value').stdout.strip()
-                if unit == 'not-found':
+                unit = ctl('list-units', '--all', '--plain', '--no-legend',
+                           'devstack-windows-widgets-version.service').stdout.strip()
+                if not unit:
                     break
                 time.sleep(0.1)
-            assert unit == 'not-found' and not list(runtime.glob('.widgets-probe-*')), unit
+            assert not unit and not list(runtime.glob('.widgets-probe-*')), unit
     except Exception:
         subprocess.run(['/usr/bin/journalctl', '-u', 'devstack-windows-widgets-version.service',
                         '--no-pager', '-n', '60'], check=False, timeout=15)
         raise
     finally:
         shutil.rmtree(mount / 'Windows')
+    assert not list(Path('/opt/devstack').rglob('__pycache__'))
     print('PASS: widget version transport, developer UID/GID, result validation, timeout and cleanup.')
 
 

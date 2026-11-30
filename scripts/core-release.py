@@ -81,7 +81,8 @@ def git_source(root):
             return 'unknown', None
         if (git('status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none')
                 or any(entry and entry[:1] != b'H' for entry in git('ls-files', '-v', '-z').split(b'\0'))
-                or any((root / 'frontend').glob('.env*'))
+                or git('ls-files', '--others', '--ignored', '--exclude-standard', '-z', '--',
+                       'frontend', ':(exclude)frontend/node_modules')
                 or any(name.startswith('VITE_') for name in os.environ)):
             return 'modified', None
         return 'git', head
