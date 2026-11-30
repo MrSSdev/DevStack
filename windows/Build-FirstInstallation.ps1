@@ -92,8 +92,12 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Could not inspect clone branch.' }
     & git -C $clone remote set-url origin https://github.com/MrSSdev/DevStack.git
     if ($LASTEXITCODE -ne 0) { throw 'Clone cannot set its update origin.' }
-    if (!(Test-Path -LiteralPath (Join-Path $clone 'scripts/bootstrap-ubuntu.sh') -PathType Leaf)) {
-        throw 'Missing Ubuntu bootstrap in source bundle.'
+    $status = @(& git -C $clone status --porcelain --untracked-files=all)
+    if ($LASTEXITCODE -ne 0 -or $status.Count -ne 0) { throw 'Expected a clean Core build checkout.' }
+    foreach ($requiredSource in @('scripts/bootstrap-ubuntu.sh','scripts/core-release.py','frontend/package-lock.json')) {
+        if (!(Test-Path -LiteralPath (Join-Path $clone $requiredSource) -PathType Leaf)) {
+            throw "Missing Core build input in source bundle: $requiredSource"
+        }
     }
 } finally {
     if (Test-Path -LiteralPath $clone) { Remove-Item -LiteralPath $clone -Recurse -Force }

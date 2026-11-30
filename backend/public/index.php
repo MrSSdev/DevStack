@@ -2,6 +2,7 @@
 declare(strict_types=1);
 require_once __DIR__ . '/../security.php';
 require_once __DIR__ . '/../notifications.php';
+require_once __DIR__ . '/../versions.php';
 
 devstack_boot();
 $path = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH);
@@ -29,6 +30,10 @@ if (!str_starts_with($path, '/api/')) {
     } catch (Throwable $e) {
         // Keep the page usable if the helper is temporarily unavailable.
         error_log('DevStack theme bootstrap: ' . $e->getMessage());
+    }
+    $core = devstack_version_record(__DIR__ . '/../core-release.json');
+    if ($core !== null && devstack_core_version($core, hash('sha256', $html))['version'] !== null) {
+        header('X-DevStack-Core: ' . hash('sha256', $core));
     }
     header('Content-Type: text/html; charset=utf-8');
     echo devstack_theme_html($html, $theme);
@@ -108,6 +113,13 @@ $respond = static function(int $status, array $value, bool $executionFailed = fa
 
 // Authenticated route dispatch (guarded by notification policy).
 try {
+    if ($method === 'GET' && $path === '/api/versions') {
+        $respond(200, ['ok' => true, 'result' => [
+            'core' => devstack_core_version(devstack_version_record(__DIR__ . '/../core-release.json'),
+                @hash_file('sha256', __DIR__ . '/index.html')),
+            'widgets' => devstack_widgets_version(devstack_version_record('/run/devstack/windows-widgets.json'), time()),
+        ]]);
+    }
     if ($method === 'GET' && ($path === '/api/ca/info' || $path === '/api/ca')) {
         // The user must already be authenticated; this is the public CA cert,
         // NOT the private signing key. Windows trust is never changed here.

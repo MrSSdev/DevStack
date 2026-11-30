@@ -39,7 +39,7 @@ git remote set-url origin https://github.com/MrSSdev/DevStack.git &&
 bash scripts/bootstrap-ubuntu.sh
 ```
 
-Do not continue if the clone or commit verification fails. The bootstrap builds the matching frontend and prompts for authentication, using the normal installation scripts. Do not pull a newer revision until the matching initial setup is complete. The Git remote is restored to GitHub for later ordinary updates. For requirements and service checks see `docs/INSTALL-WINDOWS-WSL.md` in the checkout.
+Do not continue if the clone or commit verification fails. The bootstrap builds the matching frontend and prompts for authentication, using the normal installation scripts. The Core deployment records the verified commit from the bundle. Expand the version in the panel footer and compare its full SHA with `COMMIT.txt`. Do not pull a newer revision until the matching initial setup is complete. The Git remote is restored to GitHub for later ordinary updates. For requirements and service checks see `docs/INSTALL-WINDOWS-WSL.md` in the checkout.
 
 ## 3. Configure Windows integration
 

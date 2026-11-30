@@ -924,6 +924,49 @@ class BrowserAcceptance(unittest.TestCase):
         expect(installer).to_have_count(0)
         self.page.unroute('**/api/state',job_response)
 
+    def test_08a_pwa_deployed_versions_and_widget_refresh(self):
+        real = self.context.request.get(BASE + '/api/versions')
+        self.assertEqual(real.status, 200)
+        self.assertIn('no-store', real.headers['cache-control'])
+        expected = real.json()['result']['core']
+        self.assertEqual((expected['version'], expected['source']), ('0.2.0', 'git'))
+        revision = expected['revision']
+        self.assertRegex(revision, '^[a-f0-9]{40}$')
+        self.page.set_viewport_size({'width': 320, 'height': 750})
+        self.page.clock.install()
+        fixture = {'core': expected, 'widgets': {'status': 'installed', 'version': '4.12.3.8'}}
+        self.page.route('**/api/versions', lambda route: route.fulfill(json={'ok': True, 'result': fixture}))
+        self.goto('dashboard')
+        self.page.wait_for_function('navigator.serviceWorker.controller !== null')
+        footer = self.page.locator('main footer')
+        label = footer.get_by_text(f'DevStack 0.2.0 · {revision[:7]}', exact=True)
+        expect(label).to_be_visible()
+        expect(footer.get_by_text('PHP 8.5 · localhost', exact=True)).to_be_visible()
+        expect(footer.get_by_text('Widgets 4.12.3.8', exact=True)).to_be_visible()
+        label.click()
+        expect(footer.get_by_text(revision, exact=True)).to_be_visible()
+        self.assertTrue(footer.evaluate('el => el.scrollWidth <= el.clientWidth + 1'))
+
+        for widgets, text in (
+                ({'status': 'installed', 'version': '4.12.4.0'}, 'Widgets 4.12.4.0'),
+                ({'status': 'absent'}, 'Widgets · niezainstalowane'),
+                ({'status': 'unavailable'}, 'Widgets · odczyt niedostępny'),
+                ({'status': 'stale'}, 'Widgets · odczyt nieaktualny'),
+                ({'status': 'installed', 'version': 'invalid'}, 'Widgets · odczyt niedostępny')):
+            fixture['widgets'] = widgets
+            self.page.clock.fast_forward(31_000)
+            expect(footer.get_by_text(text, exact=True)).to_be_visible()
+            expect(label).to_be_visible()
+        fixture['core'] = {'version': '0.2.0', 'source': 'modified', 'revision': None}
+        self.page.reload()
+        expect(footer.get_by_text('DevStack 0.2.0 · źródła zmodyfikowane', exact=True)).to_be_visible()
+        fixture['core'] = {'version': '0.2.0', 'source': 'unknown', 'revision': None}
+        self.page.clock.fast_forward(31_000)
+        expect(footer.get_by_text('DevStack 0.2.0 · rewizja nieznana', exact=True)).to_be_visible()
+        fixture.pop('core')
+        self.page.clock.fast_forward(31_000)
+        expect(footer.get_by_text('DevStack · wersja nieznana', exact=True)).to_be_visible()
+
     def test_08_pwa_and_notification_history(self):
         manifest=self.context.request.get(BASE+'/manifest.webmanifest')
         self.assertEqual(manifest.status,200)
@@ -1622,7 +1665,7 @@ BROWSER_GROUPS = {
         'test_02_mail_rendering_download_search_pagination_and_deletion',
         'test_06_mailpit_offline_and_recovery',
     ),
-    'pwa': ('test_08_pwa_and_notification_history',),
+    'pwa': ('test_08_pwa_and_notification_history', 'test_08a_pwa_deployed_versions_and_widget_refresh'),
     'notifications': (
         'test_09_notification_presence_lifecycle',
         'test_10_visible_toast_marks_exact_history_read',

@@ -8,7 +8,9 @@ import json
 import os
 from pathlib import Path
 import pwd
+import shutil
 import subprocess
+import sys
 import time
 
 if (os.environ.get('GITHUB_ACTIONS') != 'true' or os.geteuid() != 0
@@ -135,6 +137,48 @@ def compare_workdir_dependencies():
     assert revised, 'Revised workdir could not access the actual launcher path.'
 
 
+def check_widget_version_transport():
+    # The disposable Linux fixture exercises systemd and the protected stdout
+    # file. The Windows tests exercise Appx identity and status separately.
+    sys.path.insert(0, '/opt/devstack/daemon')
+    import windows_widgets_version as widgets
+
+    binary = widgets.POWERSHELL
+    binary.parent.mkdir(parents=True, mode=0o755)
+    runtime = Path('/run/devstack')
+    template = f"""#!/usr/bin/python3
+import os, sys, time
+from pathlib import Path
+assert (os.geteuid(), os.getegid()) == ({account.pw_uid}, {account.pw_gid})
+assert Path.cwd() == Path({str(binary.parents[2])!r})
+assert sys.argv[1:5] == ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand']
+assert 'WSL_INTEROP' not in os.environ
+"""
+    try:
+        for action, expected in (
+                ("print('installed 4.12.3.8')", {'status': 'installed', 'version': '4.12.3.8'}),
+                ("print('absent')", {'status': 'absent'}),
+                ("print('installed 4.12.3.8'); sys.exit(12)", {'status': 'unavailable'}),
+                ("time.sleep(30)", {'status': 'unavailable'})):
+            binary.write_text(template + action + '\n')
+            binary.chmod(0o755)
+            result = widgets.probe(runtime, account.pw_uid, account.pw_gid)
+            assert result == expected, (action, result)
+            for _ in range(25):
+                unit = ctl('show', 'devstack-windows-widgets-version.service', '-p', 'LoadState', '--value').stdout.strip()
+                if unit == 'not-found':
+                    break
+                time.sleep(0.1)
+            assert unit == 'not-found' and not list(runtime.glob('.widgets-probe-*')), unit
+    except Exception:
+        subprocess.run(['/usr/bin/journalctl', '-u', 'devstack-windows-widgets-version.service',
+                        '--no-pager', '-n', '60'], check=False, timeout=15)
+        raise
+    finally:
+        shutil.rmtree(mount / 'Windows')
+    print('PASS: widget version transport, developer UID/GID, result validation, timeout and cleanup.')
+
+
 def rpc(data):
     wire = json.dumps(data)
     command = [
@@ -207,6 +251,7 @@ try:
     assert marker.stat().st_mtime_ns == before
     print('PASS: read-only opt-in detection, missing launcher, unsafe markers, migration and idempotent enable.')
     compare_workdir_dependencies()
+    check_widget_version_transport()
     expected = []
     # Repeated fast exits exercise the race that was missed by the mocked
     # unit test. Check independently that the fixture actually ran.

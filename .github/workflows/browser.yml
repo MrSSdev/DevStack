@@ -10,6 +10,8 @@ on:
       - 'backend/**'
       - 'daemon/**'
       - 'scripts/install.sh'
+      - 'scripts/core-release.py'
+      - 'scripts/read-windows-widgets.ps1'
       - 'scripts/apply-update.sh'
       - 'scripts/update.sh'
       - 'scripts/devstack-notifications.service'
@@ -48,7 +50,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: devstack-browser-ui
-          path: backend/public/
+          path: |
+            backend/public/
+            backend/core-build.json
           if-no-files-found: error
           retention-days: 1
 
@@ -68,7 +72,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: devstack-browser-ui
-          path: backend/public
+          path: backend
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.5'

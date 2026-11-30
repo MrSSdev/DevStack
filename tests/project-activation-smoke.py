@@ -639,6 +639,7 @@ source "$applier" --rollback-baseline "$backup"
     assert 'PASS: competing start refused immediately before swap' in rolled_back.stdout
     assert not Path(SESSION_CLI).exists()
     run('sudo', 'diff', '-qr', baseline, '/opt/devstack')
+    assert not Path('/opt/devstack/core-release.json').exists()
     wait_manager()
     assert evidence() == original
     assert json.loads(http('/isolation-probe'))['uid'] == app_uid

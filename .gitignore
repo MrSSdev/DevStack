@@ -12,6 +12,7 @@ auth.hash
 rootCA-key.pem
 **/node_modules/
 **/dist/
+/backend/core-build.json
 backend/public/index.html
 backend/public/assets/
 # Vite copies these from frontend/public during every build.

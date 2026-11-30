@@ -53,28 +53,6 @@ cfg = json.loads(pathlib.Path('/etc/devstack/server.json').read_text())
 if cfg.get('dev_user') != sys.argv[1] or cfg.get('projects_dir') != sys.argv[2] + '/projects':
     sys.exit('DevStack configured owner/project root does not match the updating user.')
 PY
-
-  if [[ -L "$src/framework-installers" || -L "$src/framework-installers/laravel" ]]; then
-    echo 'Unsafe adapter source directory.' >&2
-    exit 1
-  fi
-
-  for file in backend/public/index.php backend/public/index.html backend/public/sw.js backend/public/manifest.webmanifest backend/public/pwa/icon-192.png backend/public/pwa/icon-512.png backend/public/pwa/devstack.svg backend/security.php backend/mail-preview.php backend/notifications.php \
-      daemon/devstackd.py daemon/extension_manifest.py daemon/extension_instructions.py daemon/extension_instruction_worker.py daemon/wsl_ca.py daemon/project_frameworks.py daemon/project_isolation_preflight.py daemon/project_pilot.py daemon/project_executor.py daemon/project_registered_executor.py daemon/project_executor_sessions.py daemon/project_runtime_identity.py daemon/project_idmap.py daemon/project_mounts.py daemon/project_access.py daemon/project_data_views.py daemon/project_runtime.py daemon/project_http.py daemon/project_lifecycle.py daemon/managed_services.py daemon/service-catalog.json framework-installers/README.md framework-installers/laravel/README.md framework-installers/catalog.json framework-installers/common.py framework-installers/registry.py framework-installers/runner.py framework-installers/laravel/__init__.py framework-installers/laravel/adapter.py scripts/list-domains.py scripts/watch-domains.py \
-      scripts/set-password.php scripts/configure-auth.php scripts/notifications-worker.php scripts/apply-update.sh scripts/devstack-baseline.py scripts/devstack-notifications.service scripts/devstack-notifications.timer scripts/devstackd.service; do
-    if [[ ! -f "$src/$file" || -L "$src/$file" ]]; then
-      echo "Missing or unsafe source file: $file" >&2
-      exit 1
-    fi
-  done
-  if [[ ! -d "$src/backend/public/assets" || -L "$src/backend/public/assets" ]]; then
-    echo 'Frontend is not built or assets directory is unsafe.' >&2
-    exit 1
-  fi
-  if [[ -n "$(find "$src/backend/public/assets" -type l -print -quit)" ]]; then
-    echo 'Refusing symlinks inside frontend build assets.' >&2
-    exit 1
-  fi
 fi
 
 # Keep new session starts out of staging, swap, service checks and rollback.
@@ -255,44 +233,7 @@ else
   cp -a "$backup_dir/installed/." "$stage_dir/"
   # Retire only the old installed Web Push code; previous-code backup is kept.
   rm -f -- "$stage_dir/push-helper.php" "$stage_dir/scripts/notification-push.py"
-  install -m 0644 -o root -g root "$src/backend/security.php" "$stage_dir/security.php"
-  install -m 0644 -o root -g root "$src/backend/mail-preview.php" "$stage_dir/mail-preview.php"
-  for item in notifications.php; do
-    install -m 0644 -o root -g root "$src/backend/$item" "$stage_dir/$item"
-  done
-  install -m 0644 -o root -g root "$src/backend/public/index.php" "$stage_dir/public/index.php"
-  install -m 0644 -o root -g root "$src/backend/public/index.html" "$stage_dir/public/index.html"
-  install -d -m 0755 -o root -g root "$stage_dir/public/pwa"
-  for item in sw.js manifest.webmanifest pwa/icon-192.png pwa/icon-512.png pwa/devstack.svg; do
-    install -m 0644 -o root -g root "$src/backend/public/$item" "$stage_dir/public/$item"
-  done
-  install -m 0644 -o root -g root "$src/daemon/devstackd.py" "$stage_dir/daemon/devstackd.py"
-  install -m 0644 -o root -g root "$src/daemon/wsl_ca.py" "$stage_dir/daemon/wsl_ca.py"
-  install -m 0644 -o root -g root "$src/daemon/project_frameworks.py" "$stage_dir/daemon/project_frameworks.py"
-  install -m 0644 -o root -g root "$src/daemon/extension_manifest.py" "$stage_dir/daemon/extension_manifest.py"
-  install -m 0644 -o root -g root "$src/daemon/extension_instructions.py" "$stage_dir/daemon/extension_instructions.py"
-  install -m 0644 -o root -g root "$src/daemon/extension_instruction_worker.py" "$stage_dir/daemon/extension_instruction_worker.py"
-  install -m 0644 -o root -g root "$src/daemon/project_isolation_preflight.py" "$stage_dir/daemon/project_isolation_preflight.py"
-  for item in project_pilot.py project_executor.py project_registered_executor.py project_executor_sessions.py project_runtime_identity.py project_idmap.py project_mounts.py project_access.py project_data_views.py project_runtime.py project_http.py project_lifecycle.py; do
-    install -m 0644 -o root -g root "$src/daemon/$item" "$stage_dir/daemon/$item"
-  done
-  install -m 0644 -o root -g root "$src/daemon/managed_services.py" "$stage_dir/daemon/managed_services.py"
-  install -m 0644 -o root -g root "$src/daemon/service-catalog.json" "$stage_dir/daemon/service-catalog.json"
-  install -d -m 0755 -o root -g root "$stage_dir/framework-installers" "$stage_dir/framework-installers/laravel"
-  for item in README.md catalog.json common.py registry.py runner.py laravel/README.md laravel/__init__.py laravel/adapter.py; do
-    install -m 0644 -o root -g root "$src/framework-installers/$item" "$stage_dir/framework-installers/$item"
-  done
-  for item in list-domains.py watch-domains.py set-password.php configure-auth.php notifications-worker.php apply-update.sh devstack-baseline.py devstack-notifications.service devstack-notifications.timer devstackd.service; do
-    install -m 0644 -o root -g root "$src/scripts/$item" "$stage_dir/scripts/$item"
-  done
-
-  # Only delete compiled assets under the unique temporary staging directory.
-  if [[ -L "$stage_dir/public/assets" ]]; then
-    echo 'Existing installed assets directory is a symlink; aborting.' >&2
-    exit 1
-  fi
-  rm -rf -- "$stage_dir/public/assets"
-  cp -a "$src/backend/public/assets" "$stage_dir/public/assets"
+  /usr/bin/python3 -I -S "$src/scripts/core-release.py" stage "$stage_dir"
   chown -R root:root "$stage_dir"
   find "$stage_dir" -type d -exec chmod 0755 {} +
   find "$stage_dir" -type f -exec chmod 0644 {} +
@@ -309,6 +250,7 @@ php -l "$stage_dir/public/index.php"
 php -l "$stage_dir/security.php"
 php -l "$stage_dir/mail-preview.php"
 php -l "$stage_dir/notifications.php"
+if [[ -z "$baseline_id" ]]; then php -l "$stage_dir/versions.php"; fi
 php -l "$stage_dir/scripts/notifications-worker.php"
 php -r 'exit(extension_loaded("pdo_sqlite") && extension_loaded("mbstring") ? 0 : 1);'
 php -l "$stage_dir/scripts/set-password.php"
@@ -319,6 +261,7 @@ import sys
 root = pathlib.Path(sys.argv[1])
 files = ('daemon/devstackd.py', 'daemon/extension_manifest.py', 'daemon/extension_instructions.py', 'daemon/extension_instruction_worker.py', 'daemon/wsl_ca.py', 'daemon/project_frameworks.py', 'daemon/project_isolation_preflight.py', 'daemon/project_pilot.py', 'daemon/project_runtime_identity.py', 'daemon/project_idmap.py', 'daemon/project_mounts.py', 'daemon/project_access.py', 'daemon/project_data_views.py', 'daemon/project_runtime.py', 'daemon/project_http.py', 'daemon/project_lifecycle.py', 'daemon/managed_services.py', 'framework-installers/common.py', 'framework-installers/registry.py', 'framework-installers/runner.py', 'framework-installers/laravel/adapter.py', 'scripts/list-domains.py', 'scripts/watch-domains.py')
 if not sys.argv[2]:
+    files += ('daemon/windows_widgets_version.py', 'scripts/core-release.py')
     files += ('daemon/project_executor.py', 'daemon/project_registered_executor.py',
               'daemon/project_executor_sessions.py', 'scripts/devstack-baseline.py')
 for rel in files:
@@ -420,11 +363,18 @@ for service in devstackd nginx php8.5-fpm; do
 done
 
 echo '[update] Checking the live HTTPS dashboard...'
+dashboard_healthy() {
+  [[ -S /run/devstack/control.sock ]] || return 1
+  if [[ -z "$baseline_id" ]]; then
+    /usr/bin/python3 -I -S /opt/devstack/scripts/core-release.py check-dashboard /opt/devstack
+  else
+    curl -kfsS --noproxy '*' --max-time 8 --resolve devstack.test:443:127.0.0.1 \
+      https://devstack.test/ | grep -Fq '<div id="root"></div>'
+  fi
+}
 healthy=0
 for attempt in 1 2 3 4 5; do
-  if [[ -S /run/devstack/control.sock ]] && curl -kfsS --noproxy '*' --max-time 8 \
-      --resolve devstack.test:443:127.0.0.1 \
-      https://devstack.test/ | grep -Fq '<div id="root"></div>'; then
+  if dashboard_healthy; then
     healthy=1
     break
   fi

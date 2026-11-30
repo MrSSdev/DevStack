@@ -100,6 +100,18 @@ def dashboard():
     return rpc('status')
 
 
+def installed_core(revision):
+    report = json.loads(run('/usr/bin/curl', '-fsS', '--noproxy', '*', '--cacert',
+                           str(STATE/'ca/rootCA.pem'), '--resolve', 'devstack.test:443:127.0.0.1',
+                           'https://devstack.test/api/versions').stdout)
+    record = Path('/opt/devstack/core-release.json')
+    assert (record.stat().st_uid, record.stat().st_gid, record.stat().st_mode & 0o777) == (0, 0, 0o644)
+    assert report['ok'] is True
+    assert report['result'] == {'core': {'version': '0.2.0', 'source': 'git', 'revision': revision},
+                                'widgets': {'status': 'unavailable'}}, report
+    return record.read_bytes()
+
+
 def project_payload(slug, database=False):
     return {'slug':slug,'name':slug,'domain':slug+'.test','webroot':'public',
             'database':database,'https':True,'local_mail':False,'engine':'none'}
@@ -234,6 +246,7 @@ def missing():
     assert UNIT.read_text() == CORE_UNIT
     before = optional_snapshot('missing')
     assert dashboard()['projects'] == []
+    installed_core(os.environ['GITHUB_SHA'])
     assert json.loads((STATE/'projects.json').read_text()) == {}
     assert (STATE/'projects.json').stat().st_mode & 0o777 == 0o600
     services = ROOT/'windows/widgets/services'
@@ -298,6 +311,11 @@ def update():
 
 
 def upgrade():
+    previous_sha = os.environ['GITHUB_SHA']
+    next_sha = os.environ['DEVSTACK_UPDATE_SHA']
+    assert next_sha != previous_sha
+    # The canonical checkout now holds another commit and build. HTTPS still serves the installation.
+    original_version = installed_core(previous_sha)
     for unit in OPTIONAL:
         ctl('is-active','--quiet',unit)
     rpc('create',project_payload(DB_SLUG,True))
@@ -337,6 +355,7 @@ def upgrade():
         assert marker.is_file() and marker.read_text() == 'CI previous-code marker\n', result.stderr[-2500:]
         assert UNIT.read_text() == CORE_UNIT
         assert optional_snapshot('stopped') == before
+        assert installed_core(previous_sha) == original_version
     finally:
         notice_unit.write_bytes(notice_before)
         ctl('daemon-reload')
@@ -350,6 +369,7 @@ def upgrade():
     result=update()
     assert result.returncode == 0, result.stderr[-2000:]
     assert not marker.exists() and UNIT.read_text() == CORE_UNIT
+    assert installed_core(next_sha) != original_version
     assert all(path.read_bytes()==data for path,data in original.items())
     assert optional_snapshot('stopped') == before
     wait_rpc()
