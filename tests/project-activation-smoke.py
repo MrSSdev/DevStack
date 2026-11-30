@@ -659,11 +659,14 @@ def populate_legacy_cache():
     # installation with genuine CPython output from its deployed sources.
     assert not Path(SESSION_CLI).exists()
     tree = '/opt/devstack'
-    run('sudo', '/usr/bin/python3', '-I', '-S', '-m', 'py_compile',
+    cache_dirs = (tree + '/daemon/__pycache__', tree + '/framework-installers/__pycache__')
+    # The hosted runner's shell umask and default ACLs need not match WSL.
+    run('sudo', 'install', '-d', '-o', 'root', '-g', 'root', '-m', '0755', *cache_dirs)
+    run('sudo', 'bash', '-c', 'umask 022; exec /usr/bin/python3 -I -S -m py_compile "$@"', 'py_compile',
         *(tree + '/' + name for name in LEGACY_CACHE_MODULES))
     cache = run('sudo', 'find', tree, '-name', '*.pyc', '-printf', '%h\n').stdout.splitlines()
-    assert cache.count(tree + '/daemon/__pycache__') == 10, cache
-    assert cache.count(tree + '/framework-installers/__pycache__') == 1, cache
+    assert cache.count(cache_dirs[0]) == 10, cache
+    assert cache.count(cache_dirs[1]) == 1, cache
     verifier = PROJECTS / 'devstack-source/scripts/devstack-baseline.py'
     result = run('sudo', '/usr/bin/python3', '-I', '-S', str(verifier), 'verify-installed', check=False)
     assert result.returncode == 0 and 'recognized legacy Python cache' in result.stdout, (result.stdout, result.stderr)

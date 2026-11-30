@@ -47,7 +47,8 @@ def protected(path, *, directory, mode=None):
     if (not kind(info.st_mode) or info.st_uid or info.st_gid or info.st_mode & 0o022
             or not directory and info.st_nlink != 1
             or mode is not None and stat.S_IMODE(info.st_mode) != mode):
-        raise ValueError('Unsafe baseline path')
+        raise ValueError(f'Unsafe baseline path: {path} (owner {info.st_uid}:{info.st_gid}, '
+                         f'mode {stat.S_IMODE(info.st_mode):04o}, links {info.st_nlink})')
     return info
 
 
