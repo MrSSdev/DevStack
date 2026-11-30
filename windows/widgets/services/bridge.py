@@ -39,7 +39,9 @@ def registry():
             raise ValueError('unsafe installed service registry')
     spec = importlib.util.spec_from_file_location('widget_managed_services', path)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # The Linux bridge may also be invoked outside its read-only systemd
+    # unit. Load the checked source without reading or creating a cache.
+    exec(compile(path.read_bytes(), str(path), 'exec'), module.__dict__)
     return module
 
 

@@ -28,7 +28,8 @@ PROJECTS = Path(CFG['projects_dir'])
 OPTIONAL = ('mariadb.service', 'redis-server.service')
 UNIT = Path('/etc/systemd/system/devstackd.service')
 CORE_UNIT = (ROOT/'scripts/devstackd.service').read_text()
-LEGACY_UNIT = CORE_UNIT.replace('After=local-fs.target nginx.service php8.5-fpm.service\n',
+LEGACY_UNIT = CORE_UNIT.replace(' -B -X pycache_prefix=/dev/null ', ' ').replace(
+                               'After=local-fs.target nginx.service php8.5-fpm.service\n',
                                'After=local-fs.target nginx.service php8.5-fpm.service mariadb.service\n').replace(
                                'Wants=nginx.service php8.5-fpm.service\n',
                                'Wants=nginx.service php8.5-fpm.service mariadb.service\n')

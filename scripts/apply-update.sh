@@ -3,7 +3,7 @@
 # Stages files, backs up the previous code, verifies syntax, swaps directories,
 # checks live services and automatically restores the old code on failure.
 # Preserves project/state data. The known legacy helper unit is independently
-# corrected so a code rollback cannot start an optional database service.
+# corrected so a rollback cannot read cached code or start an optional database.
 set -Eeuo pipefail
 umask 077
 
@@ -103,6 +103,7 @@ if ! flock -n -x "$executor_lock_fd"; then
 fi
 
 controller=/opt/devstack/daemon/project_executor_sessions.py
+helper_command='/usr/bin/python3 -B -X pycache_prefix=/dev/null /opt/devstack/daemon/devstackd.py'
 
 protected_code_file() {
   local file="$1" path
@@ -117,14 +118,15 @@ protected_code_file() {
 check_executor_idle() {
   if [[ -e "$controller" || -L "$controller" ]]; then
     protected_code_file "$controller" || return 1
-    /usr/bin/python3 -I -S "$controller" check-update-locked
+    /usr/bin/python3 -I -S -B -X pycache_prefix=/dev/null "$controller" check-update-locked
   else
     # Stage-only mode validates the original journal in place. If there is
     # a journal, an installation without the controller must be exact #57.
     if [[ -e /var/lib/devstack/executor-sessions || -L /var/lib/devstack/executor-sessions ]]; then
       /usr/bin/python3 -I -S "$stage_dir/scripts/devstack-baseline.py" verify-installed || return 1
     fi
-    /usr/bin/python3 -I -S "$stage_dir/daemon/project_executor_sessions.py" check-staged-update-locked
+    /usr/bin/python3 -I -S -B -X pycache_prefix=/dev/null \
+      "$stage_dir/daemon/project_executor_sessions.py" check-staged-update-locked
   fi
 }
 
@@ -135,16 +137,31 @@ guard_idle() {
   fi
 }
 
+check_helper_launch() {
+  local effective prefix
+  prefix="{ path=/usr/bin/python3 ; argv[]=$helper_command ; ignore_errors=no ; "
+  effective="$(systemctl show -p ExecStart --value devstackd.service)" || return 1
+  if [[ "$effective" != "$prefix"* || ! "${effective#"$prefix"}" =~ ^[^{}]+\ \}$ ]]; then
+    echo 'DevStack helper launch differs from the cache-free command; review local systemd overrides.' >&2
+    return 1
+  fi
+}
+
+restart_helper() {
+  check_helper_launch && systemctl restart devstackd
+}
+
 if [[ -n "$baseline_id" ]]; then
   protected_code_file "$controller"
   protected_code_file "$baseline_tool"
   /usr/bin/python3 -I -S "$baseline_tool" verify "$baseline_id"
 fi
+flock -x "$project_lock_fd"
+/usr/bin/python3 -I -S "$baseline_tool" validate-update-source
 if [[ -e "$controller" || -L "$controller" ]]; then
-  flock -x "$project_lock_fd"
   guard_idle
-  flock -u "$project_lock_fd"
 fi
+flock -u "$project_lock_fd"
 
 if [[ ! -d /var/backups || -L /var/backups || -L /var/backups/devstack ]]; then
   echo 'Unsafe backup directory symlink.' >&2
@@ -154,6 +171,7 @@ install -d -m 0700 -o root -g root /var/backups/devstack
 backup_dir="$(mktemp -d /var/backups/devstack/update-XXXXXXXX)"
 stage_dir="$(mktemp -d /opt/.devstack-stage.XXXXXXXX)"
 prior_dir="$stage_dir.previous"
+clean_prior_dir="$stage_dir.previous-clean"
 old_moved=0
 helper_stopped=0
 notice_units_created=0
@@ -168,7 +186,7 @@ rollback() {
   set +e
   if [[ -n "$unit_tmp" ]]; then rm -f -- "$unit_tmp"; fi
   if [[ "$core_unit_changed" -eq 1 ]]; then
-    echo 'The compatible core-unit dependency correction is retained; the prior unit is in the protected backup.' >&2
+    echo 'The compatible cache-free helper unit is retained; the prior unit is in the protected backup.' >&2
   fi
   if [[ "$notice_units_created" -eq 1 ]]; then
     systemctl disable --now devstack-notifications.timer
@@ -180,15 +198,18 @@ rollback() {
     echo 'UPDATE FAILED — restoring previous installed application...' >&2
     # A starting Python helper can recreate the old directory while
     # writing its import cache if it runs between the two renames.
-    systemctl stop devstackd
     helper_stopped=1
+    systemctl stop devstackd
     flock -x "$project_lock_fd"
     # The exclusive executor guard has remained held since the verified
     # idle pre-swap check. An unhealthy new controller need not execute
     # before we restore the previous code.
+    local restore_dir="$prior_dir"
+    if [[ -d "$clean_prior_dir" ]]; then restore_dir="$clean_prior_dir"; fi
     if [[ ! -e /opt/devstack ]] || mv -T -- /opt/devstack "$stage_dir.failed"; then
-      if mv -T -- "$prior_dir" /opt/devstack; then
+      if mv -T -- "$restore_dir" /opt/devstack; then
         helper_stopped=1
+        if [[ "$restore_dir" == "$clean_prior_dir" ]]; then rm -rf -- "$prior_dir"; fi
       fi
     fi
     flock -u "$project_lock_fd"
@@ -196,12 +217,13 @@ rollback() {
       echo 'CRITICAL: automatic rollback failed; restore from protected backup!' >&2
     fi
   fi
-  if [[ "$helper_stopped" -eq 1 ]] && { ! systemctl restart devstackd || ! systemctl reload php8.5-fpm; }; then
+  if [[ "$helper_stopped" -eq 1 ]] && { ! restart_helper || ! systemctl reload php8.5-fpm; }; then
     echo 'CRITICAL: previous-code service restart failed; inspect the protected backup.' >&2
   fi
   if [[ "$notice_timer_was_active" -eq 1 ]]; then systemctl start devstack-notifications.timer; fi
   if [[ -d "$stage_dir" ]]; then rm -rf -- "$stage_dir"; fi
   if [[ -d "$stage_dir.failed" ]]; then rm -rf -- "$stage_dir.failed"; fi
+  if [[ ! -d "$prior_dir" && -d "$clean_prior_dir" ]]; then rm -rf -- "$clean_prior_dir"; fi
   echo "Previous-code backup: $backup_dir/installed" >&2
   exit "$status"
 }
@@ -210,7 +232,13 @@ trap 'rollback 130' INT
 trap 'rollback 143' TERM
 
 echo '[update] Backing up existing installed code (root-only)...'
-cp -a /opt/devstack "$backup_dir/installed"
+flock -x "$project_lock_fd"
+source_snapshot="$(/usr/bin/python3 -I -S "$baseline_tool" capture-update "${backup_dir##*/}")"
+flock -u "$project_lock_fd"
+if [[ "$source_snapshot" == legacy-* ]]; then
+  echo '[update] Recorded legacy Python cache and prepared a source-only backup.'
+  cp -a -- "$backup_dir/installed" "$clean_prior_dir"
+fi
 
 if [[ -n "$baseline_id" ]]; then
   echo '[update] Staging the sealed #57 baseline...'
@@ -224,7 +252,7 @@ else
     [[ "$status" -eq 3 ]]
   fi
   echo '[update] Staging updated application without changing live files...'
-  cp -a /opt/devstack/. "$stage_dir/"
+  cp -a "$backup_dir/installed/." "$stage_dir/"
   # Retire only the old installed Web Push code; previous-code backup is kept.
   rm -f -- "$stage_dir/push-helper.php" "$stage_dir/scripts/notification-push.py"
   install -m 0644 -o root -g root "$src/backend/security.php" "$stage_dir/security.php"
@@ -303,17 +331,27 @@ php-fpm8.5 -t
 
 # Only replace the exact unit previously shipped by DevStack. Do not
 # overwrite administrator customizations or follow a symlink. This change
-# is compatible with the old Python daemon and deliberately survives a
-# code rollback: restoring Wants=mariadb.service would wake a stopped DB.
+# is compatible with the old Python daemon and deliberately survives code
+# rollback or an abort before the swap, so the old daemon starts from source.
 unit_path=/etc/systemd/system/devstackd.service
 new_unit="$stage_dir/scripts/devstackd.service"
+if [[ -n "$baseline_id" ]]; then
+  # A sealed #57 tree keeps its original unit file for exact verification.
+  new_unit=/opt/devstack/scripts/devstackd.service
+  protected_code_file "$new_unit"
+fi
+grep -Fxq "ExecStart=$helper_command" "$new_unit"
 if [[ ! -f "$unit_path" || -L "$unit_path" ||
       "$(systemctl show -p FragmentPath --value devstackd.service)" != "$unit_path" ]]; then
   echo 'Unexpected DevStack helper unit location; refusing update.' >&2
   false
 fi
 if ! cmp -s "$unit_path" "$new_unit"; then
-  if ! cmp -s "$unit_path" <(sed -e '/^After=local-fs.target nginx.service php8.5-fpm.service$/s/$/ mariadb.service/' -e '/^Wants=nginx.service php8.5-fpm.service$/s/$/ mariadb.service/' "$new_unit"); then
+  old_launch='s|^ExecStart=.*|ExecStart=/usr/bin/python3 /opt/devstack/daemon/devstackd.py|'
+  if ! cmp -s "$unit_path" <(sed -e "$old_launch" "$new_unit") &&
+     ! cmp -s "$unit_path" <(sed -e "$old_launch" \
+       -e '/^After=local-fs.target nginx.service php8.5-fpm.service$/s/$/ mariadb.service/' \
+       -e '/^Wants=nginx.service php8.5-fpm.service$/s/$/ mariadb.service/' "$new_unit"); then
     echo 'DevStack helper unit has custom changes; review them before upgrading.' >&2
     false
   fi
@@ -325,6 +363,7 @@ if ! cmp -s "$unit_path" "$new_unit"; then
   unit_tmp=''
 fi
 systemctl daemon-reload
+check_helper_launch
 # Also catch a local drop-in or dependency symlink that would undo the
 # correction. Inspect the effective unit before any helper restart.
 dependencies="$(systemctl show --value -p Wants -p Requires -p Requisite -p BindsTo -p Upholds devstackd.service)"
@@ -350,10 +389,18 @@ install -d -m 0700 -o devstackweb -g devstackweb /var/lib/devstack-web
 # Create a missing session directory as the web account, not as root.
 runuser -u devstackweb -- mkdir -p -m 0700 /var/lib/devstack-web/sessions
 
-systemctl stop devstackd
 helper_stopped=1
+systemctl stop devstackd
 flock -x "$project_lock_fd"
 if ! guard_idle; then
+  flock -u "$project_lock_fd"
+  false
+fi
+if ! /usr/bin/python3 -I -S "$baseline_tool" verify-update-source "$source_snapshot"; then
+  flock -u "$project_lock_fd"
+  false
+fi
+if [[ -z "$baseline_id" ]] && ! /usr/bin/python3 -I -S "$baseline_tool" check-clean "$stage_dir"; then
   flock -u "$project_lock_fd"
   false
 fi
@@ -361,7 +408,7 @@ old_moved=1
 mv -T -- /opt/devstack "$prior_dir"
 mv -T -- "$stage_dir" /opt/devstack
 flock -u "$project_lock_fd"
-systemctl restart devstackd
+restart_helper
 helper_stopped=0
 systemctl reload php8.5-fpm
 
@@ -406,9 +453,12 @@ systemctl start devstack-notifications.service
 [[ "$(systemctl show -p ExecMainStatus --value devstack-notifications.service)" == 0 ]]
 systemctl enable --now devstack-notifications.timer
 systemctl is-active --quiet devstack-notifications.timer
+if [[ -z "$baseline_id" ]]; then
+  /usr/bin/python3 -I -S "$baseline_tool" check-clean /opt/devstack
+fi
 
 # Only remove the temporary previous directory after all health checks pass.
-rm -rf -- "$prior_dir"
+rm -rf -- "$prior_dir" "$clean_prior_dir"
 old_moved=0
 trap - ERR INT TERM
 if [[ -n "$baseline_id" ]]; then

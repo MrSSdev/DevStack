@@ -41,6 +41,7 @@ if __name__ == '__main__':
     fixture = Path(sys.argv[1])
     check_installation(fixture, ('project_registered_executor.py',) if registered_proof else ())
     sys.dont_write_bytecode = True
+    sys.pycache_prefix = '/dev/null'
     sys.path.insert(0, str(fixture / 'launcher'))
 
 from project_access import MAX_ENTRIES, visit

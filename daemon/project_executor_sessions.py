@@ -56,6 +56,7 @@ if __name__ == '__main__':
     except (OSError, ValueError):
         sys.exit('Session controller requires a protected installation and an isolated root interpreter')
     sys.dont_write_bytecode = True
+    sys.pycache_prefix = '/dev/null'
     sys.path.append(str(Path(__file__).absolute().parent))
 
 from project_executor import EXECUTOR_PROPERTIES, close_inherited_fds, identifier

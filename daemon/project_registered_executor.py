@@ -8,6 +8,7 @@ from pathlib import Path
 import pwd
 import re
 import stat
+import sys
 
 from project_access import PATH_FLAGS, descriptor_path, fingerprint, has_xattr
 from project_executor import (Session, close_inherited_fds, drop_credentials, identifier,
@@ -106,7 +107,16 @@ def installed_core():
         protected_control(path, directory=False)
     spec = importlib.util.spec_from_file_location('devstack_executor_core', INSTALLED_CORE)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # A fixture may load an older installed core before its own bootstrap
+    # has run. Disable cache reads and writes for the loader and its imports.
+    prefix, write_flag = sys.pycache_prefix, sys.dont_write_bytecode
+    sys.pycache_prefix = '/dev/null'
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.pycache_prefix = prefix
+        sys.dont_write_bytecode = write_flag
     return module
 
 

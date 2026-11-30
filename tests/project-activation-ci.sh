@@ -48,4 +48,11 @@ export DEVSTACK_CHROMIUM="$(command -v google-chrome)"
 # Use the same canonical source location and real second-stage updater.
 mkdir "$HOME/projects/devstack-source"
 cp -a backend daemon framework-installers scripts "$HOME/projects/devstack-source/"
-"$venv/bin/python" tests/project-activation-smoke.py
+# Exercise the exact session-aware release and a genuine older module whose
+# public service rows predate the autostart fields.
+session_source="$(mktemp -d "$HOME/projects/.devstack-session-baseline.XXXXXXXX")"
+git archive a8e7fc9fe1c4dd2871dca5cf2c1799e48d369ff6 | tar -x -C "$session_source"
+bash "$session_source/scripts/build-frontend.sh"
+old_services="$RUNNER_TEMP/devstack-previous-managed-services.py"
+git show bfbc51bef71b8af2b7e7a3bb09512546c377d661:daemon/managed_services.py > "$old_services"
+"$venv/bin/python" tests/project-activation-smoke.py "$session_source" "$old_services"
