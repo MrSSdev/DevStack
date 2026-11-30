@@ -117,14 +117,15 @@ protected_code_file() {
 check_executor_idle() {
   if [[ -e "$controller" || -L "$controller" ]]; then
     protected_code_file "$controller" || return 1
-    /usr/bin/python3 -I -S "$controller" check-update-locked
+    /usr/bin/python3 -I -S -B -X pycache_prefix=/dev/null "$controller" check-update-locked
   else
     # Stage-only mode validates the original journal in place. If there is
     # a journal, an installation without the controller must be exact #57.
     if [[ -e /var/lib/devstack/executor-sessions || -L /var/lib/devstack/executor-sessions ]]; then
       /usr/bin/python3 -I -S "$stage_dir/scripts/devstack-baseline.py" verify-installed || return 1
     fi
-    /usr/bin/python3 -I -S "$stage_dir/daemon/project_executor_sessions.py" check-staged-update-locked
+    /usr/bin/python3 -I -S -B -X pycache_prefix=/dev/null \
+      "$stage_dir/daemon/project_executor_sessions.py" check-staged-update-locked
   fi
 }
 
@@ -140,11 +141,12 @@ if [[ -n "$baseline_id" ]]; then
   protected_code_file "$baseline_tool"
   /usr/bin/python3 -I -S "$baseline_tool" verify "$baseline_id"
 fi
+flock -x "$project_lock_fd"
+/usr/bin/python3 -I -S "$baseline_tool" validate-update-source
 if [[ -e "$controller" || -L "$controller" ]]; then
-  flock -x "$project_lock_fd"
   guard_idle
-  flock -u "$project_lock_fd"
 fi
+flock -u "$project_lock_fd"
 
 if [[ ! -d /var/backups || -L /var/backups || -L /var/backups/devstack ]]; then
   echo 'Unsafe backup directory symlink.' >&2
@@ -154,6 +156,7 @@ install -d -m 0700 -o root -g root /var/backups/devstack
 backup_dir="$(mktemp -d /var/backups/devstack/update-XXXXXXXX)"
 stage_dir="$(mktemp -d /opt/.devstack-stage.XXXXXXXX)"
 prior_dir="$stage_dir.previous"
+clean_prior_dir="$stage_dir.previous-clean"
 old_moved=0
 helper_stopped=0
 notice_units_created=0
@@ -186,9 +189,12 @@ rollback() {
     # The exclusive executor guard has remained held since the verified
     # idle pre-swap check. An unhealthy new controller need not execute
     # before we restore the previous code.
+    local restore_dir="$prior_dir"
+    if [[ -d "$clean_prior_dir" ]]; then restore_dir="$clean_prior_dir"; fi
     if [[ ! -e /opt/devstack ]] || mv -T -- /opt/devstack "$stage_dir.failed"; then
-      if mv -T -- "$prior_dir" /opt/devstack; then
+      if mv -T -- "$restore_dir" /opt/devstack; then
         helper_stopped=1
+        if [[ "$restore_dir" == "$clean_prior_dir" ]]; then rm -rf -- "$prior_dir"; fi
       fi
     fi
     flock -u "$project_lock_fd"
@@ -202,6 +208,7 @@ rollback() {
   if [[ "$notice_timer_was_active" -eq 1 ]]; then systemctl start devstack-notifications.timer; fi
   if [[ -d "$stage_dir" ]]; then rm -rf -- "$stage_dir"; fi
   if [[ -d "$stage_dir.failed" ]]; then rm -rf -- "$stage_dir.failed"; fi
+  if [[ ! -d "$prior_dir" && -d "$clean_prior_dir" ]]; then rm -rf -- "$clean_prior_dir"; fi
   echo "Previous-code backup: $backup_dir/installed" >&2
   exit "$status"
 }
@@ -210,7 +217,13 @@ trap 'rollback 130' INT
 trap 'rollback 143' TERM
 
 echo '[update] Backing up existing installed code (root-only)...'
-cp -a /opt/devstack "$backup_dir/installed"
+flock -x "$project_lock_fd"
+source_snapshot="$(/usr/bin/python3 -I -S "$baseline_tool" capture-update "${backup_dir##*/}")"
+flock -u "$project_lock_fd"
+if [[ "$source_snapshot" == legacy-* ]]; then
+  echo '[update] Recorded legacy Python cache and prepared a source-only backup.'
+  cp -a -- "$backup_dir/installed" "$clean_prior_dir"
+fi
 
 if [[ -n "$baseline_id" ]]; then
   echo '[update] Staging the sealed #57 baseline...'
@@ -224,7 +237,7 @@ else
     [[ "$status" -eq 3 ]]
   fi
   echo '[update] Staging updated application without changing live files...'
-  cp -a /opt/devstack/. "$stage_dir/"
+  cp -a "$backup_dir/installed/." "$stage_dir/"
   # Retire only the old installed Web Push code; previous-code backup is kept.
   rm -f -- "$stage_dir/push-helper.php" "$stage_dir/scripts/notification-push.py"
   install -m 0644 -o root -g root "$src/backend/security.php" "$stage_dir/security.php"
@@ -357,6 +370,14 @@ if ! guard_idle; then
   flock -u "$project_lock_fd"
   false
 fi
+if ! /usr/bin/python3 -I -S "$baseline_tool" verify-update-source "$source_snapshot"; then
+  flock -u "$project_lock_fd"
+  false
+fi
+if [[ -z "$baseline_id" ]] && ! /usr/bin/python3 -I -S "$baseline_tool" check-clean "$stage_dir"; then
+  flock -u "$project_lock_fd"
+  false
+fi
 old_moved=1
 mv -T -- /opt/devstack "$prior_dir"
 mv -T -- "$stage_dir" /opt/devstack
@@ -406,9 +427,12 @@ systemctl start devstack-notifications.service
 [[ "$(systemctl show -p ExecMainStatus --value devstack-notifications.service)" == 0 ]]
 systemctl enable --now devstack-notifications.timer
 systemctl is-active --quiet devstack-notifications.timer
+if [[ -z "$baseline_id" ]]; then
+  /usr/bin/python3 -I -S "$baseline_tool" check-clean /opt/devstack
+fi
 
 # Only remove the temporary previous directory after all health checks pass.
-rm -rf -- "$prior_dir"
+rm -rf -- "$prior_dir" "$clean_prior_dir"
 old_moved=0
 trap - ERR INT TERM
 if [[ -n "$baseline_id" ]]; then

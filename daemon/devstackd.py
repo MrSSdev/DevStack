@@ -6,6 +6,14 @@ Supported operations are intentionally small and typed.
 """
 from __future__ import annotations
 
+import sys
+
+# Configure the interpreter before any installed imports. -B alone still
+# reads an existing .pyc. /dev/null cannot contain a cache directory.
+if __name__ == '__main__' or __file__ == '/opt/devstack/daemon/devstackd.py':
+    sys.pycache_prefix = '/dev/null'
+sys.dont_write_bytecode = True
+
 import base64
 from contextlib import nullcontext
 import hashlib
@@ -22,13 +30,9 @@ import socket
 import stat
 import struct
 import subprocess
-import sys
 import tempfile
 import time
 from typing import Any
-
-# Keep imports from writing inside the root-owned, replaceable code tree.
-sys.dont_write_bytecode = True
 
 CFG_FILE = pathlib.Path('/etc/devstack/server.json')
 STATE_FILE = pathlib.Path('/var/lib/devstack/projects.json')

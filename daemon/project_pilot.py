@@ -39,6 +39,7 @@ def check_installation():
 
 if __name__ == '__main__':
     check_installation()
+    sys.pycache_prefix = '/dev/null'
     sys.path.insert(0, str(INSTALLED.parent))
 
 from project_isolation_preflight import (CONFIG, REGISTRY, package_info, project_spec,

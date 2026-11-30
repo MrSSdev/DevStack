@@ -25,6 +25,12 @@ SESSION_CLI = '/opt/devstack/daemon/project_executor_sessions.py'
 SESSION_ROOT = Path('/var/lib/devstack/executor-sessions')
 ROLLBACK_CLI = '/opt/devstack/scripts/apply-update.sh'
 BASELINE_BACKUPS = Path('/var/backups/devstack')
+LEGACY_CACHE_MODULES = (
+    'daemon/project_pilot.py', 'daemon/project_isolation_preflight.py', 'daemon/project_idmap.py',
+    'daemon/project_mounts.py', 'daemon/project_access.py', 'daemon/project_data_views.py',
+    'daemon/project_runtime.py', 'daemon/project_http.py', 'daemon/project_lifecycle.py',
+    'daemon/project_runtime_identity.py', 'framework-installers/common.py',
+)
 FIXTURE_A, FIXTURE_B = 'executor-accept-a', 'executor-accept-b'
 SUBJECT = 'DevStack isolated smoke ' + secrets.token_hex(8)
 CA = '/usr/local/share/ca-certificates/devstack-activation.crt'
@@ -390,7 +396,8 @@ with executor.update_read_lock(), executor.registry_lock():
 print(json.dumps(receipt))
 '''
     proc = run('sudo', 'env', 'RUNNER_ENVIRONMENT=github-hosted',
-               '/usr/bin/python3', '-I', '-S', '-c', program, project, generation,
+               '/usr/bin/python3', '-I', '-S', '-B', '-X', 'pycache_prefix=/dev/null',
+               '-c', program, project, generation,
                check=False, timeout=60)
     assert proc.returncode == 0, (proc.stdout, proc.stderr)
     receipt = json.loads(proc.stdout)
@@ -561,7 +568,8 @@ with executor.registry_lock():
 print(sid)
 '''
     return run('sudo', 'env', 'RUNNER_ENVIRONMENT=github-hosted',
-               '/usr/bin/python3', '-I', '-S', '-c', program, project).stdout.strip()
+               '/usr/bin/python3', '-I', '-S', '-B', '-X', 'pycache_prefix=/dev/null',
+               '-c', program, project).stdout.strip()
 
 
 def guarded_downgrade_and_reupgrade(baseline_id, project, fresh_generation, prior_generation, sid):
@@ -630,6 +638,7 @@ source "$applier" --rollback-baseline "$backup"
     assert json.loads(http('/isolation-probe'))['uid'] == app_uid
     # The HTTPS probe itself can create a Laravel session in SQLite.
     before_upgrade = evidence()
+    populate_legacy_cache()
 
     upgraded = run('sudo', 'bash', 'scripts/apply-update.sh',
                    cwd=PROJECTS / 'devstack-source', check=False, timeout=120)
@@ -640,8 +649,30 @@ source "$applier" --rollback-baseline "$backup"
     assert evidence() == before_upgrade
     assert json.loads(http('/isolation-probe'))['uid'] == app_uid
     session_cleanup(sid)
+    check_clean_installation()
     print('PASS: guarded rollback to exact #57, preserved registry, TLS, SQLite and retired identity, '
           're-upgrade recovered terminal sessions without new allocation', flush=True)
+
+
+def populate_legacy_cache():
+    # Match the two directories and eleven artifacts from the used #57
+    # installation with genuine CPython output from its deployed sources.
+    assert not Path(SESSION_CLI).exists()
+    tree = '/opt/devstack'
+    run('sudo', '/usr/bin/python3', '-I', '-S', '-m', 'py_compile',
+        *(tree + '/' + name for name in LEGACY_CACHE_MODULES))
+    cache = run('sudo', 'find', tree, '-name', '*.pyc', '-printf', '%h\n').stdout.splitlines()
+    assert cache.count(tree + '/daemon/__pycache__') == 10, cache
+    assert cache.count(tree + '/framework-installers/__pycache__') == 1, cache
+    verifier = PROJECTS / 'devstack-source/scripts/devstack-baseline.py'
+    assert 'recognized legacy Python cache' in run(
+        'sudo', '/usr/bin/python3', '-I', '-S', str(verifier), 'verify-installed').stdout
+
+
+def check_clean_installation():
+    assert Path(SESSION_CLI).is_file()
+    run('sudo', '/usr/bin/python3', '-I', '-S', '/opt/devstack/scripts/devstack-baseline.py',
+        'check-clean', '/opt/devstack')
 
 
 def update_and_rollback(*, legacy=False):
@@ -649,6 +680,8 @@ def update_and_rollback(*, legacy=False):
     wait_manager()
     worker = source / 'scripts/notifications-worker.php'
     original = worker.read_bytes()
+    if legacy:
+        populate_legacy_cache()
     try:
         # Valid PHP, failed real systemd health check after the staged swap.
         worker.write_text('<?php exit(23);\n')
@@ -660,6 +693,7 @@ def update_and_rollback(*, legacy=False):
             assert baseline_id, (failure.stdout, failure.stderr)
             run('sudo', 'diff', '-qr', str(BASELINE_BACKUPS / baseline_id[1] / 'installed'), '/opt/devstack')
             assert not Path(SESSION_CLI).exists()
+            assert not run('sudo', 'find', '/opt/devstack', '-name', '__pycache__').stdout.strip()
     finally:
         worker.write_bytes(original)
     wait_manager()
@@ -671,8 +705,11 @@ def update_and_rollback(*, legacy=False):
     assert json.loads(http('/isolation-probe'))['uid'] != os.getuid()
     run('systemctl', 'is-active', '--quiet', 'devstack-notifications.timer')
     if legacy:
-        assert Path(SESSION_CLI).is_file()
-        print('PASS: failed first upgrade restored the exact #57 installation and healthy TLS application', flush=True)
+        check_clean_installation()
+        verifier = '/opt/devstack/scripts/devstack-baseline.py'
+        run('sudo', '/usr/bin/python3', '-I', '-S', verifier, 'verify', baseline_id[1])
+        print('PASS: failed first upgrade from cached #57 restored verified source and healthy TLS, '
+              'retry and seal verification passed', flush=True)
         return baseline_id[1]
 
 
@@ -849,6 +886,11 @@ def main():
     before_update = run('sudo', 'sha256sum', session_journal).stdout
     update_and_rollback()
     assert run('sudo', 'sha256sum', session_journal).stdout == before_update
+    project = next(project for project in rpc('status')['projects'] if project['slug'] == SLUG)
+    assert project['detected_framework']['name'] == 'Laravel'
+    check_clean_installation()
+    print('PASS: installed code stayed cache-free across the official installer, metadata, runtime, '
+          'helper restarts and executor sessions', flush=True)
 
     # A project with no local-mail opt-in has neither an SMTP listener nor
     # access to another registration's transport.

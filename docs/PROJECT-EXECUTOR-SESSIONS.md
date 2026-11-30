@@ -135,6 +135,71 @@ inventory before swapping. Terminal sessions keep their original receipts.
 A missing or incompatible backup, failed health check, or inconsistent
 session state requires review before any further code swap.
 
+### Python caches in older installations
+
+The daemon and pilot used to disable writes after Python had entered the
+script. Their local imports could still read existing cache. A caller that
+loaded an installed module through an import or a dynamic loader could also
+write its cache before the module had a chance to disable writes. The
+framework runner imports `common`, the registry and its adapter. Its normal
+developer UID has no write access to the installed tree. The metadata, CA,
+instruction and preflight workers only import the standard library. The
+Linux widget bridge normally runs with a read-only systemd view of `/opt`.
+The observed files identify the cached modules. They do not identify which
+past command wrote them. Checkout tests and `py_compile` operate in the
+developer checkout, separate from `/opt/devstack`.
+
+The installed import entry points disable writes and use `/dev/null` as
+the cache prefix, so Python resolves a cache to a path it cannot use.
+Dynamic imports have the same protection. The updater sets both options
+explicitly when invoking an older installed controller. `-B` by itself
+allows cache reads, and isolated mode `-I` ignores `PYTHON*` environment
+variables. The Linux widget bridge compiles the checked source directly.
+The existing systemd unit and developer tool settings keep their usual
+behavior.
+
+The updater recognizes legacy cache only beside the exact deployed #57
+or #58 code. The permitted cache directories are `daemon/__pycache__`,
+`framework-installers/__pycache__` and
+`framework-installers/laravel/__pycache__`. Each child must be an allowlisted
+module's regular CPython cache for the updater's Python version. The
+corresponding deployed source must be present in the pinned code digest.
+Both roots and files require root ownership, safe modes and ordinary
+filesystem entries. Links, mount aliases, unfamiliar entries, damaged
+headers, modified code or a changed inventory cause a refusal. Cache
+headers are used to recognize the file format. Cache bodies are never
+loaded as code during deployment.
+
+With the exclusive start guard and registry lock, the updater captures a
+source-only backup and checks the live inventory again. It checks the same
+inventory just before the swap, after stopping the helper. It leaves the
+live tree untouched until the normal swap. A failed deployment restores
+the validated source-only predecessor. New seals cover the complete backup
+tree. Existing seals are checked against every entry, including previously
+sealed empty directories. The updater leaves those backups intact. A
+supported #57 rollback may produce legacy caches again, which go through
+the same checks during re-upgrade.
+
+### Local verification of the cache fix
+
+After review and merge, use the normal update procedure on the existing
+Ubuntu 26.04 WSL2. If the updater refuses an unfamiliar cache or backup,
+keep the live tree and existing backups in place. Save the diagnostic and
+inspect the reported path's metadata before retrying. On the updated
+installation, check the installed tree and verify the existing #57 seal
+using its actual backup ID.
+
+```bash
+verifier=/opt/devstack/scripts/devstack-baseline.py
+sudo /usr/bin/python3 -I -S "$verifier" check-clean /opt/devstack
+sudo /usr/bin/python3 -I -S "$verifier" verify update-AbCd1234
+```
+
+Repeat the cleanliness check after the official Laravel installer, metadata
+display, helper restart and the existing Laravel/Livewire/Flux/Vite/SQLite/
+HTTPS/Mail regression. Use the certificate already trusted on this
+workstation. The rollback and re-upgrade test runs on a disposable CI runner.
+
 ## Local acceptance on the existing Ubuntu 26.04 WSL2
 
 Use a reviewed, merged commit and the normal update procedure. Apply no APT,
