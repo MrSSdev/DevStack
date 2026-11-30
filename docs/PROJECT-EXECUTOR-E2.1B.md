@@ -84,12 +84,10 @@ PHP/HTTP continue using their existing mounts and settings.
 The hosting check binds the current verified route and runtime
 incarnations. It does not attest every file in the running application's
 checkout or equate its mounts with a general enrolment policy for agent
-source. That would need a reviewed broader source policy. E2.1b.2 still
-needs a durable session controller, pre-start rechecks, revocation across
-stop/delete/restart, safe identity retirement and recovery. E2.2 owns
-authorization of agents and real data. Wider reads, writable checkout,
-dependency and instruction exposure, and Playwright require separate
-evidence and policy.
+source. That would need a reviewed broader source policy. [E2.1b.2 documents the durable session controller](PROJECT-EXECUTOR-SESSIONS.md)
+for this same profile. E2.2 owns agent authorization. Wider reads, writable
+checkout, dependency and instruction exposure, and Playwright require
+separate evidence and policy.
 
 ## Hosted acceptance
 

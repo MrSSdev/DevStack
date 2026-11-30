@@ -351,17 +351,42 @@ def start_smtp_listener(endpoint):
         raise
 
 
+def revoke_registered_sessions(project_id):
+    controller = INSTALLED.with_name('project_executor_sessions.py')
+    # The older standalone hosted pilot fixture has no installed executor.
+    if (not os.path.lexists(controller)
+            and not os.path.lexists(REGISTRY.parent / 'executor-sessions')):
+        return
+    for name in ('project_executor_sessions.py', 'project_executor.py', 'project_registered_executor.py'):
+        path = INSTALLED.with_name(name)
+        protected_parents(path)
+        protected_control(path, directory=False)
+        if path.lstat().st_nlink != 1:
+            raise ValueError('Aliased session controller module')
+    from project_executor_sessions import reconcile
+
+    reconcile(project_id=project_id, revoke=True)
+
+
 def control(action, target):
     if action == 'stop-id':
         pair = RegisteredPair(target)
+        revoke_registered_sessions(target)
         return {'project_id': target, 'status': pair.stop()}
     spec, project_id, _ = registered(target)
     base = journal(project_id)
     if action != 'start' and not os.path.lexists(base):
         return {'project': target, 'project_id': project_id, 'status': 'not-enrolled'}
     pair = pair_for(spec, project_id, provision=action == 'start' and not spec['isolated'])
-    state = {'start': pair.start, 'stop': pair.stop, 'status': pair.status,
-             'restart': pair.restart}[action]()
+    state = None
+    if spec['isolated']:
+        if action == 'start' and pair.status() == 'running':
+            state = 'running'
+        elif action in ('start', 'stop', 'restart'):
+            revoke_registered_sessions(project_id)
+    if state is None:
+        state = {'start': pair.start, 'stop': pair.stop, 'status': pair.status,
+                 'restart': pair.restart}[action]()
     return {'project': target, 'project_id': project_id, 'status': state,
             'preview_socket': str(pair.http.endpoint),
             'isolated_https': spec['isolated'],

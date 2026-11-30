@@ -472,6 +472,8 @@ def service_control(data: dict[str, Any]) -> dict[str, Any]:
         raise InputError('Potwierdz operacje uslugi.')
     if engine_busy():
         raise InputError('Najpierw poczekaj na zakonczenie instalacji frameworka.')
+    if data['service'] == 'nginx' and data['action'] in ('stop', 'restart'):
+        revoke_executor_sessions()
     return managed_services.schedule(data['service'], data['action'])
 
 
@@ -806,6 +808,16 @@ def reload_isolated_route(slug: str) -> None:
         retire_project_pool(slug)
 
 
+def revoke_executor_sessions(project_id=None) -> None:
+    # Caller holds the existing registry lock through the hosting transaction.
+    from project_executor_sessions import ERRORS, reconcile
+
+    try:
+        reconcile(project_id=project_id, revoke=True)
+    except ERRORS as exc:
+        raise InputError('Nie potwierdzono zakonczenia sesji wykonawczych. ' + str(exc)) from None
+
+
 def change_project_isolation(slug: str, *, activate: bool) -> dict[str, Any]:
     """Root CLI only. Caller holds the shared project operations lock."""
     from project_pilot import pair_for, registered
@@ -826,10 +838,16 @@ def change_project_isolation(slug: str, *, activate: bool) -> dict[str, Any]:
             raise InputError('Niespojna konfiguracja izolowanego projektu.')
         pair = pair_for(spec, project_id)
         if activate:
-            if os.path.lexists(legacy_fpm_socket(slug)):
+            status = pair.status()
+            retire_pool = os.path.lexists(legacy_fpm_socket(slug))
+            if status != 'running' or retire_pool:
+                revoke_executor_sessions(project_id)
+            if retire_pool:
                 retire_project_pool(slug)
-            return {'project': slug, 'project_id': project_id, 'status': pair.start(),
+            return {'project': slug, 'project_id': project_id,
+                    'status': status if status == 'running' else pair.start(),
                     'isolated_https': True}
+        revoke_executor_sessions(project_id)
         try:
             # An explicit administrator rollback is the only path back to
             # the canonical ordinary vhost. Keep intent until it commits.
@@ -858,6 +876,7 @@ def change_project_isolation(slug: str, *, activate: bool) -> dict[str, Any]:
     if (not managed_site_link(slug) or not protected_config_matches(site_path(slug), ordinary)
             or not protected_config_matches(pool_path(slug), legacy_pool)):
         raise InputError('Zwykla konfiguracja projektu odbiega od konfiguracji DevStack.')
+    revoke_executor_sessions(project_id)
     pair = pair_for(spec, project_id, provision=True)
     pair.stop()
     project['isolation_id'] = project_id
@@ -894,7 +913,8 @@ def recover_isolated_projects() -> None:
         try:
             spec, project_id, _ = registered(slug)
             ordinary, isolated, legacy_pool = project_host_configs(slug, project, project_id)
-            if not isolated_route_matches(slug, project_id, isolated):
+            repair_route = not isolated_route_matches(slug, project_id, isolated)
+            if repair_route:
                 # Recover only known transaction artifacts. A foreign vhost,
                 # enabled link or pool needs an administrator's attention.
                 site, pool = site_path(slug), pool_path(slug)
@@ -907,17 +927,25 @@ def recover_isolated_projects() -> None:
                         and (linked or protected_config_matches(site, ordinary))))
                         or (os.path.lexists(pool) and not protected_config_matches(pool, legacy_pool))):
                     raise InputError('Unrecognized isolated hosting configuration')
+            retire_pool = not repair_route and os.path.lexists(legacy_fpm_socket(slug))
+            pair = pair_for(spec, project_id)
+            status = pair.status()
+            if not (repair_route or retire_pool or status != 'running'):
+                continue
+            # Hold the caller's registry lock from revocation through the
+            # first hosting write and every subsequent repair.
+            revoke_executor_sessions(project_id)
+            if repair_route:
                 set_isolated_route(slug, project_id, isolated)
                 if interrupted_delete:
                     replace_host_config(enabled, link=site)
                 test_project_host_configs()
                 reload_isolated_route(slug)
-            elif os.path.lexists(legacy_fpm_socket(slug)):
+            elif retire_pool:
                 retire_project_pool(slug)
-            pair = pair_for(spec, project_id)
-            if pair.status() == 'degraded':
+            if status == 'degraded':
                 pair.restart()
-            else:
+            elif status != 'running':
                 pair.start()
         except (InputError, OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as exc:
             print(f'Isolated project recovery refused for {slug!r}: {exc}', file=sys.stderr)
@@ -1255,6 +1283,8 @@ def delete_project(data: dict[str, Any]) -> dict[str, str]:
             raise InputError('Niespojne dane MariaDB. Niczego nie usunieto.')
         require_mariadb_available()
 
+    if project.get('project_id'):
+        revoke_executor_sessions(project['project_id'])
     with tempfile.TemporaryDirectory(prefix='.delete-' + slug + '-', dir=STATE_FILE.parent) as work:
         staged = pathlib.Path(work)
         saved_site = staged / 'nginx.conf'
@@ -1385,6 +1415,8 @@ def update_config(data: dict[str, Any]) -> dict[str, str]:
     after = nginx_conf(slug, p['domain'], pub, p['https'], overrides, assets)
     if after == before:
         return {'message': 'Brak zmian w konfiguracji.', **validated}
+    if p.get('project_id'):
+        revoke_executor_sessions(p['project_id'])
     backup = nginx_backup_path(slug)
     backup.write_text(before, encoding='utf-8')
     target.write_text(after, encoding='utf-8')
@@ -2121,11 +2153,16 @@ def handle(raw: bytes, *, serialize=False) -> bytes:
 
 
 def serve() -> None:
+    from project_executor_sessions import ERRORS as SESSION_ERRORS, reconcile as reconcile_sessions
     from project_pilot import registry_lock
 
     config()
     ensure_project_registry()
     with registry_lock():
+        try:
+            reconcile_sessions(restart=True)
+        except SESSION_ERRORS as exc:
+            print('Executor recovery blocked: ' + str(exc), file=sys.stderr)
         recover_engine_job()
         recover_isolated_projects()
     uid = pwd.getpwnam('devstackweb').pw_uid
@@ -2144,7 +2181,21 @@ def serve() -> None:
     request_windows_hosts_sync()
     print('DevStack local helper listening', flush=True)
     manager = instruction_manager()
+    next_session_check = 0
+    previous_session_error = None
     while True:
+        if time.monotonic() >= next_session_check:
+            next_session_check = time.monotonic() + 3
+            try:
+                with registry_lock(blocking=False):
+                    reconcile_sessions()
+                previous_session_error = None
+            except BlockingIOError:
+                pass
+            except SESSION_ERRORS as exc:
+                if str(exc) != previous_session_error:
+                    previous_session_error = str(exc)
+                    print('Executor status check blocked: ' + previous_session_error, file=sys.stderr)
         if engine_busy():
             with registry_lock():
                 poll_engine_results()

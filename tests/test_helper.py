@@ -365,7 +365,15 @@ class ValidationTests(unittest.TestCase):
                  patch.object(d,'site_path',return_value=site), \
                  patch.object(d,'site_link_path',return_value=enabled), \
                  patch.object(d,'pool_path',return_value=pool), \
-                 patch.object(d,'run',side_effect=fake_run):
+                 patch.object(d,'run',side_effect=fake_run), \
+                 patch.object(d,'revoke_executor_sessions') as revoke:
+                revoke.side_effect = d.InputError('Executor cleanup unconfirmed')
+                with self.assertRaisesRegex(d.InputError, 'cleanup unconfirmed'):
+                    d.delete_project({'slug':'demo','confirmation':'demo','delete_database':False})
+                self.assertEqual(cmds, [])
+                self.assertTrue(enabled.is_symlink())
+                self.assertEqual(json.loads(statefile.read_text()), {'demo':meta})
+                revoke.side_effect = None
                 with self.assertRaisesRegex(RuntimeError,'nginx verification failed'):
                     d.delete_project({'slug':'demo','confirmation':'demo','delete_database':False})
             self.assertEqual(json.loads(statefile.read_text()), {'demo':meta})

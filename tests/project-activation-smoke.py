@@ -1,4 +1,5 @@
 """Real acceptance of the installed isolated HTTPS and Mailpit integration."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -20,6 +21,11 @@ PROJECTS = Path.home() / 'projects'
 PROJECT = PROJECTS / SLUG
 REGISTRY = '/var/lib/devstack/projects.json'
 PILOT = '/opt/devstack/daemon/project_pilot.py'
+SESSION_CLI = '/opt/devstack/daemon/project_executor_sessions.py'
+SESSION_ROOT = Path('/var/lib/devstack/executor-sessions')
+ROLLBACK_CLI = '/opt/devstack/scripts/apply-update.sh'
+BASELINE_BACKUPS = Path('/var/backups/devstack')
+FIXTURE_A, FIXTURE_B = 'executor-accept-a', 'executor-accept-b'
 SUBJECT = 'DevStack isolated smoke ' + secrets.token_hex(8)
 CA = '/usr/local/share/ca-certificates/devstack-activation.crt'
 REGISTERED_EXECUTOR = Path(__file__).with_name('project-executor-registered-smoke.py').resolve()
@@ -290,10 +296,11 @@ $db->exec("INSERT INTO isolation_proof VALUES (3)");
 ''', cwd=PROJECT)
 
 
-def create(slug, *, laravel=False):
+def create(slug, *, laravel=False, starter_kit='livewire', local_mail=None):
     return rpc('create', slug=slug, domain=slug + '.test', name=slug, webroot='public',
-               database=False, https=True, local_mail=laravel, engine='laravel' if laravel else 'none',
-               starter_kit='livewire' if laravel else 'none', installer_options={})
+               database=False, https=True, local_mail=laravel if local_mail is None else local_mail,
+               engine='laravel' if laravel else 'none',
+               starter_kit=starter_kit if laravel else 'none', installer_options={})
 
 
 def delete(slug):
@@ -320,7 +327,324 @@ def wait_manager():
     until(ready)
 
 
-def update_and_rollback():
+def session_command(*args, success=True):
+    proc = run('sudo', '/usr/bin/python3', '-I', '-S', SESSION_CLI, *args,
+               check=False, timeout=60)
+    if success is not None:
+        assert (proc.returncode == 0) == success, (args[0], proc.stdout, proc.stderr)
+    return json.loads(proc.stdout) if proc.stdout else proc.stderr
+
+
+def session_running(sid):
+    result = session_command('status', sid)
+    return result if result['state'] == 'running' else None
+
+
+def session_ended(sid):
+    receipt = session_command('status', sid, success=None)
+    assert isinstance(receipt, dict), receipt
+    return receipt if receipt['state'] in ('finished', 'failed', 'recovery_required') else None
+
+
+def executor_unit(sid):
+    return 'devstack-executor-session-' + sid + '.service'
+
+
+def session_cleanup(sid):
+    unit = executor_unit(sid)
+    assert not Path('/run', unit.removesuffix('.service')).exists()
+    assert not any('/run/' + unit.removesuffix('.service') in line
+                   for line in Path('/proc/self/mountinfo').read_text().splitlines())
+    active = run('systemctl', 'is-active', unit, check=False)
+    assert active.stdout.strip() in ('inactive', 'failed'), active
+    assert run('sudo', 'test', '!', '-e', str(SESSION_ROOT / ('session-' + sid) / 'output')).returncode == 0
+
+
+def wait_installer(slug):
+    def scaffolded():
+        candidate = registry().get(slug)
+        if candidate and candidate.get('engine_status') == 'ready':
+            return candidate['project_id']
+        job = json.loads(run('sudo', 'cat', '/var/lib/devstack/engine-job.json').stdout)
+        if job['state'] == 'failed':
+            raise AssertionError(job['message'])
+        return None
+    return until(scaffolded, timeout=650)
+
+
+def start_timeout_fixture(project, generation):
+    # Shorten only this test's manager-side enqueue. The installed worker
+    # and its cleanup still run through the same systemd and journal paths.
+    assert os.environ.get('GITHUB_ACTIONS') == 'true'
+    program = '''
+import json, os, pathlib, sys
+assert os.geteuid() == 0 and sys.flags.isolated and sys.flags.no_site
+assert os.getenv('RUNNER_ENVIRONMENT') == 'github-hosted'
+assert 'microsoft' not in pathlib.Path('/proc/sys/kernel/osrelease').read_text().lower()
+sys.path.append('/opt/devstack/daemon')
+import project_executor_sessions as executor
+executor.check_installation()
+executor.RUNTIME_SECONDS = 8
+with executor.update_read_lock(), executor.registry_lock():
+    receipt = executor.start(executor.Journal(), *sys.argv[1:], 'fixture-agent')
+print(json.dumps(receipt))
+'''
+    proc = run('sudo', 'env', 'RUNNER_ENVIRONMENT=github-hosted',
+               '/usr/bin/python3', '-I', '-S', '-c', program, project, generation,
+               check=False, timeout=60)
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    receipt = json.loads(proc.stdout)
+    assert receipt['state'] == 'starting', receipt
+    return receipt['session_id']
+
+
+def check_executor_sessions(baseline_id):
+    rejected = run('/usr/bin/python3', '-I', '-S', SESSION_CLI, 'status', 'a' * 32, check=False)
+    assert rejected.returncode != 0 and 'isolated root interpreter' in rejected.stderr
+    for op in ('executor_start', 'executor_stop', 'executor_status'):
+        rpc(op, success=False)
+
+    ids = {}
+    keys = {}
+    generations = {FIXTURE_A: [secrets.token_hex(16) for _ in range(3)],
+                   FIXTURE_B: [secrets.token_hex(16) for _ in range(4)]}
+    session_ids = set()
+    try:
+        for slug, markers in generations.items():
+            create(slug, laravel=True, starter_kit='none', local_mail=False)
+            key = keys[slug] = wait_installer(slug)
+            assert pilot('activate', slug)['project_id'] == key
+            for gen in markers:
+                marker = PROJECTS / slug / ('devstack-executor-proof-' + gen)
+                marker.mkdir(mode=0o700)
+                proof = marker / 'source.txt'
+                proof.write_text(f'DevStack executor proof {gen}\n', encoding='ascii')
+                proof.chmod(0o600)
+                assert (proof.stat().st_uid, proof.stat().st_gid) == (os.getuid(), os.getgid())
+
+        def start_fixture(slug, index, *, success=True):
+            receipt = session_command('start', '--disposable', keys[slug], generations[slug][index],
+                                      'fixture-agent', success=success)
+            if isinstance(receipt, dict):
+                session_ids.add(receipt['session_id'])
+            return receipt
+
+        pairs = [(FIXTURE_A, 0), (FIXTURE_A, 1), (FIXTURE_B, 0)]
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            receipts = [pool.submit(start_fixture, *pair) for pair in pairs]
+            for pair, future in zip(pairs, receipts):
+                ids[pair] = future.result()['session_id']
+            running = [pool.submit(until, lambda sid=sid: session_running(sid))
+                       for sid in ids.values()]
+            assert all(result.result()['state'] == 'running' for result in running)
+        a, a2, b = ids.values()
+        accounts = [json.loads(run('sudo', 'cat', str(
+            SESSION_ROOT / ('session-' + sid) / 'identity-s.json')).stdout) for sid in (a, a2, b)]
+        assert len({entry['uid'] for entry in accounts}) == len({entry['gid'] for entry in accounts}) == 3
+        for sid in (a, a2, b):
+            cgroup = run('systemctl', 'show', '-p', 'ControlGroup', '--value', executor_unit(sid)).stdout.strip()
+            assert cgroup == '/system.slice/' + executor_unit(sid), cgroup
+        assert start_fixture(FIXTURE_A, 0)['session_id'] == a
+        installed = Path(SESSION_CLI).stat().st_ino
+        source = PROJECTS / 'devstack-source'
+        blocked = run('sudo', 'bash', 'scripts/apply-update.sh', cwd=source, check=False)
+        assert blocked.returncode and 'could not be confirmed idle' in blocked.stderr, blocked
+        assert_rollback_refused(baseline_id, 'could not be confirmed idle')
+        assert Path(SESSION_CLI).stat().st_ino == installed
+
+        assert session_command('stop', a)['reason'] == 'stopped'
+        assert session_command('stop', a)['reason'] == 'stopped'
+        session_cleanup(a)
+        assert session_running(a2) and session_running(b)
+        assert pilot('status', FIXTURE_A)['status'] == pilot('status', FIXTURE_B)['status'] == 'running'
+        assert pilot('deactivate', FIXTURE_A)['status'] == 'ordinary'
+        assert session_command('status', a2)['reason'] == 'revoked'
+        session_cleanup(a2)
+        assert session_running(b)
+        run('sudo', 'systemctl', 'kill', '--signal=SIGKILL', '--kill-whom=all', '--', executor_unit(b))
+        receipt = until(lambda: session_ended(b))
+        assert receipt['reason'] == 'proof-incomplete', receipt
+        session_cleanup(b)
+
+        reloaded = start_fixture(FIXTURE_B, 1)['session_id']
+        until(lambda: session_running(reloaded))
+        run('sudo', 'systemctl', 'restart', 'devstackd')
+        wait_manager()
+        assert session_command('status', reloaded, success=False)['reason'] == 'controller-restarted'
+        assert start_fixture(FIXTURE_B, 1, success=False)['session_id'] == reloaded
+        session_cleanup(reloaded)
+        assert pilot('status', FIXTURE_B)['status'] == 'running'
+
+        assert pilot('activate', FIXTURE_A)['isolated_https']
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            contender = pool.submit(start_fixture, FIXTURE_A, 2, success=None)
+            removal = pool.submit(delete, FIXTURE_A)
+            raced = contender.result()
+            removal.result()
+        if isinstance(raced, dict):
+            sid = raced['session_id']
+            assert session_command('status', sid)['reason'] == 'revoked'
+            session_cleanup(sid)
+        else:
+            assert 'registration no longer exists' in raced, raced
+        assert (PROJECTS / FIXTURE_A / 'database/database.sqlite').is_file()
+        create(FIXTURE_A)
+        assert registry()[FIXTURE_A]['project_id'] != keys[FIXTURE_A]
+        assert 'registration no longer exists' in session_command(
+            'start', '--disposable', keys[FIXTURE_A], secrets.token_hex(16), 'fixture-agent', success=False)
+        for account in accounts:
+            assert run('getent', 'passwd', account['account']).stdout.rstrip().endswith(':/usr/sbin/nologin')
+        assert pilot('status', FIXTURE_B)['status'] == 'running'
+
+        timed = start_timeout_fixture(keys[FIXTURE_B], generations[FIXTURE_B][2])
+        session_ids.add(timed)
+        until(lambda: session_running(timed))
+        timed_unit = executor_unit(timed)
+        limit = run('systemctl', 'show', '-p', 'RuntimeMaxUSec', '--value', timed_unit)
+        assert limit.stdout.strip() == '8s', limit
+        receipt = until(lambda: session_ended(timed))
+        assert receipt['reason'] == 'proof-incomplete', receipt
+        session_cleanup(timed)
+
+        def manager_timeout():
+            event = run('sudo', 'journalctl', '--no-pager', '-u', timed_unit,
+                        '--grep', "Service reached runtime time limit|Failed with result 'timeout'",
+                        check=False)
+            return event.stdout if event.returncode == 0 else None
+
+        try:
+            until(manager_timeout, timeout=8)
+        except AssertionError:
+            journal = run('sudo', 'journalctl', '--no-pager', '-u', timed_unit, '-n', '16', check=False)
+            raise AssertionError((receipt, journal.stdout, journal.stderr)) from None
+        print('PASS: three registered sessions, independent stop, cutover, crash, timeout, '
+              'restart without replay, update refusal and delete/recreate race', flush=True)
+        guarded_downgrade_and_reupgrade(baseline_id, keys[FIXTURE_B], generations[FIXTURE_B][3],
+                                        generations[FIXTURE_B][1], reloaded)
+    finally:
+        for sid in session_ids:
+            session_command('stop', sid, success=None)
+        for slug, markers in generations.items():
+            if slug in registry():
+                delete(slug)
+            for gen in markers:
+                marker = PROJECTS / slug / ('devstack-executor-proof-' + gen)
+                if marker.is_dir():
+                    (marker / 'source.txt').unlink()
+                    marker.rmdir()
+
+
+def assert_rollback_refused(baseline_id, reason):
+    installed = Path(SESSION_CLI).stat().st_ino
+    result = run('sudo', 'bash', ROLLBACK_CLI, '--rollback-baseline', baseline_id, check=False)
+    assert result.returncode and reason in result.stderr, result
+    assert Path(SESSION_CLI).stat().st_ino == installed
+
+
+def unconfirmed_fixture(project):
+    program = '''
+import os, pathlib, secrets, sys
+assert os.getenv('RUNNER_ENVIRONMENT') == 'github-hosted'
+assert 'microsoft' not in pathlib.Path('/proc/sys/kernel/osrelease').read_text().lower()
+sys.path.append('/opt/devstack/daemon')
+import project_executor_sessions as executor
+executor.check_installation()
+sid = secrets.token_hex(16)
+with executor.registry_lock():
+    executor.Journal().save(sid, {
+        'request': {'schema': 1, 'session_id': sid, 'project_id': sys.argv[1],
+                    'agent_id': 'fixture-agent', 'generation': secrets.token_hex(16),
+                    'profile': executor.PROFILE},
+        'nonce': secrets.token_hex(16), 'state': 'recovery_required',
+        'binding': None, 'identity': None, 'invocation': None, 'reason': 'unit-unconfirmed',
+    })
+print(sid)
+'''
+    return run('sudo', 'env', 'RUNNER_ENVIRONMENT=github-hosted',
+               '/usr/bin/python3', '-I', '-S', '-c', program, project).stdout.strip()
+
+
+def guarded_downgrade_and_reupgrade(baseline_id, project, fresh_generation, prior_generation, sid):
+    uncertain = unconfirmed_fixture(project)
+    try:
+        assert session_command('status', uncertain, success=False)['state'] == 'recovery_required'
+        assert_rollback_refused(baseline_id, 'could not be confirmed idle')
+    finally:
+        assert session_command('stop', uncertain)['state'] == 'finished'
+
+    foreign = executor_unit(secrets.token_hex(16))
+    run('sudo', 'systemd-run', '--quiet', '--collect', '--unit=' + foreign,
+        '--description=Untracked disposable acceptance unit', '/usr/bin/sleep', '60')
+    try:
+        assert_rollback_refused(baseline_id, 'Untracked executor resources')
+        run('systemctl', 'is-active', '--quiet', foreign)
+    finally:
+        run('sudo', 'systemctl', 'stop', '--', foreign)
+    until(lambda: run('systemctl', 'show', '-p', 'LoadState', '--value', foreign,
+                      check=False).stdout.strip() == 'not-found')
+
+    baseline = str(BASELINE_BACKUPS / baseline_id / 'installed')
+    records = str(SESSION_ROOT / 'journal.json')
+    cert = f'/etc/devstack/certs/{SLUG}.pem'
+    database = str(PROJECT / 'database/database.sqlite')
+    identity = str(SESSION_ROOT / ('session-' + sid) / 'identity-s.json')
+    previous = session_command('status', sid, success=False)
+    retained = json.loads(run('sudo', 'cat', identity).stdout)
+
+    def evidence():
+        return (run('sudo', 'sha256sum', REGISTRY, cert, database, records, identity).stdout,
+                run('getent', 'passwd', retained['account']).stdout,
+                run('getent', 'group', retained['account']).stdout)
+
+    app_uid = json.loads(http('/isolation-probe'))['uid']
+    original = evidence()
+    # Instrument the actual root transaction only on the disposable runner.
+    # DEBUG fires after the last idle check, immediately before the first
+    # rename. The competing installed command must fail at the start guard.
+    race = r'''
+set -T
+applier="$1"
+backup="$2"
+proof_project="$3"
+proof_generation="$4"
+trap '
+  if [[ "$BASH_COMMAND" == '\''mv -T -- /opt/devstack "$prior_dir"'\'' ]]; then
+    if response="$(timeout 5 /usr/bin/python3 -I -S /opt/devstack/daemon/project_executor_sessions.py \
+      start --disposable "$proof_project" "$proof_generation" fixture-agent 2>&1)"; then
+      exit 1
+    fi
+    [[ "$response" == *"start refused during a DevStack update"* ]] || exit 1
+    echo "PASS: competing start refused immediately before swap"
+  fi
+' DEBUG
+source "$applier" --rollback-baseline "$backup"
+'''
+    rolled_back = run('sudo', 'bash', '-c', race, 'devstack-rollback-probe', ROLLBACK_CLI,
+                      baseline_id, project, fresh_generation, check=False, timeout=120)
+    assert rolled_back.returncode == 0, (rolled_back.stdout, rolled_back.stderr)
+    assert 'PASS: competing start refused immediately before swap' in rolled_back.stdout
+    assert not Path(SESSION_CLI).exists()
+    run('sudo', 'diff', '-qr', baseline, '/opt/devstack')
+    wait_manager()
+    assert evidence() == original
+    assert json.loads(http('/isolation-probe'))['uid'] == app_uid
+    # The HTTPS probe itself can create a Laravel session in SQLite.
+    before_upgrade = evidence()
+
+    upgraded = run('sudo', 'bash', 'scripts/apply-update.sh',
+                   cwd=PROJECTS / 'devstack-source', check=False, timeout=120)
+    assert upgraded.returncode == 0, (upgraded.stdout, upgraded.stderr)
+    wait_manager()
+    replay = session_command('start', '--disposable', project, prior_generation, 'fixture-agent', success=False)
+    assert replay == previous
+    assert evidence() == before_upgrade
+    assert json.loads(http('/isolation-probe'))['uid'] == app_uid
+    session_cleanup(sid)
+    print('PASS: guarded rollback to exact #57, preserved registry, TLS, SQLite and retired identity, '
+          're-upgrade recovered terminal sessions without new allocation', flush=True)
+
+
+def update_and_rollback(*, legacy=False):
     source = PROJECTS / 'devstack-source'
     wait_manager()
     worker = source / 'scripts/notifications-worker.php'
@@ -330,6 +654,12 @@ def update_and_rollback():
         worker.write_text('<?php exit(23);\n')
         failure = run('sudo', 'bash', 'scripts/apply-update.sh', cwd=source, check=False, timeout=120)
         assert failure.returncode != 0 and 'restoring previous' in failure.stderr, failure
+        if legacy:
+            baseline_id = re.search(r'Supported #57 rollback backup: (update-[A-Za-z0-9]{8})',
+                                    failure.stdout)
+            assert baseline_id, (failure.stdout, failure.stderr)
+            run('sudo', 'diff', '-qr', str(BASELINE_BACKUPS / baseline_id[1] / 'installed'), '/opt/devstack')
+            assert not Path(SESSION_CLI).exists()
     finally:
         worker.write_bytes(original)
     wait_manager()
@@ -340,6 +670,10 @@ def update_and_rollback():
     wait_manager()
     assert json.loads(http('/isolation-probe'))['uid'] != os.getuid()
     run('systemctl', 'is-active', '--quiet', 'devstack-notifications.timer')
+    if legacy:
+        assert Path(SESSION_CLI).is_file()
+        print('PASS: failed first upgrade restored the exact #57 installation and healthy TLS application', flush=True)
+        return baseline_id[1]
 
 
 def main():
@@ -430,6 +764,7 @@ def main():
     assert 'izolowanego HTTPS' in rpc('update_config', success=False, slug=SLUG, rules='')
     assert 'izolowanego HTTPS' in rpc('update_full_config', success=False, slug=SLUG, full_config=ordinary_config)
 
+    baseline_id = update_and_rollback(legacy=True)
     generation = secrets.token_hex(16)
     marker = PROJECT / ('devstack-executor-proof-' + generation)
     marker.mkdir(mode=0o700)
@@ -509,7 +844,11 @@ def main():
     assert available.is_symlink()
     assert json.loads(http('/isolation-probe'))['uid'] == probe['uid']
     assert all(str(path) + '/' not in Path('/proc/self/mountinfo').read_text() for path in run_dirs)
+    check_executor_sessions(baseline_id)
+    session_journal = str(SESSION_ROOT / 'journal.json')
+    before_update = run('sudo', 'sha256sum', session_journal).stdout
     update_and_rollback()
+    assert run('sudo', 'sha256sum', session_journal).stdout == before_update
 
     # A project with no local-mail opt-in has neither an SMTP listener nor
     # access to another registration's transport.

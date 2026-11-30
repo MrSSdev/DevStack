@@ -154,6 +154,14 @@ class SourceTests(unittest.TestCase):
                 self.assertNotEqual(executor.source_reference(replacement), reference)
                 self.assertNotEqual(os.fstat(replacement[-1]).st_ino, os.fstat(original[-1]).st_ino)
 
+    def test_live_binding_ignores_unrelated_checkout_changes_only(self):
+        with executor.source_descriptors(self.registration, GENERATION) as fds:
+            before = executor.source_reference(fds, live=True)
+            (self.root / 'unrelated').mkdir()
+            self.assertEqual(executor.source_reference(fds, live=True), before)
+            self.marker.write_bytes(b'changed contents')
+            self.assertNotEqual(executor.source_reference(fds, live=True), before)
+
     def test_component_replacement_after_the_pinned_read_blocks_enrollment(self):
         session = Mock(record=Path('/unused'))
         session.request.return_value = REQUEST

@@ -83,7 +83,6 @@ EXECUTOR_PROPERTIES = (
     '--property=TimeoutStopSec=3s',
     '--property=TasksMax=64',
     '--property=UMask=0077',
-    '--property=LimitFSIZE=16M',
     '--property=LimitCORE=0',
     '--property=StandardInput=null',
     '--property=StandardError=inherit',
@@ -157,7 +156,8 @@ class Session:
             raise ValueError('Executor unit or runtime directory already exists')
         return [SYSTEMD_RUN, '--quiet', '--wait', '--collect', '--service-type=exec',
                 '--unit=' + self.unit, '--description=' + self.description,
-                *EXECUTOR_PROPERTIES, '--property=RuntimeMaxSec=' + str(runtime_seconds) + 's',
+                *EXECUTOR_PROPERTIES, '--property=LimitFSIZE=16M',
+                '--property=RuntimeMaxSec=' + str(runtime_seconds) + 's',
                 '--property=RuntimeDirectory=' + self.runtime_directory,
                 '--property=RuntimeDirectoryMode=0711',
                 '--property=StandardOutput=file:' + str(self.record / 'output'),

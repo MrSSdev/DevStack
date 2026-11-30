@@ -66,7 +66,7 @@ cp -a "$SRC/backend/mail-preview.php" /opt/devstack/mail-preview.php
 for item in notifications.php; do
   install -m 0644 -o root -g root "$SRC/backend/$item" "/opt/devstack/$item"
 done
-for item in notifications-worker.php devstack-notifications.service devstack-notifications.timer devstackd.service; do
+for item in notifications-worker.php devstack-notifications.service devstack-notifications.timer devstackd.service apply-update.sh devstack-baseline.py; do
   install -m 0644 -o root -g root "$SRC/scripts/$item" "/opt/devstack/scripts/$item"
 done
 install -m 0644 -o root -g root "$SRC/daemon/devstackd.py" /opt/devstack/daemon/devstackd.py
@@ -77,7 +77,7 @@ install -m 0644 -o root -g root "$SRC/daemon/extension_instructions.py" /opt/dev
 install -m 0644 -o root -g root "$SRC/daemon/extension_instruction_worker.py" /opt/devstack/daemon/extension_instruction_worker.py
 install -m 0644 -o root -g root "$SRC/daemon/project_isolation_preflight.py" /opt/devstack/daemon/project_isolation_preflight.py
 # Installed without activation: administrator-controlled registered isolation.
-for item in project_pilot.py project_runtime_identity.py project_idmap.py project_mounts.py project_access.py project_data_views.py project_runtime.py project_http.py project_lifecycle.py; do
+for item in project_pilot.py project_executor.py project_registered_executor.py project_executor_sessions.py project_runtime_identity.py project_idmap.py project_mounts.py project_access.py project_data_views.py project_runtime.py project_http.py project_lifecycle.py; do
   [[ -f "$SRC/daemon/$item" && ! -L "$SRC/daemon/$item" ]]
   install -m 0644 -o root -g root "$SRC/daemon/$item" "/opt/devstack/daemon/$item"
 done

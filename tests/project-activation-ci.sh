@@ -23,8 +23,13 @@ ln -sf "$(command -v npm)" "$HOME/.local/bin/npm"
 git config --global user.name 'DevStack CI'
 git config --global user.email 'ci@example.invalid'
 composer global require laravel/installer --no-interaction --no-ansi --no-progress --prefer-dist
+# Install the exact reviewed predecessor before exercising the new updater.
+baseline=42d48173b4e4e89359b05f18a587e7d115c087b8
+baseline_source="$(mktemp -d "$RUNNER_TEMP/devstack-baseline.XXXXXXXX")"
+git archive "$baseline" | tar -x -C "$baseline_source"
+bash "$baseline_source/scripts/build-frontend.sh"
+printf '2\nDISABLE\n' | sudo bash "$baseline_source/scripts/install.sh"
 bash scripts/build-frontend.sh
-printf '2\nDISABLE\n' | sudo bash scripts/install.sh
 printf 'allow-passwordless\n' | sudo tee /etc/devstack/engine-access.mode >/dev/null
 sudo bash scripts/install-mailpit.sh
 sudo install -m 0644 /var/lib/devstack/ca/rootCA.pem /usr/local/share/ca-certificates/devstack-activation.crt
