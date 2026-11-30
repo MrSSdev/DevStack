@@ -29,7 +29,6 @@ baseline_source="$(mktemp -d "$RUNNER_TEMP/devstack-baseline.XXXXXXXX")"
 git archive "$baseline" | tar -x -C "$baseline_source"
 bash "$baseline_source/scripts/build-frontend.sh"
 printf '2\nDISABLE\n' | sudo bash "$baseline_source/scripts/install.sh"
-bash scripts/build-frontend.sh
 printf 'allow-passwordless\n' | sudo tee /etc/devstack/engine-access.mode >/dev/null
 sudo bash scripts/install-mailpit.sh
 sudo install -m 0644 /var/lib/devstack/ca/rootCA.pem /usr/local/share/ca-certificates/devstack-activation.crt
@@ -46,8 +45,8 @@ python3 -m venv "$venv"
 export DEVSTACK_CHROMIUM="$(command -v google-chrome)"
 "$DEVSTACK_CHROMIUM" --version
 # Use the same canonical source location and real second-stage updater.
-mkdir "$HOME/projects/devstack-source"
-cp -a backend daemon framework-installers scripts "$HOME/projects/devstack-source/"
+git worktree add --detach "$HOME/projects/devstack-source" HEAD
+(cd "$HOME/projects/devstack-source" && bash scripts/build-frontend.sh)
 # Exercise the exact session-aware release and a genuine older module whose
 # public service rows predate the autostart fields.
 session_source="$(mktemp -d "$HOME/projects/.devstack-session-baseline.XXXXXXXX")"

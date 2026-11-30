@@ -839,8 +839,9 @@ def update_and_rollback(*, legacy=False):
     if legacy:
         populate_legacy_cache()
     try:
-        # Valid PHP, failed real systemd health check after the staged swap.
+        # Build valid, modified source so it reaches the real post-swap health check.
         worker.write_text('<?php exit(23);\n')
+        run('npm', 'run', 'build', cwd=source / 'frontend')
         failure = run('sudo', 'bash', 'scripts/apply-update.sh', cwd=source, check=False, timeout=120)
         assert failure.returncode != 0 and 'restoring previous' in failure.stderr, failure
         if legacy:
@@ -852,6 +853,7 @@ def update_and_rollback(*, legacy=False):
             assert not run('sudo', 'find', '/opt/devstack', '-name', '__pycache__').stdout.strip()
     finally:
         worker.write_bytes(original)
+        run('npm', 'run', 'build', cwd=source / 'frontend')
     wait_manager()
     assert json.loads(http('/isolation-probe'))['uid'] != os.getuid()
     assert run('sudo', 'cat', '/opt/devstack/scripts/notifications-worker.php').stdout.encode() == original
