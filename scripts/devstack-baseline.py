@@ -151,10 +151,11 @@ def legacy_snapshot(tree):
         raise ValueError('Unrecognized Python cache path in installed code')
     # This migration supports ordinary files in the installed filesystem.
     # Mounts on or beneath the tree (including same-device binds) are ambiguous.
-    with Path('/proc/self/mountinfo').open(encoding='ascii') as mounts:
+    tree_bytes = os.fsencode(tree)
+    with Path('/proc/self/mountinfo').open('rb') as mounts:
         for line in mounts:
             mount = line.split()[4]
-            if mount == str(tree) or mount.startswith(str(tree) + '/'):
+            if mount == tree_bytes or mount.startswith(tree_bytes + b'/'):
                 raise ValueError('Mounted entries in a cached installation require review')
     for relative in paths:
         info = protected(tree / relative, directory=True)

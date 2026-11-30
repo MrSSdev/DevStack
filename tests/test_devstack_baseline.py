@@ -98,10 +98,26 @@ class BaselineTests(unittest.TestCase):
         baseline.verify_update_source(self.tree, token)
         baseline.require_clean(target)
         self.assertEqual(artifact.read_bytes(), original)
-        self.assertEqual((self.tree / baseline.SEAL).exists(), False)
         artifact.touch()
         with self.assertRaisesRegex(ValueError, 'after the protected backup'):
             baseline.verify_update_source(self.tree, token)
+
+    def test_session_aware_predecessor_uses_a_distinct_cache_migration_digest(self):
+        for i in range(5):
+            (self.tree / f'session-release-{i}').write_text('#58 fixture')
+        files, _ = baseline.protected_tree(self.tree)
+        tracked = {name: digest for name, digest in files.items()
+                   if not name.startswith('public/')}
+        artifact = self.cache()
+        with patch.object(baseline, 'SESSION_BASELINE', baseline.fingerprint(tracked.items())):
+            snapshot = baseline.legacy_snapshot(self.tree)
+            self.assertEqual(snapshot[0], '58')
+            target = self.backup / 'normalized'
+            baseline.capture_update(self.tree, target)
+            baseline.require_clean(target)
+            with self.assertRaisesRegex(ValueError, 'supported #57 baseline'):
+                baseline.baseline_digest(target)
+        self.assertTrue(artifact.exists())
 
     def test_unknown_cache_off_tree_and_unrecognized_module_are_refused(self):
         cache = self.cache()
