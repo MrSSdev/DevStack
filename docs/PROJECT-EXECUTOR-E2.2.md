@@ -101,7 +101,9 @@ receipt. Missing or stale catalogs block operations. Old schema 1 and linked
 schema 2 journals remain readable. The first numeric reservation or retirement
 converts them under the registry lock. The retained evidence directories sit
 outside the bounded working directory. Old linked history is checked in full
-during conversion.
+during conversion. Conversion prepares the new catalog before publishing the
+working checkpoint. Reopening finishes an interrupted publication. A legacy
+checkpoint beside an already published catalog requires administrator recovery.
 
 ### Revocation during a storage fault
 
@@ -163,7 +165,8 @@ The installed Ubuntu 26.04 acceptance uses a real read-only journal mount,
 a foreign transient service and two registered projects. Its aged-state case
 adds 8,192 synthetic terminal numeric receipts and retained evidence directories
 to the disposable installation. It runs the installed grant and update check
-before and after seeding and prints elapsed times, process inventories, NSS
+with one working slot free before and after seeding. It prints elapsed
+times, process inventories, NSS
 enumerations, shadow queries and indexed database operations. The test asserts
 equal operation counts and bounded scans. Real worker and process cleanup,
 ACL, mount, rollback and replay checks run separately on the same host.

@@ -179,6 +179,21 @@ class JournalTests(unittest.TestCase):
         with self.assertRaisesRegex(sessions.SessionError, 'administrator recovery'):
             sessions.Journal(self.base)
 
+    def test_interrupted_catalog_publication_recovers_and_refuses_legacy_rewind(self):
+        self.journal.save(SID, reservation())
+        original = self.journal.path.read_bytes()
+        with patch.object(self.journal, 'publish_index', side_effect=OSError('power loss')):
+            with self.assertRaises(OSError):
+                self.journal.ensure_index()
+        self.assertTrue(self.journal.prepared.exists())
+        loaded = sessions.Journal(self.base)
+        self.assertTrue(loaded.index.exists())
+        self.assertFalse(loaded.prepared.exists())
+        self.assertEqual(loaded.allocate_number(), sessions.AGENT_FIRST)
+        loaded.path.write_bytes(original)
+        with self.assertRaisesRegex(sessions.SessionError, 'administrator recovery'):
+            sessions.Journal(self.base)
+
     def test_dedicated_cursor_survives_reopen_and_exhaustion_never_wraps(self):
         self.assertEqual(self.journal.allocate_number(), sessions.AGENT_FIRST)
         reloaded = sessions.Journal(self.base)

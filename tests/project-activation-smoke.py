@@ -439,7 +439,7 @@ shift
 exec /usr/bin/python3 -I -S "$@"
 """
     neighbor = grant(b, 'read-only', 'fault-neighbor')
-    for replacement, live in (('read-only', True), ('none', False)):
+    for replacement, live in (('read-only', True), ('none', True), ('none', False)):
         previous = grant(a, 'developer', 'fault')
         if live:
             dispatch(previous)
@@ -455,6 +455,8 @@ exec /usr/bin/python3 -I -S "$@"
         assert inactive.stdout.strip() in ('inactive', 'failed')
         unavailable(previous)
         assert session_command('status', previous['session_id'])['reason'] == 'revoked'
+        replay = session_command('grant', 'developer', ids[a], previous['generation'], 'fault')
+        assert replay['state'] == 'finished' and replay['reason'] == 'revoked'
         assert session_command('status', neighbor['session_id'])['state'] == 'authorized'
     assert session_command('stop', neighbor['session_id'])['state'] == 'finished'
     explicit = grant(a, 'read-only', 'fault')

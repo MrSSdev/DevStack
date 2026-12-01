@@ -62,7 +62,7 @@ if __name__ == '__main__':
     sys.path.append(str(Path(__file__).absolute().parent))
 
 from project_executor import EXECUTOR_PROPERTIES, close_inherited_fds, identifier
-from project_isolation_preflight import SLUG, USER, protected_parents, read_control_json
+from project_isolation_preflight import SLUG, USER, mount_id, protected_parents, read_control_json
 from project_lifecycle import LIVE, STOPPED, SYSTEMCTL, SYSTEMD_RUN, run
 from project_pilot import registry_lock, require_backend
 from project_registered_executor import (AGENT_PROFILES, CHECKOUT_PROFILES, CHECKOUT_RO, CHECKOUT_RW,
@@ -241,6 +241,7 @@ class Journal:
         self.ambiguous_dirs = False
         self.next_id = AGENT_FIRST
         self.index = base / 'retired.sqlite3'
+        self.prepared = base / 'retired.prepared'
         if not os.path.lexists(base):
             return
         private_directory(base)
@@ -262,7 +263,10 @@ class Journal:
             digest = self.archive = data.get('archive')
             if self.indexed:
                 self.next_id = data['next_id']
-                self.check_checkpoint()
+                if not os.path.lexists(self.index) and os.path.lexists(self.prepared):
+                    self.publish_index()
+            elif os.path.lexists(self.index):
+                raise SessionError('Legacy journal conflicts with committed retirement catalog')
             while not self.indexed and digest is not None:
                 if not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
                     raise SessionError('Invalid retirement checkpoint')
@@ -297,6 +301,8 @@ class Journal:
                         raise SessionError('Duplicate reserved session identity')
                     uids.add(uid)
                     gids.add(gid)
+            if self.indexed:
+                self.check_checkpoint()
             for child in base.iterdir():
                 if child.name.startswith('session-'):
                     sid = child.name[8:]
@@ -325,9 +331,23 @@ class Journal:
         sync_directory(directory)
         sync_directory(self.base)
 
+    def publish_index(self):
+        os.close(private_file(self.prepared, 2**63 - 1))
+        self.prepared.rename(self.index)
+        sync_directory(self.base)
+
     @contextmanager
     def database(self):
-        os.close(private_file(self.index, 2**63 - 1))
+        fd = private_file(self.index, 2**63 - 1)
+        try:
+            parent = os.open(self.base, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                if mount_id(fd) != mount_id(parent):
+                    raise SessionError('Retirement catalog is on a different mount')
+            finally:
+                os.close(parent)
+        finally:
+            os.close(fd)
         with closing(sqlite3.connect(self.index.as_uri() + '?mode=rw', uri=True)) as db:
             db.execute('PRAGMA trusted_schema=OFF')
             with db:
@@ -358,12 +378,13 @@ class Journal:
                 for sid, record in self.records.items():
                     if sid not in self.hot:
                         digest = self.append(db, sid, record, digest)
-            os.replace(name, self.index)
+            os.replace(name, self.prepared)
             sync_directory(self.base)
         finally:
             Path(name).unlink(missing_ok=True)
         self.indexed = True
         self.commit(self.hot, digest)
+        self.publish_index()
         self.records = self.hot.copy()
 
     def check_checkpoint(self):
