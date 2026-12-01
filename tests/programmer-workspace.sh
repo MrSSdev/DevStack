@@ -10,6 +10,9 @@ from pathlib import Path
 status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines())
 assert status['NoNewPrivs'].strip() == '1' and int(status['CapEff'], 16) == 0
 assert os.stat('/workspace').st_uid == os.getuid()
+interfaces = {row.split(':', 1)[0].strip() for row in Path('/proc/net/dev').read_text().splitlines()[2:]}
+assert interfaces == {'lo'}, interfaces
+assert not any(row.split()[1] == '00000000' for row in Path('/proc/net/route').read_text().splitlines()[1:])
 print('Programmer identity', os.getuid(), 'has zero effective capabilities')
 CHECK
 test ! -e /run/devstack/control.sock
@@ -58,6 +61,12 @@ php artisan key:generate --no-interaction
 php artisan config:clear
 php artisan migrate:fresh --force
 php artisan migrate:status
+cat > config/programmer.php <<'PHP'
+<?php
+return ['fixture' => 'registered-checkout'];
+PHP
+php artisan config:show programmer | grep -F registered-checkout
+php artisan tinker --execute='App\Models\User::factory()->create(["name" => "Persistent Fixture", "email" => "persistence@example.test"]);'
 
 stage=npm
 npm ci --no-audit --no-fund
@@ -105,6 +114,10 @@ php artisan tinker --execute='Mail::raw("Fixture delivery", function ($message) 
 devstack-mail wait --to programmer@example.test --subject 'Project fixture' --timeout 10 |
   python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["ok"] and r["message"]["subject"]=="Project fixture"'
 echo 'PASS: project Laravel SMTP message delivered to the independent session Mailpit'
+curl --fail --silent --show-error "https://$DEVSTACK_PROJECT_DOMAIN/register" > /tmp/registration.html
+grep -Fq 'wire:submit="register"' /tmp/registration.html
+grep -Fq 'data-flux-' /tmp/registration.html
+echo 'PASS: trusted project HTTPS served the starter registration form with Livewire and Flux'
 stage=browser
 mkdir -p .programmer/checks
 cp .programmer/programmer-browser.spec.cjs .programmer/checks/
@@ -127,6 +140,6 @@ result = json.load(open(sys.argv[1]))
 assert result['ok'] and result['message']['subject'] == 'Reset Password Notification'
 print('PASS: Laravel reset message delivered through private SMTP and read with DevStack Mail')
 PY
-php -r '$db = new PDO("sqlite:database/database.sqlite"); if ($db->query("SELECT name FROM users")->fetchColumn() !== "Programmer Saved") exit(1);'
+php -r '$db = new PDO("sqlite:database/database.sqlite"); $st = $db->prepare("SELECT name FROM users WHERE email=?"); $st->execute(["programmer@example.test"]); if ($st->fetchColumn() !== "Programmer Saved") exit(1);'
 rm -f public/hot
 echo 'PASS: registered developer terminal, Git commit, real package installs, Artisan, SQLite and project configuration'

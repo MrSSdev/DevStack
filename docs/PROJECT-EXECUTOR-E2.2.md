@@ -91,8 +91,9 @@ preserves earlier writes to the real checkout.
 ## Retirement, recovery and updates
 
 At most eight unfinished leases share the host budget, including pending and
-recovery-required sessions. Eight fully allocated workers have a combined
-systemd MemoryMax budget of 2 GiB (256 MiB per unit). At most four may be legacy administrator proofs.
+recovery-required sessions. Each fixed worker has a 256 MiB systemd memory limit. A Programmer terminal
+uses a 3 GiB limit for dependency installation and Chromium. At most four
+sessions may be legacy administrator proofs.
 The 64-entry working journal rotates confirmed terminal receipts into a
 root-private SQLite catalog. Indexed session and generation lookups preserve
 both historical status and replay protection. Retirement commits the receipt

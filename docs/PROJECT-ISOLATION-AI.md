@@ -1039,8 +1039,13 @@ project's HTTP development server on port 8000. Open
 uses that registration's installed certificate. For Vite, listen on 5173,
 set the origin to `https://$DEVSTACK_PROJECT_DOMAIN:5174`, and configure HMR
 with protocol `wss`, the project hostname and client port 5174. Only those two
-private backends are served. The browser trusts the installation's public CA
-in its private NSS database. When local mail is enabled and Mailpit is
+private backends are served. The launcher imports the installation's public CA
+into a private NSS database. On the hosted Ubuntu 26.04 image, the enforced
+`unpriv_bwrap` AppArmor profile denies Chromium's nested sandbox startup.
+The browser check fails at launch. A separately isolated browser execution
+path with session-scoped transport and revocation still needs implementation
+and installed verification. The terminal, TLS and mail services can operate
+independently. When local mail is enabled and Mailpit is
 installed, SMTP listens on 1025 and the session's DevStack Mail client reads
 its own Mailpit API on 8025.
 

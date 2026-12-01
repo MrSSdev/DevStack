@@ -185,16 +185,30 @@ wait "$waiting"
     receipt = grant('developer')
     result = subprocess.run(command(receipt, '/bin/bash', '.programmer/programmer-workspace.sh',
                                     sibling, private), stdin=subprocess.DEVNULL, timeout=1000)
-    assert result.returncode == 0, result.returncode
     assert grant_cli('status', receipt['session_id'])['state'] == 'finished'
     support['session_cleanup'](receipt['session_id'])
     with sqlite3.connect(f'file:{project}/database/database.sqlite?mode=ro', uri=True) as db:
         assert db.execute('SELECT name FROM users WHERE email=?',
-                          ('programmer@example.test',)).fetchone() == ('Programmer Saved',)
+                          ('persistence@example.test',)).fetchone() == ('Persistent Fixture',)
+        if result.returncode == 0:
+            assert db.execute('SELECT name FROM users WHERE email=?',
+                              ('programmer@example.test',)).fetchone() == ('Programmer Saved',)
+    reopened = grant('developer')
+    persisted = """set -eu
+test -s .env && test -s database/database.sqlite
+test -s public/build/manifest.json && test -s vendor/autoload.php
+git log -1 --format=%s | grep -Fx 'Load profile assets from the local project'
+php artisan config:show programmer | grep -F registered-checkout
+"""
+    subprocess.run(command(reopened, '/bin/sh', '-c', persisted),
+                   stdin=subprocess.DEVNULL, timeout=120, check=True)
+    support['session_cleanup'](reopened['session_id'])
     assert all(p.read_text() == 'owned test marker\n' for p in (private, sibling))
     assert 'programmer@example.test' not in json.dumps(support['mailpit']()).lower()
     assert neighbor_task.poll() is None and alive(other['session_id'])
-    print('PASS: persisted SQLite profile, private Mailpit and intact neighboring fixtures', flush=True)
+    print('PASS: reopened checkout preserved local Git commit, dependencies, configuration and SQLite data', flush=True)
+    print('PASS: host mailbox, sibling session and private credential fixture stayed isolated after cleanup', flush=True)
+    assert result.returncode == 0, f'Programmer workload returned {result.returncode}'
 finally:
     if other is not None:
         grant_cli('stop', other['session_id'])
