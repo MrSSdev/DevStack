@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Durable administrator-only lifecycle for disposable registered executors."""
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import fcntl
 import grp
 import hashlib
@@ -10,6 +10,7 @@ from pathlib import Path
 import pwd
 import re
 import secrets
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -68,7 +69,8 @@ from project_registered_executor import (AGENT_PROFILES, CHECKOUT_PROFILES, CHEC
                                          DIRECT_PROFILES, PROFILE,
                                          RegisteredSession, current_registration, installed_core,
                                          launch_registered_locked, verified_binding)
-from project_runtime_identity import (SESSION_STATE, account_name, exists, provision_registered_session,
+from project_runtime_identity import (AGENT_END, AGENT_FIRST, HOME, SHELL, SESSION_STATE, account_name,
+                                      check_agent_range, comment, exists, provision_registered_session, read_record,
                                       sync_directory, verify_binding)
 
 MAX_RESERVATIONS = 64
@@ -89,7 +91,9 @@ REASONS = {'proof-passed', 'proof-incomplete', 'stopped', 'revoked', 'controller
 RUNTIME = Path('/run')
 CGROUP = Path('/sys/fs/cgroup')
 MAINTENANCE_LOCK = SESSION_STATE.with_name('executor-update.lock')
-ERRORS = (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError, RecursionError)
+EMPTY_HISTORY = '0' * 64
+PERMITS = Path('/run/devstack-agent-permits')
+ERRORS = (sqlite3.Error, OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError, RecursionError)
 LIVE_DIAGNOSTICS = frozenset({
     'Registered proof binding changed', 'Registered proof source changed during verification',
     'Unsafe registered proof metadata', 'Invalid registered proof marker size',
@@ -233,22 +237,33 @@ class Journal:
         self.records = {}
         self.hot = {}
         self.archive = None
+        self.indexed = False
+        self.ambiguous_dirs = False
+        self.next_id = AGENT_FIRST
+        self.index = base / 'retired.sqlite3'
         if not os.path.lexists(base):
             return
         private_directory(base)
         try:
             os.close(private_file(self.path, MAX_JOURNAL))
             data = read_control_json(self.path)
+            self.indexed = type(data.get('schema')) is int and data['schema'] == 3
             if (type(data.get('schema')) is not int or
                     not (data['schema'] == 1 and set(data) == {'schema', 'records'} or
                          data['schema'] == 2 and set(data) == {'schema', 'records', 'archive'}
-                         and isinstance(data['archive'], str))
+                         and isinstance(data['archive'], str) or self.indexed
+                         and set(data) == {'schema', 'records', 'archive', 'next_id'}
+                         and isinstance(data['archive'], str) and re.fullmatch('[0-9a-f]{64}', data['archive'])
+                         and type(data['next_id']) is int and AGENT_FIRST <= data['next_id'] <= AGENT_END)
                     or not isinstance(data['records'], dict) or len(data['records']) > MAX_RESERVATIONS):
                 raise SessionError('Unsupported session journal')
             self.hot = data['records']
             self.records = self.hot.copy()
             digest = self.archive = data.get('archive')
-            while digest is not None:
+            if self.indexed:
+                self.next_id = data['next_id']
+                self.check_checkpoint()
+            while not self.indexed and digest is not None:
                 if not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
                     raise SessionError('Invalid retirement checkpoint')
                 path = base / ('retired-' + digest + '.json')
@@ -284,16 +299,145 @@ class Journal:
                     gids.add(gid)
             for child in base.iterdir():
                 if child.name.startswith('session-'):
-                    if child.name[8:] not in self.records:
-                        raise SessionError('Untracked session resources')
-                    private_directory(child)
+                    sid = child.name[8:]
+                    try:
+                        private_directory(child)
+                        if sid not in self.hot:
+                            if self.record_for(sid) is None:
+                                self.ambiguous_dirs = True
+                            elif self.indexed:
+                                self.park(child)
+                    except ERRORS:
+                        self.ambiguous_dirs = True
+                elif self.indexed and re.fullmatch(r'retired-[0-9a-f]{64}\.json', child.name):
+                    self.park(child)
         except ERRORS:
             raise SessionError('Executor journal requires administrator recovery') from None
+
+    def park(self, path):
+        directory = self.base / 'retained'
+        directory.mkdir(mode=0o700, exist_ok=True)
+        private_directory(directory)
+        target = directory / path.name
+        if os.path.lexists(target):
+            raise SessionError('Conflicting retirement evidence')
+        path.rename(target)
+        sync_directory(directory)
+        sync_directory(self.base)
+
+    @contextmanager
+    def database(self):
+        os.close(private_file(self.index, 2**63 - 1))
+        with closing(sqlite3.connect(self.index.as_uri() + '?mode=rw', uri=True)) as db:
+            db.execute('PRAGMA trusted_schema=OFF')
+            with db:
+                yield db
+
+    @staticmethod
+    def append(db, sid, record, previous):
+        payload = encoded(record)
+        digest = hashlib.sha256(previous.encode('ascii') + payload).hexdigest()
+        uid, gid = record['identity'] or (None, None)
+        db.execute('INSERT INTO receipts VALUES (?,?,?,?,?,?,?)', (
+            sid, record['request']['generation'], uid, gid, payload, previous, digest))
+        return digest
+
+    def ensure_index(self):
+        if self.indexed:
+            return
+        if not os.path.lexists(self.base):
+            self.commit(self.hot, None)
+        fd, name = tempfile.mkstemp(prefix='.history-', dir=self.base)
+        os.close(fd)
+        digest = EMPTY_HISTORY
+        try:
+            with closing(sqlite3.connect(name)) as db, db:
+                db.execute('CREATE TABLE receipts (sid TEXT UNIQUE NOT NULL, gen TEXT UNIQUE NOT NULL, '
+                           'uid INTEGER UNIQUE, gid INTEGER UNIQUE, body BLOB NOT NULL, '
+                           'previous TEXT NOT NULL, digest TEXT NOT NULL)')
+                for sid, record in self.records.items():
+                    if sid not in self.hot:
+                        digest = self.append(db, sid, record, digest)
+            os.replace(name, self.index)
+            sync_directory(self.base)
+        finally:
+            Path(name).unlink(missing_ok=True)
+        self.indexed = True
+        self.commit(self.hot, digest)
+        self.records = self.hot.copy()
+
+    def check_checkpoint(self):
+        with self.database() as db:
+            row = db.execute('SELECT rowid,sid,body,previous,digest FROM receipts '
+                             'ORDER BY rowid DESC LIMIT 1').fetchone()
+            if row and hashlib.sha256(row[3].encode('ascii') + row[2]).hexdigest() != row[4]:
+                raise SessionError('Corrupt retirement checkpoint')
+            tip = row[4] if row else EMPTY_HISTORY
+            if tip != self.archive:
+                # A crash can leave exactly one prepared terminal receipt ahead
+                # of the checkpoint. Only discard a byte-exact duplicate still hot.
+                if (row is None or row[3] != self.archive or row[1] not in self.hot
+                        or self.hot[row[1]]['state'] not in TERMINAL or encoded(self.hot[row[1]]) != row[2]
+                        or hashlib.sha256(row[3].encode('ascii') + row[2]).hexdigest() != tip):
+                    raise SessionError('Retirement checkpoint mismatch')
+                prior = db.execute('SELECT digest FROM receipts WHERE rowid < ? ORDER BY rowid DESC LIMIT 1',
+                                   (row[0],)).fetchone()
+                if (prior[0] if prior else EMPTY_HISTORY) != self.archive:
+                    raise SessionError('Missing prior retirement checkpoint')
+                db.execute('DELETE FROM receipts WHERE rowid=?', (row[0],))
+            if self.hot:
+                marks = ','.join('?' for _ in self.hot)
+                gens = [entry['request']['generation'] for entry in self.hot.values()]
+                if db.execute(f'SELECT 1 FROM receipts WHERE sid IN ({marks}) OR gen IN ({marks}) LIMIT 1',
+                              (*self.hot, *gens)).fetchone():
+                    raise SessionError('Retired session replay in working journal')
+            if db.execute('SELECT 1 FROM receipts WHERE uid >= ? AND uid < ? LIMIT 1',
+                          (self.next_id, AGENT_END)).fetchone():
+                raise SessionError('Agent allocation watermark regressed')
+
+    def archived(self, key, value):
+        if not self.indexed:
+            return None
+        query = {'sid': 'SELECT body,previous,digest FROM receipts WHERE sid=?',
+                 'gen': 'SELECT body,previous,digest FROM receipts WHERE gen=?'}[key]
+        with self.database() as db:
+            row = db.execute(query, (value,)).fetchone()
+        if row is None:
+            return None
+        body, previous, digest = row
+        if hashlib.sha256(previous.encode('ascii') + body).hexdigest() != digest:
+            raise SessionError('Invalid indexed retirement receipt')
+        entry = json.loads(body)
+        request = entry['request']
+        validate_record(request['session_id'], entry)
+        if entry['state'] not in TERMINAL or request['session_id' if key == 'sid' else 'generation'] != value:
+            raise SessionError('Invalid retired session')
+        return entry
+
+    def record_for(self, sid):
+        return self.records.get(sid) or self.archived('sid', sid)
+
+    def generation(self, generation):
+        for record in self.records.values():
+            if record['request']['generation'] == generation:
+                return record
+        return self.archived('gen', generation)
+
+    def allocate_number(self):
+        self.ensure_index()
+        number = self.next_id
+        if number >= AGENT_END:
+            raise SessionError('Dedicated agent identity range exhausted')
+        self.next_id += 1
+        self.commit(self.hot, self.archive)
+        return number
 
     def commit(self, hot, archive):
         data = {'schema': 1, 'records': hot}
         if archive is not None:
             data.update(schema=2, archive=archive)
+        if self.indexed:
+            data.update(schema=3, next_id=self.next_id, archive=archive)
         payload = encoded(data)
         if len(payload) > MAX_JOURNAL:
             raise SessionError('Executor journal size limit reached')
@@ -307,7 +451,7 @@ class Journal:
     def save(self, sid, record):
         record = json.loads(json.dumps(record))
         validate_record(sid, record)
-        if sid in self.records and sid not in self.hot:
+        if sid not in self.hot and self.record_for(sid) is not None:
             raise SessionError('Session is permanently retired')
         hot = {**self.hot, sid: record}
         if len(hot) > MAX_RESERVATIONS:
@@ -338,10 +482,13 @@ class Journal:
             raise CleanupPending('credentials-still-in-use')
         # Leave locked NSS accounts, groups and allocation evidence in place.
         # Detached mounts, ACLs and offline volumes cannot be globally enumerated.
-        payload = encoded({'previous': self.archive, 'records': {sid: session.entry}})
-        digest = hashlib.sha256(payload).hexdigest()
-        replace_private(self.base / ('retired-' + digest + '.json'), payload)
+        self.ensure_index()
+        with self.database() as db:
+            digest = self.append(db, sid, session.entry, self.archive)
         self.commit({k: v for k, v in self.hot.items() if k != sid}, digest)
+        self.records = self.hot.copy()
+        if os.path.lexists(session.record):
+            self.park(session.record)
 
     def make_room(self):
         if len(self.hot) < MAX_RESERVATIONS:
@@ -462,28 +609,97 @@ class DurableSession(RegisteredSession):
         return 'ready' if proof and proof[0] == ready else None
 
 
-def credentials_in_use(uid, gid):
-    # The retained account prevents reuse even if detached references elsewhere
-    # cannot be enumerated. Any visible real/effective/saved/fs IDs or group
-    # use is an additional reason to refuse project cutover.
+def process_credentials():
+    uids, gids = set(), set()
     for process in Path('/proc').iterdir():
         if not process.name.isdecimal():
             continue
         try:
-            # Linux credentials belong to a thread. Include non-leader threads.
             for task in (process / 'task').iterdir():
                 try:
                     with (task / 'status').open() as stream:
                         for line in stream:
                             key, _, values = line.partition(':')
-                            if (key == 'Uid' and str(uid) in values.split()
-                                    or key in ('Gid', 'Groups') and str(gid) in values.split()):
-                                return True
+                            if key == 'Uid':
+                                uids.update(map(int, values.split()))
+                            elif key in ('Gid', 'Groups'):
+                                gids.update(map(int, values.split()))
                 except (FileNotFoundError, ProcessLookupError):
                     continue
         except (FileNotFoundError, ProcessLookupError):
             continue
-    return False
+    return uids, gids
+
+
+def credentials_in_use(uid, gid):
+    uids, gids = process_credentials()
+    return uid in uids or gid in gids
+
+
+def audit_reservations(journal, *, idle=False, agent=False):
+    # The hot set is bounded. Historical numeric reservations are represented
+    # by one never-decreasing cursor; only legacy named rows need enumeration.
+    named = {}
+    for sid, entry in journal.records.items():
+        if entry['identity'] is None:
+            if entry['state'] == 'recovery_required':
+                raise SessionError('Unconfirmed executor allocation requires recovery')
+            continue
+        uid, gid = entry['identity']
+        record = read_record(DurableSession(journal.base, sid, entry).record, 's')
+        if (record['state'] != 'ready' or (record['uid'], record['gid']) != (uid, gid)):
+            raise SessionError('Executor credentials changed')
+        if record.get('allocation') == 'numeric':
+            if uid >= journal.next_id:
+                raise SessionError('Agent allocation watermark regressed')
+        else:
+            named[account_name('s', sid)] = (sid, uid, gid)
+    if journal.indexed:
+        with journal.database() as db:
+            for sid, uid, gid in db.execute('SELECT sid,uid,gid FROM receipts WHERE uid < ? '
+                                            'UNION ALL SELECT sid,uid,gid FROM receipts WHERE uid >= ?',
+                                            (AGENT_FIRST, AGENT_END)):
+                named[account_name('s', sid)] = (sid, uid, gid)
+    users, groups = pwd.getpwall(), grp.getgrall()
+    dedicated = agent or journal.indexed
+    if dedicated:
+        check_agent_range(users, groups)
+    uids = {uid: name for name, (_, uid, _) in named.items()}
+    gids = {gid: name for name, (_, _, gid) in named.items()}
+    if named:
+        seen_users, seen_groups, locked = set(), set(), set()
+        for u in users:
+            name = u.pw_name
+            if name in named:
+                sid, uid, gid = named[name]
+                if ((u.pw_uid, u.pw_gid, u.pw_dir, u.pw_shell, u.pw_gecos)
+                        != (uid, gid, HOME, SHELL, comment(sid, 's')) or name in seen_users):
+                    raise SessionError('Retained account changed')
+                seen_users.add(name)
+            if uids.get(u.pw_uid, name) != name or gids.get(u.pw_gid, name) != name:
+                raise SessionError('Retained account alias')
+        for g in groups:
+            name = g.gr_name
+            if name in named:
+                if g.gr_gid != named[name][2] or g.gr_mem or name in seen_groups:
+                    raise SessionError('Retained group changed')
+                seen_groups.add(name)
+            if gids.get(g.gr_gid, name) != name or any(member in named for member in g.gr_mem):
+                raise SessionError('Retained group alias')
+        # Session accounts are local, created by useradd. Keep only names and
+        # lock status; no password field leaves this process.
+        with Path('/etc/shadow').open() as stream:
+            for line in stream:
+                name, _, rest = line.partition(':')
+                if name in named and rest.startswith(('!', '*')):
+                    locked.add(name)
+        if seen_users != named.keys() or seen_groups != named.keys() or locked != named.keys():
+            raise SessionError('Retained executor account missing or unlocked')
+    if idle:
+        live_uids, live_gids = process_credentials()
+        if (live_uids.intersection(uids) or live_gids.intersection(gids)
+                or dedicated and any(AGENT_FIRST <= n < AGENT_END for n in live_uids | live_gids)):
+            raise SessionError('Executor update refused: retired credentials remain in use')
 
 
 def confirm_cleanup(session):
@@ -526,15 +742,112 @@ def wait_for_cleanup(session, identity):
             time.sleep(0.05)
 
 
+def permit_path(project, agent):
+    identifier(project)
+    if not isinstance(agent, str) or not AGENT.fullmatch(agent):
+        raise SessionError('Invalid logical agent ID')
+    return PERMITS / (project + '.' + agent + '.permit')
+
+
+def read_permit(path):
+    if not os.path.lexists(PERMITS):
+        return None
+    private_directory(PERMITS)
+    try:
+        os.close(private_file(path, MAX_JOURNAL))
+    except FileNotFoundError:
+        return None
+    entry = read_control_json(path)
+    request = entry['request']
+    validate_record(request['session_id'], entry)
+    expected = permit_path(request['project_id'], request['agent_id'])
+    if (request['profile'] not in AGENT_PROFILES or entry['state'] not in ('authorized', 'starting')
+            or path not in (expected, expected.with_suffix('.withdrawn'))):
+        raise SessionError('Invalid boot-local agent permission')
+    return entry
+
+
+def publish_permit(entry):
+    PERMITS.mkdir(mode=0o700, exist_ok=True)
+    private_directory(PERMITS)
+    req = entry['request']
+    path = permit_path(req['project_id'], req['agent_id'])
+    if read_permit(path.with_suffix('.withdrawn')) is not None:
+        raise SessionError('Prior permission withdrawal requires recovery')
+    other = read_permit(path)
+    if other is not None and (other['nonce'], other['request']) != (entry['nonce'], req):
+        raise SessionError('Conflicting boot-local agent permission')
+    replace_private(path, encoded(entry))
+
+
+def permitted(session):
+    req = session.request()
+    permit = read_permit(permit_path(req['project_id'], req['agent_id']))
+    return permit is not None and all(permit[k] == session.entry[k]
+                                      for k in ('request', 'nonce', 'identity', 'binding'))
+
+
+def withdraw(path, entry):
+    # Rename in root-private /run before touching persistent state. Only an
+    # explicit new grant can publish a permit; restart never reconstructs it.
+    original = read_permit(path)
+    if original is not None and (original['nonce'], original['request']) == (entry['nonce'], entry['request']):
+        os.replace(path, path.with_suffix('.withdrawn'))
+        sync_directory(PERMITS)
+
+
+def drain_known(session):
+    if session.observe()[0] not in STOPPED:
+        run([SYSTEMCTL, 'stop', '--', session.unit], timeout=8)
+
+
+def preempt_scope(project, agent, *, profile=None, generation=None):
+    path = permit_path(project, agent)
+    prior = read_permit(path)
+    if prior is not None:
+        req = prior['request']
+        if (profile, generation) == (req['profile'], req['generation']):
+            return
+        withdraw(path, prior)
+    evidence = read_permit(path.with_suffix('.withdrawn'))
+    if evidence is not None:
+        session = DurableSession(SESSION_STATE, evidence['request']['session_id'], evidence)
+        drain_known(session)
+        wait_for_cleanup(session, evidence['identity'])
+
+
+def forget_withdrawal(entry):
+    req = entry['request']
+    path = permit_path(req['project_id'], req['agent_id']).with_suffix('.withdrawn')
+    prior = read_permit(path)
+    if prior is not None and (prior['nonce'], prior['request']) == (entry['nonce'], req):
+        path.unlink()
+        sync_directory(PERMITS)
+
+
 def stop(journal, session, reason='stopped'):
     sid, entry = session.session_id, session.entry
     if entry['state'] in TERMINAL:
         return result(entry)
-    session.entry = entry = journal.save(sid, {**entry, 'state': 'stopping', 'reason': None})
+    agent = session.request()['profile'] in AGENT_PROFILES
+    if agent:
+        req = session.request()
+        try:
+            withdraw(permit_path(req['project_id'], req['agent_id']), entry)
+        except ERRORS:
+            # The durable stopping checkpoint independently bars dispatch when
+            # /run is unavailable. Still drain on failure of either store.
+            pass
+    try:
+        session.entry = entry = journal.save(sid, {**entry, 'state': 'stopping', 'reason': None})
+    except ERRORS:
+        # A failed journal checkpoint cannot keep a verified service alive.
+        drain_known(session)
+        wait_for_cleanup(session, entry['identity'])
+        raise
     uncertain = 'unit-unconfirmed'
     try:
-        if session.observe()[0] not in STOPPED:
-            run([SYSTEMCTL, 'stop', '--', session.unit], timeout=8)
+        drain_known(session)
         uncertain = 'identity-unconfirmed'
         name = account_name('s', sid)
         identity_path = session.record / 'identity-s.json'
@@ -552,14 +865,18 @@ def stop(journal, session, reason='stopped'):
             os.close(private_file(session.output, 65536))
             session.output.unlink()
             sync_directory(session.record)
-        return result(journal.save(sid, {**entry, 'binding': None, 'invocation': None,
+        terminal = journal.save(sid, {**entry, 'binding': None, 'invocation': None,
                                         'identity': identity, 'reason': reason,
                                         'state': 'finished' if reason in {
-                                            'proof-passed', 'stopped', 'revoked'} else 'failed'}))
+                                            'proof-passed', 'stopped', 'revoked'} else 'failed'})
     except CleanupPending as exc:
         uncertain = exc.args[0]
     except ERRORS:
         pass
+    else:
+        if agent:
+            forget_withdrawal(entry)
+        return result(terminal)
     return result(journal.save(sid, {**entry, 'state': 'recovery_required', 'reason': uncertain}))
 
 
@@ -567,6 +884,13 @@ def refresh(journal, session):
     entry = session.entry
     if entry['state'] in TERMINAL | {'recovery_required'}:
         return result(entry)
+    if entry['state'] in {'authorized', 'starting', 'running'} and session.request()['profile'] in AGENT_PROFILES:
+        try:
+            allowed = permitted(session)
+        except ERRORS:
+            allowed = False
+        if not allowed:
+            return stop(journal, session, 'revoked')
     if entry['state'] == 'authorized':
         try:
             verified_binding(session, identity_slot='s', expected_binding=entry['binding'], live=True)
@@ -619,7 +943,7 @@ def refresh(journal, session):
 
 def lookup(journal, value):
     sid = identifier(value)
-    entry = journal.records.get(sid)
+    entry = journal.record_for(sid)
     if entry is None:
         raise SessionError('Unknown executor session')
     return DurableSession(journal.base, sid, entry)
@@ -639,6 +963,12 @@ def revoke_agent(journal, project_id, agent_id):
     # Even an untracked resource elsewhere must not keep a known grant alive.
     # Refuse a replacement or a clean receipt until inventory is confirmed.
     require_tracked_resources(journal, project_id=project_id)
+    pending = read_permit(permit_path(project_id, agent_id).with_suffix('.withdrawn'))
+    if pending is not None:
+        entry = journal.record_for(pending['request']['session_id'])
+        if entry is None or entry['state'] not in TERMINAL or entry['nonce'] != pending['nonce']:
+            raise SessionError('Prior permission withdrawal requires recovery')
+        forget_withdrawal(entry)
     return {'agent_id': agent_id, 'project_id': project_id, 'profile': 'none', 'state': 'revoked'}
 
 
@@ -650,12 +980,14 @@ def start(journal, project_id, generation, agent_id, *, profile=PROFILE):
     if profile not in (PROFILE, *DIRECT_PROFILES):
         raise SessionError('Unsupported registered executor profile')
     agent = profile in AGENT_PROFILES
-    for sid, entry in journal.records.items():
-        previous = entry['request']
-        if previous['generation'] == generation:
-            if (previous['project_id'], previous['agent_id'], previous['profile']) != (project_id, agent_id, profile):
-                raise SessionError('Proof generation already belongs to another request')
-            return refresh(journal, DurableSession(journal.base, sid, entry))
+    if journal.ambiguous_dirs:
+        raise SessionError('Untracked executor resources require administrator recovery')
+    previous = journal.generation(generation)
+    if previous is not None:
+        request = previous['request']
+        if (request['project_id'], request['agent_id'], request['profile']) != (project_id, agent_id, profile):
+            raise SessionError('Proof generation already belongs to another request')
+        return refresh(journal, DurableSession(journal.base, request['session_id'], previous))
     if agent:
         # Replacing or downgrading a grant first drains just its predecessor.
         revoke_agent(journal, project_id, agent_id)
@@ -669,16 +1001,11 @@ def start(journal, project_id, generation, agent_id, *, profile=PROFILE):
     if installed_core().managed_services.action_pending():
         raise SessionError('A managed service operation is pending')
     require_backend()
-    # Never allocate over deleted or drifted reservations. Retaining the
-    # locked accounts protects numbers even beyond the bounded proof journal.
-    for sid, entry in journal.records.items():
-        if entry['identity'] is not None:
-            DurableSession(journal.base, sid, entry).identity()
-        elif entry['state'] == 'recovery_required':
-            raise SessionError('Unconfirmed executor allocation requires recovery')
+    audit_reservations(journal, agent=agent)
     journal.make_room()
+    number = journal.allocate_number() if agent else None
     sid = secrets.token_hex(16)
-    if sid in journal.records:
+    if journal.record_for(sid) is not None:
         raise SessionError('Session ID collision')
     request = {'schema': 1, 'session_id': sid, 'project_id': project_id,
                'generation': generation, 'agent_id': agent_id, 'profile': profile}
@@ -691,7 +1018,7 @@ def start(journal, project_id, generation, agent_id, *, profile=PROFILE):
             raise SessionError('Executor unit or runtime already exists')
         session.record.mkdir(mode=0o700)
         sync_directory(journal.base)
-        account = provision_registered_session(session.record, sid, agent=agent)
+        account = provision_registered_session(session.record, sid, number=number)
         identity = [account['uid'], account['gid']]
         if credentials_in_use(*identity):
             raise SessionError('Allocated credentials already in use')
@@ -699,6 +1026,7 @@ def start(journal, project_id, generation, agent_id, *, profile=PROFILE):
         if agent:
             session.entry = journal.save(sid, {**entry, 'identity': identity,
                                                'binding': binding, 'state': 'authorized'})
+            publish_permit(session.entry)
             return result(session.entry)
     except ERRORS:
         return stop(journal, session, 'start-failed')
@@ -728,7 +1056,7 @@ def dispatch(journal, sid, project_id, generation, agent_id, profile):
             (profile, project_id, generation, agent_id) !=
             tuple(request[k] for k in ('profile', 'project_id', 'generation', 'agent_id'))):
         raise SessionError('No matching agent grant')
-    if session.entry['state'] != 'authorized':
+    if session.entry['state'] != 'authorized' or not permitted(session):
         raise SessionError('Agent grant is no longer available')
     try:
         if installed_core().managed_services.action_pending():
@@ -745,6 +1073,8 @@ def launch(journal, session, nonce):
     if (entry['state'] != 'starting' or entry['invocation'] is not None
             or nonce != entry['nonce']):
         raise SessionError('Executor launch is not reserved')
+    if session.request()['profile'] in AGENT_PROFILES and not permitted(session):
+        raise SessionError('Agent permission was withdrawn')
     state, invocation = session.observe()
     cgroup = Path('/proc/self/cgroup').read_text().splitlines()
     if (state != 'active' or invocation != os.getenv('INVOCATION_ID')
@@ -757,6 +1087,11 @@ def launch(journal, session, nonce):
     finally:
         os.close(fd)
     session.entry = journal.save(session.session_id, {**entry, 'invocation': invocation})
+    if session.request()['profile'] in AGENT_PROFILES:
+        with permit_lock():
+            if not permitted(session):
+                raise SessionError('Agent permission was withdrawn')
+            publish_permit(session.entry)
     launch_registered_locked(session, binding=entry['binding'], hold_seconds=20)
 
 
@@ -779,13 +1114,17 @@ def resource_units():
 
 
 def require_tracked_resources(journal, *, project_id=None):
-    owned = {UNIT_PREFIX + sid + '.service': (sid, entry)
-             for sid, entry in journal.records.items()}
-    resources = resource_units()
-    if resources - owned.keys():
+    if getattr(journal, 'ambiguous_dirs', False) is True:
         raise SessionError('Untracked executor resources require administrator recovery')
+    resources = resource_units()
     for unit in resources:
-        sid, entry = owned[unit]
+        match = re.fullmatch(re.escape(UNIT_PREFIX) + r'([0-9a-f]{32})\.service', unit)
+        sid = match[1] if match else None
+        entry = journal.records.get(sid)
+        if entry is None and sid and getattr(journal, 'indexed', False) is True:
+            entry = journal.archived('sid', sid)
+        if entry is None:
+            raise SessionError('Untracked executor resources require administrator recovery')
         if (entry['state'] in TERMINAL
                 and (project_id is None or entry['request']['project_id'] == project_id)):
             # A collected unit can still briefly have an inactive manager
@@ -796,9 +1135,24 @@ def require_tracked_resources(journal, *, project_id=None):
 
 def reconcile(*, restart=False, project_id=None, revoke=False):
     """Called with the registry lock, before any conflicting hosting change."""
-    journal = Journal()
-    if restart or revoke:
-        require_tracked_resources(journal, project_id=project_id)
+    try:
+        journal = Journal()
+    except ERRORS:
+        if (restart or revoke) and os.path.lexists(PERMITS):
+            private_directory(PERMITS)
+            # The durable state may be unreadable. These receipts alone
+            # identify owned workers. Always leave the hosting mutation blocked.
+            with permit_lock():
+                for file in list(PERMITS.iterdir()):
+                    if file.suffix not in ('.permit', '.withdrawn'):
+                        continue
+                    try:
+                        entry = read_permit(file)
+                        if entry and project_id in (None, entry['request']['project_id']):
+                            preempt_scope(entry['request']['project_id'], entry['request']['agent_id'])
+                    except ERRORS:
+                        continue
+        raise
     blocked = []
     for sid, entry in journal.records.items():
         if entry['state'] in TERMINAL:
@@ -807,11 +1161,17 @@ def reconcile(*, restart=False, project_id=None, revoke=False):
             continue
         session = DurableSession(journal.base, sid, entry)
         if restart or revoke:
-            observed = stop(journal, session, 'controller-restarted' if restart else 'revoked')
+            try:
+                observed = stop(journal, session, 'controller-restarted' if restart else 'revoked')
+            except ERRORS:
+                blocked.append(sid)
+                continue
         else:
             observed = refresh(journal, session)
         if observed['state'] == 'recovery_required':
             blocked.append(sid)
+    if restart or revoke:
+        require_tracked_resources(journal, project_id=project_id)
     if blocked and (restart or revoke):
         raise SessionError('Executor cleanup requires administrator recovery: ' + ', '.join(blocked))
 
@@ -822,17 +1182,13 @@ def assert_idle():
         raise SessionError('Executor update refused: stop or recover all sessions before swapping code')
     if require_tracked_resources(journal):
         raise SessionError('Executor update refused: transient units or runtime directories remain')
-    for sid, entry in journal.records.items():
-        if entry['identity'] is not None:
-            session = DurableSession(journal.base, sid, entry)
-            if credentials_in_use(*session.identity()):
-                raise SessionError('Executor update refused: retired credentials remain in use')
+    audit_reservations(journal, idle=True)
 
 
 @contextmanager
 def update_read_lock():
     protected_parents(MAINTENANCE_LOCK)
-    fd = os.open(MAINTENANCE_LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    fd = os.open(MAINTENANCE_LOCK, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         other = private_file(MAINTENANCE_LOCK, 0)
         try:
@@ -854,6 +1210,43 @@ def require_current_installation():
         raise SessionError('Installed session controller changed, retry the operation')
 
 
+@contextmanager
+def permit_lock():
+    PERMITS.mkdir(mode=0o700, exist_ok=True)
+    private_directory(PERMITS)
+    fd = os.open(PERMITS / 'lock', os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def grant_guard(project, agent, *, profile=None, generation=None):
+    # Ordinary order is update guard, registry, volatile permissions. If
+    # persistent locks cannot even be opened, withdraw under the independent
+    # lock and report failure. That path can never publish a replacement.
+    with ExitStack() as locks:
+        try:
+            if profile is not None:
+                locks.enter_context(update_read_lock())
+            locks.enter_context(registry_lock())
+        except ERRORS:
+            if profile in (None, 'read-only'):
+                with permit_lock():
+                    preempt_scope(project, agent)
+            raise
+        require_current_installation()
+        try:
+            locks.enter_context(permit_lock())
+            preempt_scope(project, agent, profile=profile, generation=generation)
+        except ERRORS:
+            revoke_agent(Journal(), project, agent)
+            raise
+        yield
+
+
 def main(argv):
     match argv:
         case ['check-update-locked'] | ['check-staged-update-locked']:
@@ -862,12 +1255,11 @@ def main(argv):
             assert_idle()
             return None
         case ['grant', 'none', project, agent]:
-            with registry_lock():
-                require_current_installation()
+            with grant_guard(project, agent):
                 return revoke_agent(Journal(), project, agent)
         case ['grant', ('read-only' | 'developer') as profile, project, generation, agent]:
-            with update_read_lock(), registry_lock():
-                require_current_installation()
+            identifier(generation)
+            with grant_guard(project, agent, profile=profile, generation=generation):
                 return start(Journal(), project, generation, agent, profile=profile)
         case ['start', '--agent', profile, project, generation, agent, sid]:
             with update_read_lock(), registry_lock():

@@ -429,11 +429,70 @@ def check_agent_grants(slugs, ids):
     print('PASS: installed agent default denial, tuple checks, direct developer write and RO denial, '
           'scoped downgrade, none, stop and sibling survival', flush=True)
 
+    # These administrative invocations see the real persistent journal through
+    # a read-only bind in a private mount namespace. PID 1 and /run stay live.
+    readonly_state = r"""
+set -eu
+mount --bind "$1" "$1"
+mount -o remount,bind,ro "$1"
+shift
+exec /usr/bin/python3 -I -S "$@"
+"""
+    neighbor = grant(b, 'read-only', 'fault-neighbor')
+    for replacement, live in (('read-only', True), ('none', False)):
+        previous = grant(a, 'developer', 'fault')
+        if live:
+            dispatch(previous)
+            until(lambda: session_running(previous['session_id']))
+        args = ['grant', replacement, ids[a]]
+        if replacement != 'none':
+            args.append(secrets.token_hex(16))
+        args.append('fault')
+        refused = run('sudo', 'unshare', '--mount', '--propagation', 'private', '/bin/sh', '-c',
+                      readonly_state, 'read-only-journal', str(SESSION_ROOT), SESSION_CLI, *args, check=False)
+        assert refused.returncode and not refused.stdout, (refused.stdout, refused.stderr)
+        inactive = run('systemctl', 'is-active', executor_unit(previous['session_id']), check=False)
+        assert inactive.stdout.strip() in ('inactive', 'failed')
+        unavailable(previous)
+        assert session_command('status', previous['session_id'])['reason'] == 'revoked'
+        assert session_command('status', neighbor['session_id'])['state'] == 'authorized'
+    assert session_command('stop', neighbor['session_id'])['state'] == 'finished'
+    explicit = grant(a, 'read-only', 'fault')
+    assert dispatch(explicit)['state'] == 'starting'
+    until(lambda: session_running(explicit['session_id']))
+    assert session_command('stop', explicit['session_id'])['state'] == 'finished'
+    print('PASS: read-only journal during developer downgrade and no-access revoke, live worker drained, '
+          'stale dispatch denied after recovery, fresh explicit grant and independent neighbor', flush=True)
+
+    first, other = grant(a, 'developer', 'inventory'), grant(b, 'read-only', 'inventory')
+    for item in (first, other):
+        dispatch(item)
+    for item in (first, other):
+        until(lambda: session_running(item['session_id']))
+    foreign = executor_unit(secrets.token_hex(16))
+    run('sudo', 'systemd-run', '--quiet', '--collect', '--unit=' + foreign, '/usr/bin/sleep', '120')
+    try:
+        assert 'Untracked executor resources' in pilot('restart', a, success=False)
+        assert session_command('status', first['session_id'])['reason'] == 'revoked'
+        assert session_running(other['session_id'])
+        run('systemctl', 'is-active', '--quiet', foreign)
+        run('sudo', 'systemctl', 'restart', 'devstackd')
+        wait_manager()
+        assert session_command('status', other['session_id'], success=False)['reason'] == 'controller-restarted'
+        run('systemctl', 'is-active', '--quiet', foreign)
+    finally:
+        run('sudo', 'systemctl', 'stop', foreign)
+    until(lambda: run('systemctl', 'show', '-p', 'LoadState', '--value', foreign,
+                      check=False).stdout.strip() == 'not-found')
+    print('PASS: managed project restart refused after scoped drain; daemon restart drained remaining '
+          'owned worker and preserved the unknown service', flush=True)
+
     sid = one['session_id']
     old = account(one)
     unit = 'devstack-accept-retirement-' + sid
     run('sudo', 'systemd-run', '--quiet', '--collect', '--service-type=exec', '--unit=' + unit,
-        '--uid=' + old['account'], '--gid=' + old['account'], '/usr/bin/sleep', '60')
+        '/usr/bin/setpriv', '--reuid=' + str(old['uid']), '--regid=' + str(old['gid']),
+        '--clear-groups', '/usr/bin/sleep', '60')
     try:
         assert 'credentials-still-in-use' in session_command('retire', sid, success=False)
     finally:
@@ -461,7 +520,9 @@ def check_agent_grants(slugs, ids):
         fresh = grant(a, 'read-only')
         new = account(fresh)
         for identity in (old, new):
-            assert identity['uid'] >= 1000 and identity['gid'] >= 1000
+            assert 1_500_000_000 <= identity['uid'] == identity['gid'] < 1_501_048_576
+            assert run('getent', 'passwd', str(identity['uid']), check=False).returncode == 2
+            assert run('getent', 'group', str(identity['gid']), check=False).returncode == 2
             assert not Path('/var/mail', identity['account']).exists()
             for source in ('/etc/subuid', '/etc/subgid'):
                 assert all(line.partition(':')[0] != identity['account']
@@ -475,7 +536,8 @@ def check_agent_grants(slugs, ids):
                         "sys.exit(0 if contents == b'ordinary retirement fixture' else 2)")
         for path in (owned, permission):
             for who, expected in ((old, 0), (new, 13)):
-                probe = run('sudo', '-u', who['account'], '/usr/bin/python3', '-I', '-S',
+                probe = run('sudo', 'setpriv', '--reuid=' + str(who['uid']), '--regid=' + str(who['gid']),
+                            '--clear-groups', '/usr/bin/python3', '-I', '-S',
                             '-c', read_fixture, str(path), check=False)
                 assert probe.returncode == expected, (who['uid'], who['gid'], probe.stderr,
                                                        run('getfacl', '-n', '-p', str(path)).stdout)
@@ -533,6 +595,11 @@ def check_agent_grants(slugs, ids):
     assert session_command('status', sid)['reason'] == 'revoked'
     unavailable(one)
     print('PASS: installed controller issued past 64 reservations with retired replay protection', flush=True)
+    aged = Path(__file__).with_name('project-executor-aged-smoke.py').resolve()
+    benchmark = run('sudo', 'env', 'GITHUB_ACTIONS=true', 'RUNNER_ENVIRONMENT=github-hosted',
+                    '/usr/bin/python3', '-I', '-S', str(aged), ids[a], check=False, timeout=120)
+    print(benchmark.stdout, end='', flush=True)
+    assert benchmark.returncode == 0, benchmark.stderr
     return one
 
 

@@ -76,7 +76,11 @@ class HostingSessionRecovery(unittest.TestCase):
                     getattr(pairs[slug], method).assert_not_called()
             if journal_error or untracked:
                 pairs['neighbor'].restart.assert_not_called()
-                revoke.assert_not_called()
+                if journal_error:
+                    revoke.assert_not_called()
+                else:
+                    revoke.assert_called_once()
+                    self.assertEqual(revoke.call_args.args[1].session_id, SESSION)
             else:
                 pairs['neighbor'].restart.assert_called_once()
             self.assertEqual({item.name: item.read_bytes() for item in root.iterdir()}, original)

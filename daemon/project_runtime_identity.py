@@ -25,6 +25,9 @@ SESSION_STATE = Path('/var/lib/devstack/executor-sessions')
 USER = re.compile(r'dsrt-([ab])-[a-f0-9]{24}\Z')
 HOME = '/nonexistent'
 SHELL = '/usr/sbin/nologin'
+# An exclusive host reservation. Never wrap or return issued numbers.
+AGENT_FIRST = 1_500_000_000
+AGENT_END = AGENT_FIRST + 1_048_576
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C'}
 
 
@@ -63,6 +66,11 @@ def validate_record(value, slot):
                 raise IdentityError('Invalid numeric runtime identity')
     elif value.get('state') != 'pending':
         raise IdentityError('Invalid allocation state')
+    if value.get('allocation') == 'numeric':
+        keys.add('allocation')
+        if (slot != 's' or value.get('state') != 'ready' or value['uid'] != value['gid']
+                or not AGENT_FIRST <= value['uid'] < AGENT_END):
+            raise IdentityError('Invalid dedicated agent identity')
     if set(value) != keys:
         raise IdentityError('Unexpected allocation fields')
     return value
@@ -164,6 +172,11 @@ def verify_binding(base, slot, expected_user=None, *, current=False):
     record = read_record(base, slot)
     if expected_user is not None and record['account'] != expected_user:
         raise IdentityError('Unexpected project runtime account')
+    if record.get('allocation') == 'numeric':
+        check_agent_range()
+        if current or exists(pwd.getpwuid, record['uid']) or exists(grp.getgrgid, record['gid']):
+            raise IdentityError('Dedicated agent credential collision')
+        return record
     account = verify_account(record, password_lock=os.geteuid() == 0)
     if current and (os.geteuid() != account.pw_uid or os.getegid() != account.pw_gid
                     or set(os.getgroups()) - {account.pw_gid}):
@@ -226,9 +239,19 @@ def provision_executor_fixture(base, slot, identifier):
     return _provision(base, slot, identifier)
 
 
-def provision_registered_session(base, session_id, *, agent=False):
+def provision_registered_session(base, session_id, *, number=None):
     if base.name != 'session-' + session_id:
         raise IdentityError('Expected a matching registered session')
+    if number is not None:
+        ready = {'schema': 1, 'state': 'ready', 'slot': 's', 'project_id': session_id,
+                 'account': account_name('s', session_id), 'allocation': 'numeric',
+                 'uid': number, 'gid': number}
+        validate_record(ready, 's')
+        path = record_path(base, 's')
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        write_record(fd, ready)
+        sync_directory(base)
+        return verify_binding(base, 's')
     for phase in ('useradd-pre.d', 'useradd-post.d'):
         directory = Path('/etc/shadow-maint') / phase
         if os.path.lexists(directory):
@@ -238,31 +261,55 @@ def provision_registered_session(base, session_id, *, agent=False):
                     raise IdentityError('Unprotected account-management directory')
             if any(directory.iterdir()):
                 raise IdentityError('Custom account-creation hooks require administrator review')
-    return _provision(base, 's', session_id, agent=agent)
+    return _provision(base, 's', session_id)
 
 
-def agent_range_options():
-    # Use the host's normal allocation ranges with useradd's system-account
-    # behavior (no mail spool, subordinate IDs or default extra groups).
-    limits = {'UID_MIN': 1000, 'UID_MAX': 60000, 'GID_MIN': 1000, 'GID_MAX': 60000}
+def check_agent_range(users=None, groups=None):
+    # The deployment supports the Ubuntu local account/subid allocator. A
+    # remote subid authority cannot be verified from these two local files.
+    for line in Path('/etc/nsswitch.conf').read_text().splitlines():
+        key, _, sources = line.partition('#')[0].partition(':')
+        if key.strip() in ('passwd', 'group') and set(sources.split()) - {'files', 'systemd'}:
+            raise IdentityError('External account allocator requires review')
+        if key.strip() == 'subid' and sources.split() != ['files']:
+            raise IdentityError('External subordinate ID allocator requires review')
+    def overlaps(start, end):
+        return start < AGENT_END and end >= AGENT_FIRST
+    for filename in ('/etc/subuid', '/etc/subgid'):
+        path = Path(filename)
+        if path.exists():
+            for line in path.read_text().splitlines():
+                if not line.strip() or line.lstrip().startswith('#'):
+                    continue
+                _, start, count = line.split(':')
+                if int(start) < 0 or int(count) < 1 or overlaps(int(start), int(start) + int(count) - 1):
+                    raise IdentityError('Dedicated range overlaps subordinate IDs')
+    limits = {}
     for line in Path('/etc/login.defs').read_text().splitlines():
         fields = line.partition('#')[0].split()
-        if fields and fields[0] in limits:
+        if fields and fields[0] in ('UID_MIN', 'UID_MAX', 'GID_MIN', 'GID_MAX', 'SYS_UID_MAX', 'SYS_GID_MAX',
+                                    'SUB_UID_MIN', 'SUB_UID_MAX', 'SUB_GID_MIN', 'SUB_GID_MAX'):
             if len(fields) != 2 or not fields[1].isascii() or not fields[1].isdecimal():
                 raise IdentityError('Invalid configured account range')
             limits[fields[0]] = int(fields[1])
     for kind in ('UID', 'GID'):
-        if not 0 < limits[kind + '_MIN'] <= limits[kind + '_MAX'] < 2**32 - 1:
-            raise IdentityError('Invalid configured account range')
-    return [arg for key, value in limits.items() for arg in ('-K', f'SYS_{key}={value}')]
+        lo, hi = limits.get(kind + '_MIN', 1000), limits.get(kind + '_MAX', 60000)
+        sub_lo, sub_hi = limits.get('SUB_' + kind + '_MIN', 100000), limits.get('SUB_' + kind + '_MAX', 600100000)
+        if (not 0 < lo <= hi or not 0 < sub_lo <= sub_hi or overlaps(lo, hi) or overlaps(sub_lo, sub_hi)
+                or overlaps(1, limits.get('SYS_' + kind + '_MAX', lo - 1))):
+            raise IdentityError('Dedicated range overlaps host allocation')
+    users = pwd.getpwall() if users is None else users
+    groups = grp.getgrall() if groups is None else groups
+    if (any(AGENT_FIRST <= n < AGENT_END for u in users for n in (u.pw_uid, u.pw_gid))
+            or any(AGENT_FIRST <= g.gr_gid < AGENT_END for g in groups)):
+        raise IdentityError('Host account collides with the dedicated agent range')
 
 
-def _provision(base, slot, project_id, *, agent=False):
+def _provision(base, slot, project_id):
     path = record_path(base, slot)
     name = account_name(slot, project_id)
     if exists(pwd.getpwnam, name) or exists(grp.getgrnam, name):
         raise IdentityError('Runtime name already allocated')
-    allocation = agent_range_options() if agent else []
     pending = {'schema': 1, 'slot': slot, 'project_id': project_id,
                'account': name, 'state': 'pending'}
     # Reserve the slot before useradd. O_EXCL also refuses dangling symlinks.
@@ -271,7 +318,7 @@ def _provision(base, slot, project_id, *, agent=False):
     write_record(fd, pending)
     sync_directory(base)
     fixture_options = ['--no-log-init'] if slot in (*EXECUTOR_SLOTS, 's') else []
-    result = subprocess.run(['/usr/sbin/useradd', '--system', *allocation, '--user-group', *fixture_options,
+    result = subprocess.run(['/usr/sbin/useradd', '--system', '--user-group', *fixture_options,
                              '--no-create-home', '--home-dir', HOME,
                              '--shell', SHELL, '--comment', comment(project_id, slot),
                              '--', name], env=ENV, capture_output=True,

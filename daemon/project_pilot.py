@@ -64,7 +64,7 @@ def registry_lock(*, blocking=True):
     # registry writer. ExecStart only reads atomic snapshots.
     path = REGISTRY.parent / 'project-operations.lock'
     protected_parents(path)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    fd = os.open(path, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_mode & 0o077 or info.st_nlink != 1:

@@ -124,12 +124,12 @@ class JournalTests(unittest.TestCase):
         loaded = sessions.Journal(self.base)
         self.assertEqual(len(loaded.hot), sessions.MAX_RESERVATIONS)
         self.assertEqual(loaded.records, self.journal.records)
-        first = loaded.records['0' * 32]
+        first = loaded.record_for('0' * 32)
         with patch.object(sessions, 'current_registration') as register:
             self.assertEqual(sessions.start(loaded, PROJECT, first['request']['generation'], 'admin-proof'),
                              sessions.result(first))
             register.assert_not_called()
-        (self.base / ('retired-' + loaded.archive + '.json')).unlink()
+        loaded.index.unlink()
         with self.assertRaisesRegex(sessions.SessionError, 'administrator recovery'):
             sessions.Journal(self.base)
 
@@ -142,10 +142,11 @@ class JournalTests(unittest.TestCase):
                     sessions, 'confirm_cleanup', side_effect=[sessions.CleanupPending('runtime-still-present'), None]):
                 self.journal.make_room()
             self.assertEqual(list(self.journal.hot), [SID])
-            self.assertIn(NONCE, sessions.Journal(self.base).records)
+            self.assertEqual(sessions.Journal(self.base).record_for(NONCE)['reason'], 'stopped')
 
     def test_interrupted_archive_before_checkpoint_can_be_retried(self):
         entry = self.journal.save(SID, {**reservation(), 'state': 'finished', 'reason': 'stopped'})
+        self.journal.ensure_index()
         with patch.object(sessions, 'confirm_cleanup'), patch.object(sessions, 'exists', return_value=False):
             with patch.object(self.journal, 'commit', side_effect=OSError('interrupted')):
                 with self.assertRaises(OSError):
@@ -153,8 +154,39 @@ class JournalTests(unittest.TestCase):
             reloaded = sessions.Journal(self.base)
             self.assertEqual(reloaded.hot[SID], entry)
             reloaded.retire(sessions.lookup(reloaded, SID))
-            self.assertEqual(sessions.Journal(self.base).records[SID], entry)
-            self.assertEqual(len(list(self.base.glob('retired-*.json'))), 1)
+            self.assertEqual(sessions.Journal(self.base).record_for(SID), entry)
+            with reloaded.database() as db:
+                self.assertEqual(db.execute('SELECT count(*) FROM receipts').fetchone(), (1,))
+
+    def test_legacy_linked_history_migrates_and_stale_index_is_refused(self):
+        legacy = {**reservation(), 'state': 'finished', 'reason': 'revoked'}
+        data = sessions.encoded({'previous': None, 'records': {SID: legacy}})
+        anchor = sessions.hashlib.sha256(data).hexdigest()
+        self.base.mkdir(mode=0o700)
+        (self.base / ('retired-' + anchor + '.json')).write_bytes(data)
+        (self.base / ('session-' + SID)).mkdir()
+        self.journal.path.write_bytes(sessions.encoded({'schema': 2, 'archive': anchor, 'records': {}}))
+        migrated = sessions.Journal(self.base)
+        migrated.ensure_index()
+        snapshot = migrated.index.read_bytes()
+        self.assertEqual(sessions.Journal(self.base).record_for(SID), legacy)
+        self.assertTrue((self.base / 'retained' / ('session-' + SID)).is_dir())
+        entry = migrated.save(NONCE, {**reservation(session=NONCE, generation=NONCE),
+                                      'state': 'finished', 'reason': 'stopped'})
+        with patch.object(sessions, 'confirm_cleanup'), patch.object(sessions, 'exists', return_value=False):
+            migrated.retire(sessions.DurableSession(self.base, NONCE, entry))
+        migrated.index.write_bytes(snapshot)
+        with self.assertRaisesRegex(sessions.SessionError, 'administrator recovery'):
+            sessions.Journal(self.base)
+
+    def test_dedicated_cursor_survives_reopen_and_exhaustion_never_wraps(self):
+        self.assertEqual(self.journal.allocate_number(), sessions.AGENT_FIRST)
+        reloaded = sessions.Journal(self.base)
+        self.assertEqual(reloaded.allocate_number(), sessions.AGENT_FIRST + 1)
+        reloaded.next_id = sessions.AGENT_END - 1
+        self.assertEqual(reloaded.allocate_number(), sessions.AGENT_END - 1)
+        with self.assertRaisesRegex(sessions.SessionError, 'range exhausted'):
+            sessions.Journal(self.base).allocate_number()
 
     def test_authorized_binding_requires_checkout_and_daemon_incarnations(self):
         record = starting()
@@ -269,6 +301,14 @@ class LifecycleTests(unittest.TestCase):
                 sessions.revoke_agent(self.journal, PROJECT, 'admin-proof')
         stop.assert_called_once()
         self.assertEqual(stop.call_args.args[1].session_id, SID)
+
+    def test_failed_stopping_write_still_drains_only_independently_owned_worker(self):
+        self.journal.save.side_effect = OSError('read-only storage')
+        for observed, calls in ((self.unit(), ['show', 'stop']), (self.unit(ControlGroup='/foreign'), ['show'])):
+            with patch.object(sessions, 'run', return_value=observed) as manager, \
+                 patch.object(sessions, 'wait_for_cleanup'), self.assertRaises((OSError, sessions.SessionError)):
+                sessions.stop(self.journal, self.session, 'revoked')
+            self.assertEqual([call.args[0][1] for call in manager.call_args_list], calls)
 
     def test_foreign_unit_is_never_stopped(self):
         with patch.object(sessions, 'run', return_value=self.unit(ControlGroup='/unrelated')) as run:

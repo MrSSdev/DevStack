@@ -50,7 +50,7 @@ detached marker commands keep their original workload and scope.
 The root-protected journal records the agent, project ID, request generation,
 session ID, profile and verified binding. The binding includes boot ID,
 controller incarnation, both hosting service invocations, canonical checkout
-path, device/inode, mode, owners, routing and the session account. Both
+path, device/inode, mode, owners, routing and the session UID/GID. Both
 hosting receipts must name the same live root. Grant issuance, dispatch and
 the systemd launch each resolve the registration. Immediately before
 credential drop, the launcher compares a fresh lookup with the directory FD
@@ -91,39 +91,79 @@ preserves earlier writes to the real checkout.
 At most eight unfinished leases share the host budget, including pending and
 recovery-required sessions. Eight fully allocated workers have a combined
 systemd MemoryMax budget of 2 GiB (256 MiB per unit). At most four may be legacy administrator proofs.
-The 64-entry working journal rotates confirmed terminal receipts into
-root-protected, SHA-256-linked retirement records on demand. Explicit
-`retire` runs the same checks. A retirement record is written and synced
-before the hot journal's checkpoint changes. An interruption before the
-checkpoint leaves the previous journal authoritative. Missing or changed
-referenced receipts block recovery. Status and generation replay include
-retired sessions.
+The 64-entry working journal rotates confirmed terminal receipts into a
+root-private SQLite catalog. Indexed session and generation lookups preserve
+both historical status and replay protection. Retirement commits the receipt
+before atomically replacing the JSON checkpoint. Opening the controller
+verifies the catalog tip. A single prepared row ahead of the checkpoint can
+be discarded only when the working journal still holds the exact terminal
+receipt. Missing or stale catalogs block operations. Old schema 1 and linked
+schema 2 journals remain readable. The first numeric reservation or retirement
+converts them under the registry lock. The retained evidence directories sit
+outside the bounded working directory. Old linked history is checked in full
+during conversion.
 
-The controller checks the expected unit, cgroup, runtime directory, visible
-mounts and per-thread UID/GID/group references. It retains the locked
-non-login account, private group and allocation record permanently. New agent
-leases use the host's ordinary UID/GID allocation range with home creation,
-login logging, mail spool and subordinate range allocation disabled. Legacy
-proofs retain their system-account allocation. Every new allocation verifies
-earlier recorded identities. First allocation relies on the administrator
-maintaining a clean local OS allocation range. A free NSS number alone cannot
-establish the history of files restored from another host or permissions left
-by a deleted external account. Withhold grants on hosts where that provenance
-is unknown. Account drift, a pending allocation, exhausted
-OS IDs or ambiguous cleanup require administrator investigation.
+### Revocation during a storage fault
 
-Terminal cleanup cannot prove an offline disk, another mount namespace or
-an arbitrary host ACL has lost all numeric references. Keeping both numbers
-reserved protects old ownership and ACLs across retirement. No account is
-deleted or adopted. Disk and account consumption grow with history, and
-checking history costs time. Preserve and back up the whole protected state
-directory together with the OS account database. The supported baseline
-rollback and re-upgrade keep these files intact. An installation predating
-these profiles or schema 2 cannot interpret the new journal. Swaps require
-idle grants and the existing update interlock.
+Agent dispatch, the systemd launcher and live reconciliation all require the
+matching root-private positive permission in `/run/devstack-agent-permits`.
+Only explicit grant issuance creates it. A controller invocation that claims a
+worker can update an existing permission with its verified InvocationID.
+Downgrade and no-access first withdraw the permission on the boot filesystem
+and drain the exact transient unit. The controller checks the unit's command,
+nonce, cgroup, invocation evidence and runtime ownership before stopping it.
+Independent scopes keep their own permissions. Restart and managed project
+revocation drain all verifiable workers in scope before reporting unknown
+resources or refusing the hosting change. Foreign units remain with their owner.
 
-The installed acceptance in `tests/project-activation-smoke.py` runs in the
-Ubuntu 26.04 backport workflow. It uses ordinary project files, locked
-accounts, a temporary ACL and a disposable runtime mount to exercise the
-grant and retirement paths. The separate session unit tests cover an
-interrupted checkpoint and a missing archive.
+If persistent storage is read-only or the journal cannot be read, the command
+reports failure to confirm the durable transition. The boot-local withdrawal
+continues to deny dispatch after storage recovers. Reconciliation completes
+cleanup and records the terminal state. A fresh generation and explicit grant
+are required. Reboot discards every boot-local permission. A failed durable
+stopping checkpoint still triggers a verified drain. If both stores or PID 1
+are inaccessible, the controller cannot confirm revocation. Keep the service
+offline until a reboot clears live capabilities and the journal can be
+reconciled. Treat timeouts and ambiguous units as unconfirmed cleanup.
+
+### Identity capacity
+
+Agent workers use numeric UID/GID pairs in the exclusive interval
+1,500,000,000 through 1,501,048,575. An OS login or group entry is unnecessary.
+The durable cursor is advanced before allocation and never rolled back or
+wrapped. An interrupted allocation may burn a number. The range provides
+1,048,576 lifetime grants. Remaining headroom equals `1501048576 - next_id`
+in the schema 3 journal. Exhaustion refuses issuance. Active concurrency
+remains bounded separately.
+
+Use only a local Ubuntu host on which the administrator reserves this clean
+range exclusively for DevStack. Validation covers passwd/group users and
+primary groups, ordinary and system account ranges, configured subordinate
+allocation bounds and delegated subuid/subgid intervals. Explicit credentials
+are checked again at use. Unsupported external account or subid allocators
+refuse authorization. First-use provenance still belongs to the administrator. Probing
+offline disks and imported ACLs cannot establish that a number was historically
+unused. Keep this range reserved when restoring storage or changing host
+identity configuration.
+
+Terminal cleanup checks the expected unit, cgroup, runtime directory, visible
+mounts and per-thread credentials. A retired number stays unavailable even if
+a host file or ACL retains it. Legacy named accounts retain their locked
+non-login identities. Grant and update checks batch legacy NSS and local
+password-lock checks, verify bounded working allocation files, and use the
+dedicated cursor for historical numeric reservations. The update guard takes
+one process credential snapshot. Immutable evidence and catalog disk usage
+grow with lifetime grants. Preserve a consistent backup of the whole
+protected state directory with the host account database. The sealed baseline
+rollback and re-upgrade preserve them. Restoring part of state, editing the
+catalog, or restoring an older identity cursor independently of host storage
+is unsupported.
+
+The installed Ubuntu 26.04 acceptance uses a real read-only journal mount,
+a foreign transient service and two registered projects. Its aged-state case
+adds 8,192 synthetic terminal numeric receipts and retained evidence directories
+to the disposable installation. It runs the installed grant and update check
+before and after seeding and prints elapsed times, process inventories, NSS
+enumerations, shadow queries and indexed database operations. The test asserts
+equal operation counts and bounded scans. Real worker and process cleanup,
+ACL, mount, rollback and replay checks run separately on the same host.
