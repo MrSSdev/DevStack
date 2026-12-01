@@ -371,6 +371,346 @@ def session_cleanup(sid):
     assert run('sudo', 'test', '!', '-e', str(SESSION_ROOT / ('session-' + sid) / 'output')).returncode == 0
 
 
+def check_missing_session_state(slugs, ids, grant, dispatch, unavailable):
+    a, b = slugs
+    boot = Path('/run/devstack-agent-permits')
+
+    def permission(entry):
+        return str(boot / (entry['project_id'] + '.' + entry['agent_id'] + '.permit'))
+
+    def active(entry):
+        return run('systemctl', 'is-active', '--quiet', executor_unit(entry['session_id']),
+                   check=False).returncode == 0
+
+    def fault_stop(sid, path):
+        # Only this CLI sees the invalid control file. All systemd and boot
+        # evidence, including the unaffected project's live worker, is real.
+        script = 'mount --bind /dev/null "$1" || exit 90; shift; exec /usr/bin/python3 -I -S "$@"'
+        result = run('sudo', 'unshare', '--mount', '--propagation', 'private', '/bin/sh', '-c',
+                     script, 'unavailable-control', str(path), SESSION_CLI, 'stop', sid, check=False)
+        assert result.returncode == 2 and not result.stdout and 'DevStack executor:' in result.stderr, result
+
+    ancestor = grant(a, 'developer', 'exact-stop')
+    parked = grant(a, 'read-only', 'exact-stop')
+    live = grant(a, 'developer', 'live-stop')
+    sibling = grant(b, 'read-only', 'exact-stop')
+    for entry in (live, sibling):
+        dispatch(entry)
+        until(lambda: session_running(entry['session_id']))
+    journal = SESSION_ROOT / 'journal.json'
+    fault_stop(ancestor['session_id'], journal)
+    assert session_command('status', parked['session_id'])['state'] == 'authorized'
+    fault_stop(live['session_id'], journal)
+    assert not active(live)
+    unavailable(live)
+    fault_stop(parked['session_id'], SESSION_ROOT.parent / 'project-operations.lock')
+    unavailable(parked)
+    assert active(sibling) and session_running(sibling['session_id'])
+    assert session_command('stop', sibling['session_id'])['state'] == 'finished'
+    for entry in (live, parked):
+        assert session_command('status', entry['session_id'])['reason'] == 'revoked'
+    print('PASS: exact stop with unreadable journal or inaccessible registry lock, independent live '
+          'grant preserved, old session ID cannot withdraw its parked successor', flush=True)
+
+    parked = {slug: grant(slug, 'read-only', 'missing-parked') for slug in slugs}
+    running = {slug: grant(slug, 'developer', 'missing-live') for slug in slugs}
+    for entry in running.values():
+        dispatch(entry)
+        until(lambda: session_running(entry['session_id']))
+
+    # Stop the periodic observer so the scoped CLI is the first observer of
+    # the missing directory. Restart the actual daemon during the same outage.
+    saved = SESSION_ROOT.with_name('acceptance-saved-' + secrets.token_hex(16))
+    foreign = executor_unit(secrets.token_hex(16))
+    run('sudo', 'systemctl', 'stop', 'devstackd')
+    try:
+        run('sudo', 'systemd-run', '--quiet', '--collect', '--unit=' + foreign, '/usr/bin/sleep', '120')
+        run('sudo', 'mv', '-T', str(SESSION_ROOT), str(saved))
+        try:
+            assert 'journal missing' in pilot('restart', a, success=False)
+            assert not active(running[a]) and active(running[b])
+            run('systemctl', 'is-active', '--quiet', foreign)
+            for entry in (parked[a], running[a]):
+                run('sudo', 'test', '!', '-e', permission(entry))
+                run('sudo', 'test', '-f', permission(entry).removesuffix('.permit') + '.withdrawn')
+            for entry in (parked[b], running[b]):
+                run('sudo', 'test', '-f', permission(entry))
+            run('sudo', 'systemctl', 'start', 'devstackd')
+            wait_manager()
+            assert not active(running[b])
+            for entry in (parked[b], running[b]):
+                run('sudo', 'test', '!', '-e', permission(entry))
+                run('sudo', 'test', '-f', permission(entry).removesuffix('.permit') + '.withdrawn')
+            run('systemctl', 'is-active', '--quiet', foreign)
+            run('sudo', 'systemctl', 'stop', foreign)
+            # All workers are gone now. Durable state is still unaccounted for.
+            assert 'journal missing' in pilot('restart', a, success=False)
+            assert 'journal missing' in session_command('grant', 'read-only', ids[b], secrets.token_hex(16),
+                                                         'new-agent', success=False)
+            run('sudo', 'test', '!', '-e', str(SESSION_ROOT))
+        finally:
+            run('sudo', 'mv', '-T', str(saved), str(SESSION_ROOT))
+    finally:
+        run('sudo', 'systemctl', 'stop', foreign, check=False)
+        run('sudo', 'systemctl', 'start', 'devstackd')
+        wait_manager()
+    for entry in (*parked.values(), *running.values()):
+        unavailable(entry)
+        assert session_command('status', entry['session_id'])['reason'] == 'revoked'
+    fresh = grant(b, 'read-only', 'missing-parked')
+    assert dispatch(fresh)['state'] == 'starting'
+    until(lambda: session_running(fresh['session_id']))
+    assert session_command('stop', fresh['session_id'])['state'] == 'finished'
+    print('PASS: absent state blocked hosting and new issuance, project revoke fenced parked and running '
+          'targets only, daemon restart fenced the independent grants, unknown unit preserved, explicit reauthorization',
+          flush=True)
+
+
+def check_agent_grants(slugs, ids):
+    a, b = slugs
+
+    def grant(slug, profile, agent='alpha'):
+        receipt = session_command('grant', profile, ids[slug], secrets.token_hex(16), agent)
+        assert receipt['state'] == 'authorized', receipt
+        return receipt
+
+    def dispatch(receipt, *, success=True, **changes):
+        request = {**receipt, **changes}
+        return session_command('start', '--agent', *(request[k] for k in
+                               ('profile', 'project_id', 'generation', 'agent_id', 'session_id')), success=success)
+
+    def account(receipt):
+        path = SESSION_ROOT / ('session-' + receipt['session_id']) / 'identity-s.json'
+        return json.loads(run('sudo', 'cat', str(path)).stdout)
+
+    def unavailable(receipt):
+        error = dispatch(receipt, success=False)
+        assert isinstance(error, str) and 'no longer available' in error, error
+
+    assert session_command('grant', 'none', ids[a], 'alpha')['profile'] == 'none'
+    assert 'Unknown executor session' in session_command(
+        'start', '--agent', 'developer', ids[a], secrets.token_hex(16), 'alpha', secrets.token_hex(16),
+        success=False)
+    one, two = grant(a, 'developer'), grant(b, 'read-only')
+    for change in ({'agent_id': 'other'}, {'project_id': ids[a]}, {'generation': one['generation']},
+                   {'profile': 'developer'}, {'session_id': one['session_id']}):
+        assert 'No matching agent grant' in dispatch(two, success=False, **change)
+    raw = run('/usr/bin/python3', '-I', '-S', SESSION_CLI, 'grant', 'developer',
+              ids[a], secrets.token_hex(16), 'alpha', check=False)
+    assert raw.returncode and 'isolated root interpreter' in raw.stderr
+    assert 'terminal receipt' in session_command('retire', one['session_id'], success=False)
+    for receipt in (one, two):
+        assert dispatch(receipt)['state'] == 'starting'
+    for receipt in (one, two):
+        until(lambda: session_running(receipt['session_id']))
+    name = '.devstack-agent-' + one['generation']
+    target = PROJECTS / a / name
+    assert target.read_text() == ids[a] + ' ' + one['generation'] + '\n'
+    assert (target.stat().st_uid, target.stat().st_gid) == (os.getuid(), os.getgid())
+    assert not (PROJECTS / b / name).exists()
+    assert not (PROJECTS / b / ('.devstack-agent-' + two['generation'])).exists()
+    lower = grant(a, 'read-only')
+    assert session_command('status', one['session_id'])['reason'] == 'revoked'
+    unavailable(one)
+    replay = session_command('grant', 'developer', ids[a], one['generation'], 'alpha')
+    assert replay['session_id'] == one['session_id'] and replay['reason'] == 'revoked'
+    assert 'another request' in session_command('grant', 'read-only', ids[a], two['generation'],
+                                                'alpha', success=False)
+    assert session_command('status', lower['session_id'])['state'] == 'authorized'
+    assert session_running(two['session_id'])
+    assert 'No matching agent grant' in dispatch(lower, success=False, profile='developer')
+    assert session_command('grant', 'none', ids[b], 'alpha')['state'] == 'revoked'
+    unavailable(two)
+    assert session_command('status', lower['session_id'])['state'] == 'authorized'
+    assert dispatch(lower)['state'] == 'starting'
+    until(lambda: session_running(lower['session_id']))
+    assert session_command('stop', lower['session_id'])['reason'] == 'stopped'
+    unavailable(lower)
+    print('PASS: installed agent default denial, tuple checks, direct developer write and RO denial, '
+          'scoped downgrade, none, stop and sibling survival', flush=True)
+
+    # These administrative invocations see the real persistent journal through
+    # a read-only bind in a private mount namespace. PID 1 and /run stay live.
+    readonly_state = r"""
+set -eu
+mount --bind "$1" "$1"
+mount -o remount,bind,ro "$1"
+shift
+exec /usr/bin/python3 -I -S "$@"
+"""
+    neighbor = grant(b, 'read-only', 'fault-neighbor')
+    for replacement, live in (('read-only', True), ('none', True), ('none', False)):
+        previous = grant(a, 'developer', 'fault')
+        if live:
+            dispatch(previous)
+            until(lambda: session_running(previous['session_id']))
+        args = ['grant', replacement, ids[a]]
+        if replacement != 'none':
+            args.append(secrets.token_hex(16))
+        args.append('fault')
+        refused = run('sudo', 'unshare', '--mount', '--propagation', 'private', '/bin/sh', '-c',
+                      readonly_state, 'read-only-journal', str(SESSION_ROOT), SESSION_CLI, *args, check=False)
+        assert refused.returncode and not refused.stdout, (refused.stdout, refused.stderr)
+        inactive = run('systemctl', 'is-active', executor_unit(previous['session_id']), check=False)
+        assert inactive.stdout.strip() in ('inactive', 'failed')
+        unavailable(previous)
+        assert session_command('status', previous['session_id'])['reason'] == 'revoked'
+        replay = session_command('grant', 'developer', ids[a], previous['generation'], 'fault')
+        assert replay['state'] == 'finished' and replay['reason'] == 'revoked'
+        assert session_command('status', neighbor['session_id'])['state'] == 'authorized'
+    assert session_command('stop', neighbor['session_id'])['state'] == 'finished'
+    explicit = grant(a, 'read-only', 'fault')
+    assert dispatch(explicit)['state'] == 'starting'
+    until(lambda: session_running(explicit['session_id']))
+    assert session_command('stop', explicit['session_id'])['state'] == 'finished'
+    print('PASS: read-only journal during developer downgrade and no-access revoke, live worker drained, '
+          'stale dispatch denied after recovery, fresh explicit grant and independent neighbor', flush=True)
+
+    check_missing_session_state(slugs, ids, grant, dispatch, unavailable)
+
+    first, other = grant(a, 'developer', 'inventory'), grant(b, 'read-only', 'inventory')
+    for item in (first, other):
+        dispatch(item)
+    for item in (first, other):
+        until(lambda: session_running(item['session_id']))
+    foreign = executor_unit(secrets.token_hex(16))
+    run('sudo', 'systemd-run', '--quiet', '--collect', '--unit=' + foreign, '/usr/bin/sleep', '120')
+    try:
+        assert 'Untracked executor resources' in pilot('restart', a, success=False)
+        assert session_command('status', first['session_id'])['reason'] == 'revoked'
+        assert session_running(other['session_id'])
+        run('systemctl', 'is-active', '--quiet', foreign)
+        run('sudo', 'systemctl', 'restart', 'devstackd')
+        wait_manager()
+        assert session_command('status', other['session_id'], success=False)['reason'] == 'controller-restarted'
+        run('systemctl', 'is-active', '--quiet', foreign)
+    finally:
+        run('sudo', 'systemctl', 'stop', foreign)
+    until(lambda: run('systemctl', 'show', '-p', 'LoadState', '--value', foreign,
+                      check=False).stdout.strip() == 'not-found')
+    print('PASS: managed project restart refused after scoped drain; daemon restart drained remaining '
+          'owned worker and preserved the unknown service', flush=True)
+
+    sid = one['session_id']
+    old = account(one)
+    unit = 'devstack-accept-retirement-' + sid
+    run('sudo', 'systemd-run', '--quiet', '--collect', '--service-type=exec', '--unit=' + unit,
+        '/usr/bin/setpriv', '--reuid=' + str(old['uid']), '--regid=' + str(old['gid']),
+        '--clear-groups', '/usr/bin/sleep', '60')
+    try:
+        assert 'credentials-still-in-use' in session_command('retire', sid, success=False)
+    finally:
+        run('sudo', 'systemctl', 'stop', unit)
+    mount = Path('/run') / executor_unit(sid).removesuffix('.service')
+    run('sudo', 'mkdir', '-m', '0700', str(mount))
+    try:
+        run('sudo', 'mount', '-t', 'tmpfs', 'tmpfs', str(mount))
+        try:
+            assert 'runtime-still-present' in session_command('retire', sid, success=False)
+        finally:
+            run('sudo', 'umount', str(mount))
+    finally:
+        run('sudo', 'rmdir', str(mount))
+    with TemporaryDirectory(prefix='executor-id-', dir='/var/tmp') as temp:
+        parent = Path(temp)
+        parent.chmod(0o711)
+        owned, permission = (parent / name for name in ('owned', 'permission'))
+        for path in (owned, permission):
+            path.write_text('ordinary retirement fixture')
+            path.chmod(0o600)
+        run('sudo', 'chown', f"{old['uid']}:{old['gid']}", str(owned))
+        run('setfacl', '-m', f"u:{old['uid']}:r", str(permission))
+        assert session_command('retire', sid)['reason'] == 'revoked'
+        fresh = grant(a, 'read-only')
+        replay = session_command('grant', 'developer', ids[a], one['generation'], one['agent_id'])
+        assert replay['session_id'] == sid and replay['reason'] == 'revoked'
+        assert session_command('grant', 'read-only', ids[a], fresh['generation'], fresh['agent_id']) == fresh
+        print('PASS: hot and archived generation replay and tuple conflict preserve the successor grant', flush=True)
+        new = account(fresh)
+        for identity in (old, new):
+            assert 1_500_000_000 <= identity['uid'] == identity['gid'] < 1_501_048_576
+            assert run('getent', 'passwd', str(identity['uid']), check=False).returncode == 2
+            assert run('getent', 'group', str(identity['gid']), check=False).returncode == 2
+            assert not Path('/var/mail', identity['account']).exists()
+            for source in ('/etc/subuid', '/etc/subgid'):
+                assert all(line.partition(':')[0] != identity['account']
+                           for line in Path(source).read_text().splitlines())
+        assert new['uid'] != old['uid'] and new['gid'] != old['gid']
+        # Exercise the kernel open, including the named ACL. A userspace
+        # mode-bit predicate cannot establish the outcome of this operation.
+        read_fixture = ("import errno, pathlib, sys\n"
+                        "try: contents = pathlib.Path(sys.argv[1]).read_bytes()\n"
+                        "except PermissionError as exc: sys.exit(13 if exc.errno == errno.EACCES else 2)\n"
+                        "sys.exit(0 if contents == b'ordinary retirement fixture' else 2)")
+        for path in (owned, permission):
+            for who, expected in ((old, 0), (new, 13)):
+                probe = run('sudo', 'setpriv', '--reuid=' + str(who['uid']), '--regid=' + str(who['gid']),
+                            '--clear-groups', '/usr/bin/python3', '-I', '-S',
+                            '-c', read_fixture, str(path), check=False)
+                assert probe.returncode == expected, (who['uid'], who['gid'], probe.stderr,
+                                                       run('getfacl', '-n', '-p', str(path)).stdout)
+        assert session_command('status', sid)['reason'] == 'revoked'
+        unavailable(one)
+        # Five distinct live reservations can coexist; each has its own OS credentials.
+        parked = [fresh] + [grant(b, 'read-only', 'pending-' + str(i)) for i in range(4)]
+        allocated = [account(entry) for entry in parked]
+        assert len({v['uid'] for v in allocated}) == len({v['gid'] for v in allocated}) == 5
+        # Deliberately keep the grants pending across the actual daemon restart.
+        run('sudo', 'systemctl', 'restart', 'devstackd')
+        wait_manager()
+        for entry in parked:
+            assert session_command('status', entry['session_id'], success=False)['reason'] == 'controller-restarted'
+            unavailable(entry)
+    print('PASS: retirement refused with a live credential or runtime mount, retained owner and ACL '
+          'reservations, fresh UID/GID, immutable receipt and daemon restart revocation', flush=True)
+
+    stale = grant(b, 'read-only')
+    original = PROJECTS / b
+    with TemporaryDirectory(prefix='.agent-rename-', dir=PROJECTS) as temp:
+        saved = Path(temp) / 'original'
+        original.rename(saved)
+        try:
+            original.mkdir(mode=0o700)
+            try:
+                # Periodic reconciliation can observe the replacement before dispatch.
+                dispatch(stale, success=False)
+                assert session_command('status', stale['session_id'], success=False)['reason'] == 'binding-changed'
+                assert not list(original.iterdir())
+            finally:
+                original.rmdir()
+        finally:
+            saved.rename(original)
+    unavailable(stale)
+    renewed = grant(b, 'read-only')
+    assert dispatch(renewed)['state'] == 'starting'
+    assert until(lambda: session_ended(renewed['session_id']))['reason'] == 'proof-passed'
+    unavailable(renewed)
+    print('PASS: replaced checkout invalidated the parked grant, explicit reauthorization completed', flush=True)
+
+    def journal():
+        return json.loads(run('sudo', 'cat', str(SESSION_ROOT / 'journal.json')).stdout)
+
+    # Cross the real 64-record working set. Keep these leases parked so the
+    # capacity check measures allocation and retirement independently of jobs.
+    archive = journal()['archive']
+    for _ in range(65):
+        lease = grant(a, 'read-only', 'turnover')
+        assert session_command('stop', lease['session_id'])['state'] == 'finished'
+        if journal()['archive'] != archive:
+            break
+    else:
+        raise AssertionError('Installed journal failed to rotate at capacity')
+    assert session_command('status', sid)['reason'] == 'revoked'
+    unavailable(one)
+    print('PASS: installed controller issued past 64 reservations with retired replay protection', flush=True)
+    aged = Path(__file__).with_name('project-executor-aged-smoke.py').resolve()
+    benchmark = run('sudo', 'env', 'GITHUB_ACTIONS=true', 'RUNNER_ENVIRONMENT=github-hosted',
+                    '/usr/bin/python3', '-I', '-S', str(aged), ids[a], check=False, timeout=120)
+    print(benchmark.stdout, end='', flush=True)
+    assert benchmark.returncode == 0, benchmark.stderr
+    return one
+
+
 def check_registered_checkouts():
     slugs = ('executor-accept-checkout-a', 'executor-accept-checkout-b')
     marker = '.devstack-checkout-fixture'
@@ -465,9 +805,11 @@ def check_registered_checkouts():
             finally:
                 saved.rename(original)
         session_cleanup(running)
+        retired = check_agent_grants(slugs, ids)
         assert all(hosting(slug) == before[slug] for slug in slugs)
         print('PASS: changed checkout revoked, fresh enrollment refused, original HTTPS, TLS, '
               'routing, registry, ACLs and Laravel configuration preserved', flush=True)
+        return retired
     finally:
         for sid in active:
             session_command('stop', sid, success=None)
@@ -1152,11 +1494,21 @@ def main(session_source, old_services):
     assert json.loads(http('/isolation-probe'))['uid'] == probe['uid']
     assert all(str(path) + '/' not in Path('/proc/self/mountinfo').read_text() for path in run_dirs)
     check_executor_sessions(baseline_id, session_source, old_services, earlier_seal)
-    check_registered_checkouts()
+    retired = check_registered_checkouts()
     session_journal = str(SESSION_ROOT / 'journal.json')
     before_update = run('sudo', 'sha256sum', session_journal).stdout
     update_and_rollback()
+    run('sudo', 'bash', ROLLBACK_CLI, '--rollback-baseline', baseline_id, timeout=120)
+    assert not Path(SESSION_CLI).exists()
+    wait_manager()
+    run('sudo', 'bash', 'scripts/apply-update.sh', cwd=DEV_SOURCE, timeout=120)
+    wait_manager()
     assert run('sudo', 'sha256sum', session_journal).stdout == before_update
+    assert session_command('status', retired['session_id'])['reason'] == 'revoked'
+    refused = session_command('start', '--agent', *(retired[k] for k in
+                              ('profile', 'project_id', 'generation', 'agent_id', 'session_id')), success=False)
+    assert 'no longer available' in refused
+    print('PASS: archived agent grant remained revoked across sealed baseline rollback and re-upgrade', flush=True)
     project = next(project for project in rpc('status')['projects'] if project['slug'] == SLUG)
     assert project['detected_framework']['name'] == 'Laravel'
     check_clean_installation()

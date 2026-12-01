@@ -2157,14 +2157,15 @@ def handle(raw: bytes, *, serialize=False) -> bytes:
 
 
 def serve() -> None:
-    from project_executor_sessions import ERRORS as SESSION_ERRORS, reconcile as reconcile_sessions
+    from project_executor_sessions import (ERRORS as SESSION_ERRORS, reconcile as reconcile_sessions,
+                                           recovery_registry_lock)
     from project_pilot import registry_lock
 
     import windows_widgets_version
 
     developer_name = config()['dev_user']
     ensure_project_registry()
-    with registry_lock():
+    with recovery_registry_lock():
         try:
             reconcile_sessions(restart=True)
         except SESSION_ERRORS as exc:
@@ -2199,7 +2200,7 @@ def serve() -> None:
         if time.monotonic() >= next_session_check:
             next_session_check = time.monotonic() + 3
             try:
-                with registry_lock(blocking=False):
+                with recovery_registry_lock(blocking=False):
                     reconcile_sessions()
                 previous_session_error = None
             except BlockingIOError:

@@ -58,6 +58,20 @@ class IdentityTests(unittest.TestCase):
             with self.assertRaises(identity.IdentityError):
                 identity.verify_account(self.ready)
 
+    def test_dedicated_range_checks_host_and_subordinate_allocations(self):
+        files = {'/etc/nsswitch.conf': 'subid: files', '/etc/login.defs': 'UID_MAX 60000',
+                 '/etc/subuid': 'builder:100000:65536', '/etc/subgid': ''}
+        with patch.object(Path, 'exists', return_value=True), patch.object(
+                Path, 'read_text', lambda path: files[str(path)]):
+            identity.check_agent_range()
+            for file, value in (('/etc/subgid', f'builder:{identity.AGENT_FIRST - 3}:4'),
+                                ('/etc/login.defs', f'UID_MAX {identity.AGENT_FIRST}'),
+                                ('/etc/nsswitch.conf', 'subid: sss')):
+                with self.subTest(file=file), patch.dict(files, {file: value}):
+                    with self.assertRaises(identity.IdentityError):
+                        identity.check_agent_range()
+                    self.assertEqual(identity.AGENT_END - identity.AGENT_FIRST, 1048576)
+
     def test_existing_name_never_adopted(self):
         with patch.object(identity.os, 'geteuid', return_value=0), \
              patch.dict(identity.os.environ, {'GITHUB_ACTIONS': 'true', 'DEVSTACK_RUNTIME_CI': '1'}), \

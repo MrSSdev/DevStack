@@ -27,8 +27,8 @@ disposable fixture files before either start. The worker reads the real
 `composer.json` and its own project's ID fixture. It runs a fixed set of file
 operations on generation-specific names and returns only readiness and a
 completion marker. The controller accepts no caller-supplied path, shell
-command, environment or code. The production agent gate remains closed pending
-E2.2. Public RPC, Tools, browser and network access have no new entry points.
+command, environment or code. The separate [E2.2 grant entry point](PROJECT-EXECUTOR-E2.2.md) uses
+its own authorization and workload. Public RPC, Tools, browser and network access have no new entry points.
 The existing `start --disposable` command retains its detached marker proof.
 
 ## Root identity and access boundaries
