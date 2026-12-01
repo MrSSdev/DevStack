@@ -196,7 +196,82 @@ def preparation_only():
     print('PASS: Preparation-only service namespace removed; no Bubblewrap execution', flush=True)
 
 
+def hold_first_acl(key, kind):
+    """Hold this preparation step in the disposable unit until rollback."""
+    import signal
+    sys.path.insert(0, str(INSTALLED.parent))
+    import project_pilot as pilot
+    original = pilot.mount_command
+
+    def hold(*argv):
+        if argv[:2] == ('/usr/bin/setfacl', '-m'):
+            print('Issue 71 fixture: socket directory created, first ACL pending', flush=True)
+            signal.pause()
+            raise AssertionError('Unexpected return from diagnostic barrier')
+        return original(*argv)
+
+    with patch.object(pilot, 'mount_command', side_effect=hold):
+        pilot.launch(key, kind)
+
+
+def observe_start_rollback():
+    sys.path.insert(0, str(INSTALLED.parent))
+    import project_pilot as pilot
+    import project_lifecycle as lifecycle
+    spec, key, _ = pilot.registered(SLUG)
+    pair = pilot.pair_for(spec, key, provision=True)
+    for component, plan in ((pair.php, pair.plan.runtime), (pair.http, pair.plan)):
+        stop = pair._stop
+        runner = lifecycle.run
+        denied = False
+
+        def observe_peer(argv, **kwargs):
+            nonlocal denied
+            result = runner(argv, **kwargs)
+            if '--uid=www-data' in argv and 'PermissionError: [Errno 13]' in result.stderr:
+                denied = True
+                print('Pre-rollback peer: www-data lstat EACCES='
+                      + str('os.lstat' in result.stderr or 'File "<string>", line 5' in result.stderr)
+                      + ' exit=' + str(result.returncode), flush=True)
+            return result
+
+        def observe_stop():
+            for c in (pair.php, pair.http):
+                print('Pre-rollback', c.kind, lifecycle.unit_state(c), flush=True)
+            props = 'ActiveState,SubState,Result,ExecMainCode,ExecMainStatus'
+            print(run('/usr/bin/systemctl', 'show', '--property=' + props, '--', component.unit),
+                  end='', flush=True)
+            info = component.endpoint.parent.stat()
+            print('Pre-rollback endpoint directory owner/mode:', info.st_uid,
+                  oct(stat.S_IMODE(info.st_mode)), flush=True)
+            log = run('/usr/bin/journalctl', '-u', component.unit, '--no-pager', '-o', 'cat')
+            assert 'Issue 71 fixture: socket directory created, first ACL pending' in log
+            print('Journal verified: socket-and-config, first ACL pending in active unit', flush=True)
+            return stop()
+
+        argv = ['/usr/bin/env', 'GITHUB_ACTIONS=true', '/usr/bin/python3', '-I',
+                str(Path(__file__).resolve()), '--hold-first-acl', key, component.kind]
+        with patch.object(type(plan), 'launch_argv', return_value=argv), \
+             patch.object(pair, '_stop', side_effect=observe_stop), \
+             patch.object(lifecycle, 'run', side_effect=observe_peer):
+            try:
+                pair.start()
+            except lifecycle.StartError as exc:
+                cause = exc.__cause__
+                assert type(cause) is lifecycle.LifecycleError
+                assert str(cause) == 'Cannot verify private endpoint: ' + component.kind
+                assert exc.component == component.kind and exc.rolled_back and denied
+                print('Observed chain:', str(exc), '<-', str(cause), '<- peer EACCES', flush=True)
+            else:
+                raise AssertionError('Expected failure at the held ACL boundary')
+        assert pair.status() == 'stopped'
+        stopped()
+
+
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == '--hold-first-acl':
+        hold_first_acl(sys.argv[2], sys.argv[3])
+        return
     if len(sys.argv) == 3 and sys.argv[1] == '--probe-mounts':
         probe_mounts(sys.argv[2])
         return
@@ -261,6 +336,7 @@ other.mkdir()
             preparation_only()
             assert registry_file.read_bytes() == before
             return
+        observe_start_rollback()
         result = command('start')
         assert result['status'] == 'running' and result['project_id'] == KEY, result
         assert result['local_mail_setting'] and not result['smtp_in_preview']
