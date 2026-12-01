@@ -873,6 +873,25 @@ def drain_and_confirm(session):
     wait_for_cleanup(session, session.entry['identity'])
 
 
+def wait_response_reader(path):
+    # A pending inference reader pins this exact permit only while it owns
+    # the model socket. Renaming the inode wakes its withdrawal watcher.
+    # Wait for the reader to close before acknowledging cleanup.
+    fd = private_file(path, MAX_JOURNAL)
+    try:
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise SessionError('Model response cleanup unconfirmed')
+                time.sleep(.025)
+    finally:
+        os.close(fd)
+
+
 def drain_boot_receipts(*, project=None, agent=None, sid=None, journal=None):
     """Caller holds the registry or boot lock. Only validated receipts identify a worker."""
     failures = []
@@ -894,6 +913,8 @@ def drain_boot_receipts(*, project=None, agent=None, sid=None, journal=None):
                 # Even if the boot filesystem rejects the rename or fsync, a
                 # readable receipt can still identify a worker to stop.
                 drain_and_confirm(session)
+            if path is not None:
+                wait_response_reader(path)
             if journal is not None:
                 durable = journal.record_for(session.session_id)
                 if (durable is None or durable['state'] not in TERMINAL or durable['request'] != req
@@ -930,22 +951,6 @@ def forget_withdrawal(entry, path=None):
         path = permit_path(req['project_id'], req['agent_id']).with_suffix('.withdrawn')
     prior = read_permit(path)
     if prior is not None and (prior['nonce'], prior['request']) == (entry['nonce'], req):
-        # A pending inference reader pins this exact permit only while it owns
-        # the model socket. Renaming the inode wakes its withdrawal watcher.
-        # Wait for the reader to close before acknowledging cleanup.
-        fd = private_file(path, MAX_JOURNAL)
-        try:
-            deadline = time.monotonic() + 3
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        raise SessionError('Model response cleanup unconfirmed')
-                    time.sleep(.025)
-        finally:
-            os.close(fd)
         path.unlink()
         sync_directory(PERMITS)
 
@@ -986,6 +991,8 @@ def stop(journal, session, reason='stopped'):
             identity = None
         uncertain = 'cleanup-unconfirmed'
         wait_for_cleanup(session, identity)
+        if withdrawn is not None:
+            wait_response_reader(withdrawn)
         uncertain = 'output-unconfirmed'
         if os.path.lexists(session.output):
             private_directory(session.record)
