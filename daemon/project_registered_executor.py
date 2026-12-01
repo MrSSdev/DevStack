@@ -250,6 +250,11 @@ def legacy_socket_exists(path):
         os.close(parent)
 
 
+def ready_laravel_checkout(record):
+    return (record.get('engine') == 'laravel' and record.get('engine_status') == 'ready'
+            and record.get('db_name') == '' and record.get('db_user') == '')
+
+
 def current_registration(project_id):
     # Call only under registry_lock. The pilot takes its lifecycle lock inside
     # that lock, as the existing activate, recovery, stop and delete paths do.
@@ -258,8 +263,7 @@ def current_registration(project_id):
     record = read_control_json(REGISTRY)[slug]
     if not spec['isolated']:
         raise ValueError('Registration does not have isolated HTTPS')
-    if (record.get('engine') != 'laravel' or record.get('engine_status') != 'ready'
-            or record.get('db_name') != '' or record.get('db_user') != ''):
+    if not ready_laravel_checkout(record):
         raise ValueError('Registered proof requires a ready installer-managed Laravel/SQLite project')
     core = installed_core()
     for path in (core.site_path(slug), core.site_link_path(slug), core.pool_path(slug),

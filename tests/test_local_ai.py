@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -40,7 +41,7 @@ class LocalModel(unittest.TestCase):
                     call = ai.LocalTransport(*fixture.server_address).chat(b'{"stream":true,"messages":[{"role":"user","content":"fixture"}]}')
                     run = ai.Response(call, {'profile': profile})
                     with patch.object(ai, 'invoke_tools', return_value=[]) as dispatch, patch.object(ai, 'admin_enabled', return_value=True):
-                        run.run(os.open(permit, os.O_RDONLY), permit)
+                        run.run(os.open(permit, os.O_RDONLY), permit, lambda: True)
                     self.assertEqual(dispatch.called, expected)
                     self.assertEqual(run.state, 'complete' if expected else 'failed')
 
@@ -52,7 +53,7 @@ class LocalModel(unittest.TestCase):
                               {'profile': 'developer'})
             with patch.object(ai, 'invoke_tools') as dispatch, patch.object(ai, 'admin_enabled', return_value=True):
                 lease = os.open(permit, os.O_RDONLY)
-                worker = Thread(target=run.run, args=(lease, permit))
+                worker = Thread(target=run.run, args=(lease, permit, lambda: True))
                 worker.start()
                 try:
                     self.assertTrue(fixture.tool_deltas.wait(2))
@@ -64,6 +65,39 @@ class LocalModel(unittest.TestCase):
                     self.assertTrue(fixture.late_finish.wait(2))
                     dispatch.assert_not_called()
                     self.assertIn(run.state, ('failed', 'cancelled'))
+                finally:
+                    fixture.release_finish.set()
+                    worker.join(2)
+
+    def test_durable_stop_cancels_pending_reader_when_permit_rename_fails(self):
+        with TemporaryDirectory() as folder, serve_fixture(scenario='late-project') as fixture:
+            journal = SimpleNamespace(path=Path(folder) / 'journal.json')
+            row = {'state': 'authorized', 'request': {'session_id': 'ours', 'profile': 'developer'}}
+            def commit(ours, sibling):
+                stage = journal.path.with_suffix('.new')
+                stage.write_text(json.dumps({'records': {'ours': ours, 'other': sibling}}))
+                stage.replace(journal.path)
+            commit(row, {'state': 'authorized'})
+            permit = Path(folder) / 'permit'
+            permit.touch()
+            call = ai.LocalTransport(*fixture.server_address).chat(b'{"stream":true,"messages":[{"role":"user","content":"fixture"}]}')
+            run = ai.Response(call, row['request'])
+            guard = ai.authorization_guard(journal, SimpleNamespace(entry=row, session_id='ours'))
+            with patch.object(ai, 'read_control_json', side_effect=lambda path: json.loads(path.read_text())), \
+                 patch.object(ai, 'invoke_tools') as dispatch, patch.object(ai, 'admin_enabled', return_value=True):
+                worker = Thread(target=run.run, args=(os.open(permit, os.O_RDONLY), permit, guard))
+                worker.start()
+                try:
+                    self.assertTrue(fixture.tool_deltas.wait(2))
+                    commit(row, {'state': 'finished'})
+                    self.assertTrue(guard())
+                    commit({**row, 'state': 'stopping'}, {'state': 'finished'})
+                    worker.join(2)
+                    self.assertFalse(worker.is_alive())
+                    self.assertTrue(permit.exists())
+                    fixture.release_finish.set()
+                    self.assertTrue(fixture.late_finish.wait(2))
+                    dispatch.assert_not_called()
                 finally:
                     fixture.release_finish.set()
                     worker.join(2)
@@ -85,7 +119,7 @@ class LocalModel(unittest.TestCase):
             with patch.object(ai, 'admin_enabled', return_value=True), patch.object(ai.sessions, 'update_read_lock', nullcontext), \
                  patch.object(ai.sessions, 'administrative_journal', return_value=nullcontext(journal)), \
                  patch.object(ai, 'scope', side_effect=withdrawn), patch.object(ai.sessions, 'dispatch') as execute:
-                run.run(os.open(permit, os.O_RDONLY), permit)
+                run.run(os.open(permit, os.O_RDONLY), permit, lambda: True)
             self.assertTrue(denied.is_set())
             self.assertEqual(run.state, 'failed')
             execute.assert_not_called()

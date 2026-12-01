@@ -43,6 +43,7 @@ async function exercise(browser, mobile) {
       return response.json();
     }, url);
     const snapshot = async () => (await browserJson('/api/ai/state')).result;
+    const responseState = async row => (await browserJson('/api/ai/response/' + project + '/' + row.session_id)).result.state;
     const assigned = async () => (await snapshot()).sessions.find(s => s.project_id === project &&
       !['finished', 'failed'].includes(s.state));
     async function change(label) {
@@ -70,6 +71,7 @@ async function exercise(browser, mobile) {
     assert.equal((await assigned()).state, 'authorized');
     await page.getByRole('button', { name: 'Zatrzymaj sesję' }).click();
     const stopped = page.waitForResponse(r => r.url() === origin + '/api/ai/stop');
+    assert.equal(await responseState(row), 'streaming');
     await dialog.getByRole('button', { name: 'Potwierdź zatrzymanie' }).click();
     assert.equal((await (await stopped).json()).result.session_id, row.session_id);
     await page.getByRole('status').filter({ hasText: 'Potwierdzony profil' }).getByText('Brak dostępu', { exact: true }).waitFor();
@@ -77,6 +79,7 @@ async function exercise(browser, mobile) {
     const developer = await change('Deweloper');
     assert.equal((await assigned()).profile, 'developer');
     await startResponse();
+    assert.equal(await responseState(developer), 'streaming');
     await change('Brak dostępu');
     assert.equal(await assigned(), undefined);
     assert.equal((await snapshot()).sessions.find(s => s.session_id === developer.session_id).reason, 'revoked');

@@ -963,19 +963,23 @@ def stop(journal, session, reason='stopped'):
             drain_boot_receipts(sid=sid, journal=journal)
         return result(entry)
     withdrawn = None
+    check_retained = False
     if agent:
         req = session.request()
+        permit = permit_path(req['project_id'], req['agent_id'])
         try:
-            withdrawn = withdraw(permit_path(req['project_id'], req['agent_id']), entry)
+            withdrawn = withdraw(permit, entry)
         except ERRORS:
             # The durable stopping checkpoint independently bars dispatch when
             # /run is unavailable. Still drain on failure of either store.
-            pass
+            check_retained = True
     try:
         session.entry = entry = journal.save(sid, {**entry, 'state': 'stopping', 'reason': None})
     except ERRORS:
         # A failed journal checkpoint cannot keep a verified service alive.
         drain_and_confirm(session)
+        if withdrawn is not None:
+            wait_response_reader(withdrawn)
         raise
     uncertain = 'unit-unconfirmed'
     try:
@@ -993,6 +997,13 @@ def stop(journal, session, reason='stopped'):
         wait_for_cleanup(session, identity)
         if withdrawn is not None:
             wait_response_reader(withdrawn)
+        elif check_retained:
+            # A rename or its fsync failed. The durable checkpoint also
+            # cancels a pending reader. Confirm its exact receipt is free.
+            for candidate in (permit, permit.with_suffix('.withdrawn'), *PERMITS.glob(sid + '.*.withdrawn')):
+                prior = read_permit(candidate)
+                if prior and prior['nonce'] == entry['nonce'] and prior['request'] == req:
+                    wait_response_reader(candidate)
         uncertain = 'output-unconfirmed'
         if os.path.lexists(session.output):
             private_directory(session.record)

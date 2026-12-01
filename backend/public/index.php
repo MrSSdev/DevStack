@@ -71,6 +71,8 @@ if ($method === 'POST') {
             devstack_json(429, ['ok' => false, 'error' => 'Zbyt wiele prób. Spróbuj za 15 minut.']);
         }
         $password = $body['password'] ?? null;
+        // A concurrent policy or password change must require a fresh login.
+        $aiBinding = devstack_ai_login_binding();
         if (!is_string($password) || strlen($password) > 300 || !devstack_password_valid($password)) {
             devstack_login_limit(failure: true);
             devstack_json(401, ['ok' => false, 'error' => 'Nieprawidłowe hasło.']);
@@ -78,7 +80,7 @@ if ($method === 'POST') {
         devstack_login_limit(reset: true);
         session_regenerate_id(true);
         $_SESSION['authenticated'] = true;
-        $_SESSION['password_login'] = devstack_ai_login_binding();
+        $_SESSION['password_login'] = $aiBinding;
         $_SESSION['last_seen'] = time();
         $_SESSION['csrf'] = bin2hex(random_bytes(32));
         devstack_json(200, ['ok' => true, 'authenticated' => true, 'csrf' => $_SESSION['csrf']]);

@@ -194,7 +194,12 @@ class _Handler(BaseHTTPRequestHandler):
             self.server.stream_started.set()
             if scenario == "paced-text":
                 self._delta({"content": TEXT[0]})
-                self.server.release_finish.wait(15)
+                # Keep the stream live while Chromium exercises the confirmation
+                # dialog. The independent timeout scenario intentionally stays idle.
+                for _ in range(22):
+                    if self.server.release_finish.wait(1):
+                        break
+                    self._chunk(b": waiting\n\n")
                 self._delta({"content": TEXT[1]})
                 self._delta({}, finish="stop")
                 self._chunk(b"data: [DONE]\n\n")

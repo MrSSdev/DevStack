@@ -101,6 +101,13 @@ def endpoint(port):
 
 
 def runtime(panel, fixture, project, other):
+    # Root can reach the mode-0660 socket but is not the authenticated PHP peer.
+    # The installed daemon rejects the connection before reading a request.
+    sudo('/usr/bin/python3', '-I', '-S', '-c',
+         'import json,socket; s=socket.socket(socket.AF_UNIX); s.settimeout(5); '
+         's.connect("/run/devstack/control.sock"); reply=json.load(s.makefile()); '
+         'assert reply == {"ok":False,"error":"Unauthorized local process"}')
+    print('PASS E2.4a installed daemon rejects a non-panel Unix peer', flush=True)
     status = panel.snapshot()
     assert status['admin'] and status['agent'] == 'local-llama-cpp'
     panel.available('loading')

@@ -17,10 +17,10 @@ from llama_cpp_transport import LocalTransport, TransportError
 import project_executor_sessions as sessions
 from project_isolation_preflight import REGISTRY, read_control_json
 from project_pilot import registered
+from project_registered_executor import ready_laravel_checkout
 from project_workspace import receive
 
 AGENT = 'local-llama-cpp'
-BUSY = {'streaming', 'executing'}
 TOOL_SOURCE = Path(tools.__file__)
 MODE = Path('/etc/devstack/auth.mode')
 
@@ -147,6 +147,24 @@ def shutdown(channel):
         pass
 
 
+def authorization_guard(journal, session):
+    # Stop can still commit a durable stopping record when /run is read-only.
+    # The controller atomically replaces this journal. Reading a new snapshot
+    # must never wait on the registry lock held by the synchronous stopper.
+    path, entry, sid = journal.path, session.entry, session.session_id
+    confirmed = path.stat()
+
+    def authorized():
+        nonlocal confirmed
+        latest = path.stat()
+        if (not os.path.samestat(latest, confirmed) or latest.st_ctime_ns != confirmed.st_ctime_ns):
+            if read_control_json(path)['records'].get(sid) != entry:
+                return False
+            confirmed = latest
+        return True
+    return authorized
+
+
 class Response:
     """Bounded UI output and a cancellable transport handle. Grants always come from the controller."""
     def __init__(self, call, req):
@@ -172,18 +190,20 @@ class Response:
         if not self.finished.wait(3):
             raise ValueError('Response cleanup still pending')
 
-    def run(self, lease, permit):
+    def run(self, lease, permit, authorized):
         done = threading.Event()
+
+        def live():
+            try:
+                return os.path.samestat(os.fstat(lease), permit.stat()) and admin_enabled() and authorized()
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                return False
 
         def watch():
             while not done.wait(.05):
-                try:
-                    if os.path.samestat(os.fstat(lease), permit.stat()) and admin_enabled():
-                        continue
-                except OSError:
-                    pass
-                self.call.cancel()
-                return
+                if not live():
+                    self.call.cancel()
+                    return
 
         try:
             watcher = threading.Thread(target=watch, daemon=True)
@@ -206,7 +226,7 @@ class Response:
                     raise TransportError('incomplete_response')
                 batch = tool_batch(complete, self.req['profile'])
                 with self.lock:
-                    if self.state == 'cancelled' or not os.path.samestat(os.fstat(lease), permit.stat()):
+                    if self.state == 'cancelled' or not live():
                         raise TransportError('cancelled')
                     self.state = 'executing' if batch else 'complete'
             finally:
@@ -287,8 +307,7 @@ class LocalAI:
                 if not isinstance(item, dict) or not item.get('project_id'):
                     continue
                 project = item['project_id']
-                eligible = (item.get('isolation_id') == project and item.get('engine') == 'laravel'
-                            and item.get('engine_status') == 'ready')
+                eligible = item.get('isolation_id') == project and ready_laravel_checkout(item)
                 projects.append({'id': project, 'name': slug, 'eligible': eligible})
             for sid, entry in journal.hot.items():
                 if entry['request']['agent_id'] == AGENT and entry['request']['profile'] in sessions.AGENT_PROFILES:
@@ -374,6 +393,11 @@ class LocalAI:
         old = self.responses.get(sid)
         if old and not old.finished.is_set():
             raise ValueError('A response is already active for this session')
+        retired = None
+        if not old and len(self.responses) >= 16:
+            retired = next((key for key, response in self.responses.items() if response.finished.is_set()), None)
+            if retired is None:
+                raise ValueError('Local model response capacity reached')
         with sessions.administrative_journal(sid=sid, project=project, agent=AGENT) as journal:
             session = scope(journal, sid, project)
             if sessions.refresh(journal, session)['state'] != 'authorized':
@@ -388,15 +412,13 @@ class LocalAI:
                 body = {'model': model, 'messages': [{'role': 'user', 'content': prompt}], 'stream': True,
                         'n': 1, 'tools': tools.definitions(req['profile'])}
                 response = Response(transport.chat(json.dumps(body).encode()), req)
-                threading.Thread(target=response.run, args=(lease, permit), daemon=True).start()
+                allowed = authorization_guard(journal, session)
+                threading.Thread(target=response.run, args=(lease, permit, allowed), daemon=True).start()
             except BaseException:
                 os.close(lease)
                 raise
+            if retired is not None:
+                del self.responses[retired]
             self.responses[sid] = response
             self.responses.move_to_end(sid)
-            for key in list(self.responses):
-                if len(self.responses) <= 16:
-                    break
-                if self.responses[key].view()['state'] not in BUSY:
-                    del self.responses[key]
         return {'state': 'accepted', 'session': sid}
