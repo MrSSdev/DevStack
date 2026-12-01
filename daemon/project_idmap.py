@@ -170,7 +170,7 @@ def validate_sources(source_fd, target_fd, mapping):
     return source
 
 
-def publish_idmapped(source_fd, target_fd, mapping, *, readonly=False):
+def publish_idmapped(source_fd, target_fd, mapping, *, readonly=False, executable=False):
     """Attach an exact non-recursive ID map to two already-authorized FDs.
 
     No project path is re-opened. All attributes and owner checks happen on
@@ -184,9 +184,12 @@ def publish_idmapped(source_fd, target_fd, mapping, *, readonly=False):
     fd = checked_call(tree, source_fd, b'',
                       AT_EMPTY_PATH | OPEN_TREE_CLONE | os.O_CLOEXEC)
     try:
+        flags = MOUNT_FLAGS & ~os.ST_NOEXEC if executable else MOUNT_FLAGS
+        if executable and (readonly or os.fstatvfs(source_fd).f_flag & os.ST_NOEXEC):
+            raise IdmapError('Developer commands require an executable read-write source mount')
         with mapping_namespace(mapping) as userns_fd:
             attrs = MountAttr(MOUNT_ATTR_IDMAP | MOUNT_ATTR_NOSUID |
-                              MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC |
+                              MOUNT_ATTR_NODEV | (0 if executable else MOUNT_ATTR_NOEXEC) |
                               (MOUNT_ATTR_RDONLY if readonly else 0),
                               0, 0, userns_fd)
             checked_call(setattr, fd, b'', AT_EMPTY_PATH,
@@ -194,7 +197,7 @@ def publish_idmapped(source_fd, target_fd, mapping, *, readonly=False):
         view = os.fstat(fd)
         if (not os.path.samestat(source, view)
                 or (view.st_uid, view.st_gid) != mapping.runtime
-                or os.fstatvfs(fd).f_flag & MOUNT_FLAGS != MOUNT_FLAGS
+                or os.fstatvfs(fd).f_flag & MOUNT_FLAGS != flags
                 or bool(os.fstatvfs(fd).f_flag & os.ST_RDONLY) != readonly):
             raise IdmapError('Detached mapping or flags do not match request')
         checked_call(move, fd, b'', target_fd, b'',

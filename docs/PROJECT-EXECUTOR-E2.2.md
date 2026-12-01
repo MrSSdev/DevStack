@@ -4,8 +4,9 @@ A host administrator can authorize one logical agent to use one registered
 Laravel/SQLite checkout for one session. The installed root controller is the
 trusted caller boundary. A model, an agent label, a session receipt and project
 instructions have no authority to issue or change a grant. The public daemon
-socket has no grant or dispatch operation. The panel, Qwen and general command
-execution are outside this interface.
+socket has no grant or dispatch operation. For a Developer grant, the
+installed CLI also supports an interactive shell or command. See
+[Running a Programmer terminal](PROJECT-ISOLATION-AI.md#running-a-programmer-terminal).
 
 ## Installed commands
 
@@ -90,8 +91,9 @@ preserves earlier writes to the real checkout.
 ## Retirement, recovery and updates
 
 At most eight unfinished leases share the host budget, including pending and
-recovery-required sessions. Eight fully allocated workers have a combined
-systemd MemoryMax budget of 2 GiB (256 MiB per unit). At most four may be legacy administrator proofs.
+recovery-required sessions. Each fixed worker has a 256 MiB systemd memory limit. A Programmer terminal
+has a 3 GiB limit. Its optional browser service has a separate 1 GiB limit. At most four
+sessions may be legacy administrator proofs.
 The 64-entry working journal rotates confirmed terminal receipts into a
 root-private SQLite catalog. Indexed session and generation lookups preserve
 both historical status and replay protection. Retirement commits the receipt

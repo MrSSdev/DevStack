@@ -488,20 +488,48 @@ def launch_checkout(session, work, binding, hold_seconds):
     readonly = profile in (CHECKOUT_RO, 'read-only')
     with checkout_binding(session, binding) as (root, _, mapping), PinnedProject(work) as pinned:
         validate_shared_tree(root, mapping, mount_id(root), checkout=True)
-        pinned.fds.append(mapped_view(root, work / 'workspace', mapping, readonly=readonly))
-        pinned.fds.append(socket_filter())
-        args = sandbox_argv(pinned.fds[0], None, None, pinned.fds[1], {
-            'profile': 'read' if readonly else 'write-cli',
-            'argv': ['/usr/bin/python3', '-I', '-S', '-c',
-                     AGENT_WORKER if profile in AGENT_PROFILES else CHECKOUT_PROBE, request['project_id'],
-                     request['generation'], 'ro' if readonly else 'rw',
-                     str(Path(binding['path']).parent), str(hold_seconds)],
-        })
+        terminal = profile == 'developer' and os.path.lexists(session.record / 'terminal.sock')
+        pinned.fds.append(mapped_view(root, work / 'workspace', mapping, readonly=readonly,
+                                      executable=terminal))
+        if terminal:
+            from project_workspace import (connect_terminal, prepare_network, terminal_descriptor,
+                                           tools_release, workspace_args, workspace_output)
+            from project_browser import available, start_browser
+            with tools_release() as (release, lock):
+                domain = binding['routing'][0]
+                net, package_cert = prepare_network(mapping, Path(binding['path']).name, domain, lock, work,
+                                      browser=release is not None and available())
+                browser_dir = None
+                if net is not None:
+                    try:
+                        browser_dir = start_browser(session, work, domain, release, net)
+                    finally:
+                        os.close(net)
+                args = workspace_args(pinned, pinned.fds[0], mapping, binding, release, package_cert, browser_dir)
+            terminal_fd = terminal_descriptor(session)
+        else:
+            args = checkout_probe_argv(pinned, request, profile, readonly, binding, hold_seconds)
+
         # Compare a fresh canonical lookup while the exact source FD and
         # its nonrecursive mapped view are still pinned in this namespace.
         with checkout_binding(session, binding) as (current, _, _):
             if mount_id(current) != mount_id(root) or not os.path.samestat(os.fstat(root), os.fstat(current)):
                 raise ValueError('Registered checkout changed before launch')
+        if terminal:
+            workspace_output(mapping)
         drop_credentials(mapping)
+        if terminal:
+            connect_terminal(terminal_fd)
         os.chdir('/')
         exec_pinned(args, pinned)
+
+
+def checkout_probe_argv(pinned, request, profile, readonly, binding, hold_seconds):
+    pinned.fds.append(socket_filter())
+    return sandbox_argv(pinned.fds[0], None, None, pinned.fds[1], {
+        'profile': 'read' if readonly else 'write-cli',
+        'argv': ['/usr/bin/python3', '-I', '-S', '-c',
+                 AGENT_WORKER if profile in AGENT_PROFILES else CHECKOUT_PROBE, request['project_id'],
+                 request['generation'], 'ro' if readonly else 'rw',
+                 str(Path(binding['path']).parent), str(hold_seconds)],
+    })

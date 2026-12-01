@@ -317,6 +317,16 @@ class CLITests(unittest.TestCase):
                 mailpit.Mailpit()
         self.assertEqual(error.exception.code, 'not_installed')
 
+    def test_version_owner_in_one_id_workspace_and_on_host(self):
+        uid = 1500000000
+        with patch.object(os, 'fstatvfs', return_value=Mock(f_flag=0)):
+            self.assertTrue(mailpit._version_owner(5, 0))
+            self.assertFalse(mailpit._version_owner(5, 65534))
+        with patch.object(os, 'fstatvfs', return_value=Mock(f_flag=os.ST_RDONLY)), patch.object(os, 'geteuid', return_value=uid):
+            for mapping, accepted in ((f'{uid} 0 1', True), (f'{uid} {uid} 1', True), ('0 0 4294967295', False)):
+                with patch.object(Path, 'read_text', side_effect=['65534', mapping]):
+                    self.assertEqual(mailpit._version_owner(5, 65534), accepted)
+
 
 if __name__ == '__main__':
     unittest.main()
