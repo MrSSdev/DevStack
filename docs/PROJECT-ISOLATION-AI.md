@@ -1088,8 +1088,7 @@ a fixed upstream Host and a small set of retrieval headers. It connects to
 a public IPv4 address resolved for that name and validates the upstream
 certificate against the host's system trust store using the same TLS name.
 This bounds named service access on shared addresses. Package paths within
-each approved origin are readable. Private credentials and write methods are
-rejected. The four origins are repo.packagist.org, api.github.com,
+each approved origin are readable. The relay rejects Authorization and Cookie headers and write methods. The four origins are repo.packagist.org, api.github.com,
 codeload.github.com and registry.npmjs.org.
 
 The terminal's trust bundle includes a session-only non-CA TLS leaf for
