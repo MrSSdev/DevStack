@@ -95,7 +95,23 @@ class JournalTests(unittest.TestCase):
                              sessions.result(record))
             with self.assertRaisesRegex(sessions.SessionError, 'another request'):
                 sessions.start(reloaded, 'a' * 32, GENERATION, 'admin-proof')
+            with self.assertRaisesRegex(sessions.SessionError, 'another request'):
+                sessions.start(reloaded, PROJECT, GENERATION, 'admin-proof', profile=sessions.CHECKOUT_RW)
             register.assert_not_called()
+
+    def test_new_checkout_profiles_require_their_own_source_evidence(self):
+        for profile in sessions.CHECKOUT_PROFILES:
+            record = starting()
+            record['request']['profile'] = profile
+            with self.assertRaises(sessions.SessionError):
+                sessions.validate_record(SID, record)
+            record['binding']['source'] = [[1, 2, 3, 4, 5]]
+            with self.subTest(profile=profile):
+                self.journal.save(SID, record)
+                self.assertEqual(sessions.Journal(self.base).records[SID], record)
+            record['request']['profile'] = sessions.PROFILE
+            with self.assertRaises(sessions.SessionError):
+                sessions.validate_record(SID, record)
 
 
 class LifecycleTests(unittest.TestCase):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Durable administrator-only lifecycle for the registered read proof."""
+"""Durable administrator-only lifecycle for disposable registered executors."""
 from contextlib import contextmanager
 import fcntl
 import grp
@@ -63,8 +63,9 @@ from project_executor import EXECUTOR_PROPERTIES, close_inherited_fds, identifie
 from project_isolation_preflight import protected_parents, read_control_json
 from project_lifecycle import LIVE, STOPPED, SYSTEMCTL, SYSTEMD_RUN, run
 from project_pilot import registry_lock, require_backend
-from project_registered_executor import (PROFILE, RegisteredSession, current_registration,
-                                         installed_core, launch_registered_locked, verified_binding)
+from project_registered_executor import (CHECKOUT_PROFILES, CHECKOUT_RO, CHECKOUT_RW, PROFILE,
+                                         RegisteredSession, current_registration, installed_core,
+                                         launch_registered_locked, verified_binding)
 from project_runtime_identity import (SESSION_STATE, account_name, exists, provision_registered_session,
                                       sync_directory, verify_binding)
 
@@ -140,7 +141,7 @@ def validate_record(session_id, record):
     if (not isinstance(request, dict) or set(request) != {
             'schema', 'session_id', 'project_id', 'agent_id', 'profile', 'generation'}
             or type(request['schema']) is not int or request['schema'] != 1
-            or request['session_id'] != session_id or request['profile'] != PROFILE
+            or request['session_id'] != session_id or request['profile'] not in (PROFILE, *CHECKOUT_PROFILES)
             or not isinstance(request['agent_id'], str) or not AGENT.fullmatch(request['agent_id'])):
         raise SessionError('Invalid registered proof request')
     identifier(request['project_id'])
@@ -169,6 +170,7 @@ def validate_record(session_id, record):
         raise SessionError('Incomplete launch evidence')
     if binding is None:
         return
+    count, fields = (3, 8) if request['profile'] == PROFILE else (1, 5)
     if (not isinstance(binding, dict) or set(binding) != {
             'request', 'boot', 'path', 'developer', 'pilot', 'routing', 'invocations', 'source', 'executor'}
             or binding['request'] != request or identity is None
@@ -181,8 +183,8 @@ def validate_record(session_id, record):
             or not isinstance(binding['routing'][0], str) or len(binding['routing'][0]) > 253
             or type(binding['routing'][1]) is not bool
             or not isinstance(binding['invocations'], list) or len(binding['invocations']) != 2
-            or not isinstance(binding['source'], list) or len(binding['source']) != 3
-            or not all(numbers(item, 8) for item in binding['source'])
+            or not isinstance(binding['source'], list) or len(binding['source']) != count
+            or not all(numbers(item, fields) for item in binding['source'])
             or not isinstance(binding['boot'], str)
             or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', binding['boot'])):
         raise SessionError('Invalid registered proof binding')
@@ -349,7 +351,10 @@ class DurableSession(RegisteredSession):
             proof = stream.read(65537).splitlines()
         uid, gid = self.entry['identity']
         ready = f'ready {uid} {gid}'.encode('ascii')
-        if proof == [ready, b'PASS: isolated registered read-only source']:
+        passed = {PROFILE: b'PASS: isolated registered read-only source',
+                  CHECKOUT_RO: b'PASS: isolated registered checkout ro',
+                  CHECKOUT_RW: b'PASS: isolated registered checkout rw'}
+        if proof == [ready, passed[self.request()['profile']]]:
             return 'passed'
         return 'ready' if proof and proof[0] == ready else None
 
@@ -504,15 +509,17 @@ def lookup(journal, value):
     return DurableSession(journal.base, sid, entry)
 
 
-def start(journal, project_id, generation, agent_id):
+def start(journal, project_id, generation, agent_id, *, profile=PROFILE):
     identifier(project_id)
     identifier(generation)
     if not isinstance(agent_id, str) or not AGENT.fullmatch(agent_id):
         raise SessionError('Invalid logical agent ID')
+    if profile not in (PROFILE, *CHECKOUT_PROFILES):
+        raise SessionError('Unsupported registered executor profile')
     for sid, entry in journal.records.items():
         previous = entry['request']
         if previous['generation'] == generation:
-            if (previous['project_id'], previous['agent_id']) != (project_id, agent_id):
+            if (previous['project_id'], previous['agent_id'], previous['profile']) != (project_id, agent_id, profile):
                 raise SessionError('Proof generation already belongs to another request')
             return refresh(journal, DurableSession(journal.base, sid, entry))
     if sum(e['state'] not in TERMINAL for e in journal.records.values()) >= MAX_LIVE:
@@ -532,7 +539,7 @@ def start(journal, project_id, generation, agent_id):
     if sid in journal.records:
         raise SessionError('Session ID collision')
     request = {'schema': 1, 'session_id': sid, 'project_id': project_id,
-               'generation': generation, 'agent_id': agent_id, 'profile': PROFILE}
+               'generation': generation, 'agent_id': agent_id, 'profile': profile}
     entry = journal.save(sid, {'request': request, 'nonce': secrets.token_hex(16),
                                'state': 'reserved', 'binding': None, 'invocation': None,
                                'identity': None, 'reason': None})
@@ -685,6 +692,11 @@ def main(argv):
             with update_read_lock(), registry_lock():
                 require_current_installation()
                 return start(Journal(), project, generation, agent)
+        case ['start', '--disposable-checkout', ('ro' | 'rw') as mode, project, generation, agent]:
+            with update_read_lock(), registry_lock():
+                require_current_installation()
+                return start(Journal(), project, generation, agent,
+                             profile=CHECKOUT_RO if mode == 'ro' else CHECKOUT_RW)
         case [action, sid] if action in ('status', 'stop'):
             with registry_lock():
                 require_current_installation()
@@ -698,7 +710,8 @@ def main(argv):
                 journal = Journal()
                 launch(journal, lookup(journal, sid), nonce)
         case _:
-            raise SessionError('Expected start --disposable PROJECT GENERATION AGENT, status ID or stop ID')
+            raise SessionError('Expected start --disposable [or --disposable-checkout ro|rw] '
+                               'PROJECT GENERATION AGENT, status ID or stop ID')
 
 
 if __name__ == '__main__':

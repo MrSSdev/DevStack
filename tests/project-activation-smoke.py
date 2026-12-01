@@ -371,6 +371,107 @@ def session_cleanup(sid):
     assert run('sudo', 'test', '!', '-e', str(SESSION_ROOT / ('session-' + sid) / 'output')).returncode == 0
 
 
+def check_registered_checkouts():
+    slugs = ('executor-accept-checkout-a', 'executor-accept-checkout-b')
+    marker = '.devstack-checkout-fixture'
+    host = Path('/var/tmp') / marker
+    ids, generations, active = {}, {}, []
+    with host.open('xb') as stream:
+        stream.write(b'host fixture\n')
+
+    def hosting(slug):
+        root = PROJECTS / slug
+        run('curl', '--fail', '--silent', '--noproxy', '*', '--cacert', CA,
+            '--resolve', slug + '.test:443:127.0.0.1', 'https://' + slug + '.test/up')
+        return (registry()[slug], pilot('status', slug),
+                run('getfacl', '-p', str(root), str(root / 'public'), str(root / 'storage')).stdout,
+                run('sudo', 'sha256sum', f'/etc/devstack/certs/{slug}.pem',
+                    f'/var/lib/devstack/isolated-{ids[slug]}.conf', str(root / '.env')).stdout)
+
+    def start(slug, mode, generation, *, success=True):
+        receipt = session_command('start', '--disposable-checkout', mode, ids[slug], generation,
+                                  'checkout-fixture', success=success)
+        active.append(receipt['session_id'])
+        return receipt
+
+    try:
+        before = {}
+        for slug in slugs:
+            root = PROJECTS / slug
+            assert not root.exists()
+            create(slug, laravel=True, starter_kit='none', local_mail=False)
+            ids[slug] = wait_installer(slug)
+            assert pilot('activate', slug)['project_id'] == ids[slug]
+            generation = generations[slug] = secrets.token_hex(16)
+            (root / marker).write_text(ids[slug] + '\n')
+            stem = '.devstack-checkout-' + generation
+            for suffix in ('.edit', '.delete'):
+                (root / (stem + suffix)).write_text(ids[slug] + ' ' + generation + '\n')
+            before[slug] = hosting(slug)
+
+        a, b = slugs
+        rw = start(a, 'rw', generations[a])['session_id']
+        ro = start(b, 'ro', generations[b])['session_id']
+        for sid in (rw, ro):
+            until(lambda: session_running(sid))
+        for slug in slugs:
+            root = PROJECTS / slug
+            prefix = '.devstack-checkout-' + generations[slug]
+            created, edited, deleted = (root / (prefix + suffix) for suffix in ('.new', '.edit', '.delete'))
+            initial = (ids[slug] + ' ' + generations[slug] + '\n').encode('ascii')
+            if slug == a:
+                assert created.read_bytes() == initial and edited.read_bytes() == initial + b'edited\n'
+                assert not deleted.exists()
+                assert all((p.stat().st_uid, p.stat().st_gid) == (os.getuid(), os.getgid())
+                           for p in (created, edited))
+            else:
+                assert not created.exists() and edited.read_bytes() == deleted.read_bytes() == initial
+            assert (root / marker).read_text() == ids[slug] + '\n'
+        assert host.read_bytes() == b'host fixture\n'
+        previous = Path(SESSION_CLI).stat()
+        blocked = run('sudo', 'bash', 'scripts/apply-update.sh', cwd=DEV_SOURCE, check=False)
+        assert blocked.returncode and 'could not be confirmed idle' in blocked.stderr, blocked
+        assert os.path.samestat(previous, Path(SESSION_CLI).stat())
+        assert session_command('stop', ro)['reason'] == 'stopped'
+        assert until(lambda: session_ended(rw))['reason'] == 'proof-passed'
+        for sid in (rw, ro):
+            session_cleanup(sid)
+        print('PASS: installed checkout RO/RW, two Laravel manifests, developer-visible CRUD, '
+              'adjacent and host fixture denial, live update refused and sessions cleaned', flush=True)
+
+        # Use only empty, developer-owned fixture directories. A new start
+        # must also refuse the replacement while the pair serves the old inode.
+        generation = secrets.token_hex(16)
+        original = PROJECTS / b
+        (original / ('.devstack-checkout-' + generation + '.edit')).touch()
+        running = start(b, 'ro', generation)['session_id']
+        until(lambda: session_running(running))
+        with TemporaryDirectory(prefix='.checkout-renamed-', dir=PROJECTS) as temp:
+            saved = Path(temp) / 'original'
+            original.rename(saved)
+            try:
+                original.mkdir(mode=0o700)
+                try:
+                    assert session_command('status', running, success=False)['reason'] == 'binding-changed'
+                    refused = start(b, 'rw', secrets.token_hex(16), success=False)
+                    assert refused['reason'] == 'start-failed' and list(original.iterdir()) == []
+                    session_cleanup(refused['session_id'])
+                finally:
+                    original.rmdir()
+            finally:
+                saved.rename(original)
+        session_cleanup(running)
+        assert all(hosting(slug) == before[slug] for slug in slugs)
+        print('PASS: changed checkout revoked, fresh enrollment refused, original HTTPS, TLS, '
+              'routing, registry, ACLs and Laravel configuration preserved', flush=True)
+    finally:
+        for sid in active:
+            session_command('stop', sid, success=None)
+        for slug in ids:
+            delete(slug)
+        host.unlink()
+
+
 def wait_installer(slug):
     def scaffolded():
         candidate = registry().get(slug)
@@ -1047,6 +1148,7 @@ def main(session_source, old_services):
     assert json.loads(http('/isolation-probe'))['uid'] == probe['uid']
     assert all(str(path) + '/' not in Path('/proc/self/mountinfo').read_text() for path in run_dirs)
     check_executor_sessions(baseline_id, session_source, old_services, earlier_seal)
+    check_registered_checkouts()
     session_journal = str(SESSION_ROOT / 'journal.json')
     before_update = run('sudo', 'sha256sum', session_journal).stdout
     update_and_rollback()

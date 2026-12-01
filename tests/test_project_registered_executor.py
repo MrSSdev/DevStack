@@ -162,6 +162,37 @@ class SourceTests(unittest.TestCase):
             self.marker.write_bytes(b'changed contents')
             self.assertNotEqual(executor.source_reference(fds, live=True), before)
 
+    def test_checkout_binding_tolerates_edits_but_refuses_another_root_or_invocation(self):
+        request = {**REQUEST, 'profile': executor.CHECKOUT_RW}
+        session = Mock(identity_slot='s')
+        account = {'uid': 2400, 'gid': 2401, 'account': 'session'}
+        identity = (request, self.registration, account, Mock())
+        self.enterContext(patch.object(executor, 'registered_identity', return_value=identity))
+        self.enterContext(patch.object(executor, 'runtime_dir', side_effect=lambda key, kind: Path('/') / kind))
+        info = self.root.stat()
+        stamps = {kind: {'project_id': KEY, 'invocation': invocation,
+                         'root': [info.st_dev, info.st_ino]}
+                  for kind, invocation in zip(('php', 'http'), self.registration.invocations)}
+        self.enterContext(patch.object(executor, 'read_control_json',
+                                       side_effect=lambda path: stamps[path.parts[1]]))
+        with executor.checkout_binding(session, None) as (root, binding, _):
+            (self.root / 'ordinary-edit').mkdir()
+            with executor.checkout_binding(session, binding) as (second, current, _):
+                self.assertTrue(os.path.samestat(os.fstat(root), os.fstat(second)))
+                self.assertEqual(binding, current)
+            self.root.rename(self.root.with_suffix('.saved'))
+            self.root.mkdir()
+            for expected in (None, binding):
+                with self.assertRaisesRegex(ValueError, 'active hosting registration'):
+                    with executor.checkout_binding(session, expected):
+                        self.fail('Rebound to a replacement checkout')
+        self.root.rmdir()
+        self.root.with_suffix('.saved').rename(self.root)
+        stamps['http']['invocation'] = 'c' * 32
+        with self.assertRaisesRegex(ValueError, 'active hosting registration'):
+            with executor.checkout_binding(session, binding):
+                self.fail('Accepted a stale hosting receipt')
+
     def test_component_replacement_after_the_pinned_read_blocks_enrollment(self):
         session = Mock(record=Path('/unused'))
         session.request.return_value = REQUEST
