@@ -4,6 +4,9 @@
 const fs = require('node:fs');
 const net = require('node:net');
 const { execFileSync } = require('node:child_process');
+// This process may be PID 1 in its private PID namespace. Exit explicitly
+// on stop; systemd also drains every browser child with KillMode=control-group.
+process.on('SIGTERM', () => process.exit(0));
 const { chromium } = require('/opt/playwright/node_modules/playwright');
 const origin = 'https://' + process.argv[2];
 const vite = origin + ':5174';
@@ -15,7 +18,10 @@ function string(value, limit = 2048) {
 }
 
 async function openBrowser() {
-  const browser = await chromium.launch({ executablePath: '/opt/google/chrome/chrome', chromiumSandbox: true });
+  const browser = await chromium.launch({
+    executablePath: '/opt/google/chrome/chrome', chromiumSandbox: true,
+    args: ['--enable-automation'], handleSIGTERM: false,
+  });
   try {
     const cdp = await browser.newBrowserCDPSession();
     const { arguments: flags } = await cdp.send('Browser.getBrowserCommandLine');
@@ -44,7 +50,7 @@ async function projectPage(browser) {
   const context = await browser.newContext({ serviceWorkers: 'block', acceptDownloads: false });
   await context.route('**/*', route => {
     const url = new URL(route.request().url());
-    return (url.origin === origin || url.origin === vite) && !url.username && !url.password
+    return url.protocol === 'https:' && (url.origin === origin || url.origin === vite) && !url.username && !url.password
       ? route.continue() : route.abort('blockedbyclient');
   });
   const page = await context.newPage();
@@ -80,7 +86,7 @@ async function action(tab, req, browser) {
   switch (req.op) {
     case 'open': {
       const url = new URL(string(req.path), origin);
-      if (url.origin !== origin || url.username || url.password) throw Error('Origin outside grant');
+      if (url.protocol !== 'https:' || url.origin !== origin || url.username || url.password) throw Error('Origin outside grant');
       const response = await page.goto(url.href, { waitUntil: 'domcontentloaded' });
       if (!response?.ok() || new URL(page.url()).origin !== origin) throw Error('Project navigation failed');
       tab.tls = (await response.securityDetails())?.protocol;

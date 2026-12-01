@@ -771,7 +771,10 @@ def wait_for_cleanup(session, identity):
     # The manager's inactive reply can precede collection of the transient
     # cgroup, RuntimeDirectory or a recently killed process. Recheck only
     # observations here. Never retry the stop or execute a command again.
-    deadline = time.monotonic() + 2
+    # On natural terminal exit, the dependency stop of its browser may still
+    # be running (TimeoutStopSec=3s). Require actual cgroup collection.
+    terminal = os.path.lexists(session.record / 'terminal.sock')
+    deadline = time.monotonic() + (6 if terminal else 2)
     while True:
         try:
             confirm_cleanup(session)
