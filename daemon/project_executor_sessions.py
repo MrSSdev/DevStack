@@ -10,6 +10,7 @@ from pathlib import Path
 import pwd
 import re
 import secrets
+import socket
 import sqlite3
 import stat
 import subprocess
@@ -19,7 +20,7 @@ import time
 
 INSTALLED = Path('/opt/devstack/daemon/project_executor_sessions.py')
 MODULES = (
-    'project_executor_sessions.py', 'project_registered_executor.py', 'project_executor.py',
+    'project_executor_sessions.py', 'project_registered_executor.py', 'project_executor.py', 'project_workspace.py',
     'project_pilot.py', 'project_isolation_preflight.py', 'project_runtime_identity.py',
     'project_idmap.py', 'project_mounts.py', 'project_access.py', 'project_data_views.py',
     'project_runtime.py', 'project_http.py', 'project_lifecycle.py', 'devstackd.py',
@@ -559,12 +560,17 @@ class DurableSession(RegisteredSession):
                 self.session_id, self.entry['nonce']]
 
     def enqueue(self):
+        terminal = self.request()['profile'] == 'developer' and os.path.lexists(self.record / 'terminal.sock')
+        limits = (['--property=RuntimeMaxSec=1800s', '--property=MemoryMax=3G',
+                   '--property=LimitFSIZE=1G', '--property=TasksMax=512', '--property=CPUQuota=200%']
+                  if terminal else [f'--property=RuntimeMaxSec={RUNTIME_SECONDS}s',
+                                    '--property=MemoryMax=256M', '--property=LimitFSIZE=64K',
+                                    '--property=CPUQuota=100%'])
+        properties = [p for p in EXECUTOR_PROPERTIES if not terminal or not p.startswith('--property=TasksMax=')]
         return run([SYSTEMD_RUN, '--quiet', '--collect', '--service-type=exec',
                     '--unit=' + self.unit, '--description=' + self.description,
-                    '--slice=system.slice', *EXECUTOR_PROPERTIES,
-                    f'--property=RuntimeMaxSec={RUNTIME_SECONDS}s', '--property=TimeoutStartSec=10s',
-                    '--property=MemoryMax=256M', '--property=CPUQuota=100%',
-                    '--property=LimitFSIZE=64K', '--property=Restart=no',
+                    '--slice=system.slice', *properties,
+                    *limits, '--property=TimeoutStartSec=10s', '--property=Restart=no',
                     '--property=RuntimeDirectory=' + self.runtime_directory,
                     '--property=RuntimeDirectoryMode=0711',
                     '--property=StandardOutput=file:' + str(self.output),
@@ -954,6 +960,13 @@ def stop(journal, session, reason='stopped'):
             os.close(private_file(session.output, 65536))
             session.output.unlink()
             sync_directory(session.record)
+        endpoint = session.record / 'terminal.sock'
+        if os.path.lexists(endpoint):
+            private_directory(session.record)
+            if endpoint.lstat().st_uid or not stat.S_ISSOCK(endpoint.lstat().st_mode):
+                raise SessionError('Unexpected terminal endpoint')
+            endpoint.unlink()
+            sync_directory(session.record)
         terminal = journal.save(sid, {**entry, 'binding': None, 'invocation': None,
                                         'identity': identity, 'reason': reason,
                                         'state': 'finished' if reason in {
@@ -1142,7 +1155,7 @@ def enqueue(journal, session, identity, binding):
         return stop(journal, session, 'start-failed')
 
 
-def dispatch(journal, sid, project_id, generation, agent_id, profile):
+def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listener=None):
     session = lookup(journal, sid)
     request = session.request()
     if (profile not in AGENT_PROFILES or
@@ -1157,6 +1170,15 @@ def dispatch(journal, sid, project_id, generation, agent_id, profile):
         verified_binding(session, expected_binding=session.entry['binding'])
     except ERRORS:
         return stop(journal, session, 'binding-changed')
+    if listener is not None:
+        if profile != 'developer':
+            raise SessionError('Terminal requires a developer grant')
+        endpoint = session.record / 'terminal.sock'
+        listener.bind(str(endpoint))
+        # The root-only reservation protects the host name. Bubblewrap binds
+        # this inode alone into the working session.
+        endpoint.chmod(0o666)
+        listener.listen(1)
     return enqueue(journal, session, session.entry['identity'], session.entry['binding'])
 
 
@@ -1357,6 +1379,27 @@ def main(argv):
             permit_path(project, agent)
             with administrative_journal(project=project, agent=agent) as journal:
                 return start(journal, project, generation, agent, profile=profile)
+        case ['start', '--agent', profile, project, generation, agent, sid, '--', *command] if command:
+            from project_workspace import terminal_client
+            if len(json.dumps(command).encode()) > 65536:
+                raise SessionError('Terminal arguments exceed 64 KiB')
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                with update_read_lock(), registry_lock():
+                    require_current_installation()
+                    started = dispatch(Journal(), sid, project, generation, agent, profile, listener=listener)
+                if started['state'] != 'starting':
+                    raise SessionError('Terminal refused: ' + str(started['reason']))
+                try:
+                    listener.settimeout(90)
+                    code = terminal_client(listener, command)
+                finally:
+                    # EOF, startup failure and Ctrl-C drain every descendant.
+                    with administrative_journal(sid=sid) as journal:
+                        session = lookup(journal, sid)
+                        ended = stop(journal, session)
+                        if ended['state'] not in TERMINAL:
+                            raise SessionError('Terminal cleanup requires recovery')
+                raise SystemExit(code)
         case ['start', '--agent', profile, project, generation, agent, sid]:
             with update_read_lock(), registry_lock():
                 require_current_installation()

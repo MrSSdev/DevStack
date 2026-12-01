@@ -1,0 +1,303 @@
+"""Programmer session transport. No project code executes in the host namespace."""
+import asyncio
+import ctypes
+import ipaddress
+import json
+import os
+from pathlib import Path
+import socket
+import ssl
+import stat
+import struct
+import subprocess
+import sys
+import threading
+
+# Different loopback addresses preserve end-to-end package TLS. No default route,
+# DNS service, HTTP proxy or user-selectable upstream exists in the workspace.
+PACKAGE_HOSTS = {
+    'repo.packagist.org': '127.60.0.2',
+    'api.github.com': '127.60.0.3',
+    'codeload.github.com': '127.60.0.4',
+    'registry.npmjs.org': '127.60.0.5',
+}
+NET = 0x40000000  # CLONE_NEWNET
+TERMINAL = '/run/programmer/terminal'
+WORKER = '/run/programmer/worker.py'
+
+
+def syscall_ok(value):
+    if value < 0:
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number))
+    return value
+
+
+def private_socket_paths():
+    """Landlock permits filesystem socket creation only on session-private mounts."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    make_sock = 1 << 9
+    ruleset = syscall_ok(libc.syscall(444, ctypes.byref(ctypes.c_uint64(make_sock)), 8, 0))
+    try:
+        for path in ('/tmp', '/dev'):
+            fd = os.open(path, os.O_PATH | os.O_DIRECTORY)
+            try:
+                rule = struct.pack('=Qi', make_sock, fd)
+                syscall_ok(libc.syscall(445, ruleset, 1, rule, 0))
+            finally:
+                os.close(fd)
+        syscall_ok(libc.syscall(446, ruleset, 0))
+    finally:
+        os.close(ruleset)
+
+
+async def copy_stream(reader, writer):
+    try:
+        while chunk := await reader.read(65536):
+            writer.write(chunk)
+            await writer.drain()
+    finally:
+        writer.close()
+
+
+async def serve(endpoints, *, package):
+    active = 0
+
+    async def forward(reader, writer, destination):
+        nonlocal active
+        remote = None
+        if active >= 128:
+            writer.close()
+            return
+        active += 1
+        try:
+            if package:
+                rows = await asyncio.get_running_loop().getaddrinfo(
+                    destination, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)
+                addresses = [row[4][0] for row in rows]
+                if not addresses or not all(ipaddress.ip_address(ip).is_global for ip in addresses):
+                    return
+                target = (addresses[0], 443)
+            else:
+                target = ('127.0.0.1', destination)
+            peer, remote = await asyncio.wait_for(asyncio.open_connection(*target), 10)
+            await asyncio.gather(copy_stream(reader, remote), copy_stream(peer, writer))
+        except (OSError, TimeoutError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+            if remote:
+                remote.close()
+            active -= 1
+
+    servers = []
+    for listener, destination, context in endpoints:
+        def connected(reader, writer, dest=destination):
+            return forward(reader, writer, dest)
+        servers.append(await asyncio.start_server(connected, sock=listener, ssl=context))
+    await asyncio.gather(*(server.serve_forever() for server in servers))
+
+
+def helper(endpoints, mapping, *, original_net=None):
+    """Unprivileged helpers inherit only listeners, never the registry flock or terminal."""
+    if os.fork() == 0:
+        try:
+            if original_net is not None:
+                syscall_ok(ctypes.CDLL(None, use_errno=True).setns(original_net, NET))
+            keep = {sock.fileno() for sock, _, _ in endpoints}
+            null = os.open('/dev/null', os.O_RDWR)
+            for fd in range(3):
+                os.dup2(null, fd)
+            for name in os.listdir('/proc/self/fd'):
+                fd = int(name)
+                if fd > 2 and fd not in keep:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            os.chdir('/')
+            os.environ.clear()
+            from project_executor import drop_credentials
+            drop_credentials(mapping)
+            # Even a same-UID debugger must not read the TLS context.
+            syscall_ok(ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0))
+            asyncio.run(serve(endpoints, package=original_net is not None))
+        finally:
+            os._exit(1)
+    for listener, _, _ in endpoints:
+        listener.close()
+
+
+def listener(ip, port):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind((ip, port))
+    sock.listen(128)
+    return sock
+
+
+def prepare_network(mapping, slug):
+    from project_isolation_preflight import SLUG, protected_control, protected_parents
+    if not SLUG.fullmatch(slug):
+        raise ValueError('Invalid project TLS identity')
+    host_net = os.open('/proc/self/ns/net', os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        syscall_ok(ctypes.CDLL(None, use_errno=True).unshare(NET))
+        if os.path.samestat(os.fstat(host_net), os.stat('/proc/self/ns/net')):
+            raise RuntimeError('Missing session network namespace')
+        subprocess.run(['/usr/sbin/ip', 'link', 'set', 'lo', 'up'], check=True,
+                       env={'PATH': '/usr/bin:/bin'}, close_fds=True)
+        helper([(listener(ip, 443), name, None) for name, ip in PACKAGE_HOSTS.items()],
+               mapping, original_net=host_net)
+    finally:
+        os.close(host_net)
+    # Load the registered leaf only in the isolated ingress process. Its key is
+    # never mounted or passed to the workspace, terminal or package forwarder.
+    certs = Path('/etc/devstack/certs')
+    cert, key = certs / (slug + '.pem'), certs / (slug + '-key.pem')
+    for path in (cert, key):
+        protected_parents(path)
+        protected_control(path, directory=False)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    helper([(listener('127.0.0.1', 443), 8000, context),
+            (listener('127.0.0.1', 5174), 5173, context)], mapping)
+
+
+def file_data(data, mounts):
+    fd = os.memfd_create('devstack-session-config', os.MFD_CLOEXEC)
+    mounts.fds.append(fd)
+    os.write(fd, data.encode())
+    os.lseek(fd, 0, os.SEEK_SET)
+    return str(fd)
+
+
+def workspace_args(mounts, view, session, mapping, binding):
+    from project_executor import sandbox_argv
+    from project_isolation_preflight import protected_control, protected_parents
+    domain, mail = binding['routing']
+    args = sandbox_argv(view, None, None, None, {'profile': 'developer', 'argv': [
+        '/usr/bin/python3', '-I', '-S', WORKER, 'worker']})
+    extra = []
+    def data(path, content):
+        extra.extend(['--ro-bind-data', file_data(content, mounts), path])
+
+    uid, gid = mapping.runtime
+    data('/etc/passwd', f'programmer:x:{uid}:{gid}::/tmp/home:/bin/bash\n')
+    data('/etc/group', f'programmer:x:{gid}:\n')
+    data('/etc/hosts', f'127.0.0.1 localhost {domain}\n::1 localhost\n' +
+         ''.join(f'{ip} {name}\n' for name, ip in PACKAGE_HOSTS.items()))
+    data('/etc/nsswitch.conf', 'hosts: files\npasswd: files\ngroup: files\n')
+    for source, dest in ((Path(__file__), WORKER),
+                         (Path('/var/lib/devstack/ca/rootCA.pem'), '/run/programmer/ca.pem')):
+        protected_parents(source)
+        protected_control(source, directory=False)
+        fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+        mounts.fds.append(fd)
+        extra += ['--ro-bind-data', str(fd), dest]
+    # Only this socket inode is visible, independent of the private record directory.
+    fd = os.open(session.record / 'terminal.sock', os.O_PATH | os.O_NOFOLLOW)
+    mounts.fds.append(fd)
+    if not stat.S_ISSOCK(os.fstat(fd).st_mode) or os.fstat(fd).st_uid != 0:
+        raise ValueError('Invalid terminal endpoint')
+    extra += ['--ro-bind-fd', str(fd), TERMINAL]
+    for path in ('/etc/ssl/certs/ca-certificates.crt', '/usr/share/ca-certificates',
+                 '/usr/share/fonts', '/etc/fonts', '/usr/share/fontconfig',
+                 '/usr/share/mime', '/usr/share/icu', '/usr/share/npm',
+                 '/usr/share/dpkg', '/etc/ld.so.cache'):
+        if Path(path).exists():
+            extra += ['--ro-bind', path, path]
+    # Distro PHP module defaults, including the clients used by Composer.
+    for module in ('curl', 'zip', 'bcmath', 'sockets', 'openssl', 'filter'):
+        path = f'/etc/php/8.5/mods-available/{module}.ini'
+        if Path(path).is_file():
+            extra += ['--ro-bind', path, f'/etc/php/devstack-cli/80-{module}.ini']
+    base = Path('/opt/devstack-tools')
+    if base.exists():
+        protected_parents(base)
+        protected_control(base, directory=True)
+        release = (base / 'current').resolve(strict=True)
+        import re
+        if release.parent != base / 'releases' or not re.fullmatch('release-[a-zA-Z0-9]{8}', release.name):
+            raise ValueError('Invalid Tools release')
+        protected_parents(release)
+        protected_control(release, directory=True)
+        extra += ['--ro-bind', str(release), str(release),
+                  '--ro-bind', str(base / '.lock'), str(base / '.lock'),
+                  '--symlink', 'releases/' + release.name, str(base / 'current')]
+        for name in ('skills', 'bin'):
+            extra += ['--symlink', 'current/' + name, str(base / name)]
+    if mail and Path('/opt/devstack-mailpit/mailpit').is_file():
+        for name in ('mailpit', 'VERSION'):
+            path = Path('/opt/devstack-mailpit') / name
+            protected_parents(path)
+            protected_control(path, directory=False)
+            extra += ['--ro-bind', str(path), str(path)]
+    extra += ['--setenv', 'DEVSTACK_PROJECT_DOMAIN', domain,
+              '--setenv', 'SSL_CERT_FILE', '/etc/ssl/certs/ca-certificates.crt']
+    index = args.index('--remount-ro', args.index('/workspace'))
+    args[index:index] = extra
+    # PATH in the common environment is set after the mounts.
+    args[args.index('PATH') + 1] = '/opt/devstack-tools/bin:/usr/bin:/bin'
+    return args
+
+
+def receive(stream, size):
+    data = stream.read(size)
+    if len(data) != size:
+        raise EOFError('Terminal disconnected')
+    return data
+
+
+def worker():
+    private_socket_paths()
+    syscall_ok(ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0))
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+        channel.connect(TERMINAL)
+        incoming = channel.makefile('rb', buffering=0)
+        # Read exactly the command, leaving subsequent bytes for its stdin.
+        def exact(size):
+            data = bytearray()
+            while len(data) < size:
+                part = incoming.read(size - len(data))
+                if not part:
+                    raise EOFError('Missing terminal input')
+                data.extend(part)
+            return data
+        length = int.from_bytes(exact(4), 'big')
+        if not 0 < length <= 65536:
+            raise ValueError('Invalid terminal argument size')
+        argv = json.loads(exact(length))
+        print('ready', os.getuid(), os.getgid(), flush=True)
+        # Project output has no descriptor for the controller's proof record.
+        with subprocess.Popen(argv, stdin=channel, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, close_fds=True) as command:
+            while chunk := os.read(command.stdout.fileno(), 32768):
+                channel.sendall(struct.pack('!I', len(chunk)) + chunk)
+            status = command.wait()
+        print('PASS: agent checkout rw', flush=True)
+        channel.sendall(struct.pack('!Ii', 0, status))
+
+
+def terminal_client(listener_socket, argv):
+    payload = json.dumps(argv).encode()
+    with listener_socket.accept()[0] as channel, channel.makefile('rb') as incoming:
+        channel.sendall(struct.pack('!I', len(payload)) + payload)
+        def send_input():
+            try:
+                while chunk := os.read(0, 32768):
+                    channel.sendall(chunk)
+                channel.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+        threading.Thread(target=send_input, daemon=True).start()
+        while length := int.from_bytes(receive(incoming, 4), 'big'):
+            if length > 32768:
+                raise ValueError('Invalid terminal output length')
+            sys.stdout.buffer.write(receive(incoming, length))
+            sys.stdout.buffer.flush()
+        status, = struct.unpack('!i', receive(incoming, 4))
+        return status if 0 <= status <= 255 else 128 + min(abs(status), 127)
+
+
+if __name__ == '__main__' and sys.argv[1:] == ['worker']:
+    worker()

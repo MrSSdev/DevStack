@@ -249,10 +249,18 @@ def socket_filter():
 
 
 def sandbox_argv(view_fd, git_fd, proof_fd, filter_fd, request):
-    bind = '--bind-fd' if request['profile'] == 'write-cli' else '--ro-bind-fd'
+    developer = request['profile'] == 'developer'
+    bind = '--bind-fd' if developer or request['profile'] == 'write-cli' else '--ro-bind-fd'
     args = ['/usr/bin/bwrap', '--unshare-user', '--unshare-pid', '--unshare-net',
             '--unshare-ipc', '--unshare-uts', '--disable-userns', '--cap-drop', 'ALL',
             '--die-with-parent', '--new-session', '--clearenv']
+    if developer:
+        if os.path.samestat(os.stat('/proc/self/ns/net'), os.stat('/proc/1/ns/net')):
+            raise ValueError('Programmer requires its own network namespace')
+        args.remove('--unshare-net')
+        # Chromium creates its own nested user namespace after the outer
+        # workspace has dropped all capabilities.
+        args.remove('--disable-userns')
     for path in ('/usr/bin', '/usr/lib', '/usr/share/git-core', '/usr/share/nodejs',
                  '/usr/share/php', '/usr/share/zoneinfo'):
         args += ['--ro-bind', path, path]
@@ -268,7 +276,7 @@ def sandbox_argv(view_fd, git_fd, proof_fd, filter_fd, request):
     args += ['--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib',
              '--symlink', '/usr/bin/php8.5', '/etc/alternatives/php',
              '--proc', '/proc', '--dev', '/dev',
-             '--size', str(64 * 1024 * 1024), '--tmpfs', '/tmp',
+             '--size', str((1024 if developer else 64) * 1024 * 1024), '--tmpfs', '/tmp',
              '--perms', '0700', '--dir', '/tmp/home',
              '--perms', '0700', '--dir', '/tmp/cache',
              bind, str(view_fd), WORKSPACE]
@@ -276,7 +284,11 @@ def sandbox_argv(view_fd, git_fd, proof_fd, filter_fd, request):
         args += ['--ro-bind-fd', str(git_fd), '/run/git']
     if proof_fd is not None:
         args += ['--ro-bind-data', str(proof_fd), '/run/devstack-proof.py']
-    args += ['--remount-ro', '/', '--chdir', WORKSPACE, '--seccomp', str(filter_fd)]
+    args += ['--remount-ro', '/', '--chdir', WORKSPACE]
+    if developer:
+        args += ['--size', str(128 * 1024 * 1024), '--tmpfs', '/dev/shm']
+    else:
+        args += ['--seccomp', str(filter_fd)]
     env = {
         'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'TZ': 'Etc/UTC', 'HOME': '/tmp/home',
         'TMPDIR': '/tmp', 'XDG_CACHE_HOME': '/tmp/cache', 'XDG_CONFIG_HOME': '/tmp/home/.config',
@@ -287,6 +299,8 @@ def sandbox_argv(view_fd, git_fd, proof_fd, filter_fd, request):
         'npm_config_offline': 'true', 'npm_config_update_notifier': 'false',
         'PHP_INI_SCAN_DIR': '/etc/php/devstack-cli',
     }
+    if developer:
+        del env['COMPOSER_DISABLE_NETWORK'], env['npm_config_offline']
     if git_fd is not None:
         env.update(GIT_DIR='/run/git', GIT_WORK_TREE=WORKSPACE, GIT_CONFIG_COUNT='2',
                    GIT_CONFIG_KEY_0='safe.directory', GIT_CONFIG_VALUE_0=WORKSPACE,
