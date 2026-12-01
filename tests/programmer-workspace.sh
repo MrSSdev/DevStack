@@ -66,6 +66,13 @@ cat > config/programmer.php <<'PHP'
 return ['fixture' => 'registered-checkout'];
 PHP
 php artisan config:show programmer | grep -F registered-checkout
+# This starter predates Livewire 4's layouts::app default. Point the
+# installed framework at the starter's real, tracked Blade layout.
+php artisan tinker --execute='dump(config("livewire.component_layout"), view()->exists(config("livewire.component_layout")), view()->exists("components.layouts.app"));'
+cat > config/livewire.php <<'PHP'
+<?php
+return ['component_layout' => 'components.layouts.app'];
+PHP
 php artisan tinker --execute='App\Models\User::factory()->create(["name" => "Persistent Fixture", "email" => "persistence@example.test"]);'
 
 stage=npm
@@ -73,7 +80,7 @@ npm ci --no-audit --no-fund
 npm run build
 sha256sum composer.lock package-lock.json
 test -s public/build/manifest.json
-php artisan test --filter=test_profile_information_can_be_updated
+php artisan test --filter=ProfileUpdateTest
 git add resources/views/partials/head.blade.php
 git commit -qm 'Load profile assets from the local project'
 git log -1 --format='%H %s'
