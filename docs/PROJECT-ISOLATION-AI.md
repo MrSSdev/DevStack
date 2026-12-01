@@ -1034,7 +1034,10 @@ links resolve to the active Tools release. Install Tools and opt into local
 mail for browser and mail workflows.
 
 The session has a fresh network namespace with loopback only. Start the
-project's HTTP development server on port 8000. Open
+project's HTTP development server on port 8000. For a Laravel checkout run
+`php -S 127.0.0.1:8000 -t public /run/programmer/laravel-router.php`. This
+adapter tells PHP that the registered listener terminated TLS and uses the
+framework's development router to serve the application and static assets. Open
 `https://$DEVSTACK_PROJECT_DOMAIN` in the session browser. The TLS listener
 uses that registration's installed certificate. For Vite, listen on 5173,
 set the origin to `https://$DEVSTACK_PROJECT_DOMAIN:5174`, and configure HMR

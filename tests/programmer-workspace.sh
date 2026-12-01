@@ -91,7 +91,7 @@ export default defineConfig(mergeConfig(base, {
 }));
 JS
 stage=services
-HTTPS=on php -S 127.0.0.1:8000 -t public public/index.php >/tmp/php.log 2>&1 &
+php -S 127.0.0.1:8000 -t public /run/programmer/laravel-router.php >/tmp/php.log 2>&1 &
 npm run dev -- --config .programmer/vite.config.mjs >/tmp/vite.log 2>&1 &
 ready=false
 for ((attempt=0; attempt<100; attempt++)); do

@@ -25,7 +25,9 @@ try {
 Import `expect` from `@playwright/test` in the spec. The session supports
 `open`, `fill`, `click` by button name, `visible` by text, `value` by field
 label, `reload`, `fresh` and `state`. Start the app on loopback port 8000
-and Vite on 5173. The browser reaches the registered HTTPS origin and its
+and Vite on 5173. For Laravel use
+`php -S 127.0.0.1:8000 -t public /run/programmer/laravel-router.php`
+so the app generates HTTPS URLs behind the session listener. The browser reaches the registered HTTPS origin and its
 Vite endpoint on port 5174. Report a missing client or unavailable socket
 as a browser dependency failure.
 

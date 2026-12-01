@@ -288,6 +288,15 @@ def workspace_args(mounts, view, mapping, binding, release, browser_dir=None):
     def data(path, content):
         extra.extend(['--ro-bind-data', file_data(content, mounts), path])
 
+    # The private TLS listener terminates HTTPS before forwarding to port
+    # 8000. Set the request scheme at the PHP SAPI, without trusting headers.
+    # Delegate local static file handling to Laravel's own development router.
+    data('/run/programmer/laravel-router.php', """<?php
+$_SERVER['HTTPS'] = 'on';
+$_SERVER['SERVER_PORT'] = '443';
+chdir('/workspace/public');
+return require '/workspace/vendor/laravel/framework/src/Illuminate/Foundation/resources/server.php';
+""")
     uid, gid = mapping.runtime
     data('/etc/passwd', f'programmer:x:{uid}:{gid}::/tmp/home:/bin/bash\n')
     data('/etc/group', f'programmer:x:{gid}:\n')
