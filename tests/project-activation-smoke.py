@@ -467,9 +467,18 @@ def check_agent_grants(slugs, ids):
                 assert all(line.partition(':')[0] != identity['account']
                            for line in Path(source).read_text().splitlines())
         assert new['uid'] != old['uid'] and new['gid'] != old['gid']
+        # Exercise the kernel open, including the named ACL. A userspace
+        # mode-bit predicate cannot establish the outcome of this operation.
+        read_fixture = ("import errno, pathlib, sys\n"
+                        "try: contents = pathlib.Path(sys.argv[1]).read_bytes()\n"
+                        "except PermissionError as exc: sys.exit(13 if exc.errno == errno.EACCES else 2)\n"
+                        "sys.exit(0 if contents == b'ordinary retirement fixture' else 2)")
         for path in (owned, permission):
-            run('sudo', '-u', old['account'], 'test', '-r', str(path))
-            assert run('sudo', '-u', new['account'], 'test', '-r', str(path), check=False).returncode == 1
+            for who, expected in ((old, 0), (new, 13)):
+                probe = run('sudo', '-u', who['account'], '/usr/bin/python3', '-I', '-S',
+                            '-c', read_fixture, str(path), check=False)
+                assert probe.returncode == expected, (who['uid'], who['gid'], probe.stderr,
+                                                       run('getfacl', '-n', '-p', str(path)).stdout)
         assert session_command('status', sid)['reason'] == 'revoked'
         unavailable(one)
         # Five distinct live reservations can coexist; each has its own OS credentials.
