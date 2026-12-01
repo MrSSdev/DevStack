@@ -82,3 +82,21 @@ jobs:
           sudo env GITHUB_ACTIONS=true DEVSTACK_RUNTIME_CI=1 python3 -I tests/project-runtime-systemd-smoke.py
       - name: Registered project private mount preparation (no package rebuild)
         run: sudo env GITHUB_ACTIONS=true python3 -I tests/project-registered-pilot-smoke.py --mount-only
+
+  compare-publication:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [d238fbc199b5c6e697a29e98ef26e41ca038f278, e99f36e1e26ed06c880d5c6f138cea992857ad3e]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap acl php8.5-fpm nginx
+      - name: Observe the installed peer before the first socket ACL is set
+        run: |
+          git restore --source="${{ matrix.revision }}" -- daemon
+          sudo env GITHUB_ACTIONS=true python3 -I tests/project-registered-pilot-smoke.py --mount-only

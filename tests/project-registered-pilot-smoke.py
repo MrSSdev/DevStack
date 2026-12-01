@@ -14,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from unittest.mock import patch
 
 if (os.geteuid() != 0 or not sys.flags.isolated
         or os.getenv('GITHUB_ACTIONS') != 'true'
@@ -117,7 +118,33 @@ def probe_mounts(key):
     label = Path('/proc/self/attr/current')
     if label.exists():
         print('Preparation LSM:', label.read_text().strip(), flush=True)
-    with prepare_runtime(key, 'php') as (args, sources, mapping):
+    import project_lifecycle as lifecycle
+    import project_pilot as pilot
+    component = pilot.RegisteredPair(key).php
+    real_mount = pilot.mount_command
+    real_run = lifecycle.run
+
+    def trace_peer(argv, **kwargs):
+        result = real_run(argv, **kwargs)
+        # Report only a known exception and errno, never a path or app output.
+        if 'PermissionError: [Errno 13]' in result.stderr:
+            print('www-data probe: PermissionError errno=13', flush=True)
+        print('www-data probe exit:', result.returncode, flush=True)
+        return result
+
+    def probe_before_acl(*argv):
+        if argv[:2] == ('/usr/bin/setfacl', '-m'):
+            unit = 'devstack-mount-only-' + key + '-php.service'
+            props = 'ActiveState,SubState,Result,MainPID,RuntimeDirectoryMode'
+            print(run('/usr/bin/systemctl', 'show', '--property=' + props, '--', unit),
+                  end='', flush=True)
+            print('Final socket directory present:', component.endpoint.parent.exists(),
+                  'ACL target mode:', oct(stat.S_IMODE(Path(argv[-1]).stat().st_mode)), flush=True)
+            with patch.object(lifecycle, 'run', side_effect=trace_peer):
+                assert not lifecycle.socket_probe(component), 'Listener ready before preparation'
+        return real_mount(*argv)
+
+    with patch.object(pilot, 'mount_command', side_effect=probe_before_acl), prepare_runtime(key, 'php') as (args, sources, mapping):
         info = os.fstat(sources.root)
         assert (info.st_uid, info.st_gid) == mapping.runtime
         assert os.fstatvfs(sources.root).f_flag & os.ST_RDONLY
