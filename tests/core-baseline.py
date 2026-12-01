@@ -135,7 +135,8 @@ def fixture(action, release):
     passwd = output('getent', 'passwd', account['account']).split(':')
     group = output('getent', 'group', account['account']).split(':')
     assert int(passwd[2]) == account['uid'] > 0 and int(group[2]) == int(passwd[3]) == account['gid'] > 0
-    assert output('sudo', 'stat', '-c', '%u:%g:%a', identity) == '0:0:600'
+    assert output('sudo', 'stat', '-c', '%u:%g:%a', identity.parent) == '0:0:700'
+    assert output('sudo', 'stat', '-c', '%u:%g:%a', identity) == '0:0:644'
     assert output('sudo', 'stat', '-c', '%u:%g:%a', SESSIONS / 'journal.json') == '0:0:600'
     paths = [STATE / 'projects.json', STATE / 'ui-preferences.json', STATE / 'ca/rootCA.pem',
              Path('/etc/devstack/certs') / (SLUG + '.pem'), db_file, SESSIONS / 'journal.json', identity]

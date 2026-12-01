@@ -85,6 +85,8 @@ if [[ $1 == upgrade ]]; then
   "$py" "$harness" payload "$CORE_TARGET"
   "$py" "$harness" browser "$CORE_TARGET"
 else
+  sudo apt-get install -y --no-install-recommends bubblewrap
+  bash "$release/tests/project-sandbox-probe.sh"
   # Run the existing complete PWA group with the same real mailbox and
   # authentication as browser.yml, including its separate Widgets fixtures.
   sudo bash "$checkout/scripts/install-mailpit.sh"
