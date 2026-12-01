@@ -1,9 +1,9 @@
-name: DevStack widget reader (main-dot push)
+name: DevStack widget reader (main-dot)
 
 on:
   push:
     branches: [main-dot]
-    paths:
+    paths: &candidate_paths
       - 'windows/widgets/services/**'
       - 'windows/widgets/scripts/Test-DevStackReaderSystemd.py'
       - '.github/workflows/widget-reader.yml'
@@ -11,6 +11,9 @@ on:
       - 'daemon/service-catalog.json'
       - 'tests/managed-services-systemd-smoke.py'
       - '.github/workflows/widget-reader-main-dot.yml'
+  pull_request:
+    branches: [main-dot]
+    paths: *candidate_paths
 
 permissions:
   contents: read

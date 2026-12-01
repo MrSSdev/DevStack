@@ -128,8 +128,20 @@ jobs:
           sudo journalctl -u devstackd -u nginx -u php8.5-fpm -u devstack-mailpit -u 'devstack-pilot-*' --no-pager -n 180
           sudo tail -60 /var/log/nginx/error.log
       - uses: actions/upload-artifact@v4
+        if: github.ref != 'refs/heads/main-dot' && github.base_ref != 'main-dot'
         with:
           name: bubblewrap-resolute-test-backport-amd64
           path: bubblewrap-backport-ci-output/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload backport verification evidence
+        if: github.ref == 'refs/heads/main-dot' || github.base_ref == 'main-dot'
+        uses: actions/upload-artifact@v4
+        with:
+          name: bubblewrap-resolute-verification-amd64
+          path: |
+            bubblewrap-backport-ci-output/provenance.txt
+            bubblewrap-backport-ci-output/source-sha256.txt
+            bubblewrap-backport-ci-output/packaging-compat.diff
           if-no-files-found: error
           retention-days: 7

@@ -4,11 +4,13 @@ on:
   push:
     branches: [main-dot]
     paths: &candidate_paths
+      - 'frontend/**'
       - 'windows/widgets/**'
       - 'windows/windows-layout.ps1'
       - 'windows/windows-layout-migration.ps1'
       - 'windows/layout-directory-identity.cs'
       - 'windows/notification-layout-copy.ps1'
+      - 'windows/stage-windows-notifications.ps1'
       - 'windows/migrate-notification-layout.ps1'
       - 'windows/initialize-windows-layout.ps1'
       - 'windows/install-hosts-sync.ps1'
