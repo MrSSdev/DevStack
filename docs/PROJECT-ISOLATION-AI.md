@@ -1014,3 +1014,49 @@ enforces. Shared Mailpit/DevStack Mail access remains unavailable until
 there is a broker. A project label, origin, recipient or discovered skill
 cannot substitute for authorization. Agent installation, native clients
 such as Codex and Qwen, and sandbox-specific CA trust remain future work.
+
+### Running a Programmer terminal
+
+The installed session controller accepts a command after the grant tuple.
+The operator issues a Developer grant for an isolated, registered Laravel
+checkout using the existing controller. Use the generation, agent and session
+ID from that grant receipt. For example, the following opens Bash. A pipe
+can also supply standard input to a command.
+
+```sh
+sudo /usr/bin/python3 -I -S /opt/devstack/daemon/project_executor_sessions.py \
+    start --agent developer "$project_id" "$generation" "$agent" "$session_id" -- /bin/bash
+```
+
+The command starts in the registered checkout at `/workspace`. Local Git
+history, installed dependencies, configuration and SQLite writes persist there
+under the checkout owner's identity. HOME, caches, browser profiles and the
+local mailbox live in the session. Instruction Manager's synchronized project
+links resolve to the active Tools release. Install Tools and opt into local
+mail for browser and mail workflows.
+
+The session has a fresh network namespace with loopback only. Start the
+project's HTTP development server on port 8000. Open
+`https://$DEVSTACK_PROJECT_DOMAIN` in the session browser. The TLS listener
+uses that registration's installed certificate. For Vite, listen on 5173,
+set the origin to `https://$DEVSTACK_PROJECT_DOMAIN:5174`, and configure HMR
+with protocol `wss`, the project hostname and client port 5174. Only those two
+private backends are served. The browser trusts the installation's public CA
+in its private NSS database. When local mail is enabled and Mailpit is
+installed, SMTP listens on 1025 and the session's DevStack Mail client reads
+its own Mailpit API on 8025.
+
+For Composer and npm the resolver maps four names onto distinct session
+loopback addresses. Fixed TCP forwarders on port 443 connect to the public
+Packagist index, GitHub's download API, GitHub's archive service and the npm
+registry. Package clients perform their own TLS validation. This policy
+operates at the service level. Other package hosts, remote Git over SSH,
+MariaDB, Redis and arbitrary external APIs require separate service support.
+The existing read-only and None grants cannot dispatch a terminal.
+
+Stop the session with the installed controller's `stop "$session_id"`, or
+withdraw the grant with `grant none "$project_id" "$agent"`. Systemd drains
+the command and its browser, mail and forwarding processes in one control
+group. A terminal has a 30-minute lifetime. Reopening a checkout uses the
+existing ownership, hardlink and nested-mount validation, including the
+65,536-entry enrollment limit.

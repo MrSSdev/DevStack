@@ -10,6 +10,8 @@ test ! -e /etc/devstack
 test ! -e /root
 test ! -e "$1"
 test ! -e "$2"
+if getent hosts devstack.test programmer-neighbor.test; then exit 1; fi
+if curl --silent --max-time 2 https://devstack.test/api/session >/dev/null; then exit 1; fi
 test -z "${SSH_AUTH_SOCK:-}${GITHUB_TOKEN:-}${GH_TOKEN:-}"
 test -s .agents/skills/devstack-playwright/SKILL.md
 test -s .agents/skills/devstack-mail/SKILL.md
@@ -71,7 +73,7 @@ HTTPS=on php -S 127.0.0.1:8000 -t public public/index.php >/tmp/php.log 2>&1 &
 npm run dev -- --config .programmer/vite.config.mjs >/tmp/vite.log 2>&1 &
 ready=false
 for ((attempt=0; attempt<100; attempt++)); do
-  if [[ -s public/hot ]] && curl -fsS --cacert /run/programmer/ca.pem \
+  if [[ -s public/hot ]] && curl -fsS \
     "https://$DEVSTACK_PROJECT_DOMAIN/up" >/dev/null && devstack-mail status >/dev/null; then
     ready=true
     break

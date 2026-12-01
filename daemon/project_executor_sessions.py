@@ -566,6 +566,11 @@ class DurableSession(RegisteredSession):
                   if terminal else [f'--property=RuntimeMaxSec={RUNTIME_SECONDS}s',
                                     '--property=MemoryMax=256M', '--property=LimitFSIZE=64K',
                                     '--property=CPUQuota=100%'])
+        if terminal:
+            project = identifier(self.request()['project_id'])
+            services = ' '.join(['devstackd.service',
+                                 *(f'devstack-pilot-{project}-{kind}.service' for kind in ('php', 'http'))])
+            limits += ['--property=BindsTo=' + services, '--property=After=' + services]
         properties = [p for p in EXECUTOR_PROPERTIES if not terminal or not p.startswith('--property=TasksMax=')]
         return run([SYSTEMD_RUN, '--quiet', '--collect', '--service-type=exec',
                     '--unit=' + self.unit, '--description=' + self.description,
@@ -957,7 +962,14 @@ def stop(journal, session, reason='stopped'):
         uncertain = 'output-unconfirmed'
         if os.path.lexists(session.output):
             private_directory(session.record)
-            os.close(private_file(session.output, 65536))
+            with os.fdopen(private_file(session.output, 65536), 'rb') as output:
+                if os.path.lexists(session.record / 'terminal.sock'):
+                    # The worker switches all project output to its user channel.
+                    # Surface only launcher errors before readiness for diagnosis.
+                    first = output.readline(512)
+                    if first.startswith(b'bwrap:') and first.rstrip().isascii():
+                        import syslog
+                        syslog.syslog(syslog.LOG_ERR, 'Programmer setup: ' + ascii(first.rstrip()))
             session.output.unlink()
             sync_directory(session.record)
         endpoint = session.record / 'terminal.sock'
@@ -1175,8 +1187,8 @@ def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listene
             raise SessionError('Terminal requires a developer grant')
         endpoint = session.record / 'terminal.sock'
         listener.bind(str(endpoint))
-        # The root-only reservation protects the host name. Bubblewrap binds
-        # this inode alone into the working session.
+        # The root-only reservation protects the host name. The launcher
+        # connects to the pinned endpoint after dropping credentials.
         endpoint.chmod(0o666)
         listener.listen(1)
     return enqueue(journal, session, session.entry['identity'], session.entry['binding'])
@@ -1207,7 +1219,16 @@ def launch(journal, session, nonce):
             if not permitted(session):
                 raise SessionError('Agent permission was withdrawn')
             publish_permit(session.entry)
-    launch_registered_locked(session, binding=entry['binding'], hold_seconds=20)
+    try:
+        launch_registered_locked(session, binding=entry['binding'], hold_seconds=20)
+    except ERRORS as exc:
+        if os.path.lexists(session.record / 'terminal.sock'):
+            import syslog
+            import traceback
+            frame = traceback.extract_tb(exc.__traceback__)[-1]
+            syslog.syslog(syslog.LOG_ERR, f'Programmer setup failed at {frame.name}:{frame.lineno} '
+                          f'({type(exc).__name__}, errno={getattr(exc, "errno", None)})')
+        raise
 
 
 def resource_units():
@@ -1386,12 +1407,16 @@ def main(argv):
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
                 with update_read_lock(), registry_lock():
                     require_current_installation()
-                    started = dispatch(Journal(), sid, project, generation, agent, profile, listener=listener)
+                    journal = Journal()
+                    started = dispatch(journal, sid, project, generation, agent, profile, listener=listener)
+                    identity = lookup(journal, sid).entry['identity']
                 if started['state'] != 'starting':
                     raise SessionError('Terminal refused: ' + str(started['reason']))
                 try:
                     listener.settimeout(90)
-                    code = terminal_client(listener, command)
+                    code = terminal_client(listener, command, identity)
+                except (EOFError, ConnectionError):
+                    raise SessionError('Programmer terminal disconnected') from None
                 finally:
                     # EOF, startup failure and Ctrl-C drain every descendant.
                     with administrative_journal(sid=sid) as journal:

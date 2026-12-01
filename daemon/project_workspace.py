@@ -1,17 +1,22 @@
 """Programmer session transport. No project code executes in the host namespace."""
 import asyncio
+from contextlib import contextmanager
 import ctypes
 import ipaddress
 import json
 import os
+import re
 from pathlib import Path
+import shlex
 import socket
 import ssl
 import stat
 import struct
 import subprocess
 import sys
+import termios
 import threading
+import tty
 
 # Different loopback addresses preserve end-to-end package TLS. No default route,
 # DNS service, HTTP proxy or user-selectable upstream exists in the workspace.
@@ -22,7 +27,6 @@ PACKAGE_HOSTS = {
     'registry.npmjs.org': '127.60.0.5',
 }
 NET = 0x40000000  # CLONE_NEWNET
-TERMINAL = '/run/programmer/terminal'
 WORKER = '/run/programmer/worker.py'
 
 
@@ -150,8 +154,7 @@ def prepare_network(mapping, slug):
                mapping, original_net=host_net)
     finally:
         os.close(host_net)
-    # Load the registered leaf only in the isolated ingress process. Its key is
-    # never mounted or passed to the workspace, terminal or package forwarder.
+    # Only the TLS helper retains the installed leaf key after exec.
     certs = Path('/etc/devstack/certs')
     cert, key = certs / (slug + '.pem'), certs / (slug + '-key.pem')
     for path in (cert, key):
@@ -171,7 +174,26 @@ def file_data(data, mounts):
     return str(fd)
 
 
-def workspace_args(mounts, view, session, mapping, binding):
+def terminal_descriptor(session):
+    fd = os.open(session.record / 'terminal.sock', os.O_PATH | os.O_NOFOLLOW)
+    info = os.fstat(fd)
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != 0:
+        os.close(fd)
+        raise ValueError('Invalid terminal endpoint')
+    return fd
+
+
+def connect_terminal(fd):
+    # Connect with the verified session UID to the pinned inode. Bubblewrap
+    # inherits this connected stream as stdin and never resolves the protected
+    # host record path inside the new user namespace.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+        channel.connect('/proc/self/fd/' + str(fd))
+        os.dup2(channel.fileno(), 0)
+    os.close(fd)
+
+
+def workspace_args(mounts, view, mapping, binding):
     from project_executor import sandbox_argv
     from project_isolation_preflight import protected_control, protected_parents
     domain, mail = binding['routing']
@@ -195,12 +217,6 @@ def workspace_args(mounts, view, session, mapping, binding):
         fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
         mounts.fds.append(fd)
         extra += ['--ro-bind-data', str(fd), dest]
-    # Only this socket inode is visible, independent of the private record directory.
-    fd = os.open(session.record / 'terminal.sock', os.O_PATH | os.O_NOFOLLOW)
-    mounts.fds.append(fd)
-    if not stat.S_ISSOCK(os.fstat(fd).st_mode) or os.fstat(fd).st_uid != 0:
-        raise ValueError('Invalid terminal endpoint')
-    extra += ['--ro-bind-fd', str(fd), TERMINAL]
     for path in ('/etc/ssl/certs/ca-certificates.crt', '/usr/share/ca-certificates',
                  '/usr/share/fonts', '/etc/fonts', '/usr/share/fontconfig',
                  '/usr/share/mime', '/usr/share/icu', '/usr/share/npm',
@@ -217,7 +233,6 @@ def workspace_args(mounts, view, session, mapping, binding):
         protected_parents(base)
         protected_control(base, directory=True)
         release = (base / 'current').resolve(strict=True)
-        import re
         if release.parent != base / 'releases' or not re.fullmatch('release-[a-zA-Z0-9]{8}', release.name):
             raise ValueError('Invalid Tools release')
         protected_parents(release)
@@ -252,8 +267,7 @@ def receive(stream, size):
 def worker():
     private_socket_paths()
     syscall_ok(ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0))
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
-        channel.connect(TERMINAL)
+    with socket.socket(fileno=os.dup(0)) as channel:
         incoming = channel.makefile('rb', buffering=0)
         # Read exactly the command, leaving subsequent bytes for its stdin.
         def exact(size):
@@ -265,9 +279,19 @@ def worker():
                 data.extend(part)
             return data
         length = int.from_bytes(exact(4), 'big')
-        if not 0 < length <= 65536:
+        if not 0 < length <= 65664:
             raise ValueError('Invalid terminal argument size')
-        argv = json.loads(exact(length))
+        request = json.loads(exact(length))
+        argv = request['argv']
+        if request['tty']:
+            columns, rows = request['tty']
+            line = f'stty rows {int(rows)} cols {int(columns)}; exec ' + shlex.join(argv)
+            argv = ['/usr/bin/script', '--quiet', '--return', '--flush', '--command', line, '/dev/null']
+        ca = Path('/run/programmer/ca.pem')
+        bundle = Path('/tmp/programmer-ca.pem')
+        bundle.write_bytes(Path('/etc/ssl/certs/ca-certificates.crt').read_bytes() + b'\n' + ca.read_bytes())
+        os.environ.update(SSL_CERT_FILE=str(bundle), CURL_CA_BUNDLE=str(bundle),
+                          GIT_SSL_CAINFO=str(bundle), NODE_EXTRA_CA_CERTS=str(ca))
         if Path('/opt/devstack-tools/bin/playwright').is_file():
             with open('/run/programmer/ca.pem', 'rb') as pem:
                 subprocess.run(['/usr/bin/python3', '-I', '-S', '/run/programmer/trust.py'],
@@ -288,9 +312,30 @@ def worker():
         channel.sendall(struct.pack('!Ii', 0, status))
 
 
-def terminal_client(listener_socket, argv):
-    payload = json.dumps(argv).encode()
-    with listener_socket.accept()[0] as channel, channel.makefile('rb') as incoming:
+@contextmanager
+def terminal_mode():
+    if not (os.isatty(0) and os.isatty(1)):
+        yield None
+        return
+    previous = termios.tcgetattr(0)
+    try:
+        tty.setraw(0)
+        yield os.get_terminal_size(0)
+    finally:
+        termios.tcsetattr(0, termios.TCSANOW, previous)
+
+
+def terminal_client(listener_socket, argv, identity):
+    with listener_socket.accept()[0] as channel:
+        _, uid, gid = struct.unpack('3i', channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        if [uid, gid] != identity:
+            raise ValueError('Terminal peer does not match the registered session')
+        with terminal_mode() as size:
+            return stream_terminal(channel, json.dumps({'argv': argv, 'tty': size}).encode())
+
+
+def stream_terminal(channel, payload):
+    with channel.makefile('rb') as incoming:
         channel.sendall(struct.pack('!I', len(payload)) + payload)
         def send_input():
             try:

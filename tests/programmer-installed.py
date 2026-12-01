@@ -67,6 +67,13 @@ try:
     assert denied.returncode and 'no longer available' in denied.stderr, denied
     print('PASS: read-only and withdrawn grants refused terminal dispatch', flush=True)
 
+    # util-linux script gives the actual installed CLI a caller-owned PTY.
+    import shlex
+    tty = grant('developer')
+    subprocess.run(['script', '-qefc', shlex.join(command(tty, '/bin/sh', '-c',
+                    'test -t 0 && test -t 1 && echo "PASS: interactive Programmer terminal"')),
+                    '/dev/null'], stdin=subprocess.DEVNULL, timeout=120, check=True)
+
     for action in ('stop', 'revoke'):
         active = grant('developer')
         log = project / ('.programmer/' + action)

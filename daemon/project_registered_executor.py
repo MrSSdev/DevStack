@@ -492,9 +492,10 @@ def launch_checkout(session, work, binding, hold_seconds):
         pinned.fds.append(mapped_view(root, work / 'workspace', mapping, readonly=readonly,
                                       executable=terminal))
         if terminal:
-            from project_workspace import prepare_network, workspace_args
+            from project_workspace import connect_terminal, prepare_network, terminal_descriptor, workspace_args
             prepare_network(mapping, Path(binding['path']).name)
-            args = workspace_args(pinned, pinned.fds[0], session, mapping, binding)
+            args = workspace_args(pinned, pinned.fds[0], mapping, binding)
+            terminal_fd = terminal_descriptor(session)
         else:
             args = checkout_probe_argv(pinned, request, profile, readonly, binding, hold_seconds)
 
@@ -504,6 +505,8 @@ def launch_checkout(session, work, binding, hold_seconds):
             if mount_id(current) != mount_id(root) or not os.path.samestat(os.fstat(root), os.fstat(current)):
                 raise ValueError('Registered checkout changed before launch')
         drop_credentials(mapping)
+        if terminal:
+            connect_terminal(terminal_fd)
         os.chdir('/')
         exec_pinned(args, pinned)
 
