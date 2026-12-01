@@ -16,6 +16,7 @@ on:
       - 'scripts/devstack-notifications.timer'
       - 'scripts/notifications-worker.php'
       - 'scripts/install-mailpit.sh'
+      - 'tests/noble-fixture-apt.sh'
       - 'tests/browser-smoke.py'
       - 'tests/extensions-browser-smoke.py'
       - 'extensions/devstack-tools/**'
