@@ -136,11 +136,16 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          base=$BASE_SHA
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            test "$(git rev-parse HEAD^1)" = "$BASE_SHA"
+            base=$(git rev-parse HEAD^1)
+            echo "event_base=$BASE_SHA candidate_first_parent=$base candidate_second_parent=$(git rev-parse HEAD^2)"
             test "$(git rev-parse HEAD^2)" = "$TOPIC_SHA"
+            # The target can advance between the PR event and candidate creation.
+            git merge-base --is-ancestor "$BASE_SHA" "$base"
+            git merge-base --is-ancestor "$base" "refs/remotes/origin/$GITHUB_BASE_REF"
           fi
-          echo "base=$BASE_SHA topic=$TOPIC_SHA candidate=$GITHUB_SHA"
+          echo "base=$base topic=$TOPIC_SHA candidate=$GITHUB_SHA"
       - name: Check script syntax and packaging transformation
         run: |
           bash -n tests/bubblewrap-backport-ci.sh
@@ -191,11 +196,16 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          base=$BASE_SHA
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            test "$(git rev-parse HEAD^1)" = "$BASE_SHA"
+            base=$(git rev-parse HEAD^1)
+            echo "event_base=$BASE_SHA candidate_first_parent=$base candidate_second_parent=$(git rev-parse HEAD^2)"
             test "$(git rev-parse HEAD^2)" = "$TOPIC_SHA"
+            # The target can advance between the PR event and candidate creation.
+            git merge-base --is-ancestor "$BASE_SHA" "$base"
+            git merge-base --is-ancestor "$base" "refs/remotes/origin/$GITHUB_BASE_REF"
           fi
-          echo "base=$BASE_SHA topic=$TOPIC_SHA candidate=$GITHUB_SHA"
+          echo "base=$base topic=$TOPIC_SHA candidate=$GITHUB_SHA"
       - name: Install and exercise the registered Programmer session
         run: bash tests/bubblewrap-backport-ci.sh --programmer
       - name: Diagnose installed services
