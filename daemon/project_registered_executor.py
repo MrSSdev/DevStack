@@ -25,7 +25,9 @@ from project_runtime_identity import verify_binding
 PROFILE = 'registered-read-proof'
 CHECKOUT_RO = 'registered-checkout-ro'
 CHECKOUT_RW = 'registered-checkout-rw'
+AGENT_PROFILES = ('read-only', 'developer')
 CHECKOUT_PROFILES = (CHECKOUT_RO, CHECKOUT_RW)
+DIRECT_PROFILES = (*CHECKOUT_PROFILES, *AGENT_PROFILES)
 MARKER = 'source.txt'
 BOOT = Path('/proc/sys/kernel/random/boot_id')
 SOURCE_HOME = Path('/home')
@@ -128,6 +130,41 @@ else:
 print('ready', *owner, flush=True)
 time.sleep(int(seconds))
 print('PASS: isolated registered checkout ' + mode, flush=True)
+"""
+
+
+# The installed broker has one bounded local workload. Keep its input and
+# output independent of project-supplied commands, hooks and module paths.
+AGENT_WORKER = r"""
+import errno, json, os, stat, sys, time
+from pathlib import Path
+
+project, generation, mode, projects, seconds = sys.argv[1:]
+assert Path.cwd() == Path('/workspace')
+owner = (os.getuid(), os.getgid())
+assert (os.stat('.').st_uid, os.stat('.').st_gid) == owner
+flags = os.statvfs('.').f_flag
+required = os.ST_NOSUID | os.ST_NODEV | os.ST_NOEXEC
+assert flags & required == required and bool(flags & os.ST_RDONLY) == (mode == 'ro')
+for outside in (projects, '/var/tmp', '/var/lib/devstack', '/opt/devstack', '/run/devstack'):
+    assert not os.path.lexists(outside)
+fd = os.open('composer.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+with os.fdopen(fd, 'rb') as manifest:
+    info = os.fstat(manifest.fileno())
+    assert stat.S_ISREG(info.st_mode) and info.st_size <= 65536
+    assert 'laravel/framework' in json.loads(manifest.read(65537))['require']
+name = '.devstack-agent-' + generation
+try:
+    fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600)
+except OSError as exc:
+    assert mode == 'ro' and exc.errno == errno.EROFS
+else:
+    with os.fdopen(fd, 'w') as receipt:
+        assert mode == 'rw'
+        receipt.write(project + ' ' + generation + '\n')
+print('ready', *owner, flush=True)
+time.sleep(int(seconds))
+print('PASS: agent checkout ' + mode, flush=True)
 """
 
 
@@ -357,13 +394,17 @@ def checkout_binding(session, expected_binding):
                                              'root': reference[:2]}:
                 raise ValueError('Checkout differs from the active hosting registration')
         binding = binding_for(request, registration, [reference], account)
+        if request['profile'] in AGENT_PROFILES:
+            if run([SYSTEMCTL, 'is-active', '--quiet', 'devstackd.service']).returncode:
+                raise ValueError('Agent grant controller is unavailable')
+            binding['controller'] = runtime_invocation('devstackd.service')
         if expected_binding is not None and binding != expected_binding:
             raise ValueError('Registered checkout binding changed')
         yield root, binding, mapping
 
 
 def verified_binding(session, *, enroll=False, identity_slot='e', expected_binding=None, live=False):
-    if session.request()['profile'] in CHECKOUT_PROFILES:
+    if session.request()['profile'] in DIRECT_PROFILES:
         if expected_binding is None and not enroll:
             raise ValueError('Missing enrolled checkout binding')
         with checkout_binding(session, expected_binding) as (_, binding, mapping):
@@ -406,7 +447,7 @@ def launch_registered(session):
 
 def launch_registered_locked(session, *, binding=None, hold_seconds=6):
     work = private_work_directory(session)
-    if session.request()['profile'] in CHECKOUT_PROFILES:
+    if session.request()['profile'] in DIRECT_PROFILES:
         if binding is None:
             raise ValueError('Missing enrolled checkout binding')
         launch_checkout(session, work, binding, hold_seconds)
@@ -441,14 +482,18 @@ def launch_registered_locked(session, *, binding=None, hold_seconds=6):
 
 def launch_checkout(session, work, binding, hold_seconds):
     request = session.request()
-    readonly = request['profile'] == CHECKOUT_RO
+    profile = request['profile']
+    if profile not in DIRECT_PROFILES:
+        raise ValueError('Unsupported checkout profile')
+    readonly = profile in (CHECKOUT_RO, 'read-only')
     with checkout_binding(session, binding) as (root, _, mapping), PinnedProject(work) as pinned:
         validate_shared_tree(root, mapping, mount_id(root), checkout=True)
         pinned.fds.append(mapped_view(root, work / 'workspace', mapping, readonly=readonly))
         pinned.fds.append(socket_filter())
         args = sandbox_argv(pinned.fds[0], None, None, pinned.fds[1], {
             'profile': 'read' if readonly else 'write-cli',
-            'argv': ['/usr/bin/python3', '-I', '-S', '-c', CHECKOUT_PROBE, request['project_id'],
+            'argv': ['/usr/bin/python3', '-I', '-S', '-c',
+                     AGENT_WORKER if profile in AGENT_PROFILES else CHECKOUT_PROBE, request['project_id'],
                      request['generation'], 'ro' if readonly else 'rw',
                      str(Path(binding['path']).parent), str(hold_seconds)],
         })

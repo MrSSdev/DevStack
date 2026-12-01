@@ -114,6 +114,55 @@ class JournalTests(unittest.TestCase):
                 sessions.validate_record(SID, record)
 
 
+    def test_hot_journal_rotates_at_capacity_and_retains_replay_protection(self):
+        with patch.object(sessions, 'wait_for_cleanup'), patch.object(sessions, 'exists', return_value=False):
+            for n in range(sessions.MAX_RESERVATIONS + 3):
+                sid, gen = (format(v, '032x') for v in (n, n + 1000))
+                self.journal.make_room()
+                self.journal.save(sid, {**reservation(session=sid, generation=gen),
+                                        'state': 'finished', 'reason': 'revoked'})
+        loaded = sessions.Journal(self.base)
+        self.assertEqual(len(loaded.hot), sessions.MAX_RESERVATIONS)
+        self.assertEqual(loaded.records, self.journal.records)
+        first = loaded.records['0' * 32]
+        with patch.object(sessions, 'current_registration') as register:
+            self.assertEqual(sessions.start(loaded, PROJECT, first['request']['generation'], 'admin-proof'),
+                             sessions.result(first))
+            register.assert_not_called()
+        (self.base / ('retired-' + loaded.archive + '.json')).unlink()
+        with self.assertRaisesRegex(sessions.SessionError, 'administrator recovery'):
+            sessions.Journal(self.base)
+
+    def test_interrupted_archive_before_checkpoint_can_be_retried(self):
+        entry = self.journal.save(SID, {**reservation(), 'state': 'finished', 'reason': 'stopped'})
+        with patch.object(sessions, 'wait_for_cleanup'), patch.object(sessions, 'exists', return_value=False):
+            with patch.object(self.journal, 'commit', side_effect=OSError('interrupted')):
+                with self.assertRaises(OSError):
+                    self.journal.retire(sessions.lookup(self.journal, SID))
+            reloaded = sessions.Journal(self.base)
+            self.assertEqual(reloaded.hot[SID], entry)
+            reloaded.retire(sessions.lookup(reloaded, SID))
+            self.assertEqual(sessions.Journal(self.base).records[SID], entry)
+            self.assertEqual(len(list(self.base.glob('retired-*.json'))), 1)
+
+    def test_authorized_binding_requires_checkout_and_daemon_incarnations(self):
+        record = starting()
+        record['state'] = 'authorized'
+        record['request']['profile'] = 'developer'
+        record['binding']['source'] = [[1, 2, 3, 4, 5]]
+        with self.assertRaises(sessions.SessionError):
+            sessions.validate_record(SID, record)
+        record['binding']['controller'] = 'b' * 32
+        self.journal.save(SID, record)
+        for field, value in [('agent_id', 'other'), ('project_id', NONCE), ('profile', 'read-only'),
+                             ('generation', NONCE), ('session_id', NONCE)]:
+            request = {**record['request'], field: value}
+            args = [request[k] for k in ('session_id', 'project_id', 'generation', 'agent_id', 'profile')]
+            with self.subTest(field=field), patch.object(sessions, 'enqueue') as launch:
+                with self.assertRaises(sessions.SessionError):
+                    sessions.dispatch(self.journal, *args)
+                launch.assert_not_called()
+
 class LifecycleTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

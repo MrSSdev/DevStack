@@ -226,7 +226,7 @@ def provision_executor_fixture(base, slot, identifier):
     return _provision(base, slot, identifier)
 
 
-def provision_registered_session(base, session_id):
+def provision_registered_session(base, session_id, *, agent=False):
     if base.name != 'session-' + session_id:
         raise IdentityError('Expected a matching registered session')
     for phase in ('useradd-pre.d', 'useradd-post.d'):
@@ -238,10 +238,10 @@ def provision_registered_session(base, session_id):
                     raise IdentityError('Unprotected account-management directory')
             if any(directory.iterdir()):
                 raise IdentityError('Custom account-creation hooks require administrator review')
-    return _provision(base, 's', session_id)
+    return _provision(base, 's', session_id, agent=agent)
 
 
-def _provision(base, slot, project_id):
+def _provision(base, slot, project_id, *, agent=False):
     path = record_path(base, slot)
     name = account_name(slot, project_id)
     if exists(pwd.getpwnam, name) or exists(grp.getgrnam, name):
@@ -254,7 +254,11 @@ def _provision(base, slot, project_id):
     write_record(fd, pending)
     sync_directory(base)
     fixture_options = ['--no-log-init'] if slot in (*EXECUTOR_SLOTS, 's') else []
-    result = subprocess.run(['/usr/sbin/useradd', '--system', '--user-group', *fixture_options,
+    # Park one normal-range UID and private GID per agent grant. Keep the
+    # small distribution system range available for the existing services.
+    allocation = (['-K', 'SUB_UID_COUNT=0', '-K', 'SUB_GID_COUNT=0', '-K', 'CREATE_MAIL_SPOOL=no']
+                  if agent else ['--system'])
+    result = subprocess.run(['/usr/sbin/useradd', *allocation, '--user-group', *fixture_options,
                              '--no-create-home', '--home-dir', HOME,
                              '--shell', SHELL, '--comment', comment(project_id, slot),
                              '--', name], env=ENV, capture_output=True,
