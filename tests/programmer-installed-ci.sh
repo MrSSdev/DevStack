@@ -56,7 +56,11 @@ sudo bash scripts/install-mailpit.sh || {
   sleep 20
   sudo bash scripts/install-mailpit.sh
 }
-bash extensions/devstack-tools/install.sh
+case ${PROGRAMMER_TOOLS_MODE:-fresh} in
+  fresh) bash extensions/devstack-tools/install.sh ;;
+  upgrade) bash tests/programmer-tools-upgrade.sh ;;
+  *) echo 'Unexpected Programmer Tools installation mode' >&2; exit 2 ;;
+esac
 starter="$RUNNER_TEMP/official-livewire"
 git init -q "$starter"
 git -C "$starter" fetch -q https://github.com/laravel/livewire-starter-kit.git refs/tags/v1.0.1:refs/tags/v1.0.1

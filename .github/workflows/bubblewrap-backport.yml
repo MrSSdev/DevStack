@@ -229,6 +229,8 @@ jobs:
           fi
           echo "base=$base topic=$TOPIC_SHA candidate=$GITHUB_SHA"
       - name: Install and exercise the registered Programmer session
+        env:
+          PROGRAMMER_TOOLS_MODE: ${{ matrix.revision == 'topic' && 'fresh' || 'upgrade' }}
         run: bash tests/bubblewrap-backport-ci.sh --programmer
       - name: Preserve installed AI panel screenshots
         if: always()
