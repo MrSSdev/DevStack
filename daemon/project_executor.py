@@ -209,7 +209,7 @@ class ScmpArgCompare(ctypes.Structure):
                 ('datum_a', ctypes.c_uint64), ('datum_b', ctypes.c_uint64)]
 
 
-def socket_filter():
+def socket_filter(*, developer=False):
     """Export a native libseccomp filter for Bubblewrap to apply after setup."""
     lib = ctypes.CDLL('libseccomp.so.2')
     lib.seccomp_init.argtypes = [ctypes.c_uint32]
@@ -221,20 +221,27 @@ def socket_filter():
     lib.seccomp_export_bpf.argtypes = [ctypes.c_void_p, ctypes.c_int]
     allow = 0x7fff0000  # SCMP_ACT_ALLOW
     deny = 0x00050000 | errno.EAFNOSUPPORT  # SCMP_ACT_ERRNO
-    condition = ScmpArgCompare(0, 1, socket.AF_UNIX, 0)  # SCMP_CMP_NE
+    if developer:
+        # The unit already limits families. Only route notifications in the
+        # private netns are needed by normal browser and application clients.
+        conditions = (ScmpArgCompare * 2)(ScmpArgCompare(0, 4, socket.AF_NETLINK, 0),
+                                          ScmpArgCompare(2, 1, socket.NETLINK_ROUTE, 0))
+    else:
+        conditions = (ScmpArgCompare * 1)(ScmpArgCompare(0, 1, socket.AF_UNIX, 0))
     ctx = lib.seccomp_init(allow)
     if not ctx:
         raise RuntimeError('Cannot initialize executor socket filter')
     try:
         for name in (b'socket', b'socketpair'):
             number = lib.seccomp_syscall_resolve_name(name)
-            if number < 0 or lib.seccomp_rule_add_array(ctx, deny, number, 1, ctypes.byref(condition)):
+            if number < 0 or lib.seccomp_rule_add_array(ctx, deny, number, len(conditions), conditions):
                 raise RuntimeError('Cannot configure executor socket filter')
         # A named filesystem socket in a shared RW workspace would permit
         # exchanging descriptors across sessions, unlike a private socketpair.
-        bind = lib.seccomp_syscall_resolve_name(b'bind')
-        if bind < 0 or lib.seccomp_rule_add_array(ctx, 0x00050000 | errno.EACCES, bind, 0, None):
-            raise RuntimeError('Cannot disable named Unix sockets')
+        if not developer:
+            bind = lib.seccomp_syscall_resolve_name(b'bind')
+            if bind < 0 or lib.seccomp_rule_add_array(ctx, 0x00050000 | errno.EACCES, bind, 0, None):
+                raise RuntimeError('Cannot disable named Unix sockets')
         fd = os.memfd_create('devstack-executor-seccomp', os.MFD_CLOEXEC)
         try:
             if lib.seccomp_export_bpf(ctx, fd) or not os.fstat(fd).st_size:
@@ -287,8 +294,7 @@ def sandbox_argv(view_fd, git_fd, proof_fd, filter_fd, request, *, extra_mounts=
     args += [*extra_mounts, '--remount-ro', '/', '--chdir', WORKSPACE]
     if developer:
         args += ['--size', str(128 * 1024 * 1024), '--tmpfs', '/dev/shm']
-    else:
-        args += ['--seccomp', str(filter_fd)]
+    args += ['--seccomp', str(filter_fd)]
     env = {
         'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'TZ': 'Etc/UTC', 'HOME': '/tmp/home',
         'TMPDIR': '/tmp', 'XDG_CACHE_HOME': '/tmp/cache', 'XDG_CONFIG_HOME': '/tmp/home/.config',

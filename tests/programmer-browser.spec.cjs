@@ -38,8 +38,11 @@ test('registered profile, CSS hot update and password-reset delivery', async ({ 
 
   await page.goto('/settings/profile');
   await page.getByRole('textbox', { name: 'Name', exact: true }).fill('Programmer Saved');
+  const advertised = await page.locator('script[data-update-uri]').getAttribute('data-update-uri');
+  const endpoint = new URL(advertised, origin);
+  expect(endpoint.origin).toBe(origin);
   const update = page.waitForResponse(r =>
-    r.request().method() === 'POST' && new URL(r.url()).pathname === '/livewire/update');
+    r.request().method() === 'POST' && r.url() === endpoint.href);
   await page.getByRole('button', { name: 'Save', exact: true }).click();
   expect((await update).ok()).toBeTruthy();
   await expect(page.getByText('Saved.', { exact: true })).toBeVisible();

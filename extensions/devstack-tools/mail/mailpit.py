@@ -35,8 +35,10 @@ def _version_owner(fd: int, uid: int) -> bool:
     try:
         overflow = int(Path('/proc/sys/kernel/overflowuid').read_text())
         mappings = Path('/proc/self/uid_map').read_text().splitlines()
-        return uid == overflow and len(mappings) == 1 and list(map(int, mappings[0].split())) == [
-            os.geteuid(), os.geteuid(), 1]
+        if uid != overflow or len(mappings) != 1:
+            return False
+        inside, parent, count = map(int, mappings[0].split())
+        return inside == os.geteuid() != 0 and parent in (0, inside) and count == 1
     except (OSError, ValueError):
         return False
 

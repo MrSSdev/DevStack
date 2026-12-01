@@ -263,7 +263,7 @@ def tools_release():
 
 
 def workspace_args(mounts, view, mapping, binding, release):
-    from project_executor import sandbox_argv
+    from project_executor import sandbox_argv, socket_filter
     from project_isolation_preflight import protected_control, protected_parents
     domain, mail = binding['routing']
     extra = []
@@ -310,7 +310,8 @@ def workspace_args(mounts, view, mapping, binding, release):
             extra += ['--ro-bind', str(path), str(path)]
     extra += ['--setenv', 'DEVSTACK_PROJECT_DOMAIN', domain,
               '--setenv', 'SSL_CERT_FILE', '/etc/ssl/certs/ca-certificates.crt']
-    return sandbox_argv(view, None, None, None, {'profile': 'developer',
+    mounts.fds.append(socket_filter(developer=True))
+    return sandbox_argv(view, None, None, mounts.fds[-1], {'profile': 'developer',
                         'argv': ['/usr/bin/python3', '-I', '-S', WORKER, 'worker']}, extra_mounts=extra)
 
 

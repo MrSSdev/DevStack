@@ -1,5 +1,6 @@
 """Synthetic installed entry-point acceptance on the disposable Ubuntu runner."""
 from email.message import EmailMessage
+from http.cookiejar import CookieJar
 import json
 import os
 from pathlib import Path
@@ -9,14 +10,16 @@ import shutil
 import shlex
 import smtplib
 import sqlite3
+import ssl
 import subprocess
 import sys
 import time
+from urllib.request import HTTPCookieProcessor, HTTPSHandler, ProxyHandler, Request, build_opener
 
 tests = Path(__file__).resolve().parent
 support = runpy.run_path(str(tests / 'project-activation-smoke.py'))
 projects, cli = support['PROJECTS'], support['SESSION_CLI']
-rpc, grant_cli, until = support['rpc'], support['session_command'], support['until']
+grant_cli, until = support['session_command'], support['until']
 slug, neighbor = 'programmer-livewire', 'programmer-neighbor'
 project = projects / slug
 agent = 'programmer-fixture'
@@ -65,7 +68,20 @@ try:
     support['create'](slug, laravel=True, starter_kit='none', local_mail=True)
     project_id = support['wait_installer'](slug)
     assert support['pilot']('activate', slug)['project_id'] == project_id
-    rpc('extension_operation', extension='devstack-tools', action='sync', project=project_id)
+    origin = 'https://devstack.test'
+    dashboard = build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()),
+                             HTTPSHandler(context=ssl.create_default_context(cafile=sys.argv[2])))
+    with dashboard.open(origin + '/api/session', timeout=10) as response:
+        session = json.load(response)
+    assert session['authenticated']
+    request = Request(origin + '/api/extensions/instructions',
+                      data=json.dumps({'extension': 'devstack-tools', 'action': 'sync',
+                                       'project': project_id}).encode(),
+                      headers={'Content-Type': 'application/json', 'Origin': origin,
+                               'X-CSRF-Token': session['csrf']})
+    with dashboard.open(request, timeout=15) as response:
+        assert json.load(response)['ok']
+    print('PASS: Instruction Manager accepted sync through the installed dashboard', flush=True)
     until(lambda: all((project / '.agents/skills' / name / 'SKILL.md').is_file()
                       for name in ('devstack-playwright', 'devstack-mail')), timeout=60)
     fixture = project / '.programmer'

@@ -62,6 +62,7 @@ php artisan migrate:status
 stage=npm
 npm ci --no-audit --no-fund
 npm run build
+sha256sum composer.lock package-lock.json
 test -s public/build/manifest.json
 php artisan test --filter=test_profile_information_can_be_updated
 git add resources/views/partials/head.blade.php
