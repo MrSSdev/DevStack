@@ -166,6 +166,12 @@ def runtime(panel, fixture, project, other):
     try:
         until(sibling_running, timeout=100)
         assert not marker.exists()
+        fixture.scenario = 'paced-text'
+        fixture.release_finish.clear()
+        helper = ROOT / 'ai-installed-recovery.py'
+        sudo('env', 'DEVSTACK_E2E_ISOLATED=1', '/usr/bin/python3', '-I', '-S', helper,
+             'cancel', row['session_id'], sibling['session_id'], timeout=30)
+        assert sibling_running()
         # A controlled reader deliberately delays closing this fixture grant.
         # It holds only the existing shared permit lock used by inference.
         permit = Path('/run/devstack-agent-permits') / (project + '.local-llama-cpp.permit')
@@ -185,6 +191,8 @@ def runtime(panel, fixture, project, other):
             reader.stdin.close()
             reader.wait(timeout=5)
             reader.stdout.close()
+        sudo('env', 'DEVSTACK_E2E_ISOLATED=1', '/usr/bin/python3', '-I', '-S', helper,
+             'boot', row['session_id'], timeout=30)
         assert panel.stop(row)['state'] == 'finished' and sibling_running()
         sudo('test', '!', '-e', receipt)
         row = panel.profile(project, 'developer')

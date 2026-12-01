@@ -30,6 +30,7 @@ CHECKOUT_PROFILES = (CHECKOUT_RO, CHECKOUT_RW)
 DIRECT_PROFILES = (*CHECKOUT_PROFILES, *AGENT_PROFILES)
 MARKER = 'source.txt'
 BOOT = Path('/proc/sys/kernel/random/boot_id')
+BOOT_ID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
 SOURCE_HOME = Path('/home')
 INSTALLED_CORE = Path('/opt/devstack/daemon/devstackd.py')
 PROOF = """
@@ -363,9 +364,20 @@ def source_reference(fds, *, live=False):
     return reference
 
 
+def valid_boot_id(value):
+    return isinstance(value, str) and BOOT_ID.fullmatch(value) is not None and int(value.replace('-', ''), 16) != 0
+
+
+def current_boot_id():
+    value = BOOT.read_text(encoding='ascii').strip()
+    if not valid_boot_id(value):
+        raise ValueError('Kernel boot identity unavailable')
+    return value
+
+
 def binding_for(request, registration, source, account):
     return {
-        'request': request, 'boot': BOOT.read_text(encoding='ascii').strip(),
+        'request': request, 'boot': current_boot_id(),
         'path': str(registration.path), 'developer': list(registration.developer),
         'pilot': list(registration.pilot), 'routing': list(registration.routing),
         'invocations': list(registration.invocations), 'source': source,

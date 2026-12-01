@@ -70,8 +70,8 @@ from project_lifecycle import LIVE, STOPPED, SYSTEMCTL, SYSTEMD_RUN, run
 from project_pilot import registry_lock, require_backend
 from project_registered_executor import (AGENT_PROFILES, CHECKOUT_PROFILES, CHECKOUT_RO, CHECKOUT_RW,
                                          DIRECT_PROFILES, PROFILE,
-                                         RegisteredSession, current_registration, installed_core,
-                                         launch_registered_locked, verified_binding)
+                                         RegisteredSession, current_boot_id, current_registration, installed_core,
+                                         launch_registered_locked, valid_boot_id, verified_binding)
 from project_runtime_identity import (AGENT_END, AGENT_FIRST, HOME, SHELL, SESSION_STATE, account_name,
                                       check_agent_range, comment, exists, provision_registered_session, read_record,
                                       sync_directory, verify_binding)
@@ -201,8 +201,7 @@ def validate_record(session_id, record):
             or not isinstance(binding['invocations'], list) or len(binding['invocations']) != 2
             or not isinstance(binding['source'], list) or len(binding['source']) != count
             or not all(numbers(item, fields) for item in binding['source'])
-            or not isinstance(binding['boot'], str)
-            or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', binding['boot'])):
+            or not valid_boot_id(binding['boot'])):
         raise SessionError('Invalid registered proof binding')
     if agent:
         parts = Path(binding['path']).parts
@@ -892,18 +891,19 @@ def wait_response_reader(path):
         os.close(fd)
 
 
-def retained_reader_receipt(permit, entry, *, required):
+def retained_reader_receipt(permit, entry):
     sid = entry['request']['session_id']
     matches = []
-    for path in (permit, permit.with_suffix('.withdrawn'), *PERMITS.glob(sid + '.*.withdrawn')):
+    alternates = (p for p in boot_receipts() if p.name.startswith(sid + '.') and p.suffix == '.withdrawn')
+    for path in (permit, permit.with_suffix('.withdrawn'), *alternates):
         prior = read_permit(path)
         if prior is None or prior['request']['session_id'] != sid:
             continue
         if any(prior[key] != entry[key] for key in ('request', 'nonce', 'identity', 'binding')):
             raise SessionError('Inconsistent retained withdrawal receipt')
         matches.append(path)
-    if len(matches) > 1 or required and not matches:
-        raise SessionError('Missing or ambiguous retained withdrawal receipt')
+    if len(matches) > 1:
+        raise SessionError('Ambiguous retained withdrawal receipt')
     return matches[0] if matches else None
 
 
@@ -978,7 +978,8 @@ def stop(journal, session, reason='stopped'):
             drain_boot_receipts(sid=sid, journal=journal)
         return result(entry)
     withdrawn = None
-    require_reader = entry['state'] in ('recovery_required', 'stopping') and entry['binding'] is not None
+    retry_reader = entry['state'] in ('recovery_required', 'stopping') and entry['binding'] is not None
+    withdrawal_failed = False
     if agent:
         req = session.request()
         permit = permit_path(req['project_id'], req['agent_id'])
@@ -987,7 +988,7 @@ def stop(journal, session, reason='stopped'):
         except ERRORS:
             # The durable stopping checkpoint independently bars dispatch when
             # /run is unavailable. Still drain on failure of either store.
-            require_reader = True
+            withdrawal_failed = True
     try:
         session.entry = entry = journal.save(sid, {**entry, 'state': 'stopping', 'reason': None})
     except ERRORS:
@@ -1013,9 +1014,18 @@ def stop(journal, session, reason='stopped'):
         if agent:
             # A previous attempt may already have moved the permit. Its
             # reader is still pinned to that inode until cleanup is proved.
-            retained = retained_reader_receipt(permit, entry, required=require_reader or withdrawn is not None)
+            retained = retained_reader_receipt(permit, entry)
             if retained is not None:
                 wait_response_reader(retained)
+            elif withdrawal_failed or withdrawn is not None:
+                raise SessionError('Missing withdrawal evidence')
+            elif retry_reader:
+                # Volatile receipts and reader locks cannot span a kernel
+                # boot. Require the durable binding, normal cleanup above,
+                # and no remaining unit, cgroup, runtime directory or mount.
+                if (current_boot_id() == entry['binding']['boot'] or
+                        {session.unit, BROWSER_PREFIX + sid + '.service'} & resource_units()):
+                    raise SessionError('Prior reader cleanup unconfirmed')
         uncertain = 'output-unconfirmed'
         if os.path.lexists(session.output):
             private_directory(session.record)

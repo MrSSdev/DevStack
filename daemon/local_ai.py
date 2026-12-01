@@ -384,9 +384,14 @@ class LocalAI:
         response = self.responses.get(sid)
         if response is None or response.req['project_id'] != project or response.id != target:
             raise ValueError('Selected response is no longer active')
-        with sessions.administrative_journal(sid=sid, project=project, agent=AGENT) as journal:
-            if scope(journal, sid, project).request() != response.req:
-                raise ValueError('Response session changed')
+        # Cancel only the observed transport. Reading its active grant must
+        # never enter administrative withdrawal or repair a journal.
+        with sessions.registry_lock():
+            entry = read_control_json(sessions.SESSION_STATE / 'journal.json')['records'].get(sid)
+            sessions.validate_record(sid, entry)
+            live = sessions.DurableSession(sessions.SESSION_STATE, sid, entry)
+            if live.request() != response.req or entry['state'] != 'authorized' or not sessions.permitted(live):
+                raise ValueError('Response grant changed')
         response.cancel()
         return response.view()
 
