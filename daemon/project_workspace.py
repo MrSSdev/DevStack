@@ -321,7 +321,8 @@ def workspace_args(mounts, view, mapping, binding, release, browser_dir=None):
         for name in ('skills', 'bin'):
             extra += ['--symlink', 'current/' + name, str(base / name)]
     if browser_dir is not None:
-        extra += ['--ro-bind', str(browser_dir), '/run/programmer/browser',
+        mounts.fds.append(os.open(browser_dir, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW))
+        extra += ['--ro-bind-fd', str(mounts.fds[-1]), '/run/programmer/browser',
                   '--ro-bind', str(Path(__file__).with_name('programmer_browser_client.cjs')),
                   '/run/programmer/browser.cjs']
     if mail and Path('/opt/devstack-mailpit/mailpit').is_file():

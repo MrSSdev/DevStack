@@ -8,8 +8,10 @@ sudo apt-get install --no-install-recommends -y composer php8.5-bcmath php8.5-cu
 # Install the actual vendor package with its packaged permissions on this
 # disposable runner. The executor checks its real path and never repairs it.
 chrome=/opt/google/chrome/chrome
+[[ $(cat /sys/module/apparmor/parameters/enabled) == Y ]]
+[[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns) == 1 ]]
 stat -c 'preinstalled %U:%G %a %n' /opt /opt/google /opt/google/chrome "$chrome"
-if [[ -n $(find /opt/google -maxdepth 2 \( ! -user root -o -perm /022 \) -print -quit) ]]; then
+if [[ -n $(find /opt/google -maxdepth 2 ! -type l \( ! -user root -o -perm /022 \) -print -quit) ]]; then
   browser_pkg="$RUNNER_TEMP/chrome-package"
   mkdir -p "$browser_pkg/lists/partial"
   curl -fsSL https://dl.google.com/linux/linux_signing_key.pub -o "$browser_pkg/google.asc"
@@ -35,6 +37,7 @@ SOURCE
 fi
 stat -c 'installed %U:%G %a %n' /opt /opt/google /opt/google/chrome "$chrome"
 dpkg-query -W google-chrome-stable
+echo "Hosted AppArmor user namespace restriction: $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)"
 mkdir -p "$HOME/projects" "$HOME/.local/bin"
 ln -sf "$(command -v node)" "$HOME/.local/bin/node"
 ln -sf "$(command -v npm)" "$HOME/.local/bin/npm"

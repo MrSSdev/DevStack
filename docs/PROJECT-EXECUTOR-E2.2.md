@@ -92,7 +92,7 @@ preserves earlier writes to the real checkout.
 
 At most eight unfinished leases share the host budget, including pending and
 recovery-required sessions. Each fixed worker has a 256 MiB systemd memory limit. A Programmer terminal
-uses a 3 GiB limit for dependency installation and Chromium. At most four
+has a 3 GiB limit. Its optional browser service has a separate 1 GiB limit. At most four
 sessions may be legacy administrator proofs.
 The 64-entry working journal rotates confirmed terminal receipts into a
 root-private SQLite catalog. Indexed session and generation lookups preserve

@@ -198,7 +198,7 @@ const { connect } = require('/run/programmer/browser.cjs');
             for hidden in (sibling, private, Path('/run/devstack/control.sock'), Path('/workspace')):
                 assert subprocess.run(['sudo', 'test', '!', '-e', f'/proc/{pid}/root{hidden}']).returncode == 0
             endpoint = Path('/run', support['executor_unit'](sid).removesuffix('.service'),
-                            'browser-control', 'control.sock')
+                            'browser-channel', 'endpoint', 'control.sock')
             with socket.socket(socket.AF_UNIX) as foreign:
                 try:
                     foreign.connect(str(endpoint))

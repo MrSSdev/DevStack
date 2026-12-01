@@ -1043,7 +1043,7 @@ private backends are served. For Chromium, install DevStack Tools and the suppor
 Google Chrome Stable package. The installed Playwright release drives the
 packaged browser at its vendor path under Ubuntu's existing security policy.
 It has its own private profile and NSS database, populated with the public
-DevStack CA. A separate systemd service runs under the unique session UID.
+DevStack CA. A separate systemd service runs under a separate systemd-managed user for each session.
 Its minimal read-only root contains the browser and its dependencies. Its
 private network namespace has only the project's HTTPS and Vite listeners.
 
@@ -1070,8 +1070,8 @@ a project page, filling a labeled field, clicking a named button, checking
 visible text or an input value, reloading and creating a fresh context.
 State includes the URL, TLS protocol, same-origin POST statuses, Vite update
 count and optional computed CSS custom property. The debugging pipe stays
-inside the service. The socket directory is private to the session UID and
-appears read-only in the Programmer checkout environment. Browser availability
+inside the service. A root-only host directory protects the socket. Only the registered terminal
+receives a read-only mount of its endpoint. Browser availability
 depends on the installed Chrome package and its native sandbox.
 
 When local mail is enabled and Mailpit is
@@ -1089,6 +1089,6 @@ The existing read-only and None grants cannot dispatch a terminal.
 Stop the session with the installed controller's `stop "$session_id"`, or
 withdraw the grant with `grant none "$project_id" "$agent"`. Systemd drains
 the browser service before stopping its bound executor, including the terminal,
-mail and forwarding processes. Cleanup verifies retirement of the session UID. A terminal has a 30-minute lifetime. Reopening a checkout uses the
+mail and forwarding processes. Cleanup verifies the browser cgroup is empty and the registered session UID has retired. A terminal has a 30-minute lifetime. Reopening a checkout uses the
 existing ownership, hardlink and nested-mount validation, including the
 65,536-entry enrollment limit.

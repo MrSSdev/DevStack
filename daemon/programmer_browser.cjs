@@ -158,6 +158,11 @@ async function handle(channel) {
   }
 }
 
+const uid = process.getuid();
+const gid = process.getgid();
+if (uid === 0 || gid === 0) throw Error('Unprivileged browser identity required');
+fs.writeFileSync('/tmp/passwd', `browser:x:${uid}:${gid}::/tmp/home:/usr/bin/false\n`, { flag: 'wx' });
+fs.writeFileSync('/tmp/group', `browser:x:${gid}:\n`, { flag: 'wx' });
 fs.mkdirSync('/tmp/home', { mode: 0o700, recursive: true });
 execFileSync('/usr/bin/python3', ['-I', '-S', '/opt/trust.py'], { input: fs.readFileSync('/opt/ca.pem') });
-net.createServer(channel => { channel.on('error', () => {}); void handle(channel); }).listen(control);
+net.createServer(channel => { channel.on('error', () => {}); void handle(channel); }).listen(control, () => fs.chmodSync(control, 0o666));

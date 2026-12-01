@@ -502,7 +502,7 @@ def launch_checkout(session, work, binding, hold_seconds):
                 browser_dir = None
                 if net is not None:
                     try:
-                        browser_dir = start_browser(session, work, mapping, domain, release, net)
+                        browser_dir = start_browser(session, work, domain, release, net)
                     finally:
                         os.close(net)
                 args = workspace_args(pinned, pinned.fds[0], mapping, binding, release, browser_dir)

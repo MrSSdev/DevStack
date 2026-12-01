@@ -1,5 +1,8 @@
 """Fixed Playwright service for an authorized Programmer. No project code or checkout in this unit."""
+import base64
+import grp
 import os
+import pwd
 from pathlib import Path
 import subprocess
 import syslog
@@ -16,34 +19,58 @@ def available():
     try:
         protected_parents(CHROME)
         protected_control(CHROME, directory=False)
-    except (OSError, ValueError):
+        for folder, dirs, files in os.walk(CHROME.parent):
+            for name in (*dirs, *files):
+                path = Path(folder, name)
+                if path.is_symlink():
+                    if not path.resolve(strict=True).is_relative_to(CHROME.parent):
+                        raise ValueError('Chrome dependency outside the package directory')
+                else:
+                    protected_control(path, directory=path.is_dir())
+        owner = subprocess.run(['/usr/bin/dpkg-query', '-S', str(CHROME)], capture_output=True,
+                               text=True, timeout=5, check=True, env={'LANG': 'C', 'PATH': '/usr/bin:/bin'})
+        if owner.stdout.strip() != 'google-chrome-stable: ' + str(CHROME):
+            raise ValueError('Unsupported browser package')
+    except (OSError, ValueError, subprocess.SubprocessError):
         syslog.syslog(syslog.LOG_ERR, 'Programmer browser unavailable: unprotected Chrome installation')
         return False
     return True
 
 
-def start_browser(session, work, mapping, domain, release, net):
-    uid, gid = mapping.runtime
+def start_browser(session, work, domain, release, net):
+    # Full UUID, encoded to fit a Linux account name. PID 1 owns the separate
+    # short-lived browser identity. A static account must never be selected.
+    name = 'dsb-' + base64.b32encode(bytes.fromhex(session.session_id)).decode().rstrip('=').lower()
+    for lookup in (pwd.getpwnam, grp.getgrnam):
+        try:
+            lookup(name)
+        except KeyError:
+            continue
+        raise ValueError('Browser identity is already in use')
     root = work / 'browser-root'
-    control = work / 'browser-control'
+    gate = work / 'browser-channel'
+    gate.mkdir(mode=0o700)
+    control = gate / 'endpoint'
     root.mkdir()
     root.chmod(0o755)
     etc = root / 'etc'
     etc.mkdir()
     etc.chmod(0o755)
     for name, data in {
-        'passwd': f'programmer:x:{uid}:{gid}::/tmp/home:/usr/bin/false\n',
-        'group': f'programmer:x:{gid}:\n',
         'hosts': f'127.0.0.1 localhost {domain}\n::1 localhost\n',
         'nsswitch.conf': 'hosts: files\npasswd: files\ngroup: files\n',
     }.items():
         path = etc / name
         path.write_text(data)
         path.chmod(0o644)
-    for name in ('bin', 'lib', 'lib64'):
-        (root / name).symlink_to('usr/' + name)
-    control.mkdir(mode=0o700)
-    os.chown(control, uid, gid)
+    for entry in ('passwd', 'group'):
+        (etc / entry).symlink_to('/tmp/' + entry)
+    for entry in ('bin', 'lib', 'lib64'):
+        (root / entry).symlink_to('usr/' + entry)
+    # Only root can traverse gate on the host. The worker sees a writable bind
+    # and the registered terminal receives a pinned read-only bind of endpoint.
+    control.mkdir()
+    control.chmod(0o733)
     here = Path(__file__).parent
     sources = [str(path) for path in (
         '/usr/bin', '/usr/lib', '/usr/lib64', '/usr/share/fonts', '/usr/share/fontconfig',
@@ -55,10 +82,10 @@ def start_browser(session, work, mapping, domain, release, net):
                 f'{here}/wsl_ca.py:/opt/trust.py',
                 '/var/lib/devstack/ca/rootCA.pem:/opt/ca.pem']
     # Reverse stop ordering drains this service before systemd completes stop
-    # of the verified session. Existing cleanup also checks the unique UID.
+    # of the verified session. Cleanup also checks the companion cgroup.
     properties = [
-        f'BindsTo={session.unit}', f'After={session.unit}', f'User={uid}', f'Group={gid}',
-        f'RootDirectory={root}', 'MountAPIVFS=yes', 'PrivatePIDs=yes', 'PrivateDevices=yes',
+        f'BindsTo={session.unit}', f'After={session.unit}', 'DynamicUser=yes', f'User={name}',
+        f'RootDirectory={root}', 'MountAPIVFS=yes', 'BindLogSockets=no', 'PrivatePIDs=yes', 'PrivateDevices=yes',
         'PrivateIPC=yes', 'PrivateMounts=yes', 'ProtectSystem=strict', 'ProtectHome=yes',
         'ProtectKernelTunables=yes', 'ProtectKernelModules=yes', 'ProtectKernelLogs=yes',
         'ProtectControlGroups=yes', 'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6',
@@ -66,7 +93,7 @@ def start_browser(session, work, mapping, domain, release, net):
         'TimeoutStopSec=3s', 'RuntimeMaxSec=1800s', 'MemoryMax=1G', 'TasksMax=256',
         'LimitCORE=0', 'CPUQuota=200%', 'StandardOutput=null', 'StandardError=journal',
         'TemporaryFileSystem=/tmp:rw,nosuid,nodev,size=256M,mode=1777',
-        'InaccessiblePaths=-/sys -/usr/lib/wsl -/run/host',
+        'InaccessiblePaths=-/sys -/usr/lib/wsl -/run/host -/run/systemd -/run/dbus -/run/credentials',
         f'NetworkNamespacePath=/proc/{os.getpid()}/fd/{net}',
         'BindReadOnlyPaths=' + ' '.join(sources),
         f'BindPaths={control}:/run/browser', 'ReadWritePaths=/run/browser',
@@ -81,9 +108,10 @@ def start_browser(session, work, mapping, domain, release, net):
             '/usr/bin/node', '/opt/browser.cjs', domain]
     try:
         subprocess.run(args, check=True, timeout=12, close_fds=True,
-                       env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin'})
-    except (OSError, subprocess.SubprocessError):
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin'})
+    except (OSError, subprocess.SubprocessError) as exc:
         # The socket stays unavailable. An optional browser installation
         # cannot take away the project's terminal and private mail.
-        syslog.syslog(syslog.LOG_ERR, 'Programmer browser service could not start: ' + session.session_id)
+        detail = (getattr(exc, 'stderr', b'') or b'')[:512].decode(errors='replace')
+        syslog.syslog(syslog.LOG_ERR, f'Browser {session.session_id} could not start: {type(exc).__name__} {detail}')
     return control
