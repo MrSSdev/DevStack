@@ -14,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from unittest.mock import patch
 
 if (os.geteuid() != 0 or not sys.flags.isolated
         or os.getenv('GITHUB_ACTIONS') != 'true'
@@ -105,7 +106,9 @@ def probe_mounts(key):
     # This disposable CI test calls the actual installed preparation
     # function. No application or unreviewed Bubblewrap is executed.
     sys.path.insert(0, str(INSTALLED.parent))
-    from project_pilot import check_installation, prepare_runtime, registered
+    from project_pilot import (RegisteredPair, check_installation, mount_command,
+                               prepare_runtime, registered)
+    from project_lifecycle import socket_probe
     check_installation()
     _, _, developer = registered(None, project_id=key)
     import re
@@ -117,7 +120,22 @@ def probe_mounts(key):
     label = Path('/proc/self/attr/current')
     if label.exists():
         print('Preparation LSM:', label.read_text().strip(), flush=True)
-    with prepare_runtime(key, 'php') as (args, sources, mapping):
+    # Schedule the real www-data probe while the active service is still
+    # preparing its directory, immediately before each socket ACL is set.
+    component = RegisteredPair(key).php
+    probed = False
+
+    def probe_during_setup(*argv):
+        nonlocal probed
+        if argv[0] == '/usr/bin/setfacl':
+            assert not socket_probe(component)
+            probed = True
+        return mount_command(*argv)
+
+    with (patch('project_pilot.mount_command', side_effect=probe_during_setup),
+          prepare_runtime(key, 'php') as (args, sources, mapping)):
+        assert probed and component.endpoint.parent.is_dir()
+        assert not socket_probe(component)
         info = os.fstat(sources.root)
         assert (info.st_uid, info.st_gid) == mapping.runtime
         assert os.fstatvfs(sources.root).f_flag & os.ST_RDONLY

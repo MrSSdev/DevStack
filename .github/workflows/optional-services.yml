@@ -9,6 +9,7 @@ on:
       - 'scripts/**'
       - 'framework-installers/**'
       - 'windows/widgets/services/**'
+      - 'tests/noble-fixture-apt.sh'
       - 'tests/optional-services-systemd-smoke.py'
       - '.github/workflows/optional-services.yml'
   push:
@@ -54,7 +55,7 @@ jobs:
           mkdir -p "$HOME/projects"
           # mkcert runs after the installer verifies and stages the payload.
           trap 'git restore -- scripts/devstackd.service' EXIT
-          printf '2\nDISABLE\n' | sudo bash -c '
+          printf '2\nDISABLE\n' | sudo bash tests/noble-fixture-apt.sh bash -c '
             mkcert() {
               cmp scripts/devstackd.service /opt/devstack/scripts/devstackd.service
               printf "\n# CI: checkout unit modified after staging\n" |
@@ -72,7 +73,7 @@ jobs:
           sudo env GITHUB_ACTIONS=true GITHUB_SHA="$GITHUB_SHA" python3 tests/optional-services-systemd-smoke.py missing
       - name: Explicitly add project services and the official installer
         run: |
-          sudo apt-get install -y mariadb-server redis-server
+          sudo bash tests/noble-fixture-apt.sh apt-get install -y mariadb-server redis-server
           sudo systemctl enable --now mariadb redis-server
           composer global require laravel/installer:^5.33 --no-interaction --no-progress
           git config --global user.name 'DevStack CI'

@@ -1456,9 +1456,22 @@ def main(session_source, old_services):
     assert len(host_smtp.splitlines()) == 1 and '127.0.0.1:1025' in host_smtp and 'mailpit' in host_smtp
     run('sudo', 'systemctl', 'stop', 'devstack-mailpit.service')
     try:
-        pilot('restart')
-        assert http('/isolation-smtp-state') == 'unavailable'
-        assert run('systemctl', 'is-active', 'devstack-mailpit', check=False).stdout.strip() == 'inactive'
+        for _ in range(3):
+            assert pilot('restart')['status'] == 'running'
+            assert http('/isolation-smtp-state') == 'unavailable'
+            assert run('systemctl', 'is-active', 'devstack-mailpit', check=False).stdout.strip() == 'inactive'
+            assert pilot('stop')['status'] == 'stopped'
+            required_cache.rename(displaced)
+            try:
+                error = pilot('start', success=False)
+                assert 'Start failed at php; stopped both components' in error, error
+                assert pilot('status')['status'] == 'stopped'
+                assert all(not path.exists() for path in run_dirs)
+            finally:
+                displaced.rename(required_cache)
+            assert pilot('start')['status'] == 'running'
+            assert json.loads(http('/isolation-probe'))['uid'] == probe['uid']
+        print('PASS: three installed restart, failed-start rollback and fresh-start cycles', flush=True)
     finally:
         run('sudo', 'systemctl', 'start', 'devstack-mailpit.service')
     until(lambda: http('/isolation-smtp-state') == 'ready')

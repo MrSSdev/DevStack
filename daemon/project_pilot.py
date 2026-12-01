@@ -257,12 +257,15 @@ def prepare_runtime(project_id, kind):
         smtp_dir.mkdir(mode=0o700)
         os.chown(smtp_dir, mapping.runtime_uid, mapping.runtime_gid)
     active = plan.runtime if kind == 'php' else plan
-    sockets = work / 'sockets'
-    sockets.mkdir(mode=0o700)
-    mount_command('/usr/bin/setfacl', '-m',
-                  'u:' + identity['account'] + ':rwx,u:www-data:--x', str(sockets))
+    # The www-data readiness probe runs as soon as systemd execs the launcher.
+    # Publish the directory only after the peer can traverse it.
+    pending = work / 'sockets.pending'
+    pending.mkdir(mode=0o700)
     mount_command('/usr/bin/setfacl', '-d', '-m',
-                  'u:www-data:rwX,g::---,o::---,m::rwx', str(sockets))
+                  'u:www-data:rwX,g::---,o::---,m::rwx', str(pending))
+    mount_command('/usr/bin/setfacl', '-m',
+                  'u:' + identity['account'] + ':rwx,u:www-data:--x', str(pending))
+    pending.rename(work / 'sockets')
     active.config.parent.mkdir(mode=0o755)
     active.config.parent.chmod(0o755)
     active.config.write_text(fpm_config(sendmail=sendmail) if kind == 'php' else plan.nginx_config(),
