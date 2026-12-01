@@ -4,8 +4,10 @@ import grp
 import os
 import pwd
 from pathlib import Path
+import stat
 import subprocess
 import syslog
+import time
 
 from project_isolation_preflight import protected_control, protected_parents
 from project_lifecycle import IO_URING_SYSCALLS, RUNTIME_SECURITY_SETTINGS, SYSTEMD_RUN
@@ -115,4 +117,17 @@ def start_browser(session, work, domain, release, net):
         detail = (getattr(exc, 'stderr', b'') or b'')[:512].decode(errors='replace')
         syslog.syslog(syslog.LOG_ERR, f'Browser {session.session_id} could not start: {type(exc).__name__} {detail}')
         return None
-    return control
+    # Type=exec confirms execve, before Node loads Playwright and imports the
+    # CA. Publish the capability only after the worker is listening. This
+    # also avoids tearing down an initializing root for a short-lived shell.
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            mode = (control / 'control.sock').lstat().st_mode
+            if stat.S_ISSOCK(mode) and stat.S_IMODE(mode) == 0o666:
+                return control
+        except FileNotFoundError:
+            pass
+        time.sleep(.05)
+    syslog.syslog(syslog.LOG_ERR, 'Programmer browser unavailable: session socket did not become ready')
+    return None

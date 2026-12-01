@@ -27,6 +27,12 @@ class WorkspaceTests(unittest.TestCase):
                 patch('project_browser.pwd.getpwnam', side_effect=KeyError), \
                 patch('project_browser.grp.getgrnam', side_effect=KeyError), \
                 patch('project_browser.subprocess.run') as run:
+            def publish_socket(*args, **kwargs):
+                path = Path(directory, 'browser-channel/endpoint/control.sock')
+                with socket.socket(socket.AF_UNIX) as listener:
+                    listener.bind(str(path))
+                    path.chmod(0o666)
+            run.side_effect = publish_socket
             endpoint = project_browser.start_browser(session, Path(directory), 'owned.test', '/tools', 4)
             args = run.call_args.args[0]
             self.assertIn('--property=DynamicUser=yes', args)
