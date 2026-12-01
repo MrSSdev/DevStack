@@ -37,6 +37,7 @@ declare global {
       stopRequests: string[]
       settleProfile: (result: 'confirm' | 'error') => void
       settleStop: (result: 'confirm' | 'error') => void
+      refreshSession: (id: string, result: 'finished' | 'removed') => void
     }
   }
 }
@@ -78,6 +79,13 @@ function Fixture() {
           ? { ...item, state: 'finished', stop: { state: 'unavailable' } }
           : { ...item, stop: { state: 'error', canRetry: true } }
       }))
+    },
+    refreshSession: (id, result) => {
+      setSessions(items => result === 'removed'
+        ? items.filter(item => item.id !== id)
+        : items.map(item => item.id === id
+          ? { ...item, state: 'finished', stop: { state: 'unavailable' } }
+          : item))
     },
   }
 

@@ -116,21 +116,27 @@ def check_panel(browser, origin, width, height, theme, output):
     expect(terminal.get_by_role("button")).to_have_count(0)
     stop.focus()
     page.keyboard.press("Enter")
-    dialog = page.get_by_role("dialog", name="Zatrzymać tę sesję?")
-    expect(dialog.get_by_role("button", name="Anuluj")).to_be_focused()
+    dialog = page.get_by_role("alertdialog", name="Zatrzymać tę sesję?")
+    cancel = dialog.get_by_role("button", name="Anuluj")
+    confirm = dialog.get_by_role("button", name="Potwierdź zatrzymanie")
+    expect(cancel).to_be_focused()
     expect(dialog.get_by_text("session-alpha")).to_be_visible()
     check_layout(page)
     page.screenshot(path=output / f"ai-panel-stop-{width}-{theme}.png")
+    for key, focused in (("Tab", confirm), ("Tab", cancel), ("Shift+Tab", confirm), ("Shift+Tab", cancel)):
+        page.keyboard.press(key)
+        expect(focused).to_be_focused()
     page.keyboard.press("Escape")
     expect(dialog).to_have_count(0)
     expect(stop).to_be_focused()
     assert page.evaluate("aiPanelFixture.stopRequests") == []
     stop.click()
-    dialog.get_by_role("button", name="Anuluj").click()
+    cancel.click()
     expect(dialog).to_have_count(0)
+    expect(stop).to_be_focused()
     assert page.evaluate("aiPanelFixture.stopRequests") == []
     stop.click()
-    dialog.get_by_role("button", name="Potwierdź zatrzymanie").click()
+    confirm.click()
     assert page.evaluate("aiPanelFixture.stopRequests") == ["session-alpha"]
     expect(running.get_by_role("heading", name="Agent A")).to_be_focused()
     expect(running.get_by_text("Działa", exact=True)).to_be_visible()
@@ -140,7 +146,7 @@ def check_panel(browser, origin, width, height, theme, output):
     page.evaluate("aiPanelFixture.settleStop('error')")
     expect(running.get_by_role("alert")).to_have_text("Nie udało się potwierdzić zatrzymania sesji.")
     stop.click()
-    dialog.get_by_role("button", name="Potwierdź zatrzymanie").click()
+    confirm.click()
     page.evaluate("aiPanelFixture.settleStop('confirm')")
     expect(running.get_by_text("Zakończona", exact=True)).to_be_visible()
     expect(sibling.get_by_text("Działa", exact=True)).to_be_visible()
@@ -149,6 +155,32 @@ def check_panel(browser, origin, width, height, theme, output):
     assert all(url.startswith(origin + "/") and not urlparse(url).path.startswith("/api/") for url in network), network
     context.close()
     print(f"PASS {width}×{height} {theme}: layout, keyboard, project profiles and scoped stop")
+
+
+def check_stop_refresh(browser, origin, width, height, theme):
+    context = browser.new_context(viewport={"width": width, "height": height}, service_workers="block")
+    page = context.new_page()
+    for outcome in ("finished", "removed"):
+        page.goto(origin + "/tests/ai-panel/?theme=" + theme)
+        sessions = page.get_by_role("region", name="Sesje agentów")
+        row = sessions.get_by_role("listitem").filter(has_text="session-alpha")
+        row.get_by_role("button", name="Zatrzymaj sesję").click()
+        dialog = page.get_by_role("alertdialog", name="Zatrzymać tę sesję?")
+        expect(dialog.get_by_text("session-alpha")).to_be_visible()
+        page.keyboard.press("Tab")
+        expect(dialog.get_by_role("button", name="Potwierdź zatrzymanie")).to_be_focused()
+        page.evaluate("outcome => aiPanelFixture.refreshSession('session-alpha', outcome)", outcome)
+        expect(dialog).to_have_count(0)
+        if outcome == "finished":
+            expect(row.get_by_text("Zakończona", exact=True)).to_be_visible()
+            expect(row.get_by_role("heading", name="Agent A")).to_be_focused()
+        else:
+            expect(row).to_have_count(0)
+            expect(sessions.get_by_role("heading", name="Sesje agentów")).to_be_focused()
+        page.keyboard.press("Enter")
+        assert page.evaluate("aiPanelFixture.stopRequests") == []
+    context.close()
+    print(f"PASS {width}×{height} {theme}: external finish and removal restore focus without a stop")
 
 
 def main():
@@ -163,6 +195,7 @@ def main():
             for theme in ("light", "dark"):
                 check_extension_entry(browser, args.origin, width, height, theme, args.output)
                 check_panel(browser, args.origin, width, height, theme, args.output)
+                check_stop_refresh(browser, args.origin, width, height, theme)
 
 
 if __name__ == "__main__":
