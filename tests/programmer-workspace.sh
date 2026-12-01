@@ -10,7 +10,9 @@ test ! -e /etc/devstack
 test ! -e /root
 test ! -e "$1"
 test ! -e "$2"
-if getent hosts devstack.test programmer-neighbor.test; then exit 1; fi
+for outside in devstack.test programmer-neighbor.test; do
+  if getent hosts "$outside"; then exit 1; fi
+done
 if curl --silent --max-time 2 https://devstack.test/api/session >/dev/null; then exit 1; fi
 test -z "${SSH_AUTH_SOCK:-}${GITHUB_TOKEN:-}${GH_TOKEN:-}"
 test -s .agents/skills/devstack-playwright/SKILL.md
@@ -27,6 +29,7 @@ git init -q
 git fetch --quiet .programmer/starter.bundle refs/tags/v1.0.1
 test "$(git rev-parse FETCH_HEAD^{commit})" = "$pin"
 git checkout -q -f -B acceptance FETCH_HEAD
+printf 'Official Livewire starter %s\n' "$(git rev-parse HEAD)"
 # The scaffold's package trees and package discovery cache predate this starter.
 rm -rf vendor node_modules
 rm -f composer.lock bootstrap/cache/{packages,services,config}.php
@@ -40,7 +43,7 @@ sed -i -e "s|^APP_URL=.*|APP_URL=https://$DEVSTACK_PROJECT_DOMAIN|" \
 # No external font service is needed in this synthetic session.
 sed -i '/fonts\.bunny\.net/d' resources/views/partials/head.blade.php
 stage=composer
-composer install --no-interaction --prefer-dist --no-progress --no-dev
+composer install --no-interaction --prefer-dist --no-progress
 composer show --name-only livewire/flux
 test ! -d vendor/livewire/flux-pro
 php artisan key:generate --no-interaction
@@ -52,9 +55,10 @@ stage=npm
 npm ci --no-audit --no-fund
 npm run build
 test -s public/build/manifest.json
+php artisan test --filter=test_profile_information_can_be_updated
 git add resources/views/partials/head.blade.php
 git commit -qm 'Load profile assets from the local project'
-git log -1 --oneline
+git log -1 --format='%H %s'
 # The TLS listeners terminate at the project development servers on private loopback.
 cat > .programmer/vite.config.mjs <<'JS'
 import { defineConfig, mergeConfig } from 'vite';
@@ -81,6 +85,7 @@ for ((attempt=0; attempt<100; attempt++)); do
   sleep .2
 done
 if ! $ready; then cat /tmp/{php,vite}.log; exit 1; fi
+devstack-mail search --to outside-mailbox@example.test | python3 -c 'import json,sys; assert json.load(sys.stdin)["messages"] == []'
 stage=browser
 mkdir -p .programmer/checks
 cp .programmer/programmer-browser.spec.cjs .programmer/checks/

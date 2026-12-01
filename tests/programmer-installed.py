@@ -1,10 +1,13 @@
 """Synthetic installed entry-point acceptance on the disposable Ubuntu runner."""
+from email.message import EmailMessage
 import json
 import os
 from pathlib import Path
 import runpy
 import secrets
 import shutil
+import shlex
+import smtplib
 import sqlite3
 import subprocess
 import sys
@@ -47,6 +50,14 @@ for marker in (private, sibling):
     with marker.open('x') as stream:
         stream.write('owned test marker\n')
 try:
+    message = EmailMessage()
+    message['From'] = 'fixture@example.test'
+    message['To'] = 'outside-mailbox@example.test'
+    message['Subject'] = 'Host fixture'
+    message.set_content('Synthetic mail owned by the acceptance runner.')
+    with smtplib.SMTP('127.0.0.1', 1025, timeout=5) as mail:
+        mail.send_message(message)
+    assert 'outside-mailbox@example.test' in json.dumps(support['mailpit']()).lower()
     support['create'](slug, laravel=True, starter_kit='none', local_mail=True)
     project_id = support['wait_installer'](slug)
     assert support['pilot']('activate', slug)['project_id'] == project_id
@@ -68,7 +79,6 @@ try:
     print('PASS: read-only and withdrawn grants refused terminal dispatch', flush=True)
 
     # util-linux script gives the actual installed CLI a caller-owned PTY.
-    import shlex
     tty = grant('developer')
     subprocess.run(['script', '-qefc', shlex.join(command(tty, '/bin/sh', '-c',
                     'test -t 0 && test -t 1 && echo "PASS: interactive Programmer terminal"')),
@@ -77,7 +87,22 @@ try:
     for action in ('stop', 'revoke'):
         active = grant('developer')
         log = project / ('.programmer/' + action)
-        args = command(active, '/bin/sh', '-c', 'while :; do echo live >> "$1"; sleep .15; done',
+        workload = 'while :; do echo live >> "$1"; sleep .15; done'
+        if action == 'revoke':
+            workload = '''
+set -eu
+until devstack-mail status >/dev/null; do sleep .1; done
+devstack-mail wait --to never-arrives@example.test --timeout 120 >/tmp/owned-mail-wait &
+waiting=$!
+while kill -0 "$waiting"; do
+    if tr '\\0' ' ' <"/proc/$waiting/cmdline" | grep -q 'mail/cli.py wait'; then break; fi
+    sleep .05
+done
+kill -0 "$waiting"
+echo waiting > "$1"
+wait "$waiting"
+'''
+        args = command(active, '/bin/sh', '-c', workload,
                        'check', '/workspace/.programmer/' + action)
         with subprocess.Popen(args, stdin=subprocess.DEVNULL) as task:
             until(lambda: log.exists() and alive(active['session_id']), timeout=90)
@@ -90,7 +115,7 @@ try:
         time.sleep(.4)
         assert log.stat().st_size == size
         support['session_cleanup'](active['session_id'])
-    print('PASS: stop and revoke drained live terminal writers and their service helpers', flush=True)
+    print('PASS: stop drained a live terminal writer; revoke terminated an active DevStack Mail wait', flush=True)
 
     receipt = grant('developer')
     result = subprocess.run(command(receipt, '/bin/bash', '.programmer/programmer-workspace.sh',

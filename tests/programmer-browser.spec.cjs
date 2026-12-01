@@ -12,6 +12,15 @@ test.use({
 test.setTimeout(90000);
 
 test('registered profile, CSS hot update and password-reset delivery', async ({ page, browser }) => {
+  const control = await browser.newBrowserCDPSession();
+  const { arguments: flags } = await control.send('Browser.getBrowserCommandLine');
+  await control.detach();
+  expect(flags).toContain('--remote-debugging-pipe');
+  expect(flags.some(flag => /^--(?:no-sandbox|ignore-certificate-errors|remote-debugging-port)(?:=|$)/.test(flag))).toBe(false);
+  expect(flags.find(flag => flag.startsWith('--user-data-dir='))).toMatch(/^--user-data-dir=\/tmp\//);
+  await page.goto('chrome://sandbox');
+  await expect(page.locator('body')).toContainText(/Seccomp-BPF sandbox\s+Yes/i);
+  console.log('Chromium reports active Seccomp-BPF sandbox, private profile and debugging pipe');
   const response = await page.goto('/register');
   expect(response.ok()).toBeTruthy();
   expect((await response.securityDetails()).protocol).toMatch(/^TLS/);

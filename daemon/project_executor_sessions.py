@@ -10,6 +10,7 @@ from pathlib import Path
 import pwd
 import re
 import secrets
+import select
 import socket
 import sqlite3
 import stat
@@ -1413,7 +1414,11 @@ def main(argv):
                 if started['state'] != 'starting':
                     raise SessionError('Terminal refused: ' + str(started['reason']))
                 try:
-                    listener.settimeout(90)
+                    deadline = time.monotonic() + 90
+                    endpoint = SESSION_STATE / ('session-' + sid) / 'terminal.sock'
+                    while not select.select([listener], [], [], 1)[0]:
+                        if not endpoint.exists() or time.monotonic() >= deadline:
+                            raise SessionError('Programmer failed before terminal attachment')
                     code = terminal_client(listener, command, identity)
                 except (EOFError, ConnectionError):
                     raise SessionError('Programmer terminal disconnected') from None

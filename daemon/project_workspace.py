@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import contextmanager
 import ctypes
+import fcntl
 import ipaddress
 import json
 import os
@@ -41,12 +42,17 @@ def private_socket_paths():
     """Landlock permits filesystem socket creation only on session-private mounts."""
     libc = ctypes.CDLL(None, use_errno=True)
     make_sock = 1 << 9
-    ruleset = syscall_ok(libc.syscall(444, ctypes.byref(ctypes.c_uint64(make_sock)), 8, 0))
+    # Landlock implicitly denies cross-directory rename/link without REFER,
+    # even in a ruleset that otherwise handles only socket creation. Give
+    # ordinary package managers this right within each writable filesystem.
+    refer = 1 << 13
+    rights = make_sock | refer
+    ruleset = syscall_ok(libc.syscall(444, ctypes.byref(ctypes.c_uint64(rights)), 8, 0))
     try:
-        for path in ('/tmp', '/dev'):
+        for path, allowed in (('/tmp', rights), ('/dev', rights), ('/workspace', refer)):
             fd = os.open(path, os.O_PATH | os.O_DIRECTORY)
             try:
-                rule = struct.pack('=Qi', make_sock, fd)
+                rule = struct.pack('=Qi', allowed, fd)
                 syscall_ok(libc.syscall(445, ruleset, 1, rule, 0))
             finally:
                 os.close(fd)
@@ -64,6 +70,13 @@ async def copy_stream(reader, writer):
         writer.close()
 
 
+def package_address(addresses):
+    ips = [ipaddress.IPv4Address(address) for address in addresses]
+    if not ips or any(not ip.is_global or ip.is_multicast or ip.is_reserved for ip in ips):
+        raise ValueError('Package service did not resolve to public unicast addresses')
+    return str(ips[0])
+
+
 async def serve(endpoints, *, package):
     active = 0
 
@@ -78,15 +91,12 @@ async def serve(endpoints, *, package):
             if package:
                 rows = await asyncio.get_running_loop().getaddrinfo(
                     destination, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)
-                addresses = [row[4][0] for row in rows]
-                if not addresses or not all(ipaddress.ip_address(ip).is_global for ip in addresses):
-                    return
-                target = (addresses[0], 443)
+                target = (package_address(row[4][0] for row in rows), 443)
             else:
                 target = ('127.0.0.1', destination)
             peer, remote = await asyncio.wait_for(asyncio.open_connection(*target), 10)
             await asyncio.gather(copy_stream(reader, remote), copy_stream(peer, writer))
-        except (OSError, TimeoutError, ConnectionError):
+        except (OSError, ValueError):
             pass
         finally:
             writer.close()
@@ -102,13 +112,15 @@ async def serve(endpoints, *, package):
     await asyncio.gather(*(server.serve_forever() for server in servers))
 
 
-def helper(endpoints, mapping, *, original_net=None):
+def helper(endpoints, mapping, *, original_net=None, tools_lock=None):
     """Unprivileged helpers inherit only listeners, never the registry flock or terminal."""
     if os.fork() == 0:
         try:
             if original_net is not None:
                 syscall_ok(ctypes.CDLL(None, use_errno=True).setns(original_net, NET))
             keep = {sock.fileno() for sock, _, _ in endpoints}
+            if tools_lock is not None:
+                keep.add(tools_lock)
             null = os.open('/dev/null', os.O_RDWR)
             for fd in range(3):
                 os.dup2(null, fd)
@@ -139,7 +151,7 @@ def listener(ip, port):
     return sock
 
 
-def prepare_network(mapping, slug):
+def prepare_network(mapping, slug, tools_lock):
     from project_isolation_preflight import SLUG, protected_control, protected_parents
     if not SLUG.fullmatch(slug):
         raise ValueError('Invalid project TLS identity')
@@ -163,7 +175,7 @@ def prepare_network(mapping, slug):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
     helper([(listener('127.0.0.1', 443), 8000, context),
-            (listener('127.0.0.1', 5174), 5173, context)], mapping)
+            (listener('127.0.0.1', 5174), 5173, context)], mapping, tools_lock=tools_lock)
 
 
 def file_data(data, mounts):
@@ -193,12 +205,32 @@ def connect_terminal(fd):
     os.close(fd)
 
 
-def workspace_args(mounts, view, mapping, binding):
+@contextmanager
+def tools_release():
+    from project_isolation_preflight import protected_control, protected_parents
+    base = Path('/opt/devstack-tools')
+    if not base.exists():
+        yield None, None
+        return
+    path = base / '.lock'
+    protected_parents(path)
+    protected_control(path, directory=False)
+    with path.open('rb') as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        release = (base / 'current').resolve(strict=True)
+        if release.parent != base / 'releases' or not re.fullmatch('release-[a-zA-Z0-9]{8}', release.name):
+            raise ValueError('Invalid Tools release')
+        protected_parents(release)
+        protected_control(release, directory=True)
+        # The TLS helper holds the shared publication lock until stop. The
+        # workspace wrappers get a private lock inode and cannot lock the host.
+        yield release, lock.fileno()
+
+
+def workspace_args(mounts, view, mapping, binding, release):
     from project_executor import sandbox_argv
     from project_isolation_preflight import protected_control, protected_parents
     domain, mail = binding['routing']
-    args = sandbox_argv(view, None, None, None, {'profile': 'developer', 'argv': [
-        '/usr/bin/python3', '-I', '-S', WORKER, 'worker']})
     extra = []
     def data(path, content):
         extra.extend(['--ro-bind-data', file_data(content, mounts), path])
@@ -228,17 +260,10 @@ def workspace_args(mounts, view, mapping, binding):
         path = f'/etc/php/8.5/mods-available/{module}.ini'
         if Path(path).is_file():
             extra += ['--ro-bind', path, f'/etc/php/devstack-cli/80-{module}.ini']
-    base = Path('/opt/devstack-tools')
-    if base.exists():
-        protected_parents(base)
-        protected_control(base, directory=True)
-        release = (base / 'current').resolve(strict=True)
-        if release.parent != base / 'releases' or not re.fullmatch('release-[a-zA-Z0-9]{8}', release.name):
-            raise ValueError('Invalid Tools release')
-        protected_parents(release)
-        protected_control(release, directory=True)
+    if release is not None:
+        base = release.parents[1]
+        data(str(base / '.lock'), '')
         extra += ['--ro-bind', str(release), str(release),
-                  '--ro-bind', str(base / '.lock'), str(base / '.lock'),
                   '--symlink', 'releases/' + release.name, str(base / 'current')]
         for name in ('skills', 'bin'):
             extra += ['--symlink', 'current/' + name, str(base / name)]
@@ -250,65 +275,68 @@ def workspace_args(mounts, view, mapping, binding):
             extra += ['--ro-bind', str(path), str(path)]
     extra += ['--setenv', 'DEVSTACK_PROJECT_DOMAIN', domain,
               '--setenv', 'SSL_CERT_FILE', '/etc/ssl/certs/ca-certificates.crt']
-    index = args.index('--remount-ro', args.index('/workspace'))
-    args[index:index] = extra
-    # PATH in the common environment is set after the mounts.
-    args[args.index('PATH') + 1] = '/opt/devstack-tools/bin:/usr/bin:/bin'
-    return args
+    return sandbox_argv(view, None, None, None, {'profile': 'developer',
+                        'argv': ['/usr/bin/python3', '-I', '-S', WORKER, 'worker']}, extra_mounts=extra)
 
 
 def receive(stream, size):
-    data = stream.read(size)
-    if len(data) != size:
-        raise EOFError('Terminal disconnected')
-    return data
+    data = bytearray()
+    while len(data) < size:
+        part = stream.read(size - len(data))
+        if not part:
+            raise EOFError('Terminal disconnected')
+        data.extend(part)
+    return bytes(data)
+
+
+def run_command(channel):
+    private_socket_paths()
+    syscall_ok(ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0))
+    # Read exactly the header. The requested program inherits the same socket
+    # for stdin, so a buffered reader here could swallow immediate shell input.
+    with channel.makefile('rb', buffering=0) as incoming:
+        length = int.from_bytes(receive(incoming, 4), 'big')
+        if not 0 < length <= 65664:
+            raise ValueError('Invalid terminal argument size')
+        request = json.loads(receive(incoming, length))
+    argv = request['argv']
+    if request['tty']:
+        columns, rows = request['tty']
+        line = f'stty rows {int(rows)} cols {int(columns)}; exec ' + shlex.join(argv)
+        argv = ['/usr/bin/script', '--quiet', '--return', '--flush', '--command', line, '/dev/null']
+    ca = Path('/run/programmer/ca.pem')
+    bundle = Path('/tmp/programmer-ca.pem')
+    bundle.write_bytes(Path('/etc/ssl/certs/ca-certificates.crt').read_bytes() + b'\n' + ca.read_bytes())
+    os.environ.update(SSL_CERT_FILE=str(bundle), CURL_CA_BUNDLE=str(bundle),
+                      GIT_SSL_CAINFO=str(bundle), NODE_EXTRA_CA_CERTS=str(ca))
+    if Path('/opt/devstack-tools/bin/playwright').is_file():
+        with open('/run/programmer/ca.pem', 'rb') as pem:
+            subprocess.run(['/usr/bin/python3', '-I', '-S', '/run/programmer/trust.py'],
+                           stdin=pem, stdout=subprocess.DEVNULL, check=True)
+    if Path('/opt/devstack-mailpit/mailpit').is_file():
+        subprocess.Popen(['/opt/devstack-mailpit/mailpit', '--listen', '127.0.0.1:8025',
+                          '--smtp', '127.0.0.1:1025', '--database', '/tmp/mailpit.db',
+                          '--disable-version-check', '--smtp-disable-rdns'],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    print('ready', os.getuid(), os.getgid(), flush=True)
+    # Project output has no descriptor for the controller's proof record.
+    with subprocess.Popen(argv, stdin=channel, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, close_fds=True) as command:
+        while chunk := os.read(command.stdout.fileno(), 32768):
+            channel.sendall(struct.pack('!I', len(chunk)) + chunk)
+        status = command.wait()
+    print('PASS: agent checkout rw', flush=True)
+    return status
 
 
 def worker():
-    private_socket_paths()
-    syscall_ok(ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0))
     with socket.socket(fileno=os.dup(0)) as channel:
-        incoming = channel.makefile('rb', buffering=0)
-        # Read exactly the command, leaving subsequent bytes for its stdin.
-        def exact(size):
-            data = bytearray()
-            while len(data) < size:
-                part = incoming.read(size - len(data))
-                if not part:
-                    raise EOFError('Missing terminal input')
-                data.extend(part)
-            return data
-        length = int.from_bytes(exact(4), 'big')
-        if not 0 < length <= 65664:
-            raise ValueError('Invalid terminal argument size')
-        request = json.loads(exact(length))
-        argv = request['argv']
-        if request['tty']:
-            columns, rows = request['tty']
-            line = f'stty rows {int(rows)} cols {int(columns)}; exec ' + shlex.join(argv)
-            argv = ['/usr/bin/script', '--quiet', '--return', '--flush', '--command', line, '/dev/null']
-        ca = Path('/run/programmer/ca.pem')
-        bundle = Path('/tmp/programmer-ca.pem')
-        bundle.write_bytes(Path('/etc/ssl/certs/ca-certificates.crt').read_bytes() + b'\n' + ca.read_bytes())
-        os.environ.update(SSL_CERT_FILE=str(bundle), CURL_CA_BUNDLE=str(bundle),
-                          GIT_SSL_CAINFO=str(bundle), NODE_EXTRA_CA_CERTS=str(ca))
-        if Path('/opt/devstack-tools/bin/playwright').is_file():
-            with open('/run/programmer/ca.pem', 'rb') as pem:
-                subprocess.run(['/usr/bin/python3', '-I', '-S', '/run/programmer/trust.py'],
-                               stdin=pem, stdout=subprocess.DEVNULL, check=True)
-        if Path('/opt/devstack-mailpit/mailpit').is_file():
-            subprocess.Popen(['/opt/devstack-mailpit/mailpit', '--listen', '127.0.0.1:8025',
-                              '--smtp', '127.0.0.1:1025', '--database', '/tmp/mailpit.db',
-                              '--disable-version-check', '--smtp-disable-rdns'],
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        print('ready', os.getuid(), os.getgid(), flush=True)
-        # Project output has no descriptor for the controller's proof record.
-        with subprocess.Popen(argv, stdin=channel, stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, close_fds=True) as command:
-            while chunk := os.read(command.stdout.fileno(), 32768):
-                channel.sendall(struct.pack('!I', len(chunk)) + chunk)
-            status = command.wait()
-        print('PASS: agent checkout rw', flush=True)
+        try:
+            status = run_command(channel)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            message = f'Programmer workspace: {exc}\n'.encode()[:2048]
+            channel.sendall(struct.pack('!I', len(message)) + message)
+            status = 125
         channel.sendall(struct.pack('!Ii', 0, status))
 
 

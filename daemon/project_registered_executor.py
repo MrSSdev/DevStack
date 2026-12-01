@@ -492,9 +492,11 @@ def launch_checkout(session, work, binding, hold_seconds):
         pinned.fds.append(mapped_view(root, work / 'workspace', mapping, readonly=readonly,
                                       executable=terminal))
         if terminal:
-            from project_workspace import connect_terminal, prepare_network, terminal_descriptor, workspace_args
-            prepare_network(mapping, Path(binding['path']).name)
-            args = workspace_args(pinned, pinned.fds[0], mapping, binding)
+            from project_workspace import (connect_terminal, prepare_network, terminal_descriptor,
+                                           tools_release, workspace_args)
+            with tools_release() as (release, lock):
+                prepare_network(mapping, Path(binding['path']).name, lock)
+                args = workspace_args(pinned, pinned.fds[0], mapping, binding, release)
             terminal_fd = terminal_descriptor(session)
         else:
             args = checkout_probe_argv(pinned, request, profile, readonly, binding, hold_seconds)

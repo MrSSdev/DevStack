@@ -18,8 +18,16 @@ class WorkspaceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'own network namespace'):
                 sandbox_argv(3, None, None, None, {'profile': 'developer', 'argv': ['/bin/sh']})
 
+    def test_package_destination_requires_only_public_unicast_answers(self):
+        # DNS policy only. No network connection is attempted.
+        for answers in ([], ['127.0.0.1'], ['1.1.1.1', '10.0.0.1'], ['169.254.1.1'], ['224.0.0.1']):
+            with self.subTest(answers=answers), self.assertRaises(ValueError):
+                workspace.package_address(answers)
+        self.assertEqual(workspace.package_address(['1.1.1.1']), '1.1.1.1')
+
     def test_stream_relays_binary_output_and_exit_code(self):
         client, worker = socket.socketpair()
+
         def respond():
             with worker, worker.makefile('rb') as stream:
                 length = int.from_bytes(workspace.receive(stream, 4), 'big')

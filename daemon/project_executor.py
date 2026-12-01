@@ -248,7 +248,7 @@ def socket_filter():
         lib.seccomp_release(ctx)
 
 
-def sandbox_argv(view_fd, git_fd, proof_fd, filter_fd, request):
+def sandbox_argv(view_fd, git_fd, proof_fd, filter_fd, request, *, extra_mounts=()):
     developer = request['profile'] == 'developer'
     bind = '--bind-fd' if developer or request['profile'] == 'write-cli' else '--ro-bind-fd'
     args = ['/usr/bin/bwrap', '--unshare-user', '--unshare-pid', '--unshare-net',
@@ -284,7 +284,7 @@ def sandbox_argv(view_fd, git_fd, proof_fd, filter_fd, request):
         args += ['--ro-bind-fd', str(git_fd), '/run/git']
     if proof_fd is not None:
         args += ['--ro-bind-data', str(proof_fd), '/run/devstack-proof.py']
-    args += ['--remount-ro', '/', '--chdir', WORKSPACE]
+    args += [*extra_mounts, '--remount-ro', '/', '--chdir', WORKSPACE]
     if developer:
         args += ['--size', str(128 * 1024 * 1024), '--tmpfs', '/dev/shm']
     else:
@@ -300,7 +300,8 @@ def sandbox_argv(view_fd, git_fd, proof_fd, filter_fd, request):
         'PHP_INI_SCAN_DIR': '/etc/php/devstack-cli',
     }
     if developer:
-        del env['COMPOSER_DISABLE_NETWORK'], env['npm_config_offline']
+        del env['COMPOSER_DISABLE_NETWORK'], env['npm_config_offline'], env['GIT_CONFIG_GLOBAL']
+        env['PATH'] = '/opt/devstack-tools/bin:/usr/bin:/bin'
     if git_fd is not None:
         env.update(GIT_DIR='/run/git', GIT_WORK_TREE=WORKSPACE, GIT_CONFIG_COUNT='2',
                    GIT_CONFIG_KEY_0='safe.directory', GIT_CONFIG_VALUE_0=WORKSPACE,
