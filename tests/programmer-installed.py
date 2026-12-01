@@ -243,6 +243,45 @@ const fs = require('node:fs');
         support['session_cleanup'](active['session_id'])
     print('PASS: stop drained a live terminal writer; revoke terminated an active DevStack Mail wait', flush=True)
 
+    quiet = grant('developer')
+    sid = quiet['session_id']
+    ready = fixture / 'quiet-ready'
+    argv = command(quiet, '/bin/sh', '-c', 'sleep 120 & touch .programmer/quiet-ready; wait')
+    # Record the PID before exec of the real CLI. Its stdin is normally closed.
+    cli_proc = subprocess.Popen(['sudo', '/bin/sh', '-c', 'echo "$$"; exec "$@"', 'owned', *argv[1:]],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+    try:
+        pid = int(cli_proc.stdout.readline())
+        until(lambda: ready.exists() and alive(sid))
+        companion = inspect_browser(sid)
+        subprocess.run(['sudo', 'kill', '-KILL', '--', str(pid)], check=True)
+        cli_proc.wait(timeout=10)
+        # Observe the kernel/manager before issuing any cleanup command.
+        until(lambda: not Path('/sys/fs/cgroup/system.slice', support['executor_unit'](sid)).exists(),
+              timeout=12)
+        verify_browser_stopped(*companion)
+        print('PASS: abrupt terminal CLI loss drained its quiet shell, child and private browser', flush=True)
+    finally:
+        grant_cli('stop', sid, success=None)
+        cli_proc.wait(timeout=10)
+    support['session_cleanup'](sid)
+
+    # Both are ordinary owned sleep fixtures. A retained journal ID has no
+    # terminal socket left; another ID is entirely unknown to the registry.
+    for owned_sid, reason in ((sid, 'cgroup-still-populated'), (secrets.token_hex(16), 'Untracked executor')):
+        unit = 'devstack-browser-' + owned_sid + '.service'
+        subprocess.run(['sudo', 'systemd-run', '--quiet', '--collect', '--unit=' + unit,
+                        '/usr/bin/sleep', '60'], check=True)
+        try:
+            denied = grant_cli('grant', 'none', project_id, 'recovery-fixture', success=False)
+            assert reason in denied, denied
+            assert subprocess.run(['systemctl', 'is-active', '--quiet', unit]).returncode == 0
+            assert neighbor_task.poll() is None and alive(other['session_id'])
+        finally:
+            subprocess.run(['sudo', 'systemctl', 'stop', '--', unit], check=True)
+    print('PASS: recovery detected a populated companion without a terminal socket and preserved unknown and sibling units',
+          flush=True)
+
     receipt = grant('developer')
     result = subprocess.run(command(receipt, '/bin/bash', '.programmer/programmer-workspace.sh',
                                     sibling, private), stdin=subprocess.DEVNULL, timeout=1000)

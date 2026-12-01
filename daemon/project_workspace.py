@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 import re
+import select
 from pathlib import Path
 import shlex
 import socket
@@ -432,8 +433,19 @@ def execute(channel, argv):
     return status
 
 
+def watch_disconnect(channel):
+    # EOF on stdin is a normal half-close. Linux POLLHUP marks a fully
+    # disconnected Unix stream, even when the quiet command writes nothing.
+    # Exiting the worker ends the Bubblewrap PID namespace and its descendants.
+    monitor = select.poll()
+    monitor.register(channel, select.POLLHUP | select.POLLERR)
+    if monitor.poll():
+        os._exit(125)
+
+
 def worker():
     with socket.socket(fileno=os.dup(0)) as channel:
+        threading.Thread(target=watch_disconnect, args=(channel,), daemon=True).start()
         try:
             status = run_command(channel)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:

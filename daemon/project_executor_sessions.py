@@ -82,6 +82,7 @@ MAX_LIVE = 8
 RUNTIME_SECONDS = 35
 MAX_JOURNAL = 128 * 1024
 UNIT_PREFIX = 'devstack-executor-session-'
+BROWSER_PREFIX = 'devstack-browser-'
 FIXTURE = re.compile(r'executor-accept-[a-z0-9][a-z0-9-]{0,23}\Z')
 AGENT = re.compile(r'[a-z0-9][a-z0-9._-]{0,63}\Z')
 STATES = {'reserved', 'authorized', 'starting', 'running', 'stopping', 'finished', 'failed', 'recovery_required'}
@@ -745,10 +746,11 @@ def confirm_cleanup(session):
         raise CleanupPending('unit-still-active')
     if os.path.lexists(RUNTIME / session.runtime_directory):
         raise CleanupPending('runtime-still-present')
-    groups = [CGROUP / session.cgroup.lstrip('/')]
-    if os.path.lexists(session.record / 'terminal.sock'):
-        groups.append(groups[0].parent / ('devstack-browser-' + session.session_id + '.service'))
-    for group in groups:
+    group = CGROUP / session.cgroup.lstrip('/')
+    browser = group.parent / (BROWSER_PREFIX + session.session_id + '.service')
+    # The socket and durable directory can disappear before the kernel has
+    # drained the companion. Only the validated session ID identifies it.
+    for group in (group, browser):
         try:
             events = (group / 'cgroup.events').read_text().splitlines()
         except FileNotFoundError:
@@ -773,7 +775,7 @@ def wait_for_cleanup(session, identity):
     # observations here. Never retry the stop or execute a command again.
     # On natural terminal exit, the dependency stop of its browser may still
     # be running (TimeoutStopSec=3s). Require actual cgroup collection.
-    terminal = os.path.lexists(session.record / 'terminal.sock')
+    terminal = session.request()['profile'] == 'developer'
     deadline = time.monotonic() + (6 if terminal else 2)
     while True:
         try:
@@ -1242,13 +1244,13 @@ def launch(journal, session, nonce):
 
 def resource_units():
     units = run([SYSTEMCTL, 'list-units', '--all', '--no-legend', '--no-pager',
-                 '--plain', '--full', UNIT_PREFIX + '*.service'], timeout=5)
+                 '--plain', '--full', UNIT_PREFIX + '*.service', BROWSER_PREFIX + '*.service'], timeout=5)
     if units.returncode:
         raise SessionError('Cannot inventory executor units')
     names = {line.split()[0] for line in units.stdout.splitlines() if line.strip()}
     for kind, directory in (('runtime', RUNTIME), ('cgroup', CGROUP / 'system.slice')):
         for path in directory.iterdir():
-            if path.name.startswith(UNIT_PREFIX):
+            if path.name.startswith(UNIT_PREFIX) or kind == 'cgroup' and path.name.startswith(BROWSER_PREFIX):
                 names.add(path.name if kind == 'cgroup' else path.name + '.service')
     with Path('/proc/self/mountinfo').open() as stream:
         for line in stream:
@@ -1271,12 +1273,13 @@ def require_tracked_resources(journal, *, project_id=None):
             raise SessionError('Untracked executor permissions require administrator recovery')
     resources = resource_units()
     for unit in resources:
-        match = re.fullmatch(re.escape(UNIT_PREFIX) + r'([0-9a-f]{32})\.service', unit)
+        prefix = BROWSER_PREFIX if unit.startswith(BROWSER_PREFIX) else UNIT_PREFIX
+        match = re.fullmatch(re.escape(prefix) + r'([0-9a-f]{32})\.service', unit)
         sid = match[1] if match else None
         entry = journal.records.get(sid)
         if entry is None and sid and getattr(journal, 'indexed', False) is True:
             entry = journal.archived('sid', sid)
-        if entry is None:
+        if entry is None or prefix == BROWSER_PREFIX and entry['request']['profile'] != 'developer':
             raise SessionError('Untracked executor resources require administrator recovery')
         if (entry['state'] in TERMINAL
                 and (project_id is None or entry['request']['project_id'] == project_id)):
