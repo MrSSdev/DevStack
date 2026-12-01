@@ -226,16 +226,24 @@ assert 'WSL_INTEROP' not in os.environ
         shutil.rmtree(mount / 'Windows')
         if helper_stopped:
             ctl('start', 'devstackd.service')
+            for _ in range(30):
+                try:
+                    rpc('get_preferences')
+                    break
+                except subprocess.CalledProcessError:
+                    time.sleep(0.2)
+            else:
+                raise AssertionError('DevStack RPC did not become ready after restarting the helper.')
     assert not list(Path('/opt/devstack').rglob('__pycache__'))
     print('PASS: widget version transport, result validation, foreign unit collision, timeout and helper stop cleanup.')
 
 
-def rpc(data):
-    wire = json.dumps(data)
+def rpc(operation, data=None):
+    wire = json.dumps(data or {})
     command = [
         '/usr/sbin/runuser', '-u', 'devstackweb', '--', '/usr/bin/php', '-r',
-        'require "/opt/devstack/security.php"; echo json_encode(devstack_rpc("show_windows_notification", json_decode($argv[1], true)));',
-        wire,
+        'require "/opt/devstack/security.php"; echo json_encode(devstack_rpc($argv[1], json_decode($argv[2], true)));',
+        operation, wire,
     ]
     result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=25)
     return json.loads(result.stdout)
@@ -307,12 +315,12 @@ try:
     # Repeated fast exits exercise the race that was missed by the mocked
     # unit test. Check independently that the fixture actually ran.
     for _ in range(3):
-        assert rpc(event) == {'accepted': True}, 'Actual daemon failed to deliver to the developer-UID fixture.'
+        assert rpc('show_windows_notification', event) == {'accepted': True}, 'Actual daemon failed to deliver to the developer-UID fixture.'
         expected.append('info')
-        assert rpc({**event, 'kind': 'error'}) == {'accepted': False}, 'Failed worker reported success.'
+        assert rpc('show_windows_notification', {**event, 'kind': 'error'}) == {'accepted': False}, 'Failed worker reported success.'
         expected.append('error')
         assert observed.read_text().splitlines() == expected, 'Fixture not invoked exactly once per request.'
-    assert rpc({**event, 'kind': 'success'}) == {'accepted': False}, 'Timed-out worker reported success.'
+    assert rpc('show_windows_notification', {**event, 'kind': 'success'}) == {'accepted': False}, 'Timed-out worker reported success.'
     expected.append('success')
     assert observed.read_text().splitlines() == expected, 'Timeout fixture did not run.'
     # PID 1 collects inactive transient units asynchronously.
