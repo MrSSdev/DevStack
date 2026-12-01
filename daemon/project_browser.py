@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import subprocess
+import syslog
 
 from project_isolation_preflight import protected_control, protected_parents
 from project_lifecycle import IO_URING_SYSCALLS, RUNTIME_SECURITY_SETTINGS, SYSTEMD_RUN
@@ -69,8 +70,13 @@ def start_browser(session, work, mapping, domain, release, net):
     args = [SYSTEMD_RUN, '--quiet', '--collect', '--service-type=exec',
             '--unit=devstack-browser-' + session.session_id + '.service',
             *RUNTIME_SECURITY_SETTINGS, *('--property=' + item for item in properties),
-            '--setenv=HOME=/tmp/home', '--setenv=PATH=/usr/bin:/bin',
+            '/usr/bin/env', '-i', 'HOME=/tmp/home', 'PATH=/usr/bin:/bin', 'LANG=C.UTF-8',
             '/usr/bin/node', '/opt/browser.cjs', domain]
-    subprocess.run(args, check=True, timeout=12, close_fds=True,
-                   env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin'})
+    try:
+        subprocess.run(args, check=True, timeout=12, close_fds=True,
+                       env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin'})
+    except (OSError, subprocess.SubprocessError):
+        # The socket stays unavailable. An optional browser installation
+        # cannot take away the project's terminal and private mail.
+        syslog.syslog(syslog.LOG_ERR, 'Programmer browser service could not start: ' + session.session_id)
     return control

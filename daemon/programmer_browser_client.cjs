@@ -5,8 +5,19 @@ const readline = require('node:readline');
 const { once } = require('node:events');
 
 exports.connect = async function connect() {
-  const socket = net.createConnection('/run/programmer/browser/control.sock');
-  await once(socket, 'connect');
+  const deadline = Date.now() + 8000;
+  let socket;
+  for (;;) {
+    socket = net.createConnection('/run/programmer/browser/control.sock');
+    try {
+      await once(socket, 'connect');
+      break;
+    } catch (error) {
+      socket.destroy();
+      if (!['ENOENT', 'ECONNREFUSED'].includes(error.code) || Date.now() >= deadline) throw error;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
   const replies = readline.createInterface({ input: socket })[Symbol.asyncIterator]();
   return {
     async run(op, args = {}) {

@@ -9,6 +9,7 @@ import secrets
 import shutil
 import shlex
 import smtplib
+import socket
 import sqlite3
 import ssl
 import subprocess
@@ -158,6 +159,20 @@ kill -0 "$waiting"
 echo waiting > "$1"
 wait "$waiting"
 '''
+        browser_marker = project / '.programmer' / ('browser-' + action)
+        browser_owner = """
+const fs = require('node:fs');
+const { connect } = require('/run/programmer/browser.cjs');
+(async () => {
+  const browser = await connect();
+  const info = await browser.run('state');
+  if (!info.sandbox) throw Error('Browser sandbox was not active');
+  fs.writeFileSync(process.argv[1], 'live browser');
+  setInterval(() => {}, 10000);
+})().catch(err => { fs.writeFileSync(process.argv[1], 'browser failed: ' + err.message); process.exitCode = 1; });
+"""
+        workload = 'node -e ' + shlex.quote(browser_owner) + ' ' + shlex.quote(
+            '/workspace/.programmer/' + browser_marker.name) + ' &\n' + workload
         args = command(active, '/bin/sh', '-c', workload,
                        'check', '/workspace/.programmer/' + action)
         task = subprocess.Popen(args, stdin=subprocess.DEVNULL)
@@ -165,13 +180,44 @@ wait "$waiting"
             def started():
                 if task.poll() is not None:
                     raise AssertionError(f'{action} workload exited before readiness: {task.returncode}')
-                return log.exists() and alive(active['session_id'])
+                return log.exists() and browser_marker.exists() and alive(active['session_id'])
             until(started, timeout=90)
+            assert browser_marker.read_text() == 'live browser', browser_marker.read_text()
+            sid = active['session_id']
+            unit = 'devstack-browser-' + sid + '.service'
+            pid = subprocess.check_output(['systemctl', 'show', '-P', 'MainPID', unit], text=True).strip()
+            assert pid.isdecimal() and int(pid) > 1
+            def proc_data(relative):
+                return subprocess.check_output(['sudo', 'cat', f'/proc/{pid}/{relative}'], text=True)
+            assert {line.split(':')[0].strip() for line in proc_data('net/dev').splitlines()[2:]} == {'lo'}
+            listeners = {line.split()[1] for line in proc_data('net/tcp').splitlines()[1:]
+                         if line.split()[3] == '0A'}
+            assert listeners == {'0100007F:01BB', '0100007F:1436'}, listeners
+            assert int(next(line.split()[1] for line in proc_data('status').splitlines()
+                            if line.startswith('CapEff:')), 16) == 0
+            for hidden in (sibling, private, Path('/run/devstack/control.sock'), Path('/workspace')):
+                assert subprocess.run(['sudo', 'test', '!', '-e', f'/proc/{pid}/root{hidden}']).returncode == 0
+            endpoint = Path('/run', support['executor_unit'](sid).removesuffix('.service'),
+                            'browser-control', 'control.sock')
+            with socket.socket(socket.AF_UNIX) as foreign:
+                try:
+                    foreign.connect(str(endpoint))
+                except PermissionError:
+                    pass
+                else:
+                    raise AssertionError('An unrelated developer identity reached the browser transport')
             if action == 'stop':
                 assert grant_cli('stop', active['session_id'])['reason'] == 'stopped'
             else:
                 assert grant_cli('grant', 'none', project_id, agent)['state'] == 'revoked'
             assert task.wait(timeout=15) != 0
+            assert subprocess.run(['systemctl', 'is-active', '--quiet', unit]).returncode
+            assert not Path('/proc', pid).exists() and not endpoint.parent.exists()
+            try:
+                assert not Path('/sys/fs/cgroup/system.slice', unit, 'cgroup.procs').read_text().strip()
+            except FileNotFoundError:
+                pass
+            print('PASS: ' + action + ' synchronously removed active sandboxed browser and session socket', flush=True)
         finally:
             if task.poll() is None:
                 grant_cli('stop', active['session_id'])

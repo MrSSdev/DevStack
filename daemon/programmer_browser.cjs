@@ -46,10 +46,6 @@ async function projectPage(browser) {
     return (url.origin === origin || url.origin === vite) && !url.username && !url.password
       ? route.continue() : route.abort('blockedbyclient');
   });
-  await context.routeWebSocket('**/*', route => {
-    if (new URL(route.url()).origin === vite.replace('https:', 'wss:')) route.connectToServer();
-    else route.close();
-  });
   const page = await context.newPage();
   page.setDefaultTimeout(8000);
   const state = { page, context, posts: [], updates: 0, tls: null };
@@ -71,6 +67,9 @@ async function projectPage(browser) {
 
 async function action(tab, req, browser) {
   const page = tab.page;
+  if (page.url() !== 'about:blank' && new URL(page.url()).origin !== origin) {
+    throw Error('Page outside grant');
+  }
   switch (req.op) {
     case 'open': {
       const url = new URL(string(req.path), origin);
