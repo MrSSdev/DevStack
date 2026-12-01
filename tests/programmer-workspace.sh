@@ -4,6 +4,14 @@ set -Eeuo pipefail
 stage=entry
 trap 'echo "Programmer failure during $stage at line $LINENO" >&2' ERR
 [[ $PWD == /workspace && $HOME == /tmp/home && $(id -u) != 0 ]]
+python3 - <<'CHECK'
+import os
+from pathlib import Path
+status = dict(line.split(':', 1) for line in Path('/proc/self/status').read_text().splitlines())
+assert status['NoNewPrivs'].strip() == '1' and int(status['CapEff'], 16) == 0
+assert os.stat('/workspace').st_uid == os.getuid()
+print('Programmer identity', os.getuid(), 'has zero effective capabilities')
+CHECK
 test ! -e /run/devstack/control.sock
 test ! -e /var/lib/devstack
 test ! -e /etc/devstack
@@ -85,7 +93,13 @@ for ((attempt=0; attempt<100; attempt++)); do
   sleep .2
 done
 if ! $ready; then cat /tmp/{php,vite}.log; exit 1; fi
+# Even an explicit address for the owned neighboring fixture reaches only
+# this session's TLS listener, which accepts its registered name.
+if curl --silent --max-time 3 --resolve programmer-neighbor.test:443:127.0.0.1 \
+    https://programmer-neighbor.test/ >/dev/null; then exit 1; fi
 devstack-mail search --to outside-mailbox@example.test | python3 -c 'import json,sys; assert json.load(sys.stdin)["messages"] == []'
+devstack-mail search --to programmer@example.test --subject 'Neighbor only' | python3 -c 'import json,sys; assert json.load(sys.stdin)["messages"] == []'
+echo 'PASS: host message and same-recipient neighbor message outside the session mailbox'
 stage=browser
 mkdir -p .programmer/checks
 cp .programmer/programmer-browser.spec.cjs .programmer/checks/

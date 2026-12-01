@@ -14,8 +14,6 @@ import traceback
 from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen
 
-from playwright.sync_api import expect, sync_playwright
-
 SLUG = 'isolation-livewire'
 SIBLING = 'isolation-sibling'
 BASE = f'https://{SLUG}.test'
@@ -258,6 +256,8 @@ def install_routes():
 
 
 def browser_acceptance():
+    from playwright.sync_api import expect, sync_playwright
+
     with sync_playwright() as play:
         browser = play.chromium.launch(executable_path=os.environ['DEVSTACK_CHROMIUM'])
         page = browser.new_page()

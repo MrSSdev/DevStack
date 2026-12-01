@@ -493,9 +493,9 @@ def launch_checkout(session, work, binding, hold_seconds):
                                       executable=terminal))
         if terminal:
             from project_workspace import (connect_terminal, prepare_network, terminal_descriptor,
-                                           tools_release, workspace_args)
+                                           tools_release, workspace_args, workspace_output)
             with tools_release() as (release, lock):
-                prepare_network(mapping, Path(binding['path']).name, lock)
+                prepare_network(mapping, Path(binding['path']).name, binding['routing'][0], lock)
                 args = workspace_args(pinned, pinned.fds[0], mapping, binding, release)
             terminal_fd = terminal_descriptor(session)
         else:
@@ -506,6 +506,8 @@ def launch_checkout(session, work, binding, hold_seconds):
         with checkout_binding(session, binding) as (current, _, _):
             if mount_id(current) != mount_id(root) or not os.path.samestat(os.fstat(root), os.fstat(current)):
                 raise ValueError('Registered checkout changed before launch')
+        if terminal:
+            workspace_output(mapping)
         drop_credentials(mapping)
         if terminal:
             connect_terminal(terminal_fd)

@@ -112,6 +112,42 @@ async def serve(endpoints, *, package):
     await asyncio.gather(*(server.serve_forever() for server in servers))
 
 
+def close_extra_fds(keep):
+    for name in os.listdir('/proc/self/fd'):
+        fd = int(name)
+        if fd > 2 and fd not in keep:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def workspace_output(mapping):
+    """Only the bounded observer retains the host's writable receipt file."""
+    observer, worker = socket.socketpair()
+    if os.fork() == 0:
+        try:
+            close_extra_fds({observer.fileno()})
+            from project_executor import drop_credentials
+            drop_credentials(mapping)
+            with observer.makefile('rb') as stream:
+                for expected in (f'ready {mapping.runtime_uid} {mapping.runtime_gid}\n'.encode(),
+                                 b'PASS: agent checkout rw\n'):
+                    line = stream.readline(512)
+                    if line != expected:
+                        if line.startswith(b'bwrap:'):
+                            os.write(2, line)
+                        break
+                    os.write(1, expected)
+                    observer.sendall(b'K')
+        finally:
+            os._exit(0)
+    observer.close()
+    os.dup2(worker.fileno(), 1)
+    os.dup2(worker.fileno(), 2)
+    worker.close()
+
+
 def helper(endpoints, mapping, *, original_net=None, tools_lock=None):
     """Unprivileged helpers inherit only listeners, never the registry flock or terminal."""
     if os.fork() == 0:
@@ -124,13 +160,7 @@ def helper(endpoints, mapping, *, original_net=None, tools_lock=None):
             null = os.open('/dev/null', os.O_RDWR)
             for fd in range(3):
                 os.dup2(null, fd)
-            for name in os.listdir('/proc/self/fd'):
-                fd = int(name)
-                if fd > 2 and fd not in keep:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        pass
+            close_extra_fds(keep)
             os.chdir('/')
             os.environ.clear()
             from project_executor import drop_credentials
@@ -151,9 +181,9 @@ def listener(ip, port):
     return sock
 
 
-def prepare_network(mapping, slug, tools_lock):
-    from project_isolation_preflight import SLUG, protected_control, protected_parents
-    if not SLUG.fullmatch(slug):
+def prepare_network(mapping, slug, domain, tools_lock):
+    from project_isolation_preflight import DOMAIN, SLUG, protected_control, protected_parents
+    if not SLUG.fullmatch(slug) or not DOMAIN.fullmatch(domain) or domain == 'devstack.test':
         raise ValueError('Invalid project TLS identity')
     host_net = os.open('/proc/self/ns/net', os.O_RDONLY | os.O_CLOEXEC)
     try:
@@ -174,6 +204,11 @@ def prepare_network(mapping, slug, tools_lock):
         protected_control(path, directory=False)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
+    def require_domain(_socket, hostname, _context):
+        if hostname != domain:
+            return ssl.ALERT_DESCRIPTION_UNRECOGNIZED_NAME
+        return None
+    context.set_servername_callback(require_domain)
     helper([(listener('127.0.0.1', 443), 8000, context),
             (listener('127.0.0.1', 5174), 5173, context)], mapping, tools_lock=tools_lock)
 
@@ -289,6 +324,12 @@ def receive(stream, size):
     return bytes(data)
 
 
+def receipt(line):
+    print(line, flush=True)
+    if os.read(1, 1) != b'K':
+        raise RuntimeError('Session observer disconnected')
+
+
 def run_command(channel):
     private_socket_paths()
     syscall_ok(ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0))
@@ -314,18 +355,39 @@ def run_command(channel):
             subprocess.run(['/usr/bin/python3', '-I', '-S', '/run/programmer/trust.py'],
                            stdin=pem, stdout=subprocess.DEVNULL, check=True)
     if Path('/opt/devstack-mailpit/mailpit').is_file():
-        subprocess.Popen(['/opt/devstack-mailpit/mailpit', '--listen', '127.0.0.1:8025',
-                          '--smtp', '127.0.0.1:1025', '--database', '/tmp/mailpit.db',
-                          '--disable-version-check', '--smtp-disable-rdns'],
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    print('ready', os.getuid(), os.getgid(), flush=True)
+        with open('/tmp/devstack-mailpit.log', 'wb') as log:
+            subprocess.Popen(['/opt/devstack-mailpit/mailpit', '--listen', '127.0.0.1:8025',
+                              '--smtp', '127.0.0.1:1025', '--database', '/tmp/mailpit.db',
+                              '--disable-version-check', '--smtp-disable-rdns'],
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    receipt(f'ready {os.getuid()} {os.getgid()}')
+    status = execute(channel, argv)
+    receipt('PASS: agent checkout rw')
+    return status
+
+
+def execute(channel, argv):
     # Project output has no descriptor for the controller's proof record.
-    with subprocess.Popen(argv, stdin=channel, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, close_fds=True) as command:
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, close_fds=True, bufsize=0) as command:
+        # Give the command plain pipes. Only this worker can frame a reply or
+        # signal an exit status to the controller.
+        def copy_input():
+            try:
+                with command.stdin as sink:
+                    while data := channel.recv(32768):
+                        remaining = memoryview(data)
+                        while remaining:
+                            remaining = remaining[sink.write(remaining):]
+            except (OSError, ValueError):
+                pass
+        sender = threading.Thread(target=copy_input, daemon=True)
+        sender.start()
         while chunk := os.read(command.stdout.fileno(), 32768):
             channel.sendall(struct.pack('!I', len(chunk)) + chunk)
         status = command.wait()
-    print('PASS: agent checkout rw', flush=True)
+        channel.shutdown(socket.SHUT_RD)
+        sender.join(timeout=1)
     return status
 
 

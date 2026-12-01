@@ -25,6 +25,18 @@ class WorkspaceTests(unittest.TestCase):
                 workspace.package_address(answers)
         self.assertEqual(workspace.package_address(['1.1.1.1']), '1.1.1.1')
 
+    def test_command_gets_pipes_and_cannot_write_the_terminal_protocol(self):
+        script = ("import os,stat,sys; "
+                  "assert all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in range(3)); "
+                  "sys.stdout.buffer.write(sys.stdin.buffer.read()); sys.exit(23)")
+        client, worker = socket.socketpair()
+        with client, worker, client.makefile('rb') as stream:
+            client.sendall(b'shell input')
+            client.shutdown(socket.SHUT_WR)
+            self.assertEqual(workspace.execute(worker, [sys.executable, '-I', '-c', script]), 23)
+            length = int.from_bytes(workspace.receive(stream, 4), 'big')
+            self.assertEqual(workspace.receive(stream, length), b'shell input')
+
     def test_stream_relays_binary_output_and_exit_code(self):
         client, worker = socket.socketpair()
 

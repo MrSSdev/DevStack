@@ -24,6 +24,23 @@ MAX_RAW_BYTES = 11 * 1024 * 1024  # 10 MiB SMTP limit plus headers added by Mail
 REQUEST_TIMEOUT = 3.0
 
 
+def _version_owner(fd: int, uid: int) -> bool:
+    if uid == 0:
+        return True
+    # The Programmer launcher verifies the root-owned binary and VERSION
+    # before binding each read-only. Root is unmapped in its one-ID userns.
+    # An ordinary host invocation still requires uid 0.
+    if not os.fstatvfs(fd).f_flag & os.ST_RDONLY:
+        return False
+    try:
+        overflow = int(Path('/proc/sys/kernel/overflowuid').read_text())
+        mappings = Path('/proc/self/uid_map').read_text().splitlines()
+        return uid == overflow and len(mappings) == 1 and list(map(int, mappings[0].split())) == [
+            os.geteuid(), os.geteuid(), 1]
+    except (OSError, ValueError):
+        return False
+
+
 def _check_installation() -> None:
     try:
         fd = os.open(VERSION_FILE, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
@@ -33,7 +50,7 @@ def _check_installation() -> None:
         raise MailError('unsupported_service') from None
     with os.fdopen(fd, 'rb') as stream:
         info = os.fstat(stream.fileno())
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022
+        if (not stat.S_ISREG(info.st_mode) or not _version_owner(fd, info.st_uid) or info.st_mode & 0o022
                 or stream.read(32) != SUPPORTED):
             raise MailError('unsupported_service')
 

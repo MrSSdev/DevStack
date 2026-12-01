@@ -4,7 +4,7 @@
 # or fallback to an unsigned archive.
 set -Eeuo pipefail
 umask 022
-if (( EUID == 0 )) || [[ $# != 0 && ${1:-} != --programmer ]] ||
+if (( EUID == 0 || $# > 1 )) || [[ $# == 1 && $1 != --programmer ]] ||
    [[ "${GITHUB_ACTIONS:-}" != true || "${RUNNER_ENVIRONMENT:-}" != github-hosted ]]; then
     echo 'Only for an ordinary user on a disposable GitHub-hosted CI runner.' >&2
     exit 2

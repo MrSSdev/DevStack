@@ -28,8 +28,8 @@ def command(receipt, *argv):
             *(receipt[k] for k in slots), '--', *map(str, argv)]
 
 
-def grant(profile):
-    receipt = grant_cli('grant', profile, project_id, secrets.token_hex(16), agent)
+def grant(profile, registration=None):
+    receipt = grant_cli('grant', profile, registration or project_id, secrets.token_hex(16), agent)
     assert receipt['state'] == 'authorized', receipt
     return receipt
 
@@ -43,7 +43,11 @@ def alive(sid):
 
 assert os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted' and os.getuid() != 0
 assert not project.exists() and not (projects / neighbor).exists()
-support['create'](neighbor)
+support['create'](neighbor, laravel=True, starter_kit='none', local_mail=True)
+neighbor_id = support['wait_installer'](neighbor)
+assert support['pilot']('activate', neighbor)['project_id'] == neighbor_id
+other = None
+neighbor_task = None
 private = Path.home() / '.programmer-synthetic-credential'
 sibling = projects / neighbor / '.programmer-synthetic-neighbor'
 for marker in (private, sibling):
@@ -70,6 +74,36 @@ try:
         shutil.copyfile(path, fixture / path.name)
     shutil.copyfile(sys.argv[1], fixture / 'starter.bundle')
 
+    other = grant('developer', neighbor_id)
+    keep_mail = """
+import pathlib, smtplib, subprocess, time
+from email.message import EmailMessage
+for _ in range(60):
+    status = subprocess.run(['devstack-mail', 'status'], capture_output=True, text=True)
+    if status.returncode == 0:
+        break
+    time.sleep(.1)
+else:
+    print(pathlib.Path('/proc/self/uid_map').read_text(), pathlib.Path('/opt/devstack-mailpit/VERSION').stat().st_uid)
+    print(pathlib.Path('/tmp/devstack-mailpit.log').read_text()[-1200:])
+    raise AssertionError(status.stdout)
+msg = EmailMessage()
+msg['From'], msg['To'], msg['Subject'] = 'sibling@example.test', 'programmer@example.test', 'Neighbor only'
+msg.set_content('Same recipient, independent session mailbox.')
+with smtplib.SMTP('127.0.0.1', 1025, timeout=5) as smtp:
+    smtp.send_message(msg)
+subprocess.run(['devstack-mail', 'wait', '--to', msg['To'], '--subject', msg['Subject']],
+               check=True, stdout=subprocess.DEVNULL)
+pathlib.Path('.mail-ready').touch()
+time.sleep(1200)
+"""
+    neighbor_task = subprocess.Popen(command(other, '/usr/bin/python3', '-I', '-c', keep_mail),
+                                     stdin=subprocess.DEVNULL)
+    def neighbor_ready():
+        if neighbor_task.poll() is not None:
+            raise AssertionError('Neighbor mailbox terminal exited before readiness')
+        return (sibling.parent / '.mail-ready').exists() and alive(other['session_id'])
+    until(neighbor_ready, timeout=90)
     ro = grant('read-only')
     denied = subprocess.run(command(ro, '/bin/true'), capture_output=True, text=True, timeout=15)
     assert denied.returncode and 'requires a developer grant' in denied.stderr, denied
@@ -91,7 +125,13 @@ try:
         if action == 'revoke':
             workload = '''
 set -eu
-until devstack-mail status >/dev/null; do sleep .1; done
+ready=0
+for _ in $(seq 1 50); do
+    if devstack-mail status >/tmp/mail-status; then ready=1; break; fi
+    sleep .1
+done
+cat /tmp/mail-status
+test "$ready" = 1
 devstack-mail wait --to never-arrives@example.test --timeout 120 >/tmp/owned-mail-wait &
 waiting=$!
 while kill -0 "$waiting"; do
@@ -104,13 +144,22 @@ wait "$waiting"
 '''
         args = command(active, '/bin/sh', '-c', workload,
                        'check', '/workspace/.programmer/' + action)
-        with subprocess.Popen(args, stdin=subprocess.DEVNULL) as task:
-            until(lambda: log.exists() and alive(active['session_id']), timeout=90)
+        task = subprocess.Popen(args, stdin=subprocess.DEVNULL)
+        try:
+            def started():
+                if task.poll() is not None:
+                    raise AssertionError(f'{action} workload exited before readiness: {task.returncode}')
+                return log.exists() and alive(active['session_id'])
+            until(started, timeout=90)
             if action == 'stop':
                 assert grant_cli('stop', active['session_id'])['reason'] == 'stopped'
             else:
                 assert grant_cli('grant', 'none', project_id, agent)['state'] == 'revoked'
             assert task.wait(timeout=15) != 0
+        finally:
+            if task.poll() is None:
+                grant_cli('stop', active['session_id'])
+                task.wait(timeout=15)
         size = log.stat().st_size
         time.sleep(.4)
         assert log.stat().st_size == size
@@ -128,6 +177,11 @@ wait "$waiting"
                           ('programmer@example.test',)).fetchone() == ('Programmer Saved',)
     assert all(p.read_text() == 'owned test marker\n' for p in (private, sibling))
     assert 'programmer@example.test' not in json.dumps(support['mailpit']()).lower()
+    assert neighbor_task.poll() is None and alive(other['session_id'])
     print('PASS: persisted SQLite profile, private Mailpit and intact neighboring fixtures', flush=True)
 finally:
+    if other is not None:
+        grant_cli('stop', other['session_id'])
+    if neighbor_task is not None:
+        neighbor_task.wait(timeout=15)
     private.unlink()

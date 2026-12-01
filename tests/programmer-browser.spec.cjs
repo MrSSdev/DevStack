@@ -21,6 +21,8 @@ test('registered profile, CSS hot update and password-reset delivery', async ({ 
   await page.goto('chrome://sandbox');
   await expect(page.locator('body')).toContainText(/Seccomp-BPF sandbox\s+Yes/i);
   console.log('Chromium reports active Seccomp-BPF sandbox, private profile and debugging pipe');
+  page.on('requestfailed', req =>
+    console.log('Browser request failed', new URL(req.url()).pathname, req.failure()?.errorText));
   const response = await page.goto('/register');
   expect(response.ok()).toBeTruthy();
   expect((await response.securityDetails()).protocol).toMatch(/^TLS/);
