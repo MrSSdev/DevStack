@@ -181,7 +181,7 @@ def listener(ip, port):
     return sock
 
 
-def prepare_network(mapping, slug, domain, tools_lock):
+def prepare_network(mapping, slug, domain, tools_lock, *, browser=False):
     from project_isolation_preflight import DOMAIN, SLUG, protected_control, protected_parents
     if not SLUG.fullmatch(slug) or not DOMAIN.fullmatch(domain) or domain == 'devstack.test':
         raise ValueError('Invalid project TLS identity')
@@ -209,8 +209,26 @@ def prepare_network(mapping, slug, domain, tools_lock):
             return ssl.ALERT_DESCRIPTION_UNRECOGNIZED_NAME
         return None
     context.set_servername_callback(require_domain)
-    helper([(listener('127.0.0.1', 443), 8000, context),
-            (listener('127.0.0.1', 5174), 5173, context)], mapping, tools_lock=tools_lock)
+    def routes():
+        return [(listener('127.0.0.1', 443), 8000, context),
+                (listener('127.0.0.1', 5174), 5173, context)]
+    endpoints = routes()
+    browser_net = None
+    if browser:
+        # The browser gets no package relay, mailbox, terminal or default route.
+        # Both sets of TLS listeners terminate in the same project-only helper.
+        project_net = os.open('/proc/self/ns/net', os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            syscall_ok(ctypes.CDLL(None, use_errno=True).unshare(NET))
+            subprocess.run(['/usr/sbin/ip', 'link', 'set', 'lo', 'up'], check=True,
+                           env={'PATH': '/usr/bin:/bin'}, close_fds=True)
+            endpoints.extend(routes())
+            browser_net = os.open('/proc/self/ns/net', os.O_RDONLY | os.O_CLOEXEC)
+        finally:
+            syscall_ok(ctypes.CDLL(None, use_errno=True).setns(project_net, NET))
+            os.close(project_net)
+    helper(endpoints, mapping, tools_lock=tools_lock)
+    return browser_net
 
 
 def file_data(data, mounts):
@@ -262,7 +280,7 @@ def tools_release():
         yield release, lock.fileno()
 
 
-def workspace_args(mounts, view, mapping, binding, release):
+def workspace_args(mounts, view, mapping, binding, release, browser_dir=None):
     from project_executor import sandbox_argv, socket_filter
     from project_isolation_preflight import protected_control, protected_parents
     domain, mail = binding['routing']
@@ -302,6 +320,10 @@ def workspace_args(mounts, view, mapping, binding, release):
                   '--symlink', 'releases/' + release.name, str(base / 'current')]
         for name in ('skills', 'bin'):
             extra += ['--symlink', 'current/' + name, str(base / name)]
+    if browser_dir is not None:
+        extra += ['--ro-bind', str(browser_dir), '/run/programmer/browser',
+                  '--ro-bind', str(Path(__file__).with_name('programmer_browser_client.cjs')),
+                  '/run/programmer/browser.cjs']
     if mail and Path('/opt/devstack-mailpit/mailpit').is_file():
         for name in ('mailpit', 'VERSION'):
             path = Path('/opt/devstack-mailpit') / name

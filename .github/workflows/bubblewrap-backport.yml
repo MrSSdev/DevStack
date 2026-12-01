@@ -19,6 +19,8 @@ on:
       - 'daemon/project_pilot.py'
       - 'daemon/project_executor.py'
       - 'daemon/project_workspace.py'
+      - 'daemon/project_browser.py'
+      - 'daemon/programmer_browser*.cjs'
       - 'tests/programmer-*'
       - 'extensions/devstack-tools/mail/mailpit.py'
       - 'daemon/project_registered_executor.py'
@@ -78,6 +80,8 @@ on:
       - 'daemon/project_pilot.py'
       - 'daemon/project_executor.py'
       - 'daemon/project_workspace.py'
+      - 'daemon/project_browser.py'
+      - 'daemon/programmer_browser*.cjs'
       - 'tests/programmer-*'
       - 'extensions/devstack-tools/mail/mailpit.py'
       - 'daemon/project_registered_executor.py'
@@ -208,5 +212,5 @@ jobs:
         if: failure()
         run: |
           systemctl --failed --no-pager
-          sudo journalctl -u devstackd.service -u 'devstack-executor-session-*' --no-pager -n 80
+          sudo journalctl -u devstackd.service -u 'devstack-executor-session-*' -u 'devstack-browser-*' --no-pager -n 100
           sudo journalctl -k -b --grep='apparmor="DENIED".*(chrome|userns)' --no-pager -n 25 || true

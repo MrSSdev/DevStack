@@ -265,9 +265,6 @@ def sandbox_argv(view_fd, git_fd, proof_fd, filter_fd, request, *, extra_mounts=
         if os.path.samestat(os.stat('/proc/self/ns/net'), os.stat('/proc/1/ns/net')):
             raise ValueError('Programmer requires its own network namespace')
         args.remove('--unshare-net')
-        # Chromium creates its own nested user namespace after the outer
-        # workspace has dropped all capabilities.
-        args.remove('--disable-userns')
     for path in ('/usr/bin', '/usr/lib', '/usr/share/git-core', '/usr/share/nodejs',
                  '/usr/share/php', '/usr/share/zoneinfo'):
         args += ['--ro-bind', path, path]

@@ -494,9 +494,18 @@ def launch_checkout(session, work, binding, hold_seconds):
         if terminal:
             from project_workspace import (connect_terminal, prepare_network, terminal_descriptor,
                                            tools_release, workspace_args, workspace_output)
+            from project_browser import available, start_browser
             with tools_release() as (release, lock):
-                prepare_network(mapping, Path(binding['path']).name, binding['routing'][0], lock)
-                args = workspace_args(pinned, pinned.fds[0], mapping, binding, release)
+                domain = binding['routing'][0]
+                net = prepare_network(mapping, Path(binding['path']).name, domain, lock,
+                                      browser=release is not None and available())
+                browser_dir = None
+                if net is not None:
+                    try:
+                        browser_dir = start_browser(session, work, mapping, domain, release, net)
+                    finally:
+                        os.close(net)
+                args = workspace_args(pinned, pinned.fds[0], mapping, binding, release, browser_dir)
             terminal_fd = terminal_descriptor(session)
         else:
             args = checkout_probe_argv(pinned, request, profile, readonly, binding, hold_seconds)
