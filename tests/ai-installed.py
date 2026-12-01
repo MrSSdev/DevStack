@@ -191,18 +191,23 @@ def runtime(panel, fixture, project, other):
 
         package = project_path / 'package.json'
         original = package.read_bytes()
+        script = project_path / '.programmer/ai-build-check.cjs'
+        started = project_path / '.programmer/ai-in-build'
+        delayed = project_path / '.programmer/ai-after-build'
         try:
             data = json.loads(original)
-            data['scripts']['prebuild'] = 'node .programmer/ai-build-check.cjs'
+            data['scripts']['build'] = 'node .programmer/ai-build-check.cjs && ' + data['scripts']['build']
             package.write_text(json.dumps(data))
-            script = project_path / '.programmer/ai-build-check.cjs'
-            script.write_text("const fs=require('fs');fs.writeFileSync('.ai-in-build','1');"
-                              "setTimeout(()=>fs.writeFileSync('.ai-after-build','1'),15000)")
+            script.write_text("const fs=require('fs');fs.writeFileSync('.programmer/ai-in-build','1');"
+                              "setTimeout(()=>fs.writeFileSync('.programmer/ai-after-build','1'),15000)")
             for action in ('stop', 'revoke'):
                 row = panel.profile(project, 'developer')
                 panel.chat(row)
-                started = project_path / '.ai-in-build'
-                until(started.exists, timeout=120)
+                def in_build():
+                    work = panel.response(row)
+                    assert work['state'] in ('streaming', 'executing'), (action, work['state'], work['error'])
+                    return started.exists() and work['state'] == 'executing'
+                until(in_build, timeout=90)
                 if action == 'stop':
                     assert panel.stop(row)['state'] == 'finished'
                 else:
@@ -212,10 +217,13 @@ def runtime(panel, fixture, project, other):
                 assert sibling_running()
                 started.unlink()
             time.sleep(15.5)
-            assert not (project_path / '.ai-after-build').exists()
+            assert not delayed.exists()
             print('PASS E2.4a active stop and revoke synchronously removed runtime resources and prevented later writes', flush=True)
         finally:
             package.write_bytes(original)
+            script.unlink(missing_ok=True)
+            started.unlink(missing_ok=True)
+            delayed.unlink(missing_ok=True)
     finally:
         support['session_command']('stop', sibling['session_id'])
         sibling_proc.wait(timeout=15)

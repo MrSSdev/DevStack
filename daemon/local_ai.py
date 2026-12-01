@@ -128,7 +128,10 @@ def invoke_tools(req, batch):
                         timer.cancel()
                         timer.join()
             result = json.loads(output)
-            if not isinstance(result, list) or len(result) != len(batch):
+            if (not isinstance(result, list) or len(result) != len(batch) or
+                    any(not isinstance(item, dict) or set(item) != {'tool', 'result'} or
+                        item['tool'] != name or not isinstance(item['result'], str)
+                        for item, (name, _) in zip(result, batch))):
                 raise ValueError('Invalid managed tool result')
         finally:
             with sessions.administrative_journal(sid=sid, project=project, agent=AGENT) as journal:
