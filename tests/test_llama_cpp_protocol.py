@@ -158,17 +158,40 @@ class StreamTests(unittest.TestCase):
         self.assertEqual(list(decode_chat_stream([wire])),
                          [TextDelta('a\u2028b'), Finish('stop'), StreamComplete('stop')])
 
+    def test_final_sse_event_type_wins_at_dispatch(self):
+        for final_type in (b'event: message\n', b'event:\n'):
+            with self.subTest(final_type=final_type):
+                record = b'event: custom\n' + chat({'content': 'hello'})[:-1]
+                wire = record + final_type + b'\n' + chat({}, 'stop') + DONE
+                self.assertEqual(list(decode_chat_stream([wire])),
+                                 [TextDelta('hello'), Finish('stop'), StreamComplete('stop')])
+
+    def test_sse_discards_and_resets_named_records_without_data(self):
+        wire = b'event: heartbeat\r\n\r\n' + chat({'content': 'hello'})
+        wire += chat({}, 'stop') + b'event: heartbeat\n\n' + DONE
+        self.assertEqual(list(decode_chat_stream(bytes([byte]) for byte in wire)),
+                         [TextDelta('hello'), Finish('stop'), StreamComplete('stop')])
+
+    def test_unsupported_sse_event_with_data_is_rejected_at_dispatch(self):
+        for data in (chat({'content': 'hello'})[:-1], b'data:\n'):
+            with self.subTest(data=data):
+                record = b'event: message\n' + data + b'event: custom\n'
+                with self.assertRaisesRegex(ProtocolError, 'premature EOF in SSE record'):
+                    next(decode_chat_stream([record]))
+                with self.assertRaisesRegex(ProtocolError, 'unexpected SSE event type'):
+                    next(decode_chat_stream([record, b'\n']))
+
     def test_interleaved_tool_deltas_and_utf8_arguments(self):
         wire = (
-            tools(tool(0, call_id='call_a', name='look_up'))
-            + tools(tool(1, call_id='call_b', name='describe', arguments='{"day":'))
+            tools(tool(1, call_id='call_b', name='describe', arguments='{"day":'))
+            + tools(tool(0, call_id='call_a', name='look_up'))
             + tools(tool(0, arguments='{"place":"Łódź'))
             + tools(tool(1, arguments='2}'), tool(0, arguments='"}'))
             + chat({}, 'tool_calls') + DONE
         )
         expected = [
-            ToolCallDelta(0, 'call_a', 'look_up'),
             ToolCallDelta(1, 'call_b', 'describe', '{"day":'),
+            ToolCallDelta(0, 'call_a', 'look_up'),
             ToolCallDelta(0, arguments='{"place":"Łódź'),
             ToolCallDelta(1, arguments='2}'),
             ToolCallDelta(0, arguments='"}'),
@@ -180,6 +203,19 @@ class StreamTests(unittest.TestCase):
         ]
         self.assertEqual(list(decode_chat_stream(wire[i:i + 7] for i in range(0, len(wire), 7))),
                          expected)
+
+    def test_missing_tool_indices_are_rejected_at_completion(self):
+        for indices in ((1,), (0, 2)):
+            for reason in ('tool_calls', 'length'):
+                with self.subTest(indices=indices, reason=reason):
+                    deltas = tools(*(tool(index, call_id=f'call_{index}', name='look_up',
+                                          arguments='{}') for index in indices))
+                    stream = decode_chat_stream([deltas, chat({}, reason), DONE])
+                    for index in indices:
+                        self.assertEqual(next(stream).index, index)
+                    self.assertEqual(next(stream), Finish(reason))
+                    with self.assertRaisesRegex(ProtocolError, 'tool call indices'):
+                        next(stream)
 
     def test_length_finish_never_exposes_assembled_tool_calls(self):
         wire = tools(tool(call_id='call_a', name='look_up', arguments='{"place":'))

@@ -212,20 +212,24 @@ def _sse_lines(chunks: Iterable[bytes]) -> Iterator[tuple[str, int]]:
 def _sse_data(chunks: Iterable[bytes]) -> Iterator[str]:
     data = []
     data_bytes = 0
+    event_type = ''
     for index, (line, line_bytes) in enumerate(_sse_lines(chunks)):
         if index == 0:
             line = line.removeprefix('\ufeff')
         if not line:
             if data:
+                if event_type not in ('', 'message'):
+                    raise ProtocolError('unexpected SSE event type')
                 yield '\n'.join(data)
                 data.clear()
                 data_bytes = 0
+            event_type = ''
             continue
         field_name, _, value = line.partition(':')
         value = value.removeprefix(' ')
-        if field_name == 'event' and value not in ('', 'message'):
-            raise ProtocolError('unexpected SSE event type')
-        if field_name == 'data':
+        if field_name == 'event':
+            event_type = value
+        elif field_name == 'data':
             data_bytes += line_bytes + 1
             if data_bytes > _MAX_SSE_BYTES:
                 raise ProtocolError('SSE record exceeds byte limit')
@@ -299,13 +303,17 @@ class _ToolCalls:
         return ToolCallDelta(index, call_id, name, arguments)
 
     def complete(self, reason: FinishReason) -> tuple[ToolCall, ...]:
+        indices = range(len(self.pending))
+        if any(index not in self.pending for index in indices):
+            raise ProtocolError('tool call indices must be contiguous from zero')
         if reason == 'length':
             return ()
         if (reason == 'tool_calls') != bool(self.pending):
             raise ProtocolError('finish reason conflicts with tool call deltas')
         calls = []
         seen_ids = set()
-        for index, call in sorted(self.pending.items()):
+        for index in indices:
+            call = self.pending[index]
             if call.id is None or call.name is None or call.id in seen_ids:
                 raise ProtocolError('missing or duplicate tool ID or missing tool name')
             arguments = _decode_utf8(call.arguments)
