@@ -118,7 +118,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self._error(400, "invalid_request_error", "Incomplete fixture request body")
                 return None
             request = json.loads(body.decode("utf-8"))
-        except TimeoutError:
+        except socket.timeout:
             self._error(408, "invalid_request_error", "Timed out reading fixture request")
             return None
         except (ValueError, RecursionError):
@@ -156,7 +156,7 @@ class _Handler(BaseHTTPRequestHandler):
         message = {"role": "assistant", "content": "".join(TEXT)}
         finish = "stop"
         if scenario == "tool":
-            message.update(content=None, tool_calls=[TOOL_CALL])
+            message.update(content="", tool_calls=[TOOL_CALL])
             finish = "tool_calls"
         self._reply(200, {
             **_completion("chat.completion", {"message": message, "finish_reason": finish}),

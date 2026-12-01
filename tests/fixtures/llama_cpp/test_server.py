@@ -148,7 +148,7 @@ class FixtureContractTests(unittest.TestCase):
         with serve_fixture() as fixture:
             for scenario, finish_reason, message in (
                 ("text", "stop", {"role": "assistant", "content": "Hello from the fixture."}),
-                ("tool", "tool_calls", {"role": "assistant", "content": None, "tool_calls": [{
+                ("tool", "tool_calls", {"role": "assistant", "content": "", "tool_calls": [{
                     "id": "call_fixture_1", "type": "function",
                     "function": {"name": "fixture_pick_color", "arguments": '{"color":"blue"}'},
                 }]}),
@@ -233,7 +233,7 @@ class FixtureContractTests(unittest.TestCase):
         with serve_fixture(scenario="slow", slow_delay=3) as fixture:
             with chat(fixture.server_address, timeout=0.25) as response:
                 self.assertEqual(event(response)["choices"][0]["delta"]["role"], "assistant")
-                with self.assertRaises(TimeoutError):
+                with self.assertRaises(socket.timeout):
                     event(response)
                 self.assertFalse(fixture.disconnected.is_set())
             self.assertTrue(fixture.disconnected.wait(1))

@@ -37,8 +37,9 @@ Choose a chat scenario with `--scenario` at startup or override it with the
 | `slow` | Assistant role immediately, then a bounded pause before the remaining text stream. Use `--slow-delay SECONDS` (default 0.5, maximum 3) to choose a delay above or below the client read timeout. |
 | `aborted` | Assistant role and one content delta, then a truncated chunked response before the finish, `[DONE]`, and HTTP terminator. |
 
-`text` and `tool` also return JSON completions when streaming is off. Unknown
-routes or a different model ID return 404. Invalid chat JSON and unknown
+`text` and `tool` also return JSON completions when streaming is off. A
+tool-only completion has an empty `message.content` string. Unknown routes or
+a different model ID return 404. Invalid chat JSON and unknown
 scenarios return 400. Chat requests use a Content-Length body of at most 64 KiB.
 The server uses a one-second socket idle timeout for request I/O.
 
@@ -50,8 +51,8 @@ CLI on POSIX. Context exit closes the listener and active connections. The old
 loopback address then serves the connection-refused case.
 
 The response shapes follow the [pinned llama.cpp server README](https://github.com/ggml-org/llama.cpp/blob/8e7862411/tools/server/README.md),
-its [SSE implementation](https://github.com/ggml-org/llama.cpp/blob/8e7862411/tools/server/server-context.cpp#L4939)
-and its [tool delta format](https://github.com/ggml-org/llama.cpp/blob/8e7862411/tools/server/server-chat.cpp#L639).
+its [SSE implementation](https://github.com/ggml-org/llama.cpp/blob/8e7862411/tools/server/server-context.cpp#L5429-L5488)
+and its [tool delta format](https://github.com/ggml-org/llama.cpp/blob/8e7862411/tools/server/server-chat.cpp#L690-L718).
 The scripted transition and failure scenarios are fixture controls. Prompts and
 tool definitions are inert data. The fixture performs no inference, tool
 execution, or outbound requests. The tests establish local HTTP transport
