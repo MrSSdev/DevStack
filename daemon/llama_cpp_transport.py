@@ -2,13 +2,31 @@
 
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
-from http.client import HTTPException, HTTPResponse, IncompleteRead, RemoteDisconnected
+from http.client import HTTPException, HTTPResponse, IncompleteRead, RemoteDisconnected, parse_headers
 from ipaddress import ip_address
 import json
 import socket
 from threading import Lock, Timer
 from time import monotonic
 from typing import Iterator
+
+
+_MAX_INFORMATIONAL = 8
+
+
+class _LocalHTTPResponse(HTTPResponse):
+    def _read_status(self):
+        # begin() normally consumes 100 and discards its headers. Handle all 1xx
+        # here so they share a count and the same buffered reader as the final reply.
+        for received in range(_MAX_INFORMATIONAL + 1):
+            version, status, reason = super()._read_status()
+            if status >= 200:
+                return version, status, reason
+            if received == _MAX_INFORMATIONAL or status == 101 or version != "HTTP/1.1":
+                raise HTTPException("unsupported informational response")
+            headers = parse_headers(self.fp)
+            if headers.defects or "Content-Length" in headers or "Transfer-Encoding" in headers:
+                raise HTTPException("invalid informational headers")
 
 
 class TransportError(Exception):
@@ -170,7 +188,7 @@ class _Call:
                     sock.sendall(("\r\n".join(headers) + "\r\n\r\n").encode("ascii"))
                     if self._body is not None:
                         sock.sendall(self._body)
-                with HTTPResponse(sock, method=self._method) as reply:
+                with _LocalHTTPResponse(sock, method=self._method) as reply:
                     with self._io():
                         reply.begin()
                     self._validate_headers(reply)
@@ -195,9 +213,10 @@ class _Call:
             raise TransportError("invalid_response")
         if transfers and (len(transfers) != 1 or not reply.chunked or lengths):
             raise TransportError("invalid_response")
-        if lengths and (len(lengths) != 1 or not lengths[0].isascii()
-                        or not lengths[0].isdecimal() or reply.length is None):
-            raise TransportError("invalid_response")
+        if lengths:
+            length = lengths[0].strip(" \t")
+            if len(lengths) != 1 or not length.isascii() or not length.isdecimal() or reply.length is None:
+                raise TransportError("invalid_response")
         if reply.length is not None and reply.length > self._transport.max_response_bytes:
             raise TransportError("response_too_large")
 

@@ -271,6 +271,37 @@ class TransportTests(unittest.TestCase):
             self.assert_code("redirect", collect, LocalTransport(*address).chat(CHAT))
             self.assertEqual([p for _, p, _, _ in requests], ["/v1/chat/completions"])
 
+    def test_informational_responses_lead_to_one_final_response(self):
+        hints = b"HTTP/1.1 103 Early Hints\r\nLink: </fixture>\r\n\r\n"
+        proceed = b"HTTP/1.1 100 Continue\r\n\r\n"
+        final = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+        for prefix in (hints, proceed, (hints + proceed) * 4):
+            with self.subTest(prefix=prefix), local_reply(lambda s: s.sendall(prefix + final)) as (address, sent):
+                self.assertEqual(collect(LocalTransport(*address).health()), (200, "application/json", b"{}"))
+                self.assertEqual(len(sent), 1)
+
+    def test_switch_framed_and_excessive_informational_responses_are_errors(self):
+        proceed = b"HTTP/1.1 100 Continue\r\n\r\n"
+        hints = b"HTTP/1.1 103 Early Hints\r\n\r\n"
+        final = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        for prefix in (b"HTTP/1.1 101 Switching Protocols\r\n\r\n",
+                       b"HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\n",
+                       b"HTTP/1.1 103 Early Hints\r\nTransfer-Encoding: chunked\r\n\r\n",
+                       proceed * 9, (proceed + hints) * 4 + hints):
+            with self.subTest(prefix=prefix), local_reply(lambda s: s.sendall(prefix + final)) as (address, _):
+                self.assert_code("invalid_response", collect, LocalTransport(*address).health())
+
+    def test_informational_responses_do_not_restart_the_deadline(self):
+        def delayed_final(sock):
+            for _ in range(4):
+                sock.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+                sleep(0.1)
+            sock.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+
+        with local_reply(delayed_final) as (address, _):
+            client = LocalTransport(*address, io_timeout=1, deadline=0.25)
+            self.assert_code("deadline", collect, client.health())
+
     def test_fixed_chunked_and_eof_framed_limits(self):
         def check(headers_and_body, code=None, expected=b"12345"):
             def reply(sock):
@@ -284,6 +315,11 @@ class TransportTests(unittest.TestCase):
                     self.assertEqual(collect(call)[2], expected)
 
         check(b"Content-Length: 5\r\n\r\n12345")
+        check(b"Content-Length:\t 5 \t\r\n\r\n12345")
+        for length in (b"+5", b"5, 5", b"5\t0", b"5\x0b", b"5\xa0"):
+            with self.subTest(length=length):
+                check(b"Content-Length: " + length + b"\r\n\r\n12345", "invalid_response")
+        check(b"Content-Length: 5\r\nContent-Length: 5 \t\r\n\r\n12345", "invalid_response")
         check(b"Content-Length: 6\r\n\r\n", "response_too_large")
         check(b"Content-Length: 5\r\n\r\n12", "incomplete_response")
         check(b"Transfer-Encoding: chunked\r\n\r\n2\r\n12\r\n3\r\n345\r\n0\r\n\r\n")

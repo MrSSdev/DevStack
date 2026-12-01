@@ -30,7 +30,11 @@ PY
 One reader owns the context and consumes `response.chunks` once. Each successful read
 yields at most 16 KiB of raw entity bytes. A chunk can split or span SSE records and
 UTF-8 characters. HTTP status and media type accompany the stream, including bounded
-4xx/5xx bodies such as loading (503). Redirects are errors. JSON/SSE interpretation,
+4xx/5xx bodies such as loading (503). The client accepts up to eight informational
+responses (including 100 and 103) before the final response, all within the same
+deadline. A protocol switch (101), informational Content-Length or Transfer-Encoding,
+and redirects are errors. A final Content-Length must be one ASCII decimal value
+with optional surrounding spaces or horizontal tabs. JSON/SSE interpretation,
 including finish markers and tool-shaped data, belongs to the decoder.
 
 The defaults are 2 seconds to connect, 5 seconds of idle I/O, 30 seconds total from
