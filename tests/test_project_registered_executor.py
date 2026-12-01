@@ -242,6 +242,10 @@ class SourceTests(unittest.TestCase):
                                                           {**account, 'uid': 2400}))
         with tempfile.NamedTemporaryFile() as other_boot:
             with patch.object(executor, 'BOOT', Path(other_boot.name)):
+                with self.assertRaisesRegex(ValueError, 'boot identity unavailable'):
+                    executor.binding_for(REQUEST, self.registration, [[3, 4]], account)
+                other_boot.write(b'12345678-1234-4234-8234-123456789abc\n')
+                other_boot.flush()
                 self.assertNotEqual(original, executor.binding_for(
                     REQUEST, self.registration, [[3, 4]], account))
 

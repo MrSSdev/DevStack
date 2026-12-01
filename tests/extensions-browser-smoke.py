@@ -191,7 +191,7 @@ def exercise(browser):
     assert detail()['state'] == 'absent', detail()
     page.goto(ORIGIN + EXTENSION)
     expect(page.get_by_text('Rozszerzenie nie jest zainstalowane.')).to_be_visible()
-    expect(menu).to_have_count(0)
+    expect(menu.get_by_role('button', name='Tools', exact=True)).to_have_count(0)
     assert context.request.post(ORIGIN + '/api/extensions/instructions', data={'action': 'sync'}).status == 403
     with browser.new_context() as unauthenticated:
         assert unauthenticated.request.get(ORIGIN + '/api/extensions').status == 401
@@ -449,7 +449,7 @@ def exercise(browser):
             subprocess.run(['sudo', 'tee', str(active_manifest)], input=content, stdout=subprocess.DEVNULL, check=True)
             assert detail()['state'] == expected
             refresh()
-            expect(menu).to_have_count(0)
+            expect(menu.get_by_role('button', name='Tools', exact=True)).to_have_count(0)
             assert (local / MAIL).is_symlink()
     finally:
         subprocess.run(['sudo', 'tee', str(active_manifest)], input=original_manifest, stdout=subprocess.DEVNULL, check=True)
@@ -517,6 +517,7 @@ def exercise(browser):
         assert [json.loads(line) for line in output.read_text().splitlines()].count(payload) == 1
         terminal(closed, 'Synchronizacja instrukcji zakończona', 'success', LOCAL)
     page = context.new_page()
+    menu = page.get_by_role('navigation', name='Rozszerzenia')
     page.on('pageerror', lambda error: errors.append(str(error)))
     show_project(LOCAL)
 
@@ -549,7 +550,8 @@ def exercise(browser):
     expect(page.get_by_role('region', name='DevStack Tools')).to_have_count(0)
     page.goto(ORIGIN + EXTENSION)
     refresh()
-    expect(page.get_by_role('navigation', name='Rozszerzenia')).to_have_count(0)
+    expect(menu.get_by_role('button', name='Tools', exact=True)).to_have_count(0)
+    expect(menu.get_by_role('button', name='AI', exact=True)).to_be_visible()
     expect(page.get_by_text('Rozszerzenie nie jest zainstalowane.')).to_be_visible(timeout=20000)
     wait_for(lambda: not (local / MAIL).is_symlink(), 'uninstall did not detach managed instructions')
     assert personal.read_text() == 'fixture from developer'

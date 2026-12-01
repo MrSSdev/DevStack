@@ -26,7 +26,7 @@ MODULES = (
     'project_pilot.py', 'project_isolation_preflight.py', 'project_runtime_identity.py',
     'project_idmap.py', 'project_mounts.py', 'project_access.py', 'project_data_views.py',
     'project_runtime.py', 'project_http.py', 'project_lifecycle.py', 'devstackd.py',
-    'managed_services.py',
+    'managed_services.py', 'ai_project_tools.py',
 )
 
 
@@ -70,8 +70,8 @@ from project_lifecycle import LIVE, STOPPED, SYSTEMCTL, SYSTEMD_RUN, run
 from project_pilot import registry_lock, require_backend
 from project_registered_executor import (AGENT_PROFILES, CHECKOUT_PROFILES, CHECKOUT_RO, CHECKOUT_RW,
                                          DIRECT_PROFILES, PROFILE,
-                                         RegisteredSession, current_registration, installed_core,
-                                         launch_registered_locked, verified_binding)
+                                         RegisteredSession, current_boot_id, current_registration, installed_core,
+                                         launch_registered_locked, valid_boot_id, verified_binding)
 from project_runtime_identity import (AGENT_END, AGENT_FIRST, HOME, SHELL, SESSION_STATE, account_name,
                                       check_agent_range, comment, exists, provision_registered_session, read_record,
                                       sync_directory, verify_binding)
@@ -201,8 +201,7 @@ def validate_record(session_id, record):
             or not isinstance(binding['invocations'], list) or len(binding['invocations']) != 2
             or not isinstance(binding['source'], list) or len(binding['source']) != count
             or not all(numbers(item, fields) for item in binding['source'])
-            or not isinstance(binding['boot'], str)
-            or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', binding['boot'])):
+            or not valid_boot_id(binding['boot'])):
         raise SessionError('Invalid registered proof binding')
     if agent:
         parts = Path(binding['path']).parts
@@ -873,6 +872,41 @@ def drain_and_confirm(session):
     wait_for_cleanup(session, session.entry['identity'])
 
 
+def wait_response_reader(path):
+    # A pending inference reader pins this exact permit only while it owns
+    # the model socket. Renaming the inode wakes its withdrawal watcher.
+    # Wait for the reader to close before acknowledging cleanup.
+    fd = private_file(path, MAX_JOURNAL)
+    try:
+        deadline = time.monotonic() + 3
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise SessionError('Model response cleanup unconfirmed')
+                time.sleep(.025)
+    finally:
+        os.close(fd)
+
+
+def retained_reader_receipt(permit, entry):
+    sid = entry['request']['session_id']
+    matches = []
+    alternates = (p for p in boot_receipts() if p.name.startswith(sid + '.') and p.suffix == '.withdrawn')
+    for path in (permit, permit.with_suffix('.withdrawn'), *alternates):
+        prior = read_permit(path)
+        if prior is None or prior['request']['session_id'] != sid:
+            continue
+        if any(prior[key] != entry[key] for key in ('request', 'nonce', 'identity', 'binding')):
+            raise SessionError('Inconsistent retained withdrawal receipt')
+        matches.append(path)
+    if len(matches) > 1:
+        raise SessionError('Ambiguous retained withdrawal receipt')
+    return matches[0] if matches else None
+
+
 def drain_boot_receipts(*, project=None, agent=None, sid=None, journal=None):
     """Caller holds the registry or boot lock. Only validated receipts identify a worker."""
     failures = []
@@ -894,6 +928,8 @@ def drain_boot_receipts(*, project=None, agent=None, sid=None, journal=None):
                 # Even if the boot filesystem rejects the rename or fsync, a
                 # readable receipt can still identify a worker to stop.
                 drain_and_confirm(session)
+            if path is not None:
+                wait_response_reader(path)
             if journal is not None:
                 durable = journal.record_for(session.session_id)
                 if (durable is None or durable['state'] not in TERMINAL or durable['request'] != req
@@ -942,19 +978,23 @@ def stop(journal, session, reason='stopped'):
             drain_boot_receipts(sid=sid, journal=journal)
         return result(entry)
     withdrawn = None
+    withdrawal_failed = False
     if agent:
         req = session.request()
+        permit = permit_path(req['project_id'], req['agent_id'])
         try:
-            withdrawn = withdraw(permit_path(req['project_id'], req['agent_id']), entry)
+            withdrawn = withdraw(permit, entry)
         except ERRORS:
             # The durable stopping checkpoint independently bars dispatch when
             # /run is unavailable. Still drain on failure of either store.
-            pass
+            withdrawal_failed = True
     try:
         session.entry = entry = journal.save(sid, {**entry, 'state': 'stopping', 'reason': None})
     except ERRORS:
         # A failed journal checkpoint cannot keep a verified service alive.
         drain_and_confirm(session)
+        if withdrawn is not None:
+            wait_response_reader(withdrawn)
         raise
     uncertain = 'unit-unconfirmed'
     try:
@@ -970,6 +1010,21 @@ def stop(journal, session, reason='stopped'):
             identity = None
         uncertain = 'cleanup-unconfirmed'
         wait_for_cleanup(session, identity)
+        if agent:
+            # A previous attempt may already have moved the permit. Its
+            # reader is still pinned to that inode until cleanup is proved.
+            retained = retained_reader_receipt(permit, entry)
+            if retained is not None:
+                wait_response_reader(retained)
+            elif withdrawal_failed or withdrawn is not None:
+                raise SessionError('Missing withdrawal evidence')
+            elif entry['binding'] is not None:
+                # The durable grant can have admitted readers in any state.
+                # Without its receipt, only a different kernel boot plus
+                # confirmed resource and credential cleanup proves cessation.
+                if (current_boot_id() == entry['binding']['boot'] or
+                        {session.unit, BROWSER_PREFIX + sid + '.service'} & resource_units()):
+                    raise SessionError('Prior reader cleanup unconfirmed')
         uncertain = 'output-unconfirmed'
         if os.path.lexists(session.output):
             private_directory(session.record)
@@ -999,8 +1054,8 @@ def stop(journal, session, reason='stopped'):
     except ERRORS:
         pass
     else:
-        if agent:
-            forget_withdrawal(entry, withdrawn)
+        if agent and retained is not None and retained.suffix == '.withdrawn':
+            forget_withdrawal(entry, retained)
         return result(terminal)
     return result(journal.save(sid, {**entry, 'state': 'recovery_required', 'reason': uncertain}))
 
@@ -1178,7 +1233,7 @@ def enqueue(journal, session, identity, binding):
         return stop(journal, session, 'start-failed')
 
 
-def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listener=None):
+def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listener=None, read_tools=False):
     session = lookup(journal, sid)
     request = session.request()
     if (profile not in AGENT_PROFILES or
@@ -1194,7 +1249,7 @@ def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listene
     except ERRORS:
         return stop(journal, session, 'binding-changed')
     if listener is not None:
-        if profile != 'developer':
+        if profile != ('read-only' if read_tools else 'developer'):
             raise SessionError('Terminal requires a developer grant')
         endpoint = session.record / 'terminal.sock'
         listener.bind(str(endpoint))

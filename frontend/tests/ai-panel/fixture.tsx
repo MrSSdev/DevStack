@@ -17,7 +17,7 @@ const providers: AiPanelProps['providers'] = ready([
   { id: 'remote', name: 'Dostawca zdalny', state: 'offline' },
 ])
 const projects: AiProject[] = [
-  { id: 'alpha', name: 'Katalog usług', access: ready('read-only') },
+  { id: 'alpha', name: 'Katalog usług', access: ready('read-only'), sessionId: 'first-assignment' },
   { id: 'beta', name: 'Dokumentacja', access: ready('none') },
   { id: 'gamma', name: 'Projekt o nieznanym dostępie', access: { state: 'unknown' } },
 ]
@@ -35,6 +35,7 @@ declare global {
     aiPanelFixture: {
       profileRequests: ProfileChangeRequest[]
       stopRequests: string[]
+      replaceGrant: () => void
       settleProfile: (result: 'confirm' | 'error') => void
       settleStop: (result: 'confirm' | 'error') => void
       refreshSession: (id: string, result: 'finished' | 'removed') => void
@@ -63,6 +64,8 @@ function Fixture() {
   window.aiPanelFixture = {
     profileRequests,
     stopRequests,
+    replaceGrant: () => setProjects(items => items.map(item => item.id === 'alpha'
+      ? { ...item, sessionId: 'second-assignment' } : item)),
     settleProfile: (result) => {
       const request = profileRequests.at(-1)
       setProjects(items => items.map(item => {

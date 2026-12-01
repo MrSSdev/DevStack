@@ -11,6 +11,8 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
 import project_executor_sessions as sessions
+import project_registered_executor as registered_executor
+import local_ai
 
 PROJECT, SID, GENERATION, NONCE, INVOCATION = (n * 32 for n in '12345')
 
@@ -160,6 +162,146 @@ class JournalTests(unittest.TestCase):
                 self.fail('Periodic observer entered a busy registry')
         self.assertEqual(path.read_bytes(), original)
         drain.assert_not_called()
+
+    def test_retry_requires_matching_withdrawn_reader_before_terminal_receipt(self):
+        entry = authorized()
+        sibling = authorized(NONCE, project=NONCE, generation=NONCE)
+        self.journal.save(SID, entry)
+        session = sessions.lookup(self.journal, SID)
+        session.record.mkdir()
+        (session.record / 'identity-s.json').touch()
+        sessions.publish_permit(entry)
+        sessions.publish_permit(sibling)
+        permit = sessions.permit_path(PROJECT, 'admin-proof')
+        sibling_path = sessions.permit_path(NONCE, 'admin-proof')
+        retained = permit.with_suffix('.withdrawn')
+        def stop():
+            return sessions.stop(self.journal, sessions.lookup(self.journal, SID))['state']
+        with patch.object(sessions, 'drain_known'), patch.object(sessions, 'wait_for_cleanup'), \
+             patch.object(sessions, 'current_boot_id', return_value=entry['binding']['boot']), \
+             patch.object(sessions.DurableSession, 'identity', return_value=entry['identity']):
+            with patch.object(sessions, 'wait_response_reader', side_effect=sessions.SessionError('reader busy')) as wait:
+                for _ in range(2):
+                    self.assertEqual(stop(), 'recovery_required')
+                    self.assertEqual(sessions.read_permit(retained), entry)
+                self.assertEqual([call.args[0] for call in wait.call_args_list], [retained, retained])
+            original = retained.read_bytes()
+            retained.unlink()
+            self.assertEqual(stop(), 'recovery_required')
+            retained.write_text(json.dumps({**entry, 'nonce': INVOCATION}))
+            self.assertEqual(stop(), 'recovery_required')
+            self.assertTrue(retained.exists())
+            retained.write_bytes(original)
+            alternate = retained.with_name(SID + '.fixture.withdrawn')
+            alternate.write_bytes(original)
+            self.assertEqual(stop(), 'recovery_required')
+            retained.unlink()
+            self.assertEqual(stop(), 'finished')
+            self.assertFalse(alternate.exists())
+        self.assertEqual(sessions.read_permit(sibling_path), sibling)
+
+    def test_bound_grant_requires_reader_evidence_from_first_stop_or_periodic_observation(self):
+        entry = authorized()
+        sibling = authorized(NONCE, project=NONCE, generation=NONCE)
+        self.journal.save(NONCE, sibling)
+        sessions.publish_permit(sibling)
+        sibling_path = sessions.permit_path(NONCE, 'admin-proof')
+        sibling_bytes = sibling_path.read_bytes()
+        self.journal.save(SID, entry)
+        record = sessions.lookup(self.journal, SID).record
+        record.mkdir()
+        (record / 'identity-s.json').touch()
+        with patch.object(sessions, 'drain_known'), patch.object(sessions, 'wait_for_cleanup'), \
+             patch.object(sessions.DurableSession, 'identity', return_value=entry['identity']), \
+             patch.object(sessions, 'current_boot_id', return_value=entry['binding']['boot']):
+            for state in ('authorized', 'starting', 'running', 'stopping', 'recovery_required'):
+                with self.subTest(state=state):
+                    original = {**entry, 'state': state, 'invocation': INVOCATION if state == 'running' else None,
+                                'reason': 'cleanup-unconfirmed' if state == 'recovery_required' else None}
+                    self.journal.save(SID, original)
+                    outcome = sessions.stop(self.journal, sessions.lookup(self.journal, SID))
+                    self.assertEqual((outcome['state'], outcome['reason']), ('recovery_required', 'cleanup-unconfirmed'))
+                    self.assertEqual(self.journal.record_for(SID)['binding'], entry['binding'])
+
+            self.journal.save(SID, entry)
+            with patch.object(sessions, 'Journal', return_value=self.journal), \
+                 self.assertRaisesRegex(sessions.SessionError, 'administrator recovery: ' + SID):
+                sessions.reconcile(project_id=PROJECT)
+            self.assertEqual(self.journal.record_for(SID), {**entry, 'state': 'recovery_required',
+                                                          'reason': 'cleanup-unconfirmed'})
+            self.assertEqual(self.journal.record_for(NONCE), sibling)
+            self.assertEqual(sibling_path.read_bytes(), sibling_bytes)
+
+            reserved_id = 'a' * 32
+            unbound = reservation(session=reserved_id, generation=reserved_id)
+            unbound['request']['profile'] = 'read-only'
+            self.journal.save(reserved_id, unbound)
+            with patch.object(sessions, 'exists', return_value=False):
+                reserved = sessions.lookup(self.journal, reserved_id)
+                self.assertEqual(sessions.stop(self.journal, reserved)['state'], 'finished')
+
+    def test_missing_reader_after_boot_change_requires_proven_absence(self):
+        entry = authorized()
+        self.journal.save(SID, {**entry, 'state': 'recovery_required', 'reason': 'cleanup-unconfirmed'})
+        session = sessions.lookup(self.journal, SID)
+        session.record.mkdir()
+        (session.record / 'identity-s.json').touch()
+        boot = self.base.parent / 'boot-id'
+        def stop():
+            return sessions.stop(self.journal, sessions.lookup(self.journal, SID))['state']
+        with patch.object(registered_executor, 'BOOT', boot), patch.object(sessions, 'drain_known'), \
+             patch.object(sessions, 'wait_for_cleanup') as cleanup, patch.object(sessions, 'resource_units') as units, \
+             patch.object(sessions.DurableSession, 'identity', return_value=entry['identity']):
+            for value in (None, '', 'unknown', '00000000-0000-0000-0000-000000000000', entry['binding']['boot']):
+                if value is not None:
+                    boot.write_text(value)
+                self.assertEqual(stop(), 'recovery_required')
+            units.assert_not_called()
+            boot.write_text('88888888-1111-4111-8111-111111111111')
+            cleanup.side_effect = sessions.CleanupPending('credentials-still-in-use')
+            self.assertEqual(stop(), 'recovery_required')
+            units.assert_not_called()
+            cleanup.side_effect = None
+            units.side_effect = OSError('inventory unavailable')
+            self.assertEqual(stop(), 'recovery_required')
+            units.side_effect = None
+            for remaining in (session.unit, sessions.BROWSER_PREFIX + SID + '.service'):
+                units.return_value = {remaining}
+                self.assertEqual(stop(), 'recovery_required')
+            units.return_value = {sessions.UNIT_PREFIX + NONCE + '.service'}
+            self.assertEqual(stop(), 'finished')
+            self.assertEqual(cleanup.call_args.args[1], entry['identity'])
+
+    def test_response_cancel_storage_failure_leaves_grants_and_sibling_intact(self):
+        entry = authorized(agent=local_ai.AGENT)
+        sibling = authorized(NONCE, project=NONCE, generation=NONCE)
+        sibling['identity'] = [804, 805]
+        sibling['binding']['executor'] = [sessions.account_name('s', NONCE), *sibling['identity']]
+        for record in (entry, sibling):
+            self.journal.save(record['request']['session_id'], record)
+            sessions.publish_permit(record)
+        files = [self.journal.path, *sessions.boot_receipts()]
+        before = [path.read_bytes() for path in files]
+        adapter = local_ai.LocalAI(dict)
+        response = local_ai.Response(Mock(), entry['request'])
+        adapter.responses[SID] = response
+        data = {'project': PROJECT, 'session': SID, 'response': response.id}
+        with patch.object(sessions, 'SESSION_STATE', self.base), \
+             patch.object(sessions, 'drain_boot_receipts', side_effect=AssertionError('unexpected withdrawal')), \
+             patch.object(sessions, 'registry_lock', side_effect=OSError('registry unavailable')) as lock:
+            with self.assertRaises(OSError):
+                adapter.cancel(data)
+            lock.side_effect = lambda: nullcontext()
+            with patch.object(local_ai, 'read_control_json', side_effect=OSError('journal unavailable')), \
+                 self.assertRaises(OSError):
+                adapter.cancel(data)
+            response.call.cancel.assert_not_called()
+            self.assertEqual([path.read_bytes() for path in files], before)
+            response.finished.set()
+            with patch.object(local_ai, 'read_control_json', side_effect=sessions.read_control_json):
+                self.assertEqual(adapter.cancel(data)['state'], 'cancelled')
+            response.call.cancel.assert_called_once()
+            self.assertEqual([path.read_bytes() for path in files], before)
 
     def test_replay_and_tuple_conflict_preserve_live_successor(self):
         prior = authorized()

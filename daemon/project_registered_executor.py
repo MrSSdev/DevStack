@@ -30,6 +30,7 @@ CHECKOUT_PROFILES = (CHECKOUT_RO, CHECKOUT_RW)
 DIRECT_PROFILES = (*CHECKOUT_PROFILES, *AGENT_PROFILES)
 MARKER = 'source.txt'
 BOOT = Path('/proc/sys/kernel/random/boot_id')
+BOOT_ID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
 SOURCE_HOME = Path('/home')
 INSTALLED_CORE = Path('/opt/devstack/daemon/devstackd.py')
 PROOF = """
@@ -250,6 +251,11 @@ def legacy_socket_exists(path):
         os.close(parent)
 
 
+def ready_laravel_checkout(record):
+    return (record.get('engine') == 'laravel' and record.get('engine_status') == 'ready'
+            and record.get('db_name') == '' and record.get('db_user') == '')
+
+
 def current_registration(project_id):
     # Call only under registry_lock. The pilot takes its lifecycle lock inside
     # that lock, as the existing activate, recovery, stop and delete paths do.
@@ -258,8 +264,7 @@ def current_registration(project_id):
     record = read_control_json(REGISTRY)[slug]
     if not spec['isolated']:
         raise ValueError('Registration does not have isolated HTTPS')
-    if (record.get('engine') != 'laravel' or record.get('engine_status') != 'ready'
-            or record.get('db_name') != '' or record.get('db_user') != ''):
+    if not ready_laravel_checkout(record):
         raise ValueError('Registered proof requires a ready installer-managed Laravel/SQLite project')
     core = installed_core()
     for path in (core.site_path(slug), core.site_link_path(slug), core.pool_path(slug),
@@ -359,9 +364,20 @@ def source_reference(fds, *, live=False):
     return reference
 
 
+def valid_boot_id(value):
+    return isinstance(value, str) and BOOT_ID.fullmatch(value) is not None and int(value.replace('-', ''), 16) != 0
+
+
+def current_boot_id():
+    value = BOOT.read_text(encoding='ascii').strip()
+    if not valid_boot_id(value):
+        raise ValueError('Kernel boot identity unavailable')
+    return value
+
+
 def binding_for(request, registration, source, account):
     return {
-        'request': request, 'boot': BOOT.read_text(encoding='ascii').strip(),
+        'request': request, 'boot': current_boot_id(),
         'path': str(registration.path), 'developer': list(registration.developer),
         'pilot': list(registration.pilot), 'routing': list(registration.routing),
         'invocations': list(registration.invocations), 'source': source,
@@ -488,12 +504,15 @@ def launch_checkout(session, work, binding, hold_seconds):
     readonly = profile in (CHECKOUT_RO, 'read-only')
     with checkout_binding(session, binding) as (root, _, mapping), PinnedProject(work) as pinned:
         validate_shared_tree(root, mapping, mount_id(root), checkout=True)
-        terminal = profile == 'developer' and os.path.lexists(session.record / 'terminal.sock')
+        channel = profile in AGENT_PROFILES and os.path.lexists(session.record / 'terminal.sock')
+        terminal = profile == 'developer' and channel
         pinned.fds.append(mapped_view(root, work / 'workspace', mapping, readonly=readonly,
                                       executable=terminal))
+        if channel:
+            from project_workspace import connect_terminal, terminal_descriptor, workspace_output
+            terminal_fd = terminal_descriptor(session)
         if terminal:
-            from project_workspace import (connect_terminal, prepare_network, terminal_descriptor,
-                                           tools_release, workspace_args, workspace_output)
+            from project_workspace import prepare_network, tools_release, workspace_args
             from project_browser import available, start_browser
             with tools_release() as (release, lock):
                 domain = binding['routing'][0]
@@ -506,7 +525,16 @@ def launch_checkout(session, work, binding, hold_seconds):
                     finally:
                         os.close(net)
                 args = workspace_args(pinned, pinned.fds[0], mapping, binding, release, package_cert, browser_dir)
-            terminal_fd = terminal_descriptor(session)
+        elif channel:
+            from project_workspace import file_data
+            tool = Path(__file__).with_name('ai_project_tools.py')
+            protected_parents(tool)
+            protected_control(tool, directory=False)
+            source = file_data(tool.read_text(), pinned)
+            pinned.fds.append(socket_filter())
+            args = sandbox_argv(pinned.fds[0], None, source, pinned.fds[-1], {
+                'profile': 'read', 'argv': ['/usr/bin/python3', '-I', '-S', '/run/devstack-proof.py', 'read'],
+            })
         else:
             args = checkout_probe_argv(pinned, request, profile, readonly, binding, hold_seconds)
 
@@ -515,10 +543,10 @@ def launch_checkout(session, work, binding, hold_seconds):
         with checkout_binding(session, binding) as (current, _, _):
             if mount_id(current) != mount_id(root) or not os.path.samestat(os.fstat(root), os.fstat(current)):
                 raise ValueError('Registered checkout changed before launch')
-        if terminal:
-            workspace_output(mapping)
+        if channel:
+            workspace_output(mapping, readonly=readonly)
         drop_credentials(mapping)
-        if terminal:
+        if channel:
             connect_terminal(terminal_fd)
         os.chdir('/')
         exec_pinned(args, pinned)

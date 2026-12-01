@@ -14,7 +14,7 @@ const profiles: Record<AccessProfile, { name: string; description: string }> = {
   developer: { name: 'Deweloper', description: 'Agent może odczytywać i zapisywać pliki projektu.' },
 }
 
-export type ProfileChangeRequest = { projectId: string; agentId: string; profile: AccessProfile }
+export type ProfileChangeRequest = { projectId: string; agentId: string; profile: AccessProfile; previousSessionId: string | null }
 
 type ProfileChange =
   | { state: 'pending'; profile: AccessProfile }
@@ -24,6 +24,7 @@ export type AiProject = {
   id: string
   name: string
   access: PanelRead<AccessProfile>
+  sessionId?: string | null
   profileChange?: ProfileChange
 }
 
@@ -101,9 +102,10 @@ export function ProjectAccess({ agent, projects, selectedProjectId, onProjectCha
                 <div role="status" className="flex flex-wrap items-center gap-2 text-sm">
                   <span>Potwierdzony profil</span><Badge>{profiles[project.access.value].name}</Badge>
                 </div>
-                <ProfileOptions key={JSON.stringify([agent.id, project.id, project.access.value])}
+                <ProfileOptions key={JSON.stringify([agent.id, project.id, project.access.value, project.sessionId])}
                   confirmed={project.access.value} pending={change?.state === 'pending'}
-                  onRequest={onRequestProfileChange && (profile => onRequestProfileChange({ projectId: project.id, agentId: agent.id, profile }))} />
+                  onRequest={onRequestProfileChange && (profile => onRequestProfileChange({ projectId: project.id,
+                    agentId: agent.id, previousSessionId: project.sessionId ?? null, profile }))} />
               </> : <ReadNotice read={project.access} />}
               {change?.state === 'pending' &&
                 <PanelMessage>Oczekiwanie na potwierdzenie profilu „{profiles[change.profile].name}”.</PanelMessage>}
