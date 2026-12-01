@@ -24,7 +24,8 @@ BACKEND = ('security.php', 'mail-preview.php', 'notifications.php', 'versions.ph
 DAEMON = ('devstackd.py', 'wsl_ca.py', 'project_frameworks.py', 'extension_manifest.py',
           'extension_instructions.py', 'extension_instruction_worker.py', 'project_isolation_preflight.py',
           'project_pilot.py', 'project_executor.py', 'project_registered_executor.py',
-          'project_executor_sessions.py', 'project_runtime_identity.py', 'project_idmap.py',
+          'project_executor_sessions.py', 'project_workspace.py', 'project_browser.py',
+          'programmer_browser.cjs', 'programmer_browser_client.cjs', 'project_runtime_identity.py', 'project_idmap.py',
           'project_mounts.py', 'project_access.py', 'project_data_views.py', 'project_runtime.py',
           'project_http.py', 'project_lifecycle.py', 'managed_services.py', 'service-catalog.json',
           'windows_widgets_version.py')

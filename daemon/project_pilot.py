@@ -193,16 +193,16 @@ class PrivateSources(PinnedProject):
         super().close()
 
 
-def mapped_view(source_fd, target, mapping, *, readonly):
+def mapped_view(source_fd, target, mapping, *, readonly, executable=False):
     target.mkdir(mode=0o700)
     target_fd = os.open(target, DIR_FLAGS)
     try:
-        publish_idmapped(source_fd, target_fd, mapping, readonly=readonly)
+        publish_idmapped(source_fd, target_fd, mapping, readonly=readonly, executable=executable)
     finally:
         os.close(target_fd)
     fd = os.open(target, DIR_FLAGS)
     try:
-        verify_data_view(source_fd, fd, mapping.runtime)
+        verify_data_view(source_fd, fd, mapping.runtime, executable=executable)
         if bool(os.fstatvfs(fd).f_flag & os.ST_RDONLY) != readonly:
             raise ValueError('Unexpected mapped access flags')
         return fd

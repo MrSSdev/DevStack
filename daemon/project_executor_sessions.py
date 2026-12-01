@@ -10,6 +10,8 @@ from pathlib import Path
 import pwd
 import re
 import secrets
+import select
+import socket
 import sqlite3
 import stat
 import subprocess
@@ -19,7 +21,8 @@ import time
 
 INSTALLED = Path('/opt/devstack/daemon/project_executor_sessions.py')
 MODULES = (
-    'project_executor_sessions.py', 'project_registered_executor.py', 'project_executor.py',
+    'project_executor_sessions.py', 'project_registered_executor.py', 'project_executor.py', 'project_workspace.py', 'project_browser.py',
+    'programmer_browser.cjs', 'programmer_browser_client.cjs',
     'project_pilot.py', 'project_isolation_preflight.py', 'project_runtime_identity.py',
     'project_idmap.py', 'project_mounts.py', 'project_access.py', 'project_data_views.py',
     'project_runtime.py', 'project_http.py', 'project_lifecycle.py', 'devstackd.py',
@@ -79,6 +82,7 @@ MAX_LIVE = 8
 RUNTIME_SECONDS = 35
 MAX_JOURNAL = 128 * 1024
 UNIT_PREFIX = 'devstack-executor-session-'
+BROWSER_PREFIX = 'devstack-browser-'
 FIXTURE = re.compile(r'executor-accept-[a-z0-9][a-z0-9-]{0,23}\Z')
 AGENT = re.compile(r'[a-z0-9][a-z0-9._-]{0,63}\Z')
 STATES = {'reserved', 'authorized', 'starting', 'running', 'stopping', 'finished', 'failed', 'recovery_required'}
@@ -559,12 +563,22 @@ class DurableSession(RegisteredSession):
                 self.session_id, self.entry['nonce']]
 
     def enqueue(self):
+        terminal = self.request()['profile'] == 'developer' and os.path.lexists(self.record / 'terminal.sock')
+        limits = (['--property=RuntimeMaxSec=1800s', '--property=MemoryMax=3G',
+                   '--property=LimitFSIZE=1G', '--property=TasksMax=512', '--property=CPUQuota=200%']
+                  if terminal else [f'--property=RuntimeMaxSec={RUNTIME_SECONDS}s',
+                                    '--property=MemoryMax=256M', '--property=LimitFSIZE=64K',
+                                    '--property=CPUQuota=100%'])
+        if terminal:
+            project = identifier(self.request()['project_id'])
+            services = ' '.join(['devstackd.service',
+                                 *(f'devstack-pilot-{project}-{kind}.service' for kind in ('php', 'http'))])
+            limits += ['--property=BindsTo=' + services, '--property=After=' + services]
+        properties = [p for p in EXECUTOR_PROPERTIES if not terminal or not p.startswith('--property=TasksMax=')]
         return run([SYSTEMD_RUN, '--quiet', '--collect', '--service-type=exec',
                     '--unit=' + self.unit, '--description=' + self.description,
-                    '--slice=system.slice', *EXECUTOR_PROPERTIES,
-                    f'--property=RuntimeMaxSec={RUNTIME_SECONDS}s', '--property=TimeoutStartSec=10s',
-                    '--property=MemoryMax=256M', '--property=CPUQuota=100%',
-                    '--property=LimitFSIZE=64K', '--property=Restart=no',
+                    '--slice=system.slice', *properties,
+                    *limits, '--property=TimeoutStartSec=10s', '--property=Restart=no',
                     '--property=RuntimeDirectory=' + self.runtime_directory,
                     '--property=RuntimeDirectoryMode=0711',
                     '--property=StandardOutput=file:' + str(self.output),
@@ -732,12 +746,17 @@ def confirm_cleanup(session):
         raise CleanupPending('unit-still-active')
     if os.path.lexists(RUNTIME / session.runtime_directory):
         raise CleanupPending('runtime-still-present')
-    try:
-        events = (CGROUP / session.cgroup.lstrip('/') / 'cgroup.events').read_text().splitlines()
-    except FileNotFoundError:
-        events = ['populated 0']
-    if 'populated 0' not in events:
-        raise CleanupPending('cgroup-still-populated')
+    group = CGROUP / session.cgroup.lstrip('/')
+    browser = group.parent / (BROWSER_PREFIX + session.session_id + '.service')
+    # The socket and durable directory can disappear before the kernel has
+    # drained the companion. Only the validated session ID identifies it.
+    for group in (group, browser):
+        try:
+            events = (group / 'cgroup.events').read_text().splitlines()
+        except FileNotFoundError:
+            continue
+        if 'populated 0' not in events:
+            raise CleanupPending('cgroup-still-populated')
     expected_mount = str(RUNTIME / session.runtime_directory)
     with Path('/proc/self/mountinfo').open() as stream:
         for line in stream:
@@ -754,7 +773,10 @@ def wait_for_cleanup(session, identity):
     # The manager's inactive reply can precede collection of the transient
     # cgroup, RuntimeDirectory or a recently killed process. Recheck only
     # observations here. Never retry the stop or execute a command again.
-    deadline = time.monotonic() + 2
+    # On natural terminal exit, the dependency stop of its browser may still
+    # be running (TimeoutStopSec=3s). Require actual cgroup collection.
+    terminal = session.request()['profile'] == 'developer'
+    deadline = time.monotonic() + (6 if terminal else 2)
     while True:
         try:
             confirm_cleanup(session)
@@ -951,8 +973,22 @@ def stop(journal, session, reason='stopped'):
         uncertain = 'output-unconfirmed'
         if os.path.lexists(session.output):
             private_directory(session.record)
-            os.close(private_file(session.output, 65536))
+            with os.fdopen(private_file(session.output, 65536), 'rb') as output:
+                if os.path.lexists(session.record / 'terminal.sock'):
+                    # The worker switches all project output to its user channel.
+                    # Surface only launcher errors before readiness for diagnosis.
+                    first = output.readline(512)
+                    if first.startswith(b'bwrap:') and first.rstrip().isascii():
+                        import syslog
+                        syslog.syslog(syslog.LOG_ERR, 'Programmer setup: ' + ascii(first.rstrip()))
             session.output.unlink()
+            sync_directory(session.record)
+        endpoint = session.record / 'terminal.sock'
+        if os.path.lexists(endpoint):
+            private_directory(session.record)
+            if endpoint.lstat().st_uid or not stat.S_ISSOCK(endpoint.lstat().st_mode):
+                raise SessionError('Unexpected terminal endpoint')
+            endpoint.unlink()
             sync_directory(session.record)
         terminal = journal.save(sid, {**entry, 'binding': None, 'invocation': None,
                                         'identity': identity, 'reason': reason,
@@ -1142,7 +1178,7 @@ def enqueue(journal, session, identity, binding):
         return stop(journal, session, 'start-failed')
 
 
-def dispatch(journal, sid, project_id, generation, agent_id, profile):
+def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listener=None):
     session = lookup(journal, sid)
     request = session.request()
     if (profile not in AGENT_PROFILES or
@@ -1157,6 +1193,15 @@ def dispatch(journal, sid, project_id, generation, agent_id, profile):
         verified_binding(session, expected_binding=session.entry['binding'])
     except ERRORS:
         return stop(journal, session, 'binding-changed')
+    if listener is not None:
+        if profile != 'developer':
+            raise SessionError('Terminal requires a developer grant')
+        endpoint = session.record / 'terminal.sock'
+        listener.bind(str(endpoint))
+        # The root-only reservation protects the host name. The launcher
+        # connects to the pinned endpoint after dropping credentials.
+        endpoint.chmod(0o666)
+        listener.listen(1)
     return enqueue(journal, session, session.entry['identity'], session.entry['binding'])
 
 
@@ -1185,18 +1230,27 @@ def launch(journal, session, nonce):
             if not permitted(session):
                 raise SessionError('Agent permission was withdrawn')
             publish_permit(session.entry)
-    launch_registered_locked(session, binding=entry['binding'], hold_seconds=20)
+    try:
+        launch_registered_locked(session, binding=entry['binding'], hold_seconds=20)
+    except ERRORS as exc:
+        if os.path.lexists(session.record / 'terminal.sock'):
+            import syslog
+            import traceback
+            frame = traceback.extract_tb(exc.__traceback__)[-1]
+            syslog.syslog(syslog.LOG_ERR, f'Programmer setup failed at {frame.name}:{frame.lineno} '
+                          f'({type(exc).__name__}, errno={getattr(exc, "errno", None)})')
+        raise
 
 
 def resource_units():
     units = run([SYSTEMCTL, 'list-units', '--all', '--no-legend', '--no-pager',
-                 '--plain', '--full', UNIT_PREFIX + '*.service'], timeout=5)
+                 '--plain', '--full', UNIT_PREFIX + '*.service', BROWSER_PREFIX + '*.service'], timeout=5)
     if units.returncode:
         raise SessionError('Cannot inventory executor units')
     names = {line.split()[0] for line in units.stdout.splitlines() if line.strip()}
     for kind, directory in (('runtime', RUNTIME), ('cgroup', CGROUP / 'system.slice')):
         for path in directory.iterdir():
-            if path.name.startswith(UNIT_PREFIX):
+            if path.name.startswith(UNIT_PREFIX) or kind == 'cgroup' and path.name.startswith(BROWSER_PREFIX):
                 names.add(path.name if kind == 'cgroup' else path.name + '.service')
     with Path('/proc/self/mountinfo').open() as stream:
         for line in stream:
@@ -1219,12 +1273,13 @@ def require_tracked_resources(journal, *, project_id=None):
             raise SessionError('Untracked executor permissions require administrator recovery')
     resources = resource_units()
     for unit in resources:
-        match = re.fullmatch(re.escape(UNIT_PREFIX) + r'([0-9a-f]{32})\.service', unit)
+        prefix = BROWSER_PREFIX if unit.startswith(BROWSER_PREFIX) else UNIT_PREFIX
+        match = re.fullmatch(re.escape(prefix) + r'([0-9a-f]{32})\.service', unit)
         sid = match[1] if match else None
         entry = journal.records.get(sid)
         if entry is None and sid and getattr(journal, 'indexed', False) is True:
             entry = journal.archived('sid', sid)
-        if entry is None:
+        if entry is None or prefix == BROWSER_PREFIX and entry['request']['profile'] != 'developer':
             raise SessionError('Untracked executor resources require administrator recovery')
         if (entry['state'] in TERMINAL
                 and (project_id is None or entry['request']['project_id'] == project_id)):
@@ -1357,6 +1412,35 @@ def main(argv):
             permit_path(project, agent)
             with administrative_journal(project=project, agent=agent) as journal:
                 return start(journal, project, generation, agent, profile=profile)
+        case ['start', '--agent', profile, project, generation, agent, sid, '--', *command] if command:
+            from project_workspace import terminal_client
+            if len(json.dumps(command).encode()) > 65536:
+                raise SessionError('Terminal arguments exceed 64 KiB')
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                with update_read_lock(), registry_lock():
+                    require_current_installation()
+                    journal = Journal()
+                    started = dispatch(journal, sid, project, generation, agent, profile, listener=listener)
+                    identity = lookup(journal, sid).entry['identity']
+                if started['state'] != 'starting':
+                    raise SessionError('Terminal refused: ' + str(started['reason']))
+                try:
+                    deadline = time.monotonic() + 90
+                    endpoint = SESSION_STATE / ('session-' + sid) / 'terminal.sock'
+                    while not select.select([listener], [], [], 1)[0]:
+                        if not endpoint.exists() or time.monotonic() >= deadline:
+                            raise SessionError('Programmer failed before terminal attachment')
+                    code = terminal_client(listener, command, identity)
+                except (EOFError, ConnectionError):
+                    raise SessionError('Programmer terminal disconnected') from None
+                finally:
+                    # EOF, startup failure and Ctrl-C drain every descendant.
+                    with administrative_journal(sid=sid) as journal:
+                        session = lookup(journal, sid)
+                        ended = stop(journal, session)
+                        if ended['state'] not in TERMINAL:
+                            raise SessionError('Terminal cleanup requires recovery')
+                raise SystemExit(code)
         case ['start', '--agent', profile, project, generation, agent, sid]:
             with update_read_lock(), registry_lock():
                 require_current_installation()

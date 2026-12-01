@@ -20,7 +20,8 @@ Check tool readiness with its documented command. If a required tool or
 service is unavailable, report what is blocked and leave service management
 to the developer.
 
-Use the mailbox only in a trusted local developer session explicitly
-authorized for the requested check. A managed agent sandbox needs an
-authorized broker before it can read mail. Skill discovery and test
-selectors do not grant access to the common mailbox.
+A trusted local developer needs explicit authorization to read the common
+mailbox. In an authorized managed Programmer terminal with local mail enabled,
+the same mail command reads its session's separate Mailpit. Check
+`devstack-mail status --json` in the terminal. Skill discovery and recipient
+filters do not authorize access to the common mailbox.

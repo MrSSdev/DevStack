@@ -18,6 +18,11 @@ on:
       - 'daemon/project_idmap.py'
       - 'daemon/project_pilot.py'
       - 'daemon/project_executor.py'
+      - 'daemon/project_workspace.py'
+      - 'daemon/project_browser.py'
+      - 'daemon/programmer_browser*.cjs'
+      - 'tests/programmer-*'
+      - 'extensions/devstack-tools/mail/mailpit.py'
       - 'daemon/project_registered_executor.py'
       - 'daemon/project_executor_sessions.py'
       - 'daemon/project_isolation_preflight.py'
@@ -74,6 +79,11 @@ on:
       - 'daemon/project_idmap.py'
       - 'daemon/project_pilot.py'
       - 'daemon/project_executor.py'
+      - 'daemon/project_workspace.py'
+      - 'daemon/project_browser.py'
+      - 'daemon/programmer_browser*.cjs'
+      - 'tests/programmer-*'
+      - 'extensions/devstack-tools/mail/mailpit.py'
       - 'daemon/project_registered_executor.py'
       - 'daemon/project_executor_sessions.py'
       - 'daemon/project_isolation_preflight.py'
@@ -124,6 +134,20 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+      - name: Record exact checkout under verification
+        env:
+          TOPIC_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          base=$BASE_SHA
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            base=$(git rev-parse HEAD^1)
+            echo "event_base=$BASE_SHA candidate_first_parent=$base candidate_second_parent=$(git rev-parse HEAD^2)"
+            test "$base" = "$BASE_SHA"
+            test "$(git rev-parse HEAD^2)" = "$TOPIC_SHA"
+          fi
+          echo "base=$base topic=$TOPIC_SHA candidate=$GITHUB_SHA"
       - name: Check script syntax and packaging transformation
         run: |
           bash -n tests/bubblewrap-backport-ci.sh
@@ -154,3 +178,40 @@ jobs:
             bubblewrap-backport-ci-output/packaging-compat.diff
           if-no-files-found: error
           retention-days: 7
+
+  programmer:
+    if: github.base_ref == 'main-dot' || github.ref == 'refs/heads/main-dot'
+    name: Installed Programmer terminal, Laravel, Chromium HMR and Mailpit
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Record exact checkout under verification
+        env:
+          TOPIC_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          base=$BASE_SHA
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            base=$(git rev-parse HEAD^1)
+            echo "event_base=$BASE_SHA candidate_first_parent=$base candidate_second_parent=$(git rev-parse HEAD^2)"
+            test "$base" = "$BASE_SHA"
+            test "$(git rev-parse HEAD^2)" = "$TOPIC_SHA"
+          fi
+          echo "base=$base topic=$TOPIC_SHA candidate=$GITHUB_SHA"
+      - name: Install and exercise the registered Programmer session
+        run: bash tests/bubblewrap-backport-ci.sh --programmer
+      - name: Diagnose installed services
+        if: failure()
+        run: |
+          systemctl --failed --no-pager
+          sudo journalctl -u devstackd.service -u 'devstack-executor-session-*' -u 'devstack-browser-*' --no-pager -n 100
+          sudo journalctl -b --grep='Programmer setup:|could not start:|Programmer browser unavailable:' --no-pager -n 20
+          sudo journalctl -k -b --grep='apparmor="DENIED".*(chrome|userns)' --no-pager -n 25 || true
