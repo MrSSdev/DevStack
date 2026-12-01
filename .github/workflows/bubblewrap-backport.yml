@@ -213,4 +213,5 @@ jobs:
         run: |
           systemctl --failed --no-pager
           sudo journalctl -u devstackd.service -u 'devstack-executor-session-*' -u 'devstack-browser-*' --no-pager -n 100
+          sudo journalctl -b --grep='Programmer setup:|could not start:|Programmer browser unavailable:' --no-pager -n 20
           sudo journalctl -k -b --grep='apparmor="DENIED".*(chrome|userns)' --no-pager -n 25 || true

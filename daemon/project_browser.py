@@ -68,7 +68,7 @@ def start_browser(session, work, domain, release, net):
     for entry in ('bin', 'lib', 'lib64'):
         (root / entry).symlink_to('usr/' + entry)
     # Only root can traverse gate on the host. The worker sees a writable bind
-    # and the registered terminal receives a pinned read-only bind of endpoint.
+    # and the launcher maps a read-only view in the terminal's private namespace.
     control.mkdir()
     control.chmod(0o733)
     here = Path(__file__).parent
@@ -114,4 +114,5 @@ def start_browser(session, work, domain, release, net):
         # cannot take away the project's terminal and private mail.
         detail = (getattr(exc, 'stderr', b'') or b'')[:512].decode(errors='replace')
         syslog.syslog(syslog.LOG_ERR, f'Browser {session.session_id} could not start: {type(exc).__name__} {detail}')
+        return None
     return control

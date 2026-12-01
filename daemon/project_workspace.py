@@ -321,7 +321,15 @@ def workspace_args(mounts, view, mapping, binding, release, browser_dir=None):
         for name in ('skills', 'bin'):
             extra += ['--symlink', 'current/' + name, str(base / name)]
     if browser_dir is not None:
-        mounts.fds.append(os.open(browser_dir, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW))
+        from project_data_views import mount_command
+        # Bubblewrap resolves even --ro-bind-fd through a real path after
+        # dropping privileges. Publish this view only in the executor's
+        # verified private mount namespace. The host sees an empty directory.
+        view_path = mounts.path / 'browser-view'
+        view_path.mkdir(mode=0o700)
+        mount_command('/usr/bin/mount', '-n', '--bind', str(browser_dir), str(view_path))
+        mount_command('/usr/bin/mount', '-n', '-o', 'remount,bind,ro,nosuid,nodev,noexec', str(view_path))
+        mounts.fds.append(os.open(view_path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW))
         extra += ['--ro-bind-fd', str(mounts.fds[-1]), '/run/programmer/browser',
                   '--ro-bind', str(Path(__file__).with_name('programmer_browser_client.cjs')),
                   '/run/programmer/browser.cjs']

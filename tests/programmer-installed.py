@@ -45,6 +45,41 @@ def alive(sid):
     return row['state'] == 'running'
 
 
+def inspect_browser(sid):
+    unit = 'devstack-browser-' + sid + '.service'
+    pid = subprocess.check_output(['systemctl', 'show', '-P', 'MainPID', unit], text=True).strip()
+    assert pid.isdecimal() and int(pid) > 1
+    def proc_data(relative):
+        return subprocess.check_output(['sudo', 'cat', f'/proc/{pid}/{relative}'], text=True)
+    assert {line.split(':')[0].strip() for line in proc_data('net/dev').splitlines()[2:]} == {'lo'}
+    listeners = {line.split()[1] for line in proc_data('net/tcp').splitlines()[1:]
+                 if line.split()[3] == '0A'}
+    assert listeners == {'0100007F:01BB', '0100007F:1436'}, listeners
+    assert int(next(line.split()[1] for line in proc_data('status').splitlines()
+                    if line.startswith('CapEff:')), 16) == 0
+    for hidden in (sibling, private, Path('/run/devstack/control.sock'), Path('/workspace')):
+        assert subprocess.run(['sudo', 'test', '!', '-e', f'/proc/{pid}/root{hidden}']).returncode == 0
+    endpoint = Path('/run', support['executor_unit'](sid).removesuffix('.service'),
+                    'browser-channel', 'endpoint', 'control.sock')
+    with socket.socket(socket.AF_UNIX) as foreign:
+        try:
+            foreign.connect(str(endpoint))
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError('An unrelated developer identity reached the browser transport')
+    return unit, pid, endpoint
+
+
+def verify_browser_stopped(unit, pid, endpoint):
+    assert subprocess.run(['systemctl', 'is-active', '--quiet', unit]).returncode
+    assert not Path('/proc', pid).exists() and not endpoint.parent.exists()
+    try:
+        assert not Path('/sys/fs/cgroup/system.slice', unit, 'cgroup.procs').read_text().strip()
+    except FileNotFoundError:
+        pass
+
+
 assert os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted' and os.getuid() != 0
 assert not project.exists() and not (projects / neighbor).exists()
 support['create'](neighbor, laravel=True, starter_kit='none', local_mail=True)
@@ -135,6 +170,7 @@ time.sleep(1200)
                     'test -t 0 && test -t 1 && echo "PASS: interactive Programmer terminal"')),
                     '/dev/null'], stdin=subprocess.DEVNULL, timeout=120, check=True)
 
+    browser_errors = []
     for action in ('stop', 'revoke'):
         active = grant('developer')
         log = project / ('.programmer/' + action)
@@ -162,8 +198,8 @@ wait "$waiting"
         browser_marker = project / '.programmer' / ('browser-' + action)
         browser_owner = """
 const fs = require('node:fs');
-const { connect } = require('/run/programmer/browser.cjs');
 (async () => {
+  const { connect } = require('/run/programmer/browser.cjs');
   const browser = await connect();
   const info = await browser.run('state');
   if (!info.sandbox) throw Error('Browser sandbox was not active');
@@ -182,42 +218,21 @@ const { connect } = require('/run/programmer/browser.cjs');
                     raise AssertionError(f'{action} workload exited before readiness: {task.returncode}')
                 return log.exists() and browser_marker.exists() and alive(active['session_id'])
             until(started, timeout=90)
-            assert browser_marker.read_text() == 'live browser', browser_marker.read_text()
-            sid = active['session_id']
-            unit = 'devstack-browser-' + sid + '.service'
-            pid = subprocess.check_output(['systemctl', 'show', '-P', 'MainPID', unit], text=True).strip()
-            assert pid.isdecimal() and int(pid) > 1
-            def proc_data(relative):
-                return subprocess.check_output(['sudo', 'cat', f'/proc/{pid}/{relative}'], text=True)
-            assert {line.split(':')[0].strip() for line in proc_data('net/dev').splitlines()[2:]} == {'lo'}
-            listeners = {line.split()[1] for line in proc_data('net/tcp').splitlines()[1:]
-                         if line.split()[3] == '0A'}
-            assert listeners == {'0100007F:01BB', '0100007F:1436'}, listeners
-            assert int(next(line.split()[1] for line in proc_data('status').splitlines()
-                            if line.startswith('CapEff:')), 16) == 0
-            for hidden in (sibling, private, Path('/run/devstack/control.sock'), Path('/workspace')):
-                assert subprocess.run(['sudo', 'test', '!', '-e', f'/proc/{pid}/root{hidden}']).returncode == 0
-            endpoint = Path('/run', support['executor_unit'](sid).removesuffix('.service'),
-                            'browser-channel', 'endpoint', 'control.sock')
-            with socket.socket(socket.AF_UNIX) as foreign:
-                try:
-                    foreign.connect(str(endpoint))
-                except PermissionError:
-                    pass
-                else:
-                    raise AssertionError('An unrelated developer identity reached the browser transport')
+            marker = browser_marker.read_text()
+            browser = None
+            if marker == 'live browser':
+                browser = inspect_browser(active['session_id'])
+            else:
+                browser_errors.append(f'{action}: {marker}')
+                print('Browser lifecycle precondition:', browser_errors[-1], flush=True)
             if action == 'stop':
                 assert grant_cli('stop', active['session_id'])['reason'] == 'stopped'
             else:
                 assert grant_cli('grant', 'none', project_id, agent)['state'] == 'revoked'
             assert task.wait(timeout=15) != 0
-            assert subprocess.run(['systemctl', 'is-active', '--quiet', unit]).returncode
-            assert not Path('/proc', pid).exists() and not endpoint.parent.exists()
-            try:
-                assert not Path('/sys/fs/cgroup/system.slice', unit, 'cgroup.procs').read_text().strip()
-            except FileNotFoundError:
-                pass
-            print('PASS: ' + action + ' synchronously removed active sandboxed browser and session socket', flush=True)
+            if browser:
+                verify_browser_stopped(*browser)
+                print('PASS: ' + action + ' synchronously removed active sandboxed browser and session socket', flush=True)
         finally:
             if task.poll() is None:
                 grant_cli('stop', active['session_id'])
@@ -254,6 +269,7 @@ php artisan config:show programmer | grep -F registered-checkout
     assert neighbor_task.poll() is None and alive(other['session_id'])
     print('PASS: reopened checkout preserved local Git commit, dependencies, configuration and SQLite data', flush=True)
     print('PASS: host mailbox, sibling session and private credential fixture stayed isolated after cleanup', flush=True)
+    assert not browser_errors, browser_errors
     assert result.returncode == 0, f'Programmer workload returned {result.returncode}'
 finally:
     if other is not None:

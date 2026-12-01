@@ -1,4 +1,6 @@
 import io
+import tempfile
+from types import SimpleNamespace
 from pathlib import Path
 import socket
 import struct
@@ -8,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
+import project_browser
 import project_workspace as workspace
 from project_executor import sandbox_argv
 
@@ -17,6 +20,21 @@ class WorkspaceTests(unittest.TestCase):
         with patch('project_executor.os.stat'), patch('project_executor.os.path.samestat', return_value=True):
             with self.assertRaisesRegex(ValueError, 'own network namespace'):
                 sandbox_argv(3, None, None, None, {'profile': 'developer', 'argv': ['/bin/sh']})
+
+    def test_browser_unit_uses_its_session_identity_and_private_endpoint(self):
+        session = SimpleNamespace(session_id='00' * 16, unit='devstack-executor-session-fixture.service')
+        with tempfile.TemporaryDirectory() as directory, \
+                patch('project_browser.pwd.getpwnam', side_effect=KeyError), \
+                patch('project_browser.grp.getgrnam', side_effect=KeyError), \
+                patch('project_browser.subprocess.run') as run:
+            endpoint = project_browser.start_browser(session, Path(directory), 'owned.test', '/tools', 4)
+            args = run.call_args.args[0]
+            self.assertIn('--property=DynamicUser=yes', args)
+            self.assertIn('--property=User=dsb-' + 'a' * 26, args)
+            self.assertIn('--property=BindsTo=' + session.unit, args)
+            self.assertIn('--property=After=' + session.unit, args)
+            self.assertIn('--property=BindPaths=' + str(endpoint) + ':/run/browser', args)
+            self.assertEqual(endpoint.parent.stat().st_mode & 0o777, 0o700)
 
     def test_package_destination_requires_only_public_unicast_answers(self):
         # DNS policy only. No network connection is attempted.
