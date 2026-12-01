@@ -365,7 +365,8 @@ def revoke_registered_sessions(project_id):
     controller = INSTALLED.with_name('project_executor_sessions.py')
     # The older standalone hosted pilot fixture has no installed executor.
     if (not os.path.lexists(controller)
-            and not os.path.lexists(REGISTRY.parent / 'executor-sessions')):
+            and not os.path.lexists(REGISTRY.parent / 'executor-sessions')
+            and not os.path.lexists('/run/devstack-agent-permits')):
         return
     for name in ('project_executor_sessions.py', 'project_executor.py', 'project_registered_executor.py'):
         path = INSTALLED.with_name(name)

@@ -40,8 +40,9 @@ Grant issuance alone starts no process. Use a fresh generation to replace a
 grant or change its profile. The controller first drains the prior session for
 that tuple under the project operations lock. If cleanup or the replacement
 fails, fresh dispatch stays closed. Repeating issuance with an already used
-generation returns the original matching receipt or refuses a conflicting
-tuple. A terminal receipt cannot dispatch. Other agents and projects have
+generation looks up the receipt under the registry lock before changing any
+permission. A matching replay returns its current or terminal receipt. A tuple
+conflict refuses the request. Both preserve a later grant in the same scope. A terminal receipt cannot dispatch. Other agents and projects have
 independent grants. The existing administrator-only disposable checkout and
 detached marker commands keep their original workload and scope.
 
@@ -118,6 +119,22 @@ Independent scopes keep their own permissions. Restart and managed project
 revocation drain all verifiable workers in scope before reporting unknown
 resources or refusing the hosting change. Foreign units remain with their owner.
 
+On a journal or registry read failure, the controller uses the same
+boot-local receipts to identify the scope it can withdraw. Stop by session ID
+matches that exact ID, including when a successor uses the same project and
+agent. A managed project operation matches only its project. Periodic daemon
+reconciliation and startup recovery cover all projects. Ordinary contention
+on the periodic registry lock skips that observation. An exact-generation
+replay requires readable durable history. During an outage, a grant request
+can withdraw the specified agent/project permission and returns an error.
+
+An absent state directory alongside any boot-local receipt, including a
+pending withdrawal, blocks grants, hosting changes and updates. The controller
+keeps the receipt until restored durable state confirms the matching terminal
+session. The manager verifies each independently identified worker before
+draining it. Administrators must restore the original durable history and
+identity cursor before resuming issuance.
+
 If persistent storage is read-only or the journal cannot be read, the command
 reports failure to confirm the durable transition. The boot-local withdrawal
 continues to deny dispatch after storage recovers. Reconciliation completes
@@ -161,7 +178,8 @@ rollback and re-upgrade preserve them. Restoring part of state, editing the
 catalog, or restoring an older identity cursor independently of host storage
 is unsupported.
 
-The installed Ubuntu 26.04 acceptance uses a real read-only journal mount,
+The installed Ubuntu 26.04 acceptance uses read-only and unreadable journal
+fixtures, an unavailable registry lock, a temporarily absent state directory,
 a foreign transient service and two registered projects. Its aged-state case
 adds 8,192 synthetic terminal numeric receipts and retained evidence directories
 to the disposable installation. It runs the installed grant and update check

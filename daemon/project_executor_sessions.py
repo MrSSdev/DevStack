@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Durable administrator-only lifecycle for disposable registered executors."""
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 import fcntl
 import grp
 import hashlib
@@ -242,7 +242,11 @@ class Journal:
         self.next_id = AGENT_FIRST
         self.index = base / 'retired.sqlite3'
         self.prepared = base / 'retired.prepared'
-        if not os.path.lexists(base):
+        try:
+            base.lstat()
+        except FileNotFoundError:
+            if boot_receipts():
+                raise SessionError('Executor journal missing while boot-local permissions remain')
             return
         private_directory(base)
         try:
@@ -770,17 +774,26 @@ def permit_path(project, agent):
     return PERMITS / (project + '.' + agent + '.permit')
 
 
-def read_permit(path):
-    if not os.path.lexists(PERMITS):
-        return None
-    private_directory(PERMITS)
+def boot_receipts():
     try:
+        PERMITS.lstat()
+    except FileNotFoundError:
+        return []
+    private_directory(PERMITS)
+    return [path for path in PERMITS.iterdir() if path.name != 'lock']
+
+
+def read_permit(path):
+    try:
+        private_directory(PERMITS)
         os.close(private_file(path, MAX_JOURNAL))
     except FileNotFoundError:
         return None
     entry = read_control_json(path)
-    request = entry['request']
-    validate_record(request['session_id'], entry)
+    request = entry.get('request')
+    if not isinstance(request, dict):
+        raise SessionError('Invalid boot-local agent permission')
+    validate_record(request.get('session_id'), entry)
     expected = permit_path(request['project_id'], request['agent_id'])
     if (request['profile'] not in AGENT_PROFILES or entry['state'] not in ('authorized', 'starting')
             or path not in (expected, expected.with_suffix('.withdrawn'))):
@@ -822,19 +835,52 @@ def drain_known(session):
         run([SYSTEMCTL, 'stop', '--', session.unit], timeout=8)
 
 
-def preempt_scope(project, agent, *, profile=None, generation=None):
-    path = permit_path(project, agent)
-    prior = read_permit(path)
-    if prior is not None:
-        req = prior['request']
-        if (profile, generation) == (req['profile'], req['generation']):
-            return
-        withdraw(path, prior)
-    evidence = read_permit(path.with_suffix('.withdrawn'))
-    if evidence is not None:
-        session = DurableSession(SESSION_STATE, evidence['request']['session_id'], evidence)
-        drain_known(session)
-        wait_for_cleanup(session, evidence['identity'])
+def drain_boot_receipts(*, project=None, agent=None, sid=None, journal=None):
+    """Caller holds the registry or boot lock. Only validated receipts identify a worker."""
+    failures = []
+    for path in boot_receipts():
+        try:
+            entry = read_permit(path)
+            if entry is None:
+                continue
+            req = entry['request']
+            if ((project is not None and project != req['project_id'])
+                    or (agent is not None and agent != req['agent_id'])
+                    or (sid is not None and sid != req['session_id'])):
+                continue
+            if path.suffix == '.permit':
+                withdraw(path, entry)
+            session = DurableSession(SESSION_STATE, req['session_id'], entry)
+            drain_known(session)
+            wait_for_cleanup(session, entry['identity'])
+            if journal is not None:
+                durable = journal.record_for(session.session_id)
+                if (durable is None or durable['state'] not in TERMINAL or durable['request'] != req
+                        or durable['nonce'] != entry['nonce'] or durable['identity'] != entry['identity']):
+                    raise SessionError('Permission withdrawal lacks a matching terminal receipt')
+                forget_withdrawal(entry)
+        except ERRORS as exc:
+            failures.append(exc)
+    if failures:
+        raise SessionError('Boot-local permission cleanup requires administrator recovery') from failures[0]
+
+
+@contextmanager
+def recover_on_storage_error(*, skip_busy=False, **scope):
+    """Enclose only lock acquisition and durable lookup, before making a policy decision."""
+    try:
+        yield
+    except ERRORS as exc:
+        if skip_busy and isinstance(exc, BlockingIOError):
+            raise
+        try:
+            PERMITS.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            with permit_lock():
+                drain_boot_receipts(**scope)
+        raise
 
 
 def forget_withdrawal(entry):
@@ -848,9 +894,11 @@ def forget_withdrawal(entry):
 
 def stop(journal, session, reason='stopped'):
     sid, entry = session.session_id, session.entry
-    if entry['state'] in TERMINAL:
-        return result(entry)
     agent = session.request()['profile'] in AGENT_PROFILES
+    if entry['state'] in TERMINAL:
+        if agent:
+            drain_boot_receipts(sid=sid, journal=journal)
+        return result(entry)
     if agent:
         req = session.request()
         try:
@@ -981,15 +1029,8 @@ def revoke_agent(journal, project_id, agent_id):
             receipt = stop(journal, DurableSession(journal.base, sid, entry), 'revoked')
             if receipt['state'] not in TERMINAL:
                 raise SessionError('Prior agent session requires recovery')
-    # Even an untracked resource elsewhere must not keep a known grant alive.
-    # Refuse a replacement or a clean receipt until inventory is confirmed.
+    drain_boot_receipts(project=project_id, agent=agent_id, journal=journal)
     require_tracked_resources(journal, project_id=project_id)
-    pending = read_permit(permit_path(project_id, agent_id).with_suffix('.withdrawn'))
-    if pending is not None:
-        entry = journal.record_for(pending['request']['session_id'])
-        if entry is None or entry['state'] not in TERMINAL or entry['nonce'] != pending['nonce']:
-            raise SessionError('Prior permission withdrawal requires recovery')
-        forget_withdrawal(entry)
     return {'agent_id': agent_id, 'project_id': project_id, 'profile': 'none', 'state': 'revoked'}
 
 
@@ -1001,17 +1042,28 @@ def start(journal, project_id, generation, agent_id, *, profile=PROFILE):
     if profile not in (PROFILE, *DIRECT_PROFILES):
         raise SessionError('Unsupported registered executor profile')
     agent = profile in AGENT_PROFILES
-    if journal.ambiguous_dirs:
-        raise SessionError('Untracked executor resources require administrator recovery')
-    previous = journal.generation(generation)
+    with recover_on_storage_error(project=project_id, agent=agent_id) if agent else nullcontext():
+        previous = journal.generation(generation)
     if previous is not None:
         request = previous['request']
         if (request['project_id'], request['agent_id'], request['profile']) != (project_id, agent_id, profile):
             raise SessionError('Proof generation already belongs to another request')
         return refresh(journal, DurableSession(journal.base, request['session_id'], previous))
     if agent:
-        # Replacing or downgrading a grant first drains just its predecessor.
-        revoke_agent(journal, project_id, agent_id)
+        with ExitStack() as locks:
+            # The updater also needs the registry before swapping. Its shared
+            # maintenance lock is nonblocking, so a fresh grant cannot deadlock.
+            with recover_on_storage_error(project=project_id, agent=agent_id):
+                locks.enter_context(update_read_lock())
+            with replacement(journal, project_id, agent_id):
+                return issue(journal, project_id, generation, agent_id, profile)
+    return issue(journal, project_id, generation, agent_id, profile)
+
+
+def issue(journal, project_id, generation, agent_id, profile):
+    agent = profile in AGENT_PROFILES
+    if journal.ambiguous_dirs:
+        raise SessionError('Untracked executor resources require administrator recovery')
     active = [e for e in journal.records.values() if e['state'] not in TERMINAL]
     if (len(active) >= MAX_LIVE or not agent and
             sum(e['request']['profile'] not in AGENT_PROFILES for e in active) >= MAX_PROOFS):
@@ -1137,6 +1189,14 @@ def resource_units():
 def require_tracked_resources(journal, *, project_id=None):
     if getattr(journal, 'ambiguous_dirs', False) is True:
         raise SessionError('Untracked executor resources require administrator recovery')
+    for path in boot_receipts():
+        evidence = read_permit(path)
+        if evidence is None:
+            continue
+        record = journal.record_for(evidence['request']['session_id'])
+        if (record is None or any(record[k] != evidence[k] for k in ('request', 'nonce', 'identity'))
+                or path.suffix == '.permit' and record['state'] in TERMINAL):
+            raise SessionError('Untracked executor permissions require administrator recovery')
     resources = resource_units()
     for unit in resources:
         match = re.fullmatch(re.escape(UNIT_PREFIX) + r'([0-9a-f]{32})\.service', unit)
@@ -1156,24 +1216,8 @@ def require_tracked_resources(journal, *, project_id=None):
 
 def reconcile(*, restart=False, project_id=None, revoke=False):
     """Called with the registry lock, before any conflicting hosting change."""
-    try:
+    with recover_on_storage_error(project=project_id):
         journal = Journal()
-    except ERRORS:
-        if (restart or revoke) and os.path.lexists(PERMITS):
-            private_directory(PERMITS)
-            # The durable state may be unreadable. These receipts alone
-            # identify owned workers. Always leave the hosting mutation blocked.
-            with permit_lock():
-                for file in list(PERMITS.iterdir()):
-                    if file.suffix not in ('.permit', '.withdrawn'):
-                        continue
-                    try:
-                        entry = read_permit(file)
-                        if entry and project_id in (None, entry['request']['project_id']):
-                            preempt_scope(entry['request']['project_id'], entry['request']['agent_id'])
-                    except ERRORS:
-                        continue
-        raise
     blocked = []
     for sid, entry in journal.records.items():
         if entry['state'] in TERMINAL:
@@ -1181,19 +1225,20 @@ def reconcile(*, restart=False, project_id=None, revoke=False):
         if project_id is not None and entry['request']['project_id'] != project_id:
             continue
         session = DurableSession(journal.base, sid, entry)
-        if restart or revoke:
-            try:
+        try:
+            if restart or revoke:
                 observed = stop(journal, session, 'controller-restarted' if restart else 'revoked')
-            except ERRORS:
-                blocked.append(sid)
-                continue
-        else:
-            observed = refresh(journal, session)
+            else:
+                observed = refresh(journal, session)
+        except ERRORS:
+            blocked.append(sid)
+            continue
         if observed['state'] == 'recovery_required':
             blocked.append(sid)
     if restart or revoke:
+        drain_boot_receipts(project=project_id, journal=journal)
         require_tracked_resources(journal, project_id=project_id)
-    if blocked and (restart or revoke):
+    if blocked:
         raise SessionError('Executor cleanup requires administrator recovery: ' + ', '.join(blocked))
 
 
@@ -1203,6 +1248,8 @@ def assert_idle():
         raise SessionError('Executor update refused: stop or recover all sessions before swapping code')
     if require_tracked_resources(journal):
         raise SessionError('Executor update refused: transient units or runtime directories remain')
+    if boot_receipts():
+        raise SessionError('Executor update refused: boot-local permissions require reconciliation')
     audit_reservations(journal, idle=True)
 
 
@@ -1244,28 +1291,33 @@ def permit_lock():
 
 
 @contextmanager
-def grant_guard(project, agent, *, profile=None, generation=None):
-    # Ordinary order is update guard, registry, volatile permissions. If
-    # persistent locks cannot even be opened, withdraw under the independent
-    # lock and report failure. That path can never publish a replacement.
+def recovery_registry_lock(*, blocking=True, **scope):
+    with ExitStack() as locks:
+        with recover_on_storage_error(skip_busy=not blocking, **scope):
+            locks.enter_context(registry_lock(blocking=blocking))
+        yield
+
+
+@contextmanager
+def administrative_journal(**scope):
+    with recovery_registry_lock(**scope):
+        require_current_installation()
+        with recover_on_storage_error(**scope):
+            journal = Journal()
+        yield journal
+
+
+@contextmanager
+def replacement(journal, project, agent):
+    # Serialize fresh issuance with emergency withdrawals, even when the latter
+    # cannot acquire the durable registry lock. Replays never enter this path.
     with ExitStack() as locks:
         try:
-            if profile is not None:
-                locks.enter_context(update_read_lock())
-            locks.enter_context(registry_lock())
-        except ERRORS:
-            if profile in (None, 'read-only'):
-                with permit_lock():
-                    preempt_scope(project, agent)
-            raise
-        require_current_installation()
-        try:
             locks.enter_context(permit_lock())
-            preempt_scope(project, agent, profile=profile, generation=generation)
         except ERRORS:
-            revoke_agent(Journal(), project, agent)
+            revoke_agent(journal, project, agent)
             raise
-        yield
+        yield revoke_agent(journal, project, agent)
 
 
 def main(argv):
@@ -1276,12 +1328,15 @@ def main(argv):
             assert_idle()
             return None
         case ['grant', 'none', project, agent]:
-            with grant_guard(project, agent):
-                return revoke_agent(Journal(), project, agent)
+            permit_path(project, agent)
+            with administrative_journal(project=project, agent=agent) as journal:
+                with replacement(journal, project, agent) as receipt:
+                    return receipt
         case ['grant', ('read-only' | 'developer') as profile, project, generation, agent]:
             identifier(generation)
-            with grant_guard(project, agent, profile=profile, generation=generation):
-                return start(Journal(), project, generation, agent, profile=profile)
+            permit_path(project, agent)
+            with administrative_journal(project=project, agent=agent) as journal:
+                return start(journal, project, generation, agent, profile=profile)
         case ['start', '--agent', profile, project, generation, agent, sid]:
             with update_read_lock(), registry_lock():
                 require_current_installation()
@@ -1303,11 +1358,11 @@ def main(argv):
                 return start(Journal(), project, generation, agent,
                              profile=CHECKOUT_RO if mode == 'ro' else CHECKOUT_RW)
         case [action, sid] if action in ('status', 'stop'):
-            with registry_lock():
-                require_current_installation()
-                journal = Journal()
-                session = lookup(journal, sid)
-                return refresh(journal, session) if action == 'status' else stop(journal, session)
+            identifier(sid)
+            with administrative_journal(sid=sid) as journal:
+                with recover_on_storage_error(sid=sid):
+                    session = lookup(journal, sid)
+                return stop(journal, session) if action == 'stop' else refresh(journal, session)
         case ['launch', sid, nonce]:
             close_inherited_fds()
             with registry_lock():

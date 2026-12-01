@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -32,6 +33,16 @@ def starting():
     return {**record, 'state': 'starting', 'binding': binding, 'identity': [802, 803]}
 
 
+def authorized(sid=SID, project=PROJECT, agent='admin-proof', generation=GENERATION):
+    entry = starting()
+    entry['state'] = 'authorized'
+    entry['request'].update(profile='read-only', session_id=sid, project_id=project,
+                            agent_id=agent, generation=generation)
+    entry['binding'].update(source=[[1, 2, 3, 4, 5]], controller=INVOCATION,
+                            executor=[sessions.account_name('s', sid), *entry['identity']])
+    return entry
+
+
 class JournalTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -44,6 +55,7 @@ class JournalTests(unittest.TestCase):
             os.open(path, os.O_RDONLY | os.O_NOFOLLOW))))
         self.enterContext(patch.object(sessions, 'read_control_json',
                                        side_effect=lambda path: json.loads(path.read_text())))
+        self.enterContext(patch.object(sessions, 'PERMITS', Path(tmp.name) / 'permits'))
         self.journal = sessions.Journal(self.base)
 
     def test_reservation_atomically_survives_failed_transition(self):
@@ -70,6 +82,65 @@ class JournalTests(unittest.TestCase):
         path.unlink()
         with self.assertRaises(sessions.SessionError):
             sessions.Journal(self.base)
+
+    def test_missing_journal_fences_scoped_then_global_boot_receipts(self):
+        original = sessions.Journal
+        entries = [authorized(), authorized(NONCE, agent='second'), authorized(PROJECT, project=NONCE)]
+        for entry in entries:
+            sessions.publish_permit(entry)
+        paths = [sessions.permit_path(e['request']['project_id'], e['request']['agent_id']) for e in entries]
+        with patch.object(sessions, 'Journal', side_effect=lambda: original(self.base)), \
+             patch.object(sessions, 'drain_known') as drain, patch.object(sessions, 'wait_for_cleanup'):
+            with self.assertRaisesRegex(sessions.SessionError, 'journal missing'):
+                sessions.reconcile(project_id=PROJECT, revoke=True)
+            self.assertEqual({c.args[0].session_id for c in drain.call_args_list}, {SID, NONCE})
+            self.assertEqual([p.exists() for p in paths], [False, False, True])
+            with self.assertRaisesRegex(sessions.SessionError, 'journal missing'):
+                sessions.assert_idle()
+            with self.assertRaisesRegex(sessions.SessionError, 'journal missing'):
+                sessions.reconcile()
+            self.assertTrue(all(p.with_suffix('.withdrawn').exists() for p in paths))
+            with self.assertRaisesRegex(sessions.SessionError, 'journal missing'):
+                sessions.reconcile(restart=True)
+        self.assertFalse(self.base.exists())
+
+    def test_stop_by_id_uses_exact_boot_receipt_on_unreadable_journal(self):
+        first, other = authorized(), authorized(NONCE, project=NONCE)
+        for entry in (first, other):
+            sessions.publish_permit(entry)
+        unrelated = sessions.permit_path(NONCE, 'admin-proof')
+        original = unrelated.read_bytes()
+        with patch.object(sessions, 'registry_lock', return_value=nullcontext()), \
+             patch.object(sessions, 'Journal', side_effect=PermissionError('unreadable')), \
+             patch.object(sessions, 'drain_known') as drain, patch.object(sessions, 'wait_for_cleanup'):
+            with self.assertRaises(PermissionError):
+                sessions.main(['stop', PROJECT])
+            drain.assert_not_called()
+            with self.assertRaises(PermissionError):
+                sessions.main(['stop', SID])
+            self.assertEqual([call.args[0].session_id for call in drain.call_args_list], [SID])
+        self.assertEqual(unrelated.read_bytes(), original)
+        self.assertFalse(sessions.permit_path(PROJECT, 'admin-proof').exists())
+
+    def test_replay_and_tuple_conflict_preserve_live_successor(self):
+        prior = authorized()
+        prior.update(state='finished', reason='revoked', binding=None)
+        self.journal.save(SID, prior)
+        successor = authorized(NONCE, generation=NONCE)
+        self.journal.save(NONCE, successor)
+        sessions.publish_permit(successor)
+        path = sessions.permit_path(PROJECT, 'admin-proof')
+        before = (path.read_bytes(), self.journal.path.read_bytes())
+        with patch.object(sessions, 'registry_lock', return_value=nullcontext()), \
+             patch.object(sessions, 'Journal', return_value=self.journal), \
+             patch.object(sessions, 'replacement') as replace, patch.object(sessions, 'update_read_lock') as guard:
+            self.assertEqual(sessions.main(['grant', 'read-only', PROJECT, GENERATION, 'admin-proof']),
+                             sessions.result(prior))
+            with self.assertRaisesRegex(sessions.SessionError, 'another request'):
+                sessions.main(['grant', 'developer', PROJECT, GENERATION, 'admin-proof'])
+            replace.assert_not_called()
+            guard.assert_not_called()
+        self.assertEqual((path.read_bytes(), self.journal.path.read_bytes()), before)
 
     def test_schema_checks_launch_evidence_and_foreign_ids(self):
         for changes in ({'invocation': INVOCATION}, {'identity': [False, 123]},
