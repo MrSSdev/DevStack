@@ -161,6 +161,42 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), original)
         drain.assert_not_called()
 
+    def test_retry_requires_matching_withdrawn_reader_before_terminal_receipt(self):
+        entry = authorized()
+        sibling = authorized(NONCE, project=NONCE, generation=NONCE)
+        self.journal.save(SID, entry)
+        session = sessions.lookup(self.journal, SID)
+        session.record.mkdir()
+        (session.record / 'identity-s.json').touch()
+        sessions.publish_permit(entry)
+        sessions.publish_permit(sibling)
+        permit = sessions.permit_path(PROJECT, 'admin-proof')
+        sibling_path = sessions.permit_path(NONCE, 'admin-proof')
+        retained = permit.with_suffix('.withdrawn')
+        def stop():
+            return sessions.stop(self.journal, sessions.lookup(self.journal, SID))['state']
+        with patch.object(sessions, 'drain_known'), patch.object(sessions, 'wait_for_cleanup'), \
+             patch.object(sessions.DurableSession, 'identity', return_value=entry['identity']):
+            with patch.object(sessions, 'wait_response_reader', side_effect=sessions.SessionError('reader busy')) as wait:
+                for _ in range(2):
+                    self.assertEqual(stop(), 'recovery_required')
+                    self.assertEqual(sessions.read_permit(retained), entry)
+                self.assertEqual([call.args[0] for call in wait.call_args_list], [retained, retained])
+            original = retained.read_bytes()
+            retained.unlink()
+            self.assertEqual(stop(), 'recovery_required')
+            retained.write_text(json.dumps({**entry, 'nonce': INVOCATION}))
+            self.assertEqual(stop(), 'recovery_required')
+            self.assertTrue(retained.exists())
+            retained.write_bytes(original)
+            alternate = retained.with_name(SID + '.fixture.withdrawn')
+            alternate.write_bytes(original)
+            self.assertEqual(stop(), 'recovery_required')
+            retained.unlink()
+            self.assertEqual(stop(), 'finished')
+            self.assertFalse(alternate.exists())
+        self.assertEqual(sessions.read_permit(sibling_path), sibling)
+
     def test_replay_and_tuple_conflict_preserve_live_successor(self):
         prior = authorized()
         prior.update(state='finished', reason='revoked', binding=None)

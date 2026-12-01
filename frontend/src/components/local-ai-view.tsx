@@ -12,7 +12,7 @@ type Snapshot = {
   sessions: Receipt[]; last_response?: Record<string, string>
 }
 type Reply = { state: 'idle' | 'streaming' | 'executing' | 'complete' | 'cancelled' | 'failed'
-  text: string; tools: { tool: string; result: string }[]; error: string | null }
+  response_id: string | null; text: string; tools: { tool: string; result: string }[]; error: string | null }
 type Mutation = { op: string; project: string; session?: string; profile?: AccessProfile; error?: string }
 
 const responseLabel: Record<Reply['state'], string> = {
@@ -54,8 +54,8 @@ export function LocalAiView({ csrf }: { csrf: string }) {
   const selected = snapshot?.projects.some(p => p.id === project) ? project : snapshot?.projects[0]?.id
   const assigned = (id: string) => snapshot?.sessions.find(row => row.project_id === id && !terminal(row))
   const active = selected ? assigned(selected) : undefined
-  const responseId = active?.session_id ?? (selected && snapshot?.last_response?.[selected])
-  const response = useRead<Reply>(responseId && selected && snapshot?.admin ? '/api/ai/response/' + selected + '/' + responseId : null, revision)
+  const responseSessionId = active?.session_id ?? (selected && snapshot?.last_response?.[selected])
+  const response = useRead<Reply>(responseSessionId && selected && snapshot?.admin ? '/api/ai/response/' + selected + '/' + responseSessionId : null, revision)
   const busy = !!mutation && !mutation.error
   const enabled = !!snapshot?.admin && !busy
   const reply = response?.value
@@ -81,7 +81,7 @@ export function LocalAiView({ csrf }: { csrf: string }) {
   const projects: PanelList<AiProject> = snapshot ? { state: 'ready', value: snapshot.projects.map(p => {
     const row = assigned(p.id)
     const transition = row && ['reserved', 'stopping', 'recovery_required'].includes(row.state)
-    return { ...p, access: transition ? { state: 'unknown' } :
+    return { ...p, sessionId: row?.session_id ?? null, access: transition ? { state: 'unknown' } :
       !p.eligible && !row ? { state: 'error', message: 'Projekt wymaga gotowego, izolowanego środowiska Laravel.' } :
         { state: 'ready', value: row?.profile ?? 'none' },
       profileChange: mutation?.op === 'profile' && mutation.project === p.id && mutation.profile ?
@@ -104,7 +104,7 @@ export function LocalAiView({ csrf }: { csrf: string }) {
         if (busy) return
         const target = { op: 'profile', project: change.projectId, profile: change.profile }
         void operate('profile', { project: change.projectId, profile: change.profile,
-          previous: assigned(change.projectId)?.session_id ?? null, generation: crypto.randomUUID().replaceAll('-', '') }, target)
+          previous: change.previousSessionId, generation: crypto.randomUUID().replaceAll('-', '') }, target)
       } : undefined,
     }} agentSessions={{ sessions, onRequestStop: snapshot?.admin ? id => {
       const row = snapshot.sessions.find(item => item.session_id === id)
@@ -124,8 +124,8 @@ export function LocalAiView({ csrf }: { csrf: string }) {
           !reply || reply.state === 'streaming' || reply.state === 'executing'}
           onClick={() => { if (active) void operate('chat', { project: selected, session: active.session_id, prompt, model },
             { op: 'chat', project: active.project_id }) }}>Wyślij do modelu</Button>
-          {selected && responseId && reply?.state === 'streaming' && <Button variant="outline" disabled={!enabled}
-            onClick={() => void operate('cancel', { project: selected, session: responseId },
+          {selected && responseSessionId && reply?.state === 'streaming' && reply.response_id && <Button variant="outline" disabled={!enabled}
+            onClick={() => void operate('cancel', { project: selected, session: responseSessionId, response: reply.response_id },
               { op: 'cancel', project: selected })}>Anuluj odpowiedź</Button>}</div>
         {!active && <p>Przydziel projekt, aby rozpocząć sesję.</p>}
         {response?.error && <p role="alert">{response.error}</p>}

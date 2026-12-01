@@ -69,6 +69,35 @@ class LocalModel(unittest.TestCase):
                     fixture.release_finish.set()
                     worker.join(2)
 
+    def test_delayed_cancel_cannot_close_successor_on_same_session(self):
+        with TemporaryDirectory() as folder, serve_fixture() as fixture, patch.object(ai, 'admin_enabled', return_value=True):
+            permit = Path(folder) / 'permit'
+            permit.touch()
+            project, sid = 'a' * 32, 'b' * 32
+            req = {'session_id': sid, 'project_id': project, 'profile': 'developer'}
+            transport = ai.LocalTransport(*fixture.server_address)
+            body = b'{"stream":true,"messages":[{"role":"user","content":"fixture"}]}'
+            first = ai.Response(transport.chat(body), req)
+            first.run(os.open(permit, os.O_RDONLY), permit, lambda: True)
+            self.assertEqual(first.state, 'complete')
+            fixture.scenario = 'paced-text'
+            fixture.stream_started.clear()
+            successor = ai.Response(transport.chat(body), req)
+            adapter = ai.LocalAI(dict)
+            adapter.responses[sid] = successor
+            worker = Thread(target=successor.run, args=(os.open(permit, os.O_RDONLY), permit, lambda: True))
+            worker.start()
+            try:
+                self.assertTrue(fixture.stream_started.wait(2))
+                with self.assertRaisesRegex(ValueError, 'no longer active'):
+                    adapter.cancel({'project': project, 'session': sid, 'response': first.id})
+                self.assertEqual(adapter.response({'project': project, 'session': sid})['response_id'], successor.id)
+                self.assertEqual(successor.state, 'streaming')
+            finally:
+                fixture.release_finish.set()
+                worker.join(2)
+            self.assertEqual(successor.state, 'complete')
+
     def test_durable_stop_cancels_pending_reader_when_permit_rename_fails(self):
         with TemporaryDirectory() as folder, serve_fixture(scenario='late-project') as fixture:
             journal = SimpleNamespace(path=Path(folder) / 'journal.json')

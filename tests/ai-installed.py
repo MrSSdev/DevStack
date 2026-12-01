@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import runpy
 import secrets
+import select
 import ssl
 import subprocess
 import sys
@@ -66,6 +67,10 @@ class Panel:
     def chat(self, row, **kwargs):
         return self.request('/api/ai/chat', {'project': row['project_id'], 'session': row['session_id'],
                                           'prompt': 'Exercise the assigned synthetic Laravel project.', 'model': MODEL}, **kwargs)
+
+    def cancel(self, row, response, **kwargs):
+        return self.request('/api/ai/cancel', {'project': row['project_id'], 'session': row['session_id'],
+                                               'response': response}, **kwargs)
 
     def response(self, row):
         return self.request('/api/ai/response/' + row['project_id'] + '/' + row['session_id'])
@@ -136,11 +141,20 @@ def runtime(panel, fixture, project, other):
     fixture.scenario = 'slow'
     fixture.disconnected.clear()
     fixture.stream_started.clear()
-    panel.chat(row)
+    first = panel.chat(row)['response_id']
     assert fixture.stream_started.wait(5) and panel.response(row)['state'] == 'streaming'
-    panel.request('/api/ai/cancel', {'project': project, 'session': row['session_id']})
+    assert panel.cancel(row, first)['response_id'] == first
     assert panel.finished(row, 'cancelled') and fixture.disconnected.wait(4)
     assert support['session_command']('status', row['session_id'])['state'] == 'authorized'
+    fixture.scenario = 'paced-text'
+    fixture.release_finish.clear()
+    successor = panel.chat(row)['response_id']
+    assert first != successor
+    panel.cancel(row, first, status=422)
+    assert panel.response(row)['state'] == 'streaming'
+    fixture.release_finish.set()
+    assert panel.finished(row, 'complete')['response_id'] == successor
+    print('PASS E2.4a delayed cancel refused while successor response completed on the same grant', flush=True)
     print('PASS E2.4a installed discovery, streamed text, model/protocol errors, timeout and transport cancellation', flush=True)
 
     sibling = support['session_command']('grant', 'developer', other, secrets.token_hex(16), 'unaffected')
@@ -152,6 +166,29 @@ def runtime(panel, fixture, project, other):
     try:
         until(sibling_running, timeout=100)
         assert not marker.exists()
+        # A controlled reader deliberately delays closing this fixture grant.
+        # It holds only the existing shared permit lock used by inference.
+        permit = Path('/run/devstack-agent-permits') / (project + '.local-llama-cpp.permit')
+        receipt = permit.with_suffix('.withdrawn')
+        reader = subprocess.Popen(['sudo', '/usr/bin/python3', '-I', '-S', '-c',
+                                   'import fcntl,sys; f=open(sys.argv[1],"rb"); fcntl.flock(f,fcntl.LOCK_SH); '
+                                   'print("ready",flush=True); sys.stdin.buffer.read(1)', str(permit)],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            assert select.select([reader.stdout], [], [], 5)[0] and reader.stdout.readline() == b'ready\n'
+            for _ in range(2):
+                panel.request('/api/ai/stop', {'project': project, 'session': row['session_id']}, status=422)
+                assert support['session_command']('status', row['session_id'], success=False)['state'] == 'recovery_required'
+                sudo('test', '-f', receipt)
+                assert sibling_running()
+        finally:
+            reader.stdin.close()
+            reader.wait(timeout=5)
+            reader.stdout.close()
+        assert panel.stop(row)['state'] == 'finished' and sibling_running()
+        sudo('test', '!', '-e', receipt)
+        row = panel.profile(project, 'developer')
+        print('PASS E2.4a two withdrawals retained the exact busy receipt until reader release, sibling stayed running', flush=True)
         for action in ('stop', 'revoke'):
             fixture.scenario = 'late-project'
             for event in (fixture.tool_deltas, fixture.release_finish, fixture.late_finish):

@@ -892,6 +892,21 @@ def wait_response_reader(path):
         os.close(fd)
 
 
+def retained_reader_receipt(permit, entry, *, required):
+    sid = entry['request']['session_id']
+    matches = []
+    for path in (permit, permit.with_suffix('.withdrawn'), *PERMITS.glob(sid + '.*.withdrawn')):
+        prior = read_permit(path)
+        if prior is None or prior['request']['session_id'] != sid:
+            continue
+        if any(prior[key] != entry[key] for key in ('request', 'nonce', 'identity', 'binding')):
+            raise SessionError('Inconsistent retained withdrawal receipt')
+        matches.append(path)
+    if len(matches) > 1 or required and not matches:
+        raise SessionError('Missing or ambiguous retained withdrawal receipt')
+    return matches[0] if matches else None
+
+
 def drain_boot_receipts(*, project=None, agent=None, sid=None, journal=None):
     """Caller holds the registry or boot lock. Only validated receipts identify a worker."""
     failures = []
@@ -963,7 +978,7 @@ def stop(journal, session, reason='stopped'):
             drain_boot_receipts(sid=sid, journal=journal)
         return result(entry)
     withdrawn = None
-    check_retained = False
+    require_reader = entry['state'] in ('recovery_required', 'stopping') and entry['binding'] is not None
     if agent:
         req = session.request()
         permit = permit_path(req['project_id'], req['agent_id'])
@@ -972,7 +987,7 @@ def stop(journal, session, reason='stopped'):
         except ERRORS:
             # The durable stopping checkpoint independently bars dispatch when
             # /run is unavailable. Still drain on failure of either store.
-            check_retained = True
+            require_reader = True
     try:
         session.entry = entry = journal.save(sid, {**entry, 'state': 'stopping', 'reason': None})
     except ERRORS:
@@ -995,15 +1010,12 @@ def stop(journal, session, reason='stopped'):
             identity = None
         uncertain = 'cleanup-unconfirmed'
         wait_for_cleanup(session, identity)
-        if withdrawn is not None:
-            wait_response_reader(withdrawn)
-        elif check_retained:
-            # A rename or its fsync failed. The durable checkpoint also
-            # cancels a pending reader. Confirm its exact receipt is free.
-            for candidate in (permit, permit.with_suffix('.withdrawn'), *PERMITS.glob(sid + '.*.withdrawn')):
-                prior = read_permit(candidate)
-                if prior and prior['nonce'] == entry['nonce'] and prior['request'] == req:
-                    wait_response_reader(candidate)
+        if agent:
+            # A previous attempt may already have moved the permit. Its
+            # reader is still pinned to that inode until cleanup is proved.
+            retained = retained_reader_receipt(permit, entry, required=require_reader or withdrawn is not None)
+            if retained is not None:
+                wait_response_reader(retained)
         uncertain = 'output-unconfirmed'
         if os.path.lexists(session.output):
             private_directory(session.record)
@@ -1033,8 +1045,8 @@ def stop(journal, session, reason='stopped'):
     except ERRORS:
         pass
     else:
-        if agent:
-            forget_withdrawal(entry, withdrawn)
+        if agent and retained is not None and retained.suffix == '.withdrawn':
+            forget_withdrawal(entry, retained)
         return result(terminal)
     return result(journal.save(sid, {**entry, 'state': 'recovery_required', 'reason': uncertain}))
 

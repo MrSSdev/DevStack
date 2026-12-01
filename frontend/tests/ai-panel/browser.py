@@ -82,11 +82,15 @@ def check_panel(browser, origin, width, height, theme, output):
     page.keyboard.press("ArrowRight")
     expect(access.get_by_role("radio", name="Deweloper")).to_be_checked()
     assert page.evaluate("aiPanelFixture.profileRequests") == []
+    page.evaluate("aiPanelFixture.replaceGrant()")
+    expect(apply_profile).to_be_disabled()
+    expect(access.get_by_role("radio", name="Tylko odczyt")).to_be_checked()
+    access.get_by_role("radio", name="Deweloper").check()
     page.keyboard.press("Tab")
     expect(apply_profile).to_be_focused()
     page.keyboard.press("Enter")
     assert page.evaluate("aiPanelFixture.profileRequests") == [
-        {"projectId": "alpha", "agentId": "agent-a", "profile": "developer"},
+        {"projectId": "alpha", "agentId": "agent-a", "profile": "developer", "previousSessionId": "second-assignment"},
     ]
     expect(apply_profile).to_be_disabled()
     expect(access.get_by_role("radio", name="Deweloper")).to_be_disabled()

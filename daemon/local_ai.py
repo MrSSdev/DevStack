@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import select
+import secrets
 import socket
 import struct
 import threading
@@ -173,6 +174,7 @@ class Response:
     def __init__(self, call, req):
         self.call = call
         self.req = req
+        self.id = secrets.token_hex(16)
         self.lock = threading.Lock()
         self.state = 'streaming'
         self.text = ''
@@ -182,7 +184,7 @@ class Response:
 
     def view(self):
         with self.lock:
-            return {'state': self.state, 'text': self.text, 'tools': self.results, 'error': self.error}
+            return {'response_id': self.id, 'state': self.state, 'text': self.text, 'tools': self.results, 'error': self.error}
 
     def cancel(self):
         with self.lock:
@@ -370,16 +372,21 @@ class LocalAI:
         fields(data, 'project', 'session')
         response = self.responses.get(sessions.identifier(data['session']))
         if response is None:
-            return {'state': 'idle', 'text': '', 'tools': [], 'error': None}
+            return {'response_id': None, 'state': 'idle', 'text': '', 'tools': [], 'error': None}
         if response.req['project_id'] != data['project']:
             raise ValueError('Wrong response scope')
         return response.view()
 
     def cancel(self, data):
-        self.response(data)
-        response = self.responses.get(data['session'])
-        if response is None:
-            raise ValueError('No active response')
+        fields(data, 'project', 'session', 'response')
+        project, sid = sessions.identifier(data['project']), sessions.identifier(data['session'])
+        target = sessions.identifier(data['response'])
+        response = self.responses.get(sid)
+        if response is None or response.req['project_id'] != project or response.id != target:
+            raise ValueError('Selected response is no longer active')
+        with sessions.administrative_journal(sid=sid, project=project, agent=AGENT) as journal:
+            if scope(journal, sid, project).request() != response.req:
+                raise ValueError('Response session changed')
         response.cancel()
         return response.view()
 
@@ -424,4 +431,4 @@ class LocalAI:
                 del self.responses[retired]
             self.responses[sid] = response
             self.responses.move_to_end(sid)
-        return {'state': 'accepted', 'session': sid}
+        return {'state': 'accepted', 'session': sid, 'response_id': response.id}

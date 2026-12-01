@@ -43,7 +43,15 @@ async function exercise(browser, mobile) {
       return response.json();
     }, url);
     const snapshot = async () => (await browserJson('/api/ai/state')).result;
-    const responseState = async row => (await browserJson('/api/ai/response/' + project + '/' + row.session_id)).result.state;
+    const responseFor = async row => (await browserJson('/api/ai/response/' + project + '/' + row.session_id)).result;
+    async function adminRequest(op, data) {
+      return page.evaluate(async ({ op, data }) => {
+        const { csrf } = await (await fetch('/api/session')).json();
+        const response = await fetch('/api/ai/' + op, { method: 'POST', headers: {
+          'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, body: JSON.stringify(data) });
+        return { status: response.status, result: (await response.json()).result };
+      }, { op, data });
+    }
     const assigned = async () => (await snapshot()).sessions.find(s => s.project_id === project &&
       !['finished', 'failed'].includes(s.state));
     async function change(label) {
@@ -55,8 +63,18 @@ async function exercise(browser, mobile) {
       await page.getByRole('status').filter({ hasText: 'Potwierdzony profil' }).getByText(label, { exact: true }).waitFor();
       return (await res.json()).result;
     }
-    const row = await change('Tylko odczyt');
+    let row = await change('Tylko odczyt');
     assert.equal((await assigned()).session_id, row.session_id);
+    await page.getByRole('radio', { name: 'Deweloper', exact: true }).check();
+    const prior = row.session_id;
+    const replaced = await adminRequest('profile', { project, profile: 'read-only', previous: prior,
+      generation: require('node:crypto').randomBytes(16).toString('hex') });
+    assert.equal(replaced.status, 200);
+    row = replaced.result;
+    assert.notEqual(row.session_id, prior);
+    await page.getByText(row.session_id, { exact: true }).waitFor();
+    assert.ok(await page.getByRole('radio', { name: 'Tylko odczyt' }).isChecked());
+    assert.ok(await page.getByRole('button', { name: 'Zleć zmianę profilu' }).isDisabled());
     async function startResponse() {
       await page.getByLabel('Polecenie').fill('Show stream progress for my assigned project.');
       await page.getByRole('button', { name: 'Wyślij do modelu' }).click();
@@ -64,6 +82,18 @@ async function exercise(browser, mobile) {
       await page.getByRole('status').filter({ hasText: 'Odbieranie odpowiedzi' }).waitFor();
     }
     await startResponse();
+    const first = (await responseFor(row)).response_id;
+    const cancelled = page.waitForResponse(r => r.url() === origin + '/api/ai/cancel');
+    await page.getByRole('button', { name: 'Anuluj odpowiedź' }).click();
+    const receipt = await cancelled;
+    assert.equal(receipt.status(), 200);
+    assert.equal(receipt.request().postDataJSON().response, first);
+    await page.getByRole('status').filter({ hasText: 'Anulowano odbiór odpowiedzi' }).waitFor();
+    await startResponse();
+    const next = await responseFor(row);
+    assert.notEqual(next.response_id, first);
+    assert.equal((await adminRequest('cancel', { project, session: row.session_id, response: first })).status, 422);
+    assert.equal((await responseFor(row)).state, 'streaming');
     await page.getByRole('button', { name: 'Zatrzymaj sesję' }).click();
     const dialog = page.getByRole('alertdialog');
     await dialog.getByText(row.session_id, { exact: true }).waitFor();
@@ -71,7 +101,7 @@ async function exercise(browser, mobile) {
     assert.equal((await assigned()).state, 'authorized');
     await page.getByRole('button', { name: 'Zatrzymaj sesję' }).click();
     const stopped = page.waitForResponse(r => r.url() === origin + '/api/ai/stop');
-    assert.equal(await responseState(row), 'streaming');
+    assert.equal((await responseFor(row)).state, 'streaming');
     await dialog.getByRole('button', { name: 'Potwierdź zatrzymanie' }).click();
     assert.equal((await (await stopped).json()).result.session_id, row.session_id);
     await page.getByRole('status').filter({ hasText: 'Potwierdzony profil' }).getByText('Brak dostępu', { exact: true }).waitFor();
@@ -79,7 +109,7 @@ async function exercise(browser, mobile) {
     const developer = await change('Deweloper');
     assert.equal((await assigned()).profile, 'developer');
     await startResponse();
-    assert.equal(await responseState(developer), 'streaming');
+    assert.equal((await responseFor(developer)).state, 'streaming');
     await change('Brak dostępu');
     assert.equal(await assigned(), undefined);
     assert.equal((await snapshot()).sessions.find(s => s.session_id === developer.session_id).reason, 'revoked');
@@ -96,7 +126,7 @@ async function exercise(browser, mobile) {
     await page.screenshot({ path: path.join(results, mobile ? 'mobile.png' : 'desktop.png') });
     assert.deepEqual(errors, []);
     console.log('PASS E2.5 installed Chromium', mobile ? '360x800' : '1366x900',
-      'real login, project assignment, confirmed profiles, exact session stop/cancel, revoke, PWA worker and reflow');
+      'real login, same-profile successor resets draft, exact response cancel and stale refusal, session stop/revoke, PWA worker and reflow');
   } finally {
     await context.close();
   }
