@@ -795,8 +795,10 @@ def read_permit(path):
         raise SessionError('Invalid boot-local agent permission')
     validate_record(request.get('session_id'), entry)
     expected = permit_path(request['project_id'], request['agent_id'])
+    # A second withdrawal for an occupied filename retains its own evidence.
+    separate = re.fullmatch(request['session_id'] + r'\.[a-zA-Z0-9_-]{1,64}\.withdrawn', path.name)
     if (request['profile'] not in AGENT_PROFILES or entry['state'] not in ('authorized', 'starting')
-            or path not in (expected, expected.with_suffix('.withdrawn'))):
+            or not (path in (expected, expected.with_suffix('.withdrawn')) or path.parent == PERMITS and separate)):
         raise SessionError('Invalid boot-local agent permission')
     return entry
 
@@ -826,13 +828,27 @@ def withdraw(path, entry):
     # explicit new grant can publish a permit; restart never reconstructs it.
     original = read_permit(path)
     if original is not None and (original['nonce'], original['request']) == (entry['nonce'], entry['request']):
-        os.replace(path, path.with_suffix('.withdrawn'))
+        target = path.with_suffix('.withdrawn')
+        if os.path.lexists(target):
+            # Never overwrite an older or unrecognized receipt. Reserve a
+            # distinct protected destination before moving the positive permit.
+            fd, name = tempfile.mkstemp(prefix=entry['request']['session_id'] + '.',
+                                        suffix='.withdrawn', dir=PERMITS)
+            os.close(fd)
+            target = Path(name)
+        os.replace(path, target)
         sync_directory(PERMITS)
+        return target
 
 
 def drain_known(session):
     if session.observe()[0] not in STOPPED:
         run([SYSTEMCTL, 'stop', '--', session.unit], timeout=8)
+
+
+def drain_and_confirm(session):
+    drain_known(session)
+    wait_for_cleanup(session, session.entry['identity'])
 
 
 def drain_boot_receipts(*, project=None, agent=None, sid=None, journal=None):
@@ -848,17 +864,20 @@ def drain_boot_receipts(*, project=None, agent=None, sid=None, journal=None):
                     or (agent is not None and agent != req['agent_id'])
                     or (sid is not None and sid != req['session_id'])):
                 continue
-            if path.suffix == '.permit':
-                withdraw(path, entry)
             session = DurableSession(SESSION_STATE, req['session_id'], entry)
-            drain_known(session)
-            wait_for_cleanup(session, entry['identity'])
+            try:
+                if path.suffix == '.permit':
+                    path = withdraw(path, entry) or path.with_suffix('.withdrawn')
+            finally:
+                # Even if the boot filesystem rejects the rename or fsync, a
+                # readable receipt can still identify a worker to stop.
+                drain_and_confirm(session)
             if journal is not None:
                 durable = journal.record_for(session.session_id)
                 if (durable is None or durable['state'] not in TERMINAL or durable['request'] != req
                         or durable['nonce'] != entry['nonce'] or durable['identity'] != entry['identity']):
                     raise SessionError('Permission withdrawal lacks a matching terminal receipt')
-                forget_withdrawal(entry)
+                forget_withdrawal(entry, path)
         except ERRORS as exc:
             failures.append(exc)
     if failures:
@@ -883,9 +902,10 @@ def recover_on_storage_error(*, skip_busy=False, **scope):
         raise
 
 
-def forget_withdrawal(entry):
+def forget_withdrawal(entry, path=None):
     req = entry['request']
-    path = permit_path(req['project_id'], req['agent_id']).with_suffix('.withdrawn')
+    if path is None:
+        path = permit_path(req['project_id'], req['agent_id']).with_suffix('.withdrawn')
     prior = read_permit(path)
     if prior is not None and (prior['nonce'], prior['request']) == (entry['nonce'], req):
         path.unlink()
@@ -899,10 +919,11 @@ def stop(journal, session, reason='stopped'):
         if agent:
             drain_boot_receipts(sid=sid, journal=journal)
         return result(entry)
+    withdrawn = None
     if agent:
         req = session.request()
         try:
-            withdraw(permit_path(req['project_id'], req['agent_id']), entry)
+            withdrawn = withdraw(permit_path(req['project_id'], req['agent_id']), entry)
         except ERRORS:
             # The durable stopping checkpoint independently bars dispatch when
             # /run is unavailable. Still drain on failure of either store.
@@ -911,8 +932,7 @@ def stop(journal, session, reason='stopped'):
         session.entry = entry = journal.save(sid, {**entry, 'state': 'stopping', 'reason': None})
     except ERRORS:
         # A failed journal checkpoint cannot keep a verified service alive.
-        drain_known(session)
-        wait_for_cleanup(session, entry['identity'])
+        drain_and_confirm(session)
         raise
     uncertain = 'unit-unconfirmed'
     try:
@@ -944,7 +964,7 @@ def stop(journal, session, reason='stopped'):
         pass
     else:
         if agent:
-            forget_withdrawal(entry)
+            forget_withdrawal(entry, withdrawn)
         return result(terminal)
     return result(journal.save(sid, {**entry, 'state': 'recovery_required', 'reason': uncertain}))
 

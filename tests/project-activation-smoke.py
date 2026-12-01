@@ -421,12 +421,15 @@ def check_missing_session_state(slugs, ids, grant, dispatch, unavailable):
     # Stop the periodic observer so the scoped CLI is the first observer of
     # the missing directory. Restart the actual daemon during the same outage.
     saved = SESSION_ROOT.with_name('acceptance-saved-' + secrets.token_hex(16))
+    foreign = executor_unit(secrets.token_hex(16))
     run('sudo', 'systemctl', 'stop', 'devstackd')
     try:
+        run('sudo', 'systemd-run', '--quiet', '--collect', '--unit=' + foreign, '/usr/bin/sleep', '120')
         run('sudo', 'mv', '-T', str(SESSION_ROOT), str(saved))
         try:
             assert 'journal missing' in pilot('restart', a, success=False)
             assert not active(running[a]) and active(running[b])
+            run('systemctl', 'is-active', '--quiet', foreign)
             for entry in (parked[a], running[a]):
                 run('sudo', 'test', '!', '-e', permission(entry))
                 run('sudo', 'test', '-f', permission(entry).removesuffix('.permit') + '.withdrawn')
@@ -438,6 +441,8 @@ def check_missing_session_state(slugs, ids, grant, dispatch, unavailable):
             for entry in (parked[b], running[b]):
                 run('sudo', 'test', '!', '-e', permission(entry))
                 run('sudo', 'test', '-f', permission(entry).removesuffix('.permit') + '.withdrawn')
+            run('systemctl', 'is-active', '--quiet', foreign)
+            run('sudo', 'systemctl', 'stop', foreign)
             # All workers are gone now. Durable state is still unaccounted for.
             assert 'journal missing' in pilot('restart', a, success=False)
             assert 'journal missing' in session_command('grant', 'read-only', ids[b], secrets.token_hex(16),
@@ -446,6 +451,7 @@ def check_missing_session_state(slugs, ids, grant, dispatch, unavailable):
         finally:
             run('sudo', 'mv', '-T', str(saved), str(SESSION_ROOT))
     finally:
+        run('sudo', 'systemctl', 'stop', foreign, check=False)
         run('sudo', 'systemctl', 'start', 'devstackd')
         wait_manager()
     for entry in (*parked.values(), *running.values()):
@@ -456,7 +462,7 @@ def check_missing_session_state(slugs, ids, grant, dispatch, unavailable):
     until(lambda: session_running(fresh['session_id']))
     assert session_command('stop', fresh['session_id'])['state'] == 'finished'
     print('PASS: absent state blocked hosting and new issuance, project revoke fenced parked and running '
-          'targets only, daemon restart fenced the independent grants, restoration required reauthorization',
+          'targets only, daemon restart fenced the independent grants, unknown unit preserved, explicit reauthorization',
           flush=True)
 
 

@@ -122,6 +122,45 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(unrelated.read_bytes(), original)
         self.assertFalse(sessions.permit_path(PROJECT, 'admin-proof').exists())
 
+    def test_unrecognized_evidence_survives_recovery_and_drain_survives_fence_error(self):
+        entry = authorized()
+        sessions.publish_permit(entry)
+        unknown = sessions.PERMITS / 'unknown'
+        unknown.write_text('ordinary unrelated fixture')
+        with patch.object(sessions, 'withdraw', side_effect=OSError('boot store read-only')), \
+             patch.object(sessions, 'drain_known') as drain, patch.object(sessions, 'wait_for_cleanup'):
+            with self.assertRaisesRegex(sessions.SessionError, 'permission cleanup'):
+                sessions.drain_boot_receipts(sid=SID)
+        self.assertEqual([call.args[0].session_id for call in drain.call_args_list], [SID])
+        self.assertEqual(unknown.read_text(), 'ordinary unrelated fixture')
+
+    def test_withdrawal_preserves_an_occupied_unknown_receipt(self):
+        entry = authorized()
+        sessions.publish_permit(entry)
+        active = sessions.permit_path(PROJECT, 'admin-proof')
+        unknown = active.with_suffix('.withdrawn')
+        unknown.write_text('unrelated fixture')
+        with patch.object(sessions, 'drain_and_confirm') as drain:
+            with self.assertRaisesRegex(sessions.SessionError, 'permission cleanup'):
+                sessions.drain_boot_receipts(sid=SID)
+        self.assertEqual([call.args[0].session_id for call in drain.call_args_list], [SID])
+        self.assertFalse(active.exists())
+        self.assertEqual(unknown.read_text(), 'unrelated fixture')
+        retained, = set(sessions.boot_receipts()) - {unknown}
+        self.assertEqual(sessions.read_permit(retained), entry)
+
+    def test_busy_periodic_registry_does_not_revoke_a_healthy_grant(self):
+        entry = authorized()
+        sessions.publish_permit(entry)
+        path = sessions.permit_path(PROJECT, 'admin-proof')
+        original = path.read_bytes()
+        with patch.object(sessions, 'registry_lock', side_effect=BlockingIOError()), \
+             patch.object(sessions, 'drain_known') as drain, self.assertRaises(BlockingIOError):
+            with sessions.recovery_registry_lock(blocking=False):
+                self.fail('Periodic observer entered a busy registry')
+        self.assertEqual(path.read_bytes(), original)
+        drain.assert_not_called()
+
     def test_replay_and_tuple_conflict_preserve_live_successor(self):
         prior = authorized()
         prior.update(state='finished', reason='revoked', binding=None)
