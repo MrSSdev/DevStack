@@ -21,7 +21,7 @@ DIGEST = re.compile(r'[a-f0-9]{64}')
 
 # First installation and update publish the same file inventory.
 BACKEND = ('security.php', 'mail-preview.php', 'notifications.php', 'versions.php', 'public/index.php')
-DAEMON = ('devstackd.py', 'llama_cpp_protocol.py', 'llama_cpp_transport.py',
+DAEMON = ('devstackd.py', 'llama_cpp_protocol.py', 'llama_cpp_transport.py', 'local_ai.py', 'ai_project_tools.py',
           'wsl_ca.py', 'project_frameworks.py', 'extension_manifest.py',
           'extension_instructions.py', 'extension_instruction_worker.py', 'project_isolation_preflight.py',
           'project_pilot.py', 'project_executor.py', 'project_registered_executor.py',

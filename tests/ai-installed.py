@@ -1,0 +1,249 @@
+"""Separate installed runtime and authenticated browser gates on the disposable Programmer runner."""
+import argparse
+from contextlib import contextmanager
+from http.cookiejar import CookieJar
+import json
+import os
+from pathlib import Path
+import runpy
+import secrets
+import ssl
+import subprocess
+import sys
+import time
+from urllib.error import HTTPError
+from urllib.request import HTTPCookieProcessor, HTTPSHandler, ProxyHandler, Request, build_opener
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / 'fixtures/llama_cpp'))
+from server import MODEL, serve_fixture
+
+support = runpy.run_path(str(ROOT / 'project-activation-smoke.py'))
+until = support['until']
+base = 'https://devstack.test'
+config_file = '/etc/devstack/server.json'
+project_path = Path.home() / 'projects/programmer-livewire'
+marker = project_path / 'resources/css/ai-local.css'
+
+
+def sudo(*args, **kwargs):
+    return subprocess.run(['sudo', *map(str, args)], check=True, **kwargs)
+
+
+class Panel:
+    def __init__(self):
+        cert = Path(os.environ['RUNNER_TEMP']) / 'programmer-public-ca.pem'
+        self.opener = build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()),
+                                   HTTPSHandler(context=ssl.create_default_context(cafile=str(cert))))
+        self.csrf = self.request('/api/session')['csrf']
+
+    def request(self, path, body=None, *, status=200, headers=None):
+        request_headers = {'Origin': base, 'Content-Type': 'application/json', 'X-CSRF-Token': getattr(self, 'csrf', '')}
+        request_headers.update(headers or {})
+        req = Request(base + path, headers=request_headers, data=None if body is None else json.dumps(body).encode())
+        try:
+            reply = self.opener.open(req, timeout=45)
+        except HTTPError as exc:
+            reply = exc
+        with reply:
+            payload = json.load(reply)
+            assert reply.status == status, (path, reply.status, payload.get('error'))
+            return payload.get('result', payload)
+
+    def snapshot(self):
+        return self.request('/api/ai/state')
+
+    def login(self, password):
+        self.csrf = self.request('/api/login', {'password': password})['csrf']
+
+    def profile(self, project, profile, previous=None):
+        return self.request('/api/ai/profile', {'project': project, 'profile': profile, 'previous': previous,
+                                                'generation': secrets.token_hex(16)})
+
+    def stop(self, row):
+        return self.request('/api/ai/stop', {'project': row['project_id'], 'session': row['session_id']})
+
+    def chat(self, row, **kwargs):
+        return self.request('/api/ai/chat', {'project': row['project_id'], 'session': row['session_id'],
+                                          'prompt': 'Exercise the assigned synthetic Laravel project.', 'model': MODEL}, **kwargs)
+
+    def response(self, row):
+        return self.request('/api/ai/response/' + row['project_id'] + '/' + row['session_id'])
+
+    def finished(self, row, expected):
+        def done():
+            response = self.response(row)
+            return response if response['state'] in ('complete', 'cancelled', 'failed') else None
+        response = until(done, timeout=260)
+        assert response['state'] == expected, response
+        return response
+
+    def available(self, state):
+        return until(lambda: self.snapshot()['availability']['state'] == state, timeout=20)
+
+
+@contextmanager
+def endpoint(port):
+    before = sudo('cat', config_file, capture_output=True).stdout
+    config = json.loads(before)
+    config['llama_cpp'] = {'host': '127.0.0.1', 'port': port}
+    # The source is the freshly installed root-only config on a disposable runner.
+    def write(value):
+        sudo('/usr/bin/python3', '-I', '-S', '-c',
+             'import os,sys,tempfile; fd,name=tempfile.mkstemp(dir="/etc/devstack"); '
+             'f=os.fdopen(fd,"wb"); f.write(sys.stdin.buffer.read()); f.close(); os.replace(name,sys.argv[1])',
+             config_file, input=value)
+    try:
+        write(json.dumps(config).encode())
+        yield
+    finally:
+        write(before)
+
+
+def runtime(panel, fixture, project, other):
+    status = panel.snapshot()
+    assert status['admin'] and status['agent'] == 'local-llama-cpp'
+    panel.available('loading')
+    panel.available('ready')
+    fixture.scenario = 'unknown-health'
+    panel.available('unknown')
+    fixture.scenario = 'text'
+    panel.available('ready')
+    row = panel.profile(project, 'developer')
+    panel.chat({**row, 'project_id': other}, status=422)
+    for scenario, expected in [('text', 'complete'), ('model-error', 'failed'), ('malformed', 'failed'),
+                               ('aborted', 'failed'), ('timeout', 'failed'), ('tool', 'failed')]:
+        fixture.scenario = scenario
+        panel.chat(row)
+        reply = panel.finished(row, expected)
+        if scenario == 'text':
+            assert reply['text'] == 'Hello from the fixture.' and not reply['tools']
+        if scenario == 'timeout':
+            assert reply['error'] == 'io_timeout', reply
+    fixture.scenario = 'slow'
+    fixture.disconnected.clear()
+    panel.chat(row)
+    until(lambda: panel.response(row)['state'] == 'streaming')
+    panel.request('/api/ai/cancel', {'project': project, 'session': row['session_id']})
+    assert panel.finished(row, 'cancelled') and fixture.disconnected.wait(4)
+    assert support['session_command']('status', row['session_id'])['state'] == 'authorized'
+    print('PASS E2.4a installed discovery, streamed text, model/protocol errors, timeout and transport cancellation', flush=True)
+
+    sibling = support['session_command']('grant', 'developer', other, secrets.token_hex(16), 'unaffected')
+    sibling_proc = subprocess.Popen(['sudo', '/usr/bin/python3', '-I', '-S', support['SESSION_CLI'], 'start', '--agent',
+                                     *(sibling[key] for key in ('profile', 'project_id', 'generation', 'agent_id', 'session_id')),
+                                     '--', '/usr/bin/sleep', '900'], stdin=subprocess.DEVNULL)
+    def sibling_running():
+        return sibling_proc.poll() is None and support['session_command']('status', sibling['session_id'])['state'] == 'running'
+    try:
+        until(sibling_running, timeout=100)
+        assert not marker.exists()
+        for action in ('stop', 'revoke'):
+            fixture.scenario = 'late-project'
+            for event in (fixture.tool_deltas, fixture.release_finish, fixture.late_finish):
+                event.clear()
+            panel.chat(row)
+            assert fixture.tool_deltas.wait(5)
+            if action == 'stop':
+                assert panel.stop(row)['state'] == 'finished'
+            else:
+                assert panel.profile(project, 'none', row['session_id'])['state'] == 'revoked'
+            panel.chat(row, status=422)
+            row = panel.profile(project, 'developer')
+            fixture.release_finish.set()
+            assert fixture.late_finish.wait(5)
+            assert not marker.exists() and sibling_running()
+        print('PASS E2.4a both pending withdrawals, late fixture finishes, stale dispatch refused and sibling running', flush=True)
+
+        row = panel.profile(project, 'read-only', row['session_id'])
+        fixture.scenario = 'project'
+        panel.chat(row)
+        panel.finished(row, 'failed')
+        assert not marker.exists()
+        fixture.scenario = 'project-read'
+        panel.chat(row)
+        read = panel.finished(row, 'complete')
+        assert json.loads(read['tools'][0]['result'])['name']
+        print('PASS E2.4a managed RO source read and refused write batch', flush=True)
+
+        row = panel.profile(project, 'developer')
+        fixture.scenario = 'project'
+        panel.chat(row)
+        work = panel.finished(row, 'complete')
+        assert [item['tool'] for item in work['tools']] == ['project_write', 'project_read', 'project_build',
+                                                             'project_test', 'project_browser']
+        assert marker.read_text() == work['tools'][1]['result'] and (project_path / 'public/build/manifest.json').is_file()
+        print('PASS E2.4a installed Developer model tools edited and read Laravel source, built assets, ran PHP tests and opened managed Chromium', flush=True)
+
+        package = project_path / 'package.json'
+        original = package.read_bytes()
+        try:
+            data = json.loads(original)
+            data['scripts']['prebuild'] = 'node .programmer/ai-build-check.cjs'
+            package.write_text(json.dumps(data))
+            script = project_path / '.programmer/ai-build-check.cjs'
+            script.write_text("const fs=require('fs');fs.writeFileSync('.ai-in-build','1');"
+                              "setTimeout(()=>fs.writeFileSync('.ai-after-build','1'),15000)")
+            for action in ('stop', 'revoke'):
+                row = panel.profile(project, 'developer')
+                panel.chat(row)
+                started = project_path / '.ai-in-build'
+                until(started.exists, timeout=120)
+                if action == 'stop':
+                    assert panel.stop(row)['state'] == 'finished'
+                else:
+                    assert panel.profile(project, 'none', row['session_id'])['state'] == 'revoked'
+                support['session_cleanup'](row['session_id'])
+                panel.finished(row, 'failed')
+                assert sibling_running()
+                started.unlink()
+            time.sleep(15.5)
+            assert not (project_path / '.ai-after-build').exists()
+            print('PASS E2.4a active stop and revoke synchronously removed runtime resources and prevented later writes', flush=True)
+        finally:
+            package.write_bytes(original)
+    finally:
+        support['session_command']('stop', sibling['session_id'])
+        sibling_proc.wait(timeout=15)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('gate', choices=('runtime', 'panel'))
+    gate = parser.parse_args().gate
+    assert os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted' and os.getuid() != 0
+    assert project_path.is_dir() and Path('/proc/1/comm').read_text().strip() == 'systemd'
+    registry = json.loads(sudo('cat', support['REGISTRY'], capture_output=True).stdout)
+    project, other = (registry[key]['project_id'] for key in ('programmer-livewire', 'programmer-neighbor'))
+    password = secrets.token_urlsafe(24)
+    try:
+        with serve_fixture(loading_checks=2, slow_delay=3) as fixture, endpoint(fixture.server_address[1]):
+            panel = Panel()
+            assert panel.snapshot()['admin'] is False
+            payload = {'project': project, 'profile': 'developer', 'previous': None, 'generation': secrets.token_hex(16)}
+            panel.request('/api/ai/profile', payload, status=403)
+            if gate == 'panel':
+                subprocess.run(['node', str(ROOT / 'ai-installed-browser.cjs'), 'passwordless', project],
+                               check=True, timeout=90)
+            sudo('php', '/opt/devstack/scripts/configure-auth.php', '--password',
+                 input=(password + '\n' + password + '\n').encode(), stdout=subprocess.DEVNULL)
+            panel.request('/api/ai/profile', payload, status=401)
+            panel.login(password)
+            for headers in ({'Origin': 'https://wrong.invalid'}, {'X-CSRF-Token': 'invalid'}):
+                panel.request('/api/ai/profile', payload, status=403, headers=headers)
+            if gate == 'runtime':
+                runtime(panel, fixture, project, other)
+            else:
+                subprocess.run(['node', str(ROOT / 'ai-installed-browser.cjs'), 'authenticated', project],
+                               check=True, timeout=300, env={**os.environ, 'AI_FIXTURE_PASSWORD': password})
+            fixture.stop()
+            panel.available('offline')
+            print('PASS installed fixture unreachable after listener shutdown', flush=True)
+    finally:
+        support['session_command']('grant', 'none', project, 'local-llama-cpp')
+        sudo('php', '/opt/devstack/scripts/configure-auth.php', '--no-password', '--i-understand-local-risk',
+             stdout=subprocess.DEVNULL)
+
+
+if __name__ == '__main__':
+    main()

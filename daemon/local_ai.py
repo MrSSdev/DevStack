@@ -1,0 +1,378 @@
+"""One local llama.cpp adapter attached to the existing registered session controller."""
+from collections import OrderedDict
+from contextlib import closing
+import fcntl
+import json
+import os
+from pathlib import Path
+import select
+import socket
+import struct
+import threading
+import time
+
+import ai_project_tools as tools
+import llama_cpp_protocol as protocol
+from llama_cpp_transport import LocalTransport, TransportError
+import project_executor_sessions as sessions
+from project_isolation_preflight import REGISTRY, read_control_json
+from project_pilot import registered
+from project_workspace import receive
+
+AGENT = 'local-llama-cpp'
+BUSY = {'streaming', 'executing'}
+TOOL_SOURCE = Path(tools.__file__)
+MODE = Path('/etc/devstack/auth.mode')
+
+
+def admin_enabled():
+    try:
+        return MODE.read_text().strip() == 'required'
+    except (OSError, UnicodeError):
+        return False
+
+
+def fields(data, *keys):
+    if set(data) != set(keys):
+        raise ValueError('Unexpected AI operation fields')
+
+
+def scope(journal, sid, project):
+    session = sessions.lookup(journal, sid)
+    req = session.request()
+    if req['project_id'] != project or req['agent_id'] != AGENT or req['profile'] not in sessions.AGENT_PROFILES:
+        raise ValueError('No matching local agent session')
+    return session
+
+
+def tool_batch(complete, profile):
+    if len(complete.tool_calls) > 8:
+        raise ValueError('Too many tools in one response')
+    batch = []
+    for call in complete.tool_calls:
+        args = json.loads(call.arguments)
+        tools.validate(call.name, args, profile)
+        batch.append((call.name, args))
+    if len(json.dumps(batch).encode()) > 32768:
+        raise ValueError('Tool batch too large')
+    return batch
+
+
+def discover(transport):
+    for call, decode in ((transport.health(), protocol.decode_health), (transport.models(), protocol.decode_models)):
+        with call.open() as reply:
+            if reply.content_type != 'application/json':
+                return {'state': 'unknown', 'models': []}
+            result = decode(reply.status, b''.join(reply.chunks))
+            if result.status != 'ready':
+                return {'state': result.status, 'models': [], 'reason': result.issue}
+    if len(result.model_ids) > 32 or any(len(m.encode()) > 256 for m in result.model_ids):
+        return {'state': 'unknown', 'models': []}
+    return {'state': 'ready', 'models': list(result.model_ids)}
+
+
+def invoke_tools(req, batch):
+    sid, project = req['session_id'], req['project_id']
+    readonly = req['profile'] == 'read-only'
+    payload = json.dumps(batch) if readonly else json.dumps({
+        'argv': ['/usr/bin/python3', '-I', '-S', '-c', TOOL_SOURCE.read_text(), json.dumps(batch)], 'tty': None,
+    })
+    with socket.socket(socket.AF_UNIX) as listener:
+        with sessions.update_read_lock(), sessions.administrative_journal(sid=sid) as journal:
+            session = scope(journal, sid, project)
+            if not admin_enabled() or session.request() != req:
+                raise ValueError('Local agent authorization changed')
+            started = sessions.dispatch(journal, sid, project, req['generation'], AGENT, req['profile'],
+                                        listener=listener, read_tools=readonly)
+            if started['state'] != 'starting':
+                raise ValueError('Session refused tool dispatch')
+            identity = session.entry['identity']
+            endpoint = session.record / 'terminal.sock'
+        try:
+            deadline = time.monotonic() + 90
+            while not select.select([listener], [], [], .2)[0]:
+                if not endpoint.exists() or time.monotonic() >= deadline:
+                    raise ValueError('Session ended before tool attachment')
+            with listener.accept()[0] as channel:
+                _, uid, gid = struct.unpack('3i', channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                if [uid, gid] != identity:
+                    raise ValueError('Tool channel identity changed')
+                # One absolute deadline also covers trickling project output.
+                with closing(channel.makefile('rb')) as stream:
+                    timer = threading.Timer(240, shutdown, args=(channel,))
+                    timer.start()
+                    try:
+                        wire = payload.encode()
+                        channel.sendall(struct.pack('!I', len(wire)) + wire)
+                        channel.shutdown(socket.SHUT_WR)
+                        output = bytearray()
+                        while length := int.from_bytes(receive(stream, 4), 'big'):
+                            if length > 32768 or len(output) + length > 32768:
+                                raise ValueError('Tool result too large')
+                            output.extend(receive(stream, length))
+                        if struct.unpack('!i', receive(stream, 4))[0] != 0:
+                            raise ValueError('Tool failed in the project session')
+                    finally:
+                        timer.cancel()
+                        timer.join()
+            result = json.loads(output)
+            if not isinstance(result, list) or len(result) != len(batch):
+                raise ValueError('Invalid managed tool result')
+        finally:
+            with sessions.administrative_journal(sid=sid) as journal:
+                session = scope(journal, sid, project)
+                withdrawn = session.entry['state'] in sessions.TERMINAL and session.entry['reason'] != 'proof-passed'
+                ended = sessions.stop(journal, session)
+                if withdrawn or ended['state'] != 'finished':
+                    raise ValueError('Managed session stopped or requires recovery')
+        return result
+
+
+def shutdown(channel):
+    try:
+        channel.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+class Response:
+    """Bounded UI output and a cancellable transport handle. Grants always come from the controller."""
+    def __init__(self, call, req):
+        self.call = call
+        self.req = req
+        self.lock = threading.Lock()
+        self.state = 'streaming'
+        self.text = ''
+        self.results = []
+        self.error = None
+
+    def view(self):
+        with self.lock:
+            return {'state': self.state, 'text': self.text, 'tools': self.results, 'error': self.error}
+
+    def cancel(self):
+        with self.lock:
+            if self.state != 'streaming':
+                raise ValueError('Response is no longer streaming')
+            self.call.cancel()
+            self.state = 'cancelled'
+
+    def run(self, lease, permit):
+        done = threading.Event()
+
+        def watch():
+            while not done.wait(.05):
+                try:
+                    if os.path.samestat(os.fstat(lease), permit.stat()) and admin_enabled():
+                        continue
+                except OSError:
+                    pass
+                self.call.cancel()
+                return
+
+        try:
+            watcher = threading.Thread(target=watch, daemon=True)
+            try:
+                watcher.start()
+                complete = None
+                with self.call.open() as reply:
+                    if reply.status != 200 or reply.content_type != 'text/event-stream':
+                        raise TransportError('model_error')
+                    for event in protocol.decode_chat_stream(reply.chunks):
+                        if isinstance(event, protocol.TextDelta):
+                            with self.lock:
+                                self.text += event.text
+                                if len(self.text.encode()) > 8192:
+                                    self.text = ''
+                                    raise TransportError('text_limit')
+                        elif isinstance(event, protocol.StreamComplete):
+                            complete = event
+                if complete is None or complete.reason == 'length':
+                    raise TransportError('incomplete_response')
+                batch = tool_batch(complete, self.req['profile'])
+                with self.lock:
+                    if self.state == 'cancelled' or not os.path.samestat(os.fstat(lease), permit.stat()):
+                        raise TransportError('cancelled')
+                    self.state = 'executing' if batch else 'complete'
+            finally:
+                done.set()
+                if watcher.ident is not None:
+                    watcher.join()
+                # Never wait for the project lock while holding the response lease.
+                os.close(lease)
+            if batch:
+                results = invoke_tools(self.req, batch)
+                with self.lock:
+                    self.results = results
+                    self.state = 'complete'
+        except (OSError, ValueError, RuntimeError, EOFError, TransportError) as exc:
+            with self.lock:
+                self.error = exc.code if isinstance(exc, TransportError) else 'session_or_tool_refused'
+                self.state = 'cancelled' if self.state == 'cancelled' or self.error == 'cancelled' else 'failed'
+        except Exception:
+            with self.lock:
+                self.state, self.error = 'failed', 'model_operation_failed'
+
+
+class LocalAI:
+    def __init__(self, config):
+        self.config = config
+        self.responses = OrderedDict()
+        self.discovery_lock = threading.Lock()
+        self.peer = None
+        self.discovery = {'state': 'unknown', 'models': []}
+        self.expires = 0
+        self.discovering = False
+
+    def transport(self):
+        peer = self.config().get('llama_cpp')
+        if not isinstance(peer, dict) or set(peer) != {'host', 'port'}:
+            raise ValueError('Configure a local llama.cpp endpoint')
+        return LocalTransport(peer['host'], peer['port'], max_response_bytes=262144)
+
+    def availability(self):
+        try:
+            transport = self.transport()
+        except (OSError, RuntimeError, ValueError):
+            return {'state': 'unknown', 'models': [], 'reason': 'unconfigured'}
+        with self.discovery_lock:
+            if self.peer != transport:
+                self.peer = transport
+                self.expires = 0
+                self.discovery = {'state': 'loading', 'models': []}
+            if not self.discovering and time.monotonic() >= self.expires:
+                self.discovering = True
+                threading.Thread(target=self.probe, args=(transport,), daemon=True).start()
+            return self.discovery.copy()
+
+    def probe(self, transport):
+        result = {'state': 'unknown', 'models': []}
+        try:
+            result = discover(transport)
+        except TransportError as exc:
+            result = {'state': 'offline' if exc.code in ('unreachable', 'connect_timeout') else 'unknown',
+                      'models': [], 'reason': exc.code}
+        finally:
+            with self.discovery_lock:
+                if transport == self.peer:
+                    self.discovery = result
+                    self.expires = time.monotonic() + 2
+                self.discovering = False
+
+    def snapshot(self, data):
+        fields(data)
+        projects, receipts = [], []
+        with sessions.registry_lock():
+            registry = read_control_json(REGISTRY)
+            journal = sessions.Journal()
+            for slug, item in registry.items():
+                if not isinstance(item, dict) or not item.get('project_id'):
+                    continue
+                project = item['project_id']
+                eligible = (item.get('isolation_id') == project and item.get('engine') == 'laravel'
+                            and item.get('engine_status') == 'ready')
+                projects.append({'id': project, 'name': slug, 'eligible': eligible})
+            for sid, entry in journal.hot.items():
+                if entry['request']['agent_id'] == AGENT and entry['request']['profile'] in sessions.AGENT_PROFILES:
+                    row = sessions.result(entry)
+                    if row['state'] in ('authorized', 'starting', 'running') and not sessions.permitted(
+                            sessions.DurableSession(journal.base, sid, entry)):
+                        row = {**row, 'state': 'stopping'}
+                    receipts.append(row)
+        return {'agent': AGENT, 'availability': self.availability(), 'projects': projects,
+                'sessions': receipts, 'admin': admin_enabled()}
+
+    def profile(self, data):
+        fields(data, 'project', 'profile', 'generation', 'previous')
+        project, profile = sessions.identifier(data['project']), data['profile']
+        generation = sessions.identifier(data['generation'])
+        previous = data['previous']
+        if previous is not None:
+            sessions.identifier(previous)
+        with sessions.administrative_journal(project=project, agent=AGENT) as journal:
+            current = next((row['request']['session_id'] for row in journal.hot.values()
+                            if row['request']['project_id'] == project and row['request']['agent_id'] == AGENT
+                            and row['state'] not in sessions.TERMINAL), None)
+            if profile in sessions.AGENT_PROFILES:
+                old = journal.generation(generation)
+                if old is not None:
+                    return sessions.start(journal, project, generation, AGENT, profile=profile)
+            if current != previous:
+                raise ValueError('Assignment changed. Refresh the panel.')
+            if profile == 'none':
+                with sessions.replacement(journal, project, AGENT) as receipt:
+                    return receipt
+            if profile not in sessions.AGENT_PROFILES:
+                raise ValueError('Unknown access profile')
+            registered(None, project_id=project)
+            receipt = sessions.start(journal, project, generation, AGENT, profile=profile)
+            if receipt['state'] != 'authorized':
+                raise ValueError('Project authorization failed')
+            return receipt
+
+    def stop(self, data):
+        fields(data, 'project', 'session')
+        sid = sessions.identifier(data['session'])
+        with sessions.administrative_journal(sid=sid) as journal:
+            session = scope(journal, sid, data['project'])
+            result = sessions.stop(journal, session)
+            if result['state'] not in sessions.TERMINAL:
+                raise ValueError('Session cleanup requires recovery')
+            return result
+
+    def response(self, data):
+        fields(data, 'project', 'session')
+        response = self.responses.get(sessions.identifier(data['session']))
+        if response is None:
+            return {'state': 'idle', 'text': '', 'tools': [], 'error': None}
+        if response.req['project_id'] != data['project']:
+            raise ValueError('Wrong response scope')
+        return response.view()
+
+    def cancel(self, data):
+        self.response(data)
+        response = self.responses.get(data['session'])
+        if response is None:
+            raise ValueError('No active response')
+        response.cancel()
+        return response.view()
+
+    def chat(self, data):
+        fields(data, 'project', 'session', 'model', 'prompt')
+        project, sid = sessions.identifier(data['project']), sessions.identifier(data['session'])
+        prompt, model = data['prompt'], data['model']
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt.encode()) > 8192:
+            raise ValueError('Expected a bounded nonempty prompt')
+        transport = self.transport()
+        availability = self.availability()
+        if availability['state'] != 'ready' or model not in availability['models']:
+            raise ValueError('Selected model is unavailable')
+        old = self.responses.get(sid)
+        if old and old.view()['state'] in BUSY:
+            raise ValueError('A response is already active for this session')
+        with sessions.administrative_journal(sid=sid) as journal:
+            session = scope(journal, sid, project)
+            if sessions.refresh(journal, session)['state'] != 'authorized':
+                raise ValueError('Local agent requires an authorized session')
+            req = session.request()
+            permit = sessions.permit_path(project, AGENT)
+            lease = sessions.private_file(permit, sessions.MAX_JOURNAL)
+            try:
+                fcntl.flock(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                if not sessions.permitted(session) or not os.path.samestat(os.fstat(lease), permit.stat()):
+                    raise ValueError('Agent permission withdrawn')
+                body = {'model': model, 'messages': [{'role': 'user', 'content': prompt}], 'stream': True,
+                        'n': 1, 'tools': tools.definitions(req['profile'])}
+                response = Response(transport.chat(json.dumps(body).encode()), req)
+                threading.Thread(target=response.run, args=(lease, permit), daemon=True).start()
+            except BaseException:
+                os.close(lease)
+                raise
+            self.responses[sid] = response
+            self.responses.move_to_end(sid)
+            for key in list(self.responses):
+                if len(self.responses) <= 16:
+                    break
+                if self.responses[key].view()['state'] not in BUSY:
+                    del self.responses[key]
+        return {'state': 'accepted', 'session': sid}

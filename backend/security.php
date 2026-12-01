@@ -73,6 +73,12 @@ function devstack_csrf_valid(mixed $token): bool
         hash_equals($_SESSION['csrf'], $token);
 }
 
+function devstack_ai_admin(): bool
+{
+    return devstack_password_required() && devstack_is_authenticated(true) &&
+        ($_SESSION['password_login'] ?? false) === true;
+}
+
 /**
  * Encode RPC data as a JSON object even when the PHP array is empty.
  * Python devstackd validates that the "data" member is an object, not [].

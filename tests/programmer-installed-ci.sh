@@ -3,7 +3,7 @@ set -Eeuo pipefail
 [[ $GITHUB_ACTIONS == true && $RUNNER_ENVIRONMENT == github-hosted && $EUID -ne 0 ]]
 [[ $(ps -p 1 -o comm=) == systemd && $(/usr/bin/bwrap --version) == 'bubblewrap 0.13.1' ]]
 sudo chmod go-w /opt
-sudo apt-get install --no-install-recommends -y composer php8.5-bcmath php8.5-curl php8.5-intl php8.5-zip nodejs npm
+sudo apt-get install --no-install-recommends -y libnss3-tools composer php8.5-bcmath php8.5-curl php8.5-intl php8.5-zip nodejs npm
 # GitHub's image builder chmods the preloaded /opt tree after installation.
 # Install the actual vendor package with its packaged permissions on this
 # disposable runner. The executor checks its real path and never repairs it.
@@ -64,3 +64,17 @@ pin=8e54da01418915757eb9f6e4bbb4f5213651bb17
 test "$(git -C "$starter" rev-parse 'v1.0.1^{commit}')" = "$pin"
 git -C "$starter" bundle create "$RUNNER_TEMP/starter.bundle" refs/tags/v1.0.1
 python3 tests/programmer-installed.py "$RUNNER_TEMP/starter.bundle" "$RUNNER_TEMP/programmer-public-ca.pem"
+
+mkdir -p "$HOME/.pki/nssdb"
+if [[ ! -f $HOME/.pki/nssdb/cert9.db ]]; then certutil -N --empty-password -d "sql:$HOME/.pki/nssdb"; fi
+certutil -A -d "sql:$HOME/.pki/nssdb" -n DevStack-local-AI -t 'C,,' -i "$RUNNER_TEMP/programmer-public-ca.pem"
+result=0
+for gate in runtime panel; do
+  if python3 tests/ai-installed.py "$gate"; then
+    echo "PASS installed AI $gate at $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+  else
+    echo "FAIL installed AI $gate at $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+    result=1
+  fi
+done
+exit "$result"

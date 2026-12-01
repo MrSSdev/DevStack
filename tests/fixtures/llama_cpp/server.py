@@ -25,7 +25,8 @@ TOOL_CALL = {
     "function": {"name": TOOL_NAME, "arguments": "".join(TOOL_ARGS)},
 }
 USAGE = {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}
-SCENARIOS = ("text", "tool", "malformed", "slow", "aborted")
+SCENARIOS = ("text", "tool", "malformed", "slow", "aborted", "project", "project-read",
+             "late-project", "active-project", "model-error", "unknown-health", "timeout")
 MAX_BODY = 64 * 1024
 IO_TIMEOUT = 1
 MAX_SLOW_DELAY = 3
@@ -88,6 +89,9 @@ class _Handler(BaseHTTPRequestHandler):
         if self._loading(health_check=health_check):
             return
         if health_check:
+            if self.server.scenario == "unknown-health":
+                self._reply(200, {"status": "unrecognized-fixture-state"})
+                return
             self._reply(200, {"status": "ok"})
         elif path == "/v1/models":
             self._reply(200, {"object": "list", "data": [{
@@ -145,6 +149,8 @@ class _Handler(BaseHTTPRequestHandler):
         scenario = self.headers.get("X-Fixture-Scenario", self.server.scenario)
         if scenario not in SCENARIOS:
             self._error(400, "invalid_request_error", "Unknown fixture scenario")
+        elif scenario == "model-error":
+            self._error(500, "server_error", "Synthetic model error")
         elif request.get("stream"):
             self._stream(scenario)
         elif scenario in ("text", "tool"):
@@ -185,6 +191,14 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             self._headers(200, "text/event-stream")
             self._delta({"role": "assistant", "content": None})
+            if scenario == "timeout":
+                self.server.stopping.wait(7)
+                return
+            if scenario in ("project", "project-read", "late-project", "active-project"):
+                self._project_tools(scenario)
+                self._chunk(b"data: [DONE]\n\n")
+                self.wfile.write(b"0\r\n\r\n")
+                return
             if scenario == "aborted":
                 self._delta({"content": TEXT[0]})
                 return  # Close before the finish, [DONE], and HTTP chunk terminator.
@@ -212,6 +226,24 @@ class _Handler(BaseHTTPRequestHandler):
             if not self.server.stopping.is_set():
                 self.server.disconnected.set()
 
+    def _project_tools(self, scenario):
+        path = "resources/css/ai-local.css"
+        calls = [("project_read", {"path": "composer.json"})] if scenario == "project-read" else [
+            ("project_write", {"path": path, "content": "/* Local AI fixture */\n"}),
+            ("project_read", {"path": path}), ("project_build", {}), ("project_test", {"filter": "ProfileUpdateTest"}),
+            ("project_browser", {}),
+        ]
+        for index, (name, args) in enumerate(calls):
+            self._delta({"tool_calls": [{"index": index, "id": "fixture-project-" + str(index),
+                         "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]})
+        self.server.tool_deltas.set()
+        if scenario == "late-project":
+            # Deliberately finish after the test has withdrawn the grant. A disconnected
+            # client cannot undo the synthetic producer's work, or receive its late result.
+            self.server.release_finish.wait(15)
+            self.server.late_finish.set()
+        self._delta({}, finish="tool_calls")
+
 
 class _FixtureServer(ThreadingTCPServer):
     def __init__(self, loading_checks, scenario, slow_delay):
@@ -220,6 +252,9 @@ class _FixtureServer(ThreadingTCPServer):
         self.slow_delay = slow_delay
         self.stopping = Event()
         self.disconnected = Event()
+        self.tool_deltas = Event()
+        self.release_finish = Event()
+        self.late_finish = Event()
         self._lock = Lock()
         self._connections = set()
         super().__init__((HOST, 0), _Handler)
@@ -249,6 +284,7 @@ class _FixtureServer(ThreadingTCPServer):
 
     def stop(self):
         self.stopping.set()
+        self.release_finish.set()
         self.shutdown()
         with self._lock:
             for conn in self._connections:

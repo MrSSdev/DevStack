@@ -195,7 +195,7 @@ def close_extra_fds(keep):
                 pass
 
 
-def workspace_output(mapping):
+def workspace_output(mapping, *, readonly=False):
     """Only the bounded observer retains the host's writable receipt file."""
     observer, worker = socket.socketpair()
     if os.fork() == 0:
@@ -205,7 +205,7 @@ def workspace_output(mapping):
             drop_credentials(mapping)
             with observer.makefile('rb') as stream:
                 for expected in (f'ready {mapping.runtime_uid} {mapping.runtime_gid}\n'.encode(),
-                                 b'PASS: agent checkout rw\n'):
+                                 b'PASS: agent checkout ro\n' if readonly else b'PASS: agent checkout rw\n'):
                     line = stream.readline(512)
                     if line != expected:
                         if line.startswith(b'bwrap:'):

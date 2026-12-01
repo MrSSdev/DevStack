@@ -7,6 +7,12 @@ on:
       - 'tests/bubblewrap-backport-ci.sh'
       - 'daemon/project_mounts.py'
       - 'daemon/devstackd.py'
+      - 'daemon/*ai*.py'
+      - 'daemon/llama_cpp_*.py'
+      - 'backend/**/*.php'
+      - 'tests/ai-installed*'
+      - 'tests/test_local_ai.py'
+      - 'tests/fixtures/llama_cpp/**'
       - 'frontend/**'
       - 'framework-installers/**'
       - 'scripts/install.sh'
@@ -68,6 +74,12 @@ on:
       - 'tests/bubblewrap-backport-ci.sh'
       - 'daemon/project_mounts.py'
       - 'daemon/devstackd.py'
+      - 'daemon/*ai*.py'
+      - 'daemon/llama_cpp_*.py'
+      - 'backend/**/*.php'
+      - 'tests/ai-installed*'
+      - 'tests/test_local_ai.py'
+      - 'tests/fixtures/llama_cpp/**'
       - 'frontend/**'
       - 'framework-installers/**'
       - 'scripts/install.sh'
@@ -181,14 +193,19 @@ jobs:
 
   programmer:
     if: github.base_ref == 'main-dot' || github.ref == 'refs/heads/main-dot'
-    name: Installed Programmer terminal, Laravel, Chromium HMR and Mailpit
+    name: Installed Programmer, AI adapter and panel (${{ matrix.revision }})
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: ${{ fromJSON(github.event_name == 'pull_request' && '["candidate","topic"]' || '["integrated"]') }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 40
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           fetch-depth: 0
+          ref: ${{ matrix.revision == 'topic' && github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -197,6 +214,11 @@ jobs:
           TOPIC_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
         run: |
+          if [[ "${{ matrix.revision }}" == topic ]]; then
+            test "$(git rev-parse HEAD)" = "$TOPIC_SHA"
+            echo "base=$BASE_SHA topic=$TOPIC_SHA exact_checkout=$(git rev-parse HEAD)"
+            exit 0
+          fi
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           base=$BASE_SHA
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
@@ -208,6 +230,13 @@ jobs:
           echo "base=$base topic=$TOPIC_SHA candidate=$GITHUB_SHA"
       - name: Install and exercise the registered Programmer session
         run: bash tests/bubblewrap-backport-ci.sh --programmer
+      - name: Preserve installed AI panel screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-panel-${{ matrix.revision }}
+          path: ${{ runner.temp }}/ai-panel-evidence/
+          if-no-files-found: ignore
       - name: Diagnose installed services
         if: failure()
         run: |

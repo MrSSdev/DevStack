@@ -26,7 +26,7 @@ MODULES = (
     'project_pilot.py', 'project_isolation_preflight.py', 'project_runtime_identity.py',
     'project_idmap.py', 'project_mounts.py', 'project_access.py', 'project_data_views.py',
     'project_runtime.py', 'project_http.py', 'project_lifecycle.py', 'devstackd.py',
-    'managed_services.py',
+    'managed_services.py', 'ai_project_tools.py',
 )
 
 
@@ -930,6 +930,22 @@ def forget_withdrawal(entry, path=None):
         path = permit_path(req['project_id'], req['agent_id']).with_suffix('.withdrawn')
     prior = read_permit(path)
     if prior is not None and (prior['nonce'], prior['request']) == (entry['nonce'], req):
+        # A pending inference reader pins this exact permit only while it owns
+        # the model socket. Renaming the inode wakes its withdrawal watcher.
+        # Wait for the reader to close before acknowledging cleanup.
+        fd = private_file(path, MAX_JOURNAL)
+        try:
+            deadline = time.monotonic() + 3
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise SessionError('Model response cleanup unconfirmed')
+                    time.sleep(.025)
+        finally:
+            os.close(fd)
         path.unlink()
         sync_directory(PERMITS)
 
@@ -1178,7 +1194,7 @@ def enqueue(journal, session, identity, binding):
         return stop(journal, session, 'start-failed')
 
 
-def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listener=None):
+def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listener=None, read_tools=False):
     session = lookup(journal, sid)
     request = session.request()
     if (profile not in AGENT_PROFILES or
@@ -1194,7 +1210,7 @@ def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listene
     except ERRORS:
         return stop(journal, session, 'binding-changed')
     if listener is not None:
-        if profile != 'developer':
+        if profile != ('read-only' if read_tools else 'developer'):
             raise SessionError('Terminal requires a developer grant')
         endpoint = session.record / 'terminal.sock'
         listener.bind(str(endpoint))

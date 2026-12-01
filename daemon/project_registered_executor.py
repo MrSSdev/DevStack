@@ -488,12 +488,15 @@ def launch_checkout(session, work, binding, hold_seconds):
     readonly = profile in (CHECKOUT_RO, 'read-only')
     with checkout_binding(session, binding) as (root, _, mapping), PinnedProject(work) as pinned:
         validate_shared_tree(root, mapping, mount_id(root), checkout=True)
-        terminal = profile == 'developer' and os.path.lexists(session.record / 'terminal.sock')
+        channel = profile in AGENT_PROFILES and os.path.lexists(session.record / 'terminal.sock')
+        terminal = profile == 'developer' and channel
         pinned.fds.append(mapped_view(root, work / 'workspace', mapping, readonly=readonly,
                                       executable=terminal))
+        if channel:
+            from project_workspace import connect_terminal, terminal_descriptor, workspace_output
+            terminal_fd = terminal_descriptor(session)
         if terminal:
-            from project_workspace import (connect_terminal, prepare_network, terminal_descriptor,
-                                           tools_release, workspace_args, workspace_output)
+            from project_workspace import prepare_network, tools_release, workspace_args
             from project_browser import available, start_browser
             with tools_release() as (release, lock):
                 domain = binding['routing'][0]
@@ -506,7 +509,16 @@ def launch_checkout(session, work, binding, hold_seconds):
                     finally:
                         os.close(net)
                 args = workspace_args(pinned, pinned.fds[0], mapping, binding, release, package_cert, browser_dir)
-            terminal_fd = terminal_descriptor(session)
+        elif channel:
+            from project_workspace import file_data
+            tool = Path(__file__).with_name('ai_project_tools.py')
+            protected_parents(tool)
+            protected_control(tool, directory=False)
+            source = file_data(tool.read_text(), pinned)
+            pinned.fds.append(socket_filter())
+            args = sandbox_argv(pinned.fds[0], None, source, pinned.fds[-1], {
+                'profile': 'read', 'argv': ['/usr/bin/python3', '-I', '-S', '/run/devstack-proof.py', 'read'],
+            })
         else:
             args = checkout_probe_argv(pinned, request, profile, readonly, binding, hold_seconds)
 
@@ -515,10 +527,10 @@ def launch_checkout(session, work, binding, hold_seconds):
         with checkout_binding(session, binding) as (current, _, _):
             if mount_id(current) != mount_id(root) or not os.path.samestat(os.fstat(root), os.fstat(current)):
                 raise ValueError('Registered checkout changed before launch')
-        if terminal:
-            workspace_output(mapping)
+        if channel:
+            workspace_output(mapping, readonly=readonly)
         drop_credentials(mapping)
-        if terminal:
+        if channel:
             connect_terminal(terminal_fd)
         os.chdir('/')
         exec_pinned(args, pinned)
