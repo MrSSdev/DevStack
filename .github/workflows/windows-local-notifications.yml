@@ -9,6 +9,7 @@ on:
     paths-ignore:
       - 'extensions/devstack-tools/**'
       - '.github/workflows/devstack-tools.yml'
+  workflow_call:
 
 permissions:
   contents: read
@@ -79,6 +80,7 @@ jobs:
           $package = Join-Path $env:RUNNER_TEMP 'devstack-local-notifications'
           ./windows/test-local-notification-installation.ps1 -PackageRoot $package
       - uses: actions/upload-artifact@v4
+        if: github.ref != 'refs/heads/main-dot' && github.base_ref != 'main-dot'
         with:
           name: devstack-windows-local-notifications-${{ github.sha }}
           path: ${{ runner.temp }}/devstack-local-notifications/

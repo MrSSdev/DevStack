@@ -2,7 +2,7 @@ name: DevStack isolated PHP runtime prototype
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, main-dot]
     paths:
       - 'daemon/project_runtime.py'
       - 'daemon/project_pilot.py'
@@ -26,7 +26,7 @@ on:
       - 'tests/project-idmap-smoke.py'
       - '.github/workflows/project-runtime.yml'
   push:
-    branches: [main]
+    branches: [main, main-dot]
     paths:
       - 'daemon/project_runtime.py'
       - 'daemon/project_pilot.py'

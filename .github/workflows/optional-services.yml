@@ -2,8 +2,8 @@ name: DevStack optional project services
 
 on:
   pull_request:
-    branches: [main]
-    paths:
+    branches: [main, main-dot]
+    paths: &candidate_paths
       - 'daemon/**'
       - 'backend/**'
       - 'scripts/**'
@@ -11,6 +11,9 @@ on:
       - 'windows/widgets/services/**'
       - 'tests/optional-services-systemd-smoke.py'
       - '.github/workflows/optional-services.yml'
+  push:
+    branches: [main-dot]
+    paths: *candidate_paths
   workflow_dispatch:
 
 permissions:

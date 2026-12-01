@@ -1,0 +1,20 @@
+name: Official Laravel Installer smoke test (main-dot)
+
+on:
+  push:
+    branches: [main-dot]
+    paths: &candidate_paths
+      - 'framework-installers/**'
+      - 'daemon/devstackd.py'
+      - '.github/workflows/laravel-installer.yml'
+      - '.github/workflows/laravel-installer-main-dot.yml'
+  pull_request:
+    branches: [main-dot]
+    paths: *candidate_paths
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    uses: ./.github/workflows/laravel-installer.yml

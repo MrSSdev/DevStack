@@ -2,7 +2,7 @@ name: Widget telemetry installer
 
 on:
   push:
-    branches: [main, feature/windows-widgets, test/windows-local-notifications, test/windows-component-layout]
+    branches: [main, main-dot, feature/windows-widgets, test/windows-local-notifications, test/windows-component-layout]
     paths:
       - 'windows/widgets/scripts/Install-WslTelemetry.ps1'
       - 'windows/widgets/scripts/Widget-Layout.ps1'
