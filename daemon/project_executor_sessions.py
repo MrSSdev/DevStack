@@ -978,7 +978,6 @@ def stop(journal, session, reason='stopped'):
             drain_boot_receipts(sid=sid, journal=journal)
         return result(entry)
     withdrawn = None
-    retry_reader = entry['state'] in ('recovery_required', 'stopping') and entry['binding'] is not None
     withdrawal_failed = False
     if agent:
         req = session.request()
@@ -1019,10 +1018,10 @@ def stop(journal, session, reason='stopped'):
                 wait_response_reader(retained)
             elif withdrawal_failed or withdrawn is not None:
                 raise SessionError('Missing withdrawal evidence')
-            elif retry_reader:
-                # Volatile receipts and reader locks cannot span a kernel
-                # boot. Require the durable binding, normal cleanup above,
-                # and no remaining unit, cgroup, runtime directory or mount.
+            elif entry['binding'] is not None:
+                # The durable grant can have admitted readers in any state.
+                # Without its receipt, only a different kernel boot plus
+                # confirmed resource and credential cleanup proves cessation.
                 if (current_boot_id() == entry['binding']['boot'] or
                         {session.unit, BROWSER_PREFIX + sid + '.service'} & resource_units()):
                     raise SessionError('Prior reader cleanup unconfirmed')

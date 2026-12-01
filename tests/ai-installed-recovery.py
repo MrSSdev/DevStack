@@ -70,6 +70,9 @@ def boot_recovery(sid):
         original = sessions.lookup(sessions.Journal(), sid)
         assert original.entry['state'] == 'recovery_required' and original.request()['agent_id'] == local_ai.AGENT
         assert original.observe()[0] == 'absent' and original.unit not in sessions.resource_units()
+        permit = sessions.permit_path(original.request()['project_id'], local_ai.AGENT)
+        granted = sessions.read_permit(permit.with_suffix('.withdrawn'))
+        assert granted['state'] == 'authorized' and granted['binding'] == original.entry['binding']
         # Only the copied journal and an empty fixture permit directory vary.
         # Unit, cgroup, mount, credential and kernel boot observations are real.
         copied_base = Path(temp) / 'sessions'
@@ -81,11 +84,23 @@ def boot_recovery(sid):
             shutil.copy2(original.record / 'identity-s.json', copy.record)
             assert original.entry['binding']['boot'] == sessions.current_boot_id()
             assert sessions.stop(journal, copy)['state'] == 'recovery_required'
+            # Start the periodic observer from the authentic issued record,
+            # before the first stop, with no receipt in the fixture directory.
+            journal.save(sid, granted)
+            with patch.object(sessions, 'Journal', return_value=journal):
+                try:
+                    sessions.reconcile()
+                except sessions.SessionError as exc:
+                    assert str(exc) == 'Executor cleanup requires administrator recovery: ' + sid
+                else:
+                    raise AssertionError('Periodic reconciliation accepted missing current-boot evidence')
+            assert journal.record_for(sid) == {**granted, 'state': 'recovery_required', 'reason': 'cleanup-unconfirmed'}
             prior = {**original.entry['binding'], 'boot': str(uuid.uuid4())}
             assert prior['boot'] != sessions.current_boot_id()
             journal.save(sid, {**original.entry, 'binding': prior})
             assert sessions.stop(journal, sessions.lookup(journal, sid))['state'] == 'finished'
         assert sessions.lookup(sessions.Journal(), sid).entry == original.entry
+    print('PASS E2.4a installed periodic reconciliation retained the initially authorized grant in recovery without a current-boot receipt')
     print('PASS E2.4a installed missing receipt blocked on current boot, prior-boot fixture completed after verified runtime absence')
 
 

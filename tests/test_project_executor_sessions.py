@@ -200,6 +200,46 @@ class JournalTests(unittest.TestCase):
             self.assertFalse(alternate.exists())
         self.assertEqual(sessions.read_permit(sibling_path), sibling)
 
+    def test_bound_grant_requires_reader_evidence_from_first_stop_or_periodic_observation(self):
+        entry = authorized()
+        sibling = authorized(NONCE, project=NONCE, generation=NONCE)
+        self.journal.save(NONCE, sibling)
+        sessions.publish_permit(sibling)
+        sibling_path = sessions.permit_path(NONCE, 'admin-proof')
+        sibling_bytes = sibling_path.read_bytes()
+        self.journal.save(SID, entry)
+        record = sessions.lookup(self.journal, SID).record
+        record.mkdir()
+        (record / 'identity-s.json').touch()
+        with patch.object(sessions, 'drain_known'), patch.object(sessions, 'wait_for_cleanup'), \
+             patch.object(sessions.DurableSession, 'identity', return_value=entry['identity']), \
+             patch.object(sessions, 'current_boot_id', return_value=entry['binding']['boot']):
+            for state in ('authorized', 'starting', 'running', 'stopping', 'recovery_required'):
+                with self.subTest(state=state):
+                    original = {**entry, 'state': state, 'invocation': INVOCATION if state == 'running' else None,
+                                'reason': 'cleanup-unconfirmed' if state == 'recovery_required' else None}
+                    self.journal.save(SID, original)
+                    outcome = sessions.stop(self.journal, sessions.lookup(self.journal, SID))
+                    self.assertEqual((outcome['state'], outcome['reason']), ('recovery_required', 'cleanup-unconfirmed'))
+                    self.assertEqual(self.journal.record_for(SID)['binding'], entry['binding'])
+
+            self.journal.save(SID, entry)
+            with patch.object(sessions, 'Journal', return_value=self.journal), \
+                 self.assertRaisesRegex(sessions.SessionError, 'administrator recovery: ' + SID):
+                sessions.reconcile(project_id=PROJECT)
+            self.assertEqual(self.journal.record_for(SID), {**entry, 'state': 'recovery_required',
+                                                          'reason': 'cleanup-unconfirmed'})
+            self.assertEqual(self.journal.record_for(NONCE), sibling)
+            self.assertEqual(sibling_path.read_bytes(), sibling_bytes)
+
+            reserved_id = 'a' * 32
+            unbound = reservation(session=reserved_id, generation=reserved_id)
+            unbound['request']['profile'] = 'read-only'
+            self.journal.save(reserved_id, unbound)
+            with patch.object(sessions, 'exists', return_value=False):
+                reserved = sessions.lookup(self.journal, reserved_id)
+                self.assertEqual(sessions.stop(self.journal, reserved)['state'], 'finished')
+
     def test_missing_reader_after_boot_change_requires_proven_absence(self):
         entry = authorized()
         self.journal.save(SID, {**entry, 'state': 'recovery_required', 'reason': 'cleanup-unconfirmed'})
