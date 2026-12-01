@@ -517,6 +517,7 @@ def exercise(browser):
         assert [json.loads(line) for line in output.read_text().splitlines()].count(payload) == 1
         terminal(closed, 'Synchronizacja instrukcji zakończona', 'success', LOCAL)
     page = context.new_page()
+    menu = page.get_by_role('navigation', name='Rozszerzenia')
     page.on('pageerror', lambda error: errors.append(str(error)))
     show_project(LOCAL)
 
