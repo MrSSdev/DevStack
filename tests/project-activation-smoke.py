@@ -460,6 +460,12 @@ def check_agent_grants(slugs, ids):
         assert session_command('retire', sid)['reason'] == 'revoked'
         fresh = grant(a, 'read-only')
         new = account(fresh)
+        for identity in (old, new):
+            assert identity['uid'] >= 1000 and identity['gid'] >= 1000
+            assert not Path('/var/mail', identity['account']).exists()
+            for source in ('/etc/subuid', '/etc/subgid'):
+                assert all(line.partition(':')[0] != identity['account']
+                           for line in Path(source).read_text().splitlines())
         assert new['uid'] != old['uid'] and new['gid'] != old['gid']
         for path in (owned, permission):
             run('sudo', '-u', old['account'], 'test', '-r', str(path))

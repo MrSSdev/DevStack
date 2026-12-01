@@ -241,6 +241,22 @@ def provision_registered_session(base, session_id, *, agent=False):
     return _provision(base, 's', session_id, agent=agent)
 
 
+def agent_range_options():
+    # Use the host's normal allocation ranges with useradd's system-account
+    # behavior (no mail spool, subordinate IDs or default extra groups).
+    limits = {'UID_MIN': 1000, 'UID_MAX': 60000, 'GID_MIN': 1000, 'GID_MAX': 60000}
+    for line in Path('/etc/login.defs').read_text().splitlines():
+        fields = line.partition('#')[0].split()
+        if fields and fields[0] in limits:
+            if len(fields) != 2 or not fields[1].isascii() or not fields[1].isdecimal():
+                raise IdentityError('Invalid configured account range')
+            limits[fields[0]] = int(fields[1])
+    for kind in ('UID', 'GID'):
+        if not 0 < limits[kind + '_MIN'] <= limits[kind + '_MAX'] < 2**32 - 1:
+            raise IdentityError('Invalid configured account range')
+    return [arg for key, value in limits.items() for arg in ('-K', f'SYS_{key}={value}')]
+
+
 def _provision(base, slot, project_id, *, agent=False):
     path = record_path(base, slot)
     name = account_name(slot, project_id)
@@ -256,9 +272,8 @@ def _provision(base, slot, project_id, *, agent=False):
     fixture_options = ['--no-log-init'] if slot in (*EXECUTOR_SLOTS, 's') else []
     # Park one normal-range UID and private GID per agent grant. Keep the
     # small distribution system range available for the existing services.
-    allocation = (['-K', 'SUB_UID_COUNT=0', '-K', 'SUB_GID_COUNT=0', '-K', 'CREATE_MAIL_SPOOL=no']
-                  if agent else ['--system'])
-    result = subprocess.run(['/usr/sbin/useradd', *allocation, '--user-group', *fixture_options,
+    allocation = agent_range_options() if agent else []
+    result = subprocess.run(['/usr/sbin/useradd', '--system', *allocation, '--user-group', *fixture_options,
                              '--no-create-home', '--home-dir', HOME,
                              '--shell', SHELL, '--comment', comment(project_id, slot),
                              '--', name], env=ENV, capture_output=True,

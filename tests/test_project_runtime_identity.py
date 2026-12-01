@@ -58,6 +58,16 @@ class IdentityTests(unittest.TestCase):
             with self.assertRaises(identity.IdentityError):
                 identity.verify_account(self.ready)
 
+    def test_agent_range_keeps_system_account_options_and_respects_host_limits(self):
+        with patch.object(Path, 'read_text', return_value='UID_MIN 2000 # local policy\nGID_MAX 50000'):
+            self.assertEqual(identity.agent_range_options(), [
+                '-K', 'SYS_UID_MIN=2000', '-K', 'SYS_UID_MAX=60000',
+                '-K', 'SYS_GID_MIN=1000', '-K', 'SYS_GID_MAX=50000'])
+        for config in ('UID_MIN -2', 'GID_MAX 900', 'UID_MIN 2000 3000'):
+            with self.subTest(config=config), patch.object(Path, 'read_text', return_value=config):
+                with self.assertRaises(identity.IdentityError):
+                    identity.agent_range_options()
+
     def test_existing_name_never_adopted(self):
         with patch.object(identity.os, 'geteuid', return_value=0), \
              patch.dict(identity.os.environ, {'GITHUB_ACTIONS': 'true', 'DEVSTACK_RUNTIME_CI': '1'}), \
