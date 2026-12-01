@@ -103,7 +103,7 @@ devstack-mail search --to programmer@example.test --subject 'Neighbor only' | py
 echo 'PASS: host message and same-recipient neighbor message outside the session mailbox'
 php artisan tinker --execute='Mail::raw("Fixture delivery", function ($message) { $message->to("programmer@example.test")->subject("Project fixture"); });'
 devstack-mail wait --to programmer@example.test --subject 'Project fixture' --timeout 10 |
-  python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["ok"] and r["message"]["envelope"]["subject"]=="Project fixture"'
+  python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["ok"] and r["message"]["subject"]=="Project fixture"'
 echo 'PASS: project Laravel SMTP message delivered to the independent session Mailpit'
 stage=browser
 mkdir -p .programmer/checks
@@ -124,7 +124,7 @@ devstack-mail wait --to programmer@example.test --subject 'Reset Password Notifi
 python3 - /tmp/delivery.json <<'PY'
 import json, sys
 result = json.load(open(sys.argv[1]))
-assert result['ok'] and result['message']['envelope']['subject'] == 'Reset Password Notification'
+assert result['ok'] and result['message']['subject'] == 'Reset Password Notification'
 print('PASS: Laravel reset message delivered through private SMTP and read with DevStack Mail')
 PY
 php -r '$db = new PDO("sqlite:database/database.sqlite"); if ($db->query("SELECT name FROM users")->fetchColumn() !== "Programmer Saved") exit(1);'
