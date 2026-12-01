@@ -124,6 +124,17 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+      - name: Record exact checkout under verification
+        env:
+          TOPIC_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            test "$(git rev-parse HEAD^1)" = "$BASE_SHA"
+            test "$(git rev-parse HEAD^2)" = "$TOPIC_SHA"
+          fi
+          echo "base=$BASE_SHA topic=$TOPIC_SHA candidate=$GITHUB_SHA"
       - name: Check script syntax and packaging transformation
         run: |
           bash -n tests/bubblewrap-backport-ci.sh
