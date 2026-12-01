@@ -46,10 +46,17 @@ on:
       - 'tests/project-runtime-systemd-smoke.py'
       - 'tests/project-idmap-smoke.py'
       - 'tests/project_http_smoke.py'
+      - 'tests/bubblewrap_backport_source.py'
+      - 'tests/test_bubblewrap_backport_source.py'
       - 'tests/bubblewrap_backport_compat.py'
       - 'tests/test_bubblewrap_backport_compat.py'
       - '.github/workflows/bubblewrap-backport.yml'
   workflow_dispatch:
+    inputs:
+      verification_only:
+        description: Upload verification records only
+        type: boolean
+        default: false
   push:
     branches: [main, main-dot]
     paths:
@@ -95,6 +102,8 @@ on:
       - 'tests/project-runtime-systemd-smoke.py'
       - 'tests/project-idmap-smoke.py'
       - 'tests/project_http_smoke.py'
+      - 'tests/bubblewrap_backport_source.py'
+      - 'tests/test_bubblewrap_backport_source.py'
       - 'tests/bubblewrap_backport_compat.py'
       - 'tests/test_bubblewrap_backport_compat.py'
       - '.github/workflows/bubblewrap-backport.yml'
@@ -119,7 +128,7 @@ jobs:
         run: |
           bash -n tests/bubblewrap-backport-ci.sh
           python3 -m py_compile tests/bubblewrap_backport_compat.py tests/test_bubblewrap_backport_compat.py
-          python3 -m unittest discover -s tests -p test_bubblewrap_backport_compat.py -v
+          python3 -m unittest discover -s tests -p 'test_bubblewrap_backport_*.py' -v
       - name: Build, test and roll back the temporary package
         run: bash tests/bubblewrap-backport-ci.sh
       - name: Installed runtime diagnostics
@@ -128,14 +137,14 @@ jobs:
           sudo journalctl -u devstackd -u nginx -u php8.5-fpm -u devstack-mailpit -u 'devstack-pilot-*' --no-pager -n 180
           sudo tail -60 /var/log/nginx/error.log
       - uses: actions/upload-artifact@v4
-        if: github.ref != 'refs/heads/main-dot' && github.base_ref != 'main-dot'
+        if: github.ref != 'refs/heads/main-dot' && github.base_ref != 'main-dot' && !inputs.verification_only
         with:
           name: bubblewrap-resolute-test-backport-amd64
           path: bubblewrap-backport-ci-output/
           if-no-files-found: error
           retention-days: 7
       - name: Upload backport verification evidence
-        if: github.ref == 'refs/heads/main-dot' || github.base_ref == 'main-dot'
+        if: github.ref == 'refs/heads/main-dot' || github.base_ref == 'main-dot' || inputs.verification_only
         uses: actions/upload-artifact@v4
         with:
           name: bubblewrap-resolute-verification-amd64
