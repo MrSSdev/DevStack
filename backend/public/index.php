@@ -78,7 +78,7 @@ if ($method === 'POST') {
         devstack_login_limit(reset: true);
         session_regenerate_id(true);
         $_SESSION['authenticated'] = true;
-        $_SESSION['password_login'] = true;
+        $_SESSION['password_login'] = devstack_ai_login_binding();
         $_SESSION['last_seen'] = time();
         $_SESSION['csrf'] = bin2hex(random_bytes(32));
         devstack_json(200, ['ok' => true, 'authenticated' => true, 'csrf' => $_SESSION['csrf']]);

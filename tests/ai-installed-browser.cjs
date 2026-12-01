@@ -16,7 +16,7 @@ async function exercise(browser, mobile) {
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
     await page.goto(origin);
-    if (mode === 'authenticated') {
+    if (mode !== 'passwordless') {
       await page.locator('input[type=password]').fill(process.env.AI_FIXTURE_PASSWORD);
       await page.getByRole('button', { name: 'Zaloguj się' }).click();
     }
@@ -28,6 +28,12 @@ async function exercise(browser, mobile) {
       await page.getByText(/sesje i rozmowy wymagają/).waitFor();
       assert.equal(await page.getByRole('button', { name: 'Zleć zmianę profilu' }).count(), 0);
       console.log('PASS E2.5 historical passwordless operator sees the refusal on the installed route');
+      return;
+    }
+    if (mode === 'offline') {
+      await page.getByText('Poza siecią', { exact: true }).waitFor();
+      assert.ok(await page.getByRole('button', { name: 'Wyślij do modelu' }).isDisabled());
+      console.log('PASS E2.5 installed offline provider and disabled send');
       return;
     }
     await page.getByLabel('Projekt', { exact: true }).selectOption(project);
@@ -45,6 +51,13 @@ async function exercise(browser, mobile) {
     }
     const row = await change('Tylko odczyt');
     assert.equal((await assigned()).session_id, row.session_id);
+    async function startResponse() {
+      await page.getByLabel('Polecenie').fill('Show stream progress for my assigned project.');
+      await page.getByRole('button', { name: 'Wyślij do modelu' }).click();
+      await page.getByText('Hello', { exact: true }).waitFor();
+      await page.getByRole('status').filter({ hasText: 'Odbieranie odpowiedzi' }).waitFor();
+    }
+    await startResponse();
     await page.getByRole('button', { name: 'Zatrzymaj sesję' }).click();
     const dialog = page.getByRole('alertdialog');
     await dialog.getByText(row.session_id, { exact: true }).waitFor();
@@ -58,6 +71,7 @@ async function exercise(browser, mobile) {
     assert.equal(await assigned(), undefined);
     const developer = await change('Deweloper');
     assert.equal((await assigned()).profile, 'developer');
+    await startResponse();
     await change('Brak dostępu');
     assert.equal(await assigned(), undefined);
     assert.equal((await snapshot()).sessions.find(s => s.session_id === developer.session_id).reason, 'revoked');

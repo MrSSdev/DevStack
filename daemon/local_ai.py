@@ -77,6 +77,9 @@ def invoke_tools(req, batch):
     payload = json.dumps(batch) if readonly else json.dumps({
         'argv': ['/usr/bin/python3', '-I', '-S', '-c', TOOL_SOURCE.read_text(), json.dumps(batch)], 'tty': None,
     })
+    wire = payload.encode()
+    if len(wire) > 65536:
+        raise ValueError('Tool batch exceeds session channel limit')
     with socket.socket(socket.AF_UNIX) as listener:
         with sessions.update_read_lock(), sessions.administrative_journal(sid=sid) as journal:
             session = scope(journal, sid, project)
@@ -102,8 +105,15 @@ def invoke_tools(req, batch):
                     timer = threading.Timer(240, shutdown, args=(channel,))
                     timer.start()
                     try:
-                        wire = payload.encode()
-                        channel.sendall(struct.pack('!I', len(wire)) + wire)
+                        with sessions.administrative_journal(sid=sid) as journal:
+                            live = scope(journal, sid, project)
+                            if (not admin_enabled() or live.request() != req or
+                                    live.entry['state'] not in ('starting', 'running') or not sessions.permitted(live)):
+                                raise ValueError('Tool session withdrawn before delivery')
+                            # A single bounded request on a newly connected local socket.
+                            channel.settimeout(1)
+                            channel.sendall(struct.pack('!I', len(wire)) + wire)
+                            channel.settimeout(None)
                         channel.shutdown(socket.SHUT_WR)
                         output = bytearray()
                         while length := int.from_bytes(receive(stream, 4), 'big'):
@@ -145,6 +155,7 @@ class Response:
         self.text = ''
         self.results = []
         self.error = None
+        self.finished = threading.Event()
 
     def view(self):
         with self.lock:
@@ -156,6 +167,8 @@ class Response:
                 raise ValueError('Response is no longer streaming')
             self.call.cancel()
             self.state = 'cancelled'
+        if not self.finished.wait(3):
+            raise ValueError('Response cleanup still pending')
 
     def run(self, lease, permit):
         done = threading.Event()
@@ -212,6 +225,8 @@ class Response:
         except Exception:
             with self.lock:
                 self.state, self.error = 'failed', 'model_operation_failed'
+        finally:
+            self.finished.set()
 
 
 class LocalAI:
@@ -230,9 +245,10 @@ class LocalAI:
             raise ValueError('Configure a local llama.cpp endpoint')
         return LocalTransport(peer['host'], peer['port'], max_response_bytes=262144)
 
-    def availability(self):
+    def availability(self, transport=None):
         try:
-            transport = self.transport()
+            if transport is None:
+                transport = self.transport()
         except (OSError, RuntimeError, ValueError):
             return {'state': 'unknown', 'models': [], 'reason': 'unconfigured'}
         with self.discovery_lock:
@@ -279,8 +295,9 @@ class LocalAI:
                             sessions.DurableSession(journal.base, sid, entry)):
                         row = {**row, 'state': 'stopping'}
                     receipts.append(row)
+        last_response = {response.req['project_id']: sid for sid, response in self.responses.items()}
         return {'agent': AGENT, 'availability': self.availability(), 'projects': projects,
-                'sessions': receipts, 'admin': admin_enabled()}
+                'sessions': receipts, 'last_response': last_response, 'admin': admin_enabled()}
 
     def profile(self, data):
         fields(data, 'project', 'profile', 'generation', 'previous')
@@ -296,10 +313,15 @@ class LocalAI:
             if profile in sessions.AGENT_PROFILES:
                 old = journal.generation(generation)
                 if old is not None:
-                    return sessions.start(journal, project, generation, AGENT, profile=profile)
+                    replay = sessions.start(journal, project, generation, AGENT, profile=profile)
+                    if replay['state'] not in ('authorized', 'starting', 'running'):
+                        raise ValueError('This assignment request has already ended')
+                    return replay
             if current != previous:
                 raise ValueError('Assignment changed. Refresh the panel.')
             if profile == 'none':
+                if current is None:
+                    registered(None, project_id=project)
                 with sessions.replacement(journal, project, AGENT) as receipt:
                     return receipt
             if profile not in sessions.AGENT_PROFILES:
@@ -344,11 +366,11 @@ class LocalAI:
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt.encode()) > 8192:
             raise ValueError('Expected a bounded nonempty prompt')
         transport = self.transport()
-        availability = self.availability()
+        availability = self.availability(transport)
         if availability['state'] != 'ready' or model not in availability['models']:
             raise ValueError('Selected model is unavailable')
         old = self.responses.get(sid)
-        if old and old.view()['state'] in BUSY:
+        if old and not old.finished.is_set():
             raise ValueError('A response is already active for this session')
         with sessions.administrative_journal(sid=sid) as journal:
             session = scope(journal, sid, project)

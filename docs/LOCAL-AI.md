@@ -1,0 +1,29 @@
+# Local llama.cpp in the DevStack panel
+
+Open **Rozszerzenia → AI** in the installed dashboard. A host administrator can add the following member to the existing root-owned, mode-0600 `/etc/devstack/server.json`, preserving the installation settings. The numeric port must be the administrator’s chosen inference listener.
+
+```json
+"llama_cpp": {"host": "127.0.0.1", "port": 8080}
+```
+
+The daemon reads the setting again on discovery. Health and model discovery use two fixed GET requests. Ready requires a valid health response and a valid nonempty model inventory. An unreachable endpoint is offline, the documented 503 loading response is loading, and invalid or ambiguous replies are unknown. A browser or model cannot supply an endpoint, headers, proxy or redirect.
+
+Sign in with the configured DevStack administrator password to manage an assignment or request model work. An existing pre-upgrade login may need a fresh sign-in. Passwordless mode can display availability. Consent for passwordless framework installers does not apply to AI operations. The model has no panel identity or daemon socket.
+
+## Project work
+
+Choose an isolated, ready installer-managed Laravel/SQLite project, select a profile, and submit. The confirmed profile follows the installed controller receipt. The logical agent ID is fixed to `local-llama-cpp`; model IDs select inference only. The page and the installed CLI see the same session. A stale assignment form cannot replace a newer session.
+
+- **Brak dostępu** withdraws this agent’s permission for the selected project.
+- **Tylko odczyt** supports bounded UTF-8 reads through the pinned, kernel-enforced RO checkout.
+- **Deweloper** supports a project text read or edit, the project’s npm build, a PHP test run, and opening the assigned application in its managed Chromium. The existing Programmer session executes the tools after credential drop. Build and test scripts have the normal Developer profile inside that session.
+
+Choose a discovered model and enter a prompt. Text is available as the model streams. A response may request up to eight tools in one ordered batch. The adapter validates all names and arguments after a tool finish, `[DONE]`, and clean end of body. The executor consumes its one-shot grant when the batch starts. Its results appear in the panel. A later batch requires an explicit fresh assignment. Text-only responses can reuse an authorized grant. Responses stay in bounded daemon memory, with at most 16 recent sessions retained. Prompts, arguments and output are excluded from notification history.
+
+**Anuluj odpowiedź** closes the pending HTTP response. **Zatrzymaj sesję** stops the exact registered session and **Brak dostępu** withdraws the assignment. During inference, the reader pins the existing boot-local permit. Withdrawal moves that permit, closes the affected reader and waits for cleanup. Completed calls must still match the original session, generation, project, profile, permit and checkout when dispatched. A replacement generation has its own receipt. During execution, the controller drains the registered unit and browser companion and can report recovery required.
+
+## Cloud acceptance and E2.4b
+
+The installed runtime gate uses the synthetic loopback service and two owned projects on disposable Ubuntu 26.04. Its checks include real stream progress, protocol/transport errors, a Laravel edit, build, test and browser operation, refusal under the wrong scope, active and pending stop/revoke, late completion and sibling continuity. The installed panel gate exercises password login, passwordless refusal, confirmed assignments, session stop, withdrawal and PWA navigation in desktop and mobile Chromium. Each CI job records the exact checkout and reports the two gate outcomes separately.
+
+For the later physical E2.4b acceptance, first establish which numeric loopback address and port in WSL reach the intended native Windows llama.cpp process with the workstation’s existing network configuration. Verify the server build, actual model inventory, and tool support before granting a disposable project. Repeat health, streaming, project work, stop and revoke on that setup. An unreachable configured peer stays offline. Keep the listener private. The cloud fixture proves client disconnect and DevStack session cleanup. Actual cessation of native inference requires observation on the model host.

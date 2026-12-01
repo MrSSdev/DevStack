@@ -26,7 +26,7 @@ TOOL_CALL = {
 }
 USAGE = {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}
 SCENARIOS = ("text", "tool", "malformed", "slow", "aborted", "project", "project-read",
-             "late-project", "active-project", "model-error", "unknown-health", "timeout")
+             "late-project", "paced-text", "model-error", "unknown-health", "timeout")
 MAX_BODY = 64 * 1024
 IO_TIMEOUT = 1
 MAX_SLOW_DELAY = 3
@@ -191,10 +191,19 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             self._headers(200, "text/event-stream")
             self._delta({"role": "assistant", "content": None})
+            self.server.stream_started.set()
+            if scenario == "paced-text":
+                self._delta({"content": TEXT[0]})
+                self.server.release_finish.wait(15)
+                self._delta({"content": TEXT[1]})
+                self._delta({}, finish="stop")
+                self._chunk(b"data: [DONE]\n\n")
+                self.wfile.write(b"0\r\n\r\n")
+                return
             if scenario == "timeout":
                 self.server.stopping.wait(7)
                 return
-            if scenario in ("project", "project-read", "late-project", "active-project"):
+            if scenario in ("project", "project-read", "late-project"):
                 self._project_tools(scenario)
                 self._chunk(b"data: [DONE]\n\n")
                 self.wfile.write(b"0\r\n\r\n")
@@ -253,6 +262,7 @@ class _FixtureServer(ThreadingTCPServer):
         self.stopping = Event()
         self.disconnected = Event()
         self.tool_deltas = Event()
+        self.stream_started = Event()
         self.release_finish = Event()
         self.late_finish = Event()
         self._lock = Lock()

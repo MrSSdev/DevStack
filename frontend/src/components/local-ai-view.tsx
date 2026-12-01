@@ -9,7 +9,7 @@ type Snapshot = {
   agent: string; admin: boolean
   availability: { state: 'ready' | 'offline' | 'loading' | 'unknown'; models: string[] }
   projects: { id: string; name: string; eligible: boolean }[]
-  sessions: Receipt[]
+  sessions: Receipt[]; last_response?: Record<string, string>
 }
 type Reply = { state: 'idle' | 'streaming' | 'executing' | 'complete' | 'cancelled' | 'failed'
   text: string; tools: { tool: string; result: string }[]; error: string | null }
@@ -54,8 +54,8 @@ export function LocalAiView({ csrf }: { csrf: string }) {
   const selected = snapshot?.projects.some(p => p.id === project) ? project : snapshot?.projects[0]?.id
   const assigned = (id: string) => snapshot?.sessions.find(row => row.project_id === id && !terminal(row))
   const active = selected ? assigned(selected) : undefined
-  const last = active ?? snapshot?.sessions.filter(row => row.project_id === selected).at(-1)
-  const response = useRead<Reply>(last && snapshot?.admin ? '/api/ai/response/' + last.project_id + '/' + last.session_id : null, revision)
+  const responseId = active?.session_id ?? (selected && snapshot?.last_response?.[selected])
+  const response = useRead<Reply>(responseId && selected && snapshot?.admin ? '/api/ai/response/' + selected + '/' + responseId : null, revision)
   const busy = !!mutation && !mutation.error
   const enabled = !!snapshot?.admin && !busy
   const reply = response?.value
@@ -124,9 +124,9 @@ export function LocalAiView({ csrf }: { csrf: string }) {
           !reply || reply.state === 'streaming' || reply.state === 'executing'}
           onClick={() => { if (active) void operate('chat', { project: selected, session: active.session_id, prompt, model },
             { op: 'chat', project: active.project_id }) }}>Wyślij do modelu</Button>
-          {last && reply?.state === 'streaming' && <Button variant="outline" disabled={!enabled}
-            onClick={() => void operate('cancel', { project: last.project_id, session: last.session_id },
-              { op: 'cancel', project: last.project_id })}>Anuluj odpowiedź</Button>}</div>
+          {selected && responseId && reply?.state === 'streaming' && <Button variant="outline" disabled={!enabled}
+            onClick={() => void operate('cancel', { project: selected, session: responseId },
+              { op: 'cancel', project: selected })}>Anuluj odpowiedź</Button>}</div>
         {!active && <p>Przydziel projekt, aby rozpocząć sesję.</p>}
         {response?.error && <p role="alert">{response.error}</p>}
         {mutation?.error && mutation.project === selected && <p role="alert">{mutation.error}</p>}

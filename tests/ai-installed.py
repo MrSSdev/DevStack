@@ -111,6 +111,12 @@ def runtime(panel, fixture, project, other):
     panel.available('ready')
     row = panel.profile(project, 'developer')
     panel.chat({**row, 'project_id': other}, status=422)
+    fixture.scenario = 'paced-text'
+    panel.chat(row)
+    until(lambda: panel.response(row)['text'] == 'Hello')
+    assert panel.response(row)['state'] == 'streaming'
+    fixture.release_finish.set()
+    assert panel.finished(row, 'complete')['text'] == 'Hello from the fixture.'
     for scenario, expected in [('text', 'complete'), ('model-error', 'failed'), ('malformed', 'failed'),
                                ('aborted', 'failed'), ('timeout', 'failed'), ('tool', 'failed')]:
         fixture.scenario = scenario
@@ -122,8 +128,9 @@ def runtime(panel, fixture, project, other):
             assert reply['error'] == 'io_timeout', reply
     fixture.scenario = 'slow'
     fixture.disconnected.clear()
+    fixture.stream_started.clear()
     panel.chat(row)
-    until(lambda: panel.response(row)['state'] == 'streaming')
+    assert fixture.stream_started.wait(5) and panel.response(row)['state'] == 'streaming'
     panel.request('/api/ai/cancel', {'project': project, 'session': row['session_id']})
     assert panel.finished(row, 'cancelled') and fixture.disconnected.wait(4)
     assert support['session_command']('status', row['session_id'])['state'] == 'authorized'
@@ -234,10 +241,15 @@ def main():
             if gate == 'runtime':
                 runtime(panel, fixture, project, other)
             else:
+                fixture.scenario = 'paced-text'
                 subprocess.run(['node', str(ROOT / 'ai-installed-browser.cjs'), 'authenticated', project],
                                check=True, timeout=300, env={**os.environ, 'AI_FIXTURE_PASSWORD': password})
             fixture.stop()
+            fixture.server_close()
             panel.available('offline')
+            if gate == 'panel':
+                subprocess.run(['node', str(ROOT / 'ai-installed-browser.cjs'), 'offline', project],
+                               check=True, timeout=90, env={**os.environ, 'AI_FIXTURE_PASSWORD': password})
             print('PASS installed fixture unreachable after listener shutdown', flush=True)
     finally:
         support['session_command']('grant', 'none', project, 'local-llama-cpp')

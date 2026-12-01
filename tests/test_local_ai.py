@@ -1,0 +1,126 @@
+import json
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'daemon'))
+sys.path.insert(0, str(ROOT / 'tests/fixtures/llama_cpp'))
+import ai_project_tools as tools
+import local_ai as ai
+from server import serve_fixture
+
+
+class LocalModel(unittest.TestCase):
+    def test_verified_fixture_discovery(self):
+        with serve_fixture(loading_checks=1) as fixture:
+            peer = ai.LocalTransport(*fixture.server_address)
+            self.assertEqual(ai.discover(peer)['state'], 'loading')
+            self.assertEqual(ai.discover(peer), {'state': 'ready', 'models': ['fixture-text-model']})
+            fixture.scenario = 'unknown-health'
+            self.assertEqual(ai.discover(peer)['state'], 'unknown')
+        with self.assertRaises(ai.TransportError) as error:
+            ai.discover(peer)
+        self.assertEqual(error.exception.code, 'unreachable')
+
+    def test_only_complete_valid_tools_reach_dispatch(self):
+        with TemporaryDirectory() as folder, serve_fixture() as fixture:
+            permit = Path(folder) / 'permit'
+            permit.touch()
+            for scenario, profile, expected in [('project', 'developer', True), ('project', 'read-only', False),
+                                                ('project-read', 'read-only', True), ('tool', 'developer', False),
+                                                ('model-error', 'developer', False), ('aborted', 'developer', False),
+                                                ('malformed', 'developer', False)]:
+                with self.subTest(scenario=scenario, profile=profile):
+                    fixture.scenario = scenario
+                    call = ai.LocalTransport(*fixture.server_address).chat(b'{"stream":true,"messages":[{"role":"user","content":"fixture"}]}')
+                    run = ai.Response(call, {'profile': profile})
+                    with patch.object(ai, 'invoke_tools', return_value=[]) as dispatch, patch.object(ai, 'admin_enabled', return_value=True):
+                        run.run(os.open(permit, os.O_RDONLY), permit)
+                    self.assertEqual(dispatch.called, expected)
+                    self.assertEqual(run.state, 'complete' if expected else 'failed')
+
+    def test_withdrawal_after_deltas_before_done(self):
+        with TemporaryDirectory() as folder, serve_fixture(scenario='late-project') as fixture:
+            permit = Path(folder) / 'permit'
+            permit.touch()
+            run = ai.Response(ai.LocalTransport(*fixture.server_address).chat(b'{"stream":true,"messages":[{"role":"user","content":"fixture"}]}'),
+                              {'profile': 'developer'})
+            with patch.object(ai, 'invoke_tools') as dispatch, patch.object(ai, 'admin_enabled', return_value=True):
+                lease = os.open(permit, os.O_RDONLY)
+                worker = Thread(target=run.run, args=(lease, permit))
+                worker.start()
+                try:
+                    self.assertTrue(fixture.tool_deltas.wait(2))
+                    permit.rename(permit.with_suffix('.withdrawn'))
+                    permit.touch()  # Explicit successor has a different inode.
+                    worker.join(2)
+                    self.assertFalse(worker.is_alive())
+                    fixture.release_finish.set()
+                    self.assertTrue(fixture.late_finish.wait(2))
+                    dispatch.assert_not_called()
+                    self.assertIn(run.state, ('failed', 'cancelled'))
+                finally:
+                    fixture.release_finish.set()
+                    worker.join(2)
+
+    def test_real_dispatch_reloads_original_grant_after_complete(self):
+        from contextlib import nullcontext
+        journal = object()
+        denied = Event()
+        def withdrawn(_journal, sid, project):
+            self.assertIs(_journal, journal)
+            self.assertEqual((sid, project), ('original', 'selected'))
+            denied.set()
+            raise ai.sessions.SessionError('Unknown executor session')
+        req = {'session_id': 'original', 'project_id': 'selected', 'profile': 'developer'}
+        with TemporaryDirectory() as folder, serve_fixture(scenario='project') as fixture:
+            permit = Path(folder) / 'permit'
+            permit.touch()
+            run = ai.Response(ai.LocalTransport(*fixture.server_address).chat(b'{"stream":true,"messages":[{"role":"user","content":"fixture"}]}'), req)
+            with patch.object(ai, 'admin_enabled', return_value=True), patch.object(ai.sessions, 'update_read_lock', nullcontext), \
+                 patch.object(ai.sessions, 'administrative_journal', return_value=nullcontext(journal)), \
+                 patch.object(ai, 'scope', side_effect=withdrawn), patch.object(ai.sessions, 'dispatch') as execute:
+                run.run(os.open(permit, os.O_RDONLY), permit)
+            self.assertTrue(denied.is_set())
+            self.assertEqual(run.state, 'failed')
+            execute.assert_not_called()
+
+    def test_tool_contract_validates_whole_batch_and_profile(self):
+        def complete(*calls):
+            return ai.protocol.StreamComplete('tool_calls', tuple(ai.protocol.ToolCall(i, str(i), name, json.dumps(args))
+                                                                  for i, (name, args) in enumerate(calls)))
+        read = ('project_read', {'path': 'README.md'})
+        write = ('project_write', {'path': 'README.md', 'content': 'hello'})
+        self.assertEqual(ai.tool_batch(complete(read), 'read-only'), [read])
+        for bad, profile in [(complete(read, write), 'read-only'), (complete(read), 'none'),
+                             (complete(('project_read', {'path': '/outside'})), 'developer'),
+                             (complete(('project_build', {'project': 'other'})), 'developer'),
+                             (complete(('project_write', {'path': 'doc', 'content': 'x' * 17000})), 'developer')]:
+            with self.assertRaises(ValueError):
+                ai.tool_batch(bad, profile)
+
+    def test_pinned_project_edit_preserves_other_inode_and_rejects_links(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            original = Path.cwd()
+            try:
+                os.chdir(root)
+                Path('note').write_text('kept')
+                os.link('note', 'sibling-name')
+                tools.file_action('project_write', {'path': 'note', 'content': 'updated'})
+                self.assertEqual(Path('sibling-name').read_text(), 'kept')
+                self.assertEqual(tools.file_action('project_read', {'path': 'note'}), 'updated')
+                Path('alias').symlink_to('note')
+                with self.assertRaises(OSError):
+                    tools.file_action('project_read', {'path': 'alias'})
+            finally:
+                os.chdir(original)
+
+
+if __name__ == '__main__':
+    unittest.main()
