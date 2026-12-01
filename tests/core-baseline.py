@@ -121,7 +121,8 @@ def fixture(action, release):
                                   '--project', SLUG))
     assert preflight['status'] == 'blocked' and 'production_runtime_not_connected' in preflight['blockers']
     assert not preflight['sandbox']['approved']
-    smoke['rpc']('executor_start', success=False)
+    error = smoke['rpc']('executor_start', success=False)
+    assert error == 'Nieobslugiwana operacja.', error
     assert smoke['wait_http']('/proof.txt', slug=SLUG).strip() == 'core-baseline'
     assert smoke['rpc']('get_preferences') == {'theme': 'dark'}
     with sqlite3.connect(db_file.as_uri() + '?mode=ro', uri=True) as db:

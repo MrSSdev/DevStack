@@ -6,6 +6,11 @@ on:
     paths:
       - '.github/workflows/core-baseline.yml'
       - 'tests/core-baseline.*'
+  push:
+    branches: [main-dot]
+    paths:
+      - '.github/workflows/core-baseline.yml'
+      - 'tests/core-baseline.*'
 
 permissions:
   contents: read
@@ -26,7 +31,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.after }}
           path: harness
           persist-credentials: false
       - uses: actions/checkout@v4
