@@ -257,8 +257,9 @@ const fs = require('node:fs');
         subprocess.run(['sudo', 'kill', '-KILL', '--', str(pid)], check=True)
         cli_proc.wait(timeout=10)
         # Observe the kernel/manager before issuing any cleanup command.
-        until(lambda: not Path('/sys/fs/cgroup/system.slice', support['executor_unit'](sid)).exists(),
-              timeout=12)
+        groups = [Path('/sys/fs/cgroup/system.slice', unit)
+                  for unit in (support['executor_unit'](sid), companion[0])]
+        until(lambda: all(not group.exists() for group in groups), timeout=12)
         verify_browser_stopped(*companion)
         print('PASS: abrupt terminal CLI loss drained its quiet shell, child and private browser', flush=True)
     finally:
@@ -275,6 +276,17 @@ const fs = require('node:fs');
         try:
             denied = grant_cli('grant', 'none', project_id, 'recovery-fixture', success=False)
             assert reason in denied, denied
+            if owned_sid == sid:
+                # Make the closed fixture's entire record directory empty only
+                # in this administration process's private mount namespace.
+                record = support['SESSION_ROOT'] / ('session-' + sid)
+                check = subprocess.run(
+                    ['sudo', 'unshare', '--mount', '--propagation', 'private', '/bin/sh', '-c',
+                     'mount -t tmpfs -o size=1M,mode=0700 tmpfs "$1" || exit 90; shift; exec "$@"',
+                     'owned-record', str(record), '/usr/bin/python3', '-I', '-S', cli,
+                     'grant', 'none', project_id, 'recovery-fixture'],
+                    capture_output=True, text=True, timeout=15)
+                assert check.returncode == 2 and reason in check.stderr, check
             assert subprocess.run(['systemctl', 'is-active', '--quiet', unit]).returncode == 0
             assert neighbor_task.poll() is None and alive(other['session_id'])
         finally:
