@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import time
+from unittest.mock import patch
 
 if (os.environ.get('GITHUB_ACTIONS') != 'true' or os.geteuid() != 0
         or 'microsoft' in Path('/proc/sys/kernel/osrelease').read_text().lower()):
@@ -147,6 +148,7 @@ def check_widget_version_transport():
     binary = widgets.POWERSHELL
     binary.parent.mkdir(parents=True, mode=0o755)
     runtime = Path('/run/devstack')
+    unit_pattern = 'devstack-windows-widgets-version-*.service'
     template = f"""#!/usr/bin/python3
 import os, sys, time
 from pathlib import Path
@@ -155,6 +157,29 @@ assert Path.cwd() == Path({str(binary.parents[2])!r})
 assert sys.argv[1:5] == ['-NoLogo', '-NoProfile', '-NonInteractive', '-EncodedCommand']
 assert 'WSL_INTEROP' not in os.environ
 """
+
+    def assert_probe_cleaned_up():
+        for _ in range(25):
+            units = ctl('list-units', '--all', '--plain', '--no-legend', unit_pattern).stdout.strip()
+            if not units:
+                break
+            time.sleep(0.1)
+        assert not units and not list(runtime.glob('.widgets-probe-*')), units
+
+    helper_stopped = False
+    run = subprocess.run
+
+    def stop_helper_after_probe_start(args, **kwargs):
+        nonlocal helper_stopped
+        result = run(args, **kwargs)
+        if args[0] == '/usr/bin/systemd-run':
+            unit = next(arg.removeprefix('--unit=') for arg in args if arg.startswith('--unit='))
+            ctl('is-active', unit)
+            helper_stopped = True
+            ctl('stop', 'devstackd.service')
+            assert_probe_cleaned_up()
+        return result
+
     try:
         for action, expected in (
                 ("print('installed 4.12.3.8')", {'status': 'installed', 'version': '4.12.3.8'}),
@@ -165,21 +190,44 @@ assert 'WSL_INTEROP' not in os.environ
             binary.chmod(0o755)
             result = widgets.probe(runtime, account.pw_uid, account.pw_gid)
             assert result == expected, (action, result)
-            for _ in range(25):
-                unit = ctl('list-units', '--all', '--plain', '--no-legend',
-                           'devstack-windows-widgets-version.service').stdout.strip()
-                if not unit:
-                    break
-                time.sleep(0.1)
-            assert not unit and not list(runtime.glob('.widgets-probe-*')), unit
+            assert_probe_cleaned_up()
+
+        binary.write_text(template + "print('installed 4.12.3.8')\n")
+        collision_id = widgets.uuid.uuid4()
+        foreign = f'devstack-windows-widgets-version-{collision_id.hex}.service'
+        subprocess.run(['/usr/bin/systemd-run', '--system', '--quiet', '--collect', '--service-type=oneshot',
+                        '--unit=' + foreign, '--description=Unrelated CI service', '--remain-after-exit',
+                        '/usr/bin/true'], check=True, timeout=10)
+        try:
+            show = ('show', '-p', 'ActiveState', '-p', 'SubState', '-p', 'InvocationID', '-p', 'Description', foreign)
+            before = ctl(*show).stdout
+            assert 'ActiveState=active\n' in before, before
+            with (patch.object(widgets.uuid, 'uuid4', return_value=collision_id),
+                  patch.object(subprocess, 'run', wraps=run) as commands):
+                assert widgets.probe(runtime, account.pw_uid, account.pw_gid) == {'status': 'unavailable'}
+            attempted = [call.args[0] for call in commands.call_args_list]
+            assert any(command[0] == '/usr/bin/systemd-run' and '--unit=' + foreign in command
+                       for command in attempted), attempted
+            assert all(command[2] == 'show' for command in attempted
+                       if command[0] == '/usr/bin/systemctl'), attempted
+            assert ctl(*show).stdout == before
+        finally:
+            ctl('stop', foreign)
+        assert_probe_cleaned_up()
+
+        with patch.object(subprocess, 'run', side_effect=stop_helper_after_probe_start):
+            assert widgets.probe(runtime, account.pw_uid, account.pw_gid) == {'status': 'unavailable'}
+        assert helper_stopped
     except Exception:
-        subprocess.run(['/usr/bin/journalctl', '-u', 'devstack-windows-widgets-version.service',
+        subprocess.run(['/usr/bin/journalctl', '-u', unit_pattern,
                         '--no-pager', '-n', '60'], check=False, timeout=15)
         raise
     finally:
         shutil.rmtree(mount / 'Windows')
+        if helper_stopped:
+            ctl('start', 'devstackd.service')
     assert not list(Path('/opt/devstack').rglob('__pycache__'))
-    print('PASS: widget version transport, developer UID/GID, result validation, timeout and cleanup.')
+    print('PASS: widget version transport, result validation, foreign unit collision, timeout and helper stop cleanup.')
 
 
 def rpc(data):

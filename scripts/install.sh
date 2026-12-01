@@ -125,7 +125,7 @@ server {
 NGINX
 ln -s /etc/nginx/sites-available/devstack-manager.conf /etc/nginx/sites-enabled/devstack-manager.conf
 printf '[6/8] Installing restricted systemd helper...\n'
-install -m 0644 -o root -g root "$SRC/scripts/devstackd.service" /etc/systemd/system/devstackd.service
+install -m 0644 -o root -g root /opt/devstack/scripts/devstackd.service /etc/systemd/system/devstackd.service
 printf '[7/8] Select local panel authentication (password is recommended)...\n'
 /usr/bin/php /opt/devstack/scripts/configure-auth.php --setup
 printf '[8/8] Validating and starting services...\n'

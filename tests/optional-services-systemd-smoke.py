@@ -112,6 +112,16 @@ def installed_core(revision):
     return record.read_bytes()
 
 
+def installed_helper_unit():
+    assert UNIT.read_bytes() == Path('/opt/devstack/scripts/devstackd.service').read_bytes()
+    assert UNIT.read_text() == CORE_UNIT
+    unit = 'devstackd.service'
+    assert ctl('show', '--value', '-p', 'FragmentPath', unit).stdout.strip() == str(UNIT)
+    command, = re.findall(r'^ExecStart=(.+)$', CORE_UNIT, re.MULTILINE)
+    effective = ctl('show', '--value', '-p', 'ExecStart', unit).stdout
+    assert f'argv[]={command} ;' in effective, effective
+
+
 def project_payload(slug, database=False):
     return {'slug':slug,'name':slug,'domain':slug+'.test','webroot':'public',
             'database':database,'https':True,'local_mail':False,'engine':'none'}
@@ -243,7 +253,7 @@ def isolation_preflight(slug, *, database=False):
 
 
 def missing():
-    assert UNIT.read_text() == CORE_UNIT
+    installed_helper_unit()
     before = optional_snapshot('missing')
     assert dashboard()['projects'] == []
     installed_core(os.environ['GITHUB_SHA'])
@@ -353,7 +363,7 @@ def upgrade():
         assert result.returncode != 0 and 'Notification unit differs:' in result.stderr, result.stderr[-1500:]
         assert 'restoring previous installed application' in result.stderr
         assert marker.is_file() and marker.read_text() == 'CI previous-code marker\n', result.stderr[-2500:]
-        assert UNIT.read_text() == CORE_UNIT
+        installed_helper_unit()
         assert optional_snapshot('stopped') == before
         assert installed_core(previous_sha) == original_version
     finally:
@@ -368,7 +378,8 @@ def upgrade():
     assert optional_snapshot('stopped') == before
     result=update()
     assert result.returncode == 0, result.stderr[-2000:]
-    assert not marker.exists() and UNIT.read_text() == CORE_UNIT
+    assert not marker.exists()
+    installed_helper_unit()
     assert installed_core(next_sha) != original_version
     assert all(path.read_bytes()==data for path,data in original.items())
     assert optional_snapshot('stopped') == before

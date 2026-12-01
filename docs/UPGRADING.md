@@ -95,7 +95,7 @@ After review and green CI on `main`, use the existing Ubuntu 26.04 WSL2 install 
 Get-AppxPackage -Name 'MrSSdev.DevStack.Widgets' | Select-Object Name, Publisher, Version, Status
 ```
 
-Open the panel in Edge and in the installed PWA at tablet and narrow widths. Expand the SHA and confirm that the footer wraps and still shows `PHP 8.5 · localhost`. If an independent Widgets update is planned, compare the version again after the next probe with the same Core still deployed. Use a disposable Windows account/runner for absent package, read failure and expiry cases. The Linux upgrade and rollback fixtures run on disposable runners. Keep the workstation on the reviewed release and complete the separate local [#59 acceptance](https://github.com/MrSSdev/DevStack/issues/59).
+Open the panel in Edge and in the installed PWA at tablet and narrow widths. Expand the SHA and confirm that the footer wraps and still shows `PHP 8.5 · localhost`. If an independent Widgets update is planned, compare the version again after the next probe with the same Core still deployed. Use a disposable Windows account/runner for absent package, read failure and expiry cases. The Linux upgrade and rollback fixtures run on disposable runners. The separate local [#59 acceptance](https://github.com/MrSSdev/DevStack/issues/59) passed and the issue is closed.
 
 ## Windows hosts integration
 
