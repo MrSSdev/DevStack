@@ -990,6 +990,13 @@ and Bubblewrap path. The developer's checkout, Git, secrets and runtime
 data remain outside this mount. See the threat model, compatibility checks
 and workstation acceptance in [the registered executor source proof](PROJECT-EXECUTOR-E2.1B.md).
 
+## Direct registered checkout (E2.1c)
+
+The installed controller runs a fixed administrator test on the actual
+checkout served by the registered Laravel project's PHP/HTTP pair. A
+per-session ID-mapped mount enforces RO or RW access and retains developer
+ownership. The public agent gate remains closed. See the [checkout contract
+and hosted acceptance](PROJECT-EXECUTOR-E2.1C.md).
 
 ## Instruction catalogue and managed agent sessions
 

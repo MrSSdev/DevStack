@@ -281,6 +281,15 @@ def prepare_runtime(project_id, kind):
         with PinnedProject(plan.runtime.project) as original:
             launch_stage('map-code-readonly')
             sources.root = mapped_view(original.root, views / 'code', mapping, readonly=True)
+            # Record the actual source of this service's mount. The running
+            # pair keeps the inode alive even if the developer renames it.
+            # RuntimeDirectory and config belong to this systemd invocation.
+            info = os.fstat(original.root)
+            fd = os.open(active.config.parent / 'checkout-root.json',
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+            with os.fdopen(fd, 'w') as stamp:
+                json.dump({'project_id': project_id, 'invocation': os.environ['INVOCATION_ID'],
+                           'root': [info.st_dev, info.st_ino]}, stamp)
             sources.device = mount_id(sources.root)
             if kind == 'php':
                 for relative in SHARED_DATA:

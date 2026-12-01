@@ -1,4 +1,4 @@
-"""Read-only source proof for the disposable executor, booked by an administrator."""
+"""Administrator-selected source views for disposable registered executors."""
 from contextlib import contextmanager
 from dataclasses import dataclass
 import importlib.util
@@ -11,6 +11,7 @@ import stat
 import sys
 
 from project_access import PATH_FLAGS, descriptor_path, fingerprint, has_xattr
+from project_data_views import validate_shared_tree
 from project_executor import (Session, close_inherited_fds, drop_credentials, identifier,
                               private_work_directory, sandbox_argv, socket_filter)
 from project_idmap import IdMapping
@@ -18,10 +19,13 @@ from project_isolation_preflight import (REGISTRY, directory_chain, protected_co
                                         protected_parents, read_control_json)
 from project_lifecycle import SYSTEMCTL, run
 from project_mounts import DIR_FLAGS, PinnedProject, exec_pinned, mount_id, reject_nested_mounts
-from project_pilot import mapped_view, pair_for, registered, registry_lock, require_backend
+from project_pilot import mapped_view, pair_for, registered, registry_lock, require_backend, runtime_dir
 from project_runtime_identity import verify_binding
 
 PROFILE = 'registered-read-proof'
+CHECKOUT_RO = 'registered-checkout-ro'
+CHECKOUT_RW = 'registered-checkout-rw'
+CHECKOUT_PROFILES = (CHECKOUT_RO, CHECKOUT_RW)
 MARKER = 'source.txt'
 BOOT = Path('/proc/sys/kernel/random/boot_id')
 SOURCE_HOME = Path('/home')
@@ -61,6 +65,69 @@ print('ready', os.getuid(), os.getgid(), flush=True)
 time.sleep(int(sys.argv[2]))
 assert source.read_bytes() == expected
 print('PASS: isolated registered read-only source', flush=True)
+"""
+
+# Fixed installed code. Arguments come exclusively from the protected
+# reservation. A checkout cannot supply commands, Python modules or paths.
+CHECKOUT_PROBE = r"""
+import errno, json, os, stat, sys, time
+from pathlib import Path
+
+project, generation, mode, projects, seconds = sys.argv[1:]
+owner = (os.getuid(), os.getgid())
+assert Path.cwd() == Path('/workspace')
+flags = os.statvfs('.').f_flag
+required = os.ST_NOSUID | os.ST_NODEV | os.ST_NOEXEC
+assert flags & required == required and bool(flags & os.ST_RDONLY) == (mode == 'ro')
+assert (os.stat('.').st_uid, os.stat('.').st_gid) == owner
+
+def checked_file(path, flags):
+    fd = os.open(path, flags | os.O_NONBLOCK | os.O_NOFOLLOW)
+    info = os.fstat(fd)
+    assert stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and (info.st_uid, info.st_gid) == owner
+    return fd
+
+with os.fdopen(checked_file('composer.json', os.O_RDONLY), 'rb') as manifest:
+    assert os.fstat(manifest.fileno()).st_size <= 65536
+    assert 'laravel/framework' in json.loads(manifest.read(65537))['require']
+
+fixture = '.devstack-checkout-fixture'
+with os.fdopen(checked_file(fixture, os.O_RDONLY), 'rb') as own:
+    assert own.read(128) == (project + '\n').encode('ascii')
+for external in (Path('/var/tmp') / fixture, *(Path(projects) / slug / fixture for slug in
+                 ('executor-accept-checkout-a', 'executor-accept-checkout-b'))):
+    for access in (os.O_RDONLY, os.O_WRONLY):
+        try:
+            fd = os.open(external, access | os.O_NONBLOCK)
+        except OSError as exc:
+            assert exc.errno in (errno.EACCES, errno.ENOENT, errno.ENOTDIR)
+        else:
+            os.close(fd)
+            raise AssertionError('External fixture accessible')
+
+stem = '.devstack-checkout-' + generation
+initial = (project + ' ' + generation + '\n').encode('ascii')
+if mode == 'rw':
+    with os.fdopen(os.open(stem + '.new', os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb') as created:
+        created.write(initial)
+    with os.fdopen(checked_file(stem + '.edit', os.O_RDWR), 'r+b') as edited:
+        assert edited.read(128) == initial
+        edited.write(b'edited\n')
+    with os.fdopen(checked_file(stem + '.delete', os.O_RDONLY), 'rb') as removed:
+        assert removed.read(128) == initial
+        os.unlink(stem + '.delete')
+else:
+    for name, flags in ((stem + '.edit', os.O_WRONLY), (stem + '.new', os.O_CREAT | os.O_EXCL | os.O_WRONLY)):
+        try:
+            fd = os.open(name, flags | os.O_NOFOLLOW, 0o600)
+        except OSError as exc:
+            assert exc.errno == errno.EROFS
+        else:
+            os.close(fd)
+            raise AssertionError('Read-only checkout accepted a write')
+print('ready', *owner, flush=True)
+time.sleep(int(seconds))
+print('PASS: isolated registered checkout ' + mode, flush=True)
 """
 
 
@@ -212,29 +279,38 @@ def match_as_developer(fd, owner, expected):
 
 
 @contextmanager
-def source_descriptors(registration, generation):
-    """Pin the canonical root and two selected entries; never walk the checkout."""
+def checkout_descriptor(registration):
+    """Pin the canonical registered directory on the approved home mount."""
     project, owner = registration.path, registration.developer
     root = os.open('/', DIR_FLAGS)
     try:
         with directory_chain(root, SOURCE_HOME.parts[1:]) as home:
             expected_mount = mount_id(home)
             with directory_chain(home, project.relative_to(SOURCE_HOME).parts, expected_mount) as checkout:
-                device = check_source_node(checkout, owner, expected_mount,
-                                           directory=True, marker=False).st_dev
+                check_source_node(checkout, owner, expected_mount, directory=True, marker=False)
                 reject_nested_mounts(project)
-                with directory_chain(checkout, (marker_directory(generation),), expected_mount) as parent:
-                    parent_info = check_source_node(parent, owner, expected_mount, directory=True)
-                    marker = os.open(MARKER, PATH_FLAGS, dir_fd=parent)
-                    try:
-                        marker_info = check_source_node(marker, owner, expected_mount, directory=False)
-                        if parent_info.st_dev != device or marker_info.st_dev != device:
-                            raise ValueError('Unexpected registered source device')
-                        yield checkout, parent, marker
-                    finally:
-                        os.close(marker)
+                yield checkout
     finally:
         os.close(root)
+
+
+@contextmanager
+def source_descriptors(registration, generation):
+    """Pin the canonical root and two selected entries; never walk the checkout."""
+    owner = registration.developer
+    with checkout_descriptor(registration) as checkout:
+        expected_mount = mount_id(checkout)
+        device = os.fstat(checkout).st_dev
+        with directory_chain(checkout, (marker_directory(generation),), expected_mount) as parent:
+            parent_info = check_source_node(parent, owner, expected_mount, directory=True)
+            marker = os.open(MARKER, PATH_FLAGS, dir_fd=parent)
+            try:
+                marker_info = check_source_node(marker, owner, expected_mount, directory=False)
+                if parent_info.st_dev != device or marker_info.st_dev != device:
+                    raise ValueError('Unexpected registered source device')
+                yield checkout, parent, marker
+            finally:
+                os.close(marker)
 
 
 def source_reference(fds, *, live=False):
@@ -256,17 +332,46 @@ def binding_for(request, registration, source, account):
     }
 
 
-def verified_binding(session, *, enroll=False, identity_slot='e', expected_binding=None, live=False):
-    # The read and second canonical lookup happen while descriptors stay
-    # open, so a rename cannot retarget either the read or the reference.
+def registered_identity(session, identity_slot):
     request = session.request()
     registration = current_registration(request['project_id'])
-    generation = request['generation']
     account = verify_binding(session.record, identity_slot)
     mapping = IdMapping(*registration.developer, account['uid'], account['gid'])
     if (mapping.runtime_uid == registration.pilot[0]
             or mapping.runtime_gid == registration.pilot[1]):
         raise ValueError('The session and hosting runtime must have separate credentials')
+    return request, registration, account, mapping
+
+
+@contextmanager
+def checkout_binding(session, expected_binding):
+    request, registration, account, mapping = registered_identity(session, session.identity_slot)
+    with checkout_descriptor(registration) as root:
+        # Mutable directory timestamps and child counts are not a project
+        # identity. The actual hosting mounts keep this inode alive.
+        reference = list(fingerprint(os.fstat(root))[:5])
+        project_id = request['project_id']
+        for kind, invocation in zip(('php', 'http'), registration.invocations, strict=True):
+            stamp = runtime_dir(project_id, kind) / 'config/checkout-root.json'
+            if read_control_json(stamp) != {'project_id': project_id, 'invocation': invocation,
+                                             'root': reference[:2]}:
+                raise ValueError('Checkout differs from the active hosting registration')
+        binding = binding_for(request, registration, [reference], account)
+        if expected_binding is not None and binding != expected_binding:
+            raise ValueError('Registered checkout binding changed')
+        yield root, binding, mapping
+
+
+def verified_binding(session, *, enroll=False, identity_slot='e', expected_binding=None, live=False):
+    if session.request()['profile'] in CHECKOUT_PROFILES:
+        if expected_binding is None and not enroll:
+            raise ValueError('Missing enrolled checkout binding')
+        with checkout_binding(session, expected_binding) as (_, binding, mapping):
+            return binding, mapping, None
+    # The read and second canonical lookup happen while descriptors stay
+    # open, so a rename cannot retarget either the read or the reference.
+    request, registration, account, mapping = registered_identity(session, identity_slot)
+    generation = request['generation']
     expected = marker_bytes(generation)
     with source_descriptors(registration, generation) as fds:
         reference = source_reference(fds, live=live)
@@ -301,6 +406,11 @@ def launch_registered(session):
 
 def launch_registered_locked(session, *, binding=None, hold_seconds=6):
     work = private_work_directory(session)
+    if session.request()['profile'] in CHECKOUT_PROFILES:
+        if binding is None:
+            raise ValueError('Missing enrolled checkout binding')
+        launch_checkout(session, work, binding, hold_seconds)
+        return
     options = {'identity_slot': session.identity_slot, 'expected_binding': binding}
     binding, mapping, approved = verified_binding(session, **options)
     # Only the approved constant bytes and a fresh inode enter the view.
@@ -324,6 +434,29 @@ def launch_registered_locked(session, *, binding=None, hold_seconds=6):
         # The registry lock is CLOEXEC, so the payload never holds it.
         if verified_binding(session, **options)[0] != binding:
             raise ValueError('Registered proof changed before launch')
+        drop_credentials(mapping)
+        os.chdir('/')
+        exec_pinned(args, pinned)
+
+
+def launch_checkout(session, work, binding, hold_seconds):
+    request = session.request()
+    readonly = request['profile'] == CHECKOUT_RO
+    with checkout_binding(session, binding) as (root, _, mapping), PinnedProject(work) as pinned:
+        validate_shared_tree(root, mapping, mount_id(root), checkout=True)
+        pinned.fds.append(mapped_view(root, work / 'workspace', mapping, readonly=readonly))
+        pinned.fds.append(socket_filter())
+        args = sandbox_argv(pinned.fds[0], None, None, pinned.fds[1], {
+            'profile': 'read' if readonly else 'write-cli',
+            'argv': ['/usr/bin/python3', '-I', '-S', '-c', CHECKOUT_PROBE, request['project_id'],
+                     request['generation'], 'ro' if readonly else 'rw',
+                     str(Path(binding['path']).parent), str(hold_seconds)],
+        })
+        # Compare a fresh canonical lookup while the exact source FD and
+        # its nonrecursive mapped view are still pinned in this namespace.
+        with checkout_binding(session, binding) as (current, _, _):
+            if mount_id(current) != mount_id(root) or not os.path.samestat(os.fstat(root), os.fstat(current)):
+                raise ValueError('Registered checkout changed before launch')
         drop_credentials(mapping)
         os.chdir('/')
         exec_pinned(args, pinned)
