@@ -29,12 +29,8 @@ if [[ -e /etc/devstack/server.json || -e /etc/nginx/sites-available/devstack-man
   echo 'Existing DevStack installation found. Installer refuses overwrite.' >&2
   exit 1
 fi
-if [[ ! -f "$SRC/backend/public/index.html" ]] || [[ ! -d "$SRC/backend/public/assets" ]] || [[ ! -f "$SRC/backend/public/sw.js" ]] || [[ ! -f "$SRC/backend/public/manifest.webmanifest" ]]; then
+if [[ ! -f "$SRC/backend/core-build.json" ]]; then
   echo 'Frontend is not built. First run bash scripts/build-frontend.sh as normal user.' >&2
-  exit 1
-fi
-if [[ ! -f "$SRC/backend/public/index.php" || ! -f "$SRC/daemon/devstackd.py" || ! -f "$SRC/daemon/project_frameworks.py" || ! -f "$SRC/daemon/project_isolation_preflight.py" || ! -f "$SRC/scripts/devstackd.service" ]]; then
-  echo 'Source tree is incomplete.' >&2
   exit 1
 fi
 if ! command -v systemctl >/dev/null || [[ "$(ps -p 1 -o comm=)" != systemd ]]; then
@@ -60,42 +56,7 @@ install -d -m 0710 -o root -g devstackweb /etc/devstack
 # Keep PHP session storage OUTSIDE /var/lib/devstack (root-only system secrets).
 # The web user must traverse every parent directory to persist CSRF sessions.
 install -d -m 0700 -o devstackweb -g devstackweb /var/lib/devstack-web /var/lib/devstack-web/sessions
-cp -a "$SRC/backend/public/." /opt/devstack/public/
-cp -a "$SRC/backend/security.php" /opt/devstack/security.php
-cp -a "$SRC/backend/mail-preview.php" /opt/devstack/mail-preview.php
-for item in notifications.php; do
-  install -m 0644 -o root -g root "$SRC/backend/$item" "/opt/devstack/$item"
-done
-for item in notifications-worker.php devstack-notifications.service devstack-notifications.timer devstackd.service apply-update.sh devstack-baseline.py; do
-  install -m 0644 -o root -g root "$SRC/scripts/$item" "/opt/devstack/scripts/$item"
-done
-install -m 0644 -o root -g root "$SRC/daemon/devstackd.py" /opt/devstack/daemon/devstackd.py
-install -m 0644 -o root -g root "$SRC/daemon/wsl_ca.py" /opt/devstack/daemon/wsl_ca.py
-install -m 0644 -o root -g root "$SRC/daemon/project_frameworks.py" /opt/devstack/daemon/project_frameworks.py
-install -m 0644 -o root -g root "$SRC/daemon/extension_manifest.py" /opt/devstack/daemon/extension_manifest.py
-install -m 0644 -o root -g root "$SRC/daemon/extension_instructions.py" /opt/devstack/daemon/extension_instructions.py
-install -m 0644 -o root -g root "$SRC/daemon/extension_instruction_worker.py" /opt/devstack/daemon/extension_instruction_worker.py
-install -m 0644 -o root -g root "$SRC/daemon/project_isolation_preflight.py" /opt/devstack/daemon/project_isolation_preflight.py
-# Installed without activation: administrator-controlled registered isolation.
-for item in project_pilot.py project_executor.py project_registered_executor.py project_executor_sessions.py project_runtime_identity.py project_idmap.py project_mounts.py project_access.py project_data_views.py project_runtime.py project_http.py project_lifecycle.py; do
-  [[ -f "$SRC/daemon/$item" && ! -L "$SRC/daemon/$item" ]]
-  install -m 0644 -o root -g root "$SRC/daemon/$item" "/opt/devstack/daemon/$item"
-done
-install -m 0644 -o root -g root "$SRC/daemon/managed_services.py" /opt/devstack/daemon/managed_services.py
-install -m 0644 -o root -g root "$SRC/daemon/service-catalog.json" /opt/devstack/daemon/service-catalog.json
-if [[ -L "$SRC/framework-installers" || -L "$SRC/framework-installers/laravel" ]]; then
-  echo 'Unsafe adapter source directory.' >&2
-  exit 1
-fi
-install -d -m 0755 -o root -g root /opt/devstack/framework-installers /opt/devstack/framework-installers/laravel
-for item in README.md catalog.json common.py registry.py runner.py laravel/README.md laravel/__init__.py laravel/adapter.py; do
-  [[ -f "$SRC/framework-installers/$item" && ! -L "$SRC/framework-installers/$item" ]] || { echo "Unsafe engine source: $item" >&2; exit 1; }
-  install -m 0644 -o root -g root "$SRC/framework-installers/$item" "/opt/devstack/framework-installers/$item"
-done
-cp -a "$SRC/scripts/list-domains.py" /opt/devstack/scripts/list-domains.py
-cp -a "$SRC/scripts/watch-domains.py" /opt/devstack/scripts/watch-domains.py
-cp -a "$SRC/scripts/set-password.php" /opt/devstack/scripts/set-password.php
-cp -a "$SRC/scripts/configure-auth.php" /opt/devstack/scripts/configure-auth.php
+/usr/bin/python3 -I -S "$SRC/scripts/core-release.py" stage /opt/devstack
 # Source is immutable to the web user; only explicit session files are web-writable.
 chown -R root:root /opt/devstack
 find /opt/devstack -type d -exec chmod 0755 {} +
@@ -164,7 +125,7 @@ server {
 NGINX
 ln -s /etc/nginx/sites-available/devstack-manager.conf /etc/nginx/sites-enabled/devstack-manager.conf
 printf '[6/8] Installing restricted systemd helper...\n'
-install -m 0644 -o root -g root "$SRC/scripts/devstackd.service" /etc/systemd/system/devstackd.service
+install -m 0644 -o root -g root /opt/devstack/scripts/devstackd.service /etc/systemd/system/devstackd.service
 printf '[7/8] Select local panel authentication (password is recommended)...\n'
 /usr/bin/php /opt/devstack/scripts/configure-auth.php --setup
 printf '[8/8] Validating and starting services...\n'
@@ -187,7 +148,7 @@ systemctl start devstack-notifications.service
 [[ "$(systemctl show -p Result --value devstack-notifications.service)" == success ]]
 [[ "$(systemctl show -p ExecMainStatus --value devstack-notifications.service)" == 0 ]]
 systemctl enable --now devstack-notifications.timer
-curl -fsSk --resolve devstack.test:443:127.0.0.1 https://devstack.test/ | grep -q '<div id="root"></div>'
+/usr/bin/python3 -I -S /opt/devstack/scripts/core-release.py check-dashboard /opt/devstack
 for service in devstackd nginx php8.5-fpm; do
   systemctl --no-pager is-active "$service"
 done

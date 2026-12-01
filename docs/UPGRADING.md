@@ -27,6 +27,14 @@ sudo php-fpm8.5 -t
 
 Refresh https://devstack.test in the browser.
 
+### Core version and deployed revision
+
+`frontend/package.json` defines the Core semver. Update it and the matching `frontend/package-lock.json` entries together when intentionally cutting a release. Use a patch for compatible fixes, a minor for release-worthy features or a documented pre-1.0 compatibility change, and a major for a new stable compatibility contract. Ordinary deployments keep the semver and acquire the build's commit automatically.
+
+The Ubuntu build records the clean Git SHA and hashes the application files and generated assets. A modified checkout is labeled as modified. An exported tree with no verifiable Git checkout builds with an unknown revision. The first-install package retains the verified commit in its Git bundle, including for offline checkout. The installer and updater validate the payload and publish the version alongside it in `/opt/devstack/core-release.json`. The live HTTPS check compares the served record with the staged release. Checking out or pulling source without deploying keeps the active version. A failed upgrade restores the previous record with the working application. Older installations without a record report an unknown version when queried by the current panel.
+
+In the footer, open the Core version to see the full SHA. After a successful deployment compare it with `git rev-parse HEAD` from the exact checkout used for the build. The Tools extension reports its own installed version in **Tools**.
+
 ### Optional project database and cache services
 
 The application state remains in the existing protected JSON files and SQLite journals; there is no format migration and no change to existing project databases, certificates or preferences. MariaDB and Redis are optional project services. An ordinary update neither starts, stops, enables, disables nor installs them.
@@ -75,7 +83,19 @@ The installer verifies the matching signature and package and updates in place. 
 
 If a release also requires a service integration update, use `Install-Widgets.ps1 -UpdateServiceIntegration` while Ubuntu is already running. This invokes the bridge installer with `-SkipFrontend` before the final reset; existing WSL telemetry is unchanged. For deferred or noninteractive setup, use `-DeferFirstOpenReset`, then run `Complete-WidgetUpdate.ps1` once in the interactive Windows session. Keep existing Linux integration settings otherwise.
 
+The footer reads the MSIX registered for the signed-in, standard Windows account backing WSL Interop. The Linux helper runs a fixed, timed `Get-AppxPackage` probe under the configured developer account while DevStack is running. It refreshes roughly every two minutes. The browser only reads a cached result. A successful empty query is shown as **niezainstalowane**. Failure, blocked Interop or an elevated Windows token shows **odczyt niedostępny**. A snapshot older than three minutes shows **odczyt nieaktualny**. This read works with an existing Widgets installation and is independent of the notification opt-in.
+
 For installation and setup, see the [widget guide](../windows/widgets/README.md).
+
+### Windows and WSL acceptance for #61
+
+After review and green CI on `main`, use the existing Ubuntu 26.04 WSL2 install on ASUS and the ordinary signed-in Windows account. Run the normal Core update, then compare the footer and full SHA with the deployed build and PowerShell output.
+
+```powershell
+Get-AppxPackage -Name 'MrSSdev.DevStack.Widgets' | Select-Object Name, Publisher, Version, Status
+```
+
+Open the panel in Edge and in the installed PWA at tablet and narrow widths. Expand the SHA and confirm that the footer wraps and still shows `PHP 8.5 · localhost`. If an independent Widgets update is planned, compare the version again after the next probe with the same Core still deployed. Use a disposable Windows account/runner for absent package, read failure and expiry cases. The Linux upgrade and rollback fixtures run on disposable runners. The separate local [#59 acceptance](https://github.com/MrSSdev/DevStack/issues/59) passed and the issue is closed.
 
 ## Windows hosts integration
 

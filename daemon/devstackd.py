@@ -2160,7 +2160,9 @@ def serve() -> None:
     from project_executor_sessions import ERRORS as SESSION_ERRORS, reconcile as reconcile_sessions
     from project_pilot import registry_lock
 
-    config()
+    import windows_widgets_version
+
+    developer_name = config()['dev_user']
     ensure_project_registry()
     with registry_lock():
         try:
@@ -2183,6 +2185,12 @@ def serve() -> None:
     # Reconcile once at WSL service start (e.g. after a missed notification).
     # This does not run while Ubuntu is stopped and creates no Windows listener.
     request_windows_hosts_sync()
+    try:
+        developer = pwd.getpwnam(developer_name)
+    except KeyError:
+        pass
+    else:
+        windows_widgets_version.start(SOCKET_FILE.parent / 'windows-widgets.json', developer.pw_uid, developer.pw_gid)
     print('DevStack local helper listening', flush=True)
     manager = instruction_manager()
     next_session_check = 0

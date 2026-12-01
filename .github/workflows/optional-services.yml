@@ -49,9 +49,24 @@ jobs:
           sudo chmod go-w /opt
           stat -c '%A %a %U:%G %n' /opt
           mkdir -p "$HOME/projects"
-          printf '2\nDISABLE\n' | sudo bash scripts/install.sh --core-only
+          # mkcert runs after the installer verifies and stages the payload.
+          trap 'git restore -- scripts/devstackd.service' EXIT
+          printf '2\nDISABLE\n' | sudo bash -c '
+            mkcert() {
+              cmp scripts/devstackd.service /opt/devstack/scripts/devstackd.service
+              printf "\n# CI: checkout unit modified after staging\n" |
+                runuser -u "$SUDO_USER" -- tee -a scripts/devstackd.service >/dev/null
+              command mkcert "$@"
+            }
+            export -f mkcert
+            exec bash scripts/install.sh --core-only
+          '
+          grep -Fxq '# CI: checkout unit modified after staging' scripts/devstackd.service
+          sudo cmp /opt/devstack/scripts/devstackd.service /etc/systemd/system/devstackd.service
+          git restore -- scripts/devstackd.service
+          trap - EXIT
           sudo bash scripts/install-mailpit.sh
-          sudo env GITHUB_ACTIONS=true python3 tests/optional-services-systemd-smoke.py missing
+          sudo env GITHUB_ACTIONS=true GITHUB_SHA="$GITHUB_SHA" python3 tests/optional-services-systemd-smoke.py missing
       - name: Explicitly add project services and the official installer
         run: |
           sudo apt-get install -y mariadb-server redis-server
@@ -60,10 +75,13 @@ jobs:
           git config --global user.name 'DevStack CI'
           git config --global user.email 'ci@example.invalid'
           sudo php /opt/devstack/scripts/configure-auth.php --allow-local-installers --i-understand-local-risk
-          mkdir -p "$HOME/projects/devstack-source"
-          cp -a backend daemon framework-installers scripts "$HOME/projects/devstack-source/"
+          checkout="$HOME/projects/devstack-source"
+          git worktree add --detach "$checkout" "$GITHUB_SHA"
+          git -C "$checkout" commit --allow-empty -m 'CI: second Core revision at the same semver'
+          printf 'DEVSTACK_UPDATE_SHA=%s\n' "$(git -C "$checkout" rev-parse HEAD)" >> "$GITHUB_ENV"
+          (cd "$checkout" && bash scripts/build-frontend.sh)
       - name: Real stopped-service upgrade, rollback and Laravel SQLite
-        run: sudo env GITHUB_ACTIONS=true python3 tests/optional-services-systemd-smoke.py upgrade
+        run: sudo env GITHUB_ACTIONS=true GITHUB_SHA="$GITHUB_SHA" DEVSTACK_UPDATE_SHA="$DEVSTACK_UPDATE_SHA" python3 tests/optional-services-systemd-smoke.py upgrade
       - name: Diagnostics on failure
         if: failure()
         run: |

@@ -36,6 +36,7 @@ jobs:
         run: |
           php -l backend/public/index.php
           php -l backend/security.php
+          php -l backend/versions.php
           php -l backend/mail-preview.php
           php -l backend/notifications.php
           php -l scripts/notifications-worker.php
@@ -49,6 +50,7 @@ jobs:
           python3 -m unittest discover -s tests -v
           sudo python3 -B -m unittest discover -s tests -p test_extension_instructions.py -v
           php tests/php-security.php
+          php tests/php-versions.php
           php tests/php-mail-preview.php
           php tests/php-notifications.php
       - name: Backup scripts reject invalid inputs
@@ -90,7 +92,7 @@ jobs:
         with:
           node-version: '24'
       - name: Resolve dependencies
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
       - name: Frontend regression tests (without native TypeScript loading)
         env:
           NODE_OPTIONS: --no-experimental-strip-types
@@ -100,6 +102,7 @@ jobs:
       - name: Validate generated files
         working-directory: .
         run: |
+          test -s backend/core-build.json
           test -s backend/public/index.html
           test -d backend/public/assets
           test -n "$(find backend/public/assets -type f -name '*.js' -print -quit)"
@@ -131,3 +134,6 @@ jobs:
       - name: Hosts transformation regression tests
         shell: powershell
         run: ./windows/test-hosts.ps1
+      - name: Current-user widget registration cases
+        shell: powershell
+        run: ./windows/test-widget-version.ps1

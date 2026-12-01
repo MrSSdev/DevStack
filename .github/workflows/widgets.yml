@@ -122,7 +122,9 @@ jobs:
           try {
             npm install --no-audit --no-fund
             if ($LASTEXITCODE -ne 0) { throw 'Frontend dependency install failed' }
-            npm run build
+            npm run typecheck
+            if ($LASTEXITCODE -ne 0) { throw 'Frontend typecheck failed' }
+            npm exec -- vite build
             if ($LASTEXITCODE -ne 0) { throw 'Frontend build failed' }
           } finally { Pop-Location }
           Compress-Archive -Path backend/public/index.html, backend/public/assets -DestinationPath DevStack-Frontend.zip

@@ -22,6 +22,7 @@ import { MailInbox } from '@/components/mail-inbox'
 import { NotificationCenter, NotificationSettings, useNotificationCenter } from '@/components/notification-center'
 import { isNoticeRoute, notificationClient, notificationRouteHash, readNoticeOnClose, renewNotificationClient } from '@/lib/notification-client'
 import { PageHeader } from '@/components/page-header'
+import { DeploymentFooter } from '@/components/deployment-footer'
 import { ExtensionIcon, ExtensionView, type ExtensionNav } from '@/components/extension-view'
 import { ProjectExtensionCards, useProjectExtensions } from '@/components/project-extension-cards'
 import { ManagedServices, WidgetServiceSettings, type ManagedService } from '@/components/managed-services'
@@ -739,7 +740,7 @@ export function App() {
           </div>
         </CardContent></Card></div></section>
       </div>}
-      <footer className="mt-auto flex flex-wrap items-center justify-between gap-2 border-t pt-3 text-xs text-muted-foreground"><span>DevStack · 0.1.0</span><span>PHP 8.5 · localhost</span></footer>
+      <DeploymentFooter/>
       </main></div>
   </div>
 }

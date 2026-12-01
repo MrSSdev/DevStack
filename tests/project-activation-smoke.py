@@ -533,7 +533,7 @@ def check_executor_sessions(baseline_id, session_source, old_services, earlier_s
               'restart without replay, update refusal and delete/recreate race', flush=True)
         guarded_downgrade_and_reupgrade(baseline_id, keys[FIXTURE_B], generations[FIXTURE_B][3],
                                         generations[FIXTURE_B][1], reloaded)
-        check_cached_session_predecessor(session_source, old_services, earlier_seal, keys[FIXTURE_B])
+        check_cached_session_predecessor(baseline_id, session_source, old_services, earlier_seal, keys[FIXTURE_B])
     finally:
         for sid in session_ids:
             session_command('stop', sid, success=None)
@@ -639,6 +639,7 @@ source "$applier" --rollback-baseline "$backup"
     assert 'PASS: competing start refused immediately before swap' in rolled_back.stdout
     assert not Path(SESSION_CLI).exists()
     run('sudo', 'diff', '-qr', baseline, '/opt/devstack')
+    assert not Path('/opt/devstack/core-release.json').exists()
     wait_manager()
     assert evidence() == original
     assert json.loads(http('/isolation-probe'))['uid'] == app_uid
@@ -696,7 +697,13 @@ def seal_with_empty_caches(session_source):
     return backup
 
 
-def start_exact_session_predecessor(session_source):
+def start_exact_session_predecessor(baseline_id, session_source):
+    # #58's updater preserves files carried forward from its starting tree.
+    # Recreate the historical #57 -> #58 transition from a clean sealed tree.
+    restored = run('sudo', 'bash', ROLLBACK_CLI, '--rollback-baseline', baseline_id,
+                   check=False, timeout=120)
+    assert restored.returncode == 0, (restored.stdout, restored.stderr)
+    run('sudo', 'diff', '-qr', str(BASELINE_BACKUPS / baseline_id / 'installed'), '/opt/devstack')
     # Use the reviewed #58 updater with its exact unit and source at the
     # canonical path. Restore the current checkout even if the CI setup fails.
     with TemporaryDirectory(prefix='.devstack-current-', dir=PROJECTS) as temporary:
@@ -739,8 +746,8 @@ print(cache)
     return run('sudo', '/usr/bin/python3', '-I', '-S', '-c', program, str(old_services)).stdout.strip()
 
 
-def check_cached_session_predecessor(session_source, old_services, earlier_seal, project):
-    start_exact_session_predecessor(session_source)
+def check_cached_session_predecessor(baseline_id, session_source, old_services, earlier_seal, project):
+    start_exact_session_predecessor(baseline_id, session_source)
     terminal, accounts = {}, []
     for _ in range(3):
         generation = secrets.token_hex(16)
@@ -838,8 +845,9 @@ def update_and_rollback(*, legacy=False):
     if legacy:
         populate_legacy_cache()
     try:
-        # Valid PHP, failed real systemd health check after the staged swap.
+        # Build valid, modified source so it reaches the real post-swap health check.
         worker.write_text('<?php exit(23);\n')
+        run('npm', 'run', 'build', cwd=source / 'frontend')
         failure = run('sudo', 'bash', 'scripts/apply-update.sh', cwd=source, check=False, timeout=120)
         assert failure.returncode != 0 and 'restoring previous' in failure.stderr, failure
         if legacy:
@@ -851,6 +859,7 @@ def update_and_rollback(*, legacy=False):
             assert not run('sudo', 'find', '/opt/devstack', '-name', '__pycache__').stdout.strip()
     finally:
         worker.write_bytes(original)
+        run('npm', 'run', 'build', cwd=source / 'frontend')
     wait_manager()
     assert json.loads(http('/isolation-probe'))['uid'] != os.getuid()
     assert run('sudo', 'cat', '/opt/devstack/scripts/notifications-worker.php').stdout.encode() == original
