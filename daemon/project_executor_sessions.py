@@ -263,13 +263,25 @@ class Journal:
                         raise SessionError('Invalid retired session')
                     self.records[sid] = entry
                 digest = batch['previous']
-            generations = set()
+            generations, grants, uids, gids = set(), set(), set(), set()
             for sid, record in self.records.items():
                 validate_record(sid, record)
                 generation = record['request']['generation']
                 if generation in generations:
                     raise SessionError('Duplicate session generation')
                 generations.add(generation)
+                request = record['request']
+                if request['profile'] in AGENT_PROFILES and record['state'] not in TERMINAL:
+                    scope = request['project_id'], request['agent_id']
+                    if scope in grants:
+                        raise SessionError('Duplicate outstanding agent grant')
+                    grants.add(scope)
+                if record['identity'] is not None:
+                    uid, gid = record['identity']
+                    if uid in uids or gid in gids:
+                        raise SessionError('Duplicate reserved session identity')
+                    uids.add(uid)
+                    gids.add(gid)
             for child in base.iterdir():
                 if child.name.startswith('session-'):
                     if child.name[8:] not in self.records:
@@ -321,7 +333,9 @@ class Journal:
             expected = {'identity-s.json'} if identity is not None else set()
             if {p.name for p in session.record.iterdir()} != expected:
                 raise SessionError('Session directory requires cleanup')
-        wait_for_cleanup(session, identity)
+        confirm_cleanup(session)
+        if identity is not None and credentials_in_use(*identity):
+            raise CleanupPending('credentials-still-in-use')
         # Leave locked NSS accounts, groups and allocation evidence in place.
         # Detached mounts, ACLs and offline volumes cannot be globally enumerated.
         payload = encoded({'previous': self.archive, 'records': {sid: session.entry}})
@@ -334,9 +348,12 @@ class Journal:
             return
         for sid, record in self.hot.items():
             if record['state'] in TERMINAL:
-                self.retire(DurableSession(self.base, sid, record))
-                return
-        raise SessionError('Session reservation limit reached')
+                try:
+                    self.retire(DurableSession(self.base, sid, record))
+                    return
+                except CleanupPending:
+                    continue
+        raise SessionError('No session is confirmed eligible for retirement')
 
 
 class DurableSession(RegisteredSession):
@@ -612,7 +629,6 @@ def revoke_agent(journal, project_id, agent_id):
     identifier(project_id)
     if not AGENT.fullmatch(agent_id):
         raise SessionError('Invalid logical agent ID')
-    require_tracked_resources(journal, project_id=project_id)
     for sid, entry in journal.records.items():
         request = entry['request']
         if (entry['state'] not in TERMINAL and request['profile'] in AGENT_PROFILES
@@ -620,6 +636,9 @@ def revoke_agent(journal, project_id, agent_id):
             receipt = stop(journal, DurableSession(journal.base, sid, entry), 'revoked')
             if receipt['state'] not in TERMINAL:
                 raise SessionError('Prior agent session requires recovery')
+    # Even an untracked resource elsewhere must not keep a known grant alive.
+    # Refuse a replacement or a clean receipt until inventory is confirmed.
+    require_tracked_resources(journal, project_id=project_id)
     return {'agent_id': agent_id, 'project_id': project_id, 'profile': 'none', 'state': 'revoked'}
 
 
@@ -681,9 +700,9 @@ def start(journal, project_id, generation, agent_id, *, profile=PROFILE):
             session.entry = journal.save(sid, {**entry, 'identity': identity,
                                                'binding': binding, 'state': 'authorized'})
             return result(session.entry)
-        return enqueue(journal, session, identity, binding)
     except ERRORS:
         return stop(journal, session, 'start-failed')
+    return enqueue(journal, session, identity, binding)
 
 
 def enqueue(journal, session, identity, binding):
@@ -712,6 +731,8 @@ def dispatch(journal, sid, project_id, generation, agent_id, profile):
     if session.entry['state'] != 'authorized':
         raise SessionError('Agent grant is no longer available')
     try:
+        if installed_core().managed_services.action_pending():
+            raise SessionError('A managed service operation is pending')
         verified_binding(session, expected_binding=session.entry['binding'])
     except ERRORS:
         return stop(journal, session, 'binding-changed')

@@ -448,7 +448,7 @@ def check_agent_grants(slugs, ids):
             run('sudo', 'umount', str(mount))
     finally:
         run('sudo', 'rmdir', str(mount))
-    with TemporaryDirectory(prefix='executor-id-') as temp:
+    with TemporaryDirectory(prefix='executor-id-', dir='/var/tmp') as temp:
         parent = Path(temp)
         parent.chmod(0o711)
         owned, permission = (parent / name for name in ('owned', 'permission'))
@@ -524,6 +524,7 @@ def check_agent_grants(slugs, ids):
     assert session_command('status', sid)['reason'] == 'revoked'
     unavailable(one)
     print('PASS: installed controller issued past 64 reservations with retired replay protection', flush=True)
+    return one
 
 
 def check_registered_checkouts():
@@ -620,10 +621,11 @@ def check_registered_checkouts():
             finally:
                 saved.rename(original)
         session_cleanup(running)
-        check_agent_grants(slugs, ids)
+        retired = check_agent_grants(slugs, ids)
         assert all(hosting(slug) == before[slug] for slug in slugs)
         print('PASS: changed checkout revoked, fresh enrollment refused, original HTTPS, TLS, '
               'routing, registry, ACLs and Laravel configuration preserved', flush=True)
+        return retired
     finally:
         for sid in active:
             session_command('stop', sid, success=None)
@@ -1308,11 +1310,21 @@ def main(session_source, old_services):
     assert json.loads(http('/isolation-probe'))['uid'] == probe['uid']
     assert all(str(path) + '/' not in Path('/proc/self/mountinfo').read_text() for path in run_dirs)
     check_executor_sessions(baseline_id, session_source, old_services, earlier_seal)
-    check_registered_checkouts()
+    retired = check_registered_checkouts()
     session_journal = str(SESSION_ROOT / 'journal.json')
     before_update = run('sudo', 'sha256sum', session_journal).stdout
     update_and_rollback()
+    run('sudo', 'bash', ROLLBACK_CLI, '--rollback-baseline', baseline_id, timeout=120)
+    assert not Path(SESSION_CLI).exists()
+    wait_manager()
+    run('sudo', 'bash', 'scripts/apply-update.sh', cwd=DEV_SOURCE, timeout=120)
+    wait_manager()
     assert run('sudo', 'sha256sum', session_journal).stdout == before_update
+    assert session_command('status', retired['session_id'])['reason'] == 'revoked'
+    refused = session_command('start', '--agent', *(retired[k] for k in
+                              ('profile', 'project_id', 'generation', 'agent_id', 'session_id')), success=False)
+    assert 'no longer available' in refused
+    print('PASS: archived agent grant remained revoked across sealed baseline rollback and re-upgrade', flush=True)
     project = next(project for project in rpc('status')['projects'] if project['slug'] == SLUG)
     assert project['detected_framework']['name'] == 'Laravel'
     check_clean_installation()

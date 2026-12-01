@@ -277,6 +277,10 @@ registration lifecycle test during the installed DevStack activation suite.
 
 ## Internal E2.2 contract
 
+The installed [E2.2 controller](PROJECT-EXECUTOR-E2.2.md) implements the
+one-session grant, retirement and update contract for registered checkouts.
+The original design requirements follow.
+
 A future broker must resolve the current project ID and generation with the
 protected registry, check its own authorization for the logical agent,
 profile and each operation, and issue only a fresh allowed session under

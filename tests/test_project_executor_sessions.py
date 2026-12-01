@@ -115,7 +115,7 @@ class JournalTests(unittest.TestCase):
 
 
     def test_hot_journal_rotates_at_capacity_and_retains_replay_protection(self):
-        with patch.object(sessions, 'wait_for_cleanup'), patch.object(sessions, 'exists', return_value=False):
+        with patch.object(sessions, 'confirm_cleanup'), patch.object(sessions, 'exists', return_value=False):
             for n in range(sessions.MAX_RESERVATIONS + 3):
                 sid, gen = (format(v, '032x') for v in (n, n + 1000))
                 self.journal.make_room()
@@ -133,9 +133,20 @@ class JournalTests(unittest.TestCase):
         with self.assertRaisesRegex(sessions.SessionError, 'administrator recovery'):
             sessions.Journal(self.base)
 
+    def test_retirement_skips_a_busy_terminal_session_under_pressure(self):
+        with patch.object(sessions, 'MAX_RESERVATIONS', 2):
+            for sid in (SID, NONCE):
+                self.journal.save(sid, {**reservation(session=sid, generation=sid),
+                                        'state': 'finished', 'reason': 'stopped'})
+            with patch.object(sessions, 'exists', return_value=False), patch.object(
+                    sessions, 'confirm_cleanup', side_effect=[sessions.CleanupPending('runtime-still-present'), None]):
+                self.journal.make_room()
+            self.assertEqual(list(self.journal.hot), [SID])
+            self.assertIn(NONCE, sessions.Journal(self.base).records)
+
     def test_interrupted_archive_before_checkpoint_can_be_retried(self):
         entry = self.journal.save(SID, {**reservation(), 'state': 'finished', 'reason': 'stopped'})
-        with patch.object(sessions, 'wait_for_cleanup'), patch.object(sessions, 'exists', return_value=False):
+        with patch.object(sessions, 'confirm_cleanup'), patch.object(sessions, 'exists', return_value=False):
             with patch.object(self.journal, 'commit', side_effect=OSError('interrupted')):
                 with self.assertRaises(OSError):
                     self.journal.retire(sessions.lookup(self.journal, SID))
@@ -246,6 +257,18 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(check.call_count, 3)
         self.assertEqual(sleep.call_count, 2)
         run.assert_not_called()
+
+    def test_unknown_inventory_blocks_replacement_after_targeted_revocation(self):
+        self.record['request']['profile'] = 'developer'
+        other = reservation(project=NONCE, session=NONCE)
+        other['request']['profile'] = 'read-only'
+        self.journal.records[NONCE] = other
+        with patch.object(sessions, 'require_tracked_resources', side_effect=sessions.SessionError('untracked')), \
+             patch.object(sessions, 'stop', return_value={'state': 'finished'}) as stop:
+            with self.assertRaisesRegex(sessions.SessionError, 'untracked'):
+                sessions.revoke_agent(self.journal, PROJECT, 'admin-proof')
+        stop.assert_called_once()
+        self.assertEqual(stop.call_args.args[1].session_id, SID)
 
     def test_foreign_unit_is_never_stopped(self):
         with patch.object(sessions, 'run', return_value=self.unit(ControlGroup='/unrelated')) as run:

@@ -89,7 +89,8 @@ preserves earlier writes to the real checkout.
 ## Retirement, recovery and updates
 
 At most eight unfinished leases share the host budget, including pending and
-recovery-required sessions. At most four may be legacy administrator proofs.
+recovery-required sessions. Eight fully allocated workers have a combined
+systemd MemoryMax budget of 2 GiB (256 MiB per unit). At most four may be legacy administrator proofs.
 The 64-entry working journal rotates confirmed terminal receipts into
 root-protected, SHA-256-linked retirement records on demand. Explicit
 `retire` runs the same checks. A retirement record is written and synced
@@ -104,7 +105,11 @@ non-login account, private group and allocation record permanently. New agent
 leases use the host's ordinary UID/GID allocation range with home creation,
 login logging, mail spool and subordinate range allocation disabled. Legacy
 proofs retain their system-account allocation. Every new allocation verifies
-earlier recorded identities. Account drift, a pending allocation, exhausted
+earlier recorded identities. First allocation relies on the administrator
+maintaining a clean local OS allocation range. A free NSS number alone cannot
+establish the history of files restored from another host or permissions left
+by a deleted external account. Withhold grants on hosts where that provenance
+is unknown. Account drift, a pending allocation, exhausted
 OS IDs or ambiguous cleanup require administrator investigation.
 
 Terminal cleanup cannot prove an offline disk, another mount namespace or

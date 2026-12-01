@@ -262,6 +262,7 @@ def _provision(base, slot, project_id, *, agent=False):
     name = account_name(slot, project_id)
     if exists(pwd.getpwnam, name) or exists(grp.getgrnam, name):
         raise IdentityError('Runtime name already allocated')
+    allocation = agent_range_options() if agent else []
     pending = {'schema': 1, 'slot': slot, 'project_id': project_id,
                'account': name, 'state': 'pending'}
     # Reserve the slot before useradd. O_EXCL also refuses dangling symlinks.
@@ -270,9 +271,6 @@ def _provision(base, slot, project_id, *, agent=False):
     write_record(fd, pending)
     sync_directory(base)
     fixture_options = ['--no-log-init'] if slot in (*EXECUTOR_SLOTS, 's') else []
-    # Park one normal-range UID and private GID per agent grant. Keep the
-    # small distribution system range available for the existing services.
-    allocation = agent_range_options() if agent else []
     result = subprocess.run(['/usr/sbin/useradd', '--system', *allocation, '--user-group', *fixture_options,
                              '--no-create-home', '--home-dir', HOME,
                              '--shell', SHELL, '--comment', comment(project_id, slot),
