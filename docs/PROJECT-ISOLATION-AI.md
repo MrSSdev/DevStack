@@ -1007,13 +1007,11 @@ verification workflow with unique recipients, exact origin and path checks,
 and preservation of the original signed URL. Instruction distribution and
 tool authorization are separate responsibilities.
 
-A future broker must authenticate project registration and agent session
-identity and enforce access for each requested operation. Managed sessions
-will receive only instructions matching the grants the runtime actually
-enforces. Shared Mailpit/DevStack Mail access remains unavailable until
-there is a broker. A project label, origin, recipient or discovered skill
-cannot substitute for authorization. Agent installation, native clients
-such as Codex and Qwen, and sandbox-specific CA trust remain future work.
+The installed Programmer session uses the registered grant and a private
+network namespace. Its browser imports the installation's public CA. Its
+Mail client reaches a separate Mailpit for that session when local mail is
+enabled. The trusted developer uses the existing shared mailbox. Native
+model clients and management UI remain future work.
 
 ### Running a Programmer terminal
 

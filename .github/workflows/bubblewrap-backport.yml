@@ -203,3 +203,4 @@ jobs:
         run: |
           systemctl --failed --no-pager
           sudo journalctl -u devstackd.service -u 'devstack-executor-session-*' --no-pager -n 80
+          sudo journalctl -k -b --grep='apparmor="DENIED".*(chrome|userns)' --no-pager -n 25 || true

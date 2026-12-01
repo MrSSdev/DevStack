@@ -101,6 +101,10 @@ if curl --silent --max-time 3 --resolve programmer-neighbor.test:443:127.0.0.1 \
 devstack-mail search --to outside-mailbox@example.test | python3 -c 'import json,sys; assert json.load(sys.stdin)["messages"] == []'
 devstack-mail search --to programmer@example.test --subject 'Neighbor only' | python3 -c 'import json,sys; assert json.load(sys.stdin)["messages"] == []'
 echo 'PASS: host message and same-recipient neighbor message outside the session mailbox'
+php artisan tinker --execute='Mail::raw("Fixture delivery", function ($message) { $message->to("programmer@example.test")->subject("Project fixture"); });'
+devstack-mail wait --to programmer@example.test --subject 'Project fixture' --timeout 10 |
+  python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["ok"] and r["message"]["envelope"]["subject"]=="Project fixture"'
+echo 'PASS: project Laravel SMTP message delivered to the independent session Mailpit'
 stage=browser
 mkdir -p .programmer/checks
 cp .programmer/programmer-browser.spec.cjs .programmer/checks/
@@ -108,7 +112,11 @@ cat > .programmer/playwright.config.cjs <<'JS'
 module.exports = { testDir: './checks', workers: 1, reporter: 'list', outputDir: './results' };
 JS
 playwright test --config .programmer/playwright.config.cjs || {
-  tail -30 /tmp/{vite,php}.log
+  tail -n 30 /tmp/{vite,php}.log
+  # Identify the policy in effect for this installed session after a normal launch failure.
+  for info in /proc/self/attr/current /proc/sys/kernel/apparmor_restrict_unprivileged_userns /proc/sys/user/max_user_namespaces; do
+    if [[ -r $info ]]; then printf '%s ' "$info"; cat "$info"; echo; fi
+  done
   exit 1
 }
 stage=mail
