@@ -1039,13 +1039,42 @@ project's HTTP development server on port 8000. Open
 uses that registration's installed certificate. For Vite, listen on 5173,
 set the origin to `https://$DEVSTACK_PROJECT_DOMAIN:5174`, and configure HMR
 with protocol `wss`, the project hostname and client port 5174. Only those two
-private backends are served. The launcher imports the installation's public CA
-into a private NSS database. On the hosted Ubuntu 26.04 image, the enforced
-`unpriv_bwrap` AppArmor profile denies Chromium's nested sandbox startup.
-The browser check fails at launch. A separately isolated browser execution
-path with session-scoped transport and revocation still needs implementation
-and installed verification. The terminal, TLS and mail services can operate
-independently. When local mail is enabled and Mailpit is
+private backends are served. For Chromium, install DevStack Tools and the supported
+Google Chrome Stable package. The installed Playwright release drives the
+packaged browser at its vendor path under Ubuntu's existing security policy.
+It has its own private profile and NSS database, populated with the public
+DevStack CA. A separate systemd service runs under the unique session UID.
+Its minimal read-only root contains the browser and its dependencies. Its
+private network namespace has only the project's HTTPS and Vite listeners.
+
+Run ordinary `playwright test` in the Programmer terminal. A CommonJS spec
+can open the session's page-action socket as follows.
+
+```js
+const { expect } = require('@playwright/test');
+const { connect } = require('/run/programmer/browser.cjs');
+// Inside a Playwright test callback
+const browser = await connect();
+try {
+    await browser.run('open', { path: '/login' });
+    await browser.run('fill', { label: 'Email address', value: 'fixture@example.test' });
+    const page = await browser.run('state');
+    expect(page.secure).toBe(true);
+} finally {
+    browser.close();
+}
+```
+
+One connection owns a browser at a time. Supported actions include opening
+a project page, filling a labeled field, clicking a named button, checking
+visible text or an input value, reloading and creating a fresh context.
+State includes the URL, TLS protocol, same-origin POST statuses, Vite update
+count and optional computed CSS custom property. The debugging pipe stays
+inside the service. The socket directory is private to the session UID and
+appears read-only in the Programmer checkout environment. Browser availability
+depends on the installed Chrome package and its native sandbox.
+
+When local mail is enabled and Mailpit is
 installed, SMTP listens on 1025 and the session's DevStack Mail client reads
 its own Mailpit API on 8025.
 
@@ -1059,7 +1088,7 @@ The existing read-only and None grants cannot dispatch a terminal.
 
 Stop the session with the installed controller's `stop "$session_id"`, or
 withdraw the grant with `grant none "$project_id" "$agent"`. Systemd drains
-the command and its browser, mail and forwarding processes in one control
-group. A terminal has a 30-minute lifetime. Reopening a checkout uses the
+the browser service before stopping its bound executor, including the terminal,
+mail and forwarding processes. Cleanup verifies retirement of the session UID. A terminal has a 30-minute lifetime. Reopening a checkout uses the
 existing ownership, hardlink and nested-mount validation, including the
 65,536-entry enrollment limit.

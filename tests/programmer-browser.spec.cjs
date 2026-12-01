@@ -59,6 +59,10 @@ test('trusted Chromium profile, Livewire save, CSS hot update and reset delivery
     await run('click', { button: 'Email password reset link' });
     await expect.poll(() => run('visible', { text: 'A reset link will be sent if the account exists.' })).toBe(true);
     console.log('PASS: trusted browser profile saved; HMR updated the same document; browser requested reset mail');
+  } catch (error) {
+    const info = await state().catch(() => null);
+    if (info) console.error('Owned fixture browser', info.url, info.failed);
+    throw error;
   } finally {
     session.close();
   }

@@ -27,8 +27,9 @@ async function openBrowser() {
     }
     const page = await browser.newPage();
     await page.goto('chrome://sandbox');
+    await page.getByText('Seccomp-BPF sandbox', { exact: true }).waitFor();
     const info = await page.locator('body').innerText();
-    if (!/Seccomp-BPF sandbox\s+Yes/i.test(info) || !/Namespace sandbox\s+Yes/i.test(info)) {
+    if (!/Seccomp-BPF sandbox\s+Yes/i.test(info) || !/PID namespaces\s+Yes/i.test(info) || !/Network namespaces\s+Yes/i.test(info)) {
       throw Error('Chromium sandbox attestation failed');
     }
     await page.close();
@@ -48,8 +49,14 @@ async function projectPage(browser) {
   });
   const page = await context.newPage();
   page.setDefaultTimeout(8000);
-  const state = { page, context, posts: [], updates: 0, tls: null };
-  page.on('response', async response => {
+  const state = { page, context, posts: [], failed: [], updates: 0, tls: null };
+  function failure(url, reason) {
+    state.failed.push({ path: new URL(url).pathname.slice(0, 200), reason });
+    if (state.failed.length > 12) state.failed.shift();
+  }
+  page.on('requestfailed', req => failure(req.url(), req.failure()?.errorText));
+  page.on('response', response => {
+    if (response.status() >= 400) failure(response.url(), response.status());
     const url = new URL(response.url());
     if (url.origin === origin && response.request().method() === 'POST') {
       state.posts.push({ path: url.pathname, status: response.status() });
@@ -100,7 +107,7 @@ async function action(tab, req, browser) {
         css: getComputedStyle(document.documentElement).getPropertyValue(name).trim(),
         updatePath: window.document.querySelector('script[data-update-uri]')?.dataset.updateUri,
       }), css);
-      return { ...document, url: page.url(), tls: tab.tls, updates: tab.updates, posts: tab.posts,
+      return { ...document, url: page.url(), tls: tab.tls, updates: tab.updates, posts: tab.posts, failed: tab.failed,
                version: browser.version(), sandbox: true };
     }
     default: throw Error('Unsupported browser operation');
@@ -133,7 +140,9 @@ async function handle(channel) {
           } else {
             value = await action(tab, req, browser);
           }
-          channel.write(JSON.stringify({ value }) + '\n');
+          const response = JSON.stringify({ value });
+          if (Buffer.byteLength(response) > 32768) throw Error('Page value too large');
+          channel.write(response + '\n');
         } catch (err) {
           // Client diagnostics stay on the private socket. Never journal page data.
           channel.write(JSON.stringify({ error: String(err.message).slice(0, 600) }) + '\n');

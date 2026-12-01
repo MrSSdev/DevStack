@@ -13,8 +13,12 @@ CHROME = Path('/opt/google/chrome/chrome')
 def available():
     if not CHROME.exists():
         return False
-    protected_parents(CHROME)
-    protected_control(CHROME, directory=False)
+    try:
+        protected_parents(CHROME)
+        protected_control(CHROME, directory=False)
+    except (OSError, ValueError):
+        syslog.syslog(syslog.LOG_ERR, 'Programmer browser unavailable: unprotected Chrome installation')
+        return False
     return True
 
 
@@ -56,6 +60,8 @@ def start_browser(session, work, mapping, domain, release, net):
         f'BindsTo={session.unit}', f'After={session.unit}', f'User={uid}', f'Group={gid}',
         f'RootDirectory={root}', 'MountAPIVFS=yes', 'PrivatePIDs=yes', 'PrivateDevices=yes',
         'PrivateIPC=yes', 'PrivateMounts=yes', 'ProtectSystem=strict', 'ProtectHome=yes',
+        'ProtectKernelTunables=yes', 'ProtectKernelModules=yes', 'ProtectKernelLogs=yes',
+        'ProtectControlGroups=yes', 'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6',
         'CapabilityBoundingSet=', 'UMask=0077', 'Restart=no', 'KillMode=control-group',
         'TimeoutStopSec=3s', 'RuntimeMaxSec=1800s', 'MemoryMax=1G', 'TasksMax=256',
         'LimitCORE=0', 'CPUQuota=200%', 'StandardOutput=null', 'StandardError=journal',
@@ -69,7 +75,8 @@ def start_browser(session, work, mapping, domain, release, net):
     ]
     args = [SYSTEMD_RUN, '--quiet', '--collect', '--service-type=exec',
             '--unit=devstack-browser-' + session.session_id + '.service',
-            *RUNTIME_SECURITY_SETTINGS, *('--property=' + item for item in properties),
+            *(item for item in RUNTIME_SECURITY_SETTINGS if 'RestrictAddressFamilies=' not in item),
+            *('--property=' + item for item in properties),
             '/usr/bin/env', '-i', 'HOME=/tmp/home', 'PATH=/usr/bin:/bin', 'LANG=C.UTF-8',
             '/usr/bin/node', '/opt/browser.cjs', domain]
     try:

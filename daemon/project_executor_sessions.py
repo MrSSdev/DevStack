@@ -745,12 +745,16 @@ def confirm_cleanup(session):
         raise CleanupPending('unit-still-active')
     if os.path.lexists(RUNTIME / session.runtime_directory):
         raise CleanupPending('runtime-still-present')
-    try:
-        events = (CGROUP / session.cgroup.lstrip('/') / 'cgroup.events').read_text().splitlines()
-    except FileNotFoundError:
-        events = ['populated 0']
-    if 'populated 0' not in events:
-        raise CleanupPending('cgroup-still-populated')
+    groups = [CGROUP / session.cgroup.lstrip('/')]
+    if os.path.lexists(session.record / 'terminal.sock'):
+        groups.append(groups[0].parent / ('devstack-browser-' + session.session_id + '.service'))
+    for group in groups:
+        try:
+            events = (group / 'cgroup.events').read_text().splitlines()
+        except FileNotFoundError:
+            continue
+        if 'populated 0' not in events:
+            raise CleanupPending('cgroup-still-populated')
     expected_mount = str(RUNTIME / session.runtime_directory)
     with Path('/proc/self/mountinfo').open() as stream:
         for line in stream:

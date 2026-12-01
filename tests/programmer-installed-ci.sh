@@ -4,6 +4,37 @@ set -Eeuo pipefail
 [[ $(ps -p 1 -o comm=) == systemd && $(/usr/bin/bwrap --version) == 'bubblewrap 0.13.1' ]]
 sudo chmod go-w /opt
 sudo apt-get install --no-install-recommends -y composer php8.5-bcmath php8.5-curl php8.5-intl php8.5-zip nodejs npm
+# GitHub's image builder chmods the preloaded /opt tree after installation.
+# Install the actual vendor package with its packaged permissions on this
+# disposable runner. The executor checks its real path and never repairs it.
+chrome=/opt/google/chrome/chrome
+stat -c 'preinstalled %U:%G %a %n' /opt /opt/google /opt/google/chrome "$chrome"
+if [[ -n $(find /opt/google -maxdepth 2 \( ! -user root -o -perm /022 \) -print -quit) ]]; then
+  browser_pkg="$RUNNER_TEMP/chrome-package"
+  mkdir -p "$browser_pkg/lists/partial"
+  curl -fsSL https://dl.google.com/linux/linux_signing_key.pub -o "$browser_pkg/google.asc"
+  cat > "$browser_pkg/vendor.sources" <<SOURCE
+Types: deb
+URIs: https://dl.google.com/linux/chrome/deb/
+Suites: stable
+Components: main
+Architectures: amd64
+Signed-By: $browser_pkg/google.asc EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796
+SOURCE
+  vendor=(-o "Dir::Etc::sourcelist=$browser_pkg/vendor.sources" -o Dir::Etc::sourceparts=-
+          -o "Dir::State::lists=$browser_pkg/lists" -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache=)
+  (cd "$browser_pkg" && apt-get "${vendor[@]}" update && apt-get "${vendor[@]}" download google-chrome-stable)
+  debs=("$browser_pkg"/google-chrome-stable_*.deb)
+  [[ ${#debs[@]} == 1 && $(dpkg-deb -f "${debs[0]}" Package) == google-chrome-stable ]]
+  sha256sum "${debs[0]}"
+  sudo apt-get remove -y google-chrome-stable
+  # rmdir succeeds only for an empty package directory.
+  if [[ -d /opt/google/chrome ]]; then sudo rmdir /opt/google/chrome; fi
+  if [[ -d /opt/google ]]; then sudo rmdir /opt/google; fi
+  sudo apt-get install -y "${debs[0]}"
+fi
+stat -c 'installed %U:%G %a %n' /opt /opt/google /opt/google/chrome "$chrome"
+dpkg-query -W google-chrome-stable
 mkdir -p "$HOME/projects" "$HOME/.local/bin"
 ln -sf "$(command -v node)" "$HOME/.local/bin/node"
 ln -sf "$(command -v npm)" "$HOME/.local/bin/npm"
