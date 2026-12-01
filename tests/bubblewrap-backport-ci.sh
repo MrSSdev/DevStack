@@ -4,7 +4,7 @@
 # or fallback to an unsigned archive.
 set -Eeuo pipefail
 umask 022
-if (( EUID == 0 )) || (( $# != 0 )) ||
+if (( EUID == 0 )) || [[ $# != 0 && ${1:-} != --programmer ]] ||
    [[ "${GITHUB_ACTIONS:-}" != true || "${RUNNER_ENVIRONMENT:-}" != github-hosted ]]; then
     echo 'Only for an ordinary user on a disposable GitHub-hosted CI runner.' >&2
     exit 2
@@ -107,6 +107,12 @@ test "$(stat -c '%a %u %g' /usr/bin/bwrap)" = '755 0 0'
 test -z "$(getcap /usr/bin/bwrap)"
 test "$(/usr/bin/bwrap --version)" = 'bubblewrap 0.13.1'
 cd "$root"
+if [[ ${1:-} == --programmer ]]; then
+    bash tests/programmer-installed-ci.sh
+    sudo apt-get -y --allow-downgrades --no-remove install "$original"
+    test "$(dpkg-query -W -f='${Version}' bubblewrap)" = "$old_version"
+    exit 0
+fi
 bash tests/project-sandbox-probe.sh
 python3 -I tests/project-mount-fd-smoke.py
 sudo env GITHUB_ACTIONS=true DEVSTACK_RUNTIME_CI=1 \

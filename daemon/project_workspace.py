@@ -188,7 +188,8 @@ def workspace_args(mounts, view, session, mapping, binding):
          ''.join(f'{ip} {name}\n' for name, ip in PACKAGE_HOSTS.items()))
     data('/etc/nsswitch.conf', 'hosts: files\npasswd: files\ngroup: files\n')
     for source, dest in ((Path(__file__), WORKER),
-                         (Path('/var/lib/devstack/ca/rootCA.pem'), '/run/programmer/ca.pem')):
+                         (Path('/var/lib/devstack/ca/rootCA.pem'), '/run/programmer/ca.pem'),
+                         (Path(__file__).with_name('wsl_ca.py'), '/run/programmer/trust.py')):
         protected_parents(source)
         protected_control(source, directory=False)
         fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
@@ -267,6 +268,15 @@ def worker():
         if not 0 < length <= 65536:
             raise ValueError('Invalid terminal argument size')
         argv = json.loads(exact(length))
+        if Path('/opt/devstack-tools/bin/playwright').is_file():
+            with open('/run/programmer/ca.pem', 'rb') as pem:
+                subprocess.run(['/usr/bin/python3', '-I', '-S', '/run/programmer/trust.py'],
+                               stdin=pem, stdout=subprocess.DEVNULL, check=True)
+        if Path('/opt/devstack-mailpit/mailpit').is_file():
+            subprocess.Popen(['/opt/devstack-mailpit/mailpit', '--listen', '127.0.0.1:8025',
+                              '--smtp', '127.0.0.1:1025', '--database', '/tmp/mailpit.db',
+                              '--disable-version-check', '--smtp-disable-rdns'],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         print('ready', os.getuid(), os.getgid(), flush=True)
         # Project output has no descriptor for the controller's proof record.
         with subprocess.Popen(argv, stdin=channel, stdout=subprocess.PIPE,

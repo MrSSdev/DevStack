@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Executed by the installed Programmer terminal, entirely in its granted checkout.
+set -Eeuo pipefail
+stage=entry
+trap 'echo "Programmer failure during $stage at line $LINENO" >&2' ERR
+[[ $PWD == /workspace && $HOME == /tmp/home && $(id -u) != 0 ]]
+test ! -e /run/devstack/control.sock
+test ! -e /var/lib/devstack
+test ! -e /etc/devstack
+test ! -e /root
+test ! -e "$1"
+test ! -e "$2"
+test -z "${SSH_AUTH_SOCK:-}${GITHUB_TOKEN:-}${GH_TOKEN:-}"
+test -s .agents/skills/devstack-playwright/SKILL.md
+test -s .agents/skills/devstack-mail/SKILL.md
+git --version
+php --version
+composer --version
+node --version
+npm --version
+
+stage=starter
+pin=8e54da01418915757eb9f6e4bbb4f5213651bb17
+git init -q
+git fetch --quiet .programmer/starter.bundle refs/tags/v1.0.1
+test "$(git rev-parse FETCH_HEAD^{commit})" = "$pin"
+git checkout -q -f -B acceptance FETCH_HEAD
+# The scaffold's package trees and package discovery cache predate this starter.
+rm -rf vendor node_modules
+rm -f composer.lock bootstrap/cache/{packages,services,config}.php
+git config user.name 'Programmer fixture'
+git config user.email programmer@example.test
+test "$(php -r 'echo json_decode(file_get_contents("composer.json"),true)["name"];')" = laravel/livewire-starter-kit
+cp .env.example .env
+sed -i -e "s|^APP_URL=.*|APP_URL=https://$DEVSTACK_PROJECT_DOMAIN|" \
+  -e 's/^MAIL_MAILER=.*/MAIL_MAILER=smtp/' -e 's/^MAIL_HOST=.*/MAIL_HOST=127.0.0.1/' \
+  -e 's/^MAIL_PORT=.*/MAIL_PORT=1025/' -e 's/^QUEUE_CONNECTION=.*/QUEUE_CONNECTION=sync/' .env
+# No external font service is needed in this synthetic session.
+sed -i '/fonts\.bunny\.net/d' resources/views/partials/head.blade.php
+stage=composer
+composer install --no-interaction --prefer-dist --no-progress --no-dev
+composer show --name-only livewire/flux
+test ! -d vendor/livewire/flux-pro
+php artisan key:generate --no-interaction
+php artisan config:clear
+php artisan migrate:fresh --force
+php artisan migrate:status
+
+stage=npm
+npm ci --no-audit --no-fund
+npm run build
+test -s public/build/manifest.json
+git add resources/views/partials/head.blade.php
+git commit -qm 'Load profile assets from the local project'
+git log -1 --oneline
+# The TLS listeners terminate at the project development servers on private loopback.
+cat > .programmer/vite.config.mjs <<'JS'
+import { defineConfig, mergeConfig } from 'vite';
+import base from '../vite.config.js';
+const domain = process.env.DEVSTACK_PROJECT_DOMAIN;
+export default defineConfig(mergeConfig(base, {
+    server: {
+        host: '127.0.0.1', port: 5173, strictPort: true,
+        origin: 'https://' + domain + ':5174', allowedHosts: [domain],
+        hmr: { protocol: 'wss', host: domain, clientPort: 5174 },
+    },
+}));
+JS
+stage=services
+HTTPS=on php -S 127.0.0.1:8000 -t public public/index.php >/tmp/php.log 2>&1 &
+npm run dev -- --config .programmer/vite.config.mjs >/tmp/vite.log 2>&1 &
+ready=false
+for ((attempt=0; attempt<100; attempt++)); do
+  if [[ -s public/hot ]] && curl -fsS --cacert /run/programmer/ca.pem \
+    "https://$DEVSTACK_PROJECT_DOMAIN/up" >/dev/null && devstack-mail status >/dev/null; then
+    ready=true
+    break
+  fi
+  sleep .2
+done
+if ! $ready; then cat /tmp/{php,vite}.log; exit 1; fi
+stage=browser
+mkdir -p .programmer/checks
+cp .programmer/programmer-browser.spec.cjs .programmer/checks/
+cat > .programmer/playwright.config.cjs <<'JS'
+module.exports = { testDir: './checks', workers: 1, reporter: 'list', outputDir: './results' };
+JS
+playwright test --config .programmer/playwright.config.cjs || {
+  tail -30 /tmp/{vite,php}.log
+  exit 1
+}
+stage=mail
+devstack-mail wait --to programmer@example.test --subject 'Reset Password Notification' --timeout 15 > /tmp/delivery.json
+python3 - /tmp/delivery.json <<'PY'
+import json, sys
+result = json.load(open(sys.argv[1]))
+assert result['ok'] and result['message']['envelope']['subject'] == 'Reset Password Notification'
+print('PASS: Laravel reset message delivered through private SMTP and read with DevStack Mail')
+PY
+php -r '$db = new PDO("sqlite:database/database.sqlite"); if ($db->query("SELECT name FROM users")->fetchColumn() !== "Programmer Saved") exit(1);'
+rm -f public/hot
+echo 'PASS: registered developer terminal, Git commit, real package installs, Artisan, SQLite and project configuration'
