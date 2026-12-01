@@ -45,8 +45,9 @@ The existing `start --disposable` command retains its detached marker proof.
    Both hosting receipts must match the selected root and current invocations.
    A missing receipt, replacement checkout or inconsistent registration
    blocks even a fresh session.
-3. At launch the bounded metadata scan rejects foreign owners, special nodes,
-   excessive trees and mount crossings. A regular file with multiple names
+3. At launch the metadata scan allows up to 65,536 entries including the
+   root and up to 64 levels of traversal. It rejects foreign owners, special
+   nodes, excessive trees and mount crossings. A regular file with multiple names
    is accepted only when the scan accounts for its entire link count inside
    the selected checkout. This permits package-manager links within the tree.
    Framework symlinks remain entries in the checkout. The scan never follows

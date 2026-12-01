@@ -201,12 +201,15 @@ class SourceTests(unittest.TestCase):
         owner = SimpleNamespace(developer=self.developer)
         with executor.checkout_descriptor(self.registration) as fd:
             device = executor.mount_id(fd)
-            validate_shared_tree(fd, owner, device, allow_internal_links=True)
+            validate_shared_tree(fd, owner, device, checkout=True)
+            with patch('project_data_views.MAX_CHECKOUT_ENTRIES', 2), self.assertRaisesRegex(
+                    PublicationError, 'exceeds entry limit'):
+                validate_shared_tree(fd, owner, device, checkout=True)
             with self.assertRaises(PublicationError):
                 validate_shared_tree(fd, owner, device)
             os.link(package, self.root.parent / 'adjacent-fixture')
             with self.assertRaisesRegex(PublicationError, 'outside the registered checkout'):
-                validate_shared_tree(fd, owner, device, allow_internal_links=True)
+                validate_shared_tree(fd, owner, device, checkout=True)
 
     def test_component_replacement_after_the_pinned_read_blocks_enrollment(self):
         session = Mock(record=Path('/unused'))

@@ -443,7 +443,7 @@ def launch_checkout(session, work, binding, hold_seconds):
     request = session.request()
     readonly = request['profile'] == CHECKOUT_RO
     with checkout_binding(session, binding) as (root, _, mapping), PinnedProject(work) as pinned:
-        validate_shared_tree(root, mapping, mount_id(root), allow_internal_links=True)
+        validate_shared_tree(root, mapping, mount_id(root), checkout=True)
         pinned.fds.append(mapped_view(root, work / 'workspace', mapping, readonly=readonly))
         pinned.fds.append(socket_filter())
         args = sandbox_argv(pinned.fds[0], None, None, pinned.fds[1], {
