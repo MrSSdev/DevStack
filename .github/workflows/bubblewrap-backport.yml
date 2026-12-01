@@ -140,10 +140,8 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             base=$(git rev-parse HEAD^1)
             echo "event_base=$BASE_SHA candidate_first_parent=$base candidate_second_parent=$(git rev-parse HEAD^2)"
+            test "$base" = "$BASE_SHA"
             test "$(git rev-parse HEAD^2)" = "$TOPIC_SHA"
-            # The target can advance between the PR event and candidate creation.
-            git merge-base --is-ancestor "$BASE_SHA" "$base"
-            git merge-base --is-ancestor "$base" "refs/remotes/origin/$GITHUB_BASE_REF"
           fi
           echo "base=$base topic=$TOPIC_SHA candidate=$GITHUB_SHA"
       - name: Check script syntax and packaging transformation
@@ -200,10 +198,8 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             base=$(git rev-parse HEAD^1)
             echo "event_base=$BASE_SHA candidate_first_parent=$base candidate_second_parent=$(git rev-parse HEAD^2)"
+            test "$base" = "$BASE_SHA"
             test "$(git rev-parse HEAD^2)" = "$TOPIC_SHA"
-            # The target can advance between the PR event and candidate creation.
-            git merge-base --is-ancestor "$BASE_SHA" "$base"
-            git merge-base --is-ancestor "$base" "refs/remotes/origin/$GITHUB_BASE_REF"
           fi
           echo "base=$base topic=$TOPIC_SHA candidate=$GITHUB_SHA"
       - name: Install and exercise the registered Programmer session
