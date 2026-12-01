@@ -37,7 +37,12 @@ async function exercise(browser, mobile) {
       return;
     }
     await page.getByLabel('Projekt', { exact: true }).selectOption(project);
-    const snapshot = async () => (await (await context.request.get(origin + '/api/ai/state')).json()).result;
+    const browserJson = url => page.evaluate(async path => {
+      const response = await fetch(path);
+      if (!response.ok) throw new Error('Installed endpoint returned ' + response.status);
+      return response.json();
+    }, url);
+    const snapshot = async () => (await browserJson('/api/ai/state')).result;
     const assigned = async () => (await snapshot()).sessions.find(s => s.project_id === project &&
       !['finished', 'failed'].includes(s.state));
     async function change(label) {
@@ -80,7 +85,7 @@ async function exercise(browser, mobile) {
     await page.reload();
     await page.getByRole('heading', { name: 'Panel AI' }).waitFor();
     await page.waitForFunction(() => !!navigator.serviceWorker.controller);
-    const manifest = await (await context.request.get(origin + '/manifest.webmanifest')).json();
+    const manifest = await browserJson('/manifest.webmanifest');
     assert.equal(manifest.display, 'standalone');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     const results = path.join(process.env.RUNNER_TEMP, 'ai-panel-evidence');

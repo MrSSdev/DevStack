@@ -7,6 +7,7 @@ import stat
 import struct
 import subprocess
 import sys
+import time
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -17,6 +18,13 @@ SPECS = {
     'project_test': ('Run PHP tests. Supply an empty filter to run the suite.', ('filter',)),
     'project_browser': ('Open the project homepage in its managed browser.', ()),
 }
+
+TOOL_EXIT = {'project_read': 41, 'project_write': 42, 'project_build': 43, 'project_test': 44, 'project_browser': 45}
+
+
+class ToolFailed(Exception):
+    def __init__(self, name):
+        self.status = TOOL_EXIT[name]
 
 
 def definitions(profile):
@@ -88,6 +96,52 @@ def file_action(name, args):
         return 'saved'
 
 
+def open_project():
+    # E2.3 gives each terminal a fresh network namespace. Its trusted project
+    # HTTPS listener forwards only to this private Laravel development port.
+    server = subprocess.Popen(['/usr/bin/php', '-S', '127.0.0.1:8000', '-t', 'public',
+                               '/run/programmer/laravel-router.php'], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 5
+        while True:
+            if server.poll() is not None or time.monotonic() >= deadline:
+                raise ValueError('Project web server unavailable')
+            with socket.socket() as probe:
+                if probe.connect_ex(('127.0.0.1', 8000)) == 0:
+                    break
+            time.sleep(.05)
+        with socket.socket(socket.AF_UNIX) as channel:
+            channel.settimeout(20)
+            channel.connect('/run/programmer/browser/control.sock')
+            with channel.makefile('rb') as stream:
+                channel.sendall(b'{"op":"open","path":"/"}\n')
+                reply = json.loads(stream.readline(4096))
+                if not reply.get('value'):
+                    raise ValueError('Managed browser could not open the project')
+        return 'opened'
+    finally:
+        server.terminate()
+        try:
+            server.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.wait()
+
+
+def execute_one(name, args):
+    if name in ('project_read', 'project_write'):
+        return file_action(name, args)
+    if name == 'project_browser':
+        return open_project()
+    argv = ['/usr/bin/npm', 'run', 'build'] if name == 'project_build' else ['/usr/bin/php', 'artisan', 'test']
+    if args.get('filter'):
+        argv.append('--filter=' + args['filter'])
+    subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL, timeout=180, check=True)
+    return 'passed'
+
+
 def execute(batch, profile):
     if os.getuid() == 0 or Path.cwd() != Path('/workspace'):
         raise ValueError('Managed project session required')
@@ -99,25 +153,10 @@ def execute(batch, profile):
         validate(name, args, profile)
     results = []
     for name, args in batch:
-        if name in ('project_read', 'project_write'):
-            result = file_action(name, args)
-        elif name == 'project_browser':
-            with socket.socket(socket.AF_UNIX) as channel:
-                channel.settimeout(15)
-                channel.connect('/run/programmer/browser/control.sock')
-                with channel.makefile('rb') as stream:
-                    channel.sendall(b'{"op":"open","path":"/"}\n')
-                    reply = json.loads(stream.readline(4096))
-                    if not reply.get('value'):
-                        raise ValueError('Browser could not open the assigned application')
-            result = 'opened'
-        else:
-            argv = ['/usr/bin/npm', 'run', 'build'] if name == 'project_build' else ['/usr/bin/php', 'artisan', 'test']
-            if args.get('filter'):
-                argv.append('--filter=' + args['filter'])
-            subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=180, check=True)
-            result = 'passed'
+        try:
+            result = execute_one(name, args)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise ToolFailed(name) from exc
         results.append({'tool': name, 'result': result})
         if len(json.dumps(results).encode()) > 16384:
             raise ValueError('Tool result exceeds response limit')
@@ -138,6 +177,8 @@ def read_worker():
             data = execute(batch, 'read-only')
             channel.sendall(struct.pack('!I', len(data)) + data)
             status = 0
+        except ToolFailed as exc:
+            status = exc.status
         except (ValueError, OSError):
             status = 1
         print('PASS: agent checkout ro', flush=True)
@@ -149,4 +190,7 @@ if __name__ == '__main__':
     if sys.argv[1:] == ['read']:
         read_worker()
     elif len(sys.argv) == 2:
-        sys.stdout.buffer.write(execute(json.loads(sys.argv[1]), 'developer'))
+        try:
+            sys.stdout.buffer.write(execute(json.loads(sys.argv[1]), 'developer'))
+        except ToolFailed as exc:
+            sys.exit(exc.status)

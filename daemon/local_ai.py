@@ -81,7 +81,7 @@ def invoke_tools(req, batch):
     if len(wire) > 65536:
         raise ValueError('Tool batch exceeds session channel limit')
     with socket.socket(socket.AF_UNIX) as listener:
-        with sessions.update_read_lock(), sessions.administrative_journal(sid=sid) as journal:
+        with sessions.update_read_lock(), sessions.administrative_journal(sid=sid, project=project, agent=AGENT) as journal:
             session = scope(journal, sid, project)
             if not admin_enabled() or session.request() != req:
                 raise ValueError('Local agent authorization changed')
@@ -105,7 +105,7 @@ def invoke_tools(req, batch):
                     timer = threading.Timer(240, shutdown, args=(channel,))
                     timer.start()
                     try:
-                        with sessions.administrative_journal(sid=sid) as journal:
+                        with sessions.administrative_journal(sid=sid, project=project, agent=AGENT) as journal:
                             live = scope(journal, sid, project)
                             if (not admin_enabled() or live.request() != req or
                                     live.entry['state'] not in ('starting', 'running') or not sessions.permitted(live)):
@@ -120,8 +120,10 @@ def invoke_tools(req, batch):
                             if length > 32768 or len(output) + length > 32768:
                                 raise ValueError('Tool result too large')
                             output.extend(receive(stream, length))
-                        if struct.unpack('!i', receive(stream, 4))[0] != 0:
-                            raise ValueError('Tool failed in the project session')
+                        status, = struct.unpack('!i', receive(stream, 4))
+                        if status:
+                            name = next((tool for tool, code in tools.TOOL_EXIT.items() if code == status), None)
+                            raise TransportError(name + '_failed' if name else 'tool_worker_failed')
                     finally:
                         timer.cancel()
                         timer.join()
@@ -129,7 +131,7 @@ def invoke_tools(req, batch):
             if not isinstance(result, list) or len(result) != len(batch):
                 raise ValueError('Invalid managed tool result')
         finally:
-            with sessions.administrative_journal(sid=sid) as journal:
+            with sessions.administrative_journal(sid=sid, project=project, agent=AGENT) as journal:
                 session = scope(journal, sid, project)
                 withdrawn = session.entry['state'] in sessions.TERMINAL and session.entry['reason'] != 'proof-passed'
                 ended = sessions.stop(journal, session)
@@ -334,9 +336,9 @@ class LocalAI:
 
     def stop(self, data):
         fields(data, 'project', 'session')
-        sid = sessions.identifier(data['session'])
-        with sessions.administrative_journal(sid=sid) as journal:
-            session = scope(journal, sid, data['project'])
+        project, sid = sessions.identifier(data['project']), sessions.identifier(data['session'])
+        with sessions.administrative_journal(sid=sid, project=project, agent=AGENT) as journal:
+            session = scope(journal, sid, project)
             result = sessions.stop(journal, session)
             if result['state'] not in sessions.TERMINAL:
                 raise ValueError('Session cleanup requires recovery')
@@ -372,7 +374,7 @@ class LocalAI:
         old = self.responses.get(sid)
         if old and not old.finished.is_set():
             raise ValueError('A response is already active for this session')
-        with sessions.administrative_journal(sid=sid) as journal:
+        with sessions.administrative_journal(sid=sid, project=project, agent=AGENT) as journal:
             session = scope(journal, sid, project)
             if sessions.refresh(journal, session)['state'] != 'authorized':
                 raise ValueError('Local agent requires an authorized session')
