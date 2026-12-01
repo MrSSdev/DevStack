@@ -38,6 +38,7 @@ test('trusted Chromium profile, Livewire save, CSS hot update and reset delivery
     expect((await state()).posts).toContainEqual({ path: update.pathname, status: 200 });
     await run('reload');
     expect(await run('value', { label: 'Name' })).toBe('Programmer Saved');
+    console.log('Livewire profile save', update.pathname, 'HTTP 200, saved name survived reload');
 
     await run('fresh');
     await run('open', { path: '/login' });
@@ -46,11 +47,16 @@ test('trusted Chromium profile, Livewire save, CSS hot update and reset delivery
     const original = fs.readFileSync(file);
     try {
       fs.appendFileSync(file, '\n:root { --programmer-observed: live; }\n');
-      await expect.poll(async () => (await run('state', { css: '--programmer-observed' })).css,
+      const hotState = () => run('state', { css: '--programmer-observed' });
+      await expect.poll(async () => (await hotState()).css,
                         { timeout: 15000 }).toBe('live');
-      const hot = await state();
+      const hot = await hotState();
       expect(hot.created).toBe(prior.created);
       expect(hot.updates).toBeGreaterThan(prior.updates);
+      console.log('Vite HMR observed in Chromium', {
+        before: prior.updates, after: hot.updates, documentTimeOrigin: hot.created,
+        computed: hot.css,
+      });
     } finally {
       fs.writeFileSync(file, original);
     }

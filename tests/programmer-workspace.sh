@@ -26,7 +26,7 @@ for outside in devstack.test programmer-neighbor.test; do
 done
 if curl --silent --max-time 2 https://devstack.test/api/session >/dev/null; then exit 1; fi
 test -z "${SSH_AUTH_SOCK:-}${GITHUB_TOKEN:-}${GH_TOKEN:-}"
-test -s .agents/skills/devstack-playwright/SKILL.md
+grep -Fq '/run/programmer/browser.cjs' .agents/skills/devstack-playwright/SKILL.md
 test -s .agents/skills/devstack-mail/SKILL.md
 git --version
 php --version

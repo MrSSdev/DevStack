@@ -35,8 +35,11 @@ async function openBrowser() {
     await page.goto('chrome://sandbox');
     await page.getByText('Seccomp-BPF sandbox', { exact: true }).waitFor();
     const info = await page.locator('body').innerText();
-    if (!/Seccomp-BPF sandbox\s+Yes/i.test(info) || !/PID namespaces\s+Yes/i.test(info) || !/Network namespaces\s+Yes/i.test(info)) {
-      throw Error('Chromium sandbox attestation failed');
+    const seccomp = /Seccomp-BPF sandbox\s+Yes/i.test(info);
+    const pids = /PID namespaces\s+Yes/i.test(info);
+    const network = /Network namespaces\s+Yes/i.test(info);
+    if (!seccomp || !pids || !network) {
+      throw Error(`Chromium sandbox attestation failed (seccomp=${seccomp}, PID=${pids}, network=${network})`);
     }
     await page.close();
     return browser;
@@ -108,12 +111,12 @@ async function action(tab, req, browser) {
     case 'state': {
       const css = req.css ?? '--devstack-unused';
       if (!/^--[a-z][a-z0-9-]{0,80}$/.test(string(css, 82))) throw Error('Invalid CSS property');
-      const document = await page.evaluate(name => ({
+      const snapshot = await page.evaluate(name => ({
         secure: isSecureContext, created: performance.timeOrigin,
         css: getComputedStyle(document.documentElement).getPropertyValue(name).trim(),
         updatePath: window.document.querySelector('script[data-update-uri]')?.dataset.updateUri,
       }), css);
-      return { ...document, url: page.url(), tls: tab.tls, updates: tab.updates, posts: tab.posts, failed: tab.failed,
+      return { ...snapshot, url: page.url(), tls: tab.tls, updates: tab.updates, posts: tab.posts, failed: tab.failed,
                version: browser.version(), sandbox: true };
     }
     default: throw Error('Unsupported browser operation');
