@@ -59,19 +59,31 @@ def private_holder(path, expected):
     raise PublicationError('Publication mount not found')
 
 
-def validate_shared_tree(fd, mapping, device):
+def validate_shared_tree(fd, mapping, device, *, allow_internal_links=False):
     # Metadata only, bounded, no symlink following. Unlike the initial ACL
     # fixture preparation, normal runtime-created modes such as 0644 are
     # allowed. Foreign owners, special nodes, hardlinks and nested mounts
-    # are not. This scan does not authorize concurrent hostile editors.
+    # are not. A direct checkout can include package-manager hardlinks if
+    # every link is accounted for inside this tree. This scan does not
+    # authorize concurrent hostile editors.
+    links = {}
     for index, (_, child) in enumerate(visit(fd)):
         info = os.fstat(child)
         if (index >= MAX_ENTRIES or mount_id(child) != device
                 or (info.st_uid, info.st_gid) != mapping.developer
                 or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)
-                        or stat.S_ISLNK(info.st_mode))
-                or (not stat.S_ISDIR(info.st_mode) and info.st_nlink != 1)):
+                        or stat.S_ISLNK(info.st_mode))):
             raise PublicationError('Unexpected shared data metadata')
+        if not stat.S_ISDIR(info.st_mode) and info.st_nlink != 1:
+            if not allow_internal_links or not stat.S_ISREG(info.st_mode) or info.st_nlink < 2:
+                raise PublicationError('Unexpected shared data metadata')
+            key = (info.st_dev, info.st_ino)
+            expected, count = links.get(key, (info.st_nlink, 0))
+            if expected != info.st_nlink:
+                raise PublicationError('Project link count changed during inspection')
+            links[key] = (expected, count + 1)
+    if any(expected != count for expected, count in links.values()):
+        raise PublicationError('File has links outside the registered checkout')
 
 
 class FixtureDataViews:

@@ -381,8 +381,12 @@ def check_registered_checkouts():
 
     def hosting(slug):
         root = PROJECTS / slug
-        run('curl', '--fail', '--silent', '--noproxy', '*', '--cacert', CA,
-            '--resolve', slug + '.test:443:127.0.0.1', 'https://' + slug + '.test/up')
+        # During the asynchronous Nginx reload an old worker can still
+        # point at the just-retired legacy FPM socket and briefly return 502.
+        until(lambda: run('curl', '--silent', '--noproxy', '*', '--cacert', CA, '--max-time', '5',
+                          '--output', '/dev/null', '--write-out', '%{http_code}',
+                          '--resolve', slug + '.test:443:127.0.0.1', 'https://' + slug + '.test/up',
+                          check=False).stdout == '200')
         return (registry()[slug], pilot('status', slug),
                 run('getfacl', '-p', str(root), str(root / 'public'), str(root / 'storage')).stdout,
                 run('sudo', 'sha256sum', f'/etc/devstack/certs/{slug}.pem',

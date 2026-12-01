@@ -46,7 +46,9 @@ The existing `start --disposable` command retains its detached marker proof.
    A missing receipt, replacement checkout or inconsistent registration
    blocks even a fresh session.
 3. At launch the bounded metadata scan rejects foreign owners, special nodes,
-   multiply linked non-directories, excessive trees and mount crossings.
+   excessive trees and mount crossings. A regular file with multiple names
+   is accepted only when the scan accounts for its entire link count inside
+   the selected checkout. This permits package-manager links within the tree.
    Framework symlinks remain entries in the checkout. The scan never follows
    them. The nonrecursive ID-mapped view is made from the held directory FD.
    A second canonical lookup must match while those descriptors are still open.
