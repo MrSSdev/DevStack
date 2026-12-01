@@ -1081,17 +1081,29 @@ When local mail is enabled and Mailpit is
 installed, SMTP listens on 1025 and the session's DevStack Mail client reads
 its own Mailpit API on 8025.
 
-For Composer and npm the resolver maps four names onto distinct session
-loopback addresses. Fixed TCP forwarders on port 443 connect to the public
-Packagist index, GitHub's download API, GitHub's archive service and the npm
-registry. Package clients perform their own TLS validation. This policy
-operates at the service level. Other package hosts, remote Git over SSH,
-MariaDB, Redis and arbitrary external APIs require separate service support.
-The existing read-only and None grants cannot dispatch a terminal.
+Composer and npm resolve four registry and archive names onto distinct private
+listeners. Each listener accepts TLS for one exact name, validates the HTTP
+authority and accepts GET or HEAD. The relay constructs a new request with
+a fixed upstream Host and a small set of retrieval headers. It connects to
+a public IPv4 address resolved for that name and validates the upstream
+certificate against the host's system trust store using the same TLS name.
+This bounds named service access on shared addresses. Package paths within
+each approved origin are readable. Private credentials and write methods are
+rejected. The four origins are repo.packagist.org, api.github.com,
+codeload.github.com and registry.npmjs.org.
+
+The terminal's trust bundle includes a session-only non-CA TLS leaf for
+those four local listeners. Its private key stays with the relay and is
+removed from disk after initialization. The host trust store and the
+browser profile trust only their usual authorities and the configured
+project CA as applicable. Remote Git over SSH, MariaDB, Redis and other
+external services require separate support. The existing read-only and None grants cannot dispatch a terminal.
 
 Stop the session with the installed controller's `stop "$session_id"`, or
 withdraw the grant with `grant none "$project_id" "$agent"`. Systemd drains
 the browser service before stopping its bound executor, including the terminal,
-mail and forwarding processes. Cleanup verifies the browser cgroup is empty and the registered session UID has retired. A terminal has a 30-minute lifetime. Reopening a checkout uses the
+mail and forwarding processes. A fully disconnected terminal client ends the
+worker PID namespace even when the command is silent. Ordinary stdin EOF
+continues to work for piped commands. Cleanup verifies the browser cgroup is empty and the registered session UID has retired. A terminal has a 30-minute lifetime. Reopening a checkout uses the
 existing ownership, hardlink and nested-mount validation, including the
 65,536-entry enrollment limit.

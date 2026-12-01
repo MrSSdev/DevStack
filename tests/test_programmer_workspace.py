@@ -3,6 +3,7 @@ import tempfile
 from types import SimpleNamespace
 from pathlib import Path
 import socket
+import ssl
 import struct
 import sys
 import threading
@@ -48,6 +49,35 @@ class WorkspaceTests(unittest.TestCase):
             with self.subTest(answers=answers), self.assertRaises(ValueError):
                 workspace.package_address(answers)
         self.assertEqual(workspace.package_address(['1.1.1.1']), '1.1.1.1')
+
+    def test_package_relay_reconstructs_only_the_approved_origin(self):
+        name = 'repo.packagist.org'
+        request = workspace.package_request(
+            b'GET /packages.json HTTP/1.1\r\nHost: repo.packagist.org\r\n'
+            b'X-Unused: discard\r\nAccept: application/json\r\n\r\n', name)
+        self.assertIn(b'Host: repo.packagist.org\r\n', request)
+        self.assertIn(b'Accept: application/json\r\n', request)
+        self.assertNotIn(b'X-Unused', request)
+        for header in (b'Host: neighbor.test', b'Host: repo.packagist.org\r\nHost: neighbor.test'):
+            with self.assertRaises(ValueError):
+                workspace.package_request(b'GET / HTTP/1.1\r\n' + header + b'\r\n\r\n', name)
+
+    def test_session_package_leaf_authenticates_a_private_listener(self):
+        name = 'repo.packagist.org'
+        with tempfile.TemporaryDirectory() as temp:
+            pem, contexts = workspace.package_contexts(Path(temp))
+            self.assertFalse(list(Path(temp).iterdir()))
+        trust = ssl.create_default_context(cadata=pem)
+        client, server = socket.socketpair()
+        def respond():
+            with contexts[name].wrap_socket(server, server_side=True) as peer:
+                peer.sendall(b'fixture')
+        thread = threading.Thread(target=respond)
+        thread.start()
+        with trust.wrap_socket(client, server_hostname=name) as peer:
+            self.assertEqual(peer.recv(7), b'fixture')
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
 
     def test_command_gets_pipes_and_cannot_write_the_terminal_protocol(self):
         script = ("import os,stat,sys; "

@@ -53,6 +53,15 @@ sed -i -e "s|^APP_URL=.*|APP_URL=https://$DEVSTACK_PROJECT_DOMAIN|" \
   -e 's/^MAIL_PORT=.*/MAIL_PORT=1025/' -e 's/^QUEUE_CONNECTION=.*/QUEUE_CONNECTION=sync/' .env
 # No external font service is needed in this synthetic session.
 sed -i '/fonts\.bunny\.net/d' resources/views/partials/head.blade.php
+stage=package-policy
+# Both denials terminate at our own private package listener, before it
+# opens an upstream connection. The genuine installs exercise permitted reads.
+status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 -H 'Host: programmer-neighbor.test' \
+  https://repo.packagist.org/packages.json)
+test "$status" = 403
+status=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 -X POST https://registry.npmjs.org/)
+test "$status" = 403
+echo 'PASS: private package listener rejected neighbor authority and write method locally'
 stage=composer
 composer install --no-interaction --prefer-dist --no-progress
 composer show --name-only livewire/flux

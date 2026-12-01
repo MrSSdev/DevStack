@@ -3,6 +3,8 @@ import asyncio
 from contextlib import contextmanager
 import ctypes
 import fcntl
+import http.client
+import io
 import ipaddress
 import json
 import os
@@ -16,12 +18,13 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import threading
 import tty
 
-# Different loopback addresses preserve end-to-end package TLS. No default route,
-# DNS service, HTTP proxy or user-selectable upstream exists in the workspace.
+# Each private listener has one package origin. The helper authenticates
+# upstream TLS and constructs the HTTP request with that origin's authority.
 PACKAGE_HOSTS = {
     'repo.packagist.org': '127.60.0.2',
     'api.github.com': '127.60.0.3',
@@ -78,8 +81,80 @@ def package_address(addresses):
     return str(ips[0])
 
 
+def package_contexts(work):
+    # A one-day, non-CA endpoint certificate is trusted only by commands in
+    # this session. Neither the installation CA nor its key signs public names.
+    with tempfile.TemporaryDirectory(dir=work) as directory:
+        cert, key = (Path(directory) / name for name in ('leaf.pem', 'key.pem'))
+        subprocess.run(['/usr/bin/openssl', 'req', '-x509', '-newkey', 'ec', '-noenc', '-days', '1',
+                        '-pkeyopt', 'ec_paramgen_curve:P-256', '-subj', '/CN=DevStack package relay',
+                        '-addext', 'basicConstraints=critical,CA:FALSE',
+                        '-addext', 'extendedKeyUsage=serverAuth', '-addext', 'keyUsage=critical,digitalSignature',
+                        '-addext', 'subjectAltName=' + ','.join('DNS:' + name for name in PACKAGE_HOSTS),
+                        '-out', str(cert), '-keyout', str(key)], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=5)
+        contexts = {}
+        for name in PACKAGE_HOSTS:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(cert, key)
+            context.set_alpn_protocols(['http/1.1'])
+            def require_name(_sock, sni, _ctx, expected=name):
+                if sni != expected:
+                    return ssl.ALERT_DESCRIPTION_UNRECOGNIZED_NAME
+                return None
+            context.set_servername_callback(require_name)
+            contexts[name] = context
+        return cert.read_text(), contexts
+
+
+def package_request(data, name):
+    line, _, fields = data.partition(b'\r\n')
+    match = re.fullmatch(rb'(GET|HEAD) (/[!-~]{0,8190}) HTTP/1\.[01]', line)
+    if not match or match[2].startswith(b'//') or b'#' in match[2]:
+        raise ValueError('Invalid package retrieval')
+    headers = http.client.parse_headers(io.BytesIO(fields))
+    if (headers.defects or headers.get_all('Host') not in ([name], [name + ':443'])
+            or any(k in headers for k in ('Upgrade', 'Transfer-Encoding', 'Authorization',
+                                           'Proxy-Authorization', 'Cookie'))
+            or headers.get_all('Content-Length', ['0']) != ['0']):
+        raise ValueError('Invalid package authority or headers')
+    parts = [match[1] + b' ' + match[2] + b' HTTP/1.1', b'Host: ' + name.encode(),
+             b'User-Agent: DevStack-Programmer/1.0', b'Connection: close']
+    for field in ('Accept', 'Range', 'If-None-Match', 'If-Modified-Since'):
+        values = headers.get_all(field, [])
+        if values:
+            if len(values) != 1 or not re.fullmatch(r'[ -~]{1,1024}', values[0]):
+                raise ValueError('Invalid package header')
+            parts.append(field.encode() + b': ' + values[0].encode())
+    return b'\r\n'.join(parts) + b'\r\n\r\n'
+
+
+async def fetch_package(reader, writer, name, trust):
+    try:
+        data = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 10)
+        request = package_request(data, name)
+    except (ValueError, http.client.HTTPException, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+        writer.write(b'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+        await writer.drain()
+        return
+    rows = await asyncio.get_running_loop().getaddrinfo(name, 443, family=socket.AF_INET,
+                                                       type=socket.SOCK_STREAM)
+    address = package_address(row[4][0] for row in rows)
+    upstream, remote = await asyncio.wait_for(asyncio.open_connection(
+        address, 443, ssl=trust, server_hostname=name), 10)
+    try:
+        remote.write(request)
+        await remote.drain()
+        while chunk := await asyncio.wait_for(upstream.read(65536), 60):
+            writer.write(chunk)
+            await writer.drain()
+    finally:
+        remote.close()
+
+
 async def serve(endpoints, *, package):
     active = 0
+    trust = ssl.create_default_context(cafile='/etc/ssl/certs/ca-certificates.crt') if package else None
 
     async def forward(reader, writer, destination):
         nonlocal active
@@ -90,12 +165,9 @@ async def serve(endpoints, *, package):
         active += 1
         try:
             if package:
-                rows = await asyncio.get_running_loop().getaddrinfo(
-                    destination, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)
-                target = (package_address(row[4][0] for row in rows), 443)
-            else:
-                target = ('127.0.0.1', destination)
-            peer, remote = await asyncio.wait_for(asyncio.open_connection(*target), 10)
+                await fetch_package(reader, writer, destination, trust)
+                return
+            peer, remote = await asyncio.wait_for(asyncio.open_connection('127.0.0.1', destination), 10)
             await asyncio.gather(copy_stream(reader, remote), copy_stream(peer, writer))
         except (OSError, ValueError):
             pass
@@ -182,7 +254,7 @@ def listener(ip, port):
     return sock
 
 
-def prepare_network(mapping, slug, domain, tools_lock, *, browser=False):
+def prepare_network(mapping, slug, domain, tools_lock, work, *, browser=False):
     from project_isolation_preflight import DOMAIN, SLUG, protected_control, protected_parents
     if not SLUG.fullmatch(slug) or not DOMAIN.fullmatch(domain) or domain == 'devstack.test':
         raise ValueError('Invalid project TLS identity')
@@ -193,7 +265,8 @@ def prepare_network(mapping, slug, domain, tools_lock, *, browser=False):
             raise RuntimeError('Missing session network namespace')
         subprocess.run(['/usr/sbin/ip', 'link', 'set', 'lo', 'up'], check=True,
                        env={'PATH': '/usr/bin:/bin'}, close_fds=True)
-        helper([(listener(ip, 443), name, None) for name, ip in PACKAGE_HOSTS.items()],
+        package_cert, contexts = package_contexts(work)
+        helper([(listener(ip, 443), name, contexts[name]) for name, ip in PACKAGE_HOSTS.items()],
                mapping, original_net=host_net)
     finally:
         os.close(host_net)
@@ -229,7 +302,7 @@ def prepare_network(mapping, slug, domain, tools_lock, *, browser=False):
             syscall_ok(ctypes.CDLL(None, use_errno=True).setns(project_net, NET))
             os.close(project_net)
     helper(endpoints, mapping, tools_lock=tools_lock)
-    return browser_net
+    return browser_net, package_cert
 
 
 def file_data(data, mounts):
@@ -281,7 +354,7 @@ def tools_release():
         yield release, lock.fileno()
 
 
-def workspace_args(mounts, view, mapping, binding, release, browser_dir=None):
+def workspace_args(mounts, view, mapping, binding, release, package_cert, browser_dir=None):
     from project_executor import sandbox_argv, socket_filter
     from project_isolation_preflight import protected_control, protected_parents
     domain, mail = binding['routing']
@@ -299,6 +372,7 @@ chdir('/workspace/public');
 return require '/workspace/vendor/laravel/framework/src/Illuminate/Foundation/resources/server.php';
 """)
     uid, gid = mapping.runtime
+    data('/run/programmer/package-leaf.pem', package_cert)
     data('/etc/passwd', f'programmer:x:{uid}:{gid}::/tmp/home:/bin/bash\n')
     data('/etc/group', f'programmer:x:{gid}:\n')
     data('/etc/hosts', f'127.0.0.1 localhost {domain}\n::1 localhost\n' +
@@ -389,9 +463,11 @@ def run_command(channel):
         argv = ['/usr/bin/script', '--quiet', '--return', '--flush', '--command', line, '/dev/null']
     ca = Path('/run/programmer/ca.pem')
     bundle = Path('/tmp/programmer-ca.pem')
-    bundle.write_bytes(Path('/etc/ssl/certs/ca-certificates.crt').read_bytes() + b'\n' + ca.read_bytes())
+    bundle.write_bytes(Path('/etc/ssl/certs/ca-certificates.crt').read_bytes() + b'\n' + ca.read_bytes() +
+                       Path('/run/programmer/package-leaf.pem').read_bytes())
     os.environ.update(SSL_CERT_FILE=str(bundle), CURL_CA_BUNDLE=str(bundle),
-                      GIT_SSL_CAINFO=str(bundle), NODE_EXTRA_CA_CERTS=str(ca))
+                      GIT_SSL_CAINFO=str(bundle), COMPOSER_CAFILE=str(bundle),
+                      npm_config_cafile=str(bundle), NODE_EXTRA_CA_CERTS=str(bundle))
     if Path('/opt/devstack-tools/bin/playwright').is_file():
         with open('/run/programmer/ca.pem', 'rb') as pem:
             subprocess.run(['/usr/bin/python3', '-I', '-S', '/run/programmer/trust.py'],
