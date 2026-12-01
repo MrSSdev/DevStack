@@ -1,0 +1,23 @@
+name: Mailpit integration (main-dot)
+
+on:
+  push:
+    branches: [main-dot]
+    paths: &candidate_paths
+      - 'scripts/install-mailpit.sh'
+      - 'backend/**'
+      - 'daemon/devstackd.py'
+      - '.github/workflows/mailpit.yml'
+      - 'tests/test_mailpit.py'
+      - 'tests/mailpit-smoke.php'
+      - '.github/workflows/mailpit-main-dot.yml'
+  pull_request:
+    branches: [main-dot]
+    paths: *candidate_paths
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    uses: ./.github/workflows/mailpit.yml

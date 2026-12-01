@@ -1,0 +1,16 @@
+name: Windows widget source export (main-dot push)
+
+on:
+  push:
+    branches: [main-dot]
+    paths:
+      - 'windows/widgets/**'
+      - '.github/workflows/widgets-source.yml'
+      - '.github/workflows/widgets-source-main-dot.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    uses: ./.github/workflows/widgets-source.yml

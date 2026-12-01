@@ -1,0 +1,25 @@
+name: Windows local notification launcher (main-dot)
+
+on:
+  push:
+    branches: [main-dot]
+    paths: &candidate_paths
+      - 'windows/*notification*'
+      - 'windows/windows-layout*.ps1'
+      - 'windows/layout-directory-identity.cs'
+      - 'windows/initialize-windows-layout.ps1'
+      - 'scripts/windows-local-notification.ps1'
+      - 'docs/WINDOWS-COMPONENT-LAYOUT.md'
+      - 'docs/LOCAL-WINDOWS-NOTIFICATIONS.md'
+      - '.github/workflows/windows-local-notifications.yml'
+      - '.github/workflows/windows-local-notifications-main-dot.yml'
+  pull_request:
+    branches: [main-dot]
+    paths: *candidate_paths
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    uses: ./.github/workflows/windows-local-notifications.yml

@@ -6,6 +6,7 @@ on:
   pull_request:
     paths: ['windows/widgets/**', '.github/workflows/widgets-source.yml']
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read

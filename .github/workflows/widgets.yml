@@ -5,12 +5,17 @@ on:
     branches: [main, feature/windows-widgets, test/windows-local-notifications, test/windows-component-layout]
     paths: ['windows/widgets/**', 'windows/windows-layout.ps1', 'windows/windows-layout-migration.ps1', 'windows/layout-directory-identity.cs', 'windows/notification-layout-copy.ps1', 'windows/migrate-notification-layout.ps1', 'windows/initialize-windows-layout.ps1', 'windows/install-hosts-sync.ps1', 'windows/hosts-layout.ps1', 'windows/watch-hosts.ps1', 'windows/hosts-lib.ps1', '.github/workflows/widgets.yml']
   pull_request:
+    branches: ['**', '!main-dot']
     paths: ['windows/widgets/**', 'windows/windows-layout.ps1', 'windows/windows-layout-migration.ps1', 'windows/layout-directory-identity.cs', 'windows/notification-layout-copy.ps1', 'windows/migrate-notification-layout.ps1', 'windows/initialize-windows-layout.ps1', 'windows/install-hosts-sync.ps1', 'windows/hosts-layout.ps1', 'windows/watch-hosts.ps1', 'windows/hosts-lib.ps1', '.github/workflows/widgets.yml']
   workflow_dispatch:
   workflow_call:
     inputs:
       first_install:
         description: Publish the fresh-installation package instead of CI artifacts
+        type: boolean
+        default: false
+      validate_first_install:
+        description: Validate the fresh-installation package on the runner
         type: boolean
         default: false
 
@@ -41,7 +46,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: ${{ inputs.first_install && '0' || '1' }}
+          fetch-depth: ${{ (inputs.first_install || inputs.validate_first_install) && '0' || '1' }}
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
@@ -197,7 +202,7 @@ jobs:
           $public = Get-PfxCertificate 'widgets-packages/install/DevStack-Widgets-Dev.cer'
           if (!$sig.SignerCertificate -or $sig.SignerCertificate.Thumbprint -ne $public.Thumbprint) { throw 'Published signer pair mismatch' }
 
-      - name: Verify complete migration bundle before publishing
+      - name: Verify complete migration bundle
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -216,10 +221,10 @@ jobs:
             if ($errors.Count) { $errors | Format-List; throw "Invalid bundled script: $($file.Name)" }
           }
           & $entry -ExpectedCommit $env:GITHUB_SHA -VerifyOnly
-          Write-Host 'Complete migration bundle verified before publication.'
+          Write-Host 'Complete migration bundle verified.'
 
       - uses: actions/upload-artifact@v4
-        if: ${{ !inputs.first_install }}
+        if: ${{ !inputs.first_install && github.ref != 'refs/heads/main-dot' && github.base_ref != 'main-dot' }}
         with:
           name: DevStack-Windows-Widgets-0.5.3.0
           path: widgets-packages/install/
@@ -227,13 +232,13 @@ jobs:
           if-no-files-found: error
 
       - name: Assemble and verify the first-installation package
-        if: ${{ inputs.first_install }}
+        if: ${{ inputs.first_install || inputs.validate_first_install }}
         shell: powershell
         run: |
           ./windows/Build-FirstInstallation.ps1 -WidgetBundle widgets-packages/install -OutputDirectory (Join-Path $env:RUNNER_TEMP 'devstack-first-installation')
 
       - uses: actions/upload-artifact@v4
-        if: ${{ inputs.first_install }}
+        if: ${{ inputs.first_install && github.ref != 'refs/heads/main-dot' && github.base_ref != 'main-dot' }}
         with:
           name: ${{ github.event_name == 'pull_request' && 'DevStack-First-Installation-x64-test' || 'DevStack-First-Installation-x64' }}
           path: ${{ runner.temp }}/devstack-first-installation/

@@ -10,6 +10,7 @@ on:
       - 'daemon/devstackd.py'
       - '.github/workflows/laravel-installer.yml'
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read

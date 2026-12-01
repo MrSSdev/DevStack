@@ -2,7 +2,7 @@ name: Bubblewrap LTS backport experiment
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, main-dot]
     paths:
       - 'tests/bubblewrap-backport-ci.sh'
       - 'daemon/project_mounts.py'
@@ -51,7 +51,7 @@ on:
       - '.github/workflows/bubblewrap-backport.yml'
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, main-dot]
     paths:
       - 'tests/bubblewrap-backport-ci.sh'
       - 'daemon/project_mounts.py'

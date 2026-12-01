@@ -12,6 +12,7 @@ on:
       - 'daemon/service-catalog.json'
       - 'tests/managed-services-systemd-smoke.py'
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read

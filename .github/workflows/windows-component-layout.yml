@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - main-dot
       - test/windows-component-layout
     paths-ignore:
       - 'extensions/devstack-tools/**'
