@@ -150,7 +150,10 @@ async function handle(channel) {
       }
     }
   } catch (err) {
-    if (!browser) console.error('Browser initialization:', String(err.message).slice(0, 1600));
+    if (!browser) {
+      const lines = String(err.message).split('\n').filter(line => !line.includes('<launching>'));
+      console.error('Browser initialization:', lines.map(line => line.slice(0, 480)).join('\n').slice(0, 2400));
+    }
     if (!channel.destroyed) channel.end(JSON.stringify({ error: 'Browser session unavailable' }) + '\n');
   } finally {
     if (browser) await browser.close().catch(() => {});

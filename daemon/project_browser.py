@@ -40,10 +40,10 @@ def available():
 def start_browser(session, work, domain, release, net):
     # Full UUID, encoded to fit a Linux account name. PID 1 owns the separate
     # short-lived browser identity. A static account must never be selected.
-    name = 'dsb-' + base64.b32encode(bytes.fromhex(session.session_id)).decode().rstrip('=').lower()
+    browser_user = 'dsb-' + base64.b32encode(bytes.fromhex(session.session_id)).decode().rstrip('=').lower()
     for lookup in (pwd.getpwnam, grp.getgrnam):
         try:
-            lookup(name)
+            lookup(browser_user)
         except KeyError:
             continue
         raise ValueError('Browser identity is already in use')
@@ -56,11 +56,11 @@ def start_browser(session, work, domain, release, net):
     etc = root / 'etc'
     etc.mkdir()
     etc.chmod(0o755)
-    for name, data in {
+    for filename, data in {
         'hosts': f'127.0.0.1 localhost {domain}\n::1 localhost\n',
         'nsswitch.conf': 'hosts: files\npasswd: files\ngroup: files\n',
     }.items():
-        path = etc / name
+        path = etc / filename
         path.write_text(data)
         path.chmod(0o644)
     for entry in ('passwd', 'group'):
@@ -84,7 +84,7 @@ def start_browser(session, work, domain, release, net):
     # Reverse stop ordering drains this service before systemd completes stop
     # of the verified session. Cleanup also checks the companion cgroup.
     properties = [
-        f'BindsTo={session.unit}', f'After={session.unit}', 'DynamicUser=yes', f'User={name}',
+        f'BindsTo={session.unit}', f'After={session.unit}', 'DynamicUser=yes', f'User={browser_user}',
         f'RootDirectory={root}', 'MountAPIVFS=yes', 'BindLogSockets=no', 'PrivatePIDs=yes', 'PrivateDevices=yes',
         'PrivateIPC=yes', 'PrivateMounts=yes', 'ProtectSystem=strict', 'ProtectHome=yes',
         'ProtectKernelTunables=yes', 'ProtectKernelModules=yes', 'ProtectKernelLogs=yes',
