@@ -228,15 +228,24 @@ def stop(unit):
         raise RuntimeError('Cannot confirm runtime stopped: ' + unit)
 
 
-def assert_socket_closed(path):
-    # A killed FPM may leave a stale pathname; check the listening endpoint.
-    with socket.socket(socket.AF_UNIX) as client:
-        client.settimeout(1)
-        try:
-            client.connect(str(path))
-        except (FileNotFoundError, ConnectionRefusedError):
-            return
-        raise AssertionError('Stopped runtime still accepts connections')
+def assert_socket_closed(path, deadline):
+    # This standalone fixture has no socket activation. A stale pathname is
+    # fine, and a listener that outlives cgroup collection must still close.
+    was_listening = False
+    while True:
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(1)
+            try:
+                client.connect(str(path))
+            except (FileNotFoundError, ConnectionRefusedError):
+                if was_listening:
+                    print('Standalone FPM socket closed after cgroup drain', flush=True)
+                return
+        was_listening = True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError('Stopped runtime still accepts connections: ' + str(path))
+        time.sleep(min(0.05, remaining))
 
 
 def stop_standalone_fpm(unit, socket_path):
@@ -245,6 +254,7 @@ def stop_standalone_fpm(unit, socket_path):
         raise RuntimeError('Cannot confirm live standalone FPM fixture: ' + unit)
 
     started = time.monotonic()
+    deadline = started + FIXTURE_STOP_TIMEOUT
     stop(unit)
     # A collected unit can be reported stopped while its FPM descendants
     # finish exiting. Verify process teardown before the socket assertion.
@@ -254,12 +264,12 @@ def stop_standalone_fpm(unit, socket_path):
                 break
         except FileNotFoundError:
             break
-        remaining = started + FIXTURE_STOP_TIMEOUT - time.monotonic()
+        remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise AssertionError('Stopped standalone FPM fixture cgroup is still populated: ' + unit)
         time.sleep(min(0.05, remaining))
 
-    assert_socket_closed(socket_path)
+    assert_socket_closed(socket_path, deadline)
     print(f'PASS: Standalone FPM cgroup drained and socket closed ({time.monotonic() - started:.3f}s)', flush=True)
 
 
