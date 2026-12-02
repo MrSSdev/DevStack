@@ -26,6 +26,10 @@ AGENT = 'local-llama-cpp'
 MANAGED_AGENTS = {AGENT: 'Lokalny llama.cpp'}
 TOOL_SOURCE = Path(tools.__file__)
 MODE = Path('/etc/devstack/auth.mode')
+CHAT_TIMEOUT_FIELDS = {
+    'chat_idle_timeout_seconds': 'io_timeout',
+    'chat_total_timeout_seconds': 'deadline',
+}
 
 
 def admin_enabled():
@@ -307,9 +311,11 @@ class LocalAI:
 
     def transport(self):
         peer = self.config().get('llama_cpp')
-        if not isinstance(peer, dict) or set(peer) != {'host', 'port'}:
+        required = {'host', 'port'}
+        if not isinstance(peer, dict) or not required <= peer.keys() <= required | CHAT_TIMEOUT_FIELDS.keys():
             raise ValueError('Configure a local llama.cpp endpoint')
-        return LocalTransport(peer['host'], peer['port'], max_response_bytes=262144)
+        timeouts = {argument: peer[key] for key, argument in CHAT_TIMEOUT_FIELDS.items() if key in peer}
+        return LocalTransport(peer['host'], peer['port'], max_response_bytes=262144, **timeouts)
 
     def availability(self, transport=None):
         try:
@@ -317,6 +323,8 @@ class LocalAI:
                 transport = self.transport()
         except (OSError, RuntimeError, ValueError):
             return {'state': 'unknown', 'models': [], 'reason': 'unconfigured'}
+        # Discovery keeps its default budgets and cache when only chat settings change.
+        transport = LocalTransport(transport.host, transport.port, max_response_bytes=transport.max_response_bytes)
         with self.discovery_lock:
             if self.peer != transport:
                 self.peer = transport

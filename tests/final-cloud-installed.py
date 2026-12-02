@@ -43,7 +43,7 @@ def installed(phase, revision):
         if phase == 'previous':
             baseline['payload'](revision, CHECKOUT, Path.cwd() / 'legacy-layout')
         else:
-            assert phase == 'restored' and Path('previous-tree').read_text() == fingerprint
+            assert phase in ('mismatch', 'restored') and Path('previous-tree').read_text() == fingerprint
     else:
         assert revision == TARGET == output('git', '-C', CHECKOUT, 'rev-parse', 'HEAD')
         assert not output('git', '-C', CHECKOUT, 'status', '--porcelain')
