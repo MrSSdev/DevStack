@@ -105,6 +105,125 @@ def endpoint(port):
         write(before)
 
 
+@contextmanager
+def hide_installed(path):
+    parked = path.with_name('.' + path.name + '-ai-fixture-' + secrets.token_hex(8))
+    sudo('test', '-e', path)
+    sudo('mv', '-T', path, parked)
+    try:
+        yield
+    finally:
+        sudo('mv', '-T', parked, path)
+
+
+def run_remaining_services(grant, *, tools_available):
+    workload = r'''
+import pathlib, shutil, socket, subprocess, sys, time
+
+def curl(url):
+    return subprocess.run(['/usr/bin/curl', '--fail', '--silent', '--max-time', '6',
+                           '-o', '/dev/null', url]).returncode == 0
+
+assert pathlib.Path('composer.json').is_file()
+subprocess.run(['/usr/bin/git', 'status', '--short'], check=True, stdout=subprocess.DEVNULL)
+assert curl('https://registry.npmjs.org/is-number/latest')
+for attempt in range(30):
+    if curl('http://127.0.0.1:8025/api/v1/messages'):
+        break
+    time.sleep(.2)
+else:
+    raise AssertionError('Private Mailpit unavailable')
+mail_cli = shutil.which('devstack-mail')
+assert bool(mail_cli) == (sys.argv[1] == 'tools')
+if mail_cli:
+    subprocess.run([mail_cli, 'status'], check=True, stdout=subprocess.DEVNULL)
+with socket.socket(socket.AF_UNIX) as peer:
+    assert peer.connect_ex('/run/programmer/browser/control.sock') != 0
+'''
+    sudo('/usr/bin/python3', '-I', '-S', support['SESSION_CLI'], 'start', '--agent',
+         *(grant[key] for key in ('profile', 'project_id', 'generation', 'agent_id', 'session_id')),
+         '--', '/usr/bin/python3', '-I', '-S', '-c', workload, 'tools' if tools_available else 'core',
+         stdin=subprocess.DEVNULL, timeout=120)
+    assert support['session_command']('status', grant['session_id'])['state'] == 'authorized'
+    support['session_cleanup'](grant['session_id'])
+
+
+def workspace_availability(panel, fixture, project, other, password):
+    tools = Path('/opt/devstack-tools')
+    current = tools / 'current'
+    modules = (current / 'playwright/node_modules').resolve(strict=True)
+    # The independent panel driver uses Playwright Core while the managed
+    # Playwright package's metadata is parked.
+    browser_env = {**os.environ, 'AI_FIXTURE_PASSWORD': password,
+                   'AI_FIXTURE_PLAYWRIGHT': str(modules / 'playwright-core')}
+    remaining = ['dependencies', 'private_mail']
+
+    def project_state():
+        snapshot = panel.snapshot()
+        entry = next(item for item in snapshot['projects'] if item['id'] == project)
+        grant = next(row for row in snapshot['sessions'] if row['project_id'] == project and
+                     row['state'] == 'authorized')
+        return entry, grant
+
+    def request_profile(previous, services):
+        return panel.request('/api/ai/profile', {
+            'agent': 'local-llama-cpp', 'project': project, 'profile': 'developer',
+            'previous': previous['session_id'], 'generation': secrets.token_hex(16), 'services': services,
+        }, status=422)
+
+    original = panel.profile(project, 'developer')
+    state, grant = project_state()
+    assert state['developer_available']
+    assert state['available_services'] == grant['services'] == ['dependencies', 'browser', 'private_mail']
+
+    sudo('test', '-L', current)
+    with hide_installed(current):
+        state, grant = project_state()
+        assert not state['developer_available'] and state['available_services'] == []
+        invalid = request_profile(original, remaining)
+        assert 'Developer workspace is unavailable' in invalid['error'], invalid
+        assert project_state()[1]['session_id'] == original['session_id']
+        subprocess.run(['node', str(ROOT / 'ai-installed-browser.cjs'), 'unavailable-workspace', project],
+                       check=True, timeout=90, env=browser_env)
+        readonly = panel.profile(other, 'read-only')
+        try:
+            fixture.scenario = 'project-read'
+            panel.available('ready')
+            panel.chat(readonly)
+            assert json.loads(panel.finished(readonly, 'complete')['tools'][0]['result'])['name']
+        finally:
+            panel.stop(readonly)
+    print('PASS E2.2 broken Tools publication refused Developer replacement, preserved its grant and allowed a real Read-only read', flush=True)
+
+    with hide_installed(tools):
+        state, _ = project_state()
+        assert state['developer_available'] and state['available_services'] == remaining
+        core = panel.profile(project, 'developer', original['session_id'])
+        assert project_state()[1]['services'] == remaining
+        run_remaining_services(core, tools_available=False)
+    assert project_state()[1]['services'] == remaining
+    print('PASS E2.2 without Tools, Developer completed real Git, dependency and private mail work', flush=True)
+
+    original = panel.profile(project, 'developer', core['session_id'])
+    with hide_installed(modules / 'playwright/package.json'):
+        state, grant = project_state()
+        assert state['developer_available'] and state['available_services'] == remaining
+        assert 'browser' in grant['services']
+        stale = request_profile(original, ['dependencies', 'browser'])
+        assert 'unavailable' in stale['error'], stale
+        assert project_state()[1]['session_id'] == original['session_id']
+        subprocess.run(['node', str(ROOT / 'ai-installed-browser.cjs'), 'unavailable-browser', project],
+                       check=True, timeout=150, env=browser_env)
+        state, grant = project_state()
+        assert state['available_services'] == grant['services'] == remaining
+        run_remaining_services(grant, tools_available=True)
+    state, grant = project_state()
+    assert 'browser' in state['available_services'] and grant['services'] == remaining
+    assert panel.stop(grant)['state'] == 'finished'
+    print('PASS E2.2 with only Chromium unavailable, Developer completed real Git, dependency and private mail work', flush=True)
+    print('PASS E2.2 stale browser enable refused, existing policy retained, fresh grant stayed restricted', flush=True)
+
+
 def runtime(panel, fixture, project, other):
     # Root can reach the mode-0660 socket but is not the authenticated PHP peer.
     # The installed daemon rejects the connection before reading a request.
@@ -114,7 +233,7 @@ def runtime(panel, fixture, project, other):
          'assert reply == {"ok":False,"error":"Unauthorized local process"}')
     print('PASS E2.4a installed daemon rejects a non-panel Unix peer', flush=True)
     status = panel.snapshot()
-    assert status['admin'] and status['agent'] == 'local-llama-cpp'
+    assert status['admin'] and status['agents'] == [{'id': 'local-llama-cpp', 'name': 'Lokalny llama.cpp'}]
     panel.available('loading')
     panel.available('ready')
     fixture.scenario = 'unknown-health'
@@ -220,12 +339,14 @@ def runtime(panel, fixture, project, other):
         panel.finished(row, 'failed')
         assert not marker.exists()
         fixture.scenario = 'project-read'
-        panel.chat(row)
-        read = panel.finished(row, 'complete')
-        assert json.loads(read['tools'][0]['result'])['name']
-        print('PASS E2.4a managed RO source read and refused write batch', flush=True)
+        for _ in range(2):
+            panel.chat(row)
+            read = panel.finished(row, 'complete')
+            assert json.loads(read['tools'][0]['result'])['name']
+            assert support['session_command']('status', row['session_id'])['state'] == 'authorized'
+        print('PASS E2.4a repeated managed RO source reads and refused write batch', flush=True)
 
-        row = panel.profile(project, 'developer')
+        row = panel.profile(project, 'developer', row['session_id'])
         fixture.scenario = 'project'
         panel.chat(row)
         work = panel.finished(row, 'complete')
@@ -233,6 +354,12 @@ def runtime(panel, fixture, project, other):
                                                              'project_test', 'project_browser']
         assert marker.read_text() == work['tools'][1]['result'] and (project_path / 'public/build/manifest.json').is_file()
         print('PASS E2.4a installed Developer model tools edited and read Laravel source, built assets, ran PHP tests and opened managed Chromium', flush=True)
+        support['session_cleanup'](row['session_id'])
+        fixture.scenario = 'project-read'
+        panel.chat(row)
+        assert json.loads(panel.finished(row, 'complete')['tools'][0]['result'])['name']
+        assert support['session_command']('status', row['session_id'])['state'] == 'authorized'
+        print('PASS E2.2 second model tool response used the same Developer grant', flush=True)
 
         package = project_path / 'package.json'
         original = package.read_bytes()
@@ -245,8 +372,8 @@ def runtime(panel, fixture, project, other):
             package.write_text(json.dumps(data))
             script.write_text("const fs=require('fs');fs.writeFileSync('.programmer/ai-in-build','1');"
                               "setTimeout(()=>fs.writeFileSync('.programmer/ai-after-build','1'),15000)")
+            fixture.scenario = 'project'
             for action in ('stop', 'revoke'):
-                row = panel.profile(project, 'developer')
                 panel.chat(row)
                 def in_build():
                     work = panel.response(row)
@@ -261,6 +388,8 @@ def runtime(panel, fixture, project, other):
                 panel.finished(row, 'failed')
                 assert sibling_running()
                 started.unlink()
+                if action == 'stop':
+                    row = panel.profile(project, 'developer')
             time.sleep(15.5)
             assert not delayed.exists()
             print('PASS E2.4a active stop and revoke synchronously removed runtime resources and prevented later writes', flush=True)
@@ -301,6 +430,7 @@ def main():
             if gate == 'runtime':
                 runtime(panel, fixture, project, other)
             else:
+                workspace_availability(panel, fixture, project, other, password)
                 fixture.scenario = 'paced-text'
                 subprocess.run(['node', str(ROOT / 'ai-installed-browser.cjs'), 'authenticated', project],
                                check=True, timeout=300, env={**os.environ, 'AI_FIXTURE_PASSWORD': password})

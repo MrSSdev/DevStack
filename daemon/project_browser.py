@@ -15,10 +15,15 @@ from project_lifecycle import IO_URING_SYSCALLS, RUNTIME_SECURITY_SETTINGS, SYST
 CHROME = Path('/opt/google/chrome/chrome')
 
 
-def available():
-    if not CHROME.exists():
+def available(release):
+    if release is None:
         return False
+    playwright = release / 'playwright/node_modules/playwright/package.json'
     try:
+        if not CHROME.is_file() or not playwright.is_file():
+            return False
+        protected_parents(playwright)
+        protected_control(playwright, directory=False)
         protected_parents(CHROME)
         protected_control(CHROME, directory=False)
         for folder, dirs, files in os.walk(CHROME.parent):
@@ -34,7 +39,7 @@ def available():
         if owner.stdout.strip() != 'google-chrome-stable: ' + str(CHROME):
             raise ValueError('Unsupported browser package')
     except (OSError, ValueError, subprocess.SubprocessError):
-        syslog.syslog(syslog.LOG_ERR, 'Programmer browser unavailable: unprotected Chrome installation')
+        syslog.syslog(syslog.LOG_ERR, 'Programmer browser unavailable: invalid Chrome or Playwright installation')
         return False
     return True
 

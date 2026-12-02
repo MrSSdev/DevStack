@@ -10,8 +10,13 @@ from urllib.parse import urlparse
 from playwright.sync_api import expect, sync_playwright
 
 
+LOCAL_AGENT = "local-llama-cpp"
+OTHER_AGENT = "agent-fixture"
+
+
 def receipt(project, session, state="authorized"):
-    return {"project_id": project, "session_id": session, "state": state, "profile": "read-only"}
+    return {"project_id": project, "agent_id": LOCAL_AGENT, "session_id": session,
+            "state": state, "profile": "read-only", "services": []}
 
 
 def check_drafts(browser, origin):
@@ -21,10 +26,14 @@ def check_drafts(browser, origin):
         chats, withdrawals, errors = [], [], []
         page.on("pageerror", lambda error: errors.append(str(error)))
         model = "fixture-model"
-        alpha = {"id": "alpha", "name": "Projekt A", "eligible": True}
-        beta = {"id": "beta", "name": "Projekt B", "eligible": True}
+        alpha = {"id": "alpha", "name": "Projekt A", "eligible": True,
+                 "developer_available": True, "available_services": []}
+        beta = {"id": "beta", "name": "Projekt B", "eligible": True,
+                "developer_available": True, "available_services": []}
         snapshot = {
-            "admin": True, "agent": "local-llama-cpp", "projects": [alpha, beta],
+            "admin": True, "agent": LOCAL_AGENT, "projects": [alpha, beta],
+            "agents": [{"id": LOCAL_AGENT, "name": "Lokalny llama.cpp"},
+                       {"id": OTHER_AGENT, "name": "Agent fixture"}],
             "availability": {"state": "ready", "models": [model]},
             "sessions": [receipt("alpha", "first-a"), receipt("beta", "first-b")],
         }
@@ -81,6 +90,23 @@ def check_drafts(browser, origin):
         expect(send).to_have_count(0)
         state_error = False
         expect(prompt).to_have_value("Keep this draft during stable polling")
+        expect(send).to_be_enabled()
+
+        # Switch agents and activate the former send button in the same browser turn.
+        agent_select = page.get_by_label("Agent", exact=True)
+        agent_select.evaluate("""(select, otherAgent) => {
+          const button = [...document.querySelectorAll('button')].find(el => el.textContent === 'Wyślij do modelu')
+          select.value = otherAgent
+          select.dispatchEvent(new Event('change', { bubbles: true }))
+          button.click()
+        }""", OTHER_AGENT)
+        expect(agent_select).to_have_value(OTHER_AGENT)
+        expect(send).to_have_count(0)
+        agent_select.select_option(LOCAL_AGENT)
+        expect(prompt).to_have_value("")
+        expect(send).to_be_disabled()
+        assert chats == []
+        prompt.fill("Discard on project switch")
         expect(send).to_be_enabled()
 
         # Change project and activate the former send button in the same browser turn.
@@ -170,10 +196,10 @@ def check_drafts(browser, origin):
             snapshot["sessions"].append(receipt("beta", replacement))
             expect(page.get_by_text(replacement, exact=True)).to_be_visible()
 
-        assert withdrawals[0] == ("/api/ai/stop", {"project": "beta", "session": "next-b"})
+        assert withdrawals[0] == ("/api/ai/stop", {"project": "beta", "agent": LOCAL_AGENT, "session": "next-b"})
         path, revoke = withdrawals[1]
-        assert (path, revoke["project"], revoke["profile"], revoke["previous"]) == (
-            "/api/ai/profile", "beta", "none", "revoke-b",
+        assert (path, revoke["project"], revoke["agent"], revoke["profile"], revoke["previous"]) == (
+            "/api/ai/profile", "beta", LOCAL_AGENT, "none", "revoke-b",
         )
         prompt.fill("Only send this sibling project draft")
         with page.expect_response("**/api/ai/chat"):
@@ -192,7 +218,7 @@ def main():
     args = parser.parse_args()
     with sync_playwright() as playwright, playwright.chromium.launch(executable_path=args.chromium) as browser:
         check_drafts(browser, args.origin)
-    print("PASS AI route: draft scope, successful stop and revoke during pending refresh, and exact POST scope")
+    print("PASS AI route: agent, project and session draft scope, withdrawals during pending refresh, and exact POST scope")
 
 
 if __name__ == "__main__":

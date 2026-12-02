@@ -70,7 +70,7 @@ from project_lifecycle import LIVE, STOPPED, SYSTEMCTL, SYSTEMD_RUN, run
 from project_pilot import registry_lock, require_backend
 from project_registered_executor import (AGENT_PROFILES, CHECKOUT_PROFILES, CHECKOUT_RO, CHECKOUT_RW,
                                          DIRECT_PROFILES, PROFILE,
-                                         RegisteredSession, current_boot_id, current_registration, installed_core,
+                                         RegisteredSession, current_boot_id, current_registration, grant_services, installed_core,
                                          launch_registered_locked, valid_boot_id, verified_binding)
 from project_runtime_identity import (AGENT_END, AGENT_FIRST, HOME, SHELL, SESSION_STATE, account_name,
                                       check_agent_range, comment, exists, provision_registered_session, read_record,
@@ -187,6 +187,11 @@ def validate_record(session_id, record):
                        'invocations', 'source', 'executor'}
     if agent:
         fields_required.add('controller')
+        if isinstance(binding, dict) and 'services' in binding:
+            fields_required.add('services')
+            if (binding['services'] is None or
+                    binding['services'] != grant_services(request['profile'], binding['services'])):
+                raise SessionError('Invalid bound service selection')
     count, fields = (3, 8) if request['profile'] == PROFILE else (1, 5)
     if (not isinstance(binding, dict) or set(binding) != fields_required
             or binding['request'] != request or identity is None
@@ -970,6 +975,17 @@ def forget_withdrawal(entry, path=None):
         sync_directory(PERMITS)
 
 
+def remove_channel(session):
+    endpoint = session.record / 'terminal.sock'
+    if os.path.lexists(endpoint):
+        private_directory(session.record)
+        info = endpoint.lstat()
+        if info.st_uid or not stat.S_ISSOCK(info.st_mode):
+            raise SessionError('Unexpected terminal endpoint')
+        endpoint.unlink()
+        sync_directory(session.record)
+
+
 def stop(journal, session, reason='stopped'):
     sid, entry = session.session_id, session.entry
     agent = session.request()['profile'] in AGENT_PROFILES
@@ -1038,13 +1054,7 @@ def stop(journal, session, reason='stopped'):
                         syslog.syslog(syslog.LOG_ERR, 'Programmer setup: ' + ascii(first.rstrip()))
             session.output.unlink()
             sync_directory(session.record)
-        endpoint = session.record / 'terminal.sock'
-        if os.path.lexists(endpoint):
-            private_directory(session.record)
-            if endpoint.lstat().st_uid or not stat.S_ISSOCK(endpoint.lstat().st_mode):
-                raise SessionError('Unexpected terminal endpoint')
-            endpoint.unlink()
-            sync_directory(session.record)
+        remove_channel(session)
         terminal = journal.save(sid, {**entry, 'binding': None, 'invocation': None,
                                         'identity': identity, 'reason': reason,
                                         'state': 'finished' if reason in {
@@ -1058,6 +1068,47 @@ def stop(journal, session, reason='stopped'):
             forget_withdrawal(entry, retained)
         return result(terminal)
     return result(journal.save(sid, {**entry, 'state': 'recovery_required', 'reason': uncertain}))
+
+
+def return_to_grant(journal, session):
+    entry = session.entry
+    try:
+        drain_and_confirm(session)
+        deadline = time.monotonic() + 3
+        while session.observe()[0] != 'absent':
+            if time.monotonic() >= deadline:
+                raise SessionError('Previous executor unit still awaits collection')
+            time.sleep(.05)
+        verified_binding(session, expected_binding=entry['binding'])
+        with permit_lock():
+            if not permitted(session):
+                raise SessionError('Agent permission was withdrawn')
+            os.close(private_file(session.output, 65536))
+            session.output.unlink()
+            remove_channel(session)
+            session.entry = journal.save(session.session_id, {**entry, 'state': 'authorized', 'invocation': None})
+    except ERRORS:
+        return stop(journal, session, 'proof-incomplete')
+    return result(session.entry)
+
+
+def complete_channel(journal, session, output_fd, completed):
+    # Retain the old inode across the command so its finalizer cannot drain a
+    # later run, even if periodic reconciliation already collected this one.
+    try:
+        output = session.output.lstat()
+    except FileNotFoundError:
+        return result(session.entry)
+    if (session.entry['state'] not in {'starting', 'running'} or
+            not os.path.samestat(os.fstat(output_fd), output)):
+        return result(session.entry)
+    try:
+        clean = completed and session.entry['invocation'] is not None and session.proof() == 'passed'
+    except ERRORS:
+        clean = False
+    if clean:
+        return return_to_grant(journal, session)
+    return stop(journal, session, 'proof-incomplete')
 
 
 def refresh(journal, session):
@@ -1095,6 +1146,9 @@ def refresh(journal, session):
             passed = entry['invocation'] is not None and session.proof() == 'passed'
         except ERRORS:
             passed = False
+        if (passed and session.request()['profile'] in AGENT_PROFILES and
+                os.path.lexists(session.record / 'terminal.sock')):
+            return return_to_grant(journal, session)
         return stop(journal, session, 'proof-passed' if passed else 'proof-incomplete')
     try:
         verified_binding(session, identity_slot='s', expected_binding=entry['binding'], live=True)
@@ -1145,13 +1199,14 @@ def revoke_agent(journal, project_id, agent_id):
     return {'agent_id': agent_id, 'project_id': project_id, 'profile': 'none', 'state': 'revoked'}
 
 
-def start(journal, project_id, generation, agent_id, *, profile=PROFILE):
+def start(journal, project_id, generation, agent_id, *, profile=PROFILE, services=None):
     identifier(project_id)
     identifier(generation)
     if not isinstance(agent_id, str) or not AGENT.fullmatch(agent_id):
         raise SessionError('Invalid logical agent ID')
     if profile not in (PROFILE, *DIRECT_PROFILES):
         raise SessionError('Unsupported registered executor profile')
+    policy = grant_services(profile, services) if services is not None else None
     agent = profile in AGENT_PROFILES
     with recover_on_storage_error(project=project_id, agent=agent_id) if agent else nullcontext():
         previous = journal.generation(generation)
@@ -1159,6 +1214,8 @@ def start(journal, project_id, generation, agent_id, *, profile=PROFILE):
         request = previous['request']
         if (request['project_id'], request['agent_id'], request['profile']) != (project_id, agent_id, profile):
             raise SessionError('Proof generation already belongs to another request')
+        if previous['binding'] is not None and grant_services(profile, previous['binding'].get('services')) != grant_services(profile, policy):
+            raise SessionError('Proof generation already belongs to another service policy')
         return refresh(journal, DurableSession(journal.base, request['session_id'], previous))
     if agent:
         with ExitStack() as locks:
@@ -1167,11 +1224,11 @@ def start(journal, project_id, generation, agent_id, *, profile=PROFILE):
             with recover_on_storage_error(project=project_id, agent=agent_id):
                 locks.enter_context(update_read_lock())
             with replacement(journal, project_id, agent_id):
-                return issue(journal, project_id, generation, agent_id, profile)
+                return issue(journal, project_id, generation, agent_id, profile, services=policy)
     return issue(journal, project_id, generation, agent_id, profile)
 
 
-def issue(journal, project_id, generation, agent_id, profile):
+def issue(journal, project_id, generation, agent_id, profile, *, services=None):
     agent = profile in AGENT_PROFILES
     if journal.ambiguous_dirs:
         raise SessionError('Untracked executor resources require administrator recovery')
@@ -1208,6 +1265,8 @@ def issue(journal, project_id, generation, agent_id, profile):
             raise SessionError('Allocated credentials already in use')
         binding, _, _ = verified_binding(session, enroll=True, identity_slot='s')
         if agent:
+            if services is not None:
+                binding['services'] = services
             session.entry = journal.save(sid, {**entry, 'identity': identity,
                                                'binding': binding, 'state': 'authorized'})
             publish_permit(session.entry)
@@ -1242,12 +1301,27 @@ def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listene
         raise SessionError('No matching agent grant')
     if session.entry['state'] != 'authorized' or not permitted(session):
         raise SessionError('Agent grant is no longer available')
+    if session.observe()[0] != 'absent':
+        raise SessionError('Previous executor unit still awaits collection')
     try:
         if installed_core().managed_services.action_pending():
             raise SessionError('A managed service operation is pending')
         verified_binding(session, expected_binding=session.entry['binding'])
     except ERRORS:
         return stop(journal, session, 'binding-changed')
+    with permit_lock():
+        permit = permit_path(project_id, agent_id)
+        with os.fdopen(private_file(permit, MAX_JOURNAL), 'rb') as current:
+            try:
+                fcntl.flock(current, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SessionError('Agent response is already active') from None
+            if not permitted(session):
+                raise SessionError('Agent permission was withdrawn')
+            # Discard the previous invocation only after the manager confirms
+            # the old unit is absent. Emergency recovery can identify a new
+            # unit before its launcher publishes its fresh invocation.
+            publish_permit(session.entry)
     if listener is not None:
         if profile != ('read-only' if read_tools else 'developer'):
             raise SessionError('Terminal requires a developer grant')
@@ -1462,11 +1536,16 @@ def main(argv):
             with administrative_journal(project=project, agent=agent) as journal:
                 with replacement(journal, project, agent) as receipt:
                     return receipt
-        case ['grant', ('read-only' | 'developer') as profile, project, generation, agent]:
+        case ['grant', ('read-only' | 'developer') as profile, project, generation, agent, *selection]:
             identifier(generation)
             permit_path(project, agent)
+            services = None
+            if selection:
+                if profile != 'developer' or len(selection) != 2 or selection[0] != '--services':
+                    raise SessionError('Expected Developer --services with a comma-separated selection')
+                services = selection[1].split(',') if selection[1] else []
             with administrative_journal(project=project, agent=agent) as journal:
-                return start(journal, project, generation, agent, profile=profile)
+                return start(journal, project, generation, agent, profile=profile, services=services)
         case ['start', '--agent', profile, project, generation, agent, sid, '--', *command] if command:
             from project_workspace import terminal_client
             if len(json.dumps(command).encode()) > 65536:
@@ -1476,9 +1555,12 @@ def main(argv):
                     require_current_installation()
                     journal = Journal()
                     started = dispatch(journal, sid, project, generation, agent, profile, listener=listener)
-                    identity = lookup(journal, sid).entry['identity']
-                if started['state'] != 'starting':
-                    raise SessionError('Terminal refused: ' + str(started['reason']))
+                    if started['state'] != 'starting':
+                        raise SessionError('Terminal refused: ' + str(started['reason']))
+                    session = lookup(journal, sid)
+                    identity = session.entry['identity']
+                    output_fd = private_file(session.output, 65536)
+                completed = False
                 try:
                     deadline = time.monotonic() + 90
                     endpoint = SESSION_STATE / ('session-' + sid) / 'terminal.sock'
@@ -1486,15 +1568,17 @@ def main(argv):
                         if not endpoint.exists() or time.monotonic() >= deadline:
                             raise SessionError('Programmer failed before terminal attachment')
                     code = terminal_client(listener, command, identity)
+                    completed = True
                 except (EOFError, ConnectionError):
                     raise SessionError('Programmer terminal disconnected') from None
                 finally:
-                    # EOF, startup failure and Ctrl-C drain every descendant.
-                    with administrative_journal(sid=sid) as journal:
-                        session = lookup(journal, sid)
-                        ended = stop(journal, session)
-                        if ended['state'] not in TERMINAL:
-                            raise SessionError('Terminal cleanup requires recovery')
+                    try:
+                        with administrative_journal(sid=sid) as journal:
+                            ended = complete_channel(journal, lookup(journal, sid), output_fd, completed)
+                            if ended['state'] == 'recovery_required':
+                                raise SessionError('Terminal cleanup requires recovery')
+                    finally:
+                        os.close(output_fd)
                 raise SystemExit(code)
         case ['start', '--agent', profile, project, generation, agent, sid]:
             with update_read_lock(), registry_lock():
