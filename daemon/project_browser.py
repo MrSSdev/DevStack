@@ -16,12 +16,12 @@ CHROME = Path('/opt/google/chrome/chrome')
 
 
 def available(release):
-    if release is None or not CHROME.is_file():
+    if release is None:
         return False
     playwright = release / 'playwright/node_modules/playwright/package.json'
-    if not playwright.is_file():
-        return False
     try:
+        if not CHROME.is_file() or not playwright.is_file():
+            return False
         protected_parents(playwright)
         protected_control(playwright, directory=False)
         protected_parents(CHROME)

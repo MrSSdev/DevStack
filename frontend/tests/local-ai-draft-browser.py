@@ -26,8 +26,10 @@ def check_drafts(browser, origin):
         chats, withdrawals, errors = [], [], []
         page.on("pageerror", lambda error: errors.append(str(error)))
         model = "fixture-model"
-        alpha = {"id": "alpha", "name": "Projekt A", "eligible": True, "available_services": []}
-        beta = {"id": "beta", "name": "Projekt B", "eligible": True, "available_services": []}
+        alpha = {"id": "alpha", "name": "Projekt A", "eligible": True,
+                 "developer_available": True, "available_services": []}
+        beta = {"id": "beta", "name": "Projekt B", "eligible": True,
+                "developer_available": True, "available_services": []}
         snapshot = {
             "admin": True, "agent": LOCAL_AGENT, "projects": [alpha, beta],
             "agents": [{"id": LOCAL_AGENT, "name": "Lokalny llama.cpp"},

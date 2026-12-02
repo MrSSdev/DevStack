@@ -58,7 +58,7 @@ def installed_developer_services():
             if browser_available(release):
                 services.append('browser')
     except (OSError, ValueError):
-        pass
+        return None
     try:
         if private_mail_files():
             services.append('private_mail')
@@ -362,7 +362,8 @@ class LocalAI:
                 project = item['project_id']
                 eligible = item.get('isolation_id') == project and ready_laravel_checkout(item)
                 projects.append({'id': project, 'name': slug, 'eligible': eligible,
-                                 'available_services': project_services(installed, item.get('local_mail') is True)})
+                                 'developer_available': installed is not None,
+                                 'available_services': project_services(installed or [], item.get('local_mail') is True)})
             for sid, entry in journal.hot.items():
                 if (entry['request']['agent_id'] in MANAGED_AGENTS and
                         entry['request']['profile'] in sessions.AGENT_PROFILES):
@@ -414,7 +415,10 @@ class LocalAI:
                 raise ValueError('Unknown access profile')
             spec, _, _ = registered(None, project_id=project)
             if profile == 'developer':
-                available = project_services(installed_developer_services(), spec['settings']['local_mail'])
+                installed = installed_developer_services()
+                if installed is None:
+                    raise ValueError('Developer workspace is unavailable. Check the DevStack Tools publication.')
+                available = project_services(installed, spec['settings']['local_mail'])
                 services = available if services is None else grant_services(profile, services)
                 if any(service not in available for service in services):
                     raise ValueError('Selected Developer service is unavailable. Refresh the panel.')

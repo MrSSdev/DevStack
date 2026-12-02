@@ -346,7 +346,7 @@ def connect_terminal(fd):
 def tools_release():
     from project_isolation_preflight import protected_control, protected_parents
     base = Path('/opt/devstack-tools')
-    if not base.exists():
+    if not os.path.lexists(base):
         yield None, None
         return
     path = base / '.lock'

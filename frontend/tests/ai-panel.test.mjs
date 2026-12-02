@@ -15,7 +15,8 @@ const projectAccess = {
   agents: [{ id: 'agent-a', name: 'Agent A' }, { id: 'agent-b', name: 'Agent B' }],
   selectedAgentId: 'agent-a',
   onAgentChange() {},
-  projects: ready([{ id: 'project-a', name: 'Projekt A', access: ready('read-only'), availableServices: [] }]),
+  projects: ready([{ id: 'project-a', name: 'Projekt A', access: ready('read-only'),
+    developerAvailable: true, availableServices: [] }]),
   selectedProjectId: 'project-a',
   onProjectChange() {},
   onRequestProfileChange() {},
@@ -86,6 +87,20 @@ test('displays confirmed Developer services and the unavailable integrations', (
   assert.match(html, /type="checkbox"[^>]*checked=""[^>]*>Pobieranie publicznych zależności/)
   assert.match(html, /type="checkbox"[^>]*disabled=""[^>]*>Prywatna poczta testowa \(niedostępna\)/)
   assert.match(html, /Niedostępne: uwierzytelniony odczyt GitHub, zapis GitHub i zewnętrzne API/)
+})
+
+test('a broken Developer workspace keeps the confirmed profile and Read-only option visible', () => {
+  const html = render(ProjectAccess, { ...projectAccess, projects: ready([{
+    ...projectAccess.projects.value[0], access: ready('developer'), developerAvailable: false,
+    services: ['browser'],
+  }]) })
+  const radios = [...html.matchAll(/<input type="radio"[^>]*>/g)].map(([input]) => input)
+  assert.doesNotMatch(radios[1], /disabled/)
+  assert.match(radios[2], /disabled=""/)
+  assert.match(radios[2], /checked=""/)
+  assert.match(html, /Potwierdzony profil.*?>Deweloper</)
+  assert.match(html, /Sprawdź publikację DevStack Tools/)
+  assert.match(html, /Zarządzana przeglądarka \(przyznana, obecnie niedostępna\)/)
 })
 
 test('gates stop by session state and host-provided stop capability', () => {

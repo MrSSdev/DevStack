@@ -297,6 +297,23 @@ class PanelServices(unittest.TestCase):
         self.start.assert_called_once_with(self.journal, self.project, self.generation, ai.AGENT,
                                            profile='developer', services=['dependencies', 'browser'])
 
+    def test_missing_tools_is_optional_but_a_broken_publication_blocks_developer(self):
+        with patch.object(ai, 'tools_release', return_value=nullcontext((None, None))), \
+                patch.object(ai, 'private_mail_files', return_value=('mailpit', 'VERSION')):
+            self.assertEqual(ai.installed_developer_services(), ['dependencies', 'private_mail'])
+        sid = 'c' * 32
+        self.journal.hot[sid] = {'state': 'authorized', 'request': {
+            'session_id': sid, 'project_id': self.project, 'agent_id': ai.AGENT,
+        }}
+        with patch.object(ai, 'tools_release', side_effect=FileNotFoundError):
+            self.assertIsNone(ai.installed_developer_services())
+            with self.assertRaisesRegex(ValueError, 'Developer workspace is unavailable'):
+                self.adapter.profile({**self.request, 'previous': sid, 'services': ['dependencies']})
+            self.start.assert_not_called()
+            self.adapter.profile({**self.request, 'previous': sid, 'profile': 'read-only'})
+            self.start.assert_called_once_with(self.journal, self.project, self.generation, ai.AGENT,
+                                               profile='read-only', services=None)
+
 
 if __name__ == '__main__':
     unittest.main()

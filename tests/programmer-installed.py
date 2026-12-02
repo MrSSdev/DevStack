@@ -298,6 +298,19 @@ const fs = require('node:fs');
                 browser_errors.append(f'{action}: {marker}')
                 print('Browser lifecycle precondition:', browser_errors[-1], flush=True)
             if action == 'stop':
+                units = [support['executor_unit'](active['session_id'])]
+                if browser:
+                    units.append(browser[0])
+                for unit in units:
+                    group = Path('/sys/fs/cgroup/system.slice', unit)
+                    sample = {}
+                    for name in ('memory.current', 'memory.peak', 'memory.max',
+                                 'pids.current', 'pids.max', 'cpu.stat', 'cpu.max'):
+                        try:
+                            sample[name] = (group / name).read_text().strip()
+                        except OSError:
+                            continue
+                    print('Programmer resource sample', unit, json.dumps(sample), flush=True)
                 assert grant_cli('stop', active['session_id'])['reason'] == 'stopped'
             else:
                 assert grant_cli('grant', 'none', project_id, agent)['state'] == 'revoked'

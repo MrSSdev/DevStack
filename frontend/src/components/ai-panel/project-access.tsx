@@ -37,6 +37,7 @@ export type AiProject = {
   access: PanelRead<AccessProfile>
   sessionId?: string | null
   services?: DeveloperService[]
+  developerAvailable: boolean
   availableServices: DeveloperService[]
   profileChange?: ProfileChange
 }
@@ -52,9 +53,10 @@ export type ProjectAccessProps = {
   onRequestProfileChange?: (request: ProfileChangeRequest) => void
 }
 
-function ProfileOptions({ confirmed, services, availableServices, pending, onRequest }: {
+function ProfileOptions({ confirmed, services, developerAvailable, availableServices, pending, onRequest }: {
   confirmed: AccessProfile
   services?: DeveloperService[]
+  developerAvailable: boolean
   availableServices: DeveloperService[]
   pending: boolean
   onRequest?: (profile: AccessProfile, services?: DeveloperService[]) => void
@@ -80,6 +82,7 @@ function ProfileOptions({ confirmed, services, availableServices, pending, onReq
         const { name, description } = profiles[profile]
         return <label key={profile} className="flex gap-2 rounded-md border px-2.5 py-2 has-checked:bg-secondary/30">
           <input type="radio" name={group} value={profile} checked={draft === profile}
+            disabled={profile === 'developer' && !developerAvailable}
             aria-labelledby={id} aria-describedby={id + '-description'}
             className="mt-0.5 size-4 shrink-0 accent-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
             onChange={() => setDraft(profile)} />
@@ -90,7 +93,10 @@ function ProfileOptions({ confirmed, services, availableServices, pending, onReq
         </label>
       })}
     </fieldset>
-    {draft === 'developer' && <fieldset disabled={pending} className="space-y-1.5 text-sm">
+    {!developerAvailable && <p role="status" className="text-sm text-muted-foreground">
+      Uruchamianie sesji Deweloper jest niedostępne. Sprawdź publikację DevStack Tools.
+    </p>}
+    {draft === 'developer' && <fieldset disabled={pending || !developerAvailable} className="space-y-1.5 text-sm">
       <legend className="mb-1 font-medium">Dodatkowe uprawnienia</legend>
       {serviceIds.map(service => {
         const available = availableServices.includes(service)
@@ -105,7 +111,8 @@ function ProfileOptions({ confirmed, services, availableServices, pending, onReq
         <p className="text-xs text-muted-foreground">Nowy przydział obejmie tylko dostępne usługi.</p>}
       <p className="text-xs text-muted-foreground">Niedostępne: uwierzytelniony odczyt GitHub, zapis GitHub i zewnętrzne API.</p>
     </fieldset>}
-    <Button type="button" variant="outline" size="sm" disabled={pending || (draft === confirmed && !serviceChanged)}
+    <Button type="button" variant="outline" size="sm"
+      disabled={pending || (draft === 'developer' && !developerAvailable) || (draft === confirmed && !serviceChanged)}
       onClick={() => onRequest(draft, draft === 'developer' ? selectedServices : undefined)}>Zleć zmianę profilu</Button>
   </div>
 }
@@ -149,7 +156,8 @@ export function ProjectAccess({ agents, selectedAgentId, onAgentChange, projects
                   <span>Potwierdzony profil</span><Badge>{profiles[project.access.value].name}</Badge>
                 </div>
                 <ProfileOptions key={JSON.stringify([agent.id, project.id, project.access.value, project.sessionId, project.services])}
-                  confirmed={project.access.value} services={project.services} availableServices={project.availableServices}
+                  confirmed={project.access.value} services={project.services} developerAvailable={project.developerAvailable}
+                  availableServices={project.availableServices}
                   pending={change?.state === 'pending'}
                   onRequest={onRequestProfileChange && ((profile, services) => onRequestProfileChange({ projectId: project.id,
                     agentId: agent.id, previousSessionId: project.sessionId ?? null, profile, services }))} />

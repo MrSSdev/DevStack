@@ -66,6 +66,16 @@ async function exercise(browser, mobile) {
       await page.getByRole('status').filter({ hasText: 'Potwierdzony profil' }).getByText(label, { exact: true }).waitFor();
       return (await res.json()).result;
     }
+    if (mode === 'unavailable-workspace') {
+      await page.getByText(/Sprawdź publikację DevStack Tools/).waitFor();
+      const developer = page.getByRole('radio', { name: 'Deweloper', exact: true });
+      assert.ok(await developer.isChecked() && await developer.isDisabled());
+      assert.ok(await page.getByRole('button', { name: 'Zleć zmianę profilu' }).isDisabled());
+      await page.getByRole('radio', { name: 'Tylko odczyt', exact: true }).check();
+      assert.ok(await page.getByRole('button', { name: 'Zleć zmianę profilu' }).isEnabled());
+      console.log('PASS E2.5 broken Tools publication disables Developer selection and keeps Read-only available');
+      return;
+    }
     if (mode === 'unavailable-browser') {
       const granted = page.getByRole('checkbox', { name: /Zarządzana przeglądarka.*przyznana, obecnie niedostępna/ });
       await granted.waitFor();

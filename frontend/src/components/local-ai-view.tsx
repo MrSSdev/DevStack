@@ -11,7 +11,8 @@ type Receipt = { session_id: string; project_id: string; agent_id: string; profi
 type Snapshot = {
   agent?: string; agents: ManagedAgent[]; admin: boolean
   availability: { state: 'ready' | 'offline' | 'loading' | 'unknown'; models: string[] }
-  projects: { id: string; name: string; eligible: boolean; available_services: DeveloperService[] }[]
+  projects: { id: string; name: string; eligible: boolean; developer_available: boolean;
+    available_services: DeveloperService[] }[]
   sessions: Receipt[]; last_response?: Record<string, string>
 }
 type Reply = { state: 'idle' | 'streaming' | 'executing' | 'complete' | 'cancelled' | 'failed'
@@ -98,7 +99,8 @@ export function LocalAiView({ csrf }: { csrf: string }) {
   const projects: PanelList<AiProject> = snapshot ? { state: 'ready', value: snapshot.projects.map(p => {
     const row = assigned(p.id)
     const transition = row && ['reserved', 'stopping', 'recovery_required'].includes(row.state)
-    return { ...p, sessionId: row?.session_id ?? null, services: row?.services, availableServices: p.available_services,
+    return { ...p, sessionId: row?.session_id ?? null, services: row?.services,
+      developerAvailable: p.developer_available, availableServices: p.available_services,
       access: transition ? { state: 'unknown' } :
       !p.eligible && !row ? { state: 'error', message: 'Projekt wymaga gotowego, izolowanego środowiska Laravel.' } :
         { state: 'ready', value: row?.profile ?? 'none' },
