@@ -23,7 +23,7 @@ const responseLabel: Record<Reply['state'], string> = {
 const terminal = (receipt: Receipt) => receipt.state === 'finished' || receipt.state === 'failed'
 
 function useRead<T>(url: string | null, revision: number) {
-  const [received, setReceived] = useState<{ url: string; value?: T; error?: string }>()
+  const [received, setReceived] = useState<{ url: string; revision: number; value?: T; error?: string }>()
   useEffect(() => {
     if (!url) return
     const controller = new AbortController()
@@ -31,9 +31,9 @@ function useRead<T>(url: string | null, revision: number) {
     async function read() {
       try {
         const value = await request<T>('GET', url!, undefined, undefined, controller.signal)
-        if (!controller.signal.aborted) setReceived({ url: url!, value })
+        if (!controller.signal.aborted) setReceived({ url: url!, revision, value })
       } catch {
-        if (!controller.signal.aborted) setReceived({ url: url!, error: 'Nie udało się potwierdzić stanu w DevStack.' })
+        if (!controller.signal.aborted) setReceived({ url: url!, revision, error: 'Nie udało się potwierdzić stanu w DevStack.' })
       } finally {
         if (!controller.signal.aborted) timer = setTimeout(read, document.hidden ? 10000 : 1500)
       }
@@ -64,7 +64,9 @@ export function LocalAiView({ csrf }: { csrf: string }) {
   const model = models.includes(modelChoice) ? modelChoice : models[0]
   const unavailable = state?.error ? { state: 'error' as const, message: state.error } : { state: 'loading' as const }
   const draftScope = snapshot && (snapshot.admin ? JSON.stringify([selected, active?.session_id]) : null)
-  const chatTarget = enabled && selected && model && active?.state === 'authorized' && reply &&
+  // Keep the visible draft while refreshing. Sending requires both reads from the current revision.
+  const readsConfirmed = state?.revision === revision && response?.revision === revision
+  const chatTarget = enabled && readsConfirmed && selected && model && active?.state === 'authorized' && reply &&
     reply.state !== 'streaming' && reply.state !== 'executing'
     ? { project: selected, session: active.session_id, model }
     : undefined
@@ -73,12 +75,14 @@ export function LocalAiView({ csrf }: { csrf: string }) {
   async function operate(op: string, body: Record<string, unknown>, target: Mutation) {
     draft.invalidateSubmission()
     setMutation(target)
+    let failure: string | undefined
     const result = await runOperation('/api/ai/' + op, csrf, body, {
       title: 'Operacja AI',
-      onError: error => setMutation({ ...target, error: error instanceof Error ? error.message : 'Odmowa operacji.' }),
+      onError: error => { failure = error instanceof Error ? error.message : 'Odmowa operacji.' },
     })
-    if (result !== undefined) setMutation(undefined)
     setRevision(value => value + 1)
+    if (result !== undefined) setMutation(undefined)
+    else if (failure !== undefined) setMutation({ ...target, error: failure })
   }
 
   const providers: PanelList<AiProvider> = availability ? { state: 'ready', value: [{
