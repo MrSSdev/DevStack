@@ -26,6 +26,8 @@ from project_http_smoke import exercise_http
 from project_lifecycle import RUNTIME_SECURITY_PROPERTIES
 from project_runtime_identity import IdentityError, provision_fixture, verify_binding
 
+FIXTURE_STOP_TIMEOUT = 5
+
 PHP = r'''<?php
 header('Content-Type: application/json');
 $root = dirname(__DIR__);
@@ -200,7 +202,7 @@ def start(unit, user, plan):
         *RUNTIME_SECURITY_PROPERTIES,
         '--property=KillMode=control-group',
         '--property=UMask=0007',
-        '--property=TimeoutStopSec=5s',
+        f'--property=TimeoutStopSec={FIXTURE_STOP_TIMEOUT}s',
         '--property=RuntimeMaxSec=180s',
         *plan.launch_argv())
     deadline = time.monotonic() + 15
@@ -235,6 +237,30 @@ def assert_socket_closed(path):
         except (FileNotFoundError, ConnectionRefusedError):
             return
         raise AssertionError('Stopped runtime still accepts connections')
+
+
+def stop_standalone_fpm(unit, socket_path):
+    events = Path('/sys/fs/cgroup/system.slice') / (unit + '.service') / 'cgroup.events'
+    if 'populated 1' not in events.read_text().splitlines():
+        raise RuntimeError('Cannot confirm live standalone FPM fixture: ' + unit)
+
+    started = time.monotonic()
+    stop(unit)
+    # A collected unit can be reported stopped while its FPM descendants
+    # finish exiting. Verify process teardown before the socket assertion.
+    while True:
+        try:
+            if 'populated 0' in events.read_text().splitlines():
+                break
+        except FileNotFoundError:
+            break
+        remaining = started + FIXTURE_STOP_TIMEOUT - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError('Stopped standalone FPM fixture cgroup is still populated: ' + unit)
+        time.sleep(min(0.05, remaining))
+
+    assert_socket_closed(socket_path)
+    print(f'PASS: Standalone FPM cgroup drained and socket closed ({time.monotonic() - started:.3f}s)', flush=True)
 
 
 def request(plan):
@@ -498,8 +524,7 @@ else:
             # Hand off the same fixture data to the real pair lifecycle. Never
             # run a legacy/direct FPM instance alongside the new pair.
             for index, unit in enumerate(units):
-                stop(unit)
-                assert_socket_closed(plans[index].sockets / 'php.sock')
+                stop_standalone_fpm(unit, plans[index].sockets / 'php.sock')
         exercise_http(base, token, plans, users, developer, identities, attempted,
                       as_user, stop, verify, host_net, pairs)
     except BaseException:
