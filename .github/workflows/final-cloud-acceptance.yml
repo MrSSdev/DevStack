@@ -2,19 +2,25 @@ name: Final installed Core acceptance
 
 on:
   pull_request:
-    branches: [main-dot]
+    branches: [main, main-dot]
     paths:
       - '.github/workflows/final-cloud-acceptance.yml'
       - 'tests/final-cloud-*'
-  # The last integrated change can be in any component, including #83.
+      - 'tests/verify-ci-revision.sh'
+      - 'scripts/install.sh'
+      - 'scripts/update.sh'
+      - 'scripts/apply-update.sh'
+      - 'scripts/core-release.py'
+  # Every integrated SHA requires both installed scenarios.
   push:
-    branches: [main-dot]
+    branches: [main, main-dot]
 
 permissions:
   contents: read
 
 jobs:
   installed:
+    if: github.repository == 'MrSSdev/DevStack'
     name: Ubuntu 26.04 installed Core / ${{ matrix.scenario }}
     runs-on: ubuntu-26.04
     timeout-minutes: 40
@@ -25,8 +31,12 @@ jobs:
     env:
       CORE_TARGET: ${{ github.sha }}
       CORE_PREVIOUS: a4c7cc737746ea81fdc21e03b7de56d0f471bfd3
-      EVENT_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-      EVENT_TOPIC: ${{ github.event.pull_request.head.sha || github.event.after }}
+      EVENT_REF: ${{ github.event.pull_request.base.ref && format('refs/heads/{0}', github.event.pull_request.base.ref) || github.event.ref }}
+      EVENT_DELETED: ${{ github.event.deleted }}
+      EVENT_BEFORE: ${{ github.event.before }}
+      EVENT_AFTER: ${{ github.event.after }}
+      EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+      EVENT_TOPIC: ${{ github.event.pull_request.head.sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -35,24 +45,13 @@ jobs:
           persist-credentials: false
       - name: Verify the immutable event checkout
         shell: bash
+        env:
+          REVISION_MODE: ${{ github.event_name == 'pull_request' && 'candidate' || 'integrated' }}
         run: |
-          test "$(git rev-parse HEAD)" = "$CORE_TARGET"
-          test "$CORE_TARGET" = "$GITHUB_SHA"
-          case "$GITHUB_EVENT_NAME" in
-            pull_request)
-              test "$GITHUB_BASE_REF" = main-dot
-              test "$(git show -s --format=%P HEAD)" = "$EVENT_BASE $EVENT_TOPIC"
-              ;;
-            push)
-              test "$GITHUB_REF" = refs/heads/main-dot
-              test "$CORE_TARGET" = "$EVENT_TOPIC"
-              ;;
-            *) exit 1 ;;
-          esac
           git merge-base --is-ancestor "$CORE_PREVIOUS" "$CORE_TARGET"
           mkdir "$RUNNER_TEMP/core-evidence"
-          echo "event=$GITHUB_EVENT_NAME ref=$GITHUB_REF base=$EVENT_BASE topic=$EVENT_TOPIC candidate=$CORE_TARGET previous=$CORE_PREVIOUS" |
-            tee "$RUNNER_TEMP/core-evidence/revisions.txt"
+          bash tests/verify-ci-revision.sh "$REVISION_MODE" | tee "$RUNNER_TEMP/core-evidence/revisions.txt"
+          printf 'previous=%s\n' "$CORE_PREVIOUS" | tee -a "$RUNNER_TEMP/core-evidence/revisions.txt"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24'

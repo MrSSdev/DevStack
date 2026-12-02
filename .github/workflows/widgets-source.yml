@@ -4,10 +4,15 @@ on:
   push:
     branches: [test/windows-local-notifications, test/windows-component-layout]
   pull_request:
-    branches: ['**', '!main-dot']
+    branches: ['**', '!main', '!main-dot']
     paths: ['windows/widgets/**', '.github/workflows/widgets-source.yml']
   workflow_dispatch:
   workflow_call:
+    inputs:
+      verification_only:
+        description: Verify without uploading distribution artifacts
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -26,7 +31,7 @@ jobs:
           git rev-parse HEAD > source-commit.txt
           git archive --format=zip --output=devstack-source.zip HEAD
       - name: Verify candidate source archive and commit metadata
-        if: github.ref == 'refs/heads/main-dot' || github.base_ref == 'main-dot'
+        if: inputs.verification_only || github.ref == 'refs/heads/main-dot'
         env:
           ARCHIVE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
@@ -53,7 +58,7 @@ jobs:
           print(f'Verified source ZIP and metadata for {commit} ({len(files)} tracked files)')
           PY
       - uses: actions/upload-artifact@v4
-        if: github.ref != 'refs/heads/main-dot' && github.base_ref != 'main-dot'
+        if: '!inputs.verification_only && github.ref != ''refs/heads/main-dot'''
         with:
           name: DevStack-Widget-Source
           path: |

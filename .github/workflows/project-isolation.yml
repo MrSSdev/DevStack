@@ -8,9 +8,6 @@ on:
       - '.github/workflows/project-isolation.yml'
   push:
     branches: [main, main-dot]
-    paths:
-      - 'tests/project-sandbox-probe.sh'
-      - '.github/workflows/project-isolation.yml'
   workflow_dispatch:
 
 permissions:
