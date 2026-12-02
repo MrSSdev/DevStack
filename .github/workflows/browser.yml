@@ -31,7 +31,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: browser-${{ github.ref }}
+  group: browser-${{ github.ref }}-${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/main-dot') && github.sha || 'latest' }}
   cancel-in-progress: true
 
 jobs:

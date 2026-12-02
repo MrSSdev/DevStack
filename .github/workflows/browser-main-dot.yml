@@ -1,9 +1,11 @@
-name: DevStack browser and real mailbox (main-dot)
+name: DevStack browser and real mailbox (branch verification)
 
 on:
   push:
+    branches: [main, main-dot]
+  pull_request:
     branches: [main-dot]
-    paths: &candidate_paths
+    paths:
       - 'frontend/**'
       - 'backend/**'
       - 'daemon/**'
@@ -23,9 +25,6 @@ on:
       - 'tests/windows-notification-systemd-smoke.py'
       - '.github/workflows/browser.yml'
       - '.github/workflows/browser-main-dot.yml'
-  pull_request:
-    branches: [main-dot]
-    paths: *candidate_paths
 
 permissions:
   contents: read

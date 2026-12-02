@@ -1,9 +1,11 @@
-name: Windows component layout (main-dot)
+name: Windows component layout (branch verification)
 
 on:
   push:
-    branches: [main-dot]
-    paths: &candidate_paths
+    branches: [main, main-dot]
+  pull_request:
+    branches: [main, main-dot]
+    paths:
       - 'windows/windows-layout.ps1'
       - 'windows/initialize-windows-layout.ps1'
       - 'windows/test-windows-layout.ps1'
@@ -24,9 +26,6 @@ on:
       - 'windows/setup-windows.ps1'
       - '.github/workflows/windows-component-layout.yml'
       - '.github/workflows/windows-component-layout-main-dot.yml'
-  pull_request:
-    branches: [main-dot]
-    paths: *candidate_paths
 
 permissions:
   contents: read

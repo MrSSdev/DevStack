@@ -3,13 +3,12 @@ name: Windows component layout
 on:
   push:
     branches:
-      - main
       - test/windows-component-layout
     paths-ignore:
       - 'extensions/devstack-tools/**'
       - '.github/workflows/devstack-tools.yml'
   pull_request:
-    branches: ['**', '!main-dot']
+    branches: ['**', '!main', '!main-dot']
     paths:
       - 'windows/windows-layout.ps1'
       - 'windows/initialize-windows-layout.ps1'
