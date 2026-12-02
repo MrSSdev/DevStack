@@ -212,15 +212,28 @@ def start(unit, user, plan):
         time.sleep(0.1)
     raise RuntimeError('FPM socket did not become ready: ' + unit)
 
-    
-def stop(unit):
+
+def stop_time_left(deadline, phase):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise AssertionError('Standalone FPM stop deadline expired while ' + phase)
+    return remaining
+
+
+def stop(unit, *, deadline=None):
+    phase = 'stopping unit ' + unit
+    timeout = 30 if deadline is None else min(30, stop_time_left(deadline, phase))
     result = subprocess.run(['systemctl', 'stop', unit], check=False,
-                            capture_output=True, text=True, timeout=30)
+                            capture_output=True, text=True, timeout=timeout)
+    phase = 'confirming unit state for ' + unit
+    timeout = 10 if deadline is None else min(10, stop_time_left(deadline, phase))
     state = subprocess.run(['systemctl', 'show', '-p', 'LoadState',
                             '-p', 'ActiveState', unit], check=False,
-                           capture_output=True, text=True, timeout=10)
+                           capture_output=True, text=True, timeout=timeout)
     values = dict(line.split('=', 1) for line in state.stdout.splitlines()
                   if '=' in line)
+    if deadline is not None:
+        stop_time_left(deadline, phase)
     # A --collect transient unit may already have disappeared.
     if values.get('LoadState') == 'not-found':
         return
@@ -231,46 +244,51 @@ def stop(unit):
 def assert_socket_closed(path, deadline):
     # This standalone fixture has no socket activation. A stale pathname is
     # fine, and a listener that outlives cgroup collection must still close.
+    phase = 'confirming socket closure at ' + str(path)
     was_listening = False
     while True:
         with socket.socket(socket.AF_UNIX) as client:
-            client.settimeout(1)
+            client.settimeout(min(1, stop_time_left(deadline, phase)))
             try:
                 client.connect(str(path))
             except (FileNotFoundError, ConnectionRefusedError):
-                if was_listening:
-                    print('Standalone FPM socket closed after cgroup drain', flush=True)
-                return
+                closed = True
+            else:
+                closed = False
+        remaining = stop_time_left(deadline, phase)
+        if closed:
+            if was_listening:
+                print('Standalone FPM socket closed after cgroup drain', flush=True)
+            return
         was_listening = True
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise AssertionError('Stopped runtime still accepts connections: ' + str(path))
         time.sleep(min(0.05, remaining))
 
 
 def stop_standalone_fpm(unit, socket_path):
+    started = time.monotonic()
+    deadline = started + FIXTURE_STOP_TIMEOUT
     events = Path('/sys/fs/cgroup/system.slice') / (unit + '.service') / 'cgroup.events'
     if 'populated 1' not in events.read_text().splitlines():
         raise RuntimeError('Cannot confirm live standalone FPM fixture: ' + unit)
 
-    started = time.monotonic()
-    deadline = started + FIXTURE_STOP_TIMEOUT
-    stop(unit)
+    stop(unit, deadline=deadline)
     # A collected unit can be reported stopped while its FPM descendants
     # finish exiting. Verify process teardown before the socket assertion.
+    phase = 'waiting for cgroup drain of ' + unit
     while True:
+        stop_time_left(deadline, phase)
         try:
-            if 'populated 0' in events.read_text().splitlines():
-                break
+            drained = 'populated 0' in events.read_text().splitlines()
         except FileNotFoundError:
+            drained = True
+        remaining = stop_time_left(deadline, phase)
+        if drained:
             break
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise AssertionError('Stopped standalone FPM fixture cgroup is still populated: ' + unit)
         time.sleep(min(0.05, remaining))
 
     assert_socket_closed(socket_path, deadline)
-    print(f'PASS: Standalone FPM cgroup drained and socket closed ({time.monotonic() - started:.3f}s)', flush=True)
+    elapsed = FIXTURE_STOP_TIMEOUT - stop_time_left(deadline, 'finishing stop of ' + unit)
+    print(f'PASS: Standalone FPM cgroup drained and socket closed ({elapsed:.3f}s)', flush=True)
 
 
 def request(plan):
