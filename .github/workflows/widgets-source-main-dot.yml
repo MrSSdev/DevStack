@@ -1,15 +1,14 @@
-name: Windows widget source verification (main-dot)
+name: Windows widget source verification (branch verification)
 
 on:
   push:
-    branches: [main-dot]
-    paths: &candidate_paths
+    branches: [main, main-dot]
+  pull_request:
+    branches: [main, main-dot]
+    paths:
       - 'windows/widgets/**'
       - '.github/workflows/widgets-source.yml'
       - '.github/workflows/widgets-source-main-dot.yml'
-  pull_request:
-    branches: [main-dot]
-    paths: *candidate_paths
 
 permissions:
   contents: read
@@ -17,3 +16,5 @@ permissions:
 jobs:
   candidate:
     uses: ./.github/workflows/widgets-source.yml
+    with:
+      verification_only: true

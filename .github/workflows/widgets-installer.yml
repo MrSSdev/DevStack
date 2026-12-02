@@ -2,7 +2,7 @@ name: Widget telemetry installer
 
 on:
   push:
-    branches: [main, main-dot, feature/windows-widgets, test/windows-local-notifications, test/windows-component-layout]
+    branches: [feature/windows-widgets, test/windows-local-notifications, test/windows-component-layout]
     paths:
       - 'windows/widgets/scripts/Install-WslTelemetry.ps1'
       - 'windows/widgets/scripts/Widget-Layout.ps1'
@@ -19,12 +19,13 @@ on:
       - 'windows/widgets/telemetry/**'
       - '.github/workflows/widgets-installer.yml'
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: widget-installer-${{ github.ref }}
+  group: widget-installer-${{ github.ref }}-${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/main-dot') && github.sha || 'latest' }}
   cancel-in-progress: true
 
 jobs:

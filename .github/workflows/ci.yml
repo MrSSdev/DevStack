@@ -3,9 +3,6 @@ name: DevStack CI
 on:
   push:
     branches: [main, main-dot, test/windows-local-notifications, test/windows-component-layout]
-    paths-ignore:
-      - 'extensions/devstack-tools/**'
-      - '.github/workflows/devstack-tools.yml'
   pull_request:
     branches: [main, main-dot]
     paths-ignore:
@@ -17,7 +14,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/main-dot') && github.sha || 'latest' }}
   cancel-in-progress: true
 
 jobs:
@@ -26,6 +23,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install PHP 8.5
         uses: shivammathur/setup-php@v2
         with:
@@ -88,6 +87,8 @@ jobs:
         working-directory: frontend
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -108,6 +109,7 @@ jobs:
           test -n "$(find backend/public/assets -type f -name '*.js' -print -quit)"
           test -n "$(find backend/public/assets -type f -name '*.css' -print -quit)"
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'push' || (github.ref != 'refs/heads/main' && github.ref != 'refs/heads/main-dot')
         with:
           name: devstack-frontend-build
           path: |
@@ -121,6 +123,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - shell: pwsh
         run: |
           $tokens = $null

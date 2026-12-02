@@ -1,9 +1,11 @@
-name: Windows Widgets and first-install validation (main-dot)
+name: Windows Widgets and first-install validation (branch verification)
 
 on:
   push:
-    branches: [main-dot]
-    paths: &candidate_paths
+    branches: [main, main-dot]
+  pull_request:
+    branches: [main, main-dot]
+    paths:
       - 'frontend/**'
       - 'windows/widgets/**'
       - 'windows/windows-layout.ps1'
@@ -29,9 +31,6 @@ on:
       - 'docs/WINDOWS-COMPONENT-LAYOUT.md'
       - '.github/workflows/first-installation.yml'
       - '.github/workflows/widgets-main-dot.yml'
-  pull_request:
-    branches: [main-dot]
-    paths: *candidate_paths
 
 permissions:
   contents: read
@@ -41,3 +40,6 @@ jobs:
     uses: ./.github/workflows/widgets.yml
     with:
       validate_first_install: true
+  telemetry-installer:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/widgets-installer.yml
