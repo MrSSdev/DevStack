@@ -8,6 +8,7 @@ set -Eeuo pipefail
 umask 077
 
 baseline_id=''
+expected_sha=''
 if [[ "$EUID" -ne 0 ]]; then
   echo 'Use sudo through scripts/update.sh or the installed rollback entry point.' >&2
   exit 2
@@ -20,7 +21,9 @@ if [[ "$#" -eq 2 && "$1" == --rollback-baseline ]]; then
   fi
   baseline_id="$2"
   baseline_tool=/opt/devstack/scripts/devstack-baseline.py
-elif [[ "$#" -eq 0 && -v SUDO_USER && "$SUDO_USER" != root ]]; then
+elif [[ ( "$#" -eq 0 || ( "$#" -eq 2 && "$1" == --expected-sha && "$2" =~ ^[0-9a-f]{40}$ ) ) &&
+        -v SUDO_USER && "$SUDO_USER" != root ]]; then
+  expected_sha="${2:-}"
   dev_user="$SUDO_USER"
   if [[ ! "$dev_user" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
     echo 'Unexpected Ubuntu developer username.' >&2
@@ -233,7 +236,9 @@ else
   cp -a "$backup_dir/installed/." "$stage_dir/"
   # Retire only the old installed Web Push code; previous-code backup is kept.
   rm -f -- "$stage_dir/push-helper.php" "$stage_dir/scripts/notification-push.py"
-  /usr/bin/python3 -I -S "$src/scripts/core-release.py" stage "$stage_dir"
+  stage_args=(stage "$stage_dir")
+  if [[ -n "$expected_sha" ]]; then stage_args+=("$expected_sha"); fi
+  /usr/bin/python3 -I -S "$src/scripts/core-release.py" "${stage_args[@]}"
   chown -R root:root "$stage_dir"
   find "$stage_dir" -type d -exec chmod 0755 {} +
   find "$stage_dir" -type f -exec chmod 0644 {} +
