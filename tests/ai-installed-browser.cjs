@@ -94,7 +94,23 @@ async function exercise(browser, mobile) {
     assert.ok(await page.getByRole('button', { name: 'Zleć zmianę profilu' }).isDisabled());
     async function startResponse() {
       await page.getByLabel('Polecenie').fill('Show stream progress for my assigned project.');
-      await page.getByRole('button', { name: 'Wyślij do modelu' }).click();
+      const send = page.getByRole('button', { name: 'Wyślij do modelu' });
+      await send.and(page.locator(':enabled')).waitFor();
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await send.click({ timeout: 5000 });
+          break;
+        } catch (error) {
+          // On a narrow viewport, a real notification can cover Send.
+          const message = String(error);
+          if (attempt === 2 || !message.includes('toast-host') || !message.includes('intercepts pointer events')) throw error;
+          const close = page.locator('[data-slot="toast"]:not([data-ending-style])')
+            .getByRole('button', { name: 'Zamknij powiadomienie', exact: true });
+          for (let remaining = await close.count(); remaining > 0 && await close.count(); remaining--) {
+            await close.first().click();
+          }
+        }
+      }
       await page.getByText('Hello', { exact: true }).waitFor();
       await page.getByRole('status').filter({ hasText: 'Odbieranie odpowiedzi' }).waitFor();
     }
