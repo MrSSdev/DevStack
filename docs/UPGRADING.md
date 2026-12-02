@@ -59,8 +59,31 @@ Ubuntu developer:
         *) echo 'Review the origin URL before upgrading.' >&2; exit 1 ;;
     esac
     test "$(git rev-parse --symbolic-full-name '@{upstream}')" = refs/remotes/origin/main
-    git fetch --no-tags origin refs/heads/main
-    test "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" = "$expected"
+    fetched="$(
+        set -e
+        git_dir="$(git rev-parse --absolute-git-dir)"
+        pin_dir="$(mktemp -d "$git_dir/devstack-pin.XXXXXXXXXX")"
+        pin_ref="refs/worktree/devstack-pin/${pin_dir##*/}"
+        pin_owned=0
+        pin_sha=''
+        cleanup_pin() {
+            local status=$? ref_sha
+            if [[ "$pin_owned" -eq 1 ]] && ref_sha="$(git rev-parse --verify -q "$pin_ref")"; then
+                git update-ref --no-deref -d "$pin_ref" "${pin_sha:-$ref_sha}" || status=1
+            fi
+            rmdir -- "$pin_dir" || status=1
+            exit "$status"
+        }
+        trap cleanup_pin EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        git update-ref --no-deref "$pin_ref" "$(git rev-parse --verify HEAD)" ''
+        pin_owned=1
+        git fetch --no-tags --no-write-fetch-head --refmap= origin "+refs/heads/main:$pin_ref" >&2
+        pin_sha="$(git rev-parse --verify "$pin_ref^{commit}")"
+        printf '%s\n' "$pin_sha"
+    )"
+    test "$fetched" = "$expected"
     git merge --ff-only "$expected"
     test "$(git rev-parse --verify HEAD)" = "$expected"
     bash scripts/update.sh --expected-sha "$expected"
@@ -68,7 +91,9 @@ Ubuntu developer:
 ```
 
 Use this sequence once the reviewed commit containing the flag is available at
-the approved upstream tip. Fetching and fast-forwarding only change source.
+the approved upstream tip. The fetch uses a private temporary ref so another
+fetch in the same checkout cannot replace the revision being verified.
+Fetching and fast-forwarding only change source.
 The last command runs the updater from that reviewed commit against the old
 installation. If the upstream advances before that command fetches again, the
 updater stops and the installed Core stays in service. After a failed Linux

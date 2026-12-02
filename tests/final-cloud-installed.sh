@@ -22,6 +22,7 @@ sudo chmod go-w /opt
 # The normal updater requires this checkout location and local branch name.
 # The VM's only upstream for it is a local repository pinned to this event.
 git branch final-acceptance-upstream "$CORE_TARGET"
+git branch final-acceptance-unrelated "$CORE_PREVIOUS"
 mkdir -p "$HOME/projects"
 git clone --no-local --single-branch --branch final-acceptance-upstream "$GITHUB_WORKSPACE" "$checkout"
 cd "$checkout"
@@ -71,17 +72,41 @@ fi
 grep -F 'Usage: bash scripts/update.sh [--windows-local-notifications]' "$RUNNER_TEMP/legacy-update.log"
 test "$(git rev-parse HEAD)" = "$CORE_PREVIOUS"
 test "$(git remote get-url origin)" = "$GITHUB_WORKSPACE"
-git fetch --no-tags origin refs/heads/final-acceptance-upstream
-test "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" = "$CORE_TARGET"
+legacy_ref=refs/worktree/devstack-pin/legacy-fixture
+git fetch --no-tags --no-write-fetch-head --refmap= origin "refs/heads/final-acceptance-upstream:$legacy_ref"
+test "$(git rev-parse --verify "$legacy_ref^{commit}")" = "$CORE_TARGET"
+git update-ref --no-deref -d "$legacy_ref" "$CORE_TARGET"
 git merge --ff-only "$CORE_TARGET"
 test "$(git rev-parse HEAD)" = "$CORE_TARGET"
 
-if bash scripts/update.sh --expected-sha "$CORE_PREVIOUS" > "$RUNNER_TEMP/update-mismatch.log" 2>&1; then
+sibling_ref=refs/worktree/devstack-pin/unrelated-fixture
+git update-ref "$sibling_ref" "$CORE_PREVIOUS" ''
+check_pin_cleanup() {
+  test "$(git for-each-ref --format='%(refname) %(objectname)' refs/worktree/devstack-pin/)" = "$sibling_ref $CORE_PREVIOUS"
+  test -z "$(find "$(git rev-parse --absolute-git-dir)" -maxdepth 1 -name 'devstack-pin.*' -print -quit)"
+}
+
+# Pause the updater's Git call after its fetch while another ordinary fetch
+# in this checkout records a different, benign commit in FETCH_HEAD.
+if (
+  git() {
+    command git "$@" || return
+    if [[ "$1" == fetch ]]; then
+      command git fetch --no-tags origin refs/heads/final-acceptance-unrelated >&2 &
+      wait "$!" || return
+      test "$(command git rev-parse --verify 'FETCH_HEAD^{commit}')" = "$CORE_PREVIOUS"
+    fi
+  }
+  export -f git
+  bash scripts/update.sh --expected-sha "$CORE_PREVIOUS"
+) > "$RUNNER_TEMP/update-mismatch.log" 2>&1; then
   echo 'The updater unexpectedly accepted the wrong SHA.' >&2
   exit 1
 fi
 grep -F "Expected Core SHA $CORE_PREVIOUS, but the fetched upstream is $CORE_TARGET; no deployment attempted." \
   "$RUNNER_TEMP/update-mismatch.log" | tee "$evidence/update-mismatch.txt"
+test "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" = "$CORE_PREVIOUS"
+check_pin_cleanup
 test "$(git rev-parse HEAD)" = "$CORE_TARGET"
 cd "$RUNNER_TEMP"
 "$py" "$fixture" backups 0
@@ -103,6 +128,7 @@ if bash scripts/update.sh --expected-sha "$CORE_TARGET" > "$RUNNER_TEMP/update-f
   exit 1
 fi
 tail -30 "$RUNNER_TEMP/update-failure.log"
+check_pin_cleanup
 test "$(git rev-parse HEAD)" = "$CORE_TARGET"
 for marker in 'Notification unit differs: devstack-notifications.service' 'restoring previous installed application'; do
   grep -F "$marker" "$RUNNER_TEMP/update-failure.log" | tee -a "$evidence/rollback-trigger.txt"
@@ -115,7 +141,7 @@ cd "$RUNNER_TEMP"
 "$py" "$fixture" installed restored "$CORE_PREVIOUS"
 "$py" "$fixture" state restored
 cmp "$evidence/state-before.json" "$evidence/state-restored.json"
-(cd "$checkout" && bash scripts/update.sh --expected-sha "$CORE_TARGET")
+(cd "$checkout" && bash scripts/update.sh --expected-sha "$CORE_TARGET" && check_pin_cleanup)
 "$py" "$fixture" backups 2
 "$py" "$fixture" installed upgraded "$CORE_TARGET"
 "$py" "$fixture" state upgraded

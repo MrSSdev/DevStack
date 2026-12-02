@@ -34,6 +34,34 @@ require_expected_sha() {
   fi
 }
 
+fetch_upstream_sha() (
+  set -e
+  git_dir="$(git rev-parse --absolute-git-dir)"
+  pin_dir="$(mktemp -d "$git_dir/devstack-pin.XXXXXXXXXX")"
+  pin_ref="refs/worktree/devstack-pin/${pin_dir##*/}"
+  pin_owned=0
+  pin_sha=''
+  cleanup_pin() {
+    local status=$? ref_sha
+    if [[ "$pin_owned" -eq 1 ]] && ref_sha="$(git rev-parse --verify -q "$pin_ref")"; then
+      git update-ref --no-deref -d "$pin_ref" "${pin_sha:-$ref_sha}" || status=1
+    fi
+    rmdir -- "$pin_dir" || status=1
+    exit "$status"
+  }
+  trap cleanup_pin EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  # Reserve a fresh, worktree-local ref. The explicit refmap keeps the fetch
+  # out of remote-tracking refs and --no-write-fetch-head leaves FETCH_HEAD alone.
+  git update-ref --no-deref "$pin_ref" "$(git rev-parse --verify HEAD)" ''
+  pin_owned=1
+  git fetch --no-tags --no-write-fetch-head --refmap= -- "$1" "+$2:$pin_ref" >&2
+  pin_sha="$(git rev-parse --verify "$pin_ref^{commit}")"
+  printf '%s\n' "$pin_sha"
+)
+
 if [[ "$EUID" -eq 0 ]]; then
   echo 'Run scripts/update.sh as your normal Ubuntu developer account (without sudo).' >&2
   exit 2
@@ -78,8 +106,7 @@ if [[ "$branch" == main ]]; then
       echo 'The main checkout has no configured upstream; no deployment attempted.' >&2
       exit 1
     fi
-    git fetch --no-tags -- "$upstream_remote" "$upstream_ref"
-    upstream_sha="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
+    upstream_sha="$(fetch_upstream_sha "$upstream_remote" "$upstream_ref")"
     require_expected_sha 'the fetched upstream' "$upstream_sha"
     git merge --ff-only "$upstream_sha"
   fi
