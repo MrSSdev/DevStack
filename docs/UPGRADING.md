@@ -27,6 +27,55 @@ sudo php-fpm8.5 -t
 
 Refresh https://devstack.test in the browser.
 
+### Upgrade to a reviewed Core commit
+
+Use `bash scripts/update.sh --expected-sha FULL_SHA` for a reviewed, full
+40-character commit SHA. On `main`, the updater fetches the configured
+upstream and requires its tip to equal that SHA before fast-forwarding. On
+the existing supported test branches, it checks the selected commit locally.
+A mismatch stops before the build, notification update or Linux deployment.
+The build must record the expected clean Git revision, and the Linux staging
+step checks that revision and the payload hashes before changing live Linux
+files or restarting services. `--windows-local-notifications` can accompany
+the SHA option when opting in. With no SHA supplied, the normal update command
+uses its usual fast-forward and deployment behavior.
+
+For an existing installation whose source checkout predates the flag, first
+verify and advance the source checkout while the installed Core remains in
+service. Use the full SHA independently confirmed by the owner for the tip of
+upstream `main` and the standard GitHub `origin` URL. Run this as the ordinary
+Ubuntu developer:
+
+```bash
+(
+    set -e
+    expected='PASTE_REVIEWED_FULL_SHA'
+    [[ "$expected" =~ ^[0-9a-f]{40}$ ]]
+    cd ~/projects/devstack-source
+    test "$(git branch --show-current)" = main
+    test -z "$(git status --porcelain)"
+    case "$(git remote get-url origin)" in
+        https://github.com/MrSSdev/DevStack.git|https://github.com/MrSSdev/DevStack|git@github.com:MrSSdev/DevStack.git|ssh://git@github.com/MrSSdev/DevStack.git) ;;
+        *) echo 'Review the origin URL before upgrading.' >&2; exit 1 ;;
+    esac
+    test "$(git rev-parse --symbolic-full-name '@{upstream}')" = refs/remotes/origin/main
+    git fetch --no-tags origin refs/heads/main
+    test "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" = "$expected"
+    git merge --ff-only "$expected"
+    test "$(git rev-parse --verify HEAD)" = "$expected"
+    bash scripts/update.sh --expected-sha "$expected"
+)
+```
+
+Use this sequence once the reviewed commit containing the flag is available at
+the approved upstream tip. Fetching and fast-forwarding only change source.
+The last command runs the updater from that reviewed commit against the old
+installation. If the upstream advances before that command fetches again, the
+updater stops and the installed Core stays in service. After a failed Linux
+deployment and automatic rollback, confirm the intended upstream SHA before
+retrying the pinned command. Keep the protected backup and verify the full
+deployed SHA in the dashboard footer after success.
+
 ### Core version and deployed revision
 
 `frontend/package.json` defines the Core semver. Update it and the matching `frontend/package-lock.json` entries together when intentionally cutting a release. Use a patch for compatible fixes, a minor for release-worthy features or a documented pre-1.0 compatibility change, and a major for a new stable compatibility contract. Ordinary deployments keep the semver and acquire the build's commit automatically.

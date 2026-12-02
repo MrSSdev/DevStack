@@ -62,6 +62,34 @@ test "$(git rev-parse HEAD)" = "$CORE_PREVIOUS"
 test "$(git rev-parse '@{upstream}')" = "$CORE_TARGET"
 test -z "$(git status --porcelain)"
 
+# The previous checkout has no SHA option. Verify the trusted fixture origin
+# and advance only the checkout before running the new updater against it.
+if bash scripts/update.sh --expected-sha "$CORE_TARGET" > "$RUNNER_TEMP/legacy-update.log" 2>&1; then
+  echo 'The legacy updater unexpectedly accepted the SHA option.' >&2
+  exit 1
+fi
+grep -F 'Usage: bash scripts/update.sh [--windows-local-notifications]' "$RUNNER_TEMP/legacy-update.log"
+test "$(git rev-parse HEAD)" = "$CORE_PREVIOUS"
+test "$(git remote get-url origin)" = "$GITHUB_WORKSPACE"
+git fetch --no-tags origin refs/heads/final-acceptance-upstream
+test "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" = "$CORE_TARGET"
+git merge --ff-only "$CORE_TARGET"
+test "$(git rev-parse HEAD)" = "$CORE_TARGET"
+
+if bash scripts/update.sh --expected-sha "$CORE_PREVIOUS" > "$RUNNER_TEMP/update-mismatch.log" 2>&1; then
+  echo 'The updater unexpectedly accepted the wrong SHA.' >&2
+  exit 1
+fi
+grep -F "Expected Core SHA $CORE_PREVIOUS, but the fetched upstream is $CORE_TARGET; no deployment attempted." \
+  "$RUNNER_TEMP/update-mismatch.log" | tee "$evidence/update-mismatch.txt"
+test "$(git rev-parse HEAD)" = "$CORE_TARGET"
+cd "$RUNNER_TEMP"
+"$py" "$fixture" backups 0
+"$py" "$fixture" installed mismatch "$CORE_PREVIOUS"
+"$py" "$fixture" state mismatch
+cmp "$evidence/state-before.json" "$evidence/state-mismatch.json"
+cd "$checkout"
+
 unit=/etc/systemd/system/devstack-notifications.service
 cp "$unit" "$RUNNER_TEMP/notification-unit"
 restore_unit() {
@@ -70,7 +98,7 @@ restore_unit() {
 }
 trap restore_unit EXIT
 printf '\n# Disposable rollback acceptance fixture\n' | sudo tee -a "$unit" >/dev/null
-if bash scripts/update.sh > "$RUNNER_TEMP/update-failure.log" 2>&1; then
+if bash scripts/update.sh --expected-sha "$CORE_TARGET" > "$RUNNER_TEMP/update-failure.log" 2>&1; then
   echo 'The owned post-swap unit mismatch did not cause rollback.' >&2
   exit 1
 fi
@@ -87,10 +115,10 @@ cd "$RUNNER_TEMP"
 "$py" "$fixture" installed restored "$CORE_PREVIOUS"
 "$py" "$fixture" state restored
 cmp "$evidence/state-before.json" "$evidence/state-restored.json"
-(cd "$checkout" && bash scripts/update.sh)
+(cd "$checkout" && bash scripts/update.sh --expected-sha "$CORE_TARGET")
 "$py" "$fixture" backups 2
 "$py" "$fixture" installed upgraded "$CORE_TARGET"
 "$py" "$fixture" state upgraded
 cmp "$evidence/state-before.json" "$evidence/state-upgraded.json"
-echo "PASS: rollback restored $CORE_PREVIOUS and retry installed $CORE_TARGET with preserved state" |
+echo "PASS: SHA mismatch left $CORE_PREVIOUS installed, rollback restored it, and pinned retry installed $CORE_TARGET with preserved state" |
   tee "$evidence/upgrade-result.txt"
