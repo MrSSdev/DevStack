@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { chromium } = require('/opt/devstack-tools/current/playwright/node_modules/playwright');
+const { chromium } = require(process.env.AI_FIXTURE_PLAYWRIGHT ?? '/opt/devstack-tools/current/playwright/node_modules/playwright');
 
 const [mode, project] = process.argv.slice(2);
 const origin = 'https://devstack.test';
@@ -56,18 +56,33 @@ async function exercise(browser, mobile) {
     }
     const assigned = async () => (await snapshot()).sessions.find(s => s.project_id === project &&
       !['finished', 'failed'].includes(s.state));
-    async function change(label) {
+    async function change(label, services) {
       await page.getByRole('radio', { name: label, exact: true }).check();
       const receipt = page.waitForResponse(r => r.url() === origin + '/api/ai/profile' && r.request().method() === 'POST');
       await page.getByRole('button', { name: 'Zleć zmianę profilu' }).click();
       const res = await receipt;
       assert.equal(res.status(), 200);
+      if (services) assert.deepEqual(res.request().postDataJSON().services, services);
       await page.getByRole('status').filter({ hasText: 'Potwierdzony profil' }).getByText(label, { exact: true }).waitFor();
       return (await res.json()).result;
+    }
+    if (mode === 'unavailable-browser') {
+      const granted = page.getByRole('checkbox', { name: /Zarządzana przeglądarka.*przyznana, obecnie niedostępna/ });
+      await granted.waitFor();
+      assert.ok(await granted.isChecked() && await granted.isDisabled());
+      await change('Brak dostępu');
+      await page.getByRole('radio', { name: 'Deweloper', exact: true }).check();
+      const unavailable = page.getByRole('checkbox', { name: 'Zarządzana przeglądarka (niedostępna)' });
+      assert.ok(await unavailable.isDisabled() && !await unavailable.isChecked());
+      await change('Deweloper', ['dependencies', 'private_mail']);
+      assert.deepEqual((await assigned()).services, ['dependencies', 'private_mail']);
+      console.log('PASS E2.5 fresh Developer form omitted unavailable Chromium and retained selectable defaults');
+      return;
     }
     let row = await change('Tylko odczyt');
     assert.equal((await assigned()).session_id, row.session_id);
     await page.getByRole('radio', { name: 'Deweloper', exact: true }).check();
+    assert.ok(await page.getByRole('checkbox', { name: 'Zarządzana przeglądarka', exact: true }).isChecked());
     const prior = row.session_id;
     const replaced = await adminRequest('profile', { project, profile: 'read-only', previous: prior,
       generation: require('node:crypto').randomBytes(16).toString('hex') });
@@ -108,7 +123,7 @@ async function exercise(browser, mobile) {
     assert.equal((await (await stopped).json()).result.session_id, row.session_id);
     await page.getByRole('status').filter({ hasText: 'Potwierdzony profil' }).getByText('Brak dostępu', { exact: true }).waitFor();
     assert.equal(await assigned(), undefined);
-    await change('Deweloper');
+    await change('Deweloper', ['dependencies', 'browser', 'private_mail']);
     assert.equal((await assigned()).profile, 'developer');
     const browserPermission = page.getByRole('checkbox', { name: 'Zarządzana przeglądarka' });
     assert.ok(await browserPermission.isChecked());

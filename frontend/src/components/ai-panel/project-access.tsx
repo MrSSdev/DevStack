@@ -61,8 +61,10 @@ function ProfileOptions({ confirmed, services, availableServices, pending, onReq
 }) {
   const group = useId()
   const [draft, setDraft] = useState(confirmed)
-  const [selection, setSelection] = useState<DeveloperService[]>(services ?? [...serviceIds])
-  const serviceChanged = draft === 'developer' && serviceIds.some(service => selection.includes(service) !== services?.includes(service))
+  const [selection, setSelection] = useState<DeveloperService[]>(confirmed === 'developer' ? services ?? [] : [...serviceIds])
+  const selectedServices = availableServices.filter(service => selection.includes(service))
+  const serviceChanged = draft === 'developer' && serviceIds.some(service =>
+    selectedServices.includes(service) !== (services?.includes(service) ?? false))
   if (!onRequest) return <ul aria-label="Profile dostępu" className="space-y-2 text-sm">
     {profileIds.map(profile => <li key={profile}>
       <span className="font-medium">{profiles[profile].name}</span>
@@ -92,16 +94,19 @@ function ProfileOptions({ confirmed, services, availableServices, pending, onReq
       <legend className="mb-1 font-medium">Dodatkowe uprawnienia</legend>
       {serviceIds.map(service => {
         const available = availableServices.includes(service)
+        const granted = services?.includes(service) ?? false
         return <label key={service} className="flex items-center gap-2">
-          <input type="checkbox" className="accent-primary" disabled={!available} checked={available && selection.includes(service)}
+          <input type="checkbox" className="accent-primary" disabled={!available} checked={available ? selectedServices.includes(service) : granted}
             onChange={event => setSelection(event.currentTarget.checked ? [...selection, service] : selection.filter(id => id !== service))} />
-          {serviceLabels[service]}{!available && ' (niedostępna)'}
+          {serviceLabels[service]}{!available && (granted ? ' (przyznana, obecnie niedostępna)' : ' (niedostępna)')}
         </label>
       })}
+      {services?.some(service => !availableServices.includes(service)) &&
+        <p className="text-xs text-muted-foreground">Nowy przydział obejmie tylko dostępne usługi.</p>}
       <p className="text-xs text-muted-foreground">Niedostępne: uwierzytelniony odczyt GitHub, zapis GitHub i zewnętrzne API.</p>
     </fieldset>}
     <Button type="button" variant="outline" size="sm" disabled={pending || (draft === confirmed && !serviceChanged)}
-      onClick={() => onRequest(draft, draft === 'developer' ? selection : undefined)}>Zleć zmianę profilu</Button>
+      onClick={() => onRequest(draft, draft === 'developer' ? selectedServices : undefined)}>Zleć zmianę profilu</Button>
   </div>
 }
 

@@ -15,11 +15,12 @@ import time
 import ai_project_tools as tools
 import llama_cpp_protocol as protocol
 from llama_cpp_transport import LocalTransport, TransportError
+from project_browser import available as browser_available
 import project_executor_sessions as sessions
 from project_isolation_preflight import REGISTRY, read_control_json
 from project_pilot import registered
 from project_registered_executor import grant_services, ready_laravel_checkout
-from project_workspace import receive
+from project_workspace import private_mail_files, receive, tools_release
 
 AGENT = 'local-llama-cpp'
 MANAGED_AGENTS = {AGENT: 'Lokalny llama.cpp'}
@@ -44,6 +45,26 @@ def managed_agent(data):
     if not isinstance(agent, str) or agent not in MANAGED_AGENTS:
         raise ValueError('Unknown managed agent')
     return agent
+
+
+def installed_developer_services():
+    services = ['dependencies']
+    try:
+        with tools_release() as (release, _):
+            if browser_available(release):
+                services.append('browser')
+    except (OSError, ValueError):
+        pass
+    try:
+        if private_mail_files():
+            services.append('private_mail')
+    except (OSError, ValueError):
+        pass
+    return services
+
+
+def project_services(installed, local_mail):
+    return [service for service in installed if service != 'private_mail' or local_mail]
 
 
 def scope(journal, sid, project, agent=AGENT):
@@ -323,6 +344,7 @@ class LocalAI:
     def snapshot(self, data):
         fields(data)
         projects, receipts = [], []
+        installed = installed_developer_services()
         with sessions.registry_lock():
             registry = read_control_json(REGISTRY)
             journal = sessions.Journal()
@@ -332,7 +354,7 @@ class LocalAI:
                 project = item['project_id']
                 eligible = item.get('isolation_id') == project and ready_laravel_checkout(item)
                 projects.append({'id': project, 'name': slug, 'eligible': eligible,
-                                 'private_mail': bool(item.get('local_mail'))})
+                                 'available_services': project_services(installed, item.get('local_mail') is True)})
             for sid, entry in journal.hot.items():
                 if (entry['request']['agent_id'] in MANAGED_AGENTS and
                         entry['request']['profile'] in sessions.AGENT_PROFILES):
@@ -344,15 +366,6 @@ class LocalAI:
                         row['services'] = grant_services(row['profile'], entry['binding'].get('services'))
                     receipts.append(row)
         last_response = {response.req['project_id']: sid for sid, response in self.responses.items()}
-        browser_installed = (Path('/opt/devstack-tools/current/playwright').is_dir() and
-                             Path('/opt/google/chrome/chrome').is_file())
-        mail_installed = Path('/opt/devstack-mailpit/mailpit').is_file()
-        for project in projects:
-            project['available_services'] = ['dependencies']
-            if browser_installed:
-                project['available_services'].append('browser')
-            if project.pop('private_mail') and mail_installed:
-                project['available_services'].append('private_mail')
         return {'agent': AGENT, 'agents': [{'id': agent, 'name': name} for agent, name in MANAGED_AGENTS.items()],
                 'availability': self.availability(), 'projects': projects,
                 'sessions': receipts, 'last_response': last_response, 'admin': admin_enabled()}
@@ -376,6 +389,8 @@ class LocalAI:
             if profile in sessions.AGENT_PROFILES:
                 old = journal.generation(generation)
                 if old is not None:
+                    if profile == 'developer' and services is None and old['binding'] is not None:
+                        services = grant_services(profile, old['binding'].get('services'))
                     replay = sessions.start(journal, project, generation, agent, profile=profile, services=services)
                     if replay['state'] not in ('authorized', 'starting', 'running'):
                         raise ValueError('This assignment request has already ended')
@@ -389,7 +404,12 @@ class LocalAI:
                     return receipt
             if profile not in sessions.AGENT_PROFILES:
                 raise ValueError('Unknown access profile')
-            registered(None, project_id=project)
+            spec, _, _ = registered(None, project_id=project)
+            if profile == 'developer':
+                available = project_services(installed_developer_services(), spec['settings']['local_mail'])
+                services = available if services is None else grant_services(profile, services)
+                if any(service not in available for service in services):
+                    raise ValueError('Selected Developer service is unavailable. Refresh the panel.')
             receipt = sessions.start(journal, project, generation, agent, profile=profile, services=services)
             if receipt['state'] != 'authorized':
                 raise ValueError('Project authorization failed')

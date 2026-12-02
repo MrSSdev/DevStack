@@ -105,6 +105,48 @@ def endpoint(port):
         write(before)
 
 
+def unavailable_browser(panel, project, password):
+    current = Path('/opt/devstack-tools/current')
+    playwright = (current / 'playwright/node_modules/playwright').resolve(strict=True)
+    parked = current.with_name('current-ai-fixture-' + secrets.token_hex(8))
+
+    def project_state():
+        snapshot = panel.snapshot()
+        entry = next(item for item in snapshot['projects'] if item['id'] == project)
+        grant = next(row for row in snapshot['sessions'] if row['project_id'] == project and
+                     row['state'] == 'authorized')
+        return entry['available_services'], grant
+
+    original = panel.profile(project, 'developer')
+    available, grant = project_state()
+    assert available == grant['services'] == ['dependencies', 'browser', 'private_mail']
+    sudo('test', '-L', current)
+    sudo('mv', '-T', current, parked)
+    try:
+        available, grant = project_state()
+        assert 'browser' not in available and 'browser' in grant['services']
+        stale = panel.request('/api/ai/profile', {
+            'agent': 'local-llama-cpp', 'project': project, 'profile': 'developer',
+            'previous': original['session_id'], 'generation': secrets.token_hex(16),
+            'services': ['dependencies', 'browser'],
+        }, status=422)
+        assert 'unavailable' in stale['error'], stale
+        assert project_state()[1]['session_id'] == original['session_id']
+        subprocess.run(['node', str(ROOT / 'ai-installed-browser.cjs'), 'unavailable-browser', project],
+                       check=True, timeout=150, env={**os.environ, 'AI_FIXTURE_PASSWORD': password,
+                                                    'AI_FIXTURE_PLAYWRIGHT': str(playwright)})
+        available, grant = project_state()
+        assert available == grant['services'] == ['dependencies', 'private_mail']
+        defaulted = panel.profile(project, 'developer', grant['session_id'])
+        assert project_state()[1]['session_id'] == defaulted['session_id']
+    finally:
+        sudo('mv', '-T', parked, current)
+    available, grant = project_state()
+    assert 'browser' in available and grant['services'] == ['dependencies', 'private_mail']
+    assert panel.stop(grant)['state'] == 'finished'
+    print('PASS E2.2 stale browser enable refused, existing policy retained, fresh grant stayed restricted', flush=True)
+
+
 def runtime(panel, fixture, project, other):
     # Root can reach the mode-0660 socket but is not the authenticated PHP peer.
     # The installed daemon rejects the connection before reading a request.
@@ -311,6 +353,7 @@ def main():
             if gate == 'runtime':
                 runtime(panel, fixture, project, other)
             else:
+                unavailable_browser(panel, project, password)
                 fixture.scenario = 'paced-text'
                 subprocess.run(['node', str(ROOT / 'ai-installed-browser.cjs'), 'authenticated', project],
                                check=True, timeout=300, env={**os.environ, 'AI_FIXTURE_PASSWORD': password})

@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -132,7 +133,6 @@ class LocalModel(unittest.TestCase):
                     worker.join(2)
 
     def test_real_dispatch_reloads_original_grant_after_complete(self):
-        from contextlib import nullcontext
         journal = object()
         denied = Event()
         def withdrawn(_journal, sid, project):
@@ -183,6 +183,48 @@ class LocalModel(unittest.TestCase):
                     tools.file_action('project_read', {'path': 'alias'})
             finally:
                 os.chdir(original)
+
+
+class PanelServices(unittest.TestCase):
+    def setUp(self):
+        self.adapter = ai.LocalAI(dict)
+        self.project = 'a' * 32
+        self.generation = 'b' * 32
+        self.request = {'project': self.project, 'generation': self.generation,
+                        'profile': 'developer', 'previous': None}
+        self.journal = SimpleNamespace(hot={}, generation=lambda _: None)
+        self.enterContext(patch.object(ai.sessions, 'administrative_journal', return_value=nullcontext(self.journal)))
+        self.start = self.enterContext(patch.object(ai.sessions, 'start', return_value={'state': 'authorized'}))
+        self.registered = self.enterContext(patch.object(ai, 'registered', return_value=({'settings': {'local_mail': True}}, None, None)))
+
+    def test_fresh_service_options_are_checked_again_before_issuing(self):
+        with patch.object(ai, 'installed_developer_services',
+                          side_effect=[['dependencies', 'browser', 'private_mail'], ['dependencies', 'private_mail']]):
+            self.adapter.profile(self.request)
+            self.start.assert_called_once_with(self.journal, self.project, self.generation, ai.AGENT,
+                                               profile='developer', services=['dependencies', 'browser', 'private_mail'])
+            self.start.reset_mock()
+            with self.assertRaisesRegex(ValueError, 'unavailable'):
+                self.adapter.profile({**self.request, 'services': ['browser']})
+            self.start.assert_not_called()
+
+    def test_omitted_services_default_only_to_the_available_project_services(self):
+        self.registered.return_value = ({'settings': {'local_mail': False}}, None, None)
+        with patch.object(ai, 'installed_developer_services', return_value=['dependencies', 'private_mail']):
+            with self.assertRaisesRegex(ValueError, 'unavailable'):
+                self.adapter.profile({**self.request, 'services': ['private_mail']})
+            self.start.assert_not_called()
+            self.adapter.profile(self.request)
+            self.start.assert_called_once_with(self.journal, self.project, self.generation, ai.AGENT,
+                                               profile='developer', services=['dependencies'])
+
+    def test_omitted_services_on_a_replay_reuse_the_existing_policy(self):
+        self.journal.generation = lambda _: {'binding': {'services': ['dependencies', 'browser']}}
+        with patch.object(ai, 'installed_developer_services') as installed:
+            self.adapter.profile(self.request)
+            installed.assert_not_called()
+        self.start.assert_called_once_with(self.journal, self.project, self.generation, ai.AGENT,
+                                           profile='developer', services=['dependencies', 'browser'])
 
 
 if __name__ == '__main__':

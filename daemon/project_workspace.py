@@ -364,6 +364,18 @@ def tools_release():
         yield release, lock.fileno()
 
 
+def private_mail_files():
+    from project_isolation_preflight import protected_control, protected_parents
+    base = Path('/opt/devstack-mailpit')
+    if not (base / 'mailpit').is_file():
+        return ()
+    paths = (base / 'mailpit', base / 'VERSION')
+    for path in paths:
+        protected_parents(path)
+        protected_control(path, directory=False)
+    return paths
+
+
 def workspace_args(mounts, view, mapping, binding, release, package_cert, browser_dir=None, *, private_mail=True):
     from project_executor import sandbox_argv, socket_filter
     from project_isolation_preflight import protected_control, protected_parents
@@ -430,11 +442,8 @@ return require '/workspace/vendor/laravel/framework/src/Illuminate/Foundation/re
         extra += ['--ro-bind-fd', str(mounts.fds[-1]), '/run/programmer/browser',
                   '--ro-bind', str(Path(__file__).with_name('programmer_browser_client.cjs')),
                   '/run/programmer/browser.cjs']
-    if private_mail and mail and Path('/opt/devstack-mailpit/mailpit').is_file():
-        for name in ('mailpit', 'VERSION'):
-            path = Path('/opt/devstack-mailpit') / name
-            protected_parents(path)
-            protected_control(path, directory=False)
+    if private_mail and mail:
+        for path in private_mail_files():
             extra += ['--ro-bind', str(path), str(path)]
     extra += ['--setenv', 'DEVSTACK_PROJECT_DOMAIN', domain,
               '--setenv', 'SSL_CERT_FILE', '/etc/ssl/certs/ca-certificates.crt']

@@ -531,7 +531,7 @@ def launch_checkout(session, work, binding, hold_seconds):
                 domain = binding['routing'][0]
                 services = grant_services(profile, binding.get('services'))
                 net, package_cert = prepare_network(mapping, Path(binding['path']).name, domain, lock, work,
-                                      browser='browser' in services and release is not None and available(),
+                                      browser='browser' in services and available(release),
                                       dependencies='dependencies' in services)
                 browser_dir = None
                 if net is not None:
