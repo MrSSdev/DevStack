@@ -167,7 +167,20 @@ def valid_release(release):
                  or source in ('modified', 'unknown') and revision is None))
 
 
-def stage(root, target):
+def require_revision(release, expected_sha):
+    if (not SHA.fullmatch(expected_sha) or not valid_release(release)
+            or release['source'] != 'git' or release['revision'] != expected_sha):
+        raise ValueError(f'Core build does not record the expected clean Git SHA {expected_sha}')
+
+
+def verify_revision(root, expected_sha):
+    record = json.loads(regular_bytes(root, BUILD_RECORD))
+    require_revision(record['release'], expected_sha)
+    if git_source(root) != ('git', expected_sha):
+        raise ValueError(f'Core checkout no longer matches the expected clean Git SHA {expected_sha}')
+
+
+def stage(root, target, expected_sha=None):
     record = json.loads(regular_bytes(root, BUILD_RECORD))
     release, expected = record['release'], record['files']
     mapping = files(inventory(root / 'backend/public'))
@@ -175,6 +188,8 @@ def stage(root, target):
             or any(not isinstance(value, str) or not DIGEST.fullmatch(value) for value in expected.values())
             or release['indexSha256'] != expected['public/index.html']):
         raise ValueError('Invalid Core build record; rebuild before installing')
+    if expected_sha is not None:
+        require_revision(release, expected_sha)
     content = {}
     for destination, source in mapping.items():
         data = regular_bytes(root, source)
@@ -212,9 +227,13 @@ if __name__ == '__main__':
                 build(SOURCE)
             case ['stage', target]:
                 stage(SOURCE, Path(target))
+            case ['stage', target, expected_sha]:
+                stage(SOURCE, Path(target), expected_sha)
+            case ['verify-revision', expected_sha]:
+                verify_revision(SOURCE, expected_sha)
             case ['check-dashboard', target]:
                 check_dashboard(Path(target))
             case _:
-                raise ValueError('Expected build, stage DIR or check-dashboard DIR')
+                raise ValueError('Expected build, stage DIR [FULL_SHA], verify-revision FULL_SHA or check-dashboard DIR')
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
         sys.exit(f'DevStack Core: {exc}')
