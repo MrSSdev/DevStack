@@ -16,7 +16,76 @@ import local_ai as ai
 from server import serve_fixture
 
 
+def configured_transport(fixture, **timeouts):
+    host, port = fixture.server_address
+    return ai.LocalAI(lambda: {'llama_cpp': {'host': host, 'port': port, **timeouts}}).transport()
+
+
 class LocalModel(unittest.TestCase):
+    def test_chat_timeout_config_defaults_bounds_and_scope(self):
+        endpoint = {'host': '127.0.0.1', 'port': 8123}
+        adapter = ai.LocalAI(lambda: {'llama_cpp': endpoint})
+        self.assertEqual((adapter.transport().io_timeout, adapter.transport().deadline), (5, 30))
+        endpoint['chat_total_timeout_seconds'] = 300
+        self.assertEqual((adapter.transport().io_timeout, adapter.transport().deadline), (5, 300))
+        endpoint['chat_idle_timeout_seconds'] = 120
+        self.assertEqual((adapter.transport().io_timeout, adapter.transport().deadline), (120, 300))
+        probed = Event()
+
+        def discover(_peer):
+            probed.set()
+            return {'state': 'ready', 'models': []}
+
+        with patch.object(ai, 'discover', side_effect=discover) as probe:
+            adapter.availability()
+            self.assertTrue(probed.wait(2))
+            probe.assert_called_once()
+            peer, = probe.call_args.args
+            self.assertEqual((peer.connect_timeout, peer.io_timeout, peer.deadline), (2, 5, 30))
+        for name in ai.CHAT_TIMEOUT_FIELDS:
+            for value in (None, False, True, '8', -1, 0, 301, float('inf'), float('nan')):
+                with self.subTest(name=name, value=value):
+                    invalid = ai.LocalAI(lambda: {'llama_cpp': {**endpoint, name: value}})
+                    with self.assertRaises(ValueError):
+                        invalid.transport()
+                    self.assertEqual(invalid.availability()['reason'], 'unconfigured')
+        for bad in ({'host': 'localhost'}, {'host': '192.0.2.1'}, {'port': True}, {'proxy': '127.0.0.1'}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                ai.LocalAI(lambda: {'llama_cpp': {**endpoint, **bad}}).transport()
+
+    def test_configured_chat_idle_and_total_limits(self):
+        for scenario, idle, total, expected in [('timeout', .2, 3, 'io_timeout'),
+                                                ('paced-text', 3, 1.2, 'deadline')]:
+            with self.subTest(expected=expected), TemporaryDirectory() as folder, serve_fixture(scenario=scenario) as fixture:
+                permit = Path(folder) / 'permit'
+                permit.touch()
+                transport = configured_transport(fixture, chat_idle_timeout_seconds=idle, chat_total_timeout_seconds=total)
+                call = transport.chat(b'{"stream":true,"messages":[{"role":"user","content":"fixture"}]}')
+                run = ai.Response(call, {'profile': 'read-only'})
+                with patch.object(ai, 'admin_enabled', return_value=True):
+                    run.run(os.open(permit, os.O_RDONLY), permit, lambda: True)
+                self.assertTrue(fixture.stream_started.is_set())
+                self.assertEqual((run.state, run.error), ('failed', expected))
+
+    def test_cancel_during_chat_with_extended_timeouts(self):
+        with TemporaryDirectory() as folder, serve_fixture(scenario='slow') as fixture:
+            permit = Path(folder) / 'permit'
+            permit.touch()
+            transport = configured_transport(fixture, chat_idle_timeout_seconds=120, chat_total_timeout_seconds=180)
+            call = transport.chat(b'{"stream":true,"messages":[{"role":"user","content":"fixture"}]}')
+            run = ai.Response(call, {'profile': 'read-only'})
+            with patch.object(ai, 'admin_enabled', return_value=True):
+                worker = Thread(target=run.run, args=(os.open(permit, os.O_RDONLY), permit, lambda: True))
+                worker.start()
+                try:
+                    self.assertTrue(fixture.stream_started.wait(2))
+                    run.cancel()
+                    self.assertTrue(fixture.disconnected.wait(2))
+                    self.assertEqual((run.state, run.error), ('cancelled', 'cancelled'))
+                finally:
+                    fixture.stopping.set()
+                    worker.join(3)
+
     def test_verified_fixture_discovery(self):
         with serve_fixture(loading_checks=1) as fixture:
             peer = ai.LocalTransport(*fixture.server_address)
@@ -49,7 +118,8 @@ class LocalModel(unittest.TestCase):
         with TemporaryDirectory() as folder, serve_fixture(scenario='late-project') as fixture:
             permit = Path(folder) / 'permit'
             permit.touch()
-            run = ai.Response(ai.LocalTransport(*fixture.server_address).chat(b'{"stream":true,"messages":[{"role":"user","content":"fixture"}]}'),
+            transport = configured_transport(fixture, chat_idle_timeout_seconds=120, chat_total_timeout_seconds=180)
+            run = ai.Response(transport.chat(b'{"stream":true,"messages":[{"role":"user","content":"fixture"}]}'),
                               {'profile': 'developer'})
             with patch.object(ai, 'invoke_tools') as dispatch, patch.object(ai, 'admin_enabled', return_value=True):
                 lease = os.open(permit, os.O_RDONLY)
@@ -109,7 +179,8 @@ class LocalModel(unittest.TestCase):
             commit(row, {'state': 'authorized'})
             permit = Path(folder) / 'permit'
             permit.touch()
-            call = ai.LocalTransport(*fixture.server_address).chat(b'{"stream":true,"messages":[{"role":"user","content":"fixture"}]}')
+            transport = configured_transport(fixture, chat_idle_timeout_seconds=120, chat_total_timeout_seconds=180)
+            call = transport.chat(b'{"stream":true,"messages":[{"role":"user","content":"fixture"}]}')
             run = ai.Response(call, row['request'])
             guard = ai.authorization_guard(journal, SimpleNamespace(entry=row, session_id='ours'))
             with patch.object(ai, 'read_control_json', side_effect=lambda path: json.loads(path.read_text())), \
