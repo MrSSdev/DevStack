@@ -323,6 +323,39 @@ class JournalTests(unittest.TestCase):
             guard.assert_not_called()
         self.assertEqual((path.read_bytes(), self.journal.path.read_bytes()), before)
 
+    def test_service_policy_replay_cannot_replace_the_live_grant(self):
+        entry = authorized()
+        entry['request']['profile'] = 'developer'
+        entry['binding']['services'] = ['browser']
+        self.journal.save(SID, entry)
+        sessions.publish_permit(entry)
+        path = sessions.permit_path(PROJECT, 'admin-proof')
+        before = (path.read_bytes(), self.journal.path.read_bytes())
+        with patch.object(sessions, 'verified_binding'):
+            self.assertEqual(sessions.start(self.journal, PROJECT, GENERATION, 'admin-proof',
+                                            profile='developer', services=['browser']), sessions.result(entry))
+            for selection in (None, [], ['dependencies'], ['github_write']):
+                with self.assertRaises((sessions.SessionError, ValueError)):
+                    sessions.start(self.journal, PROJECT, GENERATION, 'admin-proof',
+                                   profile='developer', services=selection)
+        self.assertEqual((path.read_bytes(), self.journal.path.read_bytes()), before)
+
+    def test_stale_channel_finalizer_does_not_stop_the_next_run(self):
+        entry = authorized()
+        entry.update(state='running', invocation=INVOCATION)
+        self.journal.save(SID, entry)
+        session = sessions.lookup(self.journal, SID)
+        session.record.mkdir()
+        session.output.touch()
+        with session.output.open('rb') as prior:
+            session.output.unlink()
+            session.output.touch()
+            with patch.object(sessions, 'stop') as stop, patch.object(sessions, 'return_to_grant') as restore:
+                self.assertEqual(sessions.complete_channel(self.journal, session, prior.fileno(), True),
+                                 sessions.result(entry))
+                stop.assert_not_called()
+                restore.assert_not_called()
+
     def test_schema_checks_launch_evidence_and_foreign_ids(self):
         for changes in ({'invocation': INVOCATION}, {'identity': [False, 123]},
                         {'state': 'starting'}, {'state': 'failed', 'reason': 'invented'},

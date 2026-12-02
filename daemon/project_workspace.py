@@ -31,6 +31,12 @@ PACKAGE_HOSTS = {
     'codeload.github.com': '127.60.0.4',
     'registry.npmjs.org': '127.60.0.5',
 }
+GITHUB_REPO = rb'/[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*'
+GITHUB_REF = rb'(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+'
+GITHUB_ARCHIVES = {
+    'api.github.com': rb'/repos' + GITHUB_REPO + rb'/(?:zipball|tarball)' + GITHUB_REF,
+    'codeload.github.com': GITHUB_REPO + rb'/(?:legacy\.zip|legacy\.tar\.gz|zip|tar\.gz)' + GITHUB_REF,
+}
 NET = 0x40000000  # CLONE_NEWNET
 WORKER = '/run/programmer/worker.py'
 
@@ -112,6 +118,8 @@ def package_request(data, name):
     match = re.fullmatch(rb'(GET|HEAD) (/[!-~]{0,8190}) HTTP/1\.[01]', line)
     if not match or match[2].startswith(b'//') or b'#' in match[2]:
         raise ValueError('Invalid package retrieval')
+    if name in GITHUB_ARCHIVES and not re.fullmatch(GITHUB_ARCHIVES[name], match[2]):
+        raise ValueError('Expected a public GitHub package archive')
     headers = http.client.parse_headers(io.BytesIO(fields))
     if (headers.defects or headers.get_all('Host') not in ([name], [name + ':443'])
             or any(k in headers for k in ('Upgrade', 'Transfer-Encoding', 'Authorization',
@@ -254,7 +262,7 @@ def listener(ip, port):
     return sock
 
 
-def prepare_network(mapping, slug, domain, tools_lock, work, *, browser=False):
+def prepare_network(mapping, slug, domain, tools_lock, work, *, browser=False, dependencies=True):
     from project_isolation_preflight import DOMAIN, SLUG, protected_control, protected_parents
     if not SLUG.fullmatch(slug) or not DOMAIN.fullmatch(domain) or domain == 'devstack.test':
         raise ValueError('Invalid project TLS identity')
@@ -265,9 +273,11 @@ def prepare_network(mapping, slug, domain, tools_lock, work, *, browser=False):
             raise RuntimeError('Missing session network namespace')
         subprocess.run(['/usr/sbin/ip', 'link', 'set', 'lo', 'up'], check=True,
                        env={'PATH': '/usr/bin:/bin'}, close_fds=True)
-        package_cert, contexts = package_contexts(work)
-        helper([(listener(ip, 443), name, contexts[name]) for name, ip in PACKAGE_HOSTS.items()],
-               mapping, original_net=host_net)
+        package_cert = None
+        if dependencies:
+            package_cert, contexts = package_contexts(work)
+            helper([(listener(ip, 443), name, contexts[name]) for name, ip in PACKAGE_HOSTS.items()],
+                   mapping, original_net=host_net)
     finally:
         os.close(host_net)
     # Only the TLS helper retains the installed leaf key after exec.
@@ -354,7 +364,7 @@ def tools_release():
         yield release, lock.fileno()
 
 
-def workspace_args(mounts, view, mapping, binding, release, package_cert, browser_dir=None):
+def workspace_args(mounts, view, mapping, binding, release, package_cert, browser_dir=None, *, private_mail=True):
     from project_executor import sandbox_argv, socket_filter
     from project_isolation_preflight import protected_control, protected_parents
     domain, mail = binding['routing']
@@ -372,11 +382,14 @@ chdir('/workspace/public');
 return require '/workspace/vendor/laravel/framework/src/Illuminate/Foundation/resources/server.php';
 """)
     uid, gid = mapping.runtime
-    data('/run/programmer/package-leaf.pem', package_cert)
+    if package_cert is not None:
+        data('/run/programmer/package-leaf.pem', package_cert)
     data('/etc/passwd', f'programmer:x:{uid}:{gid}::/tmp/home:/bin/bash\n')
     data('/etc/group', f'programmer:x:{gid}:\n')
-    data('/etc/hosts', f'127.0.0.1 localhost {domain}\n::1 localhost\n' +
-         ''.join(f'{ip} {name}\n' for name, ip in PACKAGE_HOSTS.items()))
+    hosts = f'127.0.0.1 localhost {domain}\n::1 localhost\n'
+    if package_cert is not None:
+        hosts += ''.join(f'{ip} {name}\n' for name, ip in PACKAGE_HOSTS.items())
+    data('/etc/hosts', hosts)
     data('/etc/nsswitch.conf', 'hosts: files\npasswd: files\ngroup: files\n')
     for source, dest in ((Path(__file__), WORKER),
                          (Path('/var/lib/devstack/ca/rootCA.pem'), '/run/programmer/ca.pem'),
@@ -417,7 +430,7 @@ return require '/workspace/vendor/laravel/framework/src/Illuminate/Foundation/re
         extra += ['--ro-bind-fd', str(mounts.fds[-1]), '/run/programmer/browser',
                   '--ro-bind', str(Path(__file__).with_name('programmer_browser_client.cjs')),
                   '/run/programmer/browser.cjs']
-    if mail and Path('/opt/devstack-mailpit/mailpit').is_file():
+    if private_mail and mail and Path('/opt/devstack-mailpit/mailpit').is_file():
         for name in ('mailpit', 'VERSION'):
             path = Path('/opt/devstack-mailpit') / name
             protected_parents(path)
@@ -463,8 +476,11 @@ def run_command(channel):
         argv = ['/usr/bin/script', '--quiet', '--return', '--flush', '--command', line, '/dev/null']
     ca = Path('/run/programmer/ca.pem')
     bundle = Path('/tmp/programmer-ca.pem')
-    bundle.write_bytes(Path('/etc/ssl/certs/ca-certificates.crt').read_bytes() + b'\n' + ca.read_bytes() +
-                       Path('/run/programmer/package-leaf.pem').read_bytes())
+    certificates = Path('/etc/ssl/certs/ca-certificates.crt').read_bytes() + b'\n' + ca.read_bytes()
+    package_leaf = Path('/run/programmer/package-leaf.pem')
+    if package_leaf.is_file():
+        certificates += package_leaf.read_bytes()
+    bundle.write_bytes(certificates)
     os.environ.update(SSL_CERT_FILE=str(bundle), CURL_CA_BUNDLE=str(bundle),
                       GIT_SSL_CAINFO=str(bundle), COMPOSER_CAFILE=str(bundle),
                       npm_config_cafile=str(bundle), NODE_EXTRA_CA_CERTS=str(bundle))

@@ -62,6 +62,19 @@ class WorkspaceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 workspace.package_request(b'GET / HTTP/1.1\r\n' + header + b'\r\n\r\n', name)
 
+    def test_github_relay_only_admits_anonymous_package_archives(self):
+        origins = {'api.github.com': '/repos/fixture/project/zipball/' + 'a' * 40,
+                   'codeload.github.com': '/fixture/project/legacy.zip/' + 'a' * 40}
+        for host, valid in origins.items():
+            def request(path, extra=''):
+                return f'GET {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n'.encode()
+            self.assertIn(valid.encode(), workspace.package_request(request(valid), host))
+            for invalid in (request('/repos/fixture/project'), request(valid + '?access_token=fixture'),
+                            request(valid, 'Authorization: Bearer fixture\r\n'),
+                            request(valid, 'Cookie: fixture=yes\r\n')):
+                with self.subTest(host=host, request=invalid), self.assertRaises(ValueError):
+                    workspace.package_request(invalid, host)
+
     def test_session_package_leaf_authenticates_a_private_listener(self):
         name = 'repo.packagist.org'
         with tempfile.TemporaryDirectory() as temp:

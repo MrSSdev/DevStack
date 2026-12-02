@@ -8,13 +8,24 @@ const profileIds = ['none', 'read-only', 'developer'] as const
 
 export type AccessProfile = typeof profileIds[number]
 
+const serviceIds = ['dependencies', 'browser', 'private_mail'] as const
+export type DeveloperService = typeof serviceIds[number]
+export type ManagedAgent = { id: string; name: string }
+
+const serviceLabels: Record<DeveloperService, string> = {
+  dependencies: 'Pobieranie publicznych zależności',
+  browser: 'Zarządzana przeglądarka',
+  private_mail: 'Prywatna poczta testowa',
+}
+
 const profiles: Record<AccessProfile, { name: string; description: string }> = {
   none: { name: 'Brak dostępu', description: 'Agent nie ma dostępu do plików projektu.' },
   'read-only': { name: 'Tylko odczyt', description: 'Agent może odczytywać pliki projektu.' },
   developer: { name: 'Deweloper', description: 'Agent może odczytywać i zapisywać pliki projektu.' },
 }
 
-export type ProfileChangeRequest = { projectId: string; agentId: string; profile: AccessProfile; previousSessionId: string | null }
+export type ProfileChangeRequest = { projectId: string; agentId: string; profile: AccessProfile;
+  previousSessionId: string | null; services?: DeveloperService[] }
 
 type ProfileChange =
   | { state: 'pending'; profile: AccessProfile }
@@ -25,25 +36,33 @@ export type AiProject = {
   name: string
   access: PanelRead<AccessProfile>
   sessionId?: string | null
+  services?: DeveloperService[]
+  availableServices: DeveloperService[]
   profileChange?: ProfileChange
 }
 
 export type ProjectAccessProps = {
   // Project access and change states refer to this agent only.
-  agent: { id: string; name: string }
+  agents: ManagedAgent[]
+  selectedAgentId: string | null
+  onAgentChange: (agentId: string) => void
   projects: PanelList<AiProject>
   selectedProjectId: string | null
   onProjectChange: (projectId: string) => void
   onRequestProfileChange?: (request: ProfileChangeRequest) => void
 }
 
-function ProfileOptions({ confirmed, pending, onRequest }: {
+function ProfileOptions({ confirmed, services, availableServices, pending, onRequest }: {
   confirmed: AccessProfile
+  services?: DeveloperService[]
+  availableServices: DeveloperService[]
   pending: boolean
-  onRequest?: (profile: AccessProfile) => void
+  onRequest?: (profile: AccessProfile, services?: DeveloperService[]) => void
 }) {
   const group = useId()
   const [draft, setDraft] = useState(confirmed)
+  const [selection, setSelection] = useState<DeveloperService[]>(services ?? [...serviceIds])
+  const serviceChanged = draft === 'developer' && serviceIds.some(service => selection.includes(service) !== services?.includes(service))
   if (!onRequest) return <ul aria-label="Profile dostępu" className="space-y-2 text-sm">
     {profileIds.map(profile => <li key={profile}>
       <span className="font-medium">{profiles[profile].name}</span>
@@ -69,14 +88,29 @@ function ProfileOptions({ confirmed, pending, onRequest }: {
         </label>
       })}
     </fieldset>
-    <Button type="button" variant="outline" size="sm" disabled={pending || draft === confirmed}
-      onClick={() => onRequest(draft)}>Zleć zmianę profilu</Button>
+    {draft === 'developer' && <fieldset disabled={pending} className="space-y-1.5 text-sm">
+      <legend className="mb-1 font-medium">Dodatkowe uprawnienia</legend>
+      {serviceIds.map(service => {
+        const available = availableServices.includes(service)
+        return <label key={service} className="flex items-center gap-2">
+          <input type="checkbox" className="accent-primary" disabled={!available} checked={available && selection.includes(service)}
+            onChange={event => setSelection(event.currentTarget.checked ? [...selection, service] : selection.filter(id => id !== service))} />
+          {serviceLabels[service]}{!available && ' (niedostępna)'}
+        </label>
+      })}
+      <p className="text-xs text-muted-foreground">Niedostępne: uwierzytelniony odczyt GitHub, zapis GitHub i zewnętrzne API.</p>
+    </fieldset>}
+    <Button type="button" variant="outline" size="sm" disabled={pending || (draft === confirmed && !serviceChanged)}
+      onClick={() => onRequest(draft, draft === 'developer' ? selection : undefined)}>Zleć zmianę profilu</Button>
   </div>
 }
 
-export function ProjectAccess({ agent, projects, selectedProjectId, onProjectChange, onRequestProfileChange }: ProjectAccessProps) {
+export function ProjectAccess({ agents, selectedAgentId, onAgentChange, projects, selectedProjectId,
+  onProjectChange, onRequestProfileChange }: ProjectAccessProps) {
   const titleId = useId()
   const selectId = useId()
+  const agentId = useId()
+  const agent = agents.find(item => item.id === selectedAgentId)
   const items = projects.state === 'ready' ? projects.value : []
   const project = items.find(item => item.id === selectedProjectId)
   const change = project?.profileChange
@@ -89,6 +123,14 @@ export function ProjectAccess({ agent, projects, selectedProjectId, onProjectCha
           ? <PanelMessage>Brak projektów.</PanelMessage>
           : <>
             <div className="space-y-1">
+              <label htmlFor={agentId} className="block text-sm font-medium">Agent</label>
+              <select id={agentId} value={agent?.id ?? ''} onChange={event => onAgentChange(event.currentTarget.value)}
+                className="h-9 w-full min-w-0 rounded-md border border-button-border bg-background px-3 text-sm text-foreground shadow-xs outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                <option value="" disabled>Wybierz agenta</option>
+                {agents.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+              </select>
+            </div>
+            <div className="space-y-1">
               <label htmlFor={selectId} className="block text-sm font-medium">Projekt</label>
               <select id={selectId} value={project?.id ?? ''} onChange={event => onProjectChange(event.currentTarget.value)}
                 className="h-9 w-full min-w-0 rounded-md border border-button-border bg-background px-3 text-sm text-foreground shadow-xs outline-none focus-visible:ring-2 focus-visible:ring-ring">
@@ -96,16 +138,16 @@ export function ProjectAccess({ agent, projects, selectedProjectId, onProjectCha
                 {items.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
               </select>
             </div>
-            {project && <>
-              <p className="wrap-anywhere text-sm text-muted-foreground">Agent <span className="font-medium text-foreground">{agent.name}</span></p>
+            {project && agent && <>
               {project.access.state === 'ready' ? <>
                 <div role="status" className="flex flex-wrap items-center gap-2 text-sm">
                   <span>Potwierdzony profil</span><Badge>{profiles[project.access.value].name}</Badge>
                 </div>
-                <ProfileOptions key={JSON.stringify([agent.id, project.id, project.access.value, project.sessionId])}
-                  confirmed={project.access.value} pending={change?.state === 'pending'}
-                  onRequest={onRequestProfileChange && (profile => onRequestProfileChange({ projectId: project.id,
-                    agentId: agent.id, previousSessionId: project.sessionId ?? null, profile }))} />
+                <ProfileOptions key={JSON.stringify([agent.id, project.id, project.access.value, project.sessionId, project.services])}
+                  confirmed={project.access.value} services={project.services} availableServices={project.availableServices}
+                  pending={change?.state === 'pending'}
+                  onRequest={onRequestProfileChange && ((profile, services) => onRequestProfileChange({ projectId: project.id,
+                    agentId: agent.id, previousSessionId: project.sessionId ?? null, profile, services }))} />
               </> : <ReadNotice read={project.access} />}
               {change?.state === 'pending' &&
                 <PanelMessage>Oczekiwanie na potwierdzenie profilu „{profiles[change.profile].name}”.</PanelMessage>}

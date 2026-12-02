@@ -1,11 +1,11 @@
 # Agent checkout grants (E2.2)
 
 A host administrator can authorize one logical agent to use one registered
-Laravel/SQLite checkout for one session. The installed root controller is the
+Laravel/SQLite checkout for a registered session. The installed root controller is the
 trusted caller boundary. A model, an agent label, a session receipt and project
 instructions have no authority to issue or change a grant. The authenticated
 [local AI panel](LOCAL-AI.md) can request this same controller's scoped
-operations for its fixed agent through the peer-checked panel socket.
+operations for supported managed agents through the peer-checked panel socket.
 For a Developer grant, the
 installed CLI also supports an interactive shell or command. See
 [Running a Programmer terminal](PROJECT-ISOLATION-AI.md#running-a-programmer-terminal).
@@ -40,7 +40,13 @@ sudo /usr/bin/python3 -I -S "$ctl" retire "$session"
   operator can remove this file as the developer after inspecting it.
 
 Grant issuance alone starts no process. Use a fresh generation to replace a
-grant or change its profile. The controller first drains the prior session for
+grant or change its profile or service selection. Developer grants accept
+`--services dependencies,browser,private_mail` after the agent ID. Omit the
+option for the default policy, or pass an empty string to disable all three.
+The binding and boot-local permission carry the selection. Public package
+downloads use the existing anonymous relay. Managed Chromium and private
+Mailpit are available only when installed, and mail also requires the project
+setting. No optional services are available in Read-only. The controller first drains the prior session for
 that tuple under the project operations lock. If cleanup or the replacement
 fails, fresh dispatch stays closed. Repeating issuance with an already used
 generation looks up the receipt under the registry lock before changing any
@@ -48,6 +54,13 @@ permission. A matching replay returns its current or terminal receipt. A tuple
 conflict refuses the request. Both preserve a later grant in the same scope. A terminal receipt cannot dispatch. Other agents and projects have
 independent grants. The existing administrator-only disposable checkout and
 detached marker commands keep their original workload and scope.
+
+A Developer terminal command and an AI tool batch each launch a bounded
+worker. Once it has completed and the controller verifies resource cleanup,
+checkout continuity and the original positive permission, the registered
+session returns to `authorized` for the next command. Interrupted or
+unconfirmed workers fail closed. Exact-session stop terminates that session.
+Revocation targets whichever grant belongs to the specified agent and project.
 
 ## Checkout continuity
 

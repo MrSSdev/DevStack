@@ -12,8 +12,10 @@ const ready = value => ({ state: 'ready', value })
 const render = (component, props) => renderToStaticMarkup(createElement(component, props))
 
 const projectAccess = {
-  agent: { id: 'agent-a', name: 'Agent A' },
-  projects: ready([{ id: 'project-a', name: 'Projekt A', access: ready('read-only') }]),
+  agents: [{ id: 'agent-a', name: 'Agent A' }, { id: 'agent-b', name: 'Agent B' }],
+  selectedAgentId: 'agent-a',
+  onAgentChange() {},
+  projects: ready([{ id: 'project-a', name: 'Projekt A', access: ready('read-only'), availableServices: [] }]),
   selectedProjectId: 'project-a',
   onProjectChange() {},
   onRequestProfileChange() {},
@@ -68,10 +70,22 @@ test('renders exactly the supported profiles and leaves the confirmed profile un
   assert.deepEqual([...html.matchAll(/type="radio"[^>]* value="([^"]+)"/g)].map(([, value]) => value),
     ['none', 'read-only', 'developer'])
   assert.match(html, /Potwierdzony profil.*?>Tylko odczyt</)
+  assert.match(html, /<select[^>]*>.*<option value="agent-a" selected="">Agent A<\/option><option value="agent-b">Agent B<\/option>/)
+  assert.doesNotMatch(html, /type="checkbox"/)
   assert.match(html, /<fieldset disabled=""/)
   assert.match(html, /Oczekiwanie na potwierdzenie profilu „Deweloper”/)
   assert.doesNotMatch(render(ProjectAccess, { ...projectAccess, selectedProjectId: 'removed-project' }), /Potwierdzony profil|Zleć zmianę/)
   assert.doesNotMatch(render(ProjectAccess, { ...projectAccess, onRequestProfileChange: undefined }), /Zleć zmianę/)
+})
+
+test('displays confirmed Developer services and the unavailable integrations', () => {
+  const html = render(ProjectAccess, { ...projectAccess, projects: ready([{
+    ...projectAccess.projects.value[0], access: ready('developer'),
+    availableServices: ['dependencies', 'browser'], services: ['dependencies'],
+  }]) })
+  assert.match(html, /type="checkbox"[^>]*checked=""[^>]*>Pobieranie publicznych zależności/)
+  assert.match(html, /type="checkbox"[^>]*disabled=""[^>]*>Prywatna poczta testowa \(niedostępna\)/)
+  assert.match(html, /Niedostępne: uwierzytelniony odczyt GitHub, zapis GitHub i zewnętrzne API/)
 })
 
 test('gates stop by session state and host-provided stop capability', () => {

@@ -27,13 +27,14 @@ class ToolFailed(Exception):
         self.status = TOOL_EXIT[name]
 
 
-def definitions(profile):
+def definitions(profile, services=('browser',)):
     return [{'type': 'function', 'function': {
         'name': name, 'description': description,
         'parameters': {'type': 'object', 'additionalProperties': False, 'required': list(keys),
                        'properties': {key: {'type': 'string'} for key in keys}}}}
             for name, (description, keys) in SPECS.items()
-            if profile == 'developer' or profile == 'read-only' and name == 'project_read']
+            if (profile == 'developer' and (name != 'project_browser' or 'browser' in services) or
+                profile == 'read-only' and name == 'project_read')]
 
 
 def validate(name, args, profile):

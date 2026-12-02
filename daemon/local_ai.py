@@ -18,10 +18,11 @@ from llama_cpp_transport import LocalTransport, TransportError
 import project_executor_sessions as sessions
 from project_isolation_preflight import REGISTRY, read_control_json
 from project_pilot import registered
-from project_registered_executor import ready_laravel_checkout
+from project_registered_executor import grant_services, ready_laravel_checkout
 from project_workspace import receive
 
 AGENT = 'local-llama-cpp'
+MANAGED_AGENTS = {AGENT: 'Lokalny llama.cpp'}
 TOOL_SOURCE = Path(tools.__file__)
 MODE = Path('/etc/devstack/auth.mode')
 
@@ -38,10 +39,17 @@ def fields(data, *keys):
         raise ValueError('Unexpected AI operation fields')
 
 
-def scope(journal, sid, project):
+def managed_agent(data):
+    agent = data.get('agent', AGENT)
+    if not isinstance(agent, str) or agent not in MANAGED_AGENTS:
+        raise ValueError('Unknown managed agent')
+    return agent
+
+
+def scope(journal, sid, project, agent=AGENT):
     session = sessions.lookup(journal, sid)
     req = session.request()
-    if req['project_id'] != project or req['agent_id'] != AGENT or req['profile'] not in sessions.AGENT_PROFILES:
+    if req['project_id'] != project or req['agent_id'] != agent or req['profile'] not in sessions.AGENT_PROFILES:
         raise ValueError('No matching local agent session')
     return session
 
@@ -86,12 +94,19 @@ def invoke_tools(req, batch):
             session = scope(journal, sid, project)
             if not admin_enabled() or session.request() != req:
                 raise ValueError('Local agent authorization changed')
+            if not sessions.permitted(session):
+                raise ValueError('Local agent authorization withdrawn')
+            if ('browser' not in grant_services(req['profile'], session.entry['binding'].get('services')) and
+                    any(name == 'project_browser' for name, _ in batch)):
+                raise ValueError('Managed browser is disabled for this assignment')
             started = sessions.dispatch(journal, sid, project, req['generation'], AGENT, req['profile'],
                                         listener=listener, read_tools=readonly)
             if started['state'] != 'starting':
                 raise ValueError('Session refused tool dispatch')
             identity = session.entry['identity']
             endpoint = session.record / 'terminal.sock'
+            output_fd = sessions.private_file(session.output, 65536)
+        completed = False
         try:
             deadline = time.monotonic() + 90
             while not select.select([listener], [], [], .2)[0]:
@@ -122,6 +137,7 @@ def invoke_tools(req, batch):
                                 raise ValueError('Tool result too large')
                             output.extend(receive(stream, length))
                         status, = struct.unpack('!i', receive(stream, 4))
+                        completed = True
                         if status:
                             name = next((tool for tool, code in tools.TOOL_EXIT.items() if code == status), None)
                             raise TransportError(name + '_failed' if name else 'tool_worker_failed')
@@ -135,12 +151,14 @@ def invoke_tools(req, batch):
                         for item, (name, _) in zip(result, batch))):
                 raise ValueError('Invalid managed tool result')
         finally:
-            with sessions.administrative_journal(sid=sid, project=project, agent=AGENT) as journal:
-                session = scope(journal, sid, project)
-                withdrawn = session.entry['state'] in sessions.TERMINAL and session.entry['reason'] != 'proof-passed'
-                ended = sessions.stop(journal, session)
-                if withdrawn or ended['state'] != 'finished':
-                    raise ValueError('Managed session stopped or requires recovery')
+            try:
+                with sessions.administrative_journal(sid=sid, project=project, agent=AGENT) as journal:
+                    session = scope(journal, sid, project)
+                    ended = sessions.complete_channel(journal, session, output_fd, completed)
+                    if ended['state'] not in ('authorized', 'starting', 'running'):
+                        raise ValueError('Managed session stopped or requires recovery')
+            finally:
+                os.close(output_fd)
         return result
 
 
@@ -313,33 +331,52 @@ class LocalAI:
                     continue
                 project = item['project_id']
                 eligible = item.get('isolation_id') == project and ready_laravel_checkout(item)
-                projects.append({'id': project, 'name': slug, 'eligible': eligible})
+                projects.append({'id': project, 'name': slug, 'eligible': eligible,
+                                 'private_mail': bool(item.get('local_mail'))})
             for sid, entry in journal.hot.items():
-                if entry['request']['agent_id'] == AGENT and entry['request']['profile'] in sessions.AGENT_PROFILES:
+                if (entry['request']['agent_id'] in MANAGED_AGENTS and
+                        entry['request']['profile'] in sessions.AGENT_PROFILES):
                     row = sessions.result(entry)
                     if row['state'] in ('authorized', 'starting', 'running') and not sessions.permitted(
                             sessions.DurableSession(journal.base, sid, entry)):
                         row = {**row, 'state': 'stopping'}
+                    if row['state'] in ('authorized', 'starting', 'running'):
+                        row['services'] = grant_services(row['profile'], entry['binding'].get('services'))
                     receipts.append(row)
         last_response = {response.req['project_id']: sid for sid, response in self.responses.items()}
-        return {'agent': AGENT, 'availability': self.availability(), 'projects': projects,
+        browser_installed = (Path('/opt/devstack-tools/current/playwright').is_dir() and
+                             Path('/opt/google/chrome/chrome').is_file())
+        mail_installed = Path('/opt/devstack-mailpit/mailpit').is_file()
+        for project in projects:
+            project['available_services'] = ['dependencies']
+            if browser_installed:
+                project['available_services'].append('browser')
+            if project.pop('private_mail') and mail_installed:
+                project['available_services'].append('private_mail')
+        return {'agent': AGENT, 'agents': [{'id': agent, 'name': name} for agent, name in MANAGED_AGENTS.items()],
+                'availability': self.availability(), 'projects': projects,
                 'sessions': receipts, 'last_response': last_response, 'admin': admin_enabled()}
 
     def profile(self, data):
-        fields(data, 'project', 'profile', 'generation', 'previous')
+        fields({key: value for key, value in data.items() if key not in ('agent', 'services')},
+               'project', 'profile', 'generation', 'previous')
+        agent = managed_agent(data)
         project, profile = sessions.identifier(data['project']), data['profile']
+        if 'services' in data and (profile != 'developer' or data['services'] is None):
+            raise ValueError('Services require a Developer assignment')
+        services = data.get('services')
         generation = sessions.identifier(data['generation'])
         previous = data['previous']
         if previous is not None:
             sessions.identifier(previous)
-        with sessions.administrative_journal(project=project, agent=AGENT) as journal:
+        with sessions.administrative_journal(project=project, agent=agent) as journal:
             current = next((row['request']['session_id'] for row in journal.hot.values()
-                            if row['request']['project_id'] == project and row['request']['agent_id'] == AGENT
+                            if row['request']['project_id'] == project and row['request']['agent_id'] == agent
                             and row['state'] not in sessions.TERMINAL), None)
             if profile in sessions.AGENT_PROFILES:
                 old = journal.generation(generation)
                 if old is not None:
-                    replay = sessions.start(journal, project, generation, AGENT, profile=profile)
+                    replay = sessions.start(journal, project, generation, agent, profile=profile, services=services)
                     if replay['state'] not in ('authorized', 'starting', 'running'):
                         raise ValueError('This assignment request has already ended')
                     return replay
@@ -348,21 +385,22 @@ class LocalAI:
             if profile == 'none':
                 if current is None:
                     registered(None, project_id=project)
-                with sessions.replacement(journal, project, AGENT) as receipt:
+                with sessions.replacement(journal, project, agent) as receipt:
                     return receipt
             if profile not in sessions.AGENT_PROFILES:
                 raise ValueError('Unknown access profile')
             registered(None, project_id=project)
-            receipt = sessions.start(journal, project, generation, AGENT, profile=profile)
+            receipt = sessions.start(journal, project, generation, agent, profile=profile, services=services)
             if receipt['state'] != 'authorized':
                 raise ValueError('Project authorization failed')
             return receipt
 
     def stop(self, data):
-        fields(data, 'project', 'session')
+        fields({key: value for key, value in data.items() if key != 'agent'}, 'project', 'session')
+        agent = managed_agent(data)
         project, sid = sessions.identifier(data['project']), sessions.identifier(data['session'])
-        with sessions.administrative_journal(sid=sid, project=project, agent=AGENT) as journal:
-            session = scope(journal, sid, project)
+        with sessions.administrative_journal(sid=sid, project=project, agent=agent) as journal:
+            session = scope(journal, sid, project, agent)
             result = sessions.stop(journal, session)
             if result['state'] not in sessions.TERMINAL:
                 raise ValueError('Session cleanup requires recovery')
@@ -425,7 +463,8 @@ class LocalAI:
                 if not sessions.permitted(session) or not os.path.samestat(os.fstat(lease), permit.stat()):
                     raise ValueError('Agent permission withdrawn')
                 body = {'model': model, 'messages': [{'role': 'user', 'content': prompt}], 'stream': True,
-                        'n': 1, 'tools': tools.definitions(req['profile'])}
+                        'n': 1, 'tools': tools.definitions(req['profile'], grant_services(
+                            req['profile'], session.entry['binding'].get('services')))}
                 response = Response(transport.chat(json.dumps(body).encode()), req)
                 allowed = authorization_guard(journal, session)
                 threading.Thread(target=response.run, args=(lease, permit, allowed), daemon=True).start()

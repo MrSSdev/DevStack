@@ -26,6 +26,7 @@ PROFILE = 'registered-read-proof'
 CHECKOUT_RO = 'registered-checkout-ro'
 CHECKOUT_RW = 'registered-checkout-rw'
 AGENT_PROFILES = ('read-only', 'developer')
+DEVELOPER_SERVICES = ('dependencies', 'browser', 'private_mail')
 CHECKOUT_PROFILES = (CHECKOUT_RO, CHECKOUT_RW)
 DIRECT_PROFILES = (*CHECKOUT_PROFILES, *AGENT_PROFILES)
 MARKER = 'source.txt'
@@ -385,6 +386,16 @@ def binding_for(request, registration, source, account):
     }
 
 
+def grant_services(profile, configured=None):
+    if configured is None:
+        return list(DEVELOPER_SERVICES) if profile == 'developer' else []
+    if (profile != 'developer' or type(configured) is not list or
+            any(type(service) is not str or service not in DEVELOPER_SERVICES for service in configured) or
+            len(configured) != len(set(configured))):
+        raise ValueError('Invalid Developer service selection')
+    return [service for service in DEVELOPER_SERVICES if service in configured]
+
+
 def registered_identity(session, identity_slot):
     request = session.request()
     registration = current_registration(request['project_id'])
@@ -414,6 +425,8 @@ def checkout_binding(session, expected_binding):
             if run([SYSTEMCTL, 'is-active', '--quiet', 'devstackd.service']).returncode:
                 raise ValueError('Agent grant controller is unavailable')
             binding['controller'] = runtime_invocation('devstackd.service')
+            if expected_binding is not None and 'services' in expected_binding:
+                binding['services'] = grant_services(request['profile'], expected_binding['services'])
         if expected_binding is not None and binding != expected_binding:
             raise ValueError('Registered checkout binding changed')
         yield root, binding, mapping
@@ -516,15 +529,18 @@ def launch_checkout(session, work, binding, hold_seconds):
             from project_browser import available, start_browser
             with tools_release() as (release, lock):
                 domain = binding['routing'][0]
+                services = grant_services(profile, binding.get('services'))
                 net, package_cert = prepare_network(mapping, Path(binding['path']).name, domain, lock, work,
-                                      browser=release is not None and available())
+                                      browser='browser' in services and release is not None and available(),
+                                      dependencies='dependencies' in services)
                 browser_dir = None
                 if net is not None:
                     try:
                         browser_dir = start_browser(session, work, domain, release, net)
                     finally:
                         os.close(net)
-                args = workspace_args(pinned, pinned.fds[0], mapping, binding, release, package_cert, browser_dir)
+                args = workspace_args(pinned, pinned.fds[0], mapping, binding, release, package_cert, browser_dir,
+                                      private_mail='private_mail' in services)
         elif channel:
             from project_workspace import file_data
             tool = Path(__file__).with_name('ai_project_tools.py')

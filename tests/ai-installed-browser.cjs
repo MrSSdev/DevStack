@@ -32,10 +32,12 @@ async function exercise(browser, mobile) {
     }
     if (mode === 'offline') {
       await page.getByText('Poza siecią', { exact: true }).waitFor();
+      assert.equal(await page.getByLabel('Agent', { exact: true }).inputValue(), 'local-llama-cpp');
       assert.ok(await page.getByRole('button', { name: 'Wyślij do modelu' }).isDisabled());
       console.log('PASS E2.5 installed offline provider and disabled send');
       return;
     }
+    await page.getByLabel('Agent', { exact: true }).selectOption('local-llama-cpp');
     await page.getByLabel('Projekt', { exact: true }).selectOption(project);
     const browserJson = url => page.evaluate(async path => {
       const response = await fetch(path);
@@ -106,13 +108,24 @@ async function exercise(browser, mobile) {
     assert.equal((await (await stopped).json()).result.session_id, row.session_id);
     await page.getByRole('status').filter({ hasText: 'Potwierdzony profil' }).getByText('Brak dostępu', { exact: true }).waitFor();
     assert.equal(await assigned(), undefined);
-    const developer = await change('Deweloper');
+    await change('Deweloper');
     assert.equal((await assigned()).profile, 'developer');
+    const browserPermission = page.getByRole('checkbox', { name: 'Zarządzana przeglądarka' });
+    assert.ok(await browserPermission.isChecked());
+    await browserPermission.uncheck();
+    const edited = page.waitForResponse(r => r.url() === origin + '/api/ai/profile' && r.request().method() === 'POST');
+    await page.getByRole('button', { name: 'Zleć zmianę profilu' }).click();
+    const editedReply = await edited;
+    assert.equal(editedReply.status(), 200);
+    assert.deepEqual(editedReply.request().postDataJSON().services, ['dependencies', 'private_mail']);
+    const restricted = (await editedReply.json()).result;
+    await page.getByText(restricted.session_id, { exact: true }).waitFor();
+    assert.deepEqual((await assigned()).services, ['dependencies', 'private_mail']);
     await startResponse();
-    assert.equal((await responseFor(developer)).state, 'streaming');
+    assert.equal((await responseFor(restricted)).state, 'streaming');
     await change('Brak dostępu');
     assert.equal(await assigned(), undefined);
-    assert.equal((await snapshot()).sessions.find(s => s.session_id === developer.session_id).reason, 'revoked');
+    assert.equal((await snapshot()).sessions.find(s => s.session_id === restricted.session_id).reason, 'revoked');
     await page.getByText('fixture-text-model', { exact: true }).first().waitFor();
     await page.evaluate(() => navigator.serviceWorker.ready);
     await page.reload();

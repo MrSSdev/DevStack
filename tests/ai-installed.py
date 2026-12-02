@@ -114,7 +114,7 @@ def runtime(panel, fixture, project, other):
          'assert reply == {"ok":False,"error":"Unauthorized local process"}')
     print('PASS E2.4a installed daemon rejects a non-panel Unix peer', flush=True)
     status = panel.snapshot()
-    assert status['admin'] and status['agent'] == 'local-llama-cpp'
+    assert status['admin'] and status['agents'] == [{'id': 'local-llama-cpp', 'name': 'Lokalny llama.cpp'}]
     panel.available('loading')
     panel.available('ready')
     fixture.scenario = 'unknown-health'
@@ -220,12 +220,14 @@ def runtime(panel, fixture, project, other):
         panel.finished(row, 'failed')
         assert not marker.exists()
         fixture.scenario = 'project-read'
-        panel.chat(row)
-        read = panel.finished(row, 'complete')
-        assert json.loads(read['tools'][0]['result'])['name']
-        print('PASS E2.4a managed RO source read and refused write batch', flush=True)
+        for _ in range(2):
+            panel.chat(row)
+            read = panel.finished(row, 'complete')
+            assert json.loads(read['tools'][0]['result'])['name']
+            assert support['session_command']('status', row['session_id'])['state'] == 'authorized'
+        print('PASS E2.4a repeated managed RO source reads and refused write batch', flush=True)
 
-        row = panel.profile(project, 'developer')
+        row = panel.profile(project, 'developer', row['session_id'])
         fixture.scenario = 'project'
         panel.chat(row)
         work = panel.finished(row, 'complete')
@@ -233,6 +235,12 @@ def runtime(panel, fixture, project, other):
                                                              'project_test', 'project_browser']
         assert marker.read_text() == work['tools'][1]['result'] and (project_path / 'public/build/manifest.json').is_file()
         print('PASS E2.4a installed Developer model tools edited and read Laravel source, built assets, ran PHP tests and opened managed Chromium', flush=True)
+        support['session_cleanup'](row['session_id'])
+        fixture.scenario = 'project-read'
+        panel.chat(row)
+        assert json.loads(panel.finished(row, 'complete')['tools'][0]['result'])['name']
+        assert support['session_command']('status', row['session_id'])['state'] == 'authorized'
+        print('PASS E2.2 second model tool response used the same Developer grant', flush=True)
 
         package = project_path / 'package.json'
         original = package.read_bytes()
@@ -245,8 +253,8 @@ def runtime(panel, fixture, project, other):
             package.write_text(json.dumps(data))
             script.write_text("const fs=require('fs');fs.writeFileSync('.programmer/ai-in-build','1');"
                               "setTimeout(()=>fs.writeFileSync('.programmer/ai-after-build','1'),15000)")
+            fixture.scenario = 'project'
             for action in ('stop', 'revoke'):
-                row = panel.profile(project, 'developer')
                 panel.chat(row)
                 def in_build():
                     work = panel.response(row)
@@ -261,6 +269,8 @@ def runtime(panel, fixture, project, other):
                 panel.finished(row, 'failed')
                 assert sibling_running()
                 started.unlink()
+                if action == 'stop':
+                    row = panel.profile(project, 'developer')
             time.sleep(15.5)
             assert not delayed.exists()
             print('PASS E2.4a active stop and revoke synchronously removed runtime resources and prevented later writes', flush=True)
