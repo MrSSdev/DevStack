@@ -71,6 +71,8 @@ if ($method === 'POST') {
             devstack_json(429, ['ok' => false, 'error' => 'Zbyt wiele prób. Spróbuj za 15 minut.']);
         }
         $password = $body['password'] ?? null;
+        // A concurrent policy or password change must require a fresh login.
+        $aiBinding = devstack_ai_login_binding();
         if (!is_string($password) || strlen($password) > 300 || !devstack_password_valid($password)) {
             devstack_login_limit(failure: true);
             devstack_json(401, ['ok' => false, 'error' => 'Nieprawidłowe hasło.']);
@@ -78,6 +80,7 @@ if ($method === 'POST') {
         devstack_login_limit(reset: true);
         session_regenerate_id(true);
         $_SESSION['authenticated'] = true;
+        $_SESSION['password_login'] = $aiBinding;
         $_SESSION['last_seen'] = time();
         $_SESSION['csrf'] = bin2hex(random_bytes(32));
         devstack_json(200, ['ok' => true, 'authenticated' => true, 'csrf' => $_SESSION['csrf']]);
@@ -113,6 +116,27 @@ $respond = static function(int $status, array $value, bool $executionFailed = fa
 
 // Authenticated route dispatch (guarded by notification policy).
 try {
+    if ($method === 'GET' && $path === '/api/ai/state') {
+        $admin = devstack_ai_admin();
+        session_write_close();
+        $state = $admin ? devstack_rpc('ai_state', []) : [
+            'agents' => [], 'admin' => false, 'sessions' => [], 'projects' => [],
+            'availability' => devstack_rpc('ai_availability', []),
+        ];
+        $respond(200, ['ok' => true, 'result' => $state]);
+    }
+    if ($method === 'GET' && preg_match('~^/api/ai/response/([0-9a-f]{32})/([0-9a-f]{32})$~D', $path, $ids)) {
+        if (!devstack_ai_admin()) $respond(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem.']);
+        session_write_close();
+        $respond(200, ['ok' => true, 'result' => devstack_rpc('ai_response', ['project' => $ids[1], 'session' => $ids[2]])]);
+    }
+    if ($method === 'POST' && in_array($path, ['/api/ai/profile', '/api/ai/stop', '/api/ai/chat', '/api/ai/cancel'], true)) {
+        if (!devstack_ai_admin() || $origin !== 'https://devstack.test') {
+            $respond(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem i żądanie z panelu DevStack.']);
+        }
+        session_write_close();
+        $respond(200, ['ok' => true, 'result' => devstack_rpc('ai_' . basename($path), $body)]);
+    }
     if ($method === 'GET' && $path === '/api/versions') {
         $respond(200, ['ok' => true, 'result' => [
             'core' => devstack_core_version(devstack_version_record(__DIR__ . '/../core-release.json'),

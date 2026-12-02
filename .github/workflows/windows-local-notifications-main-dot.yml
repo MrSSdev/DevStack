@@ -1,0 +1,26 @@
+name: Windows local notification launcher (branch verification)
+
+on:
+  push:
+    branches: [main, main-dot]
+  pull_request:
+    branches: [main, main-dot]
+    paths:
+      - 'windows/*notification*'
+      - 'windows/windows-layout*.ps1'
+      - 'windows/layout-directory-identity.cs'
+      - 'windows/initialize-windows-layout.ps1'
+      - 'scripts/windows-local-notification.ps1'
+      - 'docs/WINDOWS-COMPONENT-LAYOUT.md'
+      - 'docs/LOCAL-WINDOWS-NOTIFICATIONS.md'
+      - '.github/workflows/windows-local-notifications.yml'
+      - '.github/workflows/windows-local-notifications-main-dot.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    uses: ./.github/workflows/windows-local-notifications.yml
+    with:
+      verification_only: true

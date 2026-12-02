@@ -72,6 +72,24 @@ class CoreReleaseTests(unittest.TestCase):
                 if wanted == 'modified':
                     shutil.rmtree(self.source / '.git')
 
+    def test_pinned_stage_requires_matching_clean_build_and_leaves_stage_untouched(self):
+        core.build(self.source)
+        other = 'a' * 40
+        with self.assertRaisesRegex(ValueError, 'expected clean Git SHA'):
+            core.stage(self.source, self.target, other)
+        self.assertFalse(self.target.exists())
+        core.verify_revision(self.source, self.head)
+        core.stage(self.source, self.target, self.head)
+        self.assertEqual(self.release()['revision'], self.head)
+
+        (self.source / 'frontend/.env.local').touch()
+        with self.assertRaisesRegex(ValueError, 'checkout no longer matches'):
+            core.verify_revision(self.source, self.head)
+        core.build(self.source)
+        with self.assertRaisesRegex(ValueError, 'expected clean Git SHA'):
+            core.stage(self.source, self.target, self.head)
+        self.assertEqual(self.release()['revision'], self.head)
+
     def test_git_assume_unchanged_does_not_hide_modification(self):
         self.git('update-index', '--assume-unchanged', 'daemon/devstackd.py')
         (self.source / 'daemon/devstackd.py').write_text('Hidden edit')

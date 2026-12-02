@@ -1,0 +1,66 @@
+name: Core 0.2.0 release baseline
+
+on:
+  pull_request:
+    branches: [main-dot]
+    paths:
+      - '.github/workflows/core-baseline.yml'
+      - 'tests/core-baseline.*'
+  push:
+    branches: [main-dot]
+    paths:
+      - '.github/workflows/core-baseline.yml'
+      - 'tests/core-baseline.*'
+
+permissions:
+  contents: read
+
+env:
+  CORE_TARGET: 3db6b7a37cff4b7a8f4862e77b38e048a47b71f8
+  CORE_PREVIOUS: a4c7cc737746ea81fdc21e03b7de56d0f471bfd3
+
+jobs:
+  linux:
+    name: Ubuntu 26.04 / ${{ matrix.scenario }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [fresh, upgrade]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.after }}
+          path: harness
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CORE_TARGET }}
+          fetch-depth: 0
+          path: release
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install and verify the pinned release on systemd
+        run: bash harness/tests/core-baseline.sh "${{ matrix.scenario }}"
+      - name: Service status on failure
+        if: failure()
+        run: |
+          systemctl --failed --no-pager
+          systemctl show -p ActiveState -p Result -p ExecMainStatus devstackd php8.5-fpm nginx devstack-notifications.service
+
+  windows:
+    name: Windows / current-user Widgets registration fixtures
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CORE_TARGET }}
+          persist-credentials: false
+      - shell: powershell
+        run: |
+          if ((git rev-parse HEAD) -cne $env:CORE_TARGET) { throw 'Wrong release checkout' }
+          ./windows/test-widget-version.ps1

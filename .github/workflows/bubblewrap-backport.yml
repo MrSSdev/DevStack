@@ -2,11 +2,18 @@ name: Bubblewrap LTS backport experiment
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, main-dot]
     paths:
       - 'tests/bubblewrap-backport-ci.sh'
+      - 'tests/verify-ci-revision.sh'
       - 'daemon/project_mounts.py'
       - 'daemon/devstackd.py'
+      - 'daemon/*ai*.py'
+      - 'daemon/llama_cpp_*.py'
+      - 'backend/**/*.php'
+      - 'tests/ai-installed*'
+      - 'tests/test_local_ai.py'
+      - 'tests/fixtures/llama_cpp/**'
       - 'frontend/**'
       - 'framework-installers/**'
       - 'scripts/install.sh'
@@ -18,6 +25,11 @@ on:
       - 'daemon/project_idmap.py'
       - 'daemon/project_pilot.py'
       - 'daemon/project_executor.py'
+      - 'daemon/project_workspace.py'
+      - 'daemon/project_browser.py'
+      - 'daemon/programmer_browser*.cjs'
+      - 'tests/programmer-*'
+      - 'extensions/devstack-tools/mail/mailpit.py'
       - 'daemon/project_registered_executor.py'
       - 'daemon/project_executor_sessions.py'
       - 'daemon/project_isolation_preflight.py'
@@ -46,64 +58,34 @@ on:
       - 'tests/project-runtime-systemd-smoke.py'
       - 'tests/project-idmap-smoke.py'
       - 'tests/project_http_smoke.py'
+      - 'tests/bubblewrap_backport_source.py'
+      - 'tests/test_bubblewrap_backport_source.py'
       - 'tests/bubblewrap_backport_compat.py'
       - 'tests/test_bubblewrap_backport_compat.py'
       - '.github/workflows/bubblewrap-backport.yml'
   workflow_dispatch:
+    inputs:
+      verification_only:
+        description: Upload verification records only
+        type: boolean
+        default: false
   push:
-    branches: [main]
-    paths:
-      - 'tests/bubblewrap-backport-ci.sh'
-      - 'daemon/project_mounts.py'
-      - 'daemon/devstackd.py'
-      - 'frontend/**'
-      - 'framework-installers/**'
-      - 'scripts/install.sh'
-      - 'scripts/apply-update.sh'
-      - 'scripts/devstackd.service'
-      - 'scripts/devstack-baseline.py'
-      - 'tests/project-activation-ci.sh'
-      - 'tests/project-activation-smoke.py'
-      - 'daemon/project_idmap.py'
-      - 'daemon/project_pilot.py'
-      - 'daemon/project_executor.py'
-      - 'daemon/project_registered_executor.py'
-      - 'daemon/project_executor_sessions.py'
-      - 'daemon/project_isolation_preflight.py'
-      - 'tests/project-executor-*.py'
-      - 'tests/project_executor_workstation.py'
-      - 'tests/test_project_executor_workstation.py'
-      - 'tests/test_project_executor.py'
-      - 'tests/test_project_registered_executor.py'
-      - 'tests/test_project_executor_sessions.py'
-      - 'tests/test_hosting_session_recovery.py'
-      - 'tests/test_devstack_baseline.py'
-      - 'tests/test_installed_python_imports.py'
-      - 'tests/project-registered-pilot-smoke.py'
-      - 'tests/test_project_pilot.py'
-      - 'daemon/project_data_views.py'
-      - 'daemon/project_runtime_launch.py'
-      - 'daemon/project_runtime_identity.py'
-      - 'daemon/project_access.py'
-      - 'tests/test_project_access.py'
-      - 'tests/test_project_runtime_identity.py'
-      - 'daemon/project_runtime.py'
-      - 'daemon/project_http.py'
-      - 'daemon/project_lifecycle.py'
-      - 'tests/test_project_mounts.py'
-      - 'tests/project-mount-fd-smoke.py'
-      - 'tests/project-runtime-systemd-smoke.py'
-      - 'tests/project-idmap-smoke.py'
-      - 'tests/project_http_smoke.py'
-      - 'tests/bubblewrap_backport_compat.py'
-      - 'tests/test_bubblewrap_backport_compat.py'
-      - '.github/workflows/bubblewrap-backport.yml'
+    branches: [main, main-dot]
 
 permissions:
   contents: read
 
+env:
+  EVENT_REF: ${{ github.event.pull_request.base.ref && format('refs/heads/{0}', github.event.pull_request.base.ref) || github.event.ref }}
+  EVENT_DELETED: ${{ github.event.deleted }}
+  EVENT_BEFORE: ${{ github.event.before }}
+  EVENT_AFTER: ${{ github.event.after }}
+  EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+  EVENT_TOPIC: ${{ github.event.pull_request.head.sha }}
+
 jobs:
   backport:
+    if: github.repository == 'MrSSdev/DevStack' || github.event_name == 'workflow_dispatch'
     name: Authenticated source rebuild on Ubuntu 26.04 amd64
     runs-on: ubuntu-26.04
     timeout-minutes: 45
@@ -112,6 +94,18 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Record exact checkout under verification
+        shell: bash
+        run: |
+          case "$GITHUB_EVENT_NAME" in
+            push) bash tests/verify-ci-revision.sh integrated ;;
+            pull_request) bash tests/verify-ci-revision.sh candidate ;;
+            workflow_dispatch)
+              test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+              echo "event=$GITHUB_EVENT_NAME ref=$GITHUB_REF checkout=$GITHUB_SHA"
+              ;;
+            *) exit 1 ;;
+          esac
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -119,7 +113,7 @@ jobs:
         run: |
           bash -n tests/bubblewrap-backport-ci.sh
           python3 -m py_compile tests/bubblewrap_backport_compat.py tests/test_bubblewrap_backport_compat.py
-          python3 -m unittest discover -s tests -p test_bubblewrap_backport_compat.py -v
+          python3 -m unittest discover -s tests -p 'test_bubblewrap_backport_*.py' -v
       - name: Build, test and roll back the temporary package
         run: bash tests/bubblewrap-backport-ci.sh
       - name: Installed runtime diagnostics
@@ -128,8 +122,85 @@ jobs:
           sudo journalctl -u devstackd -u nginx -u php8.5-fpm -u devstack-mailpit -u 'devstack-pilot-*' --no-pager -n 180
           sudo tail -60 /var/log/nginx/error.log
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'push' && github.ref != 'refs/heads/main-dot' && github.base_ref != 'main-dot' && !inputs.verification_only
         with:
           name: bubblewrap-resolute-test-backport-amd64
           path: bubblewrap-backport-ci-output/
           if-no-files-found: error
           retention-days: 7
+      - name: Upload backport verification evidence
+        if: github.event_name == 'push' || github.ref == 'refs/heads/main-dot' || github.base_ref == 'main-dot' || inputs.verification_only
+        uses: actions/upload-artifact@v4
+        with:
+          name: bubblewrap-resolute-verification-amd64
+          path: |
+            bubblewrap-backport-ci-output/provenance.txt
+            bubblewrap-backport-ci-output/source-sha256.txt
+            bubblewrap-backport-ci-output/packaging-compat.diff
+          if-no-files-found: error
+          retention-days: 7
+
+  programmer:
+    if: >-
+      github.repository == 'MrSSdev/DevStack' &&
+      ((github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'main-dot')) ||
+       ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+        (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/main-dot')))
+    name: Installed Programmer, AI adapter and panel (${{ matrix.revision }})
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: ${{ fromJSON(github.event_name == 'pull_request' && '["candidate","topic"]' || github.event_name == 'push' && '["integrated"]' || '["manual"]') }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+      - name: Verify the immutable event checkout
+        shell: bash
+        env:
+          REVISION_MODE: ${{ matrix.revision }}
+        run: |
+          mkdir "$RUNNER_TEMP/programmer-evidence"
+          evidence="$RUNNER_TEMP/programmer-evidence/revisions.txt"
+          verifier=tests/verify-ci-revision.sh
+          if [[ $REVISION_MODE == topic ]]; then
+            bash "$verifier" candidate | tee "$evidence"
+            # Use the event candidate's verifier even for topics predating it.
+            cp "$verifier" "$RUNNER_TEMP/verify-ci-revision.sh"
+            verifier="$RUNNER_TEMP/verify-ci-revision.sh"
+            git switch --detach "$EVENT_TOPIC"
+          fi
+          bash "$verifier" "$REVISION_MODE" | tee -a "$evidence"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install and exercise the registered Programmer session
+        env:
+          PROGRAMMER_TOOLS_MODE: ${{ matrix.revision == 'topic' && 'fresh' || 'upgrade' }}
+        run: bash tests/bubblewrap-backport-ci.sh --programmer
+      - name: Retain exact checkout evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: programmer-revision-${{ matrix.revision }}-${{ github.sha }}
+          path: ${{ runner.temp }}/programmer-evidence/
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Preserve installed AI panel screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-panel-${{ matrix.revision }}
+          path: ${{ runner.temp }}/ai-panel-evidence/
+          if-no-files-found: ignore
+      - name: Diagnose installed services
+        if: failure()
+        run: |
+          systemctl --failed --no-pager
+          sudo journalctl -u devstackd.service -u 'devstack-executor-session-*' -u 'devstack-browser-*' --no-pager -n 100
+          sudo journalctl -b --grep='Programmer setup:|could not start:|Programmer browser unavailable:' --no-pager -n 20
+          sudo journalctl -k -b --grep='apparmor="DENIED".*(chrome|userns)' --no-pager -n 25 || true

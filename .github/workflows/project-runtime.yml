@@ -2,7 +2,7 @@ name: DevStack isolated PHP runtime prototype
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, main-dot]
     paths:
       - 'daemon/project_runtime.py'
       - 'daemon/project_pilot.py'
@@ -26,29 +26,7 @@ on:
       - 'tests/project-idmap-smoke.py'
       - '.github/workflows/project-runtime.yml'
   push:
-    branches: [main]
-    paths:
-      - 'daemon/project_runtime.py'
-      - 'daemon/project_pilot.py'
-      - 'tests/project-registered-pilot-smoke.py'
-      - 'tests/test_project_pilot.py'
-      - 'daemon/project_mounts.py'
-      - 'daemon/project_idmap.py'
-      - 'daemon/project_data_views.py'
-      - 'daemon/project_runtime_launch.py'
-      - 'daemon/project_runtime_identity.py'
-      - 'daemon/project_access.py'
-      - 'tests/test_project_access.py'
-      - 'tests/test_project_runtime_identity.py'
-      - 'tests/test_project_mounts.py'
-      - 'tests/project-mount-fd-smoke.py'
-      - 'daemon/project_http.py'
-      - 'daemon/project_lifecycle.py'
-      - 'tests/test_project_lifecycle.py'
-      - 'tests/project-runtime-systemd-smoke.py'
-      - 'tests/project-idmap-smoke.py'
-      - 'tests/project_http_smoke.py'
-      - '.github/workflows/project-runtime.yml'
+    branches: [main, main-dot]
   workflow_dispatch:
 
 permissions:

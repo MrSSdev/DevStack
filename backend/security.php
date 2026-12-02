@@ -73,6 +73,24 @@ function devstack_csrf_valid(mixed $token): bool
         hash_equals($_SESSION['csrf'], $token);
 }
 
+function devstack_ai_login_binding(): ?string
+{
+    $mode = '/etc/devstack/auth.mode';
+    $hash = @file_get_contents('/etc/devstack/auth.hash');
+    $info = @stat($mode);
+    if (trim((string)@file_get_contents($mode)) !== 'required' || !$info || !is_string($hash) || trim($hash) === '') {
+        return null;
+    }
+    return hash('sha256', $info['dev'] . '/' . $info['ino'] . '/' . $info['ctime'] . '/' . $hash);
+}
+
+function devstack_ai_admin(): bool
+{
+    $bound = $_SESSION['password_login'] ?? null;
+    $current = devstack_ai_login_binding();
+    return devstack_is_authenticated(true) && is_string($bound) && $current !== null && hash_equals($current, $bound);
+}
+
 /**
  * Encode RPC data as a JSON object even when the PHP array is empty.
  * Python devstackd validates that the "data" member is an object, not [].

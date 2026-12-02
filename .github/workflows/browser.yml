@@ -18,18 +18,20 @@ on:
       - 'scripts/devstack-notifications.timer'
       - 'scripts/notifications-worker.php'
       - 'scripts/install-mailpit.sh'
+      - 'tests/noble-fixture-apt.sh'
       - 'tests/browser-smoke.py'
       - 'tests/extensions-browser-smoke.py'
       - 'extensions/devstack-tools/**'
       - 'tests/windows-notification-systemd-smoke.py'
       - '.github/workflows/browser.yml'
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: browser-${{ github.ref }}
+  group: browser-${{ github.ref }}-${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/main-dot') && github.sha || 'latest' }}
   cancel-in-progress: true
 
 jobs:
@@ -93,10 +95,10 @@ jobs:
           test ! -L /opt
           sudo chmod go-w /opt
           mkdir -p "$HOME/projects"
-          printf '2\nDISABLE\n' | sudo bash scripts/install.sh
+          printf '2\nDISABLE\n' | sudo bash tests/noble-fixture-apt.sh bash scripts/install.sh
           sudo bash scripts/install-mailpit.sh
           composer global require laravel/installer:^5.33 --no-interaction --no-progress
-          sudo apt-get install -y libnss3-tools
+          sudo bash tests/noble-fixture-apt.sh apt-get install -y libnss3-tools
           echo '127.0.0.1 devstack.test' | sudo tee -a /etc/hosts
           sudo cp /var/lib/devstack/ca/rootCA.pem /usr/local/share/ca-certificates/devstack-browser.crt
           sudo update-ca-certificates

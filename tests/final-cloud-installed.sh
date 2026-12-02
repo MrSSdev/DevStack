@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+source /etc/os-release
+[[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted && $EUID != 0 ]]
+[[ $ID == ubuntu && $VERSION_ID == 26.04 && $(ps -p 1 -o comm=) == systemd ]]
+[[ $# == 1 && ( $1 == fresh || $1 == upgrade-rollback ) ]]
+test "$(git rev-parse HEAD)" = "$CORE_TARGET"
+test "$CORE_TARGET" = "$GITHUB_SHA"
+test "$CORE_PREVIOUS" = a4c7cc737746ea81fdc21e03b7de56d0f471bfd3
+git merge-base --is-ancestor "$CORE_PREVIOUS" "$CORE_TARGET"
+
+checkout="$HOME/projects/devstack-source"
+fixture="$GITHUB_WORKSPACE/tests/final-cloud-installed.py"
+evidence="$RUNNER_TEMP/core-evidence"
+initial="$CORE_TARGET"
+if [[ $1 == upgrade-rollback ]]; then initial="$CORE_PREVIOUS"; fi
+test ! -e /opt/devstack
+sudo test ! -e /etc/devstack
+test ! -L /opt && test "$(stat -c %u /opt)" = 0
+sudo chmod go-w /opt
+
+# The normal updater requires this checkout location and local branch name.
+# The VM's only upstream for it is a local repository pinned to this event.
+git branch final-acceptance-upstream "$CORE_TARGET"
+git branch final-acceptance-unrelated "$CORE_PREVIOUS"
+mkdir -p "$HOME/projects"
+git clone --no-local --single-branch --branch final-acceptance-upstream "$GITHUB_WORKSPACE" "$checkout"
+cd "$checkout"
+git switch -c main "$initial"
+git branch --set-upstream-to=origin/final-acceptance-upstream
+test "$(git rev-parse HEAD)" = "$initial"
+test -z "$(git status --porcelain)"
+bash scripts/build-frontend.sh
+printf '2\nDISABLE\n' | sudo bash scripts/install.sh
+
+ca=/usr/local/share/ca-certificates/devstack-activation.crt
+sudo install -m 0644 /var/lib/devstack/ca/rootCA.pem "$ca"
+sudo update-ca-certificates
+printf '127.0.0.1 devstack.test core-baseline.test\n' | sudo tee -a /etc/hosts
+mkdir -p "$HOME/.pki/nssdb"
+if [[ ! -f $HOME/.pki/nssdb/cert9.db ]]; then certutil -N --empty-password -d "sql:$HOME/.pki/nssdb"; fi
+certutil -A -d "sql:$HOME/.pki/nssdb" -n DevStack-acceptance -t 'C,,' -i "$ca"
+sudo apt-get install -y python3-venv
+python3 -m venv "$RUNNER_TEMP/acceptance-venv"
+py="$RUNNER_TEMP/acceptance-venv/bin/python"
+"$py" -m pip install playwright==1.60.0
+export NODE_EXTRA_CA_CERTS="$ca"
+cd "$RUNNER_TEMP"
+
+if [[ $1 == fresh ]]; then
+  "$py" "$fixture" installed fresh "$CORE_TARGET"
+  exit 0
+fi
+
+# Use the accepted E0 inventory for the install that predates Core records.
+mkdir -p legacy-layout/scripts
+git -C "$checkout" show 3db6b7a37cff4b7a8f4862e77b38e048a47b71f8:scripts/core-release.py > legacy-layout/scripts/core-release.py
+"$py" "$fixture" installed previous "$CORE_PREVIOUS"
+"$py" "$fixture" seed
+"$py" "$fixture" state before
+cd "$checkout"
+test "$(git rev-parse HEAD)" = "$CORE_PREVIOUS"
+test "$(git rev-parse '@{upstream}')" = "$CORE_TARGET"
+test -z "$(git status --porcelain)"
+
+# The previous checkout has no SHA option. Verify the trusted fixture origin
+# and advance only the checkout before running the new updater against it.
+if bash scripts/update.sh --expected-sha "$CORE_TARGET" > "$RUNNER_TEMP/legacy-update.log" 2>&1; then
+  echo 'The legacy updater unexpectedly accepted the SHA option.' >&2
+  exit 1
+fi
+grep -F 'Usage: bash scripts/update.sh [--windows-local-notifications]' "$RUNNER_TEMP/legacy-update.log"
+test "$(git rev-parse HEAD)" = "$CORE_PREVIOUS"
+test "$(git remote get-url origin)" = "$GITHUB_WORKSPACE"
+legacy_ref=refs/worktree/devstack-pin/legacy-fixture
+git fetch --no-tags --no-write-fetch-head --refmap= origin "refs/heads/final-acceptance-upstream:$legacy_ref"
+test "$(git rev-parse --verify "$legacy_ref^{commit}")" = "$CORE_TARGET"
+git update-ref --no-deref -d "$legacy_ref" "$CORE_TARGET"
+git merge --ff-only "$CORE_TARGET"
+test "$(git rev-parse HEAD)" = "$CORE_TARGET"
+
+sibling_ref=refs/worktree/devstack-pin/unrelated-fixture
+git update-ref "$sibling_ref" "$CORE_PREVIOUS" ''
+check_pin_cleanup() {
+  test "$(git for-each-ref --format='%(refname) %(objectname)' refs/worktree/devstack-pin/)" = "$sibling_ref $CORE_PREVIOUS"
+  test -z "$(find "$(git rev-parse --absolute-git-dir)" -maxdepth 1 -name 'devstack-pin.*' -print -quit)"
+}
+
+# Pause the updater's Git call after its fetch while another ordinary fetch
+# in this checkout records a different, benign commit in FETCH_HEAD.
+if (
+  git() {
+    command git "$@" || return
+    if [[ "$1" == fetch ]]; then
+      command git fetch --no-tags origin refs/heads/final-acceptance-unrelated >&2 &
+      wait "$!" || return
+      test "$(command git rev-parse --verify 'FETCH_HEAD^{commit}')" = "$CORE_PREVIOUS"
+    fi
+  }
+  export -f git
+  bash scripts/update.sh --expected-sha "$CORE_PREVIOUS"
+) > "$RUNNER_TEMP/update-mismatch.log" 2>&1; then
+  echo 'The updater unexpectedly accepted the wrong SHA.' >&2
+  exit 1
+fi
+grep -F "Expected Core SHA $CORE_PREVIOUS, but the fetched upstream is $CORE_TARGET; no deployment attempted." \
+  "$RUNNER_TEMP/update-mismatch.log" | tee "$evidence/update-mismatch.txt"
+test "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" = "$CORE_PREVIOUS"
+check_pin_cleanup
+test "$(git rev-parse HEAD)" = "$CORE_TARGET"
+cd "$RUNNER_TEMP"
+"$py" "$fixture" backups 0
+"$py" "$fixture" installed mismatch "$CORE_PREVIOUS"
+"$py" "$fixture" state mismatch
+cmp "$evidence/state-before.json" "$evidence/state-mismatch.json"
+cd "$checkout"
+
+unit=/etc/systemd/system/devstack-notifications.service
+cp "$unit" "$RUNNER_TEMP/notification-unit"
+restore_unit() {
+  sudo install -m 0644 "$RUNNER_TEMP/notification-unit" "$unit"
+  sudo systemctl daemon-reload
+}
+trap restore_unit EXIT
+printf '\n# Disposable rollback acceptance fixture\n' | sudo tee -a "$unit" >/dev/null
+if bash scripts/update.sh --expected-sha "$CORE_TARGET" > "$RUNNER_TEMP/update-failure.log" 2>&1; then
+  echo 'The owned post-swap unit mismatch did not cause rollback.' >&2
+  exit 1
+fi
+tail -30 "$RUNNER_TEMP/update-failure.log"
+check_pin_cleanup
+test "$(git rev-parse HEAD)" = "$CORE_TARGET"
+for marker in 'Notification unit differs: devstack-notifications.service' 'restoring previous installed application'; do
+  grep -F "$marker" "$RUNNER_TEMP/update-failure.log" | tee -a "$evidence/rollback-trigger.txt"
+done
+restore_unit
+trap - EXIT
+
+cd "$RUNNER_TEMP"
+"$py" "$fixture" backups 1
+"$py" "$fixture" installed restored "$CORE_PREVIOUS"
+"$py" "$fixture" state restored
+cmp "$evidence/state-before.json" "$evidence/state-restored.json"
+(cd "$checkout" && bash scripts/update.sh --expected-sha "$CORE_TARGET" && check_pin_cleanup)
+"$py" "$fixture" backups 2
+"$py" "$fixture" installed upgraded "$CORE_TARGET"
+"$py" "$fixture" state upgraded
+cmp "$evidence/state-before.json" "$evidence/state-upgraded.json"
+echo "PASS: SHA mismatch left $CORE_PREVIOUS installed, rollback restored it, and pinned retry installed $CORE_TARGET with preserved state" |
+  tee "$evidence/upgrade-result.txt"

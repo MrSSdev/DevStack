@@ -990,6 +990,13 @@ and Bubblewrap path. The developer's checkout, Git, secrets and runtime
 data remain outside this mount. See the threat model, compatibility checks
 and workstation acceptance in [the registered executor source proof](PROJECT-EXECUTOR-E2.1B.md).
 
+## Direct registered checkout (E2.1c)
+
+The installed controller runs a fixed administrator test on the actual
+checkout served by the registered Laravel project's PHP/HTTP pair. A
+per-session ID-mapped mount enforces RO or RW access and retains developer
+ownership. The public agent gate remains closed. See the [checkout contract
+and hosted acceptance](PROJECT-EXECUTOR-E2.1C.md).
 
 ## Instruction catalogue and managed agent sessions
 
@@ -1000,10 +1007,102 @@ verification workflow with unique recipients, exact origin and path checks,
 and preservation of the original signed URL. Instruction distribution and
 tool authorization are separate responsibilities.
 
-A future broker must authenticate project registration and agent session
-identity and enforce access for each requested operation. Managed sessions
-will receive only instructions matching the grants the runtime actually
-enforces. Shared Mailpit/DevStack Mail access remains unavailable until
-there is a broker. A project label, origin, recipient or discovered skill
-cannot substitute for authorization. Agent installation, native clients
-such as Codex and Qwen, and sandbox-specific CA trust remain future work.
+The installed Programmer session uses the registered grant and a private
+network namespace. Its browser imports the installation's public CA. Its
+Mail client reaches a separate Mailpit for that session when local mail is
+enabled. The trusted developer uses the existing shared mailbox. Native
+model clients and management UI remain future work.
+
+### Running a Programmer terminal
+
+The installed session controller accepts a command after the grant tuple.
+The operator issues a Developer grant for an isolated, registered Laravel
+checkout using the existing controller. Use the generation, agent and session
+ID from that grant receipt. For example, the following opens Bash. A pipe
+can also supply standard input to a command.
+
+```sh
+sudo /usr/bin/python3 -I -S /opt/devstack/daemon/project_executor_sessions.py \
+    start --agent developer "$project_id" "$generation" "$agent" "$session_id" -- /bin/bash
+```
+
+The command starts in the registered checkout at `/workspace`. Local Git
+history, installed dependencies, configuration and SQLite writes persist there
+under the checkout owner's identity. HOME, caches, browser profiles and the
+local mailbox live in the session. Instruction Manager's synchronized project
+links resolve to the active Tools release. Install Tools and opt into local
+mail for browser and mail workflows.
+
+The session has a fresh network namespace with loopback only. Start the
+project's HTTP development server on port 8000. For a Laravel checkout run
+`php -S 127.0.0.1:8000 -t public /run/programmer/laravel-router.php`. This
+adapter tells PHP that the registered listener terminated TLS and uses the
+framework's development router to serve the application and static assets. Open
+`https://$DEVSTACK_PROJECT_DOMAIN` in the session browser. The TLS listener
+uses that registration's installed certificate. For Vite, listen on 5173,
+set the origin to `https://$DEVSTACK_PROJECT_DOMAIN:5174`, and configure HMR
+with protocol `wss`, the project hostname and client port 5174. Only those two
+private backends are served. For Chromium, install DevStack Tools and the supported
+Google Chrome Stable package. The installed Playwright release drives the
+packaged browser at its vendor path under Ubuntu's existing security policy.
+It has its own private profile and NSS database, populated with the public
+DevStack CA. A separate systemd service runs under a separate systemd-managed user for each session.
+Its minimal read-only root contains the browser and its dependencies. Its
+private network namespace has only the project's HTTPS and Vite listeners.
+
+Run ordinary `playwright test` in the Programmer terminal. A CommonJS spec
+can open the session's page-action socket as follows.
+
+```js
+const { expect } = require('@playwright/test');
+const { connect } = require('/run/programmer/browser.cjs');
+// Inside a Playwright test callback
+const browser = await connect();
+try {
+    await browser.run('open', { path: '/login' });
+    await browser.run('fill', { label: 'Email address', value: 'fixture@example.test' });
+    const page = await browser.run('state');
+    expect(page.secure).toBe(true);
+} finally {
+    browser.close();
+}
+```
+
+One connection owns a browser at a time. Supported actions include opening
+a project page, filling a labeled field, clicking a named button, checking
+visible text or an input value, reloading and creating a fresh context.
+State includes the URL, TLS protocol, same-origin POST statuses, Vite update
+count and optional computed CSS custom property. The debugging pipe stays
+inside the service. A root-only host directory protects the socket. Only the registered terminal
+receives a read-only mount of its endpoint. Browser availability
+depends on the installed Chrome package and its native sandbox.
+
+When local mail is enabled and Mailpit is
+installed, SMTP listens on 1025 and the session's DevStack Mail client reads
+its own Mailpit API on 8025.
+
+Composer and npm resolve four registry and archive names onto distinct private
+listeners. Each listener accepts TLS for one exact name, validates the HTTP
+authority and accepts GET or HEAD. The relay constructs a new request with
+a fixed upstream Host and a small set of retrieval headers. It connects to
+a public IPv4 address resolved for that name and validates the upstream
+certificate against the host's system trust store using the same TLS name.
+This bounds named service access on shared addresses. Package paths within
+each approved origin are readable. The relay rejects Authorization and Cookie headers and write methods. The four origins are repo.packagist.org, api.github.com,
+codeload.github.com and registry.npmjs.org.
+
+The terminal's trust bundle includes a session-only non-CA TLS leaf for
+those four local listeners. Its private key stays with the relay and is
+removed from disk after initialization. The host trust store and the
+browser profile trust only their usual authorities and the configured
+project CA as applicable. Remote Git over SSH, MariaDB, Redis and other
+external services require separate support. The existing read-only and None grants cannot dispatch a terminal.
+
+Stop the session with the installed controller's `stop "$session_id"`, or
+withdraw the grant with `grant none "$project_id" "$agent"`. Systemd drains
+the browser service before stopping its bound executor, including the terminal,
+mail and forwarding processes. A fully disconnected terminal client ends the
+worker PID namespace even when the command is silent. Ordinary stdin EOF
+continues to work for piped commands. Cleanup verifies the browser cgroup is empty and the registered session UID has retired. A terminal has a 30-minute lifetime. Reopening a checkout uses the
+existing ownership, hardlink and nested-mount validation, including the
+65,536-entry enrollment limit.

@@ -64,7 +64,7 @@ def registry_lock(*, blocking=True):
     # registry writer. ExecStart only reads atomic snapshots.
     path = REGISTRY.parent / 'project-operations.lock'
     protected_parents(path)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    fd = os.open(path, os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_mode & 0o077 or info.st_nlink != 1:
@@ -193,16 +193,16 @@ class PrivateSources(PinnedProject):
         super().close()
 
 
-def mapped_view(source_fd, target, mapping, *, readonly):
+def mapped_view(source_fd, target, mapping, *, readonly, executable=False):
     target.mkdir(mode=0o700)
     target_fd = os.open(target, DIR_FLAGS)
     try:
-        publish_idmapped(source_fd, target_fd, mapping, readonly=readonly)
+        publish_idmapped(source_fd, target_fd, mapping, readonly=readonly, executable=executable)
     finally:
         os.close(target_fd)
     fd = os.open(target, DIR_FLAGS)
     try:
-        verify_data_view(source_fd, fd, mapping.runtime)
+        verify_data_view(source_fd, fd, mapping.runtime, executable=executable)
         if bool(os.fstatvfs(fd).f_flag & os.ST_RDONLY) != readonly:
             raise ValueError('Unexpected mapped access flags')
         return fd
@@ -257,12 +257,15 @@ def prepare_runtime(project_id, kind):
         smtp_dir.mkdir(mode=0o700)
         os.chown(smtp_dir, mapping.runtime_uid, mapping.runtime_gid)
     active = plan.runtime if kind == 'php' else plan
-    sockets = work / 'sockets'
-    sockets.mkdir(mode=0o700)
-    mount_command('/usr/bin/setfacl', '-m',
-                  'u:' + identity['account'] + ':rwx,u:www-data:--x', str(sockets))
+    # The www-data readiness probe runs as soon as systemd execs the launcher.
+    # Publish the directory only after the peer can traverse it.
+    pending = work / 'sockets.pending'
+    pending.mkdir(mode=0o700)
     mount_command('/usr/bin/setfacl', '-d', '-m',
-                  'u:www-data:rwX,g::---,o::---,m::rwx', str(sockets))
+                  'u:www-data:rwX,g::---,o::---,m::rwx', str(pending))
+    mount_command('/usr/bin/setfacl', '-m',
+                  'u:' + identity['account'] + ':rwx,u:www-data:--x', str(pending))
+    pending.rename(work / 'sockets')
     active.config.parent.mkdir(mode=0o755)
     active.config.parent.chmod(0o755)
     active.config.write_text(fpm_config(sendmail=sendmail) if kind == 'php' else plan.nginx_config(),
@@ -281,6 +284,15 @@ def prepare_runtime(project_id, kind):
         with PinnedProject(plan.runtime.project) as original:
             launch_stage('map-code-readonly')
             sources.root = mapped_view(original.root, views / 'code', mapping, readonly=True)
+            # Record the actual source of this service's mount. The running
+            # pair keeps the inode alive even if the developer renames it.
+            # RuntimeDirectory and config belong to this systemd invocation.
+            info = os.fstat(original.root)
+            fd = os.open(active.config.parent / 'checkout-root.json',
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+            with os.fdopen(fd, 'w') as stamp:
+                json.dump({'project_id': project_id, 'invocation': os.environ['INVOCATION_ID'],
+                           'root': [info.st_dev, info.st_ino]}, stamp)
             sources.device = mount_id(sources.root)
             if kind == 'php':
                 for relative in SHARED_DATA:
@@ -356,7 +368,8 @@ def revoke_registered_sessions(project_id):
     controller = INSTALLED.with_name('project_executor_sessions.py')
     # The older standalone hosted pilot fixture has no installed executor.
     if (not os.path.lexists(controller)
-            and not os.path.lexists(REGISTRY.parent / 'executor-sessions')):
+            and not os.path.lexists(REGISTRY.parent / 'executor-sessions')
+            and not os.path.lexists('/run/devstack-agent-permits')):
         return
     for name in ('project_executor_sessions.py', 'project_executor.py', 'project_registered_executor.py'):
         path = INSTALLED.with_name(name)

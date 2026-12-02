@@ -2,12 +2,9 @@ name: DevStack Tools
 
 on:
   push:
-    branches: [main]
-    paths:
-      - 'extensions/devstack-tools/**'
-      - '.github/workflows/devstack-tools.yml'
+    branches: [main, main-dot]
   pull_request:
-    branches: [main]
+    branches: [main, main-dot]
     paths:
       - 'extensions/devstack-tools/**'
       - '.github/workflows/devstack-tools.yml'
@@ -17,7 +14,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: devstack-tools-${{ github.ref }}
+  group: devstack-tools-${{ github.ref }}-${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/main-dot') && github.sha || 'latest' }}
   cancel-in-progress: true
 
 jobs:

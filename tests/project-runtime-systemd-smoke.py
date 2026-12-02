@@ -26,6 +26,8 @@ from project_http_smoke import exercise_http
 from project_lifecycle import RUNTIME_SECURITY_PROPERTIES
 from project_runtime_identity import IdentityError, provision_fixture, verify_binding
 
+FIXTURE_STOP_TIMEOUT = 5
+
 PHP = r'''<?php
 header('Content-Type: application/json');
 $root = dirname(__DIR__);
@@ -200,7 +202,7 @@ def start(unit, user, plan):
         *RUNTIME_SECURITY_PROPERTIES,
         '--property=KillMode=control-group',
         '--property=UMask=0007',
-        '--property=TimeoutStopSec=5s',
+        f'--property=TimeoutStopSec={FIXTURE_STOP_TIMEOUT}s',
         '--property=RuntimeMaxSec=180s',
         *plan.launch_argv())
     deadline = time.monotonic() + 15
@@ -210,15 +212,28 @@ def start(unit, user, plan):
         time.sleep(0.1)
     raise RuntimeError('FPM socket did not become ready: ' + unit)
 
-    
-def stop(unit):
+
+def stop_time_left(deadline, phase):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise AssertionError('Standalone FPM stop deadline expired while ' + phase)
+    return remaining
+
+
+def stop(unit, *, deadline=None):
+    phase = 'stopping unit ' + unit
+    timeout = 30 if deadline is None else min(30, stop_time_left(deadline, phase))
     result = subprocess.run(['systemctl', 'stop', unit], check=False,
-                            capture_output=True, text=True, timeout=30)
+                            capture_output=True, text=True, timeout=timeout)
+    phase = 'confirming unit state for ' + unit
+    timeout = 10 if deadline is None else min(10, stop_time_left(deadline, phase))
     state = subprocess.run(['systemctl', 'show', '-p', 'LoadState',
                             '-p', 'ActiveState', unit], check=False,
-                           capture_output=True, text=True, timeout=10)
+                           capture_output=True, text=True, timeout=timeout)
     values = dict(line.split('=', 1) for line in state.stdout.splitlines()
                   if '=' in line)
+    if deadline is not None:
+        stop_time_left(deadline, phase)
     # A --collect transient unit may already have disappeared.
     if values.get('LoadState') == 'not-found':
         return
@@ -226,15 +241,54 @@ def stop(unit):
         raise RuntimeError('Cannot confirm runtime stopped: ' + unit)
 
 
-def assert_socket_closed(path):
-    # A killed FPM may leave a stale pathname; check the listening endpoint.
-    with socket.socket(socket.AF_UNIX) as client:
-        client.settimeout(1)
-        try:
-            client.connect(str(path))
-        except (FileNotFoundError, ConnectionRefusedError):
+def assert_socket_closed(path, deadline):
+    # This standalone fixture has no socket activation. A stale pathname is
+    # fine, and a listener that outlives cgroup collection must still close.
+    phase = 'confirming socket closure at ' + str(path)
+    was_listening = False
+    while True:
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(min(1, stop_time_left(deadline, phase)))
+            try:
+                client.connect(str(path))
+            except (FileNotFoundError, ConnectionRefusedError):
+                closed = True
+            else:
+                closed = False
+        remaining = stop_time_left(deadline, phase)
+        if closed:
+            if was_listening:
+                print('Standalone FPM socket closed after cgroup drain', flush=True)
             return
-        raise AssertionError('Stopped runtime still accepts connections')
+        was_listening = True
+        time.sleep(min(0.05, remaining))
+
+
+def stop_standalone_fpm(unit, socket_path):
+    started = time.monotonic()
+    deadline = started + FIXTURE_STOP_TIMEOUT
+    events = Path('/sys/fs/cgroup/system.slice') / (unit + '.service') / 'cgroup.events'
+    if 'populated 1' not in events.read_text().splitlines():
+        raise RuntimeError('Cannot confirm live standalone FPM fixture: ' + unit)
+
+    stop(unit, deadline=deadline)
+    # A collected unit can be reported stopped while its FPM descendants
+    # finish exiting. Verify process teardown before the socket assertion.
+    phase = 'waiting for cgroup drain of ' + unit
+    while True:
+        stop_time_left(deadline, phase)
+        try:
+            drained = 'populated 0' in events.read_text().splitlines()
+        except FileNotFoundError:
+            drained = True
+        remaining = stop_time_left(deadline, phase)
+        if drained:
+            break
+        time.sleep(min(0.05, remaining))
+
+    assert_socket_closed(socket_path, deadline)
+    elapsed = FIXTURE_STOP_TIMEOUT - stop_time_left(deadline, 'finishing stop of ' + unit)
+    print(f'PASS: Standalone FPM cgroup drained and socket closed ({elapsed:.3f}s)', flush=True)
 
 
 def request(plan):
@@ -498,8 +552,7 @@ else:
             # Hand off the same fixture data to the real pair lifecycle. Never
             # run a legacy/direct FPM instance alongside the new pair.
             for index, unit in enumerate(units):
-                stop(unit)
-                assert_socket_closed(plans[index].sockets / 'php.sock')
+                stop_standalone_fpm(unit, plans[index].sockets / 'php.sock')
         exercise_http(base, token, plans, users, developer, identities, attempted,
                       as_user, stop, verify, host_net, pairs)
     except BaseException:

@@ -4,7 +4,7 @@
 # or fallback to an unsigned archive.
 set -Eeuo pipefail
 umask 022
-if (( EUID == 0 )) || (( $# != 0 )) ||
+if (( EUID == 0 || $# > 1 )) || [[ $# == 1 && $1 != --programmer ]] ||
    [[ "${GITHUB_ACTIONS:-}" != true || "${RUNNER_ENVIRONMENT:-}" != github-hosted ]]; then
     echo 'Only for an ordinary user on a disposable GitHub-hosted CI runner.' >&2
     exit 2
@@ -20,7 +20,7 @@ work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
 source_version=0.13.1-1
 version=0.13.1-1~ubuntu26.04.1+devstack1
-mkdir "$work/source" "$work/lists" "$work/cache" "$work/rollback" "$work/unpacked"
+mkdir "$work/rollback" "$work/unpacked"
 
 # Install binary dependencies exclusively from the runner's original LTS
 # sources, never from tenacious or another release.
@@ -54,24 +54,9 @@ test "$(dpkg-deb -f "$original" Version)" = "$old_version"
 test "$(dpkg-deb -f "$original" Architecture)" = "$old_arch"
 echo 'Verified original rollback package.'
 
-# Authenticate the newer *source index* with Ubuntu's archive keyring.
-# The separate list/cache directory is temporary and contains NO deb line.
-# No write to /etc/apt, no newer-suite binary indexes, no trust bypass.
-printf '%s\n' \
-    'deb-src [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] https://archive.ubuntu.com/ubuntu tenacious main' \
-    > "$work/source.list"
-opts=(
-    -o "Dir::Etc::sourcelist=$work/source.list"
-    -o "Dir::Etc::sourceparts=-"
-    -o "Dir::State::lists=$work/lists"
-    -o "Dir::Cache=$work/cache"
-    -o "Acquire::AllowInsecureRepositories=false"
-    -o "Acquire::AllowDowngradeToInsecureRepositories=false"
-    -o "APT::Get::AllowUnauthenticated=false"
-)
-apt-get "${opts[@]}" update
+# Each HTTPS mirror gets its own source-only APT index and download directory.
+python3 -I "$root/tests/bubblewrap_backport_source.py" "$work" "$source_version"
 cd "$work/source"
-apt-get "${opts[@]}" source --download-only --only-source "bubblewrap=$source_version"
 
 # Additionally pin the orig archive to the SHA-256 printed in the
 # verified upstream v0.13.1 release. A repack/different archive must be
@@ -122,6 +107,12 @@ test "$(stat -c '%a %u %g' /usr/bin/bwrap)" = '755 0 0'
 test -z "$(getcap /usr/bin/bwrap)"
 test "$(/usr/bin/bwrap --version)" = 'bubblewrap 0.13.1'
 cd "$root"
+if [[ ${1:-} == --programmer ]]; then
+    bash tests/programmer-installed-ci.sh
+    sudo apt-get -y --allow-downgrades --no-remove install "$original"
+    test "$(dpkg-query -W -f='${Version}' bubblewrap)" = "$old_version"
+    exit 0
+fi
 bash tests/project-sandbox-probe.sh
 python3 -I tests/project-mount-fd-smoke.py
 sudo env GITHUB_ACTIONS=true DEVSTACK_RUNTIME_CI=1 \

@@ -2082,7 +2082,9 @@ def instruction_manager():
 
 
 def extension_navigation(data):
-    return instruction_manager().navigation(data)
+    installed = instruction_manager().navigation(data)
+    return [*installed, {'id': 'local-ai', 'menu': {'label': 'AI', 'icon': 'package', 'order': 90},
+                         'view': 'local-ai', 'title': 'Panel AI'}]
 
 
 def extension_detail(data):
@@ -2109,7 +2111,29 @@ def extension_operation(data):
     return instruction_manager().operate(data)
 
 
-OPS = {'extension_navigation': extension_navigation, 'extension_detail': extension_detail,
+_local_ai = None
+
+
+def ai_operation(method, *, privileged=True):
+    def handle_ai(data):
+        from local_ai import LocalAI, admin_enabled
+        global _local_ai
+        if privileged and not admin_enabled():
+            raise InputError('Zaloguj się hasłem administratora, aby korzystać z sesji AI.')
+        if _local_ai is None:
+            _local_ai = LocalAI(config)
+        if method == 'availability':
+            if data:
+                raise InputError('Operacja nie przyjmuje parametrów.')
+            return _local_ai.availability()
+        return getattr(_local_ai, method)(data)
+    return handle_ai
+
+
+OPS = {'ai_availability': ai_operation('availability', privileged=False), 'ai_state': ai_operation('snapshot'),
+       'ai_profile': ai_operation('profile'), 'ai_stop': ai_operation('stop'), 'ai_chat': ai_operation('chat'),
+       'ai_cancel': ai_operation('cancel'), 'ai_response': ai_operation('response'),
+       'extension_navigation': extension_navigation, 'extension_detail': extension_detail,
        'extension_preview': extension_preview, 'extension_projects': extension_projects,
        'extension_operation': extension_operation, 'extension_summary': extension_summary,
        'extension_project_cards': extension_project_cards,
@@ -2157,14 +2181,15 @@ def handle(raw: bytes, *, serialize=False) -> bytes:
 
 
 def serve() -> None:
-    from project_executor_sessions import ERRORS as SESSION_ERRORS, reconcile as reconcile_sessions
+    from project_executor_sessions import (ERRORS as SESSION_ERRORS, reconcile as reconcile_sessions,
+                                           recovery_registry_lock)
     from project_pilot import registry_lock
 
     import windows_widgets_version
 
     developer_name = config()['dev_user']
     ensure_project_registry()
-    with registry_lock():
+    with recovery_registry_lock():
         try:
             reconcile_sessions(restart=True)
         except SESSION_ERRORS as exc:
@@ -2199,7 +2224,7 @@ def serve() -> None:
         if time.monotonic() >= next_session_check:
             next_session_check = time.monotonic() + 3
             try:
-                with registry_lock(blocking=False):
+                with recovery_registry_lock(blocking=False):
                     reconcile_sessions()
                 previous_session_error = None
             except BlockingIOError:

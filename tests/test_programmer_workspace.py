@@ -1,0 +1,150 @@
+import io
+import tempfile
+from types import SimpleNamespace
+from pathlib import Path
+import socket
+import ssl
+import struct
+import sys
+import threading
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
+import project_browser
+import project_workspace as workspace
+from project_executor import sandbox_argv
+
+
+class WorkspaceTests(unittest.TestCase):
+    def test_developer_argv_refuses_the_host_network(self):
+        with patch('project_executor.os.stat'), patch('project_executor.os.path.samestat', return_value=True):
+            with self.assertRaisesRegex(ValueError, 'own network namespace'):
+                sandbox_argv(3, None, None, None, {'profile': 'developer', 'argv': ['/bin/sh']})
+
+    def test_browser_unit_uses_its_session_identity_and_private_endpoint(self):
+        session = SimpleNamespace(session_id='00' * 16, unit='devstack-executor-session-fixture.service')
+        with tempfile.TemporaryDirectory() as directory, \
+                patch('project_browser.pwd.getpwnam', side_effect=KeyError), \
+                patch('project_browser.grp.getgrnam', side_effect=KeyError), \
+                patch('project_browser.subprocess.run') as run:
+            def publish_socket(*args, **kwargs):
+                path = Path(directory, 'browser-channel/endpoint/control.sock')
+                with socket.socket(socket.AF_UNIX) as listener:
+                    listener.bind(str(path))
+                    path.chmod(0o666)
+            run.side_effect = publish_socket
+            endpoint = project_browser.start_browser(session, Path(directory), 'owned.test', '/tools', 4)
+            args = run.call_args.args[0]
+            self.assertIn('--property=DynamicUser=yes', args)
+            self.assertIn('--property=User=dsb-' + 'a' * 26, args)
+            self.assertIn('--property=BindsTo=' + session.unit, args)
+            self.assertIn('--property=After=' + session.unit, args)
+            self.assertIn('--property=BindPaths=' + str(endpoint) + ':/run/browser', args)
+            self.assertEqual(endpoint.parent.stat().st_mode & 0o777, 0o700)
+
+    def test_browser_availability_requires_tools_and_the_supported_protected_chrome_package(self):
+        with tempfile.TemporaryDirectory() as directory:
+            release = Path(directory) / 'tools'
+            chrome = Path(directory) / 'chrome/chrome'
+            chrome.parent.mkdir()
+            chrome.touch()
+            metadata = release / 'playwright/node_modules/playwright/package.json'
+            metadata.parent.mkdir(parents=True)
+            with patch.object(project_browser, 'CHROME', chrome), \
+                    patch.object(project_browser, 'protected_parents') as parents, \
+                    patch.object(project_browser, 'protected_control') as protection, \
+                    patch.object(project_browser.subprocess, 'run') as dpkg:
+                self.assertFalse(project_browser.available(None))
+                self.assertFalse(project_browser.available(release))
+                dpkg.assert_not_called()
+                metadata.touch()
+                dpkg.return_value.stdout = f'other-chrome: {chrome}'
+                self.assertFalse(project_browser.available(release))
+                dpkg.return_value.stdout = f'google-chrome-stable: {chrome}'
+                self.assertTrue(project_browser.available(release))
+                parents.assert_any_call(metadata)
+                protection.assert_any_call(metadata, directory=False)
+                protection.side_effect = ValueError('Unprotected package')
+                self.assertFalse(project_browser.available(release))
+
+    def test_package_destination_requires_only_public_unicast_answers(self):
+        # DNS policy only. No network connection is attempted.
+        for answers in ([], ['127.0.0.1'], ['1.1.1.1', '10.0.0.1'], ['169.254.1.1'], ['224.0.0.1']):
+            with self.subTest(answers=answers), self.assertRaises(ValueError):
+                workspace.package_address(answers)
+        self.assertEqual(workspace.package_address(['1.1.1.1']), '1.1.1.1')
+
+    def test_package_relay_reconstructs_only_the_approved_origin(self):
+        name = 'repo.packagist.org'
+        request = workspace.package_request(
+            b'GET /packages.json HTTP/1.1\r\nHost: repo.packagist.org\r\n'
+            b'X-Unused: discard\r\nAccept: application/json\r\n\r\n', name)
+        self.assertIn(b'Host: repo.packagist.org\r\n', request)
+        self.assertIn(b'Accept: application/json\r\n', request)
+        self.assertNotIn(b'X-Unused', request)
+        for header in (b'Host: neighbor.test', b'Host: repo.packagist.org\r\nHost: neighbor.test'):
+            with self.assertRaises(ValueError):
+                workspace.package_request(b'GET / HTTP/1.1\r\n' + header + b'\r\n\r\n', name)
+
+    def test_github_relay_only_admits_anonymous_package_archives(self):
+        origins = {'api.github.com': '/repos/fixture/project/zipball/' + 'a' * 40,
+                   'codeload.github.com': '/fixture/project/legacy.zip/' + 'a' * 40}
+        for host, valid in origins.items():
+            def request(path, extra=''):
+                return f'GET {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n'.encode()
+            self.assertIn(valid.encode(), workspace.package_request(request(valid), host))
+            for invalid in (request('/repos/fixture/project'), request(valid + '?access_token=fixture'),
+                            request(valid, 'Authorization: Bearer fixture\r\n'),
+                            request(valid, 'Cookie: fixture=yes\r\n')):
+                with self.subTest(host=host, request=invalid), self.assertRaises(ValueError):
+                    workspace.package_request(invalid, host)
+
+    def test_session_package_leaf_authenticates_a_private_listener(self):
+        name = 'repo.packagist.org'
+        with tempfile.TemporaryDirectory() as temp:
+            pem, contexts = workspace.package_contexts(Path(temp))
+            self.assertFalse(list(Path(temp).iterdir()))
+        trust = ssl.create_default_context(cadata=pem)
+        client, server = socket.socketpair()
+        def respond():
+            with contexts[name].wrap_socket(server, server_side=True) as peer:
+                peer.sendall(b'fixture')
+        thread = threading.Thread(target=respond)
+        thread.start()
+        with trust.wrap_socket(client, server_hostname=name) as peer:
+            self.assertEqual(peer.recv(7), b'fixture')
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+
+    def test_command_gets_pipes_and_cannot_write_the_terminal_protocol(self):
+        script = ("import os,stat,sys; "
+                  "assert all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in range(3)); "
+                  "sys.stdout.buffer.write(sys.stdin.buffer.read()); sys.exit(23)")
+        client, worker = socket.socketpair()
+        with client, worker, client.makefile('rb') as stream:
+            client.sendall(b'shell input')
+            client.shutdown(socket.SHUT_WR)
+            self.assertEqual(workspace.execute(worker, [sys.executable, '-I', '-c', script]), 23)
+            length = int.from_bytes(workspace.receive(stream, 4), 'big')
+            self.assertEqual(workspace.receive(stream, length), b'shell input')
+
+    def test_stream_relays_binary_output_and_exit_code(self):
+        client, worker = socket.socketpair()
+
+        def respond():
+            with worker, worker.makefile('rb') as stream:
+                length = int.from_bytes(workspace.receive(stream, 4), 'big')
+                request = workspace.receive(stream, length)
+                worker.sendall(struct.pack('!I', length) + request + struct.pack('!Ii', 0, 17))
+
+        thread = threading.Thread(target=respond)
+        thread.start()
+        payload = b'with a NUL\0and newline\n'
+        with client, patch.object(workspace.os, 'read', return_value=b''), \
+                patch.object(workspace.sys, 'stdout') as out:
+            out.buffer = io.BytesIO()
+            self.assertEqual(workspace.stream_terminal(client, payload), 17)
+            self.assertEqual(out.buffer.getvalue(), payload)
+        thread.join(1)
+        self.assertFalse(thread.is_alive())

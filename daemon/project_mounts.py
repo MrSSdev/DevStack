@@ -151,13 +151,14 @@ def view_name(relative):
     return relative.replace('/', '-')
 
 
-def verify_data_view(source_fd, view_fd, runtime):
+def verify_data_view(source_fd, view_fd, runtime, *, executable=False):
+    flags = DATA_FLAGS & ~os.ST_NOEXEC if executable else DATA_FLAGS
     source, view = os.fstat(source_fd), os.fstat(view_fd)
     if (not os.path.samestat(source, view)
             or (source.st_uid, source.st_gid) == runtime
             or (view.st_uid, view.st_gid) != runtime
             or mount_id(source_fd) == mount_id(view_fd)
-            or os.fstatvfs(view_fd).f_flag & DATA_FLAGS != DATA_FLAGS):
+            or os.fstatvfs(view_fd).f_flag & DATA_FLAGS != flags):
         raise ValueError('Mapped data identity or mount flags mismatch')
 
 

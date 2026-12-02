@@ -1,0 +1,34 @@
+name: DevStack browser and real mailbox (branch verification)
+
+on:
+  push:
+    branches: [main, main-dot]
+  pull_request:
+    branches: [main-dot]
+    paths:
+      - 'frontend/**'
+      - 'backend/**'
+      - 'daemon/**'
+      - 'scripts/install.sh'
+      - 'scripts/core-release.py'
+      - 'scripts/read-windows-widgets.ps1'
+      - 'scripts/apply-update.sh'
+      - 'scripts/update.sh'
+      - 'scripts/devstack-notifications.service'
+      - 'scripts/devstack-notifications.timer'
+      - 'scripts/notifications-worker.php'
+      - 'scripts/install-mailpit.sh'
+      - 'tests/noble-fixture-apt.sh'
+      - 'tests/browser-smoke.py'
+      - 'tests/extensions-browser-smoke.py'
+      - 'extensions/devstack-tools/**'
+      - 'tests/windows-notification-systemd-smoke.py'
+      - '.github/workflows/browser.yml'
+      - '.github/workflows/browser-main-dot.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  candidate:
+    uses: ./.github/workflows/browser.yml

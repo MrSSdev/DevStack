@@ -4,8 +4,15 @@ on:
   push:
     branches: [test/windows-local-notifications, test/windows-component-layout]
   pull_request:
+    branches: ['**', '!main', '!main-dot']
     paths: ['windows/widgets/**', '.github/workflows/widgets-source.yml']
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      verification_only:
+        description: Verify without uploading distribution artifacts
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -23,7 +30,35 @@ jobs:
         run: |
           git rev-parse HEAD > source-commit.txt
           git archive --format=zip --output=devstack-source.zip HEAD
+      - name: Verify candidate source archive and commit metadata
+        if: inputs.verification_only || github.ref == 'refs/heads/main-dot'
+        env:
+          ARCHIVE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$ARCHIVE_COMMIT"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+          from zipfile import ZipFile
+
+          commit = os.environ['ARCHIVE_COMMIT']
+          if Path('source-commit.txt').read_text() != f'{commit}\n':
+              raise SystemExit('Source metadata does not match candidate commit')
+          tracked = subprocess.check_output(['git', 'ls-tree', '-r', '--name-only', '-z', commit])
+          with ZipFile('devstack-source.zip') as archive:
+              if archive.comment != commit.encode('ascii'):
+                  raise SystemExit('ZIP comment does not match candidate commit')
+              bad_member = archive.testzip()
+              if bad_member is not None:
+                  raise SystemExit(f'ZIP integrity check failed for {bad_member}')
+              files = sorted(member.filename.encode('utf-8') for member in archive.infolist() if not member.is_dir())
+              if files != sorted(tracked.removesuffix(b'\0').split(b'\0')):
+                  raise SystemExit('ZIP file list does not match the tracked candidate tree')
+          print(f'Verified source ZIP and metadata for {commit} ({len(files)} tracked files)')
+          PY
       - uses: actions/upload-artifact@v4
+        if: '!inputs.verification_only && github.ref != ''refs/heads/main-dot'''
         with:
           name: DevStack-Widget-Source
           path: |

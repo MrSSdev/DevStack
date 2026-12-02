@@ -1,6 +1,6 @@
 ---
 name: devstack-mail
-description: Use when a trusted local DevStack test expects an email after registration, address verification, password reset, or invitations, or when asked to read a specific local test message.
+description: Use when an authorized local DevStack test expects an email after registration, address verification, password reset, or invitations, or when asked to read a specific local test message.
 ---
 
 # DevStack Mail
@@ -27,6 +27,7 @@ For Laravel registration in Playwright:
    logs, screenshots, traces and reports.
 
 DevStack Mail reads without setting the Mailpit read flag. It does not open
-links. The inbox is shared by trusted local developers. Recipient and origin
-filters do not grant access. Managed isolated agents must wait for the
-DevStack permission broker.
+links. Trusted developers use the ordinary shared inbox. In a managed
+Programmer terminal, the launcher provides a separate Mailpit for that session
+when local mail is enabled. Use `devstack-mail` inside the terminal for its
+synthetic messages. The host and other sessions have separate mailboxes.
