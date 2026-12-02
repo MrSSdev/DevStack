@@ -120,7 +120,7 @@ try {
         $admin = devstack_ai_admin();
         session_write_close();
         $state = $admin ? devstack_rpc('ai_state', []) : [
-            'agent' => 'local-llama-cpp', 'admin' => false, 'sessions' => [], 'projects' => [],
+            'agents' => [], 'admin' => false, 'sessions' => [], 'projects' => [],
             'availability' => devstack_rpc('ai_availability', []),
         ];
         $respond(200, ['ok' => true, 'result' => $state]);

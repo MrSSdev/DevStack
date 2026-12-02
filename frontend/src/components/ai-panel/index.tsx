@@ -6,7 +6,7 @@ import type { PanelList } from './panel-state'
 
 export { AgentSessions, ProjectAccess, ProviderModelStatus }
 export type { AiSession, AgentSessionsProps } from './agent-sessions'
-export type { AiProject, AccessProfile, ProfileChangeRequest, ProjectAccessProps } from './project-access'
+export type { AiProject, AccessProfile, DeveloperService, ManagedAgent, ProfileChangeRequest, ProjectAccessProps } from './project-access'
 export type { AiModel, AiProvider } from './provider-model-status'
 export type { PanelList, PanelRead } from './panel-state'
 

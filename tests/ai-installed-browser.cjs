@@ -2,7 +2,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { chromium } = require('/opt/devstack-tools/current/playwright/node_modules/playwright');
+const { chromium } = require(process.env.AI_FIXTURE_PLAYWRIGHT ?? '/opt/devstack-tools/current/playwright/node_modules/playwright');
 
 const [mode, project] = process.argv.slice(2);
 const origin = 'https://devstack.test';
@@ -32,10 +32,12 @@ async function exercise(browser, mobile) {
     }
     if (mode === 'offline') {
       await page.getByText('Poza siecią', { exact: true }).waitFor();
+      assert.equal(await page.getByLabel('Agent', { exact: true }).inputValue(), 'local-llama-cpp');
       assert.ok(await page.getByRole('button', { name: 'Wyślij do modelu' }).isDisabled());
       console.log('PASS E2.5 installed offline provider and disabled send');
       return;
     }
+    await page.getByLabel('Agent', { exact: true }).selectOption('local-llama-cpp');
     await page.getByLabel('Projekt', { exact: true }).selectOption(project);
     const browserJson = url => page.evaluate(async path => {
       const response = await fetch(path);
@@ -54,18 +56,43 @@ async function exercise(browser, mobile) {
     }
     const assigned = async () => (await snapshot()).sessions.find(s => s.project_id === project &&
       !['finished', 'failed'].includes(s.state));
-    async function change(label) {
+    async function change(label, services) {
       await page.getByRole('radio', { name: label, exact: true }).check();
       const receipt = page.waitForResponse(r => r.url() === origin + '/api/ai/profile' && r.request().method() === 'POST');
       await page.getByRole('button', { name: 'Zleć zmianę profilu' }).click();
       const res = await receipt;
       assert.equal(res.status(), 200);
+      if (services) assert.deepEqual(res.request().postDataJSON().services, services);
       await page.getByRole('status').filter({ hasText: 'Potwierdzony profil' }).getByText(label, { exact: true }).waitFor();
       return (await res.json()).result;
+    }
+    if (mode === 'unavailable-workspace') {
+      await page.getByText(/Sprawdź publikację DevStack Tools/).waitFor();
+      const developer = page.getByRole('radio', { name: 'Deweloper', exact: true });
+      assert.ok(await developer.isChecked() && await developer.isDisabled());
+      assert.ok(await page.getByRole('button', { name: 'Zleć zmianę profilu' }).isDisabled());
+      await page.getByRole('radio', { name: 'Tylko odczyt', exact: true }).check();
+      assert.ok(await page.getByRole('button', { name: 'Zleć zmianę profilu' }).isEnabled());
+      console.log('PASS E2.5 broken Tools publication disables Developer selection and keeps Read-only available');
+      return;
+    }
+    if (mode === 'unavailable-browser') {
+      const granted = page.getByRole('checkbox', { name: /Zarządzana przeglądarka.*przyznana, obecnie niedostępna/ });
+      await granted.waitFor();
+      assert.ok(await granted.isChecked() && await granted.isDisabled());
+      await change('Brak dostępu');
+      await page.getByRole('radio', { name: 'Deweloper', exact: true }).check();
+      const unavailable = page.getByRole('checkbox', { name: 'Zarządzana przeglądarka (niedostępna)' });
+      assert.ok(await unavailable.isDisabled() && !await unavailable.isChecked());
+      await change('Deweloper', ['dependencies', 'private_mail']);
+      assert.deepEqual((await assigned()).services, ['dependencies', 'private_mail']);
+      console.log('PASS E2.5 fresh Developer form omitted unavailable Chromium and retained selectable defaults');
+      return;
     }
     let row = await change('Tylko odczyt');
     assert.equal((await assigned()).session_id, row.session_id);
     await page.getByRole('radio', { name: 'Deweloper', exact: true }).check();
+    assert.ok(await page.getByRole('checkbox', { name: 'Zarządzana przeglądarka', exact: true }).isChecked());
     const prior = row.session_id;
     const replaced = await adminRequest('profile', { project, profile: 'read-only', previous: prior,
       generation: require('node:crypto').randomBytes(16).toString('hex') });
@@ -77,7 +104,23 @@ async function exercise(browser, mobile) {
     assert.ok(await page.getByRole('button', { name: 'Zleć zmianę profilu' }).isDisabled());
     async function startResponse() {
       await page.getByLabel('Polecenie').fill('Show stream progress for my assigned project.');
-      await page.getByRole('button', { name: 'Wyślij do modelu' }).click();
+      const send = page.getByRole('button', { name: 'Wyślij do modelu' });
+      await send.and(page.locator(':enabled')).waitFor();
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await send.click({ timeout: 5000 });
+          break;
+        } catch (error) {
+          // On a narrow viewport, a real notification can cover Send.
+          const message = String(error);
+          if (attempt === 2 || !message.includes('toast-host') || !message.includes('intercepts pointer events')) throw error;
+          const close = page.locator('[data-slot="toast"]:not([data-ending-style])')
+            .getByRole('button', { name: 'Zamknij powiadomienie', exact: true });
+          for (let remaining = await close.count(); remaining > 0 && await close.count(); remaining--) {
+            await close.first().click();
+          }
+        }
+      }
       await page.getByText('Hello', { exact: true }).waitFor();
       await page.getByRole('status').filter({ hasText: 'Odbieranie odpowiedzi' }).waitFor();
     }
@@ -106,13 +149,24 @@ async function exercise(browser, mobile) {
     assert.equal((await (await stopped).json()).result.session_id, row.session_id);
     await page.getByRole('status').filter({ hasText: 'Potwierdzony profil' }).getByText('Brak dostępu', { exact: true }).waitFor();
     assert.equal(await assigned(), undefined);
-    const developer = await change('Deweloper');
+    await change('Deweloper', ['dependencies', 'browser', 'private_mail']);
     assert.equal((await assigned()).profile, 'developer');
+    const browserPermission = page.getByRole('checkbox', { name: 'Zarządzana przeglądarka' });
+    assert.ok(await browserPermission.isChecked());
+    await browserPermission.uncheck();
+    const edited = page.waitForResponse(r => r.url() === origin + '/api/ai/profile' && r.request().method() === 'POST');
+    await page.getByRole('button', { name: 'Zleć zmianę profilu' }).click();
+    const editedReply = await edited;
+    assert.equal(editedReply.status(), 200);
+    assert.deepEqual(editedReply.request().postDataJSON().services, ['dependencies', 'private_mail']);
+    const restricted = (await editedReply.json()).result;
+    await page.getByText(restricted.session_id, { exact: true }).waitFor();
+    assert.deepEqual((await assigned()).services, ['dependencies', 'private_mail']);
     await startResponse();
-    assert.equal((await responseFor(developer)).state, 'streaming');
+    assert.equal((await responseFor(restricted)).state, 'streaming');
     await change('Brak dostępu');
     assert.equal(await assigned(), undefined);
-    assert.equal((await snapshot()).sessions.find(s => s.session_id === developer.session_id).reason, 'revoked');
+    assert.equal((await snapshot()).sessions.find(s => s.session_id === restricted.session_id).reason, 'revoked');
     await page.getByText('fixture-text-model', { exact: true }).first().waitFor();
     await page.evaluate(() => navigator.serviceWorker.ready);
     await page.reload();

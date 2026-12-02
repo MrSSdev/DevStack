@@ -43,6 +43,31 @@ class WorkspaceTests(unittest.TestCase):
             self.assertIn('--property=BindPaths=' + str(endpoint) + ':/run/browser', args)
             self.assertEqual(endpoint.parent.stat().st_mode & 0o777, 0o700)
 
+    def test_browser_availability_requires_tools_and_the_supported_protected_chrome_package(self):
+        with tempfile.TemporaryDirectory() as directory:
+            release = Path(directory) / 'tools'
+            chrome = Path(directory) / 'chrome/chrome'
+            chrome.parent.mkdir()
+            chrome.touch()
+            metadata = release / 'playwright/node_modules/playwright/package.json'
+            metadata.parent.mkdir(parents=True)
+            with patch.object(project_browser, 'CHROME', chrome), \
+                    patch.object(project_browser, 'protected_parents') as parents, \
+                    patch.object(project_browser, 'protected_control') as protection, \
+                    patch.object(project_browser.subprocess, 'run') as dpkg:
+                self.assertFalse(project_browser.available(None))
+                self.assertFalse(project_browser.available(release))
+                dpkg.assert_not_called()
+                metadata.touch()
+                dpkg.return_value.stdout = f'other-chrome: {chrome}'
+                self.assertFalse(project_browser.available(release))
+                dpkg.return_value.stdout = f'google-chrome-stable: {chrome}'
+                self.assertTrue(project_browser.available(release))
+                parents.assert_any_call(metadata)
+                protection.assert_any_call(metadata, directory=False)
+                protection.side_effect = ValueError('Unprotected package')
+                self.assertFalse(project_browser.available(release))
+
     def test_package_destination_requires_only_public_unicast_answers(self):
         # DNS policy only. No network connection is attempted.
         for answers in ([], ['127.0.0.1'], ['1.1.1.1', '10.0.0.1'], ['169.254.1.1'], ['224.0.0.1']):
@@ -61,6 +86,19 @@ class WorkspaceTests(unittest.TestCase):
         for header in (b'Host: neighbor.test', b'Host: repo.packagist.org\r\nHost: neighbor.test'):
             with self.assertRaises(ValueError):
                 workspace.package_request(b'GET / HTTP/1.1\r\n' + header + b'\r\n\r\n', name)
+
+    def test_github_relay_only_admits_anonymous_package_archives(self):
+        origins = {'api.github.com': '/repos/fixture/project/zipball/' + 'a' * 40,
+                   'codeload.github.com': '/fixture/project/legacy.zip/' + 'a' * 40}
+        for host, valid in origins.items():
+            def request(path, extra=''):
+                return f'GET {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n'.encode()
+            self.assertIn(valid.encode(), workspace.package_request(request(valid), host))
+            for invalid in (request('/repos/fixture/project'), request(valid + '?access_token=fixture'),
+                            request(valid, 'Authorization: Bearer fixture\r\n'),
+                            request(valid, 'Cookie: fixture=yes\r\n')):
+                with self.subTest(host=host, request=invalid), self.assertRaises(ValueError):
+                    workspace.package_request(invalid, host)
 
     def test_session_package_leaf_authenticates_a_private_listener(self):
         name = 'repo.packagist.org'

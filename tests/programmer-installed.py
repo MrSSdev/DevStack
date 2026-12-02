@@ -38,6 +38,78 @@ def grant(profile, registration=None):
     return receipt
 
 
+def service_selection(receipt, sibling_is_running):
+    test_agent = 'service-policy-fixture'
+    slots = ('dependencies', 'browser', 'private_mail')
+    workload = r'''
+import pathlib, socket, subprocess, sys, time
+
+def curl(*args):
+    return subprocess.run(['/usr/bin/curl', '--fail', '--silent', '--max-time', '6',
+                           '-o', '/dev/null', *args]).returncode == 0
+
+enabled = sys.argv[1]
+assert curl('https://registry.npmjs.org/is-number/latest') == (enabled == 'dependencies')
+if enabled != 'dependencies':
+    assert not curl('--resolve', 'registry.npmjs.org:443:127.60.0.5', 'https://registry.npmjs.org/is-number/latest')
+else:
+    archive = 'https://api.github.com/repos/laravel/livewire-starter-kit/zipball/8e54da01418915757eb9f6e4bbb4f5213651bb17'
+    assert curl('-H', 'Accept: application/vnd.github+json', archive)
+    assert not curl('-H', 'Authorization: Bearer synthetic-fixture', archive)
+    assert not curl(archive + '?access_token=synthetic-fixture')
+
+browser = pathlib.Path('/run/programmer/browser/control.sock')
+if enabled == 'browser':
+    subprocess.run(['/usr/bin/node', '-e', "require('/run/programmer/browser.cjs').connect()"
+                    ".then(async b => { await b.run('state'); process.exit(0) })"
+                    ".catch(e => { console.error(e); process.exit(1) })"], check=True, timeout=30)
+else:
+    with socket.socket(socket.AF_UNIX) as client:
+        assert not browser.exists() and client.connect_ex(str(browser)) != 0
+
+if enabled == 'private_mail':
+    for attempt in range(30):
+        if curl('http://127.0.0.1:8025/api/v1/messages'):
+            break
+        time.sleep(.2)
+    else:
+        raise AssertionError('Private Mailpit unavailable')
+else:
+    for port in (1025, 8025):
+        with socket.socket() as peer:
+            assert peer.connect_ex(('127.0.0.1', port)) != 0
+
+# Disabling services never disables normal checkout access or project tools.
+assert pathlib.Path('composer.json').is_file()
+subprocess.run(['/usr/bin/git', 'status', '--short'], stdout=subprocess.DEVNULL, check=True)
+'''
+    identity = lambda row: subprocess.check_output(command(row, '/usr/bin/id', '-u'),
+                                                    stdin=subprocess.DEVNULL, timeout=90).strip()
+    try:
+        for service in slots:
+            selection = grant_cli('grant', 'developer', project_id, secrets.token_hex(16), test_agent,
+                                  '--services', service)
+            assert selection['state'] == 'authorized'
+            if service == slots[0]:
+                owned_uid, other_uid = identity(receipt), identity(selection)
+                assert owned_uid != other_uid and min(int(owned_uid), int(other_uid)) >= 1500000000
+                wrong = {**selection, 'agent_id': receipt['agent_id']}
+                assert subprocess.run(command(wrong, '/usr/bin/true'), stdin=subprocess.DEVNULL,
+                                      capture_output=True, timeout=20).returncode == 2
+            subprocess.run(command(selection, '/usr/bin/python3', '-I', '-S', '-c', workload, service),
+                           stdin=subprocess.DEVNULL, check=True, timeout=120)
+            assert grant_cli('status', selection['session_id'])['state'] == 'authorized'
+            support['session_cleanup'](selection['session_id'])
+            print(f'PASS E2.2 terminal policy enabled only {service}', flush=True)
+        assert grant_cli('stop', receipt['session_id'])['state'] == 'finished'
+        assert grant_cli('status', selection['session_id'])['state'] == 'authorized'
+        assert sibling_is_running()
+    finally:
+        grant_cli('grant', 'none', project_id, test_agent)
+    assert sibling_is_running()
+    print('PASS E2.2 peer-checked distinct identities, exact stop and pair revoke preserved independent grants', flush=True)
+
+
 def alive(sid):
     row = grant_cli('status', sid, success=None)
     if row['state'] in ('failed', 'finished', 'recovery_required'):
@@ -226,6 +298,19 @@ const fs = require('node:fs');
                 browser_errors.append(f'{action}: {marker}')
                 print('Browser lifecycle precondition:', browser_errors[-1], flush=True)
             if action == 'stop':
+                units = [support['executor_unit'](active['session_id'])]
+                if browser:
+                    units.append(browser[0])
+                for unit in units:
+                    group = Path('/sys/fs/cgroup/system.slice', unit)
+                    sample = {}
+                    for name in ('memory.current', 'memory.peak', 'memory.max',
+                                 'pids.current', 'pids.max', 'cpu.stat', 'cpu.max'):
+                        try:
+                            sample[name] = (group / name).read_text().strip()
+                        except OSError:
+                            continue
+                    print('Programmer resource sample', unit, json.dumps(sample), flush=True)
                 assert grant_cli('stop', active['session_id'])['reason'] == 'stopped'
             else:
                 assert grant_cli('grant', 'none', project_id, agent)['state'] == 'revoked'
@@ -297,7 +382,7 @@ const fs = require('node:fs');
     receipt = grant('developer')
     result = subprocess.run(command(receipt, '/bin/bash', '.programmer/programmer-workspace.sh',
                                     sibling, private), stdin=subprocess.DEVNULL, timeout=1000)
-    assert grant_cli('status', receipt['session_id'])['state'] == 'finished'
+    assert grant_cli('status', receipt['session_id'])['state'] == 'authorized'
     support['session_cleanup'](receipt['session_id'])
     with sqlite3.connect(f'file:{project}/database/database.sqlite?mode=ro', uri=True) as db:
         assert db.execute('SELECT name FROM users WHERE email=?',
@@ -305,20 +390,20 @@ const fs = require('node:fs');
         if result.returncode == 0:
             assert db.execute('SELECT name FROM users WHERE email=?',
                               ('programmer@example.test',)).fetchone() == ('Programmer Saved',)
-    reopened = grant('developer')
     persisted = """set -eu
 test -s .env && test -s database/database.sqlite
 test -s public/build/manifest.json && test -s vendor/autoload.php
 git log -1 --format=%s | grep -Fx 'Load profile assets from the local project'
 php artisan config:show programmer | grep -F registered-checkout
 """
-    subprocess.run(command(reopened, '/bin/sh', '-c', persisted),
+    subprocess.run(command(receipt, '/bin/sh', '-c', persisted),
                    stdin=subprocess.DEVNULL, timeout=120, check=True)
-    support['session_cleanup'](reopened['session_id'])
+    support['session_cleanup'](receipt['session_id'])
     assert all(p.read_text() == 'owned test marker\n' for p in (private, sibling))
     assert 'programmer@example.test' not in json.dumps(support['mailpit']()).lower()
     assert neighbor_task.poll() is None and alive(other['session_id'])
-    print('PASS: reopened checkout preserved local Git commit, dependencies, configuration and SQLite data', flush=True)
+    print('PASS: same grant reopened the checkout and preserved local Git commit, dependencies, configuration and SQLite data', flush=True)
+    service_selection(receipt, lambda: neighbor_task.poll() is None and alive(other['session_id']))
     print('PASS: host mailbox, sibling session and private credential fixture stayed isolated after cleanup', flush=True)
     assert not browser_errors, browser_errors
     assert result.returncode == 0, f'Programmer workload returned {result.returncode}'
