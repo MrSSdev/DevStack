@@ -6,14 +6,61 @@ set -Eeuo pipefail
 umask 077
 
 windows_local=0
-if [[ "${1:-}" == --windows-local-notifications ]]; then
-  windows_local=1
-  shift
-fi
-if [[ "$#" -ne 0 ]]; then
-  echo 'Usage: bash scripts/update.sh [--windows-local-notifications]' >&2
+expected_sha=''
+usage() {
+  echo 'Usage: bash scripts/update.sh [--expected-sha FULL_SHA] [--windows-local-notifications]' >&2
   exit 2
-fi
+}
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --windows-local-notifications)
+      [[ "$windows_local" -eq 0 ]] || usage
+      windows_local=1
+      shift
+      ;;
+    --expected-sha)
+      [[ -z "$expected_sha" && "${2:-}" =~ ^[0-9a-fA-F]{40}$ ]] || usage
+      expected_sha="${2,,}"
+      shift 2
+      ;;
+    *) usage ;;
+  esac
+done
+
+require_expected_sha() {
+  if [[ "$2" != "$expected_sha" ]]; then
+    echo "Expected Core SHA $expected_sha, but $1 is $2; no deployment attempted." >&2
+    exit 1
+  fi
+}
+
+fetch_upstream_sha() (
+  set -e
+  git_dir="$(git rev-parse --absolute-git-dir)"
+  pin_dir="$(mktemp -d "$git_dir/devstack-pin.XXXXXXXXXX")"
+  pin_ref="refs/worktree/devstack-pin/${pin_dir##*/}"
+  pin_owned=0
+  pin_sha=''
+  cleanup_pin() {
+    local status=$? ref_sha
+    if [[ "$pin_owned" -eq 1 ]] && ref_sha="$(git rev-parse --verify -q "$pin_ref")"; then
+      git update-ref --no-deref -d "$pin_ref" "${pin_sha:-$ref_sha}" || status=1
+    fi
+    rmdir -- "$pin_dir" || status=1
+    exit "$status"
+  }
+  trap cleanup_pin EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  # Reserve a fresh, worktree-local ref. The explicit refmap keeps the fetch
+  # out of remote-tracking refs and --no-write-fetch-head leaves FETCH_HEAD alone.
+  git update-ref --no-deref "$pin_ref" "$(git rev-parse --verify HEAD)" ''
+  pin_owned=1
+  git fetch --no-tags --no-write-fetch-head --refmap= -- "$1" "+$2:$pin_ref" >&2
+  pin_sha="$(git rev-parse --verify "$pin_ref^{commit}")"
+  printf '%s\n' "$pin_sha"
+)
 
 if [[ "$EUID" -eq 0 ]]; then
   echo 'Run scripts/update.sh as your normal Ubuntu developer account (without sudo).' >&2
@@ -48,11 +95,28 @@ fi
 
 echo '[1/5] Verify source code...'
 if [[ "$branch" == main ]]; then
-  git pull --ff-only
+  if [[ -z "$expected_sha" ]]; then
+    git pull --ff-only
+  else
+    # Fetch the same configured upstream as an ordinary update, then merge
+    # only the immutable, matching commit. A missing upstream ref is fatal.
+    read -r upstream_remote upstream_ref <<< "$(git for-each-ref \
+      --format='%(upstream:remotename) %(upstream:remoteref)' refs/heads/main)"
+    if [[ -z "$upstream_remote" || -z "$upstream_ref" ]]; then
+      echo 'The main checkout has no configured upstream; no deployment attempted.' >&2
+      exit 1
+    fi
+    upstream_sha="$(fetch_upstream_sha "$upstream_remote" "$upstream_ref")"
+    require_expected_sha 'the fetched upstream' "$upstream_sha"
+    git merge --ff-only "$upstream_sha"
+  fi
 else
   # Test exactly the checked-out, reviewed SHA. No implicit fetch or merge
   # after the user has selected and verified the experimental commit.
   git log -1 --oneline
+fi
+if [[ -n "$expected_sha" ]]; then
+  require_expected_sha 'the checkout HEAD' "$(git rev-parse --verify HEAD)"
 fi
 
 # The protected marker is the existing opt-in, even if Windows files
@@ -108,6 +172,11 @@ python3 -m py_compile daemon/devstackd.py daemon/extension_manifest.py daemon/ex
 
 echo '[4/5] Building frontend as non-root...'
 bash scripts/build-frontend.sh
+apply_args=()
+if [[ -n "$expected_sha" ]]; then
+  python3 -I -S scripts/core-release.py verify-revision "$expected_sha"
+  apply_args=(--expected-sha "$expected_sha")
+fi
 
 if [[ "$windows_local" -eq 1 ]]; then
   echo '[Windows] Preparing optional local notifications...'
@@ -145,7 +214,7 @@ if [[ "$windows_local" -eq 1 ]]; then
 fi
 
 echo '[5/5] Applying staged update with root-controlled rollback...'
-if ! sudo bash scripts/apply-update.sh; then
+if ! sudo bash scripts/apply-update.sh "${apply_args[@]}"; then
   if [[ "$windows_local" -eq 1 ]]; then
     echo 'Linux deployment failed. The Windows component may be installed, but the transport marker has not been changed. Retry or uninstall as described in docs/LOCAL-WINDOWS-NOTIFICATIONS.md.' >&2
   fi

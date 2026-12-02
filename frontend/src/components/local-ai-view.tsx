@@ -3,6 +3,7 @@ import { AiPanel, type AccessProfile, type AiProject, type AiSession, type AiPro
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { request, runOperation } from '@/lib/api'
+import { useChatDraft } from './use-chat-draft'
 
 type Receipt = { session_id: string; project_id: string; profile: AccessProfile; state: AiSession['state'] }
 type Snapshot = {
@@ -22,7 +23,7 @@ const responseLabel: Record<Reply['state'], string> = {
 const terminal = (receipt: Receipt) => receipt.state === 'finished' || receipt.state === 'failed'
 
 function useRead<T>(url: string | null, revision: number) {
-  const [received, setReceived] = useState<{ url: string; value?: T; error?: string }>()
+  const [received, setReceived] = useState<{ url: string; revision: number; value?: T; error?: string }>()
   useEffect(() => {
     if (!url) return
     const controller = new AbortController()
@@ -30,9 +31,9 @@ function useRead<T>(url: string | null, revision: number) {
     async function read() {
       try {
         const value = await request<T>('GET', url!, undefined, undefined, controller.signal)
-        if (!controller.signal.aborted) setReceived({ url: url!, value })
+        if (!controller.signal.aborted) setReceived({ url: url!, revision, value })
       } catch {
-        if (!controller.signal.aborted) setReceived({ url: url!, error: 'Nie udało się potwierdzić stanu w DevStack.' })
+        if (!controller.signal.aborted) setReceived({ url: url!, revision, error: 'Nie udało się potwierdzić stanu w DevStack.' })
       } finally {
         if (!controller.signal.aborted) timer = setTimeout(read, document.hidden ? 10000 : 1500)
       }
@@ -47,7 +48,6 @@ export function LocalAiView({ csrf }: { csrf: string }) {
   const [revision, setRevision] = useState(0)
   const [project, setProject] = useState('')
   const [modelChoice, setModelChoice] = useState('')
-  const [prompt, setPrompt] = useState('')
   const [mutation, setMutation] = useState<Mutation>()
   const state = useRead<Snapshot>('/api/ai/state', revision)
   const snapshot = state?.value
@@ -63,15 +63,26 @@ export function LocalAiView({ csrf }: { csrf: string }) {
   const models = availability?.state === 'ready' ? availability.models : []
   const model = models.includes(modelChoice) ? modelChoice : models[0]
   const unavailable = state?.error ? { state: 'error' as const, message: state.error } : { state: 'loading' as const }
+  const draftScope = snapshot && (snapshot.admin ? JSON.stringify([selected, active?.session_id]) : null)
+  // Keep the visible draft while refreshing. Sending requires both reads from the current revision.
+  const readsConfirmed = state?.revision === revision && response?.revision === revision
+  const chatTarget = enabled && readsConfirmed && selected && model && active?.state === 'authorized' && reply &&
+    reply.state !== 'streaming' && reply.state !== 'executing'
+    ? { project: selected, session: active.session_id, model }
+    : undefined
+  const draft = useChatDraft(draftScope, chatTarget)
 
   async function operate(op: string, body: Record<string, unknown>, target: Mutation) {
+    draft.invalidateSubmission()
     setMutation(target)
+    let failure: string | undefined
     const result = await runOperation('/api/ai/' + op, csrf, body, {
       title: 'Operacja AI',
-      onError: error => setMutation({ ...target, error: error instanceof Error ? error.message : 'Odmowa operacji.' }),
+      onError: error => { failure = error instanceof Error ? error.message : 'Odmowa operacji.' },
     })
-    if (result !== undefined) setMutation(undefined)
     setRevision(value => value + 1)
+    if (result !== undefined) setMutation(undefined)
+    else if (failure !== undefined) setMutation({ ...target, error: failure })
   }
 
   const providers: PanelList<AiProvider> = availability ? { state: 'ready', value: [{
@@ -99,7 +110,10 @@ export function LocalAiView({ csrf }: { csrf: string }) {
     {snapshot && !snapshot.admin && <p role="status">Przydziały, sesje i rozmowy wymagają zalogowania hasłem administratora.</p>}
     <AiPanel providers={providers} projectAccess={{
       agent: { id: snapshot?.agent ?? '', name: snapshot?.agent ?? 'Lokalny llama.cpp' }, projects,
-      selectedProjectId: selected ?? null, onProjectChange: id => { setProject(id); setPrompt('') },
+      selectedProjectId: selected ?? null, onProjectChange: id => {
+        if (id !== selected) draft.invalidateSubmission()
+        setProject(id)
+      },
       onRequestProfileChange: snapshot?.admin ? change => {
         if (busy) return
         const target = { op: 'profile', project: change.projectId, profile: change.profile }
@@ -118,12 +132,12 @@ export function LocalAiView({ csrf }: { csrf: string }) {
           {!models.length && <option value="">Brak dostępnego modelu</option>}
           {models.map(id => <option key={id}>{id}</option>)}
         </select></label>
-        <label className="block">Polecenie<textarea maxLength={8192} value={prompt} onChange={e => setPrompt(e.target.value)}
+        <label className="block">Polecenie<textarea maxLength={8192} value={draft.prompt} onChange={e => draft.edit(e.target.value)}
           className="block min-h-16 w-full rounded-md border bg-background p-2"/></label>
-        <div className="flex flex-wrap gap-2"><Button disabled={!enabled || !model || !prompt.trim() || active?.state !== 'authorized' ||
-          !reply || reply.state === 'streaming' || reply.state === 'executing'}
-          onClick={() => { if (active) void operate('chat', { project: selected, session: active.session_id, prompt, model },
-            { op: 'chat', project: active.project_id }) }}>Wyślij do modelu</Button>
+        <div className="flex flex-wrap gap-2"><Button disabled={!draft.canSubmit} onClick={() => {
+          const submission = draft.takeSubmission()
+          if (submission) void operate('chat', submission, { op: 'chat', project: submission.project })
+        }}>Wyślij do modelu</Button>
           {selected && responseSessionId && reply?.state === 'streaming' && reply.response_id && <Button variant="outline" disabled={!enabled}
             onClick={() => void operate('cancel', { project: selected, session: responseSessionId, response: reply.response_id },
               { op: 'cancel', project: selected })}>Anuluj odpowiedź</Button>}</div>
