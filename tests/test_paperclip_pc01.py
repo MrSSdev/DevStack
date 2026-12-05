@@ -29,7 +29,8 @@ COMPANY, AGENT, RUN, ISSUE, PROJECT, COMMENT, OTHER = (
     f'40000000-0000-4000-8000-{n:012d}' for n in range(1, 8))
 LOCAL, SID, GENERATION = 'a' * 32, 'b' * 32, 'c' * 32
 POLICY = {'api_port': 3443, 'api_cert_sha256': '0' * 64, 'company_id': COMPANY,
-          'agent_id': AGENT, 'projects': {PROJECT: LOCAL}, 'late_write_issue_ids': []}
+          'agent_id': AGENT, 'projects': {PROJECT: LOCAL}, 'late_write_issue_ids': [],
+          'config_stamp': (1, 2, 3, 4, 5)}
 
 
 def token(**overrides):
@@ -151,7 +152,8 @@ class PaperclipDispatch(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(pilot, 'load_policy', return_value=POLICY))
         self.enterContext(patch.object(caps, 'read', return_value={
-            'profile': 'developer', 'revision': 'd' * 32, 'draining': False}))
+            'profile': 'developer', 'revision': 'd' * 32, 'draining': False,
+            'binding': caps.project_binding(LOCAL, POLICY)}))
 
     def test_replay_claim_is_exclusive_across_reopen(self):
         with tempfile.TemporaryDirectory() as work, patch.object(sessions, 'SESSION_STATE', Path(work) / 'sessions'), \
@@ -317,9 +319,11 @@ class PaperclipDispatch(unittest.TestCase):
         conn, wrapper = socket.socketpair()
         api = SimpleNamespace(policy=POLICY, run=RUN)
         grant = {'project_id': LOCAL, 'session_id': SID, 'generation': GENERATION, 'profile': 'developer'}
-        permit = {'request': grant, 'binding': {'path': '/home/test/projects/executor-accept-paperclip-a', 'services': []}}
+        binding = caps.project_binding(LOCAL, POLICY)
+        permit = {'request': grant, 'binding': {'path': '/home/test/projects/executor-accept-paperclip-a', 'services': []},
+                  'paperclip_binding': binding}
         with conn, wrapper, tempfile.NamedTemporaryFile() as output:
-            session = Mock(output=Path(output.name), entry={'state': 'authorized'})
+            session = Mock(output=Path(output.name), entry={'state': 'authorized', 'paperclip_binding': binding})
             session.request.return_value = grant
             session.observe.return_value = ('active', '1' * 32)
             dispatch = Mock(return_value={'state': 'starting'})
@@ -518,7 +522,8 @@ class PaperclipSettlementRecovery(unittest.TestCase):
         self.assertTrue(self.marker.exists())
         self.assertIsNone(pilot.read_settlement(RUN, SID))
         with self.assertRaisesRegex(sessions.SessionError, 'no longer available'):
-            sessions.dispatch(journal, SID, LOCAL, GENERATION, pilot.AGENT, 'read-only')
+            sessions.dispatch(journal, SID, LOCAL, GENERATION, pilot.AGENT, 'read-only',
+                              paperclip={'cap_revision': '1' * 32})
         receipt = sessions.refresh(journal, session)
         self.assertEqual(receipt['settlement'], 'confirmed')
         self.assertFalse(self.marker.exists())

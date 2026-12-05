@@ -1,5 +1,6 @@
 """Installed, model-free Paperclip PC-01 acceptance on disposable Ubuntu CI."""
 from http.cookiejar import CookieJar
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import socket
 import stat
 import subprocess
 import sys
+from threading import Event, Thread
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -380,7 +382,51 @@ class NoRedirects(HTTPRedirectHandler):
         return None
 
 
-def proxy(api_port, tls_port):
+class ReleaseGate:
+    """Hold one fixture issue's authority check after its worker connects."""
+
+    def __init__(self):
+        self.session = None
+        self.arrived = Event()
+        self.released = Event()
+        self.timed_out = Event()
+        gate = self
+
+        class GateRequest(BaseHTTPRequestHandler):
+            def log_message(self, _format, *_args):
+                return
+
+            def do_GET(self):
+                if self.headers.get('Authorization') or self.headers.get('X-Paperclip-Run-Id'):
+                    self.send_error(403)
+                    return
+                if gate.session:
+                    marker = Path(CONTROLLER_STATE) / ('session-' + gate.session) / 'paperclip-pc01.json'
+                    if admin('test', '-f', marker, check=False).returncode == 0:
+                        gate.arrived.set()
+                        if not gate.released.wait(3.5):
+                            gate.timed_out.set()
+                            self.send_error(503)
+                            return
+                self.send_response(204)
+                self.end_headers()
+
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), GateRequest)
+        self.port = self.server.server_port
+        self.thread = Thread(target=self.server.serve_forever)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self.released.set()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+
+
+def proxy(api_port, tls_port, gate, gated_issue):
     # The installed controller invokes Nginx from its private /tmp namespace.
     admin('install', '-m', '0700', '-d', TLS_DIR)
     cert, key = TLS_DIR / 'proxy.pem', TLS_DIR / 'proxy-key.pem'
@@ -393,6 +439,20 @@ server {{
     ssl_certificate {cert};
     ssl_certificate_key {key};
     access_log off;
+    location = /api/issues/{gated_issue} {{
+        auth_request /pc01-fixture-gate;
+        proxy_pass http://127.0.0.1:{api_port};
+        proxy_set_header Host 127.0.0.1:{api_port};
+        proxy_set_header Authorization $http_authorization;
+        proxy_set_header X-Paperclip-Run-Id $http_x_paperclip_run_id;
+    }}
+    location = /pc01-fixture-gate {{
+        internal;
+        proxy_pass http://127.0.0.1:{gate.port};
+        proxy_pass_request_body off;
+        proxy_pass_request_headers off;
+        proxy_set_header Content-Length "";
+    }}
     location /api/ {{
         proxy_pass http://127.0.0.1:{api_port};
         proxy_set_header Host 127.0.0.1:{api_port};
@@ -522,10 +582,11 @@ def verify_drain(sid, cgroup=None):
 
 
 class Cases:
-    def __init__(self, paperclip, company, agent, projects, local, late):
+    def __init__(self, paperclip, company, agent, projects, local, late, gate):
         self.paperclip, self.company, self.agent = paperclip, company, agent
         self.projects, self.local, self.late = projects, local, late
         self.session = None
+        self.gate = gate
         self.root = PROJECTS / A
         self.receipts = Path(os.environ['PC01_EVIDENCE_DIR']) / 'cases.jsonl'
 
@@ -554,6 +615,18 @@ class Cases:
         assert result['cap']['revision'] != previous_revision
         return result
 
+    def project_cap(self):
+        script = '''
+import json, sys
+sys.path.insert(0, '/opt/devstack/daemon')
+from paperclip_project_cap import read
+from project_executor_sessions import registry_lock
+with registry_lock():
+    state = read(sys.argv[1])
+    print(json.dumps({key: state[key] for key in ('profile', 'revision', 'draining')}))
+'''
+        return json.loads(admin('/usr/bin/python3', '-I', '-S', '-c', script, self.local[A]).stdout)
+
     def cap_denied(self, name):
         checkpoint = controller_checkpoint()
         cursor = worker_journal_cursor()
@@ -561,6 +634,32 @@ class Cases:
         claim_without_dispatch(run)
         assert controller_checkpoint() == checkpoint
         assert not worker_starts_since(cursor)
+
+    def change_cap_before_release(self, revision):
+        name = 'project-cap-before-release'
+        issue = self.late[name]
+        self.gate.session = sid = self.session
+        run = self.wake(issue)
+        try:
+            assert self.gate.arrived.wait(12), 'worker never reached the held release check'
+            marker = self.invocation(sid)
+            assert (marker['run_id'], marker['cap_revision']) == (run, revision)
+            cgroup = admin('systemctl', 'show', '--property=ControlGroup', '--value', SUPPORT['executor_unit'](sid)).stdout.strip()
+            assert cgroup and (Path('/sys/fs/cgroup' + cgroup) / 'cgroup.events').exists()
+            output = Path(CONTROLLER_STATE) / ('session-' + sid) / 'output'
+            admin('test', '-f', output)
+            admin('test', '!', '-s', output)
+            increased = self.set_project_cap(revision, 'developer')
+            assert increased['drain'] == 'not_required'
+            admin('test', '!', '-s', output)
+        finally:
+            self.gate.released.set()
+        assert not self.gate.timed_out.is_set(), 'authority gate elapsed before the cap changed'
+        assert self.paperclip.settled(issue, run)['status'] == 'failed'
+        self.settlement(sid, run, 'authorized', 'stopped')
+        verify_drain(sid, cgroup)
+        self.record(name, issue=issue, run=run, session=sid, first_release_fenced=True, verified_drain=True)
+        return increased['cap']
 
     def status(self):
         return SUPPORT['session_command']('status', self.session, success=None)
@@ -974,11 +1073,13 @@ class Cases:
         self.denied('unmapped-project', project='unmapped')
         self.grant('developer')
         self.cap_denied('project-cap-default-deny')
-        cap = self.set_project_cap('0' * 32, 'read-only')['cap']
+        cap = self.set_project_cap(self.project_cap()['revision'], 'read-only')['cap']
         self.cap_denied('project-cap-refuses-developer-grant')
+        SUPPORT['session_command']('grant', 'none', self.local[A], AGENT)
+        self.cap_denied('project-cap-positive-no-grant')
         self.grant('read-only')
         self.allowed('read-only', 'write denied (EROFS)')
-        cap = self.set_project_cap(cap['revision'], 'developer')['cap']
+        cap = self.change_cap_before_release(cap['revision'])
         self.grant('developer')
         self.allowed('read-write', 'create, edit and delete verified')
         self.denied('sibling-no-grant', project=B)
@@ -1041,14 +1142,17 @@ def main(work, node):
         late = {name: paperclip.issue(company, projects[A], None if name in WITHDRAWAL_CASES else agent, name,
                                       status='todo' if name in WITHDRAWAL_CASES else 'backlog')
                 for name in ('positive-late-write', 'stop', 'stop-successor', 'cancel', 'unreleased-deadline', 'paperclip-writer-first',
-                             'paperclip-before-disposable', 'revoke', 'downgrade', 'project-cap-downgrade')}
+                             'paperclip-before-disposable', 'revoke', 'downgrade', 'project-cap-downgrade',
+                             'project-cap-before-release')}
         Paperclip(origin, authenticated=False).request('issues/' + late['stop'] + '/comments', status=404)
         tls_port = claim_port()
         managed_proxy = True
-        cert_pin = proxy(api_port, tls_port)
-        install_policy(tls_port, cert_pin, company, agent, {projects[slug]: key for slug, key in local.items()}, list(late.values()))
-        admin('systemctl', 'start', SOCKET)
-        Cases(paperclip, company, agent, projects, local, late).run()
+        with ReleaseGate() as gate:
+            cert_pin = proxy(api_port, tls_port, gate, late['project-cap-before-release'])
+            late_write = [issue for name, issue in late.items() if name != 'project-cap-before-release']
+            install_policy(tls_port, cert_pin, company, agent, {projects[slug]: key for slug, key in local.items()}, late_write)
+            admin('systemctl', 'start', SOCKET)
+            Cases(paperclip, company, agent, projects, local, late, gate).run()
     finally:
         for project in local.values():
             SUPPORT['session_command']('grant', 'none', project, AGENT)

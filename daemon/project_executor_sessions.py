@@ -144,7 +144,7 @@ def numbers(value, count, *, positive=False):
 
 
 def validate_record(session_id, record):
-    if (not isinstance(record, dict) or set(record) - {'stop_reason'} != {
+    if (not isinstance(record, dict) or set(record) - {'stop_reason', 'paperclip_binding'} != {
             'request', 'nonce', 'state', 'binding', 'invocation', 'identity', 'reason'}):
         raise SessionError('Invalid session record')
     identifier(session_id)
@@ -158,6 +158,13 @@ def validate_record(session_id, record):
         raise SessionError('Invalid registered proof request')
     identifier(request['project_id'])
     identifier(request['generation'])
+    if 'paperclip_binding' in record:
+        from paperclip_pc01 import MANAGED_GRANT_AGENTS, SCOPE
+
+        binding = record['paperclip_binding']
+        if (request['agent_id'] not in MANAGED_GRANT_AGENTS or request['profile'] not in AGENT_PROFILES
+                or not isinstance(binding, str) or not SCOPE.fullmatch(binding)):
+            raise SessionError('Invalid Paperclip grant binding')
     state, reason = record['state'], record['reason']
     if (not isinstance(state, str) or state not in STATES
             or (state in TERMINAL | {'recovery_required'}
@@ -866,8 +873,8 @@ def publish_permit(entry):
 def permitted(session):
     req = session.request()
     permit = read_permit(permit_path(req['project_id'], req['agent_id']))
-    return permit is not None and all(permit[k] == session.entry[k]
-                                      for k in ('request', 'nonce', 'identity', 'binding'))
+    return permit is not None and all(permit.get(k) == session.entry.get(k)
+                                      for k in ('request', 'nonce', 'identity', 'binding', 'paperclip_binding'))
 
 
 def withdraw(path, entry, *, revoked=False):
@@ -1031,17 +1038,22 @@ def read_paperclip_marker(record):
         fd = private_file(marker, 1024)
     except FileNotFoundError:
         return None
-    from paperclip_pc01 import uuid
+    from paperclip_pc01 import SCOPE, uuid
 
     with os.fdopen(fd, 'rb') as stream:
         invocation = json.load(stream)
-    if (not isinstance(invocation, dict) or set(invocation) - {'cap_revision'} != {'run_id', 'mode', 'deadline'}
+    if (not isinstance(invocation, dict)
+            or set(invocation) - {'cap_revision', 'paperclip_binding'} != {'run_id', 'mode', 'deadline'}
             or invocation['mode'] not in ('probe', 'late-write')
             or type(invocation['deadline']) is not int or invocation['deadline'] <= 0):
         raise SessionError('Invalid Paperclip invocation')
     uuid(invocation['run_id'])
     if 'cap_revision' in invocation:
         identifier(invocation['cap_revision'])
+    if 'paperclip_binding' in invocation:
+        binding = invocation['paperclip_binding']
+        if 'cap_revision' not in invocation or not isinstance(binding, str) or not SCOPE.fullmatch(binding):
+            raise SessionError('Invalid Paperclip invocation binding')
     return invocation
 
 
@@ -1096,7 +1108,10 @@ def paperclip_cap_stop_reason(session, invocation):
 
     request = session.request()
     try:
-        return None if allows_running(request['project_id'], request['profile']) else 'revoked'
+        binding = invocation.get('paperclip_binding')
+        if binding != session.entry.get('paperclip_binding') or not allows_running(request['project_id'], request['profile'], binding):
+            return 'revoked'
+        return None
     except ERRORS:
         return 'readiness-lost'
 
@@ -1466,12 +1481,22 @@ def start(journal, project_id, generation, agent_id, *, profile=PROFILE, service
         raise SessionError('Unsupported registered executor profile')
     policy = grant_services(profile, services) if services is not None else None
     agent = profile in AGENT_PROFILES
+    from paperclip_pc01 import MANAGED_GRANT_AGENTS
+
+    paperclip_binding = None
+    if agent_id in MANAGED_GRANT_AGENTS:
+        from paperclip_project_cap import live_binding
+
+        if not agent or not (paperclip_binding := live_binding(project_id)):
+            raise SessionError('Managed Paperclip grants require an approved project mapping')
     with recover_on_storage_error(project=project_id, agent=agent_id) if agent else nullcontext():
         previous = journal.generation(generation)
     if previous is not None:
         request = previous['request']
         if (request['project_id'], request['agent_id'], request['profile']) != (project_id, agent_id, profile):
             raise SessionError('Proof generation already belongs to another request')
+        if previous.get('paperclip_binding') != paperclip_binding:
+            raise SessionError('Proof generation belongs to a different Paperclip grant binding')
         if previous['binding'] is not None and grant_services(profile, previous['binding'].get('services')) != grant_services(profile, policy):
             raise SessionError('Proof generation already belongs to another service policy')
         return refresh(journal, DurableSession(journal.base, request['session_id'], previous))
@@ -1482,11 +1507,12 @@ def start(journal, project_id, generation, agent_id, *, profile=PROFILE, service
             with recover_on_storage_error(project=project_id, agent=agent_id):
                 locks.enter_context(update_read_lock())
             with replacement(journal, project_id, agent_id):
-                return issue(journal, project_id, generation, agent_id, profile, services=policy)
+                return issue(journal, project_id, generation, agent_id, profile, services=policy,
+                             paperclip_binding=paperclip_binding)
     return issue(journal, project_id, generation, agent_id, profile)
 
 
-def issue(journal, project_id, generation, agent_id, profile, *, services=None):
+def issue(journal, project_id, generation, agent_id, profile, *, services=None, paperclip_binding=None):
     agent = profile in AGENT_PROFILES
     if journal.ambiguous_dirs:
         raise SessionError('Untracked executor resources require administrator recovery')
@@ -1508,9 +1534,11 @@ def issue(journal, project_id, generation, agent_id, profile, *, services=None):
         raise SessionError('Session ID collision')
     request = {'schema': 1, 'session_id': sid, 'project_id': project_id,
                'generation': generation, 'agent_id': agent_id, 'profile': profile}
-    entry = journal.save(sid, {'request': request, 'nonce': secrets.token_hex(16),
-                               'state': 'reserved', 'binding': None, 'invocation': None,
-                               'identity': None, 'reason': None})
+    entry = {'request': request, 'nonce': secrets.token_hex(16), 'state': 'reserved', 'binding': None,
+             'invocation': None, 'identity': None, 'reason': None}
+    if paperclip_binding is not None:
+        entry['paperclip_binding'] = paperclip_binding
+    entry = journal.save(sid, entry)
     session = DurableSession(journal.base, sid, entry)
     try:
         if session.observe()[0] != 'absent' or os.path.lexists(RUNTIME / session.runtime_directory):
@@ -1619,6 +1647,10 @@ def enqueue(journal, session, identity, binding, *, listener=None, paperclip=Non
 
 def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listener=None,
              read_tools=False, paperclip=None):
+    from paperclip_pc01 import MANAGED_GRANT_AGENTS
+
+    if agent_id in MANAGED_GRANT_AGENTS and paperclip is None:
+        raise SessionError('Managed Paperclip grants require authenticated Paperclip dispatch')
     session = lookup(journal, sid)
     request = session.request()
     if (profile not in AGENT_PROFILES or
@@ -1631,7 +1663,9 @@ def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listene
         from paperclip_project_cap import allows, read
 
         cap_revision = identifier(paperclip.get('cap_revision'))
-        if not allows(read(project_id), profile, revision=cap_revision):
+        binding = paperclip.get('paperclip_binding')
+        if (agent_id not in MANAGED_GRANT_AGENTS or binding != session.entry.get('paperclip_binding')
+                or not allows(read(project_id), profile, revision=cap_revision, binding=binding)):
             raise SessionError('Paperclip project cap does not permit this dispatch')
     if session.observe()[0] != 'absent':
         raise SessionError('Previous executor unit still awaits collection')
@@ -1669,6 +1703,13 @@ def launch(journal, session, nonce):
     if (entry['state'] != 'starting' or entry['invocation'] is not None
             or nonce != entry['nonce']):
         raise SessionError('Executor launch is not reserved')
+    from paperclip_pc01 import MANAGED_GRANT_AGENTS
+
+    invocation_marker = paperclip_run(session)
+    if session.request()['agent_id'] in MANAGED_GRANT_AGENTS and (
+            invocation_marker is None or paperclip_cap_stop_reason(session, invocation_marker) is not None
+            or not entry.get('paperclip_binding')):
+        raise SessionError('Managed Paperclip grants require a current authenticated reservation')
     if session.request()['profile'] in AGENT_PROFILES and not permitted(session):
         raise SessionError('Agent permission was withdrawn')
     state, invocation = session.observe()
@@ -1690,7 +1731,7 @@ def launch(journal, session, nonce):
             publish_permit(session.entry)
     try:
         launch_registered_locked(session, binding=entry['binding'], hold_seconds=20,
-                                 paperclip=paperclip_run(session))
+                                 paperclip=invocation_marker)
     except ERRORS as exc:
         if os.path.lexists(session.record / 'terminal.sock'):
             import syslog
