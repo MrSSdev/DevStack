@@ -20,12 +20,12 @@ SHA = re.compile(r'[a-f0-9]{40}')
 DIGEST = re.compile(r'[a-f0-9]{64}')
 
 # First installation and update publish the same file inventory.
-BACKEND = ('security.php', 'mail-preview.php', 'notifications.php', 'versions.php', 'public/index.php')
+BACKEND = ('security.php', 'mail-preview.php', 'notifications.php', 'paperclip-admin.php', 'versions.php', 'public/index.php')
 DAEMON = ('devstackd.py', 'llama_cpp_protocol.py', 'llama_cpp_transport.py', 'local_ai.py', 'ai_project_tools.py',
           'wsl_ca.py', 'project_frameworks.py', 'extension_manifest.py',
           'extension_instructions.py', 'extension_instruction_worker.py', 'project_isolation_preflight.py',
           'project_pilot.py', 'project_executor.py', 'project_registered_executor.py',
-          'project_executor_sessions.py', 'paperclip_pc01.py', 'project_workspace.py', 'project_browser.py',
+          'project_executor_sessions.py', 'paperclip_pc01.py', 'paperclip_admin.py', 'project_workspace.py', 'project_browser.py',
           'programmer_browser.cjs', 'programmer_browser_client.cjs', 'project_runtime_identity.py', 'project_idmap.py',
           'project_mounts.py', 'project_access.py', 'project_data_views.py', 'project_runtime.py',
           'project_http.py', 'project_lifecycle.py', 'managed_services.py', 'service-catalog.json',

@@ -1,5 +1,8 @@
 """Installed, model-free Paperclip PC-01 acceptance on disposable Ubuntu CI."""
+from contextlib import closing
 from http.cookiejar import CookieJar
+from http.client import HTTPSConnection
+from http.cookies import SimpleCookie
 import json
 import os
 from pathlib import Path
@@ -8,6 +11,7 @@ import runpy
 import secrets
 import shutil
 import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -157,6 +161,80 @@ def until(call, label, timeout=30):
 
 def write_config(path, contents, mode='0600'):
     admin('/usr/bin/install', '-o', 'root', '-g', 'root', '-m', mode, '/dev/stdin', path, input=contents)
+
+
+class AdminPanel:
+    state_path = '/api/paperclip/admin/state'
+    stop_path = '/api/paperclip/admin/stop'
+    origin = 'https://devstack.test'
+
+    def __init__(self):
+        ca = admin('cat', '/var/lib/devstack/ca/rootCA.pem').stdout
+        self.context = ssl.create_default_context(cadata=ca)
+        self.cookie = self.csrf = None
+
+    def request(self, path, status, body=None, *, origin=origin, csrf=True):
+        headers = {'Accept': 'application/json'}
+        if self.cookie:
+            headers['Cookie'] = self.cookie
+        if body is not None:
+            headers['Content-Type'] = 'application/json'
+            if csrf and self.csrf:
+                headers['X-CSRF-Token'] = self.csrf
+            if origin is not None:
+                headers['Origin'] = origin
+        with closing(HTTPSConnection('devstack.test', context=self.context, timeout=29)) as conn:
+            # Force a loopback connection while retaining the real TLS name.
+            conn._create_connection = lambda address, *args: socket.create_connection(('127.0.0.1', address[1]), *args)
+            conn.request('GET' if body is None else 'POST', path, None if body is None else json.dumps(body), headers)
+            response = conn.getresponse()
+            assert response.status == status, (path, status, response.status)
+            cookie = SimpleCookie(response.getheader('Set-Cookie', ''))
+            if 'DEVSTACKSESSID' in cookie:
+                self.cookie = cookie['DEVSTACKSESSID'].output(header='', attrs=[]).strip()
+            return json.loads(response.read())
+
+    def login(self, password):
+        session = self.request('/api/session', 200)
+        assert session['password_required'] and not session['authenticated']
+        self.csrf = session['csrf']
+        session = self.request('/api/login', 200, {'password': password})
+        assert session['authenticated']
+        self.csrf = session['csrf']
+
+    def state(self):
+        response = self.request(self.state_path, 200)
+        assert response['ok'] is True
+        result = response['result']
+        assert set(result) == {'integration', 'projects', 'active', 'default_project_access', 'executors', 'capabilities'}
+        assert result['default_project_access'] == 'none'
+        assert result['executors']['qwen'] == result['executors']['codex'] == 'unknown'
+        assert result['capabilities'] == {
+            'stop_exact_run': bool(result['active'].get('runs')), 'project_profile_write': False,
+            'revoke_and_drain': False, 'emergency_stop': False, 'services_write': False,
+        }
+        return result
+
+    def current(self, target):
+        state = self.state()
+        expect = {**target, 'state': 'running', 'can_stop': True, 'profile': 'developer'}
+        return (state['integration'] == {'state': 'verified'} and state['executors']['model_free'] == 'verified'
+                and state['active'] == {'state': 'confirmed', 'runs': [expect]})
+
+
+def setup_panel(panel):
+    panel.request(panel.state_path, 403)
+    password = secrets.token_urlsafe(24)
+    hashed = cmd('/usr/bin/php', '-r', 'echo password_hash(stream_get_contents(STDIN), PASSWORD_ARGON2ID);',
+                 input=password).stdout
+    for name, value in [('auth.hash', hashed), ('auth.mode', 'required\n')]:
+        admin('install', '-o', 'root', '-g', 'devstackweb', '-m', '0640', '/dev/stdin', '/etc/devstack/' + name, input=value)
+    panel.request(panel.state_path, 401)
+    panel.login(password)
+    state = panel.state()
+    assert state['integration'] == {'state': 'blocked', 'reason': 'disabled'}, state
+    assert state['active'] == {'state': 'confirmed', 'runs': []} and state['projects'] == []
+    print('PASS Paperclip admin password boundary and disabled panel state', flush=True)
 
 
 def provision_project(slug, marker_dir):
@@ -522,9 +600,10 @@ def verify_drain(sid, cgroup=None):
 
 
 class Cases:
-    def __init__(self, paperclip, company, agent, projects, local, late):
+    def __init__(self, paperclip, company, agent, projects, local, late, panel):
         self.paperclip, self.company, self.agent = paperclip, company, agent
         self.projects, self.local, self.late = projects, local, late
+        self.panel = panel
         self.session = None
         self.root = PROJECTS / A
         self.receipts = Path(os.environ['PC01_EVIDENCE_DIR']) / 'cases.jsonl'
@@ -756,22 +835,36 @@ class Cases:
 
     def stop(self):
         issue, run, cgroup = self.arm('stop')
+        target = {'project_id': self.local[A], 'session_id': self.session, 'run_id': run}
+        until(lambda: self.panel.current(target), 'the verified admin run and session', 5)
+        for args in ({'origin': None}, {'origin': 'https://invalid.test'}, {'csrf': False}):
+            self.panel.request(self.panel.stop_path, 403, target, **args)
+        self.panel.request(self.panel.stop_path, 422, {**target, 'scope': 'all'})
+        wrong_project = {**target, 'project_id': self.local[B]}
+        self.panel.request(self.panel.stop_path, 409, wrong_project)
+        unknown_run = {**target, 'run_id': str(uuid4())}
+        self.panel.request(self.panel.stop_path, 409, unknown_run)
+        assert self.panel.current(target), 'stale or invalid Stop affected the live run'
+        expected = {**target, 'settlement': 'confirmed', 'outcome': 'stopped'}
+        assert self.panel.request(self.panel.stop_path, 200, target)['result'] == expected
         stopped = self.settlement(self.session, run, 'authorized', 'stopped')
         self.release()
         comment = self.result('stop', issue, run, 'stopped', session=self.session)
         assert not (self.root / CONTROL_FILES[2]).exists()
         verify_drain(self.session, cgroup)
         self.record('stop-preserves-grant', issue=issue, run=run, session=self.session, comment=comment,
-                    settlement=stopped['settlement'])
+                    settlement=stopped['settlement'], admin_http=['verified', 'origin', 'csrf', 'stale', 'confirmed'])
         self.allowed('fresh-run-after-stop', 'create, edit and delete verified')
         next_issue, next_run, next_group = self.arm('stop-successor')
+        assert self.panel.request(self.panel.stop_path, 200, target)['result'] == expected
+        assert self.panel.current({**target, 'run_id': next_run}), 'historical admin Stop affected the successor'
         assert self.settlement(self.session, run, 'authorized', 'stopped') == stopped
         assert self.status()['state'] == 'running'
         self.release()
         comment = self.result('stop-successor', next_issue, next_run, 'passed', operation='late write verified', session=self.session)
         verify_drain(self.session, next_group)
         self.record('historical-stop-preserves-successor', issue=next_issue, run=next_run, session=self.session,
-                    earlier_run=run, comment=comment)
+                    earlier_run=run, comment=comment, admin_http='historical-confirmed-successor-active')
 
     def cancel(self):
         issue, run, cgroup = self.arm('cancel')
@@ -961,6 +1054,9 @@ class Cases:
         self.grant('read-only')
         self.allowed('read-only', 'write denied (EROFS)')
         self.grant('developer')
+        state = self.panel.state()
+        assert state['integration'] == {'state': 'unknown'} and state['active'] == {'state': 'confirmed', 'runs': []}, state
+        print('PASS idle authorized grant remains absent from the admin run inventory', flush=True)
         self.allowed('read-write', 'create, edit and delete verified')
         self.denied('sibling-no-grant', project=B)
         self.control()
@@ -979,10 +1075,12 @@ class Cases:
 
 
 def main(work, node):
+    assert (os.environ.get('GITHUB_ACTIONS'), os.environ.get('RUNNER_ENVIRONMENT')) == ('true', 'github-hosted')
     local = {}
     checkouts = {}
     created = []
     managed_proxy = False
+    panel_auth_changed = False
     try:
         for slug, marker in [(A, 'project-a'), (B, 'project-b')]:
             assert slug not in SUPPORT['registry']()
@@ -991,6 +1089,11 @@ def main(work, node):
             local[slug] = provision_project(slug, marker)
             checkouts[slug] = (PROJECTS / slug).lstat()
             assert SUPPORT['pilot']('activate', slug)['project_id'] == local[slug]
+        panel = AdminPanel()
+        assert admin('cat', '/etc/devstack/auth.mode').stdout.strip() == 'disabled'
+        admin('test', '!', '-e', '/etc/devstack/auth.hash')
+        panel_auth_changed = True
+        setup_panel(panel)
         verify_service_boundary()
         api_port = claim_port()
         origin = launch_paperclip(work, node, api_port)
@@ -1010,8 +1113,20 @@ def main(work, node):
         cert_pin = proxy(api_port, tls_port)
         install_policy(tls_port, cert_pin, company, agent, {projects[slug]: key for slug, key in local.items()}, list(late.values()))
         admin('systemctl', 'start', SOCKET)
-        Cases(paperclip, company, agent, projects, local, late).run()
+        state = panel.state()
+        assert state['integration'] == {'state': 'unknown'}, state
+        assert state['active'] == {'state': 'confirmed', 'runs': []}
+        assert {p['name']: p['project_id'] for p in state['projects']} == local
+        assert all(row == {'project_id': local[row['name']], 'name': row['name'], 'cap': None,
+                           'access': {'state': 'unknown'}, 'set_cap_profiles': []} for row in state['projects'])
+        panel.request('/api/paperclip/admin/access', 404, {})
+        print('PASS configured idle integration stays unknown and access changes are unavailable', flush=True)
+        Cases(paperclip, company, agent, projects, local, late, panel).run()
     finally:
+        if panel_auth_changed:
+            admin('install', '-o', 'root', '-g', 'devstackweb', '-m', '0640', '/dev/stdin', '/etc/devstack/auth.mode',
+                  input='disabled\n')
+            admin('rm', '-f', '/etc/devstack/auth.hash')
         for project in local.values():
             SUPPORT['session_command']('grant', 'none', project, AGENT)
         admin('systemctl', 'stop', SOCKET)

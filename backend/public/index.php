@@ -2,6 +2,7 @@
 declare(strict_types=1);
 require_once __DIR__ . '/../security.php';
 require_once __DIR__ . '/../notifications.php';
+require_once __DIR__ . '/../paperclip-admin.php';
 require_once __DIR__ . '/../versions.php';
 
 devstack_boot();
@@ -116,6 +117,12 @@ $respond = static function(int $status, array $value, bool $executionFailed = fa
 
 // Authenticated route dispatch (guarded by notification policy).
 try {
+    if ($method === 'GET' && $path === '/api/paperclip/admin/state') {
+        devstack_paperclip_read($respond);
+    }
+    if ($method === 'POST' && $path === '/api/paperclip/admin/stop') {
+        devstack_paperclip_stop($body, $origin, $respond);
+    }
     if ($method === 'GET' && $path === '/api/ai/state') {
         $admin = devstack_ai_admin();
         session_write_close();

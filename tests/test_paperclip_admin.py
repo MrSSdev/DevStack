@@ -1,0 +1,108 @@
+import json
+from contextlib import ExitStack, nullcontext
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
+import paperclip_admin as panel
+
+PROJECT = 'a' * 32
+SIBLING = 'b' * 32
+SESSION = 'c' * 32
+RUN = 'a8106704-279d-454c-a24c-fb0100b87963'
+SUCCESSOR = 'e03bff3d-8568-4715-a282-d0422f0665c7'
+TARGET = {'project_id': PROJECT, 'session_id': SESSION, 'run_id': RUN}
+POLICY = {'projects': {'synthetic-board-project': PROJECT}, 'private_field': 'omit-me'}
+GRANT = {'state': 'authorized', 'request': {'project_id': PROJECT, 'agent_id': panel.pc01.AGENT, 'profile': 'developer'}}
+LIVE = {**GRANT, 'state': 'running'}
+MARKER = {'run_id': RUN, 'deadline': 1000, 'mode': 'late-write'}
+
+
+class PaperclipAdminTest(unittest.TestCase):
+    def setUp(self):
+        scope = ExitStack()
+        self.addCleanup(scope.close)
+        self.admin = scope.enter_context(patch.object(panel, 'require_admin_mode'))
+        self.scope = scope.enter_context(patch.object(panel.sessions, 'registry_lock', side_effect=lambda **_: nullcontext()))
+        self.policy = scope.enter_context(patch.object(panel, 'pilot_policy', return_value=POLICY))
+        self.hot = scope.enter_context(patch.object(panel, 'hot_records', return_value={SESSION: GRANT}))
+        self.marker = scope.enter_context(patch.object(panel.sessions, 'paperclip_run', return_value=None))
+        self.resources = scope.enter_context(patch.object(panel.sessions, 'resource_units', return_value=set()))
+        self.ready = scope.enter_context(patch.object(panel, 'live_worker', return_value=True))
+        self.current = scope.enter_context(patch.object(panel.time, 'clock_gettime_ns', return_value=900))
+        self.receipt = scope.enter_context(patch.object(panel.pc01, 'read_settlement', return_value=None))
+        self.controller = scope.enter_context(patch.object(panel.sessions, 'run'))
+        scope.enter_context(patch.object(panel, 'registered', return_value=({'isolated': True, 'slug': 'fixture'}, {}, None)))
+
+    def bind_run(self):
+        self.hot.return_value = {SESSION: LIVE}
+        self.marker.return_value = MARKER
+        self.resources.return_value = {panel.sessions.UNIT_PREFIX + SESSION + '.service'}
+
+    def test_disabled_idle_and_unavailable_distinct(self):
+        state = panel.snapshot({})
+        self.assertEqual(state['integration'], {'state': 'unknown'})
+        self.assertEqual(state['active'], {'state': 'confirmed', 'runs': []})
+        self.assertEqual(state['projects'], [{'project_id': PROJECT, 'name': 'fixture', 'cap': None,
+                                              'access': {'state': 'unknown'}, 'set_cap_profiles': []}])
+        self.assertNotIn('omit-me', json.dumps(state))
+        self.policy.return_value = None
+        self.assertEqual(panel.snapshot({})['integration'], {'state': 'blocked', 'reason': 'disabled'})
+        self.resources.return_value = {'unattributed-unit.service'}
+        state = panel.snapshot({})
+        self.assertEqual(state['integration'], {'state': 'unknown'})
+        self.assertEqual(state['active'], {'state': 'unknown'})
+
+    def test_verified_requires_exact_live_run(self):
+        self.bind_run()
+        state = panel.snapshot({})
+        self.assertEqual(state['integration'], {'state': 'verified'})
+        self.assertEqual(state['executors'], {'model_free': 'verified', 'qwen': 'unknown', 'codex': 'unknown'})
+        self.assertEqual(state['active']['runs'], [{**TARGET, 'state': 'running', 'can_stop': True, 'profile': 'developer'}])
+        self.assertTrue(state['capabilities']['stop_exact_run'])
+        self.assertFalse(state['capabilities']['project_profile_write'])
+        self.ready.return_value = False
+        self.assertEqual(panel.snapshot({})['active'], {'state': 'unknown'})
+
+    def test_replaced_or_expired_marker_is_unconfirmed(self):
+        self.bind_run()
+        self.marker.side_effect = [MARKER, {**MARKER, 'run_id': SUCCESSOR}]
+        self.assertEqual(panel.snapshot({})['active'], {'state': 'unknown'})
+        self.marker.side_effect = None
+        self.current.return_value = MARKER['deadline']
+        self.assertEqual(panel.snapshot({})['active'], {'state': 'unknown'})
+
+    def test_admin_mode_is_checked_before_any_state_or_stop(self):
+        self.admin.side_effect = ValueError('administrator required')
+        for action, args in [(panel.snapshot, {}), (panel.stop, TARGET)]:
+            with self.assertRaisesRegex(ValueError, 'administrator required'):
+                action(args)
+        self.hot.assert_not_called()
+        self.controller.assert_not_called()
+
+    def test_stop_does_not_call_controller_for_wrong_project_run_or_fields(self):
+        self.bind_run()
+        for target in [{**TARGET, 'project_id': SIBLING}, {**TARGET, 'run_id': SUCCESSOR}]:
+            self.assertEqual(panel.stop(target), {**target, 'settlement': 'unconfirmed', 'outcome': None, 'reason': 'stale'})
+        with self.assertRaises(ValueError):
+            panel.stop({**TARGET, 'profile': 'none'})
+        self.controller.assert_not_called()
+
+    def test_historical_stop_is_fenced_from_the_successor(self):
+        self.bind_run()
+        self.marker.return_value = {**MARKER, 'run_id': SUCCESSOR}
+        self.receipt.return_value = {**TARGET, 'settlement': 'confirmed', 'outcome': 'revoked', 'reason': 'private'}
+        self.assertEqual(panel.stop(TARGET), {**TARGET, 'settlement': 'confirmed', 'outcome': 'revoked'})
+        self.controller.assert_not_called()
+
+    def test_stop_requires_durable_receipt_even_when_cli_reports_success(self):
+        self.bind_run()
+        self.controller.return_value = subprocess.CompletedProcess([], 0, stdout='successful-looking-stdout')
+        self.assertEqual(panel.stop(TARGET), {**TARGET, 'settlement': 'unconfirmed', 'outcome': None, 'reason': 'unavailable'})
+        self.controller.assert_called_once_with(['/usr/bin/python3', '-I', '-S', str(panel.sessions.INSTALLED),
+                                                 'stop-paperclip', SESSION, RUN], timeout=24)
+        self.receipt.side_effect = [None, {**TARGET, 'settlement': 'confirmed', 'outcome': 'stopped'}]
+        self.assertEqual(panel.stop(TARGET), {**TARGET, 'settlement': 'confirmed', 'outcome': 'stopped'})
