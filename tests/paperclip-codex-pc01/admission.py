@@ -15,7 +15,8 @@ import paperclip_pc01 as pc01
 import ai_project_tools as tools
 
 
-company, agent, run, issue, project = (f'40000000-0000-4000-8000-{n:012d}' for n in range(1, 6))
+company, agent, issue, project = (f'40000000-0000-4000-8000-{n:012d}' for n in range(1, 5))
+run = pc01.uuid(sys.argv[2])
 policy = {'company_id': company, 'agent_id': agent}
 
 
@@ -71,7 +72,7 @@ def verify_live_binding():
     print('PC-01 live-binding gates independently require Process adapter and legacy run', flush=True)
 
 
-if len(sys.argv) == 2:
+if len(sys.argv) == 3:
     verify_live_binding()
 else:
     name, arguments = json.load(sys.stdin)

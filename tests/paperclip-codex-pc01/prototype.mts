@@ -39,8 +39,9 @@ async function main() {
   await writeFile(join(environment.CODEX_HOME, 'fixture-private.txt'), credentialsCanary, { mode: 0o600 });
   assert.deepEqual(await readdir(workspace), []);
 
-  const runAdmission = (input?: string) => execFileSync(python, ['-B', '-I', admission, devstack, ...(input ? ['call'] : [])], {
-    encoding: 'utf8', env: environment, input, timeout: 5000,
+  const runId = randomUUID();
+  const runAdmission = (input?: string) => execFileSync(python, ['-B', '-I', admission, devstack, runId, ...(input ? ['call'] : [])], {
+    encoding: 'utf8', env: { LANG: 'C.UTF-8' }, input, timeout: 5000,
   }).trim();
   console.log(runAdmission());
   const sequence = [
@@ -61,7 +62,7 @@ async function main() {
     try {
       assert.equal(request.socket.remoteAddress, '127.0.0.1');
       assert.equal(request.headers.host, `127.0.0.1:${port}`);
-      assert.equal(request.headers.authorization, undefined);
+      assert.ok(request.headers.authorization === undefined, 'The loopback provider received unexpected authentication');
       assert.equal(request.method, 'POST');
       assert.equal(request.url, '/v1/responses');
       request.setEncoding('utf8');
@@ -129,7 +130,7 @@ stream_max_retries = 0
     bundle = createRunnerdCodexTransport({ runnerBinary, codexCommand, stateDirectory: join(root, 'runner-state'),
       environment, homeMode: 'preconfigured', disableCodexProjectInstructions: true, disableCodexWebSearch: true,
       lifecyclePolicy: { mode: 'per_turn', idleTimeoutMs: null },
-      prpIdentity: { runnerInstanceId: 'pc100-pc01', environmentLeaseId: 'synthetic', runId: randomUUID(),
+      prpIdentity: { runnerInstanceId: 'pc100-pc01', environmentLeaseId: 'synthetic', runId,
         normalizedSessionId: 'pc100-session', turnId: 'pc100-turn', itemId: 'pc100-item' },
     });
     let calls = 0;
@@ -168,6 +169,12 @@ stream_max_retries = 0
     assert.equal(calls, sequence.length);
     assert.equal(await readFile(projectFile, 'utf8'), 'before');
     console.log('Four real Codex tool calls received refusals. No project tool ran.');
+    const closeStarted = performance.now();
+    await transport.close();
+    const closeMs = Math.round(performance.now() - closeStarted);
+    assert.ok(closeMs <= 15_000 && bundle.evidence().runnerExited, 'The Runner did not retire within 15 seconds');
+    console.log(`Native Runner retirement confirmed after ${closeMs} ms`);
+    bundle = undefined;
   } finally {
     clearTimeout(timer);
     try {
