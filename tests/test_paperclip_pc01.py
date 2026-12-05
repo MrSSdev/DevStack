@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'daemon'))
 import paperclip_pc01 as pilot
 import project_executor_sessions as sessions
+from test_project_executor_sessions import authorized
 
 
 COMPANY, AGENT, RUN, ISSUE, PROJECT, COMMENT, OTHER = (
@@ -167,16 +168,14 @@ class PaperclipDispatch(unittest.TestCase):
         with tempfile.NamedTemporaryFile() as old, tempfile.NamedTemporaryFile() as current:
             session = SimpleNamespace(entry={'state': 'running'}, output=Path(current.name))
             with patch.object(sessions, 'paperclip_run', return_value={'run_id': OTHER}), \
-                    patch.object(sessions, 'return_to_grant', return_value={'state': 'authorized'}) as keep, \
-                    patch.object(pilot, 'record_settlement') as record:
+                    patch.object(sessions, 'return_to_grant', return_value={'state': 'authorized'}) as keep:
                 with self.assertRaisesRegex(sessions.SessionError, 'no longer active'):
                     sessions.settle_paperclip(None, session, RUN, old.fileno())
                 with self.assertRaisesRegex(sessions.SessionError, 'changed'):
                     sessions.settle_paperclip(None, session, OTHER, old.fileno())
                 keep.assert_not_called()
                 sessions.settle_paperclip(None, session, OTHER, current.fileno())
-                keep.assert_called_once_with(None, session)
-                record.assert_called_once_with(OTHER, {'state': 'authorized'}, 'stopped', proof=None)
+                keep.assert_called_once_with(None, session, paperclip={'run_id': OTHER}, outcome='stopped', proof=None)
 
     def test_exact_stop_can_read_a_previous_run_receipt_without_touching_successor(self):
         session = SimpleNamespace(session_id=SID, entry={'state': 'running'})
@@ -238,6 +237,138 @@ class PaperclipDispatch(unittest.TestCase):
                 session.enqueue.assert_not_called()
 
 
+class PaperclipSettlementRecovery(unittest.TestCase):
+    def setUp(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.base = work / 'sessions'
+        self.enterContext(patch.object(sessions, 'SESSION_STATE', self.base))
+        self.enterContext(patch.object(sessions, 'PERMITS', work / 'permits'))
+        self.enterContext(patch.object(sessions, 'private_directory'))
+        self.enterContext(patch.object(sessions, 'private_file', side_effect=lambda path, _:
+                                      os.open(path, os.O_RDONLY | os.O_NOFOLLOW)))
+        self.enterContext(patch.object(sessions, 'read_control_json', side_effect=lambda path:
+                                      json.loads(path.read_bytes())))
+        self.enterContext(patch.object(sessions.DurableSession, 'observe', return_value=('absent', None)))
+        self.enterContext(patch.object(sessions.DurableSession, 'identity', return_value=[802, 803]))
+        self.enterContext(patch.object(sessions, 'verified_binding'))
+        self.drain = self.enterContext(patch.object(sessions, 'wait_for_cleanup'))
+        journal = sessions.Journal(self.base)
+        entry = authorized(SID, LOCAL, pilot.AGENT, GENERATION)
+        entry.update(state='starting', invocation='e' * 32)
+        sessions.publish_permit(entry)
+        entry = journal.save(SID, {**entry, 'state': 'running'})
+        session = sessions.DurableSession(self.base, SID, entry)
+        session.record.mkdir(mode=0o700)
+        (session.record / 'identity-s.json').touch(mode=0o600)
+        self.marker = session.record / 'paperclip-pc01.json'
+        self.output = session.output
+        self.stage_run(RUN)
+
+    def stage_run(self, run_id):
+        self.marker.write_bytes(sessions.encoded({'run_id': run_id, 'mode': 'probe', 'deadline': 1}))
+        self.marker.chmod(0o600)
+        self.output.write_bytes(b'fixed synthetic output\n')
+        self.output.chmod(0o600)
+        pilot.claim_run(run_id)
+
+    def reopen(self):
+        journal = sessions.Journal(self.base)
+        return journal, sessions.lookup(journal, SID)
+
+    def stop_from_cli(self, run_id=RUN):
+        journal, _ = self.reopen()
+        with patch.object(sessions, 'administrative_journal', return_value=nullcontext(journal)):
+            return sessions.main(['stop-paperclip', SID, run_id])
+
+    def test_intent_write_failure_leaves_exact_marker_and_unconfirmed_receipt(self):
+        with patch.object(pilot, 'prepare_settlement', side_effect=OSError('ledger unavailable')):
+            with self.assertRaisesRegex(OSError, 'ledger unavailable'):
+                self.stop_from_cli()
+        self.drain.assert_called_once()
+        self.assertTrue(self.output.exists())
+        self.assertTrue(self.marker.exists())
+        self.assertIsNone(pilot.read_settlement(RUN, SID))
+        self.assertEqual(self.stop_from_cli()['settlement'], 'confirmed')
+        self.assertFalse(self.marker.exists())
+
+    def test_interrupted_grant_checkpoint_recovers_original_outcome_without_output(self):
+        journal, session = self.reopen()
+        with patch.object(journal, 'save', side_effect=OSError('journal unavailable')):
+            with self.assertRaisesRegex(OSError, 'journal unavailable'):
+                sessions.settle_paperclip(journal, session, RUN, outcome='timed-out')
+        self.assertEqual(pilot.settlement_entry(RUN, SID)['settlement'], 'prepared')
+        self.assertIsNone(pilot.read_settlement(RUN, SID))
+        self.assertTrue(self.marker.exists())
+        self.assertFalse(self.output.exists())
+        receipt = self.stop_from_cli()
+        self.assertEqual((receipt['state'], receipt['outcome'], receipt['settlement']),
+                         ('authorized', 'timed-out', 'confirmed'))
+        self.assertFalse(self.marker.exists())
+
+    def test_publication_failure_after_authorization_recovers_then_leaves_successor_alone(self):
+        with patch.object(pilot, 'record_settlement', side_effect=OSError('receipt unavailable')):
+            with self.assertRaisesRegex(OSError, 'receipt unavailable'):
+                self.stop_from_cli()
+        journal, session = self.reopen()
+        self.assertEqual(session.entry['state'], 'authorized')
+        self.assertTrue(self.marker.exists())
+        self.assertIsNone(pilot.read_settlement(RUN, SID))
+        with self.assertRaisesRegex(sessions.SessionError, 'no longer available'):
+            sessions.dispatch(journal, SID, LOCAL, GENERATION, pilot.AGENT, 'read-only')
+        receipt = sessions.refresh(journal, session)
+        self.assertEqual(receipt['settlement'], 'confirmed')
+        self.assertFalse(self.marker.exists())
+
+        journal.save(SID, {**session.entry, 'state': 'running', 'invocation': 'f' * 32})
+        self.stage_run(OTHER)
+        self.drain.reset_mock()
+        self.assertEqual(self.stop_from_cli(), receipt)
+        self.assertEqual(self.reopen()[1].entry['invocation'], 'f' * 32)
+        self.assertTrue(self.output.exists())
+        self.drain.assert_not_called()
+
+    def test_receipt_rename_without_directory_sync_keeps_marker_until_successful_retry(self):
+        ledger = pilot.ledger_path(RUN)
+        sync = sessions.sync_directory
+
+        def fail_confirmed_directory(path):
+            if path == ledger.parent and json.loads(ledger.read_bytes())['settlement'] == 'confirmed':
+                raise OSError('receipt directory sync failed')
+            sync(path)
+
+        with patch.object(sessions, 'sync_directory', side_effect=fail_confirmed_directory):
+            for _ in range(2):
+                with self.assertRaisesRegex(OSError, 'receipt directory sync failed'):
+                    self.stop_from_cli()
+                self.assertTrue(self.marker.exists())
+        self.assertEqual(self.stop_from_cli()['settlement'], 'confirmed')
+        self.assertFalse(self.marker.exists())
+
+    def test_revoked_worker_receipt_recovers_after_terminal_checkpoint(self):
+        journal, session = self.reopen()
+        with patch.object(pilot, 'record_settlement', side_effect=OSError('receipt unavailable')):
+            with self.assertRaisesRegex(OSError, 'receipt unavailable'):
+                sessions.stop(journal, session, 'revoked')
+        self.assertIsNone(sessions.read_permit(sessions.permit_path(LOCAL, pilot.AGENT)))
+        self.assertTrue(self.marker.exists())
+        self.assertIsNone(pilot.read_settlement(RUN, SID))
+        receipt = self.stop_from_cli()
+        self.assertEqual((receipt['state'], receipt['outcome'], receipt['settlement']),
+                         ('finished', 'revoked', 'confirmed'))
+        self.assertFalse(self.marker.exists())
+
+    def test_replay_bookkeeping_keeps_one_reusable_scratch_slot(self):
+        path = pilot.ledger_path(RUN)
+        scratch = path.with_name('.settlement.tmp')
+        scratch.write_bytes(b'interrupted earlier write')
+        with patch.object(pilot, 'MAX_RUNS', 2):
+            pilot.claim_run(OTHER)
+            with self.assertRaisesRegex(pilot.Refused, 'ledger is full'):
+                pilot.claim_run(COMMENT)
+        self.stop_from_cli()
+        self.assertEqual({p.name for p in path.parent.iterdir()}, {RUN, OTHER})
+
+
 class PaperclipWorkerLease(unittest.TestCase):
     @staticmethod
     def deadline(seconds):
@@ -250,6 +381,20 @@ class PaperclipWorkerLease(unittest.TestCase):
                                      'rw', '/home/synthetic/projects', str(self.deadline(0.5))],
                                     stdin=worker, capture_output=True, timeout=4)
         self.assertIn(result.returncode, (-signal.SIGALRM, 124))
+        self.assertEqual(result.stdout, b'')
+
+    def test_worker_rechecks_elapsed_boot_time_after_lease_release(self):
+        deadline = 5_000_000_000
+        clock = ('import time\n'
+                 f'readings = iter((0, {deadline}))\n'
+                 'time.clock_gettime_ns = lambda _: next(readings)\n')
+        sender, worker = socket.socketpair()
+        with sender, worker:
+            sender.sendall(b'+')
+            result = subprocess.run([sys.executable, '-I', '-S', '-c', clock + pilot.WORKER, 'late-write',
+                                     'rw', '/home/synthetic/projects', str(deadline)],
+                                    stdin=worker, capture_output=True, timeout=4)
+        self.assertEqual(result.returncode, 124)
         self.assertEqual(result.stdout, b'')
 
     def test_wrapper_disconnect_fences_an_open_lease_without_registry_progress(self):

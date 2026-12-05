@@ -34,6 +34,7 @@ WORKER_SECONDS = 25
 MAX_REQUEST = 8192
 MAX_API_BODY = 512 * 1024
 MAX_RUNS = 1024
+LEDGER_SCRATCH = '.settlement.tmp'
 OUTCOMES = {'passed', 'denied', 'stopped', 'revoked', 'timed-out', 'probe-failed'}
 OPERATIONS = {'late write verified', 'write denied (EROFS)', 'create, edit and delete verified'}
 
@@ -213,6 +214,8 @@ signal.signal(signal.SIGALRM, signal.SIG_DFL)
 signal.setitimer(signal.ITIMER_REAL, left / 1_000_000_000)
 if os.read(0, 1) != b'+':
     sys.exit(125)
+if time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= deadline:
+    sys.exit(124)
 
 def watch_lease():
     try:
@@ -319,25 +322,18 @@ def peer_gone(conn, seconds=0):
 
 
 def ledger_path(run_id):
-    from project_executor_sessions import SESSION_STATE, private_directory, sync_directory
+    from project_executor_sessions import SESSION_STATE
 
-    run_id = uuid(run_id)
-    ledger = SESSION_STATE.with_name('paperclip-pc01-runs')
-    try:
-        ledger.mkdir(mode=0o700)
-    except FileExistsError:
-        pass
-    else:
-        sync_directory(ledger.parent)
-    private_directory(ledger)
-    return ledger / run_id
+    return SESSION_STATE.with_name('paperclip-pc01-runs') / uuid(run_id)
 
 
 def claim_run(run_id):
-    from project_executor_sessions import sync_directory
+    from project_executor_sessions import private_directory, sync_directory
 
     path = ledger_path(run_id)
-    if sum(1 for _ in path.parent.iterdir()) >= MAX_RUNS:
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    private_directory(path.parent)
+    if sum(1 for entry in path.parent.iterdir() if entry.name != LEDGER_SCRATCH) >= MAX_RUNS:
         raise Refused('Paperclip pilot replay ledger is full')
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
@@ -345,13 +341,16 @@ def claim_run(run_id):
         raise Refused('Paperclip run was already claimed') from None
     os.close(fd)
     sync_directory(path.parent)
+    sync_directory(path.parent.parent)
 
 
-def read_settlement(run_id, sid):
-    from project_executor_sessions import private_file
+def settlement_entry(run_id, sid):
+    from project_executor_sessions import REASONS, identifier, private_directory, private_file
 
+    path = ledger_path(run_id)
     try:
-        fd = private_file(ledger_path(run_id), 4096)
+        private_directory(path.parent)
+        fd = private_file(path, 4096)
     except FileNotFoundError:
         return None
     with os.fdopen(fd, 'rb') as stream:
@@ -359,27 +358,73 @@ def read_settlement(run_id, sid):
     if not data:
         return None
     receipt = json_object(data)
+    outcome = receipt.get('outcome')
+    state = receipt.get('state')
+    reason = receipt.get('reason')
+    fields = {'schema', 'session_id', 'project_id', 'agent_id', 'profile', 'generation', 'state', 'reason',
+              'run_id', 'settlement', 'outcome'}
+    if outcome == 'passed':
+        fields.add('operation')
     if (receipt.get('session_id') != sid or receipt.get('run_id') != run_id
-            or receipt.get('settlement') != 'confirmed' or receipt.get('outcome') not in OUTCOMES
-            or receipt.get('state') not in ('authorized', 'finished', 'failed')
-            or receipt['outcome'] == 'passed' and receipt.get('operation') not in OPERATIONS):
+            or set(receipt) != fields or type(receipt['schema']) is not int or receipt['schema'] != 1
+            or receipt['agent_id'] != AGENT or receipt['profile'] not in ('read-only', 'developer')
+            or receipt['settlement'] not in ('prepared', 'confirmed')
+            or not isinstance(outcome, str) or outcome not in OUTCOMES or outcome == 'denied'
+            or state not in ('authorized', 'finished', 'failed')
+            or (reason is not None if state == 'authorized' else not isinstance(reason, str) or reason not in REASONS)
+            or outcome == 'passed' and (not isinstance(receipt['operation'], str) or receipt['operation'] not in OPERATIONS)):
         raise Refused('Unexpected Paperclip settlement evidence')
+    identifier(receipt['project_id'])
+    identifier(receipt['generation'])
     return receipt
 
 
-def record_settlement(run_id, ended, outcome, *, proof=None):
-    from project_executor_sessions import encoded, private_file, replace_private
+def read_settlement(run_id, sid):
+    receipt = settlement_entry(run_id, sid)
+    return receipt if receipt is not None and receipt['settlement'] == 'confirmed' else None
+
+
+def check_settlement_request(receipt, session):
+    for key in ('session_id', 'project_id', 'generation', 'agent_id', 'profile'):
+        if receipt[key] != session[key]:
+            raise Refused('Paperclip settlement differs from its original grant')
+
+
+def prepare_settlement(run_id, ending, outcome, *, proof=None):
+    from project_executor_sessions import encoded, private_file, replace_private, sync_directory
 
     path = ledger_path(run_id)
+    existing = settlement_entry(run_id, ending['session_id'])
     os.close(private_file(path, 4096))
-    receipt = read_settlement(run_id, ended['session_id'])
-    if receipt is None:
-        receipt = {**ended, 'run_id': run_id, 'settlement': 'confirmed', 'outcome': outcome}
-        if outcome == 'passed':
-            if proof not in OPERATIONS:
-                raise Refused('Paperclip proof is unconfirmed')
-            receipt['operation'] = proof
-        replace_private(path, encoded(receipt))
+    if existing is not None:
+        check_settlement_request(existing, ending)
+        # The last writer may have renamed successfully and failed to sync.
+        sync_directory(path.parent)
+        return
+    receipt = {**ending, 'run_id': run_id, 'settlement': 'prepared', 'outcome': outcome}
+    if outcome == 'passed':
+        if proof not in OPERATIONS:
+            raise Refused('Paperclip proof is unconfirmed')
+        receipt['operation'] = proof
+    replace_private(path, encoded(receipt), scratch=LEDGER_SCRATCH)
+
+
+def record_settlement(run_id, ended):
+    from project_executor_sessions import encoded, replace_private, sync_directory
+
+    path = ledger_path(run_id)
+    prepared = settlement_entry(run_id, ended['session_id'])
+    if prepared is None or ended['state'] not in ('authorized', 'finished', 'failed'):
+        raise Refused('Missing Paperclip settlement intent')
+    check_settlement_request(prepared, ended)
+    if prepared['settlement'] == 'confirmed':
+        sync_directory(path.parent)
+        return prepared
+    receipt = {**prepared, **ended, 'settlement': 'confirmed'}
+    if ended['reason'] == 'revoked' and prepared['state'] != ended['state']:
+        receipt['outcome'] = 'revoked'
+        receipt.pop('operation', None)
+    replace_private(path, encoded(receipt), scratch=LEDGER_SCRATCH)
     return receipt
 
 
