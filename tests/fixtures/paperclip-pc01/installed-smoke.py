@@ -790,6 +790,8 @@ with registry_lock():
             output = Path(CONTROLLER_STATE) / ('session-' + sid) / 'output'
             admin('test', '-f', output)
             admin('test', '!', '-s', output)
+            project = next(row for row in self.panel.state()['projects'] if row['project_id'] == self.local[A])
+            assert project['browser']['consent'] == 'on' and project['browser']['effective'] == 'unknown'
             if withdraw:
                 assert self.browser_consent(False)['drain'] == 'confirmed'
                 self.settlement(sid, run, 'finished', 'revoked')

@@ -57,7 +57,8 @@ class PaperclipAdminTest(unittest.TestCase):
         self.assertEqual(state['integration'], {'state': 'unknown'})
         self.assertEqual(state['active'], {'state': 'confirmed', 'runs': []})
         self.assertEqual(state['projects'], [{'project_id': PROJECT, 'name': 'fixture', 'cap': None,
-                                              'access': {'state': 'unknown'}, 'set_cap_profiles': []}])
+                                              'access': {'state': 'unknown'}, 'set_cap_profiles': [],
+                                              'browser': {'consent': 'unknown', 'effective': 'unknown', 'set_consent': []}}])
         self.assertNotIn('omit-me', json.dumps(state))
         self.policy.return_value = None
         self.assertEqual(panel.snapshot({})['integration'], {'state': 'blocked', 'reason': 'disabled'})

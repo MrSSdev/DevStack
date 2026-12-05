@@ -163,7 +163,8 @@ def observe_projects(view, policy, caps, browser_available=False):
             except sessions.ERRORS:
                 continue
             row = {'project_id': project, 'name': spec['slug'], 'cap': None,
-                   'access': {'state': 'unknown'}, 'set_cap_profiles': []}
+                   'access': {'state': 'unknown'}, 'set_cap_profiles': [],
+                   'browser': {'consent': 'unknown', 'effective': 'unknown', 'set_consent': []}}
             rows.append(row)
             if caps is None:
                 continue
@@ -230,8 +231,8 @@ def verified_profiles(active, records, markers, caps_by_project, caps, deadline)
         cap_matches = (cap is not None and binding is not None and revision is not None
                 and records[sid].get('paperclip_binding') == binding
                 and caps.allows(cap, profile, revision=revision, binding=binding, browser=browser))
-        if (cap_matches and (not browser or browser_companion(worker, deadline))
-                and recheck_bound_worker(worker, marker, deadline)):
+        if (cap_matches and recheck_bound_worker(worker, marker, deadline)
+                and (not browser or browser_companion(worker, deadline))):
             verified[sid] = profile
     return verified
 
@@ -291,7 +292,8 @@ def snapshot(data):
             marker = markers.get(sid)
             if marker is None:
                 if (entry['state'] not in sessions.TERMINAL | {'authorized', 'reserved'}
-                        or sessions.UNIT_PREFIX + sid + '.service' in resources):
+                        or any(prefix + sid + '.service' in resources
+                               for prefix in (sessions.UNIT_PREFIX, sessions.BROWSER_PREFIX))):
                     return view
                 continue
             worker = sessions.DurableSession(sessions.SESSION_STATE, sid, entry)
@@ -318,9 +320,12 @@ def snapshot(data):
                 exact = all(run['session_id'] in verified for run in runs)
                 if len(profiles) == 1 and exact:
                     row['access'] = {'state': 'confirmed', 'profile': profiles.pop()}
-                if 'browser' in row and exact and not current_caps[row['project_id']]['draining']:
-                    row['browser']['effective'] = ('active' if any(
-                        markers[run['session_id']]['mode'] == pc01.BROWSER_MODE for run in runs) else 'inactive')
+                cap = current_caps.get(row['project_id'])
+                if cap is not None and exact and not cap['draining']:
+                    observed = any(markers[run['session_id']]['mode'] == pc01.BROWSER_MODE for run in runs)
+                    companion = any(sessions.BROWSER_PREFIX + run['session_id'] + '.service' in resources for run in runs)
+                    if observed or not companion:
+                        row['browser']['effective'] = 'active' if observed else 'inactive'
             if active and len(verified) == len(active):
                 view['integration'] = {'state': 'verified'}
                 view['executors']['model_free'] = 'verified'
