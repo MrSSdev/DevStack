@@ -11,6 +11,7 @@ const paperclipState = '/api/paperclip/admin/state';
 const localAgent = 'local-llama-cpp';
 const allServices = ['dependencies', 'browser', 'private_mail'];
 const remainingServices = ['dependencies', 'private_mail'];
+const fixtureHeader = 'x-devstack-ai-fixture';
 
 async function assertPanelHasNoControls(page) {
   const access = page.getByRole('region', { name: 'Dostęp do projektu', exact: true });
@@ -31,13 +32,13 @@ async function assertPanelHasNoControls(page) {
 async function exercise(browser, mobile) {
   const context = await browser.newContext({ viewport: mobile ? { width: 360, height: 800 } : { width: 1366, height: 900 },
     isMobile: mobile, hasTouch: mobile, serviceWorkers: 'allow' });
-  const api = context.request;
   try {
     const page = await context.newPage();
     page.setDefaultTimeout(45000);
     const errors = [], unexpected = [];
     page.on('pageerror', error => errors.push(error.message));
     page.on('request', request => {
+      if (request.headers()[fixtureHeader] === '1') return;
       const pathname = new URL(request.url()).pathname;
       if (pathname.startsWith('/api/ai/') ||
           (pathname.startsWith('/api/paperclip/admin/') && (pathname !== paperclipState || request.method() !== 'GET'))) {
@@ -46,17 +47,27 @@ async function exercise(browser, mobile) {
     });
 
     const passwordless = mode === 'passwordless';
+    // Chromium trusts the installed fixture CA through NSS. Use the page's
+    // network stack and session, and distinguish deliberate fixture probes.
+    async function probe(endpoint, data, csrf) {
+      return page.evaluate(async ({ endpoint, data, csrf, fixtureHeader }) => {
+        const headers = { [fixtureHeader]: '1' };
+        if (data !== undefined) Object.assign(headers, { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf });
+        const response = await fetch(endpoint, { method: data === undefined ? 'GET' : 'POST',
+          headers, body: data === undefined ? undefined : JSON.stringify(data) });
+        return { status: response.status, body: await response.json() };
+      }, { endpoint, data, csrf, fixtureHeader });
+    }
     async function result(endpoint) {
-      const response = await api.get(origin + endpoint);
-      assert.equal(response.status(), 200, endpoint);
-      const body = await response.json();
+      const { status, body } = await probe(endpoint);
+      assert.equal(status, 200, endpoint);
       assert.equal(body.ok, true, endpoint);
       return body.result;
     }
     async function post(endpoint, data, csrf, status = 200) {
-      const response = await api.post(origin + endpoint, { data, headers: { Origin: origin, 'X-CSRF-Token': csrf } });
-      const body = await response.json();
-      assert.equal(response.status(), status, [endpoint, body.error]);
+      const reply = await probe(endpoint, data, csrf);
+      const { body } = reply;
+      assert.equal(reply.status, status, [endpoint, body.error]);
       assert.equal(body.ok, status === 200, endpoint);
       return body.result;
     }
@@ -84,7 +95,9 @@ async function exercise(browser, mobile) {
     await page.getByRole('navigation', { name: 'Rozszerzenia' }).getByRole('button', { name: 'AI', exact: true }).click();
     await page.getByRole('heading', { name: 'Panel AI' }).waitFor();
     assert.equal(new URL(page.url()).hash, '#/extensions/local-ai');
-    const { authenticated, password_required: passwordRequired, csrf } = await (await api.get(origin + '/api/session')).json();
+    const { status: sessionStatus, body: session } = await probe('/api/session');
+    assert.equal(sessionStatus, 200);
+    const { authenticated, password_required: passwordRequired, csrf } = session;
     assert.equal(authenticated, true);
     assert.equal(passwordRequired, !passwordless);
     const paperclip = await (await observed).json();
@@ -170,7 +183,8 @@ async function exercise(browser, mobile) {
         await page.getByRole('heading', { name: 'Panel AI' }).waitFor();
         await page.waitForFunction(() => !!navigator.serviceWorker.controller);
         await checkPanel();
-        const manifest = await (await api.get(origin + '/manifest.webmanifest')).json();
+        const { status: manifestStatus, body: manifest } = await probe('/manifest.webmanifest');
+        assert.equal(manifestStatus, 200);
         assert.equal(manifest.display, 'standalone');
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
         const results = path.join(process.env.RUNNER_TEMP, 'ai-panel-evidence');
