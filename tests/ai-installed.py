@@ -363,6 +363,9 @@ def exact_chat_upgrade(panel, project, password):
             closed = panel.stop(prior)
             assert closed['state'] == 'finished' and closed['reason'] == 'stopped'
             support['session_cleanup'](prior['session_id'])
+            before_swap = support['session_command']('status', prior['session_id'])
+            assert (before_swap['session_id'], before_swap['state'], before_swap['reason']) == (
+                prior['session_id'], 'finished', 'stopped')
 
             fixture.chat_requested.clear()
             fixture.scenario = 'project'
@@ -371,7 +374,8 @@ def exact_chat_upgrade(panel, project, password):
             assert panel.snapshot()['admin'], 'The stale client should still have its authenticated session'
             for path, body in [('/api/ai/chat', stale_body), ('/api/ai/cancel', cancel_body), (response_path, None)]:
                 assert panel.request(path, body, status=404) == {'ok': False, 'error': 'Nieznana operacja API.'}
-            assert support['session_command']('status', prior['session_id']) == closed
+            after_swap = support['session_command']('status', prior['session_id'])
+            assert after_swap == before_swap, (before_swap, after_swap)
 
             fresh = Panel()
             fresh.login(password)
