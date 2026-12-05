@@ -26,3 +26,28 @@ The stock plugin connector receives company, agent, run and project from the gat
 The separate callback step copies the pinned source into a disposable checkout. Two small overlay insertions carry the admitted PRP semantic call in host-local async context and intercept only the dedicated synthetic connector after the stock gateway and connection-grant checks. The tool is installed for one fixture agent and permits the fixed marker write. The step records the overlay digest and verifies the stock checkout still has clean tracked files. The provider sees an empty workspace, the fixed tool schema and its result. Controller and gateway authentication material stay outside that workspace and the worker environment.
 
 This experiment gives the callback a disposable process broker and a fixed marker worker. It fences a held worker by closing its private lease, checks that the exact child has exited, and then allows the real Runner stop acknowledgement. A second scenario severs the authenticated PRP connection and closes the lease without waiting for a Runner acknowledgement. Fresh broker processes demonstrate a durable completed receipt and an ambiguous write that is fenced after restart. The PRP disconnection scenario tests connection loss, rather than waiting for the stock lease expiry timer. The broker does not stand in for an installed DevStack project worker, protected grant, or cgroup cleanup. Production native project dispatch remains disabled.
+
+## Installed DevStack fixture draft
+
+The separate `codex/100-native-installed-worker` job installs DevStack at
+`5ae95f1dc1f7bcb905fa897dbf6872fc8dbfd709` and runs the temporary callback
+against one registered Laravel fixture on GitHub-hosted Ubuntu 26.04. It uses
+the existing systemd executor and protected Developer grant with empty
+services. The prepared work is a fixed marker read, fixed edit, fixed test,
+and a held synthetic test. The deterministic loopback provider sees only
+tool schemas and coarse results.
+
+The root test broker starts the isolated callback fixture with one inherited
+socket. It has no listening address or installed configuration. A broker
+supplied binding sets the company, agent, project, issue and run. The patched
+callback uses the native turn and call IDs after the existing Paperclip
+authority and assignment checks. Before worker release, it rechecks the
+active Runner connection and issue, and the broker rechecks the exact
+protected session, grant generation, worker UID and systemd invocation.
+
+Stop or disconnect fences the active call through the test socket. The
+broker closes the worker channel and requires the matching installed
+cgroup and output record to be gone before acknowledging cancellation.
+The test compares the real checkout marker after the calls and repeats the
+write delivery to check that the durable receipt prevents a second worker.
+Only the disposable fixture uses this broker.

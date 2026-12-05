@@ -5,10 +5,12 @@ import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { callbackFixture } from './callback-fixture.mts';
+import type { InstalledChannel } from './installed-channel.mts';
 
 type Operation = { name: string; args: Record<string, unknown> };
 
-export async function serverAuthority(paperclip: string, root: string, runId: string, operations: Operation[], withCallback = false) {
+export async function serverAuthority(paperclip: string, root: string, runId: string, operations: Operation[],
+  withCallback = false, installed?: InstalledChannel) {
   const controllerHome = join(root, 'controller-home');
   await mkdir(controllerHome, { mode: 0o700 });
   Object.assign(process.env, { HOME: controllerHome, PAPERCLIP_HOME: controllerHome,
@@ -37,7 +39,12 @@ export async function serverAuthority(paperclip: string, root: string, runId: st
   };
   try {
     const db = createDb(database.connectionString);
-    const [companyId, agentId, issueId, projectId, otherProjectId] = Array.from({ length: 5 }, () => randomUUID());
+    const fixed = await installed?.binding;
+    const { companyId, agentId, issueId, projectId } = fixed ?? {
+      companyId: randomUUID(), agentId: randomUUID(), issueId: randomUUID(), projectId: randomUUID(),
+    };
+    if (fixed) assert.equal(runId, fixed.runId);
+    const otherProjectId = randomUUID();
     const binding = { companyId, agentId, issueId, runId };
     await db.insert(companies).values({ id: companyId, name: 'Authority fixture', issuePrefix: 'PCA', issueCounter: 1 });
     await db.insert(projects).values([
@@ -93,9 +100,11 @@ export async function serverAuthority(paperclip: string, root: string, runId: st
     setupRunnerPrpWebSocketServer(server);
     const address = server.address();
     assert.ok(address && typeof address === 'object' && address.address === '127.0.0.1');
+    let checkInstalledOwner: (() => Promise<void>) | undefined;
     if (withCallback) {
       process.env.PAPERCLIP_API_URL = `http://127.0.0.1:${address.port}`;
-      callback = await callbackFixture(load, db, { ...binding, projectId }, root, tokenGateway, createAssignedMcpTools);
+      callback = await callbackFixture(load, db, { ...binding, projectId }, root, tokenGateway, createAssignedMcpTools,
+        installed, () => checkInstalledOwner!());
     }
     assigned = callback?.assigned ?? await createAssignedMcpTools({ gateway, gatewayPublicId, bearerToken: gatewayMarker, companyId });
     const authority = new PaperclipRunnerToolAuthority(db, { ...binding, apiToolsEnabled: false, assignedMcpTools: assigned });
@@ -114,6 +123,17 @@ export async function serverAuthority(paperclip: string, root: string, runId: st
     const prpUrl = `ws://127.0.0.1:${address.port}/api/runner/v1/connect/${runId}`;
 
     let core: any;
+    checkInstalledOwner = async () => {
+      assert.equal(core.activeRunnerConnectionCount(), 1, 'Native lease disconnected before delivery');
+      assert.equal((await getContext()).projectId, projectId);
+      const active = await initializeGateway(bearer.token);
+      assert.deepEqual([active.runId, active.projectId, active.issueId, active.agentId], [runId, projectId, issueId, agentId]);
+      const [row] = await db.select({ config: agents.adapterConfig, type: agents.adapterType })
+        .from(agents).where(eq(agents.id, agentId));
+      assert.equal(row.type, 'paperclip_runner');
+      assert.equal(row.config.provider, 'codex');
+      assert.equal(core.activeRunnerConnectionCount(), 1, 'Native lease disconnected during revalidation');
+    };
     return {
       tools: assigned.definitions(), nameFor, gatewayCalls, privateMarkers: [gatewayMarker, bearer.token, ...(callback ? [callback.privateMarker] : [])],
       registration: (authority: unknown) => {

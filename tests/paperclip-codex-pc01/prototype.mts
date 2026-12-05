@@ -7,8 +7,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { serverAuthority } from './server-authority.mts';
+import { installedChannel } from './installed-channel.mts';
 
-const [paperclipPath, devstackPath, runnerDigest, mode] = process.argv.slice(2);
+const [paperclipPath, devstackPath, runnerDigest, mode, installedFd] = process.argv.slice(2);
 assert.ok(paperclipPath && devstackPath && /^[a-f0-9]{64}$/.test(runnerDigest));
 const paperclip = await realpath(paperclipPath);
 const devstack = await realpath(devstackPath);
@@ -20,10 +21,13 @@ const { createRunnerdCodexTransport } = await load('live/runnerd-codex-transport
 const { resolvePinnedCodexCommand } = await load('drivers/codex/codex-command.ts');
 const root = await mkdtemp(join(await realpath(tmpdir()), 'pc100-pc01-'));
 let authority: Awaited<ReturnType<typeof serverAuthority>> | undefined;
+const installed = mode === '--installed-stop' || mode === '--installed-disconnect'
+  ? installedChannel(Number(installedFd)) : undefined;
 try {
   await main();
 } finally {
   try {
+    installed?.close();
     await authority?.close();
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -40,13 +44,13 @@ async function main() {
   const checkout = join(root, 'checkout');
   const projectFile = join(checkout, 'fixture.txt');
   for (const dir of [workspace, checkout, environment.CODEX_HOME]) await mkdir(dir, { recursive: true, mode: 0o700 });
-  const callbackMode = mode === '--callback-stop' || mode === '--callback-disconnect';
+  const callbackMode = !!installed || mode === '--callback-stop' || mode === '--callback-disconnect';
   await writeFile(projectFile, callbackMode ? 'before\n' : 'before', { mode: 0o600 });
   const credentialsCanary = 'pc100-inert-private-canary';
   await writeFile(join(environment.CODEX_HOME, 'fixture-private.txt'), credentialsCanary, { mode: 0o600 });
   assert.deepEqual(await readdir(workspace), []);
 
-  const runId = randomUUID();
+  const runId = (await installed?.binding)?.runId ?? randomUUID();
   const runAdmission = (input?: string) => execFileSync(python, ['-B', '-I', admission, devstack, runId, ...(input ? ['call'] : [])], {
     encoding: 'utf8', env: { LANG: 'C.UTF-8' }, input, timeout: 5000,
   }).trim();
@@ -58,8 +62,11 @@ async function main() {
     { name: 'project_read', args: { path: '../outside.txt' }, outcome: 'pc01-outside-path-denied' },
   ];
   const operations = sequence.slice(0, 3);
-  if (mode === '--authority' || callbackMode) authority = await serverAuthority(paperclip, root, runId, operations, callbackMode);
-  if (callbackMode) sequence.splice(0, sequence.length,
+  if (mode === '--authority' || callbackMode) authority = await serverAuthority(paperclip, root, runId, operations, callbackMode, installed);
+  if (installed) sequence.splice(0, sequence.length,
+    { ...operations[0], outcome: 'read-drained' }, { ...operations[1], outcome: 'written-drained' },
+    { ...operations[2], outcome: 'tested-drained' }, { ...operations[2], outcome: 'cancelled-drained' });
+  else if (callbackMode) sequence.splice(0, sequence.length,
     { ...operations[1], outcome: 'written-drained' }, { ...operations[2], outcome: 'cancelled-drained' });
   else if (authority) sequence.push(
     { name: 'project_read', args: { path: 'fixture.txt', projectId: 'model-proposed-project', runId: 'model-proposed-run' },
@@ -214,9 +221,9 @@ stream_max_retries = 0
         assert.ok(authority?.callback);
         const pending = await authority.callback.waiting;
         assert.ok(pending.turnId && providerTurnId);
-        if (mode === '--callback-disconnect') authority.disconnectLease();
+        if (mode === '--callback-disconnect' || mode === '--installed-disconnect') authority.disconnectLease();
         await pending.stop();
-        if (mode === '--callback-stop') {
+        if (mode === '--callback-stop' || mode === '--installed-stop') {
           await transport.request('turn/interrupt', { threadId: (started.thread as { id: string }).id, turnId: providerTurnId });
           console.log('Real Runner stop acknowledgement followed fixture worker drain');
         } else {
@@ -230,7 +237,7 @@ stream_max_retries = 0
       }
       throw new Error('No completed Codex turn');
     })(), callbackFailure.promise, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error('Native Codex fixture exceeded 45 seconds')), 45_000);
+      timer = setTimeout(() => reject(new Error('Native Codex fixture deadline elapsed')), installed ? 100_000 : 45_000);
     })]);
     if (providerFailure) throw providerFailure;
     if (callbackMode) {

@@ -2,7 +2,7 @@ name: Codex Runner and pinned PC-01 admission
 
 on:
   pull_request:
-    branches: [main-dot, codex/100-codex-assigned-tool-wire]
+    branches: [main-dot, codex/100-codex-assigned-tool-wire, codex/100-codex-pc01-admission]
     paths:
       - '.github/workflows/paperclip-codex-pc01-admission.yml'
       - 'tests/paperclip-codex-pc01/**'
@@ -14,10 +14,11 @@ jobs:
   admission:
     if: github.repository == 'MrSSdev/DevStack' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-26.04
-    timeout-minutes: 25
+    timeout-minutes: 45
     env:
       PAPERCLIP_SHA: 1ffe1fecb0d2dab06987d89069fe502842f75d9b
       PC01_SHA: 81437901a0485bd0415718531f52ce6efad03f6a
+      INSTALLED_SHA: 5ae95f1dc1f7bcb905fa897dbf6872fc8dbfd709
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -82,6 +83,7 @@ jobs:
             "$GITHUB_WORKSPACE/.pc100-paperclip" "$GITHUB_WORKSPACE/.pc100-pc01" "$digest" --authority \
             2>&1 | tee "$RUNNER_TEMP/pc100-pc01-evidence/authority.log"
       - name: Exercise the temporary server callback and synthetic worker in loopback only
+        if: github.event.pull_request.base.ref != 'codex/100-codex-pc01-admission'
         run: |
           set -euo pipefail
           fixture="$GITHUB_WORKSPACE/tests/paperclip-codex-pc01"
@@ -102,6 +104,30 @@ jobs:
               "$fixture/prototype.mts" "$disposable" "$GITHUB_WORKSPACE/.pc100-pc01" "$digest" "--callback-$trigger" \
               2>&1 | tee "$RUNNER_TEMP/pc100-pc01-evidence/callback-$trigger.log"
           done
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: github.event.pull_request.head.ref == 'codex/100-native-installed-worker'
+        with:
+          ref: ${{ env.INSTALLED_SHA }}
+          path: .pc100-installed-core
+          persist-credentials: false
+      - name: Exercise the native callback with an installed DevStack worker
+        if: github.event.pull_request.head.ref == 'codex/100-native-installed-worker'
+        run: |
+          set -euo pipefail
+          fixture="$GITHUB_WORKSPACE/tests/paperclip-codex-pc01"
+          disposable="$GITHUB_WORKSPACE/.pc100-paperclip-installed"
+          cp -a --reflink=auto "$GITHUB_WORKSPACE/.pc100-paperclip" "$disposable"
+          trap 'rm -rf -- "$disposable"' EXIT
+          test "$(git -C "$disposable" rev-parse HEAD)" = "$PAPERCLIP_SHA"
+          git -C "$disposable" diff --quiet HEAD --
+          node "$fixture/fixture-overlay.mts" "$disposable"
+          git -C "$disposable" diff --check
+          git -C "$disposable" diff | sha256sum | tee "$RUNNER_TEMP/pc100-pc01-evidence/installed-overlay.sha256"
+          git -C "$GITHUB_WORKSPACE/.pc100-paperclip" diff --quiet HEAD --
+          read -r digest built_path < "$RUNNER_TEMP/pc100-pc01-evidence/runner.sha256"
+          test "$built_path" = packages/paperclip-runner/runner/target/debug/paperclip-runnerd
+          bash "$fixture/installed-ci.sh" "$GITHUB_WORKSPACE/.pc100-installed-core" "$disposable" "$digest" \
+            2>&1 | tee "$RUNNER_TEMP/pc100-pc01-evidence/installed.log"
       - name: Retain fixture evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
