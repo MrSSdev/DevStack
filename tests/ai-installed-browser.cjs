@@ -64,11 +64,10 @@ async function exercise(browser, mobile) {
       assert.equal(body.ok, true, endpoint);
       return body.result;
     }
-    async function post(endpoint, data, csrf, status = 200) {
-      const reply = await probe(endpoint, data, csrf);
-      const { body } = reply;
-      assert.equal(reply.status, status, [endpoint, body.error]);
-      assert.equal(body.ok, status === 200, endpoint);
+    async function post(endpoint, data, csrf) {
+      const { status, body } = await probe(endpoint, data, csrf);
+      assert.equal(status, 200, [endpoint, body.error]);
+      assert.equal(body.ok, true, endpoint);
       return body.result;
     }
     async function checkPanel() {
@@ -100,20 +99,31 @@ async function exercise(browser, mobile) {
     const { authenticated, password_required: passwordRequired, csrf } = session;
     assert.equal(authenticated, true);
     assert.equal(passwordRequired, !passwordless);
+    assert.match(csrf, /^[0-9a-f]{64}$/);
     const paperclip = await (await observed).json();
     await checkPanel();
 
     if (passwordless) {
       assert.equal(paperclip.ok, false);
+      assert.equal(paperclip.error, 'Wymagane logowanie hasłem administratora.');
       assert.equal(paperclip.result, undefined);
-      await post('/api/paperclip/admin/access', { project_id: project, profile: 'developer',
-        previous_revision: randomBytes(16).toString('hex') }, csrf, 403);
-      await post('/api/paperclip/admin/stop', { project_id: project, session_id: randomBytes(16).toString('hex'),
-        run_id: randomUUID() }, csrf, 403);
+      for (const [endpoint, data] of [
+        ['/api/paperclip/admin/access', { project_id: project, profile: 'developer',
+          previous_revision: randomBytes(16).toString('hex') }],
+        ['/api/paperclip/admin/stop', { project_id: project, session_id: randomBytes(16).toString('hex'),
+          run_id: randomUUID() }],
+      ]) {
+        const { status, body } = await probe(endpoint, data, csrf);
+        assert.equal(status, 403, endpoint);
+        assert.equal(body.ok, false, endpoint);
+        assert.equal(body.error, 'Wymagane logowanie hasłem i żądanie z panelu DevStack.', endpoint);
+        assert.equal(body.result, undefined, endpoint);
+      }
       console.log('PASS E2.5 passwordless Paperclip state, access and Stop refused while the real panel has no controls');
     } else {
       assert.equal(paperclip.ok, true);
       assert.deepEqual(paperclip.result.integration, { state: 'blocked', reason: 'disabled' });
+      assert.equal(paperclip.result.default_project_access, 'none');
       assert.deepEqual(paperclip.result.projects, []);
       assert.deepEqual(paperclip.result.active, { state: 'confirmed', runs: [] });
       assert.equal(paperclip.result.capabilities.project_profile_write, false);
