@@ -22,7 +22,8 @@ result carries only the verification outcome. The process has no relay, host
 mailbox socket, mailbox administration command, or Paperclip credential. The
 worker lifetime governs the capture process and its storage.
 
-The disposable installed topic-fresh gate verifies the fixed capture, a
-separate network namespace and untouched runner mailbox, denial without consent
-or the exact grant and at Read-only, live Mailpit drain on withdrawal, and denial
-after withdrawal. The Developer ceiling and browser consent remain in place.
+The disposable installed topic-fresh gate verifies the fixed capture, separate
+network namespaces and unchanged messages in the runner and concurrent sibling
+inboxes. It verifies denial without consent or the exact grant and at Read-only,
+live Mailpit drain on withdrawal, and denial afterward. A separately granted
+Chromium run then exercises the retained browser consent and Developer ceiling.

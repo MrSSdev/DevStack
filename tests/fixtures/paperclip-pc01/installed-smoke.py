@@ -1,5 +1,5 @@
 """Installed, model-free Paperclip PC-01 acceptance on disposable Ubuntu CI."""
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from email.message import EmailMessage
 from http.cookiejar import CookieJar
 from http.client import HTTPConnection, HTTPSConnection
@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import runpy
 import secrets
+import select
 import shutil
 import smtplib
 import socket
@@ -56,6 +57,8 @@ BROWSER_CASES = BROWSER_HELD | {'workload-browser-no-consent', 'workload-browser
 WORKLOAD_MAIL = os.environ.get('PC01_WORKLOAD_MAIL') == '1'
 MAIL_CASES = {'workload-mail-no-consent', 'workload-mail-no-service', 'workload-mail-read-only',
               'workload-mail-capture', 'workload-mail-withdraw', 'workload-mail-withdrawn'}
+MAIL_BROWSER_CASE = 'workload-mail-retains-browser'
+SIBLING_MAIL_AGENT = 'pc01-sibling-mail-fixture'
 BOARD_LABEL = re.compile(r'[a-z][a-z0-9_.-]{0,95}')
 BOARD_TIME = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z')
 
@@ -260,7 +263,7 @@ def setup_panel(panel):
 
 
 def provision_project(slug, marker_dir):
-    SUPPORT['create'](slug, laravel=True, starter_kit='none', local_mail=WORKLOAD_MAIL and slug == A)
+    SUPPORT['create'](slug, laravel=True, starter_kit='none', local_mail=WORKLOAD_MAIL)
     project = SUPPORT['wait_installer'](slug)
     path = PROJECTS / slug
     (path / 'pc01-marker.txt').write_bytes((HERE / marker_dir / 'pc01-marker.txt').read_bytes())
@@ -697,6 +700,47 @@ def verify_drain(sid, cgroup=None):
         until(lambda: not directory.exists(), 'the exact worker cgroup to disappear', 8)
 
 
+def private_mail_namespace(sid):
+    directory = Path('/sys/fs/cgroup/system.slice') / SUPPORT['executor_unit'](sid)
+    processes = (directory / 'cgroup.procs').read_text().splitlines()
+    mailpit = [pid for pid in processes if admin('readlink', f'/proc/{pid}/exe', check=False).stdout.strip()
+               == '/opt/devstack-mailpit/mailpit']
+    assert len(mailpit) == 1
+    namespace = admin('readlink', f'/proc/{mailpit[0]}/ns/net').stdout.strip()
+    assert re.fullmatch(r'net:\[\d+\]', namespace)
+    return namespace
+
+
+@contextmanager
+def sibling_mailbox(project):
+    grant = SUPPORT['session_command']('grant', 'developer', project, secrets.token_hex(16), SIBLING_MAIL_AGENT,
+                                       '--services', 'private_mail')
+    sid = grant['session_id']
+    slots = ('profile', 'project_id', 'generation', 'agent_id', 'session_id')
+    worker = subprocess.Popen(['sudo', '/usr/bin/python3', '-I', '-S', SUPPORT['SESSION_CLI'], 'start', '--agent',
+                               *(grant[key] for key in slots), '--', '/usr/bin/python3', '-I', '-S', '-c',
+                               (HERE / 'sibling-mail.py').read_text()], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        def receive(expected):
+            assert select.select([worker.stdout], [], [], 12)[0], 'Sibling mailbox did not respond'
+            assert worker.stdout.readline() == expected
+
+        def check():
+            assert SUPPORT['session_command']('status', sid)['state'] == 'running'
+            worker.stdin.write(b'check\n')
+            worker.stdin.flush()
+            receive(b'sibling inbox unchanged\n')
+
+        receive(b'sibling inbox ready\n')
+        yield private_mail_namespace(sid), check
+    finally:
+        worker.stdin.close()
+        SUPPORT['session_command']('grant', 'none', project, SIBLING_MAIL_AGENT)
+        worker.wait(timeout=10)
+        worker.stdout.close()
+        verify_drain(sid)
+
+
 class Cases:
     def __init__(self, paperclip, company, agent, projects, local, late, gate, panel, browser):
         self.paperclip, self.company, self.agent = paperclip, company, agent
@@ -894,7 +938,21 @@ with registry_lock():
         self.grant('read-only')
         self.service_workload_denied('workload-browser-read-only')
         self.grant('developer', service='browser')
-        name = 'workload-browser-homepage'
+        self.verify_browser_homepage('workload-browser-homepage')
+        self.cancel_browser_workload()
+        self.hold_browser_workload('workload-browser-stop', withdraw=False)
+        self.hold_browser_workload('workload-browser-withdraw', withdraw=True)
+        assert self.project_cap()['profile'] == 'developer'
+        self.grant('developer', service='browser')
+        self.service_workload_denied('workload-browser-withdrawn')
+        row = next(row for row in self.panel.state()['projects'] if row['project_id'] == self.local[A])
+        assert row['browser']['consent'] == 'off' and row['browser']['effective'] == 'inactive'
+        if self.browser:
+            self.browser.browser_state(self.local[A], False, 'Nieaktywne', 360)
+        self.grant('developer')
+        self.allowed('workload-checkout-after-browser-withdrawal', 'create, edit and delete verified')
+
+    def verify_browser_homepage(self, name):
         issue = self.late[name]
         run = self.wake(issue)
         comment = self.result(name, issue, run, 'passed', session=self.session)
@@ -903,18 +961,6 @@ with registry_lock():
         assert proof['operation'] == 'fixture homepage title verified'
         verify_drain(self.session)
         self.record(name, issue=issue, run=run, session=self.session, comment=comment, title_verified=True)
-        self.cancel_browser_workload()
-        self.hold_browser_workload('workload-browser-stop', withdraw=False)
-        self.hold_browser_workload('workload-browser-withdraw', withdraw=True)
-        assert self.project_cap()['profile'] == 'developer'
-        row = next(row for row in self.panel.state()['projects'] if row['project_id'] == self.local[A])
-        assert row['browser']['consent'] == 'off' and row['browser']['effective'] == 'inactive'
-        if self.browser:
-            self.browser.browser_state(self.local[A], False, 'Nieaktywne', 360)
-        self.grant('developer', service='browser')
-        self.service_workload_denied('workload-browser-withdrawn')
-        self.grant('developer')
-        self.allowed('workload-checkout-after-browser-withdrawal', 'create, edit and delete verified')
 
     def set_mail_consent(self, selection):
         old = self.project_cap()
@@ -953,7 +999,15 @@ with registry_lock():
         self.grant('read-only')
         self.service_workload_denied('workload-mail-read-only')
         self.grant('developer', service='private_mail')
+        with sibling_mailbox(self.local[B]) as (sibling_net, check_sibling):
+            self.capture_and_withdraw_mail(host_capture, host_message, sibling_net, check_sibling)
+        self.grant('developer', service='private_mail')
+        self.service_workload_denied('workload-mail-withdrawn')
+        if WORKLOAD_BROWSER:
+            self.grant('developer', service='browser')
+            self.verify_browser_homepage(MAIL_BROWSER_CASE)
 
+    def capture_and_withdraw_mail(self, host_capture, host_message, sibling_net, check_sibling):
         name = 'workload-mail-capture'
         issue, sid = self.late[name], self.session
         run = self.wake(issue)
@@ -962,7 +1016,9 @@ with registry_lock():
         assert self.paperclip.receipts(issue, run, self.agent)[0]['body'].endswith(' | private test message verified')
         verify_drain(sid)
         assert host_message() == host_capture
-        self.record(name, issue=issue, run=run, session=sid, comment=comment, host_mailbox_unchanged=True)
+        check_sibling()
+        self.record(name, issue=issue, run=run, session=sid, comment=comment,
+                    host_mailbox_unchanged=True, sibling_mailbox_unchanged=True)
 
         name = 'workload-mail-withdraw'
         issue = self.late[name]
@@ -974,14 +1030,7 @@ with registry_lock():
         marker = self.invocation(sid)
         assert (marker['run_id'], marker['mode']) == (run, 'private-mail')
         cgroup = '/system.slice/' + SUPPORT['executor_unit'](sid)
-        directory = Path('/sys/fs/cgroup' + cgroup)
-        processes = (directory / 'cgroup.procs').read_text().splitlines()
-        private = [pid for pid in processes if admin('readlink', f'/proc/{pid}/exe', check=False).stdout.strip()
-                   == '/opt/devstack-mailpit/mailpit']
-        assert len(private) == 1
-        namespace = admin('readlink', f'/proc/{private[0]}/ns/net').stdout.strip()
-        assert re.fullmatch(r'net:\[\d+\]', namespace)
-        assert namespace != admin('readlink', '/proc/1/ns/net').stdout.strip()
+        assert private_mail_namespace(sid) not in (sibling_net, admin('readlink', '/proc/1/ns/net').stdout.strip())
         assert not self.paperclip.receipts(issue, run, self.agent)
         assert self.set_mail_consent('browser')['drain'] == 'confirmed'
         self.settlement(sid, run, 'finished', 'revoked')
@@ -989,10 +1038,10 @@ with registry_lock():
         assert self.paperclip.settled(issue, run)['status'] == 'failed'
         assert self.project_cap()['services'] == ['browser']
         assert host_message() == host_capture
+        check_sibling()
         self.record(name, issue=issue, run=run, session=sid, mailpit_drained=True, separate_network=True,
-                    host_mailbox_unchanged=True, browser_consent_retained=True, developer_ceiling=True)
-        self.grant('developer', service='private_mail')
-        self.service_workload_denied('workload-mail-withdrawn')
+                    host_mailbox_unchanged=True, sibling_mailbox_unchanged=True,
+                    browser_consent_retained=True, developer_ceiling=True)
 
 
     def check_cap_release(self, name, cap, change=None):
@@ -1689,11 +1738,12 @@ def main(work, node):
         projects = {slug: paperclip.project(company, slug) for slug in [A, B, 'unmapped']}
         agent = paperclip.agent(company)
         browser_cases = ('browser-stop-320', 'browser-stop-360', 'browser-cap-revoke', 'browser-mapping-replacement') if browser else ()
+        browser_workloads = BROWSER_CASES | ({MAIL_BROWSER_CASE} if WORKLOAD_MAIL else set()) if WORKLOAD_BROWSER else set()
         late = {name: paperclip.issue(company, projects[A], None if name in WITHDRAWAL_CASES else agent, name,
                                       status='todo' if name in WITHDRAWAL_CASES else 'backlog')
                 for name in ('positive-late-write', 'stop', 'stop-successor', 'cancel', 'unreleased-deadline', 'paperclip-writer-first',
                              'paperclip-before-disposable', 'revoke', 'downgrade', 'project-cap-downgrade',
-                             *sorted(GATED_CASES), *browser_cases, *sorted(BROWSER_CASES if WORKLOAD_BROWSER else ()),
+                             *sorted(GATED_CASES), *browser_cases, *sorted(browser_workloads),
                              *sorted(MAIL_CASES if WORKLOAD_MAIL else ()))}
         Paperclip(origin, authenticated=False).request('issues/' + late['stop'] + '/comments', status=404)
         tls_port = claim_port()
@@ -1701,8 +1751,8 @@ def main(work, node):
         with ReleaseGate() as gate:
             gated = GATED_CASES | (BROWSER_HELD if WORKLOAD_BROWSER else set())
             cert_pin = proxy(api_port, tls_port, gate, [late[name] for name in sorted(gated)])
-            late_write = [issue for name, issue in late.items() if name not in GATED_CASES | BROWSER_CASES | MAIL_CASES]
-            workloads = [late[name] for name in sorted(BROWSER_CASES)] if WORKLOAD_BROWSER else []
+            late_write = [issue for name, issue in late.items() if name not in GATED_CASES | browser_workloads | MAIL_CASES]
+            workloads = [late[name] for name in sorted(browser_workloads)]
             mail = [late[name] for name in sorted(MAIL_CASES)] if WORKLOAD_MAIL else []
             install_policy(tls_port, cert_pin, company, agent, {projects[slug]: key for slug, key in local.items()},
                            late_write, workloads, mail)
