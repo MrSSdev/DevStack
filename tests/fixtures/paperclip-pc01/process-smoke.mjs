@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { closeSync, existsSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -190,28 +190,31 @@ async function smoke() {
     const firstReceipt = firstComments.filter(({ body }) => body === "devstack-paperclip-process:" + firstRunId);
     requireCheck(firstReceipt.length === 1 && firstReceipt[0].authorAgentId === agentId, "planned failure never reached the assigned Process worker");
 
-    stage = "retry the exact failed task through the board API";
-    const beforeRetry = await api("read failed task", issuePath);
-    const statuses = ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"];
-    requireCheck(statuses.includes(beforeRetry.status), "unknown task status after Process failure");
-    console.log(JSON.stringify({ case: "process-task-retry-start", issueId, observedRunId: firstRunId, issueStatus: beforeRetry.status }));
-    const runsBeforeRetry = await api("list original task runs", issuePath + "/runs");
-    requireCheck(runsBeforeRetry.length === 1 && runsBeforeRetry[0].runId === firstRunId, "task has an unexpected run before retry");
-    const retry = await api("request board task Retry", issuePath + "/retry", "POST", {
-      idempotencyKey: randomUUID(), observedRunId: firstRunId,
+    stage = "resume the same failed backlog task through the board API";
+    const beforeResume = await api("read failed task", issuePath);
+    requireCheck(beforeResume.status === "backlog" && Number.isInteger(beforeResume.statusVersion),
+      "failed synthetic task is not in the expected backlog state");
+    console.log(JSON.stringify({ case: "process-task-resume-start", issueId, observedRunId: firstRunId, issueStatus: beforeResume.status }));
+    const runsBeforeResume = await api("list original task runs", issuePath + "/runs");
+    requireCheck(runsBeforeResume.length === 1 && runsBeforeResume[0].runId === firstRunId, "task has an unexpected run before resume");
+    const promoted = await api("resume backlog task to Todo", issuePath, "PATCH", {
+      status: "todo", expectedStatusVersion: beforeResume.statusVersion,
     });
-    requireCheck(retry.accepted === true && retry.stale === false && retry.observedRunId === firstRunId,
-      "board task retry was not accepted for the exact failed run");
-    const retryRequestId = requireUuid(retry.requestId);
-    const runId = await poll(async () => {
-      const runs = await api("list task runs after Retry", issuePath + "/runs");
+    requireCheck(promoted.id === issueId && promoted.status === "todo" && promoted.assigneeAgentId === agentId,
+      "board did not resume the same task with its original assignee");
+    const resumed = await poll(async () => {
+      const runs = await api("list task runs after resume", issuePath + "/runs");
       const successors = runs.filter(({ runId }) => runId !== firstRunId);
-      requireCheck(successors.length <= 1, "task Retry produced multiple successor runs");
+      requireCheck(successors.length <= 1, "resuming the task produced multiple successor runs");
       if (successors.length === 0) return null;
-      requireCheck(successors[0].wakeupRequestId === retryRequestId && successors[0].agentId === agentId,
-        "successor did not come from the accepted board Retry");
-      return requireUuid(successors[0].runId);
+      const [successor] = successors;
+      requireCheck(successor.agentId === agentId && successor.invocationSource === "automation" &&
+        successor.contextSnapshot?.source === "issue.status_change" &&
+        successor.contextSnapshot?.wakeReason === "issue_status_changed", "successor did not come from board task resume");
+      return successor;
     }, 35_000);
+    const runId = requireUuid(resumed.runId);
+    const resumeRequestId = requireUuid(resumed.wakeupRequestId);
     const marker = "devstack-paperclip-process:" + runId;
 
     stage = "verify Process run and independently read task receipt";
@@ -241,8 +244,8 @@ async function smoke() {
       runId,
       firstRunId,
       firstRunStatus: "failed",
-      retryRequestId,
-      issueStatusBeforeRetry: beforeRetry.status,
+      resumeRequestId,
+      issueStatusBeforeResume: beforeResume.status,
       agentId,
       commentId: requireUuid(receipts[0].id),
       marker,
