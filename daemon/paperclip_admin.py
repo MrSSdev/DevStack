@@ -15,6 +15,22 @@ AUTH_MODE = Path('/etc/devstack/auth.mode')
 TARGET_FIELDS = {'project_id', 'session_id', 'run_id'}
 CAP_FIELDS = {'project_id', 'profile', 'previous_revision'}
 CAP_PROFILES = ('none', 'read-only', 'developer')
+VERIFY_CHECKOUT = '''
+import sys
+sys.dont_write_bytecode = True
+sys.pycache_prefix = '/dev/null'
+sys.path.append('/opt/devstack/daemon')
+import project_executor_sessions as sessions
+sessions.check_installation()
+from paperclip_admin import hot_records
+sid, run_id, invocation = sys.argv[1:]
+entry = hot_records()[sid]
+worker = sessions.DurableSession(sessions.SESSION_STATE, sid, entry)
+marker = sessions.paperclip_run(worker)
+if not marker or marker['run_id'] != run_id or entry['invocation'] != invocation:
+    raise SystemExit(2)
+sessions.verified_binding(worker, expected_binding=entry['binding'], live=True)
+'''
 
 
 def require_admin_mode():
@@ -70,13 +86,13 @@ def pilot_records():
     return records, markers
 
 
-def live_worker(worker, marker):
+def live_worker(worker, marker, *, timeout=5):
     entry = worker.entry
     if entry['state'] not in ('starting', 'running') or entry['invocation'] is None:
         return False
     # The isolated worker can emit ready only after the private lease receives
     # '+' from the broker following the authenticated run/issue ownership check.
-    state, invocation = worker.observe()
+    state, invocation = worker.observe(timeout=timeout)
     if (state, invocation) != ('active', entry['invocation']) or not sessions.permitted(worker):
         return False
     worker.identity()
@@ -131,7 +147,24 @@ def observe_projects(view, policy, caps):
     return caps_by_project
 
 
-def verified_profiles(active, records, markers, caps_by_project, caps):
+def recheck_bound_worker(worker, marker, deadline):
+    # The parent holds the registry lock. Bound the read-only checkout
+    # verifier as a whole and resample this exact worker after it exits.
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        checked = sessions.run(['/usr/bin/python3', '-I', '-S', '-c', VERIFY_CHECKOUT,
+                                worker.session_id, marker['run_id'], worker.entry['invocation']],
+                               timeout=min(remaining, 1.7))
+        remaining = deadline - time.monotonic()
+        return (checked.returncode == 0 and remaining > 0
+                and live_worker(worker, marker, timeout=min(remaining, 0.8)))
+    except sessions.ERRORS:
+        return False
+
+
+def verified_profiles(active, records, markers, caps_by_project, caps, deadline):
     verified = {}
     for run in active:
         project, sid, profile = run['project_id'], run['session_id'], run['profile']
@@ -140,7 +173,8 @@ def verified_profiles(active, records, markers, caps_by_project, caps):
         if (cap is not None and binding is not None and revision is not None
                 and records[sid].get('paperclip_binding') == binding
                 and caps.allows(cap, profile, revision=revision, binding=binding)
-                and sessions.permitted(sessions.DurableSession(sessions.SESSION_STATE, sid, records[sid]))):
+                and recheck_bound_worker(sessions.DurableSession(sessions.SESSION_STATE, sid, records[sid]),
+                                         marker, deadline)):
             verified[sid] = profile
     return verified
 
@@ -200,7 +234,8 @@ def snapshot(data):
                     or any(time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= marker['deadline']
                            for marker in markers.values())):
                 return view
-            verified = verified_profiles(active, records, markers, current_caps, caps)
+            verified = verified_profiles(active, records, markers, current_caps, caps,
+                                         min(deadline, time.monotonic() + 2.5))
             for row in view['projects']:
                 profiles = {run['profile'] for run in active if run['project_id'] == row['project_id']}
                 if len(profiles) == 1 and all(run['session_id'] in verified for run in active

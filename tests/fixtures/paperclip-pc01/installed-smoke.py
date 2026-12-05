@@ -1379,6 +1379,12 @@ with registry_lock():
         self.grant('read-only')
         self.cap_denied('project-cap-revoked')
         if self.browser:
+            repeat = self.browser.change_cap({
+                'project_id': self.local[A], 'profile': 'none', 'previous_revision': revoked['cap']['revision'],
+            }, 360)
+            assert repeat['drain'] == 'confirmed' and repeat['cap'] == revoked['cap']
+            assert self.status()['reason'] == 'revoked'
+            verify_drain(self.session)
             self.browser_mapping_replacement(revoked['cap']['revision'])
         assert (PROJECTS / B / 'pc01-marker.txt').read_bytes() == initial_b
         assert not any((PROJECTS / B / name).exists() for name in [*CONTROL_FILES, 'pc01-write-probe.txt', 'pc01-direct.txt'])

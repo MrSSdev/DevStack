@@ -194,6 +194,11 @@ def set_cap(project, expected_revision, profile):
         if intent is not None and not (profile == 'none' and binding != intent['after']['binding']):
             raise StaleRevision('Paperclip project cap requires the pending change to finish')
         if intent is None and (current['profile'], current['binding']) == (profile, binding):
+            if profile == 'none':
+                # The committed cap already fences release. Grants enrolled
+                # since the last revoke still need confirmed withdrawal.
+                drain(project, profile, binding)
+                return confirmed(project, current, 'confirmed')
             return confirmed(project, current, 'not_required')
         after = {'profile': profile, 'revision': secrets.token_hex(16), 'binding': binding}
         replacement = {'before': current, 'after': after, 'expected_revision': expected_revision}

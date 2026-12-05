@@ -20,12 +20,14 @@ function CapOptions({ project, cap, pending, onRequest }: {
 }) {
   const [draft, setDraft] = useState(cap.profile)
   const retryPending = project.access.state === 'recovery_required'
-  const canSubmit = !pending && project.set_cap_profiles.includes(draft) && (draft !== cap.profile || retryPending)
+  const confirmWithdrawal = draft === 'none' && cap.profile === 'none'
+  const canSubmit = !pending && project.set_cap_profiles.includes(draft) &&
+    (draft !== cap.profile || retryPending || confirmWithdrawal)
   return <div className="space-y-3">
     <ProfileRadios labels={profiles} selected={draft} available={project.set_cap_profiles} disabled={pending} onChange={setDraft} />
     <Button type="button" variant="outline" size="sm" disabled={!canSubmit} onClick={() => {
       if (canSubmit) onRequest({ project_id: project.project_id, profile: draft, previous_revision: cap.revision })
-    }}>Zleć zmianę profilu</Button>
+    }}>{confirmWithdrawal ? 'Potwierdź brak dostępu' : 'Zleć zmianę profilu'}</Button>
   </div>
 }
 

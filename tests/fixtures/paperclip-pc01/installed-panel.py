@@ -57,6 +57,9 @@ class InstalledPanel:
     def active(self, target):
         expect(self.sessions.get_by_text(target['run_id'], exact=True)).to_be_visible()
         expect(self.integration.get_by_text('Zweryfikowana', exact=True)).to_be_visible()
+        self.access.get_by_label('Projekt', exact=True).select_option(target['project_id'])
+        expect(self.access.get_by_role('status').filter(has_text='Potwierdzony profil')).to_contain_text(
+            PROFILE_LABELS['developer'])
         expect(self.page.get_by_role('button', name='Wyślij do modelu')).to_have_count(0)
         expect(self.page.get_by_label('Model', exact=True)).to_have_count(0)
 
@@ -148,7 +151,9 @@ class InstalledPanel:
         assert self.page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         choice.press('Space')
         expect(choice).to_be_checked()
-        apply = self.access.get_by_role('button', name='Zleć zmianę profilu', exact=True)
+        repeating = previous == target['profile'] == 'none'
+        button = 'Potwierdź brak dostępu' if repeating else 'Zleć zmianę profilu'
+        apply = self.access.get_by_role('button', name=button, exact=True)
         expect(apply).to_be_enabled()
         start = len(self.mutations)
         with self.page.expect_response(lambda response: urlsplit(response.url).path == ACCESS
@@ -160,8 +165,11 @@ class InstalledPanel:
         assert reply['ok'] is True
         result = reply['result']
         assert result['state'] == 'confirmed' and result['project_id'] == target['project_id']
-        assert result['cap']['profile'] == target['profile'] and result['cap']['revision'] != target['previous_revision']
+        assert result['cap']['profile'] == target['profile']
+        assert (result['cap']['revision'] == target['previous_revision']) == repeating
         assert result['drain'] in ('confirmed', 'not_required')
+        if repeating:
+            assert result['drain'] == 'confirmed'
         assert self.mutations[start:] == [(ACCESS, target, True, True)]
         expect(saved).to_contain_text(PROFILE_LABELS[target['profile']])
         self.record({'case': 'keyboard-cap', 'width': width, 'target': target,
@@ -181,7 +189,8 @@ class InstalledPanel:
         assert sum(event['case'] == 'stale-dialog' for event in self.events) == 1
         assert [event['width'] for event in self.events if event['case'] == 'keyboard-stop'] == [320, 360]
         assert [(event['target']['profile'], event['width']) for event in self.events
-                if event['case'] == 'keyboard-cap'] == [('read-only', 320), ('developer', 360), ('read-only', 320), ('none', 360)]
+                if event['case'] == 'keyboard-cap'] == [
+                    ('read-only', 320), ('developer', 360), ('read-only', 320), ('none', 360), ('none', 360)]
         assert self.events[-1] == {'case': 'replacement-policy', 'verification': 'unknown'}
         Path(destination).write_text(json.dumps(self.events, indent=2) + '\n')
         print('PASS installed Chromium project limits, exact Stop at 320 and 360, and stale successor', flush=True)

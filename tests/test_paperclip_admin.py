@@ -23,6 +23,7 @@ REVISION = 'e' * 32
 NEXT_REVISION = 'f' * 32
 BINDING = '1' * 64
 CAP_REQUEST = {'project_id': PROJECT, 'profile': 'read-only', 'previous_revision': REVISION}
+RECHECK_BOUND_WORKER = panel.recheck_bound_worker
 
 
 class PaperclipAdminTest(unittest.TestCase):
@@ -37,6 +38,7 @@ class PaperclipAdminTest(unittest.TestCase):
         self.resources = scope.enter_context(patch.object(panel.sessions, 'resource_units', return_value=set()))
         self.ready = scope.enter_context(patch.object(panel, 'live_worker', return_value=True))
         self.permit = scope.enter_context(patch.object(panel.sessions, 'permitted', return_value=True))
+        self.recheck = scope.enter_context(patch.object(panel, 'recheck_bound_worker', side_effect=lambda *_: self.permit()))
         self.current = scope.enter_context(patch.object(panel.time, 'clock_gettime_ns', return_value=900))
         self.receipt = scope.enter_context(patch.object(panel.pc01, 'read_settlement', return_value=None))
         self.evidence = scope.enter_context(patch.object(panel, 'settlement_evidence', return_value=None))
@@ -170,6 +172,19 @@ class PaperclipAdminTest(unittest.TestCase):
         self.marker.return_value = {**self.marker.return_value, 'cap_revision': REVISION}
         self.hot.return_value = {SESSION: {**LIVE, 'paperclip_binding': '2' * 64}}
         self.assertEqual(panel.snapshot({})['projects'][0]['access'], {'state': 'unknown'})
+
+    def test_checkout_and_worker_must_both_survive_final_probe(self):
+        worker = Mock(session_id=SESSION, entry={'invocation': '9' * 32})
+        with patch.object(panel.time, 'monotonic', return_value=1):
+            self.controller.return_value = subprocess.CompletedProcess([], 2)
+            self.assertFalse(RECHECK_BOUND_WORKER(worker, MARKER, 2))
+            self.ready.assert_not_called()
+            self.controller.return_value = subprocess.CompletedProcess([], 0)
+            self.ready.return_value = False
+            self.assertFalse(RECHECK_BOUND_WORKER(worker, MARKER, 2))
+            self.ready.assert_called_once_with(worker, MARKER, timeout=0.8)
+            self.ready.return_value = True
+            self.assertTrue(RECHECK_BOUND_WORKER(worker, MARKER, 2))
 
     def test_access_stale_is_typed_and_receipt_must_match(self):
         self.caps.return_value = Mock()

@@ -56,6 +56,18 @@ class ProjectCap(unittest.TestCase):
             self.configure(project=UNKNOWN)
         self.assertIsNone(caps.read(UNKNOWN)['binding'])
 
+    def test_repeat_none_revalidates_drain_without_changing_cap_revision(self):
+        with patch.object(caps, 'drain'):
+            revision = self.configure('none')
+        with patch.object(caps, 'drain') as drain:
+            result = caps.set_cap(PROJECT, revision, 'none')
+        drain.assert_called_once_with(PROJECT, 'none', BINDING)
+        self.assertEqual(result['cap']['revision'], revision)
+        self.assertEqual(result['drain'], 'confirmed')
+        with patch.object(caps, 'drain', side_effect=OSError('unconfirmed cleanup')), self.assertRaises(OSError):
+            caps.set_cap(PROJECT, revision, 'none')
+        self.assertEqual(caps.read(PROJECT)['profile'], 'none')
+
     def test_stale_revision_and_sibling_remain_independent(self):
         first = self.configure()
         sibling = self.configure('read-only', SIBLING)

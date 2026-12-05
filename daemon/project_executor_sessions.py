@@ -617,13 +617,13 @@ class DurableSession(RegisteredSession):
                     '--property=StandardOutput=file:' + str(self.output),
                     *self.launch_command()], timeout=12)
 
-    def observe(self):
+    def observe(self, *, timeout=5):
         result = run([SYSTEMCTL, 'show', '--no-pager', '--all',
                       '--property=Id,LoadState,ActiveState,Transient,User,Description,'
                       'ExecStart,ExecStartPre,ExecStartPost,FragmentPath,DropInPaths,'
                       'ControlGroup,InvocationID,RuntimeDirectory,KillMode,Restart,'
                       'PrivateMounts,NoNewPrivileges',
-                      '--', self.unit], timeout=5)
+                      '--', self.unit], timeout=timeout)
         pairs = [line.split('=', 1) for line in result.stdout.splitlines() if '=' in line]
         fields = dict(pairs)
         state = fields.get('ActiveState')
