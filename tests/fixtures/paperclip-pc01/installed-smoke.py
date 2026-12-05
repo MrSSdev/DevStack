@@ -36,6 +36,7 @@ READY = b'devstack-pc01:ready\n'
 RELEASE = b'devstack-pc01:release\n'
 LATE = b'devstack-pc01:late-write\n'
 CONTROL_FILES = ['pc01-late-ready.txt', 'pc01-late-release.txt', 'pc01-late-write.txt']
+RUN_UUID = re.compile(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}')
 
 BOOT = """
 import { randomBytes } from "node:crypto";
@@ -204,19 +205,40 @@ class Paperclip:
             'projectId': project, 'assigneeAgentId': agent, 'title': name, 'status': 'backlog',
         }, status=201)['id']
 
-    def wake(self, agent, issue, previous_run=None):
-        fields = {'idempotencyKey': secrets.token_hex(16)}
-        if previous_run is None:
-            fields['payload'] = {'issueId': issue}
-        else:
-            # The pinned route derives the issue from the exact failed run.
-            fields.update(failedRunId=previous_run, reason='retry_failed_run')
-        reply = self.request(f'agents/{agent}/wakeup', fields, status=202)
+    def wake(self, agent, issue):
+        reply = self.request(f'agents/{agent}/wakeup', {
+            'payload': {'issueId': issue}, 'idempotencyKey': secrets.token_hex(16),
+        }, status=202)
         run = reply.get('id')
-        assert isinstance(run, str) and re.fullmatch(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', run), (
+        assert isinstance(run, str) and RUN_UUID.fullmatch(run), (
             'Paperclip skipped wakeup' if reply.get('status') == 'skipped' else 'Paperclip returned no run UUID')
-        assert run != previous_run, 'Paperclip returned the prior run for a retry'
         return run
+
+    def resume_backlog(self, agent, issue, previous_run):
+        path = 'issues/' + issue
+        task = self.request(path)
+        assert (task['id'], task['status'], task['assigneeAgentId']) == (issue, 'backlog', agent)
+        assert type(task['statusVersion']) is int
+        runs = self.request(path + '/runs')
+        assert [row['runId'] for row in runs] == [previous_run], 'unexpected task runs before resume'
+        promoted = self.request(path, {'status': 'todo', 'expectedStatusVersion': task['statusVersion']}, method='PATCH')
+        assert (promoted['id'], promoted['status'], promoted['assigneeAgentId']) == (issue, 'todo', agent)
+
+        def successor():
+            rows = self.request(path + '/runs')
+            fresh = [row for row in rows if row['runId'] != previous_run]
+            assert len(fresh) <= 1, 'task resume produced multiple runs'
+            if not fresh:
+                return None
+            row = fresh[0]
+            context = row['contextSnapshot']
+            assert (row['agentId'], row['invocationSource'], context['source'], context['wakeReason']) == (
+                agent, 'automation', 'issue.status_change', 'issue_status_changed')
+            for identifier in (row['runId'], row['wakeupRequestId']):
+                assert isinstance(identifier, str) and RUN_UUID.fullmatch(identifier)
+            return row['runId'], row['wakeupRequestId']
+
+        return until(successor, 'Paperclip to start a distinct run on the resumed task', 35)
 
     def settled(self, issue, run):
         def terminal():
@@ -368,14 +390,19 @@ class Cases:
     def status(self):
         return SUPPORT['session_command']('status', self.session, success=None)
 
-    def wake(self, issue, previous_run=None):
-        return self.paperclip.wake(self.agent, issue, previous_run)
+    def wake(self, issue):
+        return self.paperclip.wake(self.agent, issue)
 
-    def result(self, issue, run, outcome, *, operation=None, session=None):
+    def invocation(self, session):
+        marker = Path(CONTROLLER_STATE) / ('session-' + session) / 'paperclip-pc01.json'
+        result = admin('cat', marker, check=False)
+        return json.loads(result.stdout) if result.returncode == 0 else None
+
+    def result(self, case, issue, run, outcome, *, operation=None, session=None):
         settled = self.paperclip.settled(issue, run)
         receipts = self.paperclip.receipts(issue, run, self.agent)
         if settled['status'] != ('succeeded' if outcome == 'passed' else 'failed') or len(receipts) != 1:
-            self.failure_receipt(issue, run, outcome, settled, receipts, session)
+            self.failure_receipt(case, 'result', issue, run, outcome, settled, receipts, session)
             raise AssertionError('Paperclip task did not produce the expected installed result')
         body = receipts[0]['body']
         assert body.startswith(f'DevStack synthetic PC-01 | {outcome} | run {run}'), body
@@ -385,7 +412,7 @@ class Cases:
             assert (' | session ' + session + ' | ') in body, body
         return receipts[0]['id']
 
-    def failure_receipt(self, issue, run, expected, settled, receipts, session):
+    def failure_receipt(self, case, stage, issue, run, expected, settled, receipts, session, *, observations=None):
         def numeric_id(value):
             return value if re.fullmatch(r'[0-9a-f]{32}', value or '') else None
 
@@ -399,9 +426,12 @@ class Cases:
             match = re.fullmatch(r'DevStack synthetic PC-01 \| ([a-z-]+) \| run ' + re.escape(run) + r'(?: \|.*)?', row['body'])
             if match:
                 comments.append({'id': row['id'], 'outcome': match[1]})
-        facts = {'issue': issue, 'run': run, 'expected': expected, 'paperclip_status': settled['status'],
+        facts = {'case': case, 'stage': stage, 'issue': issue, 'run': run,
+                 'expected': expected, 'paperclip_status': settled['status'],
                  'adapter_code': settled.get('errorCode'), 'adapter_result': results, 'receipts': comments,
                  'session': numeric_id(session)}
+        if observations is not None:
+            facts['readiness'] = observations
         ledger = admin('cat', LEDGER / run, check=False)
         facts['run_claimed'] = ledger.returncode == 0
         if ledger.returncode == 0 and ledger.stdout.strip():
@@ -411,6 +441,12 @@ class Cases:
             unit = SUPPORT['executor_unit'](session)
             props = admin('systemctl', 'show', '--property=ActiveState,SubState,Result', unit, check=False)
             facts['worker_unit'] = dict(re.findall(r'^(ActiveState|SubState|Result)=([a-z-]+)$', props.stdout, re.M))
+            invocation = self.invocation(session)
+            if isinstance(invocation, dict):
+                owned = invocation.get('run_id')
+                mode = invocation.get('mode')
+                if isinstance(owned, str) and RUN_UUID.fullmatch(owned) and mode in ('probe', 'late-write'):
+                    facts['active_invocation'] = {'run': owned, 'mode': mode}
             status = self.status()
             facts['controller_status'] = {key: status.get(key) for key in ('state', 'reason')}
         message = json.dumps(facts, sort_keys=True)
@@ -420,10 +456,14 @@ class Cases:
     def denied(self, name, project=A, issue=None, previous_run=None):
         issue = issue or self.issue(name, project)
         before = sorted(inventory())
-        run = self.wake(issue, previous_run)
-        comment = self.result(issue, run, 'denied')
+        facts = {}
+        if previous_run is None:
+            run = self.wake(issue)
+        else:
+            run, request = self.paperclip.resume_backlog(self.agent, issue, previous_run)
+            facts = {'previous_run': previous_run, 'resume_request': request}
+        comment = self.result(name, issue, run, 'denied')
         assert sorted(inventory()) == before, 'denial created a session'
-        facts = {'previous_run': previous_run} if previous_run else {}
         self.record(name, issue=issue, run=run, comment=comment, **facts)
 
     def allowed(self, name, operation):
@@ -433,7 +473,7 @@ class Cases:
                               stdout=subprocess.PIPE, text=True) as watcher:
             try:
                 run = self.wake(issue)
-                comment = self.result(issue, run, 'passed', operation=operation, session=self.session)
+                comment = self.result(name, issue, run, 'passed', operation=operation, session=self.session)
             except Exception:
                 trace, _ = watcher.communicate(timeout=12)
                 print('Sanitized worker observations: ' + trace.strip(), flush=True)
@@ -452,22 +492,41 @@ class Cases:
         for file in CONTROL_FILES:
             (self.root / file).unlink(missing_ok=True)
         run = self.wake(issue)
+        observed_runs = set()
+        ready_file_seen = False
 
         def ready():
+            nonlocal ready_file_seen
             try:
-                return (self.root / CONTROL_FILES[0]).read_bytes() == READY
+                if (self.root / CONTROL_FILES[0]).read_bytes() != READY:
+                    return False
             except FileNotFoundError:
                 return False
+            ready_file_seen = True
+            invocation = self.invocation(self.session)
+            if not isinstance(invocation, dict):
+                return False
+            observed = invocation.get('run_id')
+            if isinstance(observed, str) and RUN_UUID.fullmatch(observed):
+                observed_runs.add(observed)
+            return (observed, invocation.get('mode')) == (run, 'late-write')
         try:
             until(ready, 'the synthetic late-write fixture to arm', 16)
         except AssertionError:
             run_status = self.paperclip.request('heartbeat-runs/' + run)
             receipts = self.paperclip.receipts(issue, run, self.agent)
-            self.failure_receipt(issue, run, 'worker-ready', run_status, receipts, self.session)
+            self.failure_receipt(name, 'arm', issue, run, 'worker-ready', run_status, receipts, self.session,
+                                 observations={'ready_file_seen': ready_file_seen, 'observed_runs': sorted(observed_runs)})
             raise
         assert not (self.root / CONTROL_FILES[2]).exists()
         assert self.status()['state'] == 'running', self.status()
-        return issue, run, verify_namespace(self.session)
+        cgroup = verify_namespace(self.session)
+        line = json.dumps({'stage': 'ready', 'case': name, 'expected_run': run,
+                           'controller_runs_seen_with_ready_file': sorted(observed_runs), 'session': self.session}, sort_keys=True)
+        print(line, flush=True)
+        with self.receipts.with_name('readiness.jsonl').open('a') as stream:
+            stream.write(line + '\n')
+        return issue, run, cgroup
 
     def release(self):
         temporary = self.root / 'pc01-late-release.next'
@@ -494,7 +553,7 @@ class Cases:
         issue, run, cgroup = self.arm('positive-late-write')
         verify_service_boundary()
         self.release()
-        comment = self.result(issue, run, 'passed', operation='late write verified', session=self.session)
+        comment = self.result('positive-late-write', issue, run, 'passed', operation='late write verified', session=self.session)
         assert (self.root / CONTROL_FILES[2]).read_bytes() == LATE
         assert self.status()['state'] == 'authorized'
         verify_drain(self.session, cgroup)
@@ -505,7 +564,7 @@ class Cases:
         issue, run, cgroup = self.arm('stop')
         stopped = self.settlement(self.session, run, 'authorized', 'stopped')
         self.release()
-        comment = self.result(issue, run, 'stopped', session=self.session)
+        comment = self.result('stop', issue, run, 'stopped', session=self.session)
         assert not (self.root / CONTROL_FILES[2]).exists()
         verify_drain(self.session, cgroup)
         self.record('stop-preserves-grant', issue=issue, run=run, session=self.session, comment=comment,
@@ -515,7 +574,7 @@ class Cases:
         assert self.settlement(self.session, run, 'authorized', 'stopped') == stopped
         assert self.status()['state'] == 'running'
         self.release()
-        comment = self.result(next_issue, next_run, 'passed', operation='late write verified', session=self.session)
+        comment = self.result('stop-successor', next_issue, next_run, 'passed', operation='late write verified', session=self.session)
         verify_drain(self.session, next_group)
         self.record('historical-stop-preserves-successor', issue=next_issue, run=next_run, session=self.session,
                     earlier_run=run, comment=comment)
@@ -549,8 +608,8 @@ class Cases:
         started = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
         issue, run, cgroup = self.arm('unreleased-deadline')
         armed = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
-        invocation_path = Path(CONTROLLER_STATE) / ('session-' + self.session) / 'paperclip-pc01.json'
-        invocation = json.loads(admin('cat', invocation_path).stdout)
+        invocation = self.invocation(self.session)
+        assert invocation is not None, 'exact worker reservation disappeared before deadline observation'
         assert (invocation['run_id'], invocation['mode']) == (run, 'late-write'), invocation
         deadline = invocation['deadline']
         assert started <= deadline - WORKER_BUDGET_NS <= armed < deadline, invocation
@@ -558,7 +617,7 @@ class Cases:
         until(lambda: not Path('/sys/fs/cgroup' + cgroup).exists(), 'unreleased worker to drain', remaining)
         drained = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
         assert drained <= deadline + DRAIN_GRACE_NS, (deadline, drained)
-        comment = self.result(issue, run, 'timed-out', session=self.session)
+        comment = self.result('unreleased-deadline', issue, run, 'timed-out', session=self.session)
         self.settlement(self.session, run, 'authorized', 'timed-out')
         self.release()
         assert not (self.root / CONTROL_FILES[2]).exists()
@@ -584,7 +643,7 @@ class Cases:
             assert not writable_marker.exists()
             assert self.status()['state'] == 'running'
             self.release()
-            comment = self.result(issue, run, 'passed', operation='late write verified', session=self.session)
+            comment = self.result('paperclip-writer-first', issue, run, 'passed', operation='late write verified', session=self.session)
             assert (self.root / CONTROL_FILES[2]).read_bytes() == LATE
             verify_drain(self.session, cgroup)
             self.record('paperclip-writer-excludes-developer', issue=issue, run=run, session=self.session,
@@ -632,7 +691,7 @@ class Cases:
             verify_drain(blocked['session_id'])
             assert not new.exists() and edit.read_bytes() == delete.read_bytes() == proof
             self.release()
-            comment = self.result(issue, run, 'passed', operation='late write verified', session=self.session)
+            comment = self.result('paperclip-before-disposable', issue, run, 'passed', operation='late write verified', session=self.session)
             verify_drain(self.session, cgroup)
             self.record('paperclip-writer-excludes-disposable-writer', issue=issue, run=run,
                         session=self.session, comment=comment)
