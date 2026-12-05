@@ -91,7 +91,8 @@ def prepare_worker(sessions, request, listener):
         journal = sessions.Journal()
         session = sessions.authorized_agent_session(journal, project_id=request['project_id'], agent_id=AGENT)
         if (session is None or session.request() != request or Path(session.entry['binding']['path']).name != SLUG
-                or session.entry['binding'].get('services') != []):
+                or session.entry['binding'].get('services') not in (None, [])
+                or request['profile'] == 'developer' and session.entry['binding'].get('services') != []):
             raise ValueError('Installed grant changed')
         if sessions.writer_conflict(journal, session, session.entry['binding'], paperclip=True):
             raise ValueError('Checkout already has a worker')
@@ -163,7 +164,8 @@ def run_installed(sessions, request, peer, stream, key, action, source, scenario
                         if sessions.authorized_agent_session(journal, project_id=request['project_id'], agent_id=AGENT) is not None:
                             raise ValueError('Revocation left an authorized grant')
                         current = sessions.lookup(journal, request['session_id'])
-                        if current.request() != request or current.entry['state'] not in ('finished', 'failed'):
+                        if (current.request() != request or current.entry['state'] not in ('finished', 'failed')
+                                or current.entry['reason'] != 'revoked'):
                             raise ValueError('Revocation did not settle the exact original session')
                         prove_drained(current, cgroup)
                     revoked = True
