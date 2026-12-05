@@ -13,6 +13,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from paperclip_qwen_installed import InstalledQwen, PRIMARY, Result, SIBLING, installed_fixture, run_installed
+from paperclip_qwen_scratch_probe import run_scratch_probes
 
 QWEN_AGENT = 'paperclip-qwen-pilot'
 POLICY = '/etc/devstack/paperclip-qwen-pilot.json'
@@ -135,6 +136,7 @@ def main(work, node):
             run_installed(support=support, board=board, panel=panel, company=company, agent=agent,
                           projects=projects, local=local, fixture=fixture,
                           contract=InstalledQwen(QWEN_AGENT, parse_result), installed_sha=os.environ['QWEN_STACK'])
+        run_scratch_probes()
     finally:
         for project in local.values():
             support['session_command']('grant', 'none', project, QWEN_AGENT)
