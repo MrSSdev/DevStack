@@ -1,5 +1,5 @@
 """Installed, model-free Paperclip PC-01 acceptance on disposable Ubuntu CI."""
-from contextlib import closing
+from contextlib import ExitStack, closing
 from http.cookiejar import CookieJar
 from http.client import HTTPSConnection
 from http.cookies import SimpleCookie
@@ -241,6 +241,7 @@ def setup_panel(panel):
     assert state['integration'] == {'state': 'blocked', 'reason': 'disabled'}, state
     assert state['active'] == {'state': 'confirmed', 'runs': []} and state['projects'] == []
     print('PASS Paperclip admin password boundary and disabled panel state', flush=True)
+    return password
 
 
 def provision_project(slug, marker_dir):
@@ -606,10 +607,11 @@ def verify_drain(sid, cgroup=None):
 
 
 class Cases:
-    def __init__(self, paperclip, company, agent, projects, local, late, panel):
+    def __init__(self, paperclip, company, agent, projects, local, late, panel, browser):
         self.paperclip, self.company, self.agent = paperclip, company, agent
         self.projects, self.local, self.late = projects, local, late
         self.panel = panel
+        self.browser = browser
         self.session = None
         self.root = PROJECTS / A
         self.receipts = Path(os.environ['PC01_EVIDENCE_DIR']) / 'cases.jsonl'
@@ -843,6 +845,8 @@ class Cases:
         issue, run, cgroup = self.arm('stop')
         target = {'project_id': self.local[A], 'session_id': self.session, 'run_id': run}
         until(lambda: self.panel.current(target), 'the verified admin run and session', 5)
+        if self.browser:
+            self.browser.stale_dialog(target)
         for args in ({'origin': None}, {'origin': 'https://invalid.test'}, {'csrf': False}):
             self.panel.request(self.panel.stop_path, 403, target, **args)
         self.panel.request(self.panel.stop_path, 422, {**target, 'scope': 'all'})
@@ -864,7 +868,15 @@ class Cases:
         self.allowed('fresh-run-after-stop', 'create, edit and delete verified')
         next_issue, next_run, next_group = self.arm('stop-successor')
         self.panel.settled_stop(target, 'stopped')
-        until(lambda: self.panel.current({**target, 'run_id': next_run}), 'the live successor after historical Stop', 3)
+        successor = {**target, 'run_id': next_run}
+        until(lambda: self.panel.current(successor), 'the live successor after historical Stop', 3)
+        if self.browser:
+            before = self.invocation(self.session)
+            assert before['run_id'] == next_run
+            response = self.panel.request(self.panel.stop_path, 409, {**target, 'run_id': str(uuid4())})
+            assert response['result']['settlement'] == 'unconfirmed' and response['result']['reason'] == 'stale'
+            assert self.status()['state'] == 'running' and self.invocation(self.session) == before
+            self.browser.successor(target, successor)
         assert self.settlement(self.session, run, 'authorized', 'stopped') == stopped
         assert self.status()['state'] == 'running'
         self.release()
@@ -872,6 +884,29 @@ class Cases:
         verify_drain(self.session, next_group)
         self.record('historical-stop-preserves-successor', issue=next_issue, run=next_run, session=self.session,
                     earlier_run=run, comment=comment, admin_http='historical-confirmed-successor-active')
+
+    def browser_stop(self, width):
+        case = 'browser-stop-' + str(width)
+        issue, run, cgroup = self.arm(case)
+        target = {'project_id': self.local[A], 'session_id': self.session, 'run_id': run}
+        self.browser.confirm(target, width)
+        stopped = self.settlement(self.session, run, 'authorized', 'stopped')
+        self.release()
+        comment = self.result(case, issue, run, 'stopped', session=self.session)
+        assert not (self.root / CONTROL_FILES[2]).exists()
+        verify_drain(self.session, cgroup)
+        self.record(case, issue=issue, run=run, session=self.session, comment=comment, settlement=stopped['settlement'])
+
+    def legacy_chat_disabled(self):
+        ids = {'project': self.local[A], 'session': self.session}
+        for op, path, body in (
+            ('ai_chat', '/api/ai/chat', {**ids, 'model': 'synthetic', 'message': 'retired chat fixture'}),
+            ('ai_cancel', '/api/ai/cancel', {**ids, 'response': secrets.token_hex(16)}),
+            ('ai_response', f"/api/ai/response/{ids['project']}/{ids['session']}", None),
+        ):
+            self.panel.request(path, 404, body)
+            assert SUPPORT['rpc'](op, success=False, **(body or ids)) == 'Nieobslugiwana operacja.'
+        print('PASS retired chat, cancel and response rejected through authenticated HTTPS and local RPC', flush=True)
 
     def cancel(self):
         issue, run, cgroup = self.arm('cancel')
@@ -1068,6 +1103,10 @@ class Cases:
         self.denied('sibling-no-grant', project=B)
         self.control()
         self.stop()
+        if self.browser:
+            self.legacy_chat_disabled()
+            for width in (320, 360):
+                self.browser_stop(width)
         self.cancel()
         self.deadline()
         self.writers_exclude_each_other()
@@ -1088,12 +1127,17 @@ def main(work, node):
     created = []
     managed_proxy = False
     panel_auth_changed = False
+    browsers = ExitStack()
     try:
         panel = AdminPanel()
         assert admin('cat', '/etc/devstack/auth.mode').stdout.strip() == 'disabled'
         admin('test', '!', '-e', '/etc/devstack/auth.hash')
         panel_auth_changed = True
-        setup_panel(panel)
+        password = setup_panel(panel)
+        browser = None
+        if os.environ.get('PC01_PANEL_BROWSER') == '1':
+            browser = runpy.run_path(str(HERE / 'installed-panel.py'))['InstalledPanel'](browsers, password)
+        del password
         for slug, marker in [(A, 'project-a'), (B, 'project-b')]:
             assert slug not in SUPPORT['registry']()
             assert not os.path.lexists(PROJECTS / slug)
@@ -1110,10 +1154,13 @@ def main(work, node):
         company = paperclip.company()
         projects = {slug: paperclip.project(company, slug) for slug in [A, B, 'unmapped']}
         agent = paperclip.agent(company)
+        late_cases = ('positive-late-write', 'stop', 'stop-successor', 'cancel', 'unreleased-deadline', 'paperclip-writer-first',
+                      'paperclip-before-disposable', 'revoke', 'downgrade')
+        if browser:
+            late_cases += ('browser-stop-320', 'browser-stop-360')
         late = {name: paperclip.issue(company, projects[A], None if name in WITHDRAWAL_CASES else agent, name,
                                       status='todo' if name in WITHDRAWAL_CASES else 'backlog')
-                for name in ('positive-late-write', 'stop', 'stop-successor', 'cancel', 'unreleased-deadline', 'paperclip-writer-first',
-                             'paperclip-before-disposable', 'revoke', 'downgrade')}
+                for name in late_cases}
         Paperclip(origin, authenticated=False).request('issues/' + late['stop'] + '/comments', status=404)
         tls_port = claim_port()
         managed_proxy = True
@@ -1128,8 +1175,11 @@ def main(work, node):
                            'access': {'state': 'unknown'}, 'set_cap_profiles': []} for row in state['projects'])
         panel.request('/api/paperclip/admin/access', 404, {})
         print('PASS configured idle integration stays unknown and access changes are unavailable', flush=True)
-        Cases(paperclip, company, agent, projects, local, late, panel).run()
+        Cases(paperclip, company, agent, projects, local, late, panel, browser).run()
+        if browser:
+            browser.finish(Path(os.environ['PC01_EVIDENCE_DIR']) / 'browser.json')
     finally:
+        browsers.close()
         for project in local.values():
             SUPPORT['session_command']('grant', 'none', project, AGENT)
         admin('systemctl', 'stop', SOCKET)

@@ -145,4 +145,18 @@ sudo install -m 0644 /opt/devstack/scripts/devstack-paperclip-instance.service /
 units_installed=true
 sudo systemctl daemon-reload
 sudo install -o root -g root -m 0600 tests/fixtures/paperclip-pc01/probe.py /etc/devstack/paperclip-pc01-probe.py
-python3 -I tests/fixtures/paperclip-pc01/installed-smoke.py "$work" "$(command -v node)"
+py=/usr/bin/python3
+if [[ ${PC01_PANEL_BROWSER:-} == 1 ]]; then
+  sudo apt-get install -y --no-install-recommends python3-venv
+  python3 -m venv "$work/browser"
+  py="$work/browser/bin/python"
+  "$py" -m pip install playwright==1.60.0
+  ca=/usr/local/share/ca-certificates/devstack-pc01-panel.crt
+  sudo install -m 0644 /var/lib/devstack/ca/rootCA.pem "$ca"
+  sudo update-ca-certificates
+  printf '127.0.0.1 devstack.test\n' | sudo tee -a /etc/hosts > /dev/null
+  mkdir -p "$HOME/.pki/nssdb"
+  if [[ ! -f $HOME/.pki/nssdb/cert9.db ]]; then certutil -N --empty-password -d "sql:$HOME/.pki/nssdb"; fi
+  certutil -A -d "sql:$HOME/.pki/nssdb" -n DevStack-PC01-panel -t 'C,,' -i "$ca"
+fi
+"$py" -I tests/fixtures/paperclip-pc01/installed-smoke.py "$work" "$(command -v node)"
