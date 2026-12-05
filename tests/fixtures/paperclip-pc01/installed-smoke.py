@@ -463,10 +463,23 @@ def claim_without_dispatch(run):
         'expected an exact claim without a durable dispatch settlement')
 
 
-def writer_evidence(holder, requester, *, holder_run=None):
-    result = admin('/usr/bin/python3', '-I', '-S', '-B', HERE / 'inspect-writer.py', holder, requester,
-                   'checkout' if holder_run else 'paperclip', holder_run or '-')
-    return json.loads(result.stdout)
+def writer_audit():
+    path = Path(CONTROLLER_STATE) / 'paperclip-writer-conflicts.json'
+    if admin('test', '-e', path, check=False).returncode:
+        return []
+    assert admin('stat', '-c', '%u %g %a', '--', path).stdout.split() == ['0', '0', '600']
+    return json.loads(admin('cat', path).stdout)
+
+
+def writer_evidence(before, holder, requester, *, holder_run=None, request_run=None, generation=None):
+    after = writer_audit()
+    assert len(after) == len(before) + 1 and after[:-1] == before, 'expected one new live writer-denial decision'
+    event = after[-1]
+    assert (event['reason'], event['holder_session'], event['holder_run'],
+            event['request_session'], event['request_run']) == ('writer-conflict', holder, holder_run, requester, request_run)
+    if generation is not None:
+        assert event['request_generation'] == generation
+    return event
 
 
 def verify_namespace(sid):
@@ -709,14 +722,26 @@ class Cases:
     def blocked_paperclip_writer(self, name, holder):
         issue = self.issue(name)
         before = sorted(inventory())
+        audit = writer_audit()
         run = self.wake(issue)
         assert self.paperclip.settled(issue, run)['status'] == 'failed'
         assert not self.paperclip.receipts(issue, run, self.agent)
         claim_without_dispatch(run)
-        conflict = writer_evidence(holder, self.session)
+        conflict = writer_evidence(audit, holder, self.session, request_run=run)
         assert sorted(inventory()) == before and self.status()['state'] == 'authorized'
         verify_drain(self.session)
-        self.record(name, issue=issue, run=run, session=self.session, conflict=conflict)
+        self.paperclip.close_test_issue(issue, (run,))
+        return {'issue': issue, 'run': run, 'session': self.session, 'conflict': conflict}
+
+    def released_paperclip_writer(self, name):
+        issue = self.issue(name)
+        audit = writer_audit()
+        run = self.wake(issue)
+        comment = self.result(name, issue, run, 'passed', operation='create, edit and delete verified', session=self.session)
+        verify_drain(self.session)
+        assert writer_audit() == audit, 'released writer unexpectedly hit the guard'
+        self.paperclip.close_test_issue(issue, (run,))
+        return {'issue': issue, 'run': run, 'comment': comment, 'session': self.session}
 
     def control(self):
         issue, run, cgroup = self.arm('positive-late-write')
@@ -807,24 +832,29 @@ class Cases:
         writable_marker = self.root / ('.devstack-agent-' + generation)
         try:
             issue, run, cgroup = self.arm('paperclip-writer-first')
+            audit = writer_audit()
             blocked = SUPPORT['session_command'](*command, success=False)
             assert isinstance(blocked, str) and blocked.strip() == (
                 'DevStack executor: A developer worker already occupies the pilot checkout'), blocked
-            conflict = writer_evidence(self.session, sid, holder_run=run)
+            conflict = writer_evidence(audit, self.session, sid, holder_run=run, generation=generation)
             assert not writable_marker.exists()
             assert self.status()['state'] == 'running'
             self.release()
             comment = self.result('paperclip-writer-first', issue, run, 'passed', operation='late write verified', session=self.session)
             assert (self.root / CONTROL_FILES[2]).read_bytes() == LATE
             verify_drain(self.session, cgroup)
-            self.record('paperclip-writer-excludes-developer', issue=issue, run=run, session=self.session,
-                        blocked_session=sid, comment=comment, conflict=conflict, controller_reason='writer-conflict')
+            self.paperclip.close_test_issue(issue, (run,))
 
+            audit = writer_audit()
             started = SUPPORT['session_command'](*command)
             assert started['state'] in ('starting', 'running'), started
             until(writable_marker.exists, 'independent Developer writer', 12)
             assert SUPPORT['session_running'](sid)
-            self.blocked_paperclip_writer('developer-writer-excludes-paperclip', sid)
+            assert writer_audit() == audit
+            self.record('paperclip-writer-excludes-developer', issue=issue, run=run, session=self.session,
+                        blocked_session=sid, comment=comment, conflict=conflict, controller_reason='writer-conflict',
+                        released_control={'session': sid, 'generation': generation}, keep_issue=True)
+            denied = self.blocked_paperclip_writer('developer-writer-excludes-paperclip', sid)
             assert SUPPORT['session_running'](sid), 'independent writer ended before the denial'
             assert self.status()['state'] == 'authorized'
             verify_drain(self.session)
@@ -832,6 +862,8 @@ class Cases:
             SUPPORT['session_command']('grant', 'none', self.local[A], agent)
             verify_drain(sid)
             writable_marker.unlink(missing_ok=True)
+        self.record('developer-writer-excludes-paperclip', keep_issue=True, **denied,
+                    released_control=self.released_paperclip_writer('paperclip-after-developer-release'))
 
     def disposable_writer_exclusion(self):
         def prepare():
@@ -857,27 +889,32 @@ class Cases:
         clean_paths.append(marker)
         try:
             issue, run, cgroup = self.arm('paperclip-before-disposable')
+            audit = writer_audit()
             blocked = SUPPORT['session_command'](*direct, success=False)
             assert (blocked['state'], blocked['reason']) == ('failed', 'start-failed'), blocked
-            conflict = writer_evidence(self.session, blocked['session_id'], holder_run=run)
+            conflict = writer_evidence(audit, self.session, blocked['session_id'], holder_run=run, generation=direct[4])
             verify_drain(blocked['session_id'])
             assert not new.exists() and edit.read_bytes() == delete.read_bytes() == proof
             self.release()
             comment = self.result('paperclip-before-disposable', issue, run, 'passed', operation='late write verified', session=self.session)
             verify_drain(self.session, cgroup)
-            self.record('paperclip-writer-excludes-disposable-writer', issue=issue, run=run,
-                        session=self.session, comment=comment, conflict=conflict, controller_reason=blocked['reason'])
+            self.paperclip.close_test_issue(issue, (run,))
 
             direct, second_paths, proof = prepare()
             clean_paths.extend(second_paths)
             edit, delete, new = second_paths
+            audit = writer_audit()
             started = SUPPORT['session_command'](*direct)
             sid = started['session_id']
             assert started['state'] in ('starting', 'running'), started
             until(lambda: SUPPORT['session_running'](sid), 'the registered disposable writer', 12)
             assert new.read_bytes() == proof and edit.read_bytes() == proof + b'edited\n'
             assert not delete.exists()
-            self.blocked_paperclip_writer('disposable-writer-excludes-paperclip', sid)
+            assert writer_audit() == audit
+            self.record('paperclip-writer-excludes-disposable-writer', issue=issue, run=run,
+                        session=self.session, comment=comment, conflict=conflict, controller_reason=blocked['reason'],
+                        released_control={'session': sid, 'generation': direct[4]}, keep_issue=True)
+            denied = self.blocked_paperclip_writer('disposable-writer-excludes-paperclip', sid)
             assert SUPPORT['session_running'](sid), 'registered disposable writer ended before the denial'
             assert self.status()['state'] == 'authorized'
             verify_drain(self.session)
@@ -888,6 +925,8 @@ class Cases:
             for path in clean_paths:
                 path.unlink(missing_ok=True)
         assert (stopped['state'], stopped['reason']) == ('finished', 'stopped'), stopped
+        self.record('disposable-writer-excludes-paperclip', keep_issue=True, **denied,
+                    released_control=self.released_paperclip_writer('paperclip-after-disposable-release'))
 
     def withdraw(self, profile):
         name = 'revoke' if profile == 'none' else 'downgrade'

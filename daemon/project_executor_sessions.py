@@ -1516,7 +1516,7 @@ def issue(journal, project_id, generation, agent_id, profile, *, services=None):
 def writer_conflict(journal, session, binding, paperclip):
     writers = {CHECKOUT_RW, 'developer'}
     if session.request()['profile'] not in writers:
-        return False
+        return None
     # These checked records share the registry lock through enqueue. Match
     # the pinned root as well as the registration to handle aliases safely.
     for sid, entry in journal.records.items():
@@ -1526,13 +1526,44 @@ def writer_conflict(journal, session, binding, paperclip):
         other = entry['binding']
         same_checkout = (entry['request']['project_id'] == session.request()['project_id']
                          or other is not None and other['source'][0][:2] == binding['source'][0][:2])
-        if same_checkout and (paperclip or paperclip_run(DurableSession(journal.base, sid, entry)) is not None):
-            return True
-    return False
+        if not same_checkout:
+            continue
+        marker = None if paperclip else paperclip_run(DurableSession(journal.base, sid, entry))
+        if paperclip or marker is not None:
+            return sid, marker['run_id'] if marker is not None else None
+    return None
+
+
+def audit_writer_conflict(base, session, paperclip, conflict):
+    # Called at the actual refusal under the registry lock. Keep only the last
+    # 32 decisions in root-private state and leave the refusal in force on I/O errors.
+    path = base / 'paperclip-writer-conflicts.json'
+    try:
+        holder, holder_run = conflict
+        event = {
+            'reason': 'writer-conflict',
+            'request_session': session.session_id,
+            'request_generation': session.request()['generation'],
+            'request_run': paperclip['run_id'] if paperclip is not None else None,
+            'holder_session': holder,
+            'holder_run': holder_run,
+        }
+        private_directory(base)
+        try:
+            with os.fdopen(private_file(path, 16 * 1024), 'rb') as stream:
+                events = json.load(stream)
+        except FileNotFoundError:
+            events = []
+        if isinstance(events, list):
+            replace_private(path, encoded([*events[-31:], event]), scratch='.paperclip-writer-conflicts.tmp')
+    except ERRORS:
+        pass
 
 
 def enqueue(journal, session, identity, binding, *, listener=None, paperclip=None):
-    if writer_conflict(journal, session, binding, paperclip is not None):
+    conflict = writer_conflict(journal, session, binding, paperclip is not None)
+    if conflict is not None:
+        audit_writer_conflict(journal.base, session, paperclip, conflict)
         if session.entry['state'] == 'reserved':
             return stop(journal, session, 'start-failed')
         raise SessionError('A developer worker already occupies the pilot checkout')
