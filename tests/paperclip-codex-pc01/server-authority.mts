@@ -64,7 +64,7 @@ export async function serverAuthority(paperclip: string, root: string, runId: st
     const authenticated = await initializeGateway(bearer.token);
     assert.deepEqual([authenticated.companyId, authenticated.agentId, authenticated.issueId, authenticated.runId, authenticated.projectId],
       [companyId, agentId, issueId, runId, projectId]);
-    await assert.rejects(initializeGateway(''), error => (error as { code?: string }).code === 'gateway_token_invalid');
+    await assert.rejects(initializeGateway(''), error => (error as { reasonCode?: string }).reasonCode === 'gateway_token_invalid');
     console.log('Real named gateway required its bearer and independently recovered the trusted run and project from stored state');
 
     const nameFor = (name: string) => assignedToolName(`fixture:${name}`);
@@ -141,7 +141,7 @@ export async function serverAuthority(paperclip: string, root: string, runId: st
       async moveProject() {
         await db.update(issues).set({ projectId: otherProjectId }).where(eq(issues.id, issueId));
         assert.equal((await getContext()).projectId, otherProjectId);
-        await assert.rejects(initializeGateway(bearer.token), error => (error as { code?: string }).code === 'gateway_token_run_context_invalid');
+        await assert.rejects(initializeGateway(bearer.token), error => (error as { reasonCode?: string }).reasonCode === 'gateway_token_run_context_invalid');
         console.log('Real named gateway refused a moved issue against the original project in its run snapshot');
       },
       async revokeRun() {
