@@ -21,12 +21,12 @@ PIN = '5ae95f1dc1f7bcb905fa897dbf6872fc8dbfd709'
 DAEMON = Path('/opt/devstack/daemon')
 CALL_ID = re.compile(r'[A-Za-z0-9._:-]{1,160}')
 TOOLS = {'read': 'read-drained', 'write': 'written-drained', 'test': 'tested-drained', 'hold': 'cancelled-drained'}
-# This source runs inside the installed Programmer worker. The test does not
-# execute checkout code. Only this fixed marker can be read or replaced.
+# This source runs inside the installed Programmer worker. Only one fixed
+# generated test from the checkout and one fixed marker are allowed.
 FIXTURE = {
     'read': "assert file_action('project_read', {'path': 'fixture.txt'}) == 'before\\n'",
     'write': "assert file_action('project_write', {'path': 'fixture.txt', 'content': 'before\\nafter\\n'}) == 'saved'",
-    'test': "assert file_action('project_read', {'path': 'fixture.txt'}) == 'before\\nafter\\n'",
+    'test': "assert execute_one('project_test', {'filter': 'Pc100NativeSmokeTest'}) == 'passed'",
     'hold': "import signal\nprint('fixture-held', flush=True)\nsignal.pause()",
 }
 CHECK_NAMESPACE = """
@@ -254,11 +254,13 @@ def serve(sessions, request, peer, binding, ledger, scenario):
             try:
                 fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             except FileExistsError:
-                data = marker.read_bytes()
-                terminal = json.loads(data) if data else None
-                if terminal and terminal['action'] != action:
-                    raise ValueError('Native call reused for a different operation')
-                send(peer, key=key, state='replayed' if terminal else 'outcome-unknown', terminal=terminal)
+                result = subprocess.run(['/usr/bin/python3', '-I', '-S', __file__, '--recover-receipt',
+                                         str(ledger), key, action], check=True, capture_output=True, timeout=5)
+                recovered = json.loads(result.stdout)
+                if recovered['recoveryPid'] == os.getpid():
+                    raise ValueError('Recovery did not use a new process')
+                print(f"Fresh broker process {recovered['recoveryPid']} recovered {recovered['state']} receipt {key[:12]}", flush=True)
+                send(peer, key=key, brokerPid=os.getpid(), **recovered)
                 continue
             os.close(fd)
             sessions.sync_directory(ledger)
@@ -279,6 +281,28 @@ def main():
         raise SystemExit('Expected a protected fixture broker')
     if json.loads(Path('/opt/devstack/core-release.json').read_text())['revision'] != PIN:
         raise SystemExit('Unexpected installed DevStack version')
+    if sys.argv[1:2] == ['--recover-receipt']:
+        ledger, key, action = sys.argv[2:]
+        private = Path(ledger)
+        if (private.parent != Path('/tmp') or not private.name.startswith('pc100-installed-root-')
+                or private.stat().st_uid != 0 or private.stat().st_mode & 0o077
+                or not re.fullmatch(r'[a-f0-9]{64}', key) or action not in TOOLS):
+            raise ValueError('Invalid protected fixture receipt')
+        directory = os.open(private, os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fd = os.open(key, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+            with os.fdopen(fd, 'rb') as stream:
+                data = stream.read(4097)
+        finally:
+            os.close(directory)
+        if len(data) > 4096:
+            raise ValueError('Oversized fixture receipt')
+        terminal = json.loads(data) if data else None
+        if terminal and terminal['action'] != action:
+            raise ValueError('Native call reused for a different operation')
+        print(json.dumps({'state': 'replayed' if terminal else 'outcome-unknown',
+                          'terminal': terminal, 'recoveryPid': os.getpid()}))
+        return
     sys.path.insert(0, str(DAEMON))
     import project_executor_sessions as sessions
 

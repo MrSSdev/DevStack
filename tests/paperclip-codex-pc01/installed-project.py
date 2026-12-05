@@ -12,6 +12,21 @@ import sys
 
 SLUG = 'executor-accept-native-codex'
 AGENT = 'native-codex-ci'
+PHP_TEST = r'''<?php
+namespace Tests\Unit;
+
+use PHPUnit\Framework\TestCase;
+
+final class Pc100NativeSmokeTest extends TestCase
+{
+    public function testInstalledMarker(): void
+    {
+        $root = dirname(__DIR__, 2);
+        self::assertSame("before\nafter\n", file_get_contents($root . '/fixture.txt'));
+        self::assertSame(7, file_put_contents($root . '/pc100-test-proof.txt', "passed\n", LOCK_EX));
+    }
+}
+'''
 
 
 def main():
@@ -37,6 +52,8 @@ def main():
         support['run']('sudo', '/usr/bin/python3', '-I', '/opt/devstack/daemon/project_pilot.py', 'activate', SLUG)
         project.chmod(0o700)
         marker = project / 'fixture.txt'
+        (project / 'tests/Unit/Pc100NativeSmokeTest.php').write_text(PHP_TEST)
+        proof = project / 'pc100-test-proof.txt'
         for trigger in ('ro', 'revoke', 'lifecycle'):
             marker.write_bytes(b'before\n')
             generation = secrets.token_hex(16)
@@ -54,6 +71,12 @@ def main():
                                 str(fixture / 'prototype.mts'), str(paperclip), str(source), digest,
                                 '--installed-' + trigger], check=True, timeout=140)
                 assert marker.read_bytes() == (b'before\nafter\n' if trigger == 'lifecycle' else b'before\n')
+                if trigger == 'lifecycle':
+                    assert proof.read_bytes() == b'passed\n'
+                    print('Pinned PHP project_test ran the checkout PHPUnit test and produced its marker', flush=True)
+                    proof.unlink()
+                else:
+                    assert not proof.exists()
                 print(f'Marker verified after installed {trigger} scenario', flush=True)
                 support['session_cleanup'](sid)
             finally:

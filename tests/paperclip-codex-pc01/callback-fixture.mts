@@ -45,7 +45,7 @@ export async function callbackFixture(load: (path: string) => Promise<any>, db: 
               properties: { path: { type: 'string', const: 'fixture.txt' }, content: { type: 'string', const: 'after' } } } },
           { name: 'project_test', description: 'Run the held fixture test.', risk: 'write',
             parametersSchema: { type: 'object', additionalProperties: false, required: ['filter'],
-              properties: { filter: installed ? { type: 'string', enum: ['Smoke', 'HeldSmoke'] }
+              properties: { filter: installed ? { type: 'string', enum: ['Pc100NativeSmokeTest', 'HeldSmoke'] }
                 : { type: 'string', const: 'Smoke' } } } },
         ] },
       }],
@@ -114,7 +114,8 @@ export async function callbackFixture(load: (path: string) => Promise<any>, db: 
     assert.ok(semantic && semantic.sourceEventId && semantic.correlation.runId === runId);
     const work = workList[calls++];
     assert.ok(work);
-    const operation = work === 'read' ? read : work === 'write' ? write : work === 'hold' && installed ? installedHeldTest : heldTest;
+    const operation = work === 'read' ? read : work === 'write' ? write : work === 'test' && installed
+      ? { filter: 'Pc100NativeSmokeTest' } : work === 'hold' && installed ? installedHeldTest : heldTest;
     const action = work === 'read' ? 'project_read' : work === 'write' ? 'project_write' : 'project_test';
     assert.ok(semantic.correlation.turnId && semantic.callId && semantic.operationId === names[action]);
     for (const [key, value] of Object.entries(binding)) assert.equal(received[key], value);
@@ -166,6 +167,8 @@ export async function callbackFixture(load: (path: string) => Promise<any>, db: 
         assert.ok(installedWrite && calls === workList.length);
         const replay = await installed.deliver(installedWrite, () => { throw new Error('Replay started a new worker'); }).done;
         assert.equal(replay.state, 'replayed');
+        assert.ok(Number.isInteger(replay.recoveryPid) && replay.recoveryPid !== replay.brokerPid,
+          'Expected the protected receipt to be reconstructed by a separate broker process');
         assert.equal(replay.terminal?.terminal, installed.scenario === '--installed-ro' ? 'edit-denied-drained' :
           installed.scenario === '--installed-revoke' ? 'revoked-drained' : 'written-drained');
         return;

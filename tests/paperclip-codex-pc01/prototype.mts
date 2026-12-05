@@ -68,7 +68,7 @@ async function main() {
     { ...operations[1], outcome: mode === '--installed-ro' ? 'edit-denied-drained' : 'revoked-drained' });
   else if (installed) sequence.splice(0, sequence.length,
     { ...operations[0], outcome: 'read-drained' }, { ...operations[1], outcome: 'written-drained' },
-    { ...operations[2], outcome: 'tested-drained' },
+    { ...operations[2], args: { filter: 'Pc100NativeSmokeTest' }, outcome: 'tested-drained' },
     // The stock gateway replays an identical side-effecting tool request.
     // The held test uses a different fixed argument to get its own call.
     { ...operations[2], args: { filter: 'HeldSmoke' }, outcome: 'cancelled-drained' });
