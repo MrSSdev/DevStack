@@ -12,10 +12,23 @@ from local_ai import read_model_reply, tool_batch
 class QwenBinding:
     run_id: str
     project_id: str
+    agent_id: str
     session_id: str
     generation: str
     profile: str
     services: tuple[str, ...]
+
+
+def authorized_binding(journal, *, run_id, project_id, agent_id):
+    """Capture the trusted mapping's protected grant while holding the registry lock."""
+    from project_executor_sessions import authorized_agent_session
+
+    session = authorized_agent_session(journal, project_id=project_id, agent_id=agent_id)
+    if session is None:
+        return None
+    request = session.request()
+    return QwenBinding(run_id, project_id, agent_id, request['session_id'], request['generation'],
+                       request['profile'], tuple(session.entry['binding'].get('services', ())))
 
 
 def propose(transport, *, binding, model, prompt, is_current):

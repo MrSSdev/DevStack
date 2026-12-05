@@ -12,17 +12,26 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24.22.3'
+      - name: Check out the exact shared binding candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 5ae95f1dc1f7bcb905fa897dbf6872fc8dbfd709
+          path: qwen-shared-reference
+          persist-credentials: false
       - name: Check proposal authority, PC-01, and the retained local adapter
         run: |
           python3 -m unittest discover -s tests -p 'test_paperclip*.py'
           python3 -m unittest discover -s tests -p 'test_local_ai.py'
           python3 -m unittest discover -s tests -p 'test_llama_cpp*.py'
+          python3 -m unittest discover -s tests/fixtures/llama_cpp -p 'test_server.py'
+          python3 tests/fixtures/llama_cpp/paperclip_qwen_lookup.py qwen-shared-reference
+          python3 -m py_compile tests/fixtures/llama_cpp/paperclip_qwen_installed.py
       - name: Verify pinned Paperclip Process and the synthetic task receipt
         run: |
           set -euo pipefail

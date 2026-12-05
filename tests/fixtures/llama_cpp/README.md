@@ -36,6 +36,9 @@ Choose a chat scenario with `--scenario` at startup or override it with the
 | `malformed` | Assistant role, one SSE record with invalid JSON, then clean HTTP EOF. |
 | `slow` | Assistant role immediately, then a bounded pause before the remaining text stream. Use `--slow-delay SECONDS` (default 0.5, maximum 3) to choose a delay above or below the client read timeout. |
 | `aborted` | Assistant role and one content delta, then a truncated chunked response before the finish, `[DONE]`, and HTTP terminator. |
+| `qwen-read` | One `project_read` for `qwen-fixture-note.txt`. |
+| `qwen-write` | One `project_write` for the same disposable file. |
+| `qwen-late-write` | The same edit with its finish held until the test releases it. |
 
 `text` and `tool` also return JSON completions when streaming is off. A
 tool-only completion has an empty `message.content` string. Unknown routes or
@@ -58,3 +61,26 @@ tool definitions are inert data. The fixture performs no inference, tool
 execution, or outbound requests. The tests establish local HTTP transport
 behavior only. Real inference cancellation and Windows/WSL transport require
 separate verification.
+
+## Installed Paperclip Qwen cases
+
+`paperclip_qwen_installed.py` is called from the disposable installed PC-01
+bootstrap. Open its `installed_fixture()` before the bootstrap configures the
+private Qwen provider. Call `run_installed()` with the existing project support,
+authenticated synthetic Paperclip board and panel, mapped primary and sibling
+projects, and exact installed SHA. The fixed runtime registration supplies
+`InstalledQwen` with its controller grant identity and a decoder for the
+run-attributed task receipt.
+
+The installed revision must include the protected lookup from #109, the
+direct-chat rejection from #103, and a fixed private Qwen Process registration.
+That registration must package the Qwen adapter, associate the ordinary
+Paperclip run with the exact controller session, and use the existing exact
+stop and settlement path. The cases verify real RO/RW effects, the withheld edit
+after stop and revocation, cgroup drain, a fresh denial after revoke, the
+sibling marker, and both retired chat surfaces.
+
+The Qwen component workflow runs the pinned stock Process smoke and exercises
+the shared lookup function with substituted protected-file reads. A component
+PASS gives evidence for those two checks. The installed cases require the
+composed installed revision to produce their own PASS.

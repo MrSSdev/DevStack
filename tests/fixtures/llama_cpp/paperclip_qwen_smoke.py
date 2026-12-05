@@ -12,7 +12,7 @@ import time
 from urllib.error import HTTPError
 from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler, Request
 
-from server import MODEL, serve_fixture
+from server import MODEL, QWEN_PATH, serve_fixture
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'daemon'))
@@ -54,10 +54,10 @@ def worker(port):
     issue, _ = api(origin, 'issues/' + issue_id + '?view=core', headers=headers)
     if (issue['executionRunId'], issue['assigneeAgentId']) != (run, agent):
         raise ValueError('Expected the assigned fixture task')
-    binding = QwenBinding(run, issue['projectId'], 'fixture-session', 'fixture-generation', 'read-only', ())
+    binding = QwenBinding(run, issue['projectId'], agent, 'fixture-session', 'fixture-generation', 'read-only', ())
     batch = propose(LocalTransport('127.0.0.1', port), binding=binding, model=MODEL,
                     prompt='Read the disposable manifest.', is_current=lambda candidate: candidate == binding)
-    if batch != [('project_read', {'path': 'composer.json'})] or file_action(*batch[0]) != MARKER:
+    if batch != [('project_read', {'path': QWEN_PATH})] or file_action(*batch[0]) != MARKER:
         raise ValueError('Unexpected fixture operation')
     api(origin, 'issues/' + issue_id + '/comments', headers=headers, method='POST', data={'body': RECEIPT + run})
 
@@ -81,10 +81,10 @@ def smoke(install, fixture):
         checkout = state / 'fixture-checkout'
         ready = state / 'ready'
         checkout.mkdir()
-        (checkout / 'composer.json').write_text(MARKER)
+        (checkout / QWEN_PATH).write_text(MARKER)
         git_env = {'PATH': os.environ['PATH'], 'HOME': folder, 'GIT_CONFIG_NOSYSTEM': '1',
                    'GIT_CONFIG_GLOBAL': '/dev/null'}
-        for command in (['init', '--quiet', '--initial-branch=main'], ['add', 'composer.json'],
+        for command in (['init', '--quiet', '--initial-branch=main'], ['add', QWEN_PATH],
                         ['-c', 'user.name=Qwen fixture', '-c', 'user.email=fixture@example.invalid',
                          'commit', '--quiet', '-m', 'Disposable fixture']):
             subprocess.run(['git', *command], cwd=checkout, env=git_env, check=True)
@@ -184,7 +184,8 @@ def exercise(origin, checkout, fixture):
         assert error.code in (401, 403, 404)
     else:
         raise AssertionError('Synthetic task receipt was readable without authentication')
-    assert fixture.stream_started.is_set() and (checkout / 'composer.json').read_text() == MARKER
+    assert fixture.chat_observation() == (1, ('project_read',))
+    assert (checkout / QWEN_PATH).read_text() == MARKER
     print(json.dumps({'paperclip': VERSION, 'paperclip_commit': COMMIT, 'adapter': 'process',
                       'operation': 'project_read', 'run': run_id, 'comment': visible[0]['id'],
                       'authority': 'test-only fixture, no DevStack grant or sandbox'}))
@@ -194,5 +195,5 @@ if __name__ == '__main__':
     if len(sys.argv) == 3 and sys.argv[1] == '--worker':
         worker(int(sys.argv[2]))
     else:
-        with serve_fixture(scenario='project-read') as fixture:
+        with serve_fixture(scenario='qwen-read') as fixture:
             smoke(Path(sys.argv[1]).resolve(), fixture)

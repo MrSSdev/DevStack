@@ -13,10 +13,10 @@ sys.path.insert(0, str(ROOT / 'tests/fixtures/llama_cpp'))
 from llama_cpp_protocol import ProtocolError
 from llama_cpp_transport import LocalTransport, TransportError
 from paperclip_qwen import QwenBinding, propose
-from server import MODEL, serve_fixture
+from server import MODEL, QWEN_EDIT, QWEN_PATH, serve_fixture
 
 
-BINDING = QwenBinding('run-a', 'project-a', 'session-a', 'generation-a', 'developer', ())
+BINDING = QwenBinding('run-a', 'project-a', 'agent-qwen', 'session-a', 'generation-a', 'developer', ())
 
 
 def proposal(fixture, binding, is_current):
@@ -32,14 +32,27 @@ class QwenProposal(unittest.TestCase):
             with self.subTest(binding=binding), serve_fixture(scenario='project-read') as fixture:
                 with self.assertRaisesRegex(TransportError, '^cancelled$'):
                     proposal(fixture, binding, lambda candidate: candidate == BINDING)
-                self.assertFalse(fixture.stream_started.is_set())
+                self.assertEqual(fixture.chat_observation(), (0, ()))
 
     def test_one_validated_read_requires_no_optional_services(self):
         grant = replace(BINDING, profile='read-only')
-        with serve_fixture(scenario='project-read') as fixture:
+        with serve_fixture(scenario='qwen-read') as fixture:
             self.assertEqual(proposal(fixture, grant, lambda binding: binding == grant),
-                             [('project_read', {'path': 'composer.json'})])
-            self.assertTrue(fixture.stream_started.is_set())
+                             [('project_read', {'path': QWEN_PATH})])
+            self.assertEqual(fixture.chat_observation(), (1, ('project_read',)))
+
+    def test_one_edit_is_staged_only_for_the_developer_profile(self):
+        for grant in (replace(BINDING, profile='read-only'), BINDING):
+            with self.subTest(grant=grant), serve_fixture(scenario='qwen-write') as fixture:
+                is_current = lambda candidate: candidate == grant
+                if grant.profile == 'read-only':
+                    with self.assertRaises(ValueError):
+                        proposal(fixture, grant, is_current)
+                    self.assertEqual(fixture.chat_observation(), (1, ('project_read',)))
+                else:
+                    self.assertEqual(proposal(fixture, grant, is_current), [
+                        ('project_write', {'path': QWEN_PATH, 'content': QWEN_EDIT})])
+                    self.assertIn('project_write', fixture.chat_observation()[1])
 
     def test_project_tools_outside_profile_or_service_grant_are_refused(self):
         for grant in (replace(BINDING, profile='read-only'), BINDING):
@@ -61,7 +74,7 @@ class QwenProposal(unittest.TestCase):
                 return candidate == (current_grant if lost.is_set() else BINDING)
 
             with self.subTest(current_grant=current_grant), \
-                    serve_fixture(scenario='late-project') as fixture, ThreadPoolExecutor() as executor:
+                    serve_fixture(scenario='qwen-late-write') as fixture, ThreadPoolExecutor() as executor:
                 turn = executor.submit(proposal, fixture, BINDING, is_current)
                 try:
                     self.assertTrue(fixture.tool_deltas.wait(2))
