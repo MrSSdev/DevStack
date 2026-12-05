@@ -1,5 +1,5 @@
 import base64
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from datetime import datetime, timezone
 import json
 import os
@@ -54,6 +54,20 @@ def api_rows():
          'contextSnapshot': {'issueId': ISSUE, 'projectId': PROJECT}},
         {'id': ISSUE, 'companyId': COMPANY, 'assigneeAgentId': AGENT, 'projectId': PROJECT, 'executionRunId': RUN},
     ]
+
+
+def use_disposable_registry(test, work):
+    test.enterContext(patch.object(project_pilot, 'REGISTRY', work / 'projects.json'))
+    test.enterContext(patch.object(project_pilot, 'protected_parents'))
+    # Keep real opens and flock on the disposable lock. Substitute only
+    # ownership metadata so this fixture runs as an ordinary test user.
+    def lock_stat(fd):
+        info = os.fstat(fd)
+        return SimpleNamespace(st_uid=0, st_mode=info.st_mode, st_nlink=info.st_nlink)
+
+    registry_os = SimpleNamespace(open=os.open, close=os.close, fstat=lock_stat, O_CREAT=os.O_CREAT,
+                                  O_RDONLY=os.O_RDONLY, O_NOFOLLOW=os.O_NOFOLLOW, O_CLOEXEC=os.O_CLOEXEC)
+    test.enterContext(patch.object(project_pilot, 'os', registry_os))
 
 
 class PaperclipAuthority(unittest.TestCase):
@@ -128,6 +142,60 @@ class PaperclipDispatch(unittest.TestCase):
             self.assertEqual(pilot.run_probe(conn, api, (ISSUE, PROJECT)), {'outcome': 'denied'})
         claim.assert_called_once_with(RUN)
         dispatch.assert_not_called()
+
+    def test_transient_registry_contention_rechecks_run_before_claiming(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        use_disposable_registry(self, work)
+        update_lock = self.enterContext(patch.object(sessions, 'update_read_lock', side_effect=nullcontext))
+        conn, wrapper = socket.socketpair()
+        api = SimpleNamespace(policy=POLICY, run=RUN, active_context=Mock())
+        with conn, wrapper, ExitStack() as reconciliation, \
+                patch.object(pilot, 'claim_run') as claim, patch.object(sessions, 'Journal'), \
+                patch.object(sessions, 'read_permit', return_value=None):
+            reconciliation.enter_context(sessions.registry_lock())
+
+            def check_context():
+                claim.assert_not_called()
+                reconciliation.close()
+                return ISSUE, PROJECT
+
+            api.active_context.side_effect = check_context
+            self.assertEqual(pilot.run_probe(conn, api, (ISSUE, PROJECT)), {'outcome': 'denied'})
+        api.active_context.assert_called_once_with()
+        claim.assert_called_once_with(RUN)
+        self.assertEqual(update_lock.call_count, 2)
+
+    def test_registry_wait_refuses_changed_authority_before_claiming(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        use_disposable_registry(self, work)
+        conn, wrapper = socket.socketpair()
+        api = SimpleNamespace(policy=POLICY, run=RUN, active_context=Mock(return_value=(OTHER, PROJECT)))
+        with conn, wrapper, sessions.registry_lock(), \
+                patch.object(sessions, 'update_read_lock', side_effect=nullcontext), \
+                patch.object(pilot, 'claim_run') as claim, patch.object(sessions, 'dispatch') as dispatch:
+            with self.assertRaisesRegex(pilot.Refused, 'task changed'):
+                pilot.run_probe(conn, api, (ISSUE, PROJECT))
+        api.active_context.assert_called_once_with()
+        claim.assert_not_called()
+        dispatch.assert_not_called()
+
+    def test_registry_wait_expires_or_stops_on_peer_loss_without_claiming(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        use_disposable_registry(self, work)
+        for disconnect, message in ((False, 'registry remained busy'), (True, 'wrapper disconnected')):
+            with self.subTest(disconnect=disconnect):
+                conn, wrapper = socket.socketpair()
+                api = SimpleNamespace(policy=POLICY, run=RUN, active_context=Mock())
+                with conn, wrapper, sessions.registry_lock(), patch.object(pilot, 'REGISTRY_WAIT_SECONDS', 0.05), \
+                        patch.object(sessions, 'update_read_lock', side_effect=nullcontext), \
+                        patch.object(pilot, 'claim_run') as claim, patch.object(sessions, 'dispatch') as dispatch:
+                    if disconnect:
+                        wrapper.close()
+                    with self.assertRaisesRegex(pilot.Refused, message):
+                        pilot.run_probe(conn, api, (ISSUE, PROJECT))
+                api.active_context.assert_not_called()
+                claim.assert_not_called()
+                dispatch.assert_not_called()
 
     def test_disconnect_after_dispatch_settles_only_open_invocation(self):
         conn, wrapper = socket.socketpair()
@@ -245,17 +313,7 @@ class PaperclipSettlementRecovery(unittest.TestCase):
         self.registry_lock = work / 'project-operations.lock'
         self.enterContext(patch.object(sessions, 'SESSION_STATE', self.base))
         self.enterContext(patch.object(sessions, 'PERMITS', work / 'permits'))
-        self.enterContext(patch.object(project_pilot, 'REGISTRY', work / 'projects.json'))
-        self.enterContext(patch.object(project_pilot, 'protected_parents'))
-        # Keep real open and flock on the disposable lock. Substitute only
-        # ownership metadata so this fixture runs as an ordinary test user.
-        def lock_stat(fd):
-            info = os.fstat(fd)
-            return SimpleNamespace(st_uid=0, st_mode=info.st_mode, st_nlink=info.st_nlink)
-
-        registry_os = SimpleNamespace(open=os.open, close=os.close, fstat=lock_stat, O_CREAT=os.O_CREAT,
-                                      O_RDONLY=os.O_RDONLY, O_NOFOLLOW=os.O_NOFOLLOW, O_CLOEXEC=os.O_CLOEXEC)
-        self.enterContext(patch.object(project_pilot, 'os', registry_os))
+        use_disposable_registry(self, work)
         self.enterContext(patch.object(sessions, 'private_directory'))
         self.enterContext(patch.object(sessions, 'private_file', side_effect=lambda path, _:
                                       os.open(path, os.O_RDONLY | os.O_NOFOLLOW)))
