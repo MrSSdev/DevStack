@@ -523,12 +523,16 @@ def worker_journal_cursor():
     return json.loads(lines[0])['__CURSOR']
 
 
-def worker_starts_since(cursor):
+def unit_starts_since(cursor):
     events = admin('journalctl', '--quiet', '--no-pager', '--after-cursor=' + cursor, '-o', 'json', '--output-fields=UNIT',
                    'MESSAGE_ID=7d4958e842da4a758f6c1cdc7b36dcc5', 'MESSAGE_ID=39f53479d3a045ac8e11786248231fbf')
     return [unit for line in events.stdout.splitlines()
-            if isinstance(unit := json.loads(line).get('UNIT'), str)
-            and re.fullmatch(r'devstack-executor-session-[a-f0-9]{32}\.service', unit)]
+            if isinstance(unit := json.loads(line).get('UNIT'), str)]
+
+
+def worker_starts_since(cursor):
+    return [unit for unit in unit_starts_since(cursor)
+            if re.fullmatch(r'devstack-executor-session-[a-f0-9]{32}\.service', unit)]
 
 
 def claim_without_dispatch(run):
@@ -648,6 +652,31 @@ with registry_lock():
         claim_without_dispatch(run)
         assert controller_checkpoint() == checkpoint
         assert not worker_starts_since(cursor)
+
+    def browser_grant_denied(self):
+        name = 'browser-grant-with-profile-cap-denied'
+        cap = self.project_cap()
+        assert cap['profile'] == 'developer' and not cap['draining']
+        project = self.local[A]
+        grant = SUPPORT['session_command']('grant', 'developer', project, secrets.token_hex(16), AGENT,
+                                           '--services', 'browser')
+        assert grant['state'] == 'authorized', grant
+        sid = grant['session_id']
+        permit = json.loads(admin('cat', Path('/run/devstack-agent-permits') / f'{project}.{AGENT}.permit').stdout)
+        assert permit['request']['session_id'] == sid and permit['binding']['services'] == ['browser']
+        issue = self.issue(name)
+        checkpoint = controller_checkpoint()
+        cursor = worker_journal_cursor()
+        run = self.wake(issue)
+        comment = self.result(name, issue, run, 'denied')
+        claim_without_dispatch(run)
+        assert controller_checkpoint() == checkpoint and self.invocation(sid) is None
+        units = {SUPPORT['executor_unit'](sid), f'devstack-browser-{sid}.service'}
+        assert units.isdisjoint(unit_starts_since(cursor))
+        assert SUPPORT['session_command']('status', sid)['state'] == 'authorized'
+        self.record(name, issue=issue, run=run, session=sid, comment=comment, cap_profile=cap['profile'],
+                    grant_services=['browser'], controller_decision='denied', claim_only=True,
+                    worker_unit_starts=0, companion_unit_starts=0)
 
     def check_cap_release(self, name, cap, change=None):
         issue = self.late[name]
@@ -1118,6 +1147,7 @@ with registry_lock():
         cap = self.check_cap_release('project-cap-before-release', cap, 'developer')
         cap = self.check_cap_release('project-cap-downgrade-before-release', cap, 'read-only')
         cap = self.set_project_cap(cap['revision'], 'developer')['cap']
+        self.browser_grant_denied()
         self.grant('developer')
         self.allowed('read-write', 'create, edit and delete verified')
         self.denied('sibling-no-grant', project=B)

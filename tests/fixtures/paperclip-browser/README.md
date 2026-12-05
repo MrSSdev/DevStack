@@ -30,3 +30,29 @@ checkout access, that reduction needs a revisioned policy transaction that
 fences new releases and drains the affected worker and browser companion.
 This reference leaves the installed Paperclip adapter and panel disabled for
 browser work.
+
+## Capability prerequisite
+
+The installed stock Process regression presents a protected browser-only
+grant under a Developer project cap. The authenticated run receives a
+denial, with no worker or browser companion start. The next ordinary
+no-services Developer run still passes. The grant alone cannot establish
+project-level browser consent.
+
+The smallest shared change is an optional browser entitlement on the same
+protected cap record and revision from #118. Treat existing records and
+omitted values as disabled. Accept browser consent only for a Developer
+cap. Bind the entitlement to the existing project mapping. Removing it must
+commit the pending fence and verify drain of affected browser workers and
+companions before confirmation, even when the cap stays Developer. Retry
+and restart must reuse the existing pending intent and exact-run settlement.
+
+Once that exists, the service-specific worker can admit a fixed homepage
+operation after the pinned Process run, workload, exact grant and current
+Chrome availability checks. Prepare only the existing private Chromium
+companion and project HTTPS route. Recheck consent, cap revision and the
+same grant under the registry lock before releasing the exact lease. Keep
+the browser transport inside the worker. The acceptance case must observe
+the fixed synthetic page title in Chromium and confirm both cgroups drain
+on exact Stop. Missing browser consent, a grant without the browser
+selection, and Read-only authority must all refuse before browser work.
