@@ -139,7 +139,8 @@ def verified_profiles(active, records, markers, caps_by_project, caps):
         binding, revision = marker.get('paperclip_binding'), marker.get('cap_revision')
         if (cap is not None and binding is not None and revision is not None
                 and records[sid].get('paperclip_binding') == binding
-                and caps.allows(cap, profile, revision=revision, binding=binding)):
+                and caps.allows(cap, profile, revision=revision, binding=binding)
+                and sessions.permitted(sessions.DurableSession(sessions.SESSION_STATE, sid, records[sid]))):
             verified[sid] = profile
     return verified
 

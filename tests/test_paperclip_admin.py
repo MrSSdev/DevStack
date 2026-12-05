@@ -4,8 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
-from unittest.mock import patch
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
 import paperclip_admin as panel
@@ -37,6 +36,7 @@ class PaperclipAdminTest(unittest.TestCase):
         self.marker = scope.enter_context(patch.object(panel.sessions, 'paperclip_run', return_value=None))
         self.resources = scope.enter_context(patch.object(panel.sessions, 'resource_units', return_value=set()))
         self.ready = scope.enter_context(patch.object(panel, 'live_worker', return_value=True))
+        self.permit = scope.enter_context(patch.object(panel.sessions, 'permitted', return_value=True))
         self.current = scope.enter_context(patch.object(panel.time, 'clock_gettime_ns', return_value=900))
         self.receipt = scope.enter_context(patch.object(panel.pc01, 'read_settlement', return_value=None))
         self.evidence = scope.enter_context(patch.object(panel, 'settlement_evidence', return_value=None))
@@ -160,6 +160,11 @@ class PaperclipAdminTest(unittest.TestCase):
         self.assertEqual(view['projects'][0]['access'], {'state': 'confirmed', 'profile': 'developer'})
         self.assertEqual(view['projects'][0]['cap'], {'profile': 'developer', 'revision': REVISION})
         self.assertNotIn(BINDING, json.dumps(view))
+        self.permit.return_value = False
+        withdrawn = panel.snapshot({})
+        self.assertEqual(withdrawn['integration'], {'state': 'unknown'})
+        self.assertTrue(withdrawn['active']['runs'][0]['can_stop'])
+        self.permit.return_value = True
         self.marker.return_value = {**self.marker.return_value, 'cap_revision': NEXT_REVISION}
         self.assertEqual(panel.snapshot({})['integration'], {'state': 'unknown'})
         self.marker.return_value = {**self.marker.return_value, 'cap_revision': REVISION}
