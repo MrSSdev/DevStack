@@ -99,6 +99,18 @@ when operations can start. A kernel operation already started within the
 window can finish after expiry, and a late completion cannot yield a passing
 receipt.
 
+Forced termination between scratch creation and replacement can leave one
+`.ai-edit-*` file in the authorized checkout. Confirmed Stop covers worker,
+cgroup and mount cleanup. A worker that is killed before it can run its
+cleanup leaves a pathname in a developer-writable directory. Linux deletion
+resolves that name again, so a controller check of the old inode cannot prove
+that a subsequent unlink will remove the same file. An unnamed temporary
+file can avoid a residue during staging, but replacing the existing marker
+still requires publishing a name before the rename. There is no host-side
+scratch deletion in the pilot. [Linux unlink](https://man7.org/linux/man-pages/man2/unlink.2.html),
+[temporary file publication](https://man7.org/linux/man-pages/man2/open.2.html),
+[atomic replacement](https://man7.org/linux/man-pages/man2/rename.2.html).
+
 The task comment starts with `DevStack synthetic Qwen | <outcome> | run <UUID>`.
 When a session was reserved, it appends
 ` | session <ID> | generation <ID> | <profile> | qwen`. A passing comment
