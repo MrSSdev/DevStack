@@ -354,7 +354,7 @@ def ledger_path(run_id):
     return SESSION_STATE.with_name('paperclip-pc01-runs') / uuid(run_id)
 
 
-def claim_run(run_id):
+def claim_run(run_id, *, deadline=None):
     from project_executor_sessions import private_directory, sync_directory
 
     path = ledger_path(run_id)
@@ -362,6 +362,8 @@ def claim_run(run_id):
     private_directory(path.parent)
     if sum(1 for entry in path.parent.iterdir() if entry.name != LEDGER_SCRATCH) >= MAX_RUNS:
         raise Refused('Paperclip pilot replay ledger is full')
+    if deadline is not None:
+        admission_time_left(deadline)
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     except FileExistsError:
@@ -523,7 +525,7 @@ def admission_locks(conn, api, binding):
                 if peer_gone(conn):
                     raise Refused('Paperclip wrapper disconnected')
                 admission_time_left(deadline)
-                yield
+                yield deadline
                 return
         # Reconciliation may briefly hold the registry lock. Drop the
         # maintenance lock while waiting and refresh authority outside both.
@@ -539,8 +541,8 @@ def reserve_probe(conn, api, binding, listener):
 
     issue_id, paperclip_project = binding
     project = api.policy['projects'].get(paperclip_project)
-    with admission_locks(conn, api, binding):
-        claim_run(api.run)
+    with admission_locks(conn, api, binding) as deadline:
+        claim_run(api.run, deadline=deadline)
         if project is None:
             return {'outcome': 'denied'}, None
         journal = sessions.Journal()

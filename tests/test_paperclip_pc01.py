@@ -14,7 +14,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'daemon'))
@@ -165,7 +165,7 @@ class PaperclipDispatch(unittest.TestCase):
                 patch.object(sessions, 'Journal'), patch.object(sessions, 'read_permit', return_value=None), \
                 patch.object(sessions, 'dispatch') as dispatch:
             self.assertEqual(pilot.run_probe(conn, api, (ISSUE, PROJECT)), {'outcome': 'denied'})
-        claim.assert_called_once_with(RUN)
+        claim.assert_called_once_with(RUN, deadline=ANY)
         dispatch.assert_not_called()
 
     def test_transient_registry_contention_rechecks_run_before_claiming(self):
@@ -188,7 +188,7 @@ class PaperclipDispatch(unittest.TestCase):
             api.active_context.side_effect = check_context
             self.assertEqual(pilot.run_probe(conn, api, (ISSUE, PROJECT)), {'outcome': 'denied'})
         self.assertEqual(api.active_context.call_count, 1)
-        claim.assert_called_once_with(RUN)
+        claim.assert_called_once_with(RUN, deadline=api.active_context.call_args.kwargs['deadline'])
         self.assertEqual(update_lock.call_count, 2)
 
     def test_registry_wait_refuses_changed_authority_before_claiming(self):
@@ -256,6 +256,37 @@ class PaperclipDispatch(unittest.TestCase):
                 pilot.run_probe(conn, api, (ISSUE, PROJECT))
         api.active_context.assert_not_called()
         claim.assert_not_called()
+        dispatch.assert_not_called()
+
+    def test_replay_scan_crossing_deadline_leaves_no_claim_or_dispatch(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        use_disposable_registry(self, work)
+        self.enterContext(patch.object(sessions, 'SESSION_STATE', work / 'sessions'))
+        self.enterContext(patch.object(sessions, 'private_directory'))
+        pilot.claim_run(OTHER)
+        claim = pilot.ledger_path(RUN)
+        conn, wrapper = socket.socketpair()
+        clock = Mock(return_value=100.0)
+        api = SimpleNamespace(policy=POLICY, run=RUN)
+        grant = {'project_id': LOCAL, 'session_id': SID, 'generation': GENERATION, 'profile': 'read-only'}
+        permit = {'request': grant, 'binding': {'path': '/tmp/executor-accept-paperclip-a'}}
+        session = SimpleNamespace(request=lambda: grant, entry={'state': 'authorized'})
+        list_directory = Path.iterdir
+
+        def scan(directory):
+            yield from list_directory(directory)
+            if directory == claim.parent:
+                clock.return_value = 100.0 + pilot.REGISTRY_WAIT_SECONDS
+
+        with conn, wrapper, patch.object(pilot.time, 'monotonic', clock), \
+                patch.object(Path, 'iterdir', scan), patch.object(sessions, 'update_read_lock', side_effect=nullcontext), \
+                patch.object(sessions, 'Journal'), patch.object(sessions, 'read_permit', return_value=permit), \
+                patch.object(sessions, 'lookup', return_value=session), \
+                patch.object(sessions, 'dispatch', return_value={'state': 'failed'}) as dispatch:
+            with self.assertRaisesRegex(pilot.Refused, 'admission deadline expired'):
+                pilot.run_probe(conn, api, (ISSUE, PROJECT))
+        self.assertTrue(pilot.ledger_path(OTHER).is_file())
+        self.assertFalse(claim.exists())
         dispatch.assert_not_called()
 
     def test_registry_wait_expires_or_stops_on_peer_loss_without_claiming(self):
