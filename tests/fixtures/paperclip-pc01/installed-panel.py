@@ -128,7 +128,7 @@ class InstalledPanel:
         assert self.context.request.post(ORIGIN + ACCESS, data=target,
                                          headers={'Origin': 'https://invalid.test', 'X-CSRF-Token': self.csrf}).status == 403
 
-    def change_cap(self, target, width):
+    def display_revision(self, target, width):
         self.page.set_viewport_size({'width': width, 'height': 640})
         def current_revision(response):
             if urlsplit(response.url).path != STATE or response.status != 200:
@@ -141,11 +141,15 @@ class InstalledPanel:
         # browser. Discard older UI observations before pressing any key.
         with self.page.expect_response(current_revision, timeout=10000) as observed:
             self.page.reload()
-        previous = next(row['cap']['profile'] for row in observed.value.json()['result']['projects']
-                        if row['project_id'] == target['project_id'])
+        cap = next(row['cap'] for row in observed.value.json()['result']['projects']
+                   if row['project_id'] == target['project_id'])
         self.access.get_by_label('Projekt', exact=True).select_option(target['project_id'])
         saved = self.access.get_by_role('status').filter(has_text='Zapisany limit')
-        expect(saved).to_contain_text(PROFILE_LABELS[previous])
+        expect(saved).to_contain_text(PROFILE_LABELS[cap['profile']])
+        return cap['profile'], saved
+
+    def change_cap(self, target, width):
+        previous, saved = self.display_revision(target, width)
         choice = self.access.get_by_role('radio', name=PROFILE_LABELS[target['profile']], exact=True)
         expect(choice).to_be_enabled()
         assert self.page.evaluate('document.documentElement.scrollWidth <= innerWidth')
@@ -176,6 +180,52 @@ class InstalledPanel:
                      'cap': result['cap'], 'drain': result['drain'], 'csrf_verified': True, 'origin_verified': True})
         return result
 
+    def browser_state(self, project, consent, usage, width):
+        self.page.set_viewport_size({'width': width, 'height': 640})
+        self.access.get_by_label('Projekt', exact=True).select_option(project)
+        group = self.access.get_by_role('group', name='Zarządzana przeglądarka', exact=True)
+        if consent is None:
+            expect(group).to_have_count(0)
+            return
+        expect(group.get_by_role('status').filter(has_text='Zapisana zgoda')).to_contain_text(
+            'Włączona' if consent else 'Wyłączona')
+        expect(group.get_by_role('status').filter(has_text='Zaobserwowane użycie')).to_contain_text(usage)
+        assert self.page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+
+    def change_browser_consent(self, target, width):
+        previous, saved = self.display_revision(target, width)
+        assert previous == 'developer'
+        enabled = bool(target['services'])
+        checkbox = self.access.get_by_role('checkbox', name='Zezwól na zarządzaną przeglądarkę', exact=True)
+        if enabled:
+            expect(checkbox).not_to_be_checked()
+        else:
+            expect(checkbox).to_be_checked()
+        checkbox.press('Space')
+        action = 'Zapisz zgodę na przeglądarkę' if enabled else 'Cofnij zgodę na przeglądarkę'
+        apply = self.access.get_by_role('button', name=action, exact=True)
+        expect(apply).to_be_enabled()
+        start = len(self.mutations)
+        with self.page.expect_response(lambda response: urlsplit(response.url).path == ACCESS
+                                       and response.request.method == 'POST') as received:
+            apply.press('Enter')
+        response = received.value
+        assert response.status == 200, ('keyboard browser consent', response.status)
+        reply = response.json()
+        assert reply['ok'] is True and reply['result']['state'] == 'confirmed'
+        result = reply['result']
+        assert result['project_id'] == target['project_id']
+        assert result['cap']['profile'] == 'developer' and result['cap']['services'] == target['services']
+        assert result['cap']['revision'] != target['previous_revision']
+        assert result['drain'] == ('not_required' if enabled else 'confirmed')
+        assert self.mutations[start:] == [(ACCESS, target, True, True)]
+        expect(saved).to_contain_text(PROFILE_LABELS['developer'])
+        if enabled:
+            self.browser_state(target['project_id'], True, 'Nieaktywne', width)
+        self.record({'case': 'keyboard-browser-consent', 'width': width, 'target': target,
+                     'cap': result['cap'], 'drain': result['drain'], 'csrf_verified': True, 'origin_verified': True})
+        return result
+
     def mapping_unknown(self):
         saved = self.access.get_by_role('status').filter(has_text='Zapisany limit')
         expect(saved).to_contain_text(PROFILE_LABELS['none'])
@@ -192,5 +242,8 @@ class InstalledPanel:
                 if event['case'] == 'keyboard-cap'] == [
                     ('read-only', 320), ('developer', 360), ('read-only', 320), ('none', 360), ('none', 360)]
         assert self.events[-1] == {'case': 'replacement-policy', 'verification': 'unknown'}
+        if any(event['case'] == 'keyboard-browser-consent' for event in self.events):
+            assert [(event['target']['services'], event['width']) for event in self.events
+                    if event['case'] == 'keyboard-browser-consent'] == [(['browser'], 320), ([], 360)]
         Path(destination).write_text(json.dumps(self.events, indent=2) + '\n')
         print('PASS installed Chromium project limits, exact Stop at 320 and 360, and stale successor', flush=True)

@@ -756,9 +756,12 @@ with registry_lock():
         previous = self.project_cap()['revision']
         target = {'project_id': self.local[A], 'previous_revision': previous, 'profile': 'developer',
                   'services': ['browser'] if enabled else []}
-        reply = self.panel.request('/api/paperclip/admin/access', 200, target)
-        assert reply['ok'] is True
-        receipt = reply['result']
+        if self.browser:
+            receipt = self.browser.change_browser_consent(target, 320 if enabled else 360)
+        else:
+            reply = self.panel.request('/api/paperclip/admin/access', 200, target)
+            assert reply['ok'] is True
+            receipt = reply['result']
         assert receipt['state'] == 'confirmed' and receipt['cap']['profile'] == 'developer'
         assert receipt['cap']['revision'] != previous
         assert receipt['cap']['services'] == target['services']
@@ -838,6 +841,8 @@ with registry_lock():
             return None
 
         until(effective_browser, 'the exact live managed browser observation', 4.5)
+        if self.browser:
+            self.browser.browser_state(self.local[A], True, 'Aktywne', 360)
         marker = self.invocation(sid)
         assert (marker['run_id'], marker['mode']) == (run, 'browser-homepage')
         groups = [Path('/sys/fs/cgroup/system.slice') / unit for unit in (worker_unit, browser_unit)]
@@ -861,6 +866,9 @@ with registry_lock():
         initial = rows[self.local[A]]
         assert initial['browser'] == {'consent': 'off', 'effective': 'inactive', 'set_consent': ['on']}
         assert rows[self.local[B]]['browser']['set_consent'] == []
+        if self.browser:
+            self.browser.browser_state(self.local[B], None, '', 320)
+            self.browser.browser_state(self.local[A], False, 'Nieaktywne', 320)
         base = {'project_id': self.local[A], 'previous_revision': initial['cap']['revision'],
                 'profile': 'developer', 'services': ['browser']}
         for args in ({'origin': None}, {'csrf': False}):
@@ -893,6 +901,8 @@ with registry_lock():
         assert self.project_cap()['profile'] == 'developer'
         row = next(row for row in self.panel.state()['projects'] if row['project_id'] == self.local[A])
         assert row['browser']['consent'] == 'off' and row['browser']['effective'] == 'inactive'
+        if self.browser:
+            self.browser.browser_state(self.local[A], False, 'Nieaktywne', 360)
         self.grant('developer', service='browser')
         self.browser_workload_denied('workload-browser-withdrawn')
         self.grant('developer')
