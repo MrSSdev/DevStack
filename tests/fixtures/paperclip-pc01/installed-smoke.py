@@ -587,6 +587,12 @@ class Cases:
         edit, delete, new = first_paths
         clean_paths = list(first_paths)
         sid = None
+        stopped = None
+        # The installed checkout probe binds this file to the registered project.
+        marker = self.root / '.devstack-checkout-fixture'
+        with marker.open('x', encoding='ascii') as stream:
+            stream.write(self.local[A] + '\n')
+        clean_paths.append(marker)
         try:
             issue, run, cgroup = self.arm('paperclip-before-disposable')
             blocked = SUPPORT['session_command'](*direct, success=False)
@@ -601,22 +607,24 @@ class Cases:
 
             direct, second_paths, proof = prepare()
             clean_paths.extend(second_paths)
-            new = second_paths[2]
+            edit, delete, new = second_paths
             started = SUPPORT['session_command'](*direct)
             sid = started['session_id']
             assert started['state'] in ('starting', 'running'), started
-            until(lambda: new.exists() and new.read_bytes() == proof, 'the registered disposable writer', 12)
-            assert SUPPORT['session_running'](sid)
+            until(lambda: SUPPORT['session_running'](sid), 'the registered disposable writer', 12)
+            assert new.read_bytes() == proof and edit.read_bytes() == proof + b'edited\n'
+            assert not delete.exists()
             self.blocked_paperclip_writer('disposable-writer-excludes-paperclip')
             assert SUPPORT['session_running'](sid), 'registered disposable writer ended before the denial'
             assert self.status()['state'] == 'authorized'
             verify_drain(self.session)
         finally:
             if sid:
-                SUPPORT['session_command']('stop', sid)
+                stopped = SUPPORT['session_command']('stop', sid, success=None)
                 verify_drain(sid)
             for path in clean_paths:
                 path.unlink(missing_ok=True)
+        assert (stopped['state'], stopped['reason']) == ('finished', 'stopped'), stopped
 
     def withdraw(self, profile):
         name = 'revoke' if profile == 'none' else 'downgrade'
