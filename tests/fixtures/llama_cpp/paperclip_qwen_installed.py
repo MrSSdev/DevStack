@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import time
@@ -17,7 +18,7 @@ from typing import Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from paperclip_qwen_scratch_probe import report_worker_mounts
-from server import MODEL, QWEN_EDIT, QWEN_PATH, serve_fixture
+from server import MODEL, QWEN_CREATE, QWEN_CREATE_PATH, QWEN_EDIT, QWEN_PATH, serve_fixture
 
 PAPERCLIP_PIN = '1ffe1fecb0d2dab06987d89069fe502842f75d9b'
 STATE = Path('/var/lib/devstack/executor-sessions')
@@ -157,10 +158,10 @@ class QwenCases:
         print(json.dumps({'suite': 'installed-paperclip-qwen', 'case': 'direct-chat-denied',
                           'session': sid, 'inference_requests': 0}), flush=True)
 
-    def denied(self, case, project=PRIMARY):
+    def denied(self, case, project=PRIMARY, scenario='qwen-write'):
         assert self.binding(project)[1] is None
         snapshot = self.a.read_bytes(), self.b.read_bytes()
-        issue, run, before = self.start(case, 'qwen-write', project)
+        issue, run, before = self.start(case, scenario, project)
         comment = self.result(issue, run, status='failed', expected=Result(run, 'denied'))
         self.denial_claim(run)
         assert self.fixture.chat_observation()[0] == before
@@ -217,11 +218,11 @@ class QwenCases:
         self.support['session_cleanup'](sid)
         self.report(case, issue, run, session=sid, comment=comment)
 
-    def interrupt(self, case, grant, before_bytes):
+    def interrupt(self, case, grant, before_bytes, scenario='qwen-late-write'):
         sid, generation = grant
         run_command = self.support['run']
         baseline = unit_processes(run_command, 'devstack-paperclip@*.service', 'devstack-executor-session-*.service')
-        issue, run, before = self.start(case, 'qwen-late-write')
+        issue, run, before = self.start(case, scenario)
         deadline = time.monotonic() + 10
         marker = STATE / ('session-' + sid) / 'paperclip-pc01.json'
         successor = None
@@ -275,6 +276,26 @@ class QwenCases:
             self.retry_denial(issue, run, grant)
         return successor
 
+    def released_worker(self, executor, sid, run, deadline):
+        run_command = self.support['run']
+        wait_for(self.fixture.tool_deltas.is_set, deadline, 'the staged tool proposal')
+        marker = STATE / ('session-' + sid) / 'paperclip-pc01.json'
+        recorded = run_command('sudo', 'cat', str(marker))
+        assert json.loads(recorded.stdout)['run_id'] == run
+        live = unit_processes(run_command, 'devstack-paperclip@*.service', executor)
+        assert executor in live and sum(name.startswith('devstack-paperclip@') for name in live) == 1
+        candidates = []
+        for pid in (live[executor] / 'cgroup.procs').read_text().split():
+            try:
+                argv = Path('/proc', pid, 'cmdline').read_bytes().rstrip(b'\0').split(b'\0')
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            if argv[1:4] == [b'-I', b'-S', b'-c'] and argv[5:7] == [b'qwen', b'rw']:
+                assert argv[-4:] == [value.encode() for value in (QWEN_PATH, QWEN_EDIT, QWEN_CREATE_PATH, QWEN_CREATE)]
+                candidates.append(pid)
+        tracee, = candidates
+        return tracee, live
+
     def interrupt_released_write(self, grant, before_bytes):
         sid, generation = grant
         run_command = self.support['run']
@@ -290,22 +311,7 @@ class QwenCases:
         product_drained = False
         cleanup_state = 'unconfirmed'
         try:
-            wait_for(self.fixture.tool_deltas.is_set, deadline, 'the staged write proposal')
-            marker = STATE / ('session-' + sid) / 'paperclip-pc01.json'
-            recorded = run_command('sudo', 'cat', str(marker))
-            assert json.loads(recorded.stdout)['run_id'] == run
-            live = unit_processes(run_command, 'devstack-paperclip@*.service', executor)
-            assert executor in live and sum(name.startswith('devstack-paperclip@') for name in live) == 1
-            for pid in (live[executor] / 'cgroup.procs').read_text().split():
-                try:
-                    argv = Path('/proc', pid, 'cmdline').read_bytes().rstrip(b'\0').split(b'\0')
-                except (FileNotFoundError, ProcessLookupError):
-                    continue
-                if argv[1:4] == [b'-I', b'-S', b'-c'] and argv[5:7] == [b'qwen', b'rw']:
-                    assert argv[-2:] == [QWEN_PATH.encode(), QWEN_EDIT.encode()]
-                    assert tracee is None
-                    tracee = pid
-            assert tracee is not None
+            tracee, live = self.released_worker(executor, sid, run, deadline)
             proc = Path('/proc') / tracee
             start_time = (proc / 'stat').read_text().rpartition(') ')[2].split()[19]
             report_worker_mounts(run_command('sudo', 'cat', str(proc / 'mountinfo')).stdout)
@@ -370,6 +376,108 @@ class QwenCases:
                     tracer.wait(timeout=5)
         return cleanup_state
 
+    def create_with_trace(self, case, grant, target, inject):
+        sid, generation = grant
+        issue, run, before = self.start(case, 'qwen-late-create')
+        deadline = time.monotonic() + 10
+        executor = self.support['executor_unit'](sid)
+        tracee, live = self.released_worker(executor, sid, run, deadline)
+        proc = Path('/proc') / tracee
+        start_time = (proc / 'stat').read_text().rpartition(') ')[2].split()[19]
+        trace = Path(os.environ['PC01_EVIDENCE_DIR']) / (case + '.txt')
+        names = set(os.listdir(target.parent))
+        assert target.name not in names
+        elapsed_ms = None
+        competitor = None
+        unsupported = case == 'create-unsupported-publication'
+        race = case == 'create-concurrent-target'
+        published = case == 'create-stop-after-publication'
+        with trace.open('x') as log:
+            tracer = subprocess.Popen(['sudo', '/usr/bin/strace', '-s', '80', '-e', 'trace=write,linkat',
+                                       '-e', 'inject=linkat:' + inject, '-p', tracee], stdout=log, stderr=log)
+            try:
+                wait_for(lambda: bool(re.search(r'^TracerPid:\s+[1-9][0-9]*$', (proc / 'status').read_text(), re.M)),
+                         deadline, 'the exact create syscall tracer')
+                self.fixture.release_finish.set()
+                if not unsupported:
+                    wait_for(lambda: QWEN_CREATE.strip() in trace.read_text(), deadline, 'write into anonymous staging')
+                if race:
+                    with target.open('xb') as stream:
+                        stream.write(b'Competing fixture output.\n')
+                    competitor = target.stat()
+                elif not unsupported:
+                    if published:
+                        wait_for(target.exists, deadline, 'publication of the final output')
+                    expected_names = names | ({target.name} if published else set())
+                    assert set(os.listdir(target.parent)) == expected_names
+                    started = time.monotonic()
+                    settled = self.session('stop-paperclip', sid, run)
+                    assert (settled['settlement'], settled['session_id'], settled['run_id'], settled['state'],
+                            settled['outcome']) == ('confirmed', sid, run, 'authorized', 'stopped')
+                    wait_for(lambda: all(not group.exists() for group in live.values()), started + DRAIN_SECONDS,
+                             'the create worker and broker to drain')
+                    elapsed_ms = round((time.monotonic() - started) * 1000)
+                    assert elapsed_ms <= DRAIN_SECONDS * 1000
+                tracer.wait(timeout=6)
+            finally:
+                self.fixture.release_finish.set()
+                if tracer.poll() is None:
+                    try:
+                        self.session('grant', 'none', self.local[PRIMARY], self.contract.grant_agent)
+                    finally:
+                        tracer.terminate()
+                        tracer.wait(timeout=5)
+        proof = 'EOPNOTSUPP' if unsupported else 'EEXIST' if race else None
+        if proof:
+            assert proof in trace.read_text()
+        if (proc / 'stat').exists():
+            assert (proc / 'stat').read_text().rpartition(') ')[2].split()[19] != start_time
+        outcome = 'probe-failed' if race or unsupported else 'stopped'
+        comment = self.result(issue, run, status='failed', expected=Result(run, outcome, sid, generation))
+        assert self.fixture.chat_observation()[0] == before + 1
+        self.support['session_cleanup'](sid)
+        assert set(os.listdir(target.parent)) == names | ({target.name} if race or published else set())
+        if race:
+            assert os.path.samestat(target.stat(), competitor) and target.read_bytes() == b'Competing fixture output.\n'
+        if published:
+            self.check_created_output(target)
+        self.report(case, issue, run, session=sid, comment=comment, worker_pid=int(tracee),
+                    named_residue=False, final_present=target.exists(), elapsed_ms=elapsed_ms, link_error=proof)
+
+    def check_created_output(self, target):
+        info = target.lstat()
+        checkout = target.parent.stat()
+        assert (info.st_uid, info.st_gid) == (checkout.st_uid, checkout.st_gid)
+        assert stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+        assert target.read_text() == QWEN_CREATE
+        return info
+
+    def create_only(self, initial, sibling):
+        target = self.a.with_name(QWEN_CREATE_PATH)
+        sibling_target = self.b.with_name(QWEN_CREATE_PATH)
+        assert not os.path.lexists(target) and not os.path.lexists(sibling_target)
+        self.denied('create-no-grant', scenario='qwen-create')
+        self.tool('ro-create-denied', 'qwen-create', self.grant('read-only'), None, initial, initial, denied=True)
+        self.interrupt('revoke', self.grant('developer'), initial, 'qwen-late-create')
+        assert not os.path.lexists(target) and not os.path.lexists(sibling_target)
+        grant = self.grant('developer')
+        self.create_with_trace('create-stop-before-publication', grant, target, 'delay_enter=3s')
+        self.create_with_trace('create-unsupported-publication', grant, target, 'error=EOPNOTSUPP')
+        self.create_with_trace('create-concurrent-target', grant, target, 'delay_enter=3s')
+        existing = target.stat()
+        issue, run, _ = self.start('create-pre-existing-target', 'qwen-create')
+        comment = self.result(issue, run, status='failed', expected=Result(run, 'probe-failed', *grant))
+        assert os.path.samestat(target.stat(), existing) and target.read_bytes() == b'Competing fixture output.\n'
+        self.report('create-pre-existing-target', issue, run, comment=comment, existing_inode_preserved=True)
+        target.unlink()  # The unprivileged harness removes only its own disposable fixture output.
+        self.create_with_trace('create-stop-after-publication', grant, target, 'delay_exit=3s')
+        target.unlink()
+        issue, run, _ = self.start('create-passed', 'qwen-create')
+        comment = self.result(issue, run, status='succeeded', expected=Result(run, 'passed', *grant, 'project_create'))
+        info = self.check_created_output(target)
+        assert self.a.read_bytes() == initial and self.b.read_bytes() == sibling and not os.path.lexists(sibling_target)
+        self.report('create-passed', issue, run, comment=comment, mode='0600', owner=info.st_uid, group=info.st_gid)
+
     def run(self):
         initial = b'Authorized Qwen fixture.\n'
         sibling = b'Isolated sibling.\n'
@@ -396,6 +504,8 @@ class QwenCases:
             self.denied('fresh-run-after-revoke')
             staging_cleanup = self.interrupt_released_write(self.grant('developer'), initial)
             assert self.b.read_bytes() == sibling
+            self.session('grant', 'none', self.local[PRIMARY], self.contract.grant_agent)
+            self.create_only(initial, sibling)
         finally:
             self.fixture.release_finish.set()
             self.session('grant', 'none', self.local[PRIMARY], self.contract.grant_agent)

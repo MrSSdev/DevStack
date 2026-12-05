@@ -20,7 +20,7 @@ POLICY = '/etc/devstack/paperclip-qwen-pilot.json'
 RECEIPT = re.compile(
     r'DevStack synthetic Qwen \| (passed|denied|stopped|revoked|timed-out|probe-failed) \| run ([0-9a-f-]{36})'
     r'(?: \| session ([0-9a-f]{32}) \| generation ([0-9a-f]{32}) \| (?:read-only|developer) \| qwen)?'
-    r'(?: \| (project_read|project_write))?'
+    r'(?: \| (project_read|project_write|project_create))?'
 )
 
 
