@@ -221,6 +221,15 @@ class AdminPanel:
         return (state['integration'] == {'state': 'verified'} and state['executors']['model_free'] == 'verified'
                 and state['active'] == {'state': 'confirmed', 'runs': [expect]})
 
+    def settled_stop(self, target, outcome):
+        response = self.request(self.stop_path, 200, target)
+        assert response['ok'] is True
+        result = response['result'].copy()
+        notification = result.pop('notification_id', None)
+        assert notification is None or re.fullmatch(r'op-[0-9a-f]{32}', notification)
+        assert result == {**target, 'settlement': 'confirmed', 'outcome': outcome}, (
+            'unexpected settlement', result.get('settlement'), result.get('outcome'))
+
 
 def setup_panel(panel):
     panel.request(panel.state_path, 403)
@@ -838,12 +847,13 @@ class Cases:
             self.panel.request(self.panel.stop_path, 403, target, **args)
         self.panel.request(self.panel.stop_path, 422, {**target, 'scope': 'all'})
         wrong_project = {**target, 'project_id': self.local[B]}
-        self.panel.request(self.panel.stop_path, 409, wrong_project)
         unknown_run = {**target, 'run_id': str(uuid4())}
-        self.panel.request(self.panel.stop_path, 409, unknown_run)
+        for stale in (wrong_project, unknown_run):
+            response = self.panel.request(self.panel.stop_path, 409, stale)
+            assert response['ok'] is False
+            assert response['result'] == {**stale, 'settlement': 'unconfirmed', 'outcome': None, 'reason': 'stale'}
         assert self.panel.current(target), 'stale or invalid Stop affected the live run'
-        expected = {**target, 'settlement': 'confirmed', 'outcome': 'stopped'}
-        assert self.panel.request(self.panel.stop_path, 200, target)['result'] == expected
+        self.panel.settled_stop(target, 'stopped')
         stopped = self.settlement(self.session, run, 'authorized', 'stopped')
         self.release()
         comment = self.result('stop', issue, run, 'stopped', session=self.session)
@@ -853,7 +863,7 @@ class Cases:
                     settlement=stopped['settlement'], admin_http=['verified', 'origin', 'csrf', 'stale', 'confirmed'])
         self.allowed('fresh-run-after-stop', 'create, edit and delete verified')
         next_issue, next_run, next_group = self.arm('stop-successor')
-        assert self.panel.request(self.panel.stop_path, 200, target)['result'] == expected
+        self.panel.settled_stop(target, 'stopped')
         assert self.panel.current({**target, 'run_id': next_run}), 'historical admin Stop affected the successor'
         assert self.settlement(self.session, run, 'authorized', 'stopped') == stopped
         assert self.status()['state'] == 'running'
