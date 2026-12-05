@@ -19,6 +19,7 @@ from unittest.mock import ANY, Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'daemon'))
 import paperclip_pc01 as pilot
+import paperclip_project_cap as caps
 import project_executor_sessions as sessions
 import project_pilot
 from test_project_executor_sessions import authorized
@@ -147,6 +148,11 @@ class PaperclipAuthority(unittest.TestCase):
 
 
 class PaperclipDispatch(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(pilot, 'load_policy', return_value=POLICY))
+        self.enterContext(patch.object(caps, 'read', return_value={
+            'profile': 'developer', 'revision': 'd' * 32, 'draining': False}))
+
     def test_replay_claim_is_exclusive_across_reopen(self):
         with tempfile.TemporaryDirectory() as work, patch.object(sessions, 'SESSION_STATE', Path(work) / 'sessions'), \
                 patch.object(sessions, 'private_directory'):

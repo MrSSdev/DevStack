@@ -548,6 +548,20 @@ class Cases:
         self.session = grant['session_id']
         return grant
 
+    def set_project_cap(self, previous_revision, profile):
+        result = SUPPORT['session_command']('set-paperclip-project-cap', self.local[A], previous_revision, profile)
+        assert (result['state'], result['project_id'], result['cap']['profile']) == ('confirmed', self.local[A], profile)
+        assert result['cap']['revision'] != previous_revision
+        return result
+
+    def cap_denied(self, name):
+        checkpoint = controller_checkpoint()
+        cursor = worker_journal_cursor()
+        run = self.denied(name)
+        claim_without_dispatch(run)
+        assert controller_checkpoint() == checkpoint
+        assert not worker_starts_since(cursor)
+
     def status(self):
         return SUPPORT['session_command']('status', self.session, success=None)
 
@@ -958,8 +972,13 @@ class Cases:
         initial_b = (PROJECTS / B / 'pc01-marker.txt').read_bytes()
         self.denied('no-grant')
         self.denied('unmapped-project', project='unmapped')
+        self.grant('developer')
+        self.cap_denied('project-cap-default-deny')
+        cap = self.set_project_cap('0' * 32, 'read-only')['cap']
+        self.cap_denied('project-cap-refuses-developer-grant')
         self.grant('read-only')
         self.allowed('read-only', 'write denied (EROFS)')
+        cap = self.set_project_cap(cap['revision'], 'developer')['cap']
         self.grant('developer')
         self.allowed('read-write', 'create, edit and delete verified')
         self.denied('sibling-no-grant', project=B)
@@ -973,6 +992,25 @@ class Cases:
         self.grant('developer')
         self.withdraw('read-only')
         self.allowed('read-only-after-downgrade', 'write denied (EROFS)')
+        self.grant('developer')
+        issue, run, cgroup = self.arm('project-cap-downgrade')
+        sid = self.session
+        lowered = self.set_project_cap(cap['revision'], 'read-only')
+        assert lowered['drain'] == 'confirmed'
+        verify_drain(sid, cgroup)
+        self.settlement(sid, run, 'finished', 'revoked')
+        self.release()
+        assert self.paperclip.settled(issue, run)['status'] == 'failed'
+        assert not (self.root / CONTROL_FILES[2]).exists()
+        stale = SUPPORT['session_command']('set-paperclip-project-cap', self.local[A], cap['revision'], 'none', success=False)
+        assert 'revision changed' in stale
+        self.record('project-cap-downgrade', issue=issue, run=run, session=sid, verified_drain=True, stale_refused=True)
+        self.grant('read-only')
+        self.allowed('project-cap-read-only-after-drain', 'write denied (EROFS)')
+        revoked = self.set_project_cap(lowered['cap']['revision'], 'none')
+        assert revoked['drain'] == 'confirmed' and self.status()['reason'] == 'revoked'
+        self.grant('read-only')
+        self.cap_denied('project-cap-revoked')
         assert (PROJECTS / B / 'pc01-marker.txt').read_bytes() == initial_b
         assert not any((PROJECTS / B / name).exists() for name in [*CONTROL_FILES, 'pc01-write-probe.txt', 'pc01-direct.txt'])
         self.record('sibling-unchanged')
@@ -1003,7 +1041,7 @@ def main(work, node):
         late = {name: paperclip.issue(company, projects[A], None if name in WITHDRAWAL_CASES else agent, name,
                                       status='todo' if name in WITHDRAWAL_CASES else 'backlog')
                 for name in ('positive-late-write', 'stop', 'stop-successor', 'cancel', 'unreleased-deadline', 'paperclip-writer-first',
-                             'paperclip-before-disposable', 'revoke', 'downgrade')}
+                             'paperclip-before-disposable', 'revoke', 'downgrade', 'project-cap-downgrade')}
         Paperclip(origin, authenticated=False).request('issues/' + late['stop'] + '/comments', status=404)
         tls_port = claim_port()
         managed_proxy = True

@@ -26,7 +26,7 @@ MODULES = (
     'project_pilot.py', 'project_isolation_preflight.py', 'project_runtime_identity.py',
     'project_idmap.py', 'project_mounts.py', 'project_access.py', 'project_data_views.py',
     'project_runtime.py', 'project_http.py', 'project_lifecycle.py', 'devstackd.py',
-    'managed_services.py', 'ai_project_tools.py', 'paperclip_pc01.py',
+    'managed_services.py', 'ai_project_tools.py', 'paperclip_pc01.py', 'paperclip_project_cap.py',
 )
 
 
@@ -1035,11 +1035,13 @@ def read_paperclip_marker(record):
 
     with os.fdopen(fd, 'rb') as stream:
         invocation = json.load(stream)
-    if (not isinstance(invocation, dict) or set(invocation) != {'run_id', 'mode', 'deadline'}
+    if (not isinstance(invocation, dict) or set(invocation) - {'cap_revision'} != {'run_id', 'mode', 'deadline'}
             or invocation['mode'] not in ('probe', 'late-write')
             or type(invocation['deadline']) is not int or invocation['deadline'] <= 0):
         raise SessionError('Invalid Paperclip invocation')
     uuid(invocation['run_id'])
+    if 'cap_revision' in invocation:
+        identifier(invocation['cap_revision'])
     return invocation
 
 
@@ -1087,6 +1089,18 @@ def stop_paperclip_run(sid, run_id, output_fd=None, *, expected_marker=None, out
         return settle_paperclip(journal, session, run_id, output_fd, outcome=outcome, proof=proof)
 
 
+def paperclip_cap_stop_reason(session, invocation):
+    if 'cap_revision' not in invocation:
+        return None  # Older markers remain available for lifecycle recovery.
+    from paperclip_project_cap import allows_running
+
+    request = session.request()
+    try:
+        return None if allows_running(request['project_id'], request['profile']) else 'revoked'
+    except ERRORS:
+        return 'readiness-lost'
+
+
 def settle_paperclip(journal, session, run_id, output_fd=None, *, outcome='stopped', proof=None):
     """Stop this invocation only and preserve the authorized grant after verified cleanup."""
     from paperclip_pc01 import prepare_settlement, read_settlement, settlement_entry
@@ -1102,6 +1116,10 @@ def settle_paperclip(journal, session, run_id, output_fd=None, *, outcome='stopp
     if state in TERMINAL:
         drain_boot_receipts(sid=session.session_id, journal=journal)
         return publish_paperclip_settlement(session, invocation)
+    cap_reason = paperclip_cap_stop_reason(session, invocation)
+    if cap_reason is not None:
+        ended = stop(journal, session, cap_reason)
+        return read_settlement(run_id, session.session_id) or ended
     if state == 'authorized':
         prepared = settlement_entry(run_id, session.session_id)
         if session.observe()[0] != 'absent' or os.path.lexists(session.output):
@@ -1339,6 +1357,9 @@ def refresh(journal, session):
     if pilot is not None:
         from paperclip_pc01 import settlement_entry
 
+        cap_reason = paperclip_cap_stop_reason(session, pilot)
+        if cap_reason is not None:
+            return stop(journal, session, cap_reason)
         if settlement_entry(pilot['run_id'], session.session_id) is not None:
             return settle_paperclip(journal, session, pilot['run_id'])
     if entry['state'] == 'authorized':
@@ -1606,6 +1627,12 @@ def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listene
         raise SessionError('No matching agent grant')
     if session.entry['state'] != 'authorized' or not permitted(session) or paperclip_run(session) is not None:
         raise SessionError('Agent grant is no longer available')
+    if paperclip is not None:
+        from paperclip_project_cap import allows, read
+
+        cap_revision = identifier(paperclip.get('cap_revision'))
+        if not allows(read(project_id), profile, revision=cap_revision):
+            raise SessionError('Paperclip project cap does not permit this dispatch')
     if session.observe()[0] != 'absent':
         raise SessionError('Previous executor unit still awaits collection')
     try:
@@ -1914,6 +1941,12 @@ def main(argv):
                 return stop(journal, session) if action == 'stop' else refresh(journal, session)
         case ['stop-paperclip', sid, run_id]:
             return stop_paperclip_run(sid, run_id)
+        case ['set-paperclip-project-cap', project, revision, profile]:
+            from paperclip_project_cap import set_cap
+
+            with update_read_lock(), registry_lock():
+                require_current_installation()
+                return set_cap(project, revision, profile)
         case ['launch', sid, nonce]:
             close_inherited_fds()
             with registry_lock():
@@ -1921,7 +1954,7 @@ def main(argv):
                 journal = Journal()
                 launch(journal, lookup(journal, sid), nonce)
         case _:
-            raise SessionError('Expected grant, start, status, stop or retire with exact session arguments')
+            raise SessionError('Expected a supported controller command with exact arguments')
 
 
 if __name__ == '__main__':
