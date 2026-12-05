@@ -208,9 +208,11 @@ async function smoke() {
       requireCheck(successors.length <= 1, "resuming the task produced multiple successor runs");
       if (successors.length === 0) return null;
       const [successor] = successors;
-      requireCheck(successor.agentId === agentId && successor.invocationSource === "automation" &&
-        successor.contextSnapshot?.source === "issue.status_change" &&
-        successor.contextSnapshot?.wakeReason === "issue_status_changed", "successor did not come from board task resume");
+      const detail = await api("read resumed run provenance", "/api/heartbeat-runs/" + requireUuid(successor.runId));
+      requireCheck(successor.wakeupRequestId === detail.wakeupRequestId && detail.agentId === agentId &&
+        detail.issueId === issueId && detail.invocationSource === "automation" &&
+        detail.contextSnapshot?.source === "issue.status_change" &&
+        detail.contextSnapshot?.wakeReason === "issue_status_changed", "successor did not come from board task resume");
       return successor;
     }, 35_000);
     const runId = requireUuid(resumed.runId);
