@@ -376,7 +376,8 @@ def private_mail_files():
     return paths
 
 
-def workspace_args(mounts, view, mapping, binding, release, package_cert, browser_dir=None, *, private_mail=True):
+def workspace_args(mounts, view, mapping, binding, release, package_cert, browser_dir=None, *,
+                   private_mail=True, paperclip_deadline=None):
     from project_executor import sandbox_argv, socket_filter
     from project_isolation_preflight import protected_control, protected_parents
     domain, mail = binding['routing']
@@ -403,9 +404,12 @@ return require '/workspace/vendor/laravel/framework/src/Illuminate/Foundation/re
         hosts += ''.join(f'{ip} {name}\n' for name, ip in PACKAGE_HOSTS.items())
     data('/etc/hosts', hosts)
     data('/etc/nsswitch.conf', 'hosts: files\npasswd: files\ngroup: files\n')
-    for source, dest in ((Path(__file__), WORKER),
-                         (Path('/var/lib/devstack/ca/rootCA.pem'), '/run/programmer/ca.pem'),
-                         (Path(__file__).with_name('wsl_ca.py'), '/run/programmer/trust.py')):
+    sources = [(Path(__file__), WORKER),
+               (Path('/var/lib/devstack/ca/rootCA.pem'), '/run/programmer/ca.pem'),
+               (Path(__file__).with_name('wsl_ca.py'), '/run/programmer/trust.py')]
+    if paperclip_deadline is not None:
+        sources.append((Path(__file__).with_name('ai_project_tools.py'), '/run/programmer/homepage.py'))
+    for source, dest in sources:
         protected_parents(source)
         protected_control(source, directory=False)
         fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
@@ -439,17 +443,26 @@ return require '/workspace/vendor/laravel/framework/src/Illuminate/Foundation/re
         mount_command('/usr/bin/mount', '-n', '--bind', str(browser_dir), str(view_path))
         mount_command('/usr/bin/mount', '-n', '-o', 'remount,bind,ro,nosuid,nodev,noexec', str(view_path))
         mounts.fds.append(os.open(view_path, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW))
-        extra += ['--ro-bind-fd', str(mounts.fds[-1]), '/run/programmer/browser',
-                  '--ro-bind', str(Path(__file__).with_name('programmer_browser_client.cjs')),
-                  '/run/programmer/browser.cjs']
+        extra += ['--ro-bind-fd', str(mounts.fds[-1]), '/run/programmer/browser']
+        if paperclip_deadline is None:
+            extra += ['--ro-bind', str(Path(__file__).with_name('programmer_browser_client.cjs')),
+                      '/run/programmer/browser.cjs']
     if private_mail and mail:
         for path in private_mail_files():
             extra += ['--ro-bind', str(path), str(path)]
     extra += ['--setenv', 'DEVSTACK_PROJECT_DOMAIN', domain,
               '--setenv', 'SSL_CERT_FILE', '/etc/ssl/certs/ca-certificates.crt']
     mounts.fds.append(socket_filter(developer=True))
-    return sandbox_argv(view, None, None, mounts.fds[-1], {'profile': 'developer',
-                        'argv': ['/usr/bin/python3', '-I', '-S', WORKER, 'worker']}, extra_mounts=extra)
+    argv = ['/usr/bin/python3', '-I', '-S', WORKER, 'worker']
+    if paperclip_deadline is not None:
+        from paperclip_pc01 import BROWSER_MODE, WORKER as LEASE_WORKER
+
+        if release is not None or package_cert is not None or private_mail or browser_dir is None:
+            raise ValueError('Browser lease requires a browser-only workspace')
+        argv = ['/usr/bin/python3', '-I', '-S', '-c', LEASE_WORKER, BROWSER_MODE, 'ro',
+                str(Path(binding['path']).parent), str(paperclip_deadline)]
+    return sandbox_argv(view, None, None, mounts.fds[-1], {'profile': 'developer', 'argv': argv,
+                        'readonly_workspace': paperclip_deadline is not None}, extra_mounts=extra)
 
 
 def receive(stream, size):
