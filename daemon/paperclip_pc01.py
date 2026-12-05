@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Local, model-free Paperclip Process integration for the disposable PC-01 pilot."""
 import base64
-from contextlib import closing
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime
 import hashlib
 import hmac
@@ -31,6 +31,7 @@ UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
 TOKEN = re.compile(r'([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]{43}')
 CHECKOUTS = {'executor-accept-paperclip-a', 'executor-accept-paperclip-b'}
 WORKER_SECONDS = 25
+REGISTRY_WAIT_SECONDS = 2
 MAX_REQUEST = 8192
 MAX_API_BODY = 512 * 1024
 MAX_RUNS = 1024
@@ -478,15 +479,41 @@ class WorkerLease:
         self.watcher.join()
 
 
+@contextmanager
+def admission_locks(conn, api, binding):
+    import project_executor_sessions as sessions
+
+    deadline = time.monotonic() + REGISTRY_WAIT_SECONDS
+    while time.monotonic() < deadline:
+        with ExitStack() as locks:
+            locks.enter_context(sessions.update_read_lock())
+            try:
+                locks.enter_context(sessions.registry_lock(blocking=False))
+            except BlockingIOError:
+                pass
+            else:
+                if peer_gone(conn):
+                    raise Refused('Paperclip wrapper disconnected')
+                yield
+                return
+        # Reconciliation may briefly hold the registry lock. Drop the
+        # maintenance lock while waiting and refresh authority outside both.
+        remaining = max(0, deadline - time.monotonic())
+        if peer_gone(conn, min(remaining, 0.25)):
+            raise Refused('Paperclip wrapper disconnected')
+        if time.monotonic() >= deadline:
+            break
+        if api.active_context() != binding:
+            raise Refused('Paperclip task changed while waiting for admission')
+    raise Refused('Project registry remained busy')
+
+
 def reserve_probe(conn, api, binding, listener):
     import project_executor_sessions as sessions
 
     issue_id, paperclip_project = binding
     project = api.policy['projects'].get(paperclip_project)
-    # Keep initial Paperclip authority from waiting behind a host operation.
-    with sessions.update_read_lock(), sessions.registry_lock(blocking=False):
-        if peer_gone(conn):
-            raise Refused('Paperclip wrapper disconnected')
+    with admission_locks(conn, api, binding):
         claim_run(api.run)
         if project is None:
             return {'outcome': 'denied'}, None
