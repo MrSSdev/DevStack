@@ -1,0 +1,81 @@
+name: Codex Runner and pinned PC-01 admission
+
+on:
+  pull_request:
+    branches: [main-dot, codex/100-codex-assigned-tool-wire]
+    paths:
+      - '.github/workflows/paperclip-codex-pc01-admission.yml'
+      - 'tests/paperclip-codex-pc01/**'
+
+permissions:
+  contents: read
+
+jobs:
+  admission:
+    if: github.repository == 'MrSSdev/DevStack' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    env:
+      PAPERCLIP_SHA: 1ffe1fecb0d2dab06987d89069fe502842f75d9b
+      PC01_SHA: 81437901a0485bd0415718531f52ce6efad03f6a
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: paperclipai/paperclip
+          ref: ${{ env.PAPERCLIP_SHA }}
+          path: .pc100-paperclip
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.PC01_SHA }}
+          path: .pc100-pc01
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.22.3'
+      - name: Provision the pinned Codex and build the native Runner
+        working-directory: .pc100-paperclip
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/pc100-pc01-evidence"
+          exec > >(tee "$RUNNER_TEMP/pc100-pc01-evidence/build.log") 2>&1
+          test "$(git rev-parse HEAD)" = "$PAPERCLIP_SHA"
+          test "$(node --version)" = v24.22.3
+          test "$(corepack pnpm --version)" = 9.15.4
+          corepack pnpm --filter paperclip --filter @paperclipai/paperclip-runner... --filter @paperclipai/server... install --ignore-scripts --frozen-lockfile
+          node scripts/ensure-plugin-build-deps.mjs
+          rustup toolchain install 1.97.0 --profile minimal
+          rustc +1.97.0 --version
+          cargo +1.97.0 build --locked --manifest-path packages/paperclip-runner/runner/Cargo.toml -p paperclip-runner-core --bin paperclip-runnerd
+          sha256sum packages/paperclip-runner/runner/target/debug/paperclip-runnerd \
+            | tee "$RUNNER_TEMP/pc100-pc01-evidence/runner.sha256"
+      - name: Exercise the Runner handoff against unmodified PC-01 source in loopback only
+        run: |
+          set -euo pipefail
+          test "$(git -C .pc100-paperclip rev-parse HEAD)" = "$PAPERCLIP_SHA"
+          test "$(git -C .pc100-pc01 rev-parse HEAD)" = "$PC01_SHA"
+          git -C .pc100-paperclip diff --quiet HEAD --
+          git -C .pc100-pc01 diff --quiet HEAD --
+          read -r digest built_path < "$RUNNER_TEMP/pc100-pc01-evidence/runner.sha256"
+          test "$built_path" = packages/paperclip-runner/runner/target/debug/paperclip-runnerd
+          printf 'Topic %s\nPaperclip %s\nPC-01 %s\n' "$(git rev-parse HEAD)" "$PAPERCLIP_SHA" "$PC01_SHA" \
+            | tee "$RUNNER_TEMP/pc100-pc01-evidence/admission.log"
+          bash tests/paperclip-codex-wire/isolated-ci.sh timeout --kill-after=10s 75s \
+            node --import "$GITHUB_WORKSPACE/.pc100-paperclip/packages/paperclip-runner/node_modules/tsx/dist/loader.mjs" \
+            "$GITHUB_WORKSPACE/tests/paperclip-codex-pc01/prototype.mts" \
+            "$GITHUB_WORKSPACE/.pc100-paperclip" "$GITHUB_WORKSPACE/.pc100-pc01" "$digest" \
+            2>&1 | tee -a "$RUNNER_TEMP/pc100-pc01-evidence/admission.log"
+      - name: Retain fixture evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pc100-pc01-admission-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/pc100-pc01-evidence/
+          retention-days: 7
+          if-no-files-found: warn
