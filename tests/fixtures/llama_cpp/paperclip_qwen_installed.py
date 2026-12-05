@@ -305,10 +305,10 @@ class QwenCases:
             proc = Path('/proc') / tracee
             start_time = (proc / 'stat').read_text().rpartition(') ')[2].split()[19]
             with (Path(os.environ['PC01_EVIDENCE_DIR']) / 'released-write-trace.txt').open('x') as log:
-                # Only the exact fixture worker's atomic commit is delayed. The
-                # installed workload, authority checks and stop path stay intact.
+                # Delay the exact worker's commit long enough to see the
+                # staging file, while staying within the controller drain budget.
                 tracer = subprocess.Popen(['sudo', '/usr/bin/strace', '-e', 'trace=renameat,renameat2',
-                                           '-e', 'inject=renameat,renameat2:delay_enter=20s', '-p', tracee],
+                                           '-e', 'inject=renameat,renameat2:delay_enter=3s', '-p', tracee],
                                           stdout=log, stderr=log)
                 wait_for(lambda: bool(re.search(r'^TracerPid:\s+[1-9][0-9]*$', (proc / 'status').read_text(), re.M)),
                          deadline, 'the exact worker syscall tracer')
@@ -371,7 +371,6 @@ class QwenCases:
             self.tool('rw-edit', 'qwen-late-write', rw, 'project_write', initial, QWEN_EDIT.encode())
             self.a.write_bytes(initial)
             self.interrupt('stop', rw, initial)
-            self.interrupt_released_write(rw, initial)
             self.tool('rw-after-exact-stop', 'qwen-write', rw, 'project_write', initial, QWEN_EDIT.encode())
             self.a.write_bytes(initial)
             rw = self.interrupt('stale', rw, initial)
@@ -379,6 +378,7 @@ class QwenCases:
             self.a.write_bytes(initial)
             self.interrupt('revoke', rw, initial)
             self.denied('fresh-run-after-revoke')
+            self.interrupt_released_write(self.grant('developer'), initial)
             assert self.b.read_bytes() == sibling
         finally:
             self.fixture.release_finish.set()
