@@ -7,16 +7,26 @@ export const paperclipRoutes = {
 } as const
 
 export type PaperclipCap = { profile: AccessProfile; revision: string }
+type BrowserConsent = 'on' | 'off'
+type BrowserSelection = readonly [] | readonly ['browser']
+type PaperclipBrowser = {
+  consent: BrowserConsent | 'unknown'
+  effective: 'active' | 'inactive' | 'unknown'
+  set_consent: [] | [BrowserConsent]
+}
 export type PaperclipProject = {
   project_id: string
   name: string
   cap: PaperclipCap | null
   access: { state: 'confirmed'; profile: AccessProfile } | { state: 'unknown' | 'recovery_required' }
   set_cap_profiles: AccessProfile[]
+  browser?: unknown
 }
 export type RunTarget = Readonly<{ project_id: string; session_id: string; run_id: string }>
 export type PaperclipRun = RunTarget & { state: 'starting' | 'running' | 'stopping' | 'recovery_required'; can_stop: boolean }
-export type ProjectCapChange = Readonly<{ project_id: string; profile: AccessProfile; previous_revision: string }>
+export type ProjectCapChange = Readonly<{ project_id: string; previous_revision: string } & (
+  { profile: AccessProfile; services?: never } | { profile: 'developer'; services: BrowserSelection }
+)>
 export type PaperclipSnapshot = {
   integration: { state: 'blocked' | 'unknown' | 'verified' }
   projects: PaperclipProject[]
@@ -34,6 +44,13 @@ const profile = (value: unknown): value is AccessProfile =>
   value === 'none' || value === 'read-only' || value === 'developer'
 const cap = (value: unknown): value is PaperclipCap => record(value) && profile(value.profile) && nonempty(value.revision)
 const distinct = (values: readonly unknown[]) => new Set(values).size === values.length
+
+function browserState(value: unknown): value is PaperclipBrowser {
+  return record(value) && (value.consent === 'on' || value.consent === 'off' || value.consent === 'unknown') &&
+    (value.effective === 'active' || value.effective === 'inactive' || value.effective === 'unknown') &&
+    Array.isArray(value.set_consent) && (value.set_consent.length === 0 || (value.set_consent.length === 1 &&
+      (value.set_consent[0] === 'on' || value.set_consent[0] === 'off')))
+}
 
 function project(value: unknown): value is PaperclipProject {
   if (!record(value) || !localId(value.project_id) || !nonempty(value.name) ||
@@ -68,9 +85,28 @@ export function capChangeNeedsDrain(previous: AccessProfile, next: AccessProfile
   return next === 'none' || profileRank[next] < profileRank[previous]
 }
 
-export function confirmsCapChange(value: unknown, change: ProjectCapChange, previous: AccessProfile) {
-  return record(value) && value.state === 'confirmed' && value.project_id === change.project_id && cap(value.cap) &&
-    value.cap.profile === change.profile && (change.profile === previous || value.cap.revision !== change.previous_revision) &&
+export function browserConsentControl(project: PaperclipProject) {
+  const { cap, browser } = project
+  if (cap?.profile !== 'developer' || !localId(cap.revision) || !browserState(browser) || browser.consent === 'unknown') return
+  const [action] = browser.set_consent
+  if (!action || (action === browser.consent && project.access.state !== 'recovery_required')) return
+  return { action, consent: browser.consent, effective: browser.effective }
+}
+
+export function confirmsCapChange(value: unknown, change: ProjectCapChange, previous: AccessProfile,
+  previousConsent?: BrowserConsent) {
+  if (!record(value) || value.state !== 'confirmed' || value.project_id !== change.project_id || !cap(value.cap) ||
+      value.cap.profile !== change.profile) return false
+  if (change.services) {
+    const { services } = value.cap as PaperclipCap & { services?: unknown }
+    const requested = change.services.length ? 'on' : 'off'
+    return previousConsent !== undefined && localId(value.cap.revision) &&
+      (previousConsent === requested || value.cap.revision !== change.previous_revision) &&
+      Array.isArray(services) && services.length === change.services.length &&
+      (services.length === 0 || services[0] === 'browser') &&
+      (value.drain === 'confirmed' || (requested === 'on' && value.drain === 'not_required'))
+  }
+  return (change.profile === previous || value.cap.revision !== change.previous_revision) &&
     (value.drain === 'confirmed' || (!capChangeNeedsDrain(previous, change.profile) && value.drain === 'not_required'))
 }
 
