@@ -62,6 +62,14 @@ class CoreReleaseTests(unittest.TestCase):
             core.stage(self.source, self.target)
         self.assertEqual(self.release(), release)
 
+    def test_paperclip_template_in_baseline_safe_payload(self):
+        core.build(self.source)
+        core.stage(self.source, self.target)
+        filename = 'scripts/devstack-paperclip-instance.service'
+        self.assertEqual((self.target / filename).read_bytes(), (self.source / filename).read_bytes())
+        for path in self.target.rglob('*'):
+            self.assertRegex(path.relative_to(self.target).as_posix(), r'^[A-Za-z0-9_./-]+$')
+
     def test_modified_git_and_archive_have_no_clean_revision(self):
         (self.source / 'daemon/devstackd.py').write_text('Changed before build')
         for wanted in ('modified', 'unknown'):

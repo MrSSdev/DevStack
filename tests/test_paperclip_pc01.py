@@ -1,0 +1,798 @@
+import base64
+from contextlib import ExitStack, contextmanager, nullcontext
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import ANY, Mock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'daemon'))
+import paperclip_pc01 as pilot
+import paperclip_project_cap as caps
+import project_executor_sessions as sessions
+import project_pilot
+from test_project_executor_sessions import authorized
+
+
+COMPANY, AGENT, RUN, ISSUE, PROJECT, COMMENT, OTHER = (
+    f'40000000-0000-4000-8000-{n:012d}' for n in range(1, 8))
+LOCAL, SID, GENERATION = 'a' * 32, 'b' * 32, 'c' * 32
+POLICY = {'api_port': 3443, 'api_cert_sha256': '0' * 64, 'company_id': COMPANY,
+          'agent_id': AGENT, 'projects': {PROJECT: LOCAL}, 'late_write_issue_ids': [],
+          'config_stamp': (1, 2, 3, 4, 5)}
+
+
+def token(**overrides):
+    def segment(obj):
+        return base64.urlsafe_b64encode(json.dumps(obj).encode()).decode().rstrip('=')
+
+    claims = {'company_id': COMPANY, 'sub': AGENT, 'adapter_type': 'process',
+              'run_id': RUN, 'instance_id': 'test', 'iat': int(time.time()), 'exp': int(time.time()) + 300}
+    return '.'.join((segment({'alg': 'HS256', 'typ': 'JWT'}), segment({**claims, **overrides}), 'a' * 43))
+
+
+def request():
+    return {'company_id': COMPANY, 'agent_id': AGENT, 'run_id': RUN, 'token': token()}
+
+
+def api_rows():
+    return [
+        {'status': 'ok', 'commit': pilot.PAPERCLIP_SHA, 'deploymentMode': 'authenticated',
+         'deploymentExposure': 'private'},
+        {'id': AGENT, 'companyId': COMPANY, 'adapterType': 'process',
+         'adapterConfig': {'command': pilot.COMMAND, 'args': pilot.ARGS}},
+        {'id': RUN, 'companyId': COMPANY, 'agentId': AGENT, 'status': 'running', 'scopeKind': 'issue',
+         'runtimeMode': 'legacy', 'startedAt': datetime.now(timezone.utc).isoformat(), 'issueId': ISSUE,
+         'contextSnapshot': {'issueId': ISSUE, 'projectId': PROJECT}},
+        {'id': ISSUE, 'companyId': COMPANY, 'assigneeAgentId': AGENT, 'projectId': PROJECT, 'executionRunId': RUN},
+    ]
+
+
+def use_disposable_registry(test, work):
+    test.enterContext(patch.object(project_pilot, 'REGISTRY', work / 'projects.json'))
+    test.enterContext(patch.object(project_pilot, 'protected_parents'))
+    # Keep real opens and flock on the disposable lock. Substitute only
+    # ownership metadata so this fixture runs as an ordinary test user.
+    def lock_stat(fd):
+        info = os.fstat(fd)
+        return SimpleNamespace(st_uid=0, st_mode=info.st_mode, st_nlink=info.st_nlink)
+
+    registry_os = SimpleNamespace(open=os.open, close=os.close, fstat=lock_stat, O_CREAT=os.O_CREAT,
+                                  O_RDONLY=os.O_RDONLY, O_NOFOLLOW=os.O_NOFOLLOW, O_CLOEXEC=os.O_CLOEXEC)
+    test.enterContext(patch.object(project_pilot, 'os', registry_os))
+
+
+class PaperclipAuthority(unittest.TestCase):
+    def test_token_requires_fresh_signed_process_tuple_shape(self):
+        self.assertEqual(pilot.token_shape(request(), POLICY), (COMPANY, AGENT, RUN))
+        for bad_token in ('pcp_unscoped', token(run_id=OTHER), token(adapter_type='other'),
+                          token(iat=int(time.time()) - 121), token(key_scope={'kind': 'task_bridge'})):
+            with self.subTest(bad_token=bad_token[:13]), self.assertRaises(pilot.Refused):
+                pilot.token_shape({**request(), 'token': bad_token}, POLICY)
+
+    def test_context_requires_current_issue_ownership_and_consistent_project(self):
+        api = pilot.PaperclipAPI(POLICY, request())
+        with patch.object(api, 'call', side_effect=api_rows()) as read:
+            deadline = time.monotonic() + 2
+            self.assertEqual(api.active_context(deadline=deadline), (ISSUE, PROJECT))
+            self.assertEqual([call.args for call in read.call_args_list],
+                             [('health',), ('agents/me',), ('heartbeat-runs/' + RUN,),
+                              ('issues/' + ISSUE + '?view=core',)])
+            self.assertEqual([call.kwargs for call in read.call_args_list], [{'deadline': deadline}] * 4)
+        for index, changed in ((0, {'commit': '0' * 40}), (0, {'deploymentMode': 'local_trusted'}),
+                               (1, {'adapterConfig': {}}), (2, {'status': 'cancelled'}), (2, {'issueId': OTHER}),
+                               (3, {'executionRunId': OTHER}), (3, {'assigneeAgentId': OTHER}),
+                               (3, {'projectId': OTHER}), (3, {'checkoutRunId': OTHER})):
+            with self.subTest(changed=changed):
+                rows = api_rows()
+                rows[index].update(changed)
+                with patch.object(api, 'call', side_effect=rows), self.assertRaises(pilot.Refused):
+                    api.active_context()
+
+    def test_wrong_tls_peer_receives_no_http_request(self):
+        api = pilot.PaperclipAPI(POLICY, request())
+        conn = Mock()
+        conn.sock.getpeercert.return_value = b'unexpected certificate'
+        with patch.object(pilot.http.client, 'HTTPSConnection', return_value=conn), self.assertRaises(pilot.Refused):
+            api.call('agents/me')
+        conn.connect.assert_called_once()
+        conn.request.assert_not_called()
+
+    def test_buffered_tls_reads_consume_one_deadline(self):
+        conn, peer = socket.socketpair()
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.sslsocket_class = pilot.AdmissionSocket
+        clock = Mock(return_value=1.0)
+        with conn, peer, context.wrap_socket(conn, do_handshake_on_connect=False) as tls, tls.makefile('rb') as stream:
+            tls.deadline = 2.0
+            timeouts = []
+
+            def read_piece(buffer, _nbytes, _flags):
+                timeouts.append(tls.gettimeout())
+                buffer[:1] = b'x'
+                clock.return_value += 0.5
+                return 1
+
+            with patch.object(pilot.time, 'monotonic', clock), \
+                    patch.object(ssl.SSLSocket, 'recv_into', side_effect=read_piece), \
+                    self.assertRaisesRegex(pilot.Refused, 'admission deadline expired'):
+                stream.readline()
+            self.assertEqual(timeouts, [1.0, 0.5])
+
+    def test_report_checks_live_issue_then_posts_once_and_checks_receipt(self):
+        api = pilot.PaperclipAPI(POLICY, request())
+        body = f'DevStack synthetic PC-01 | denied | run {RUN}'
+        for binding, disconnected in (((OTHER, PROJECT), False), ((ISSUE, PROJECT), True)):
+            with patch.object(api, 'call', side_effect=api_rows()) as read, self.assertRaises(pilot.Refused):
+                api.report(binding, {'outcome': 'denied'}, lambda: disconnected)
+            self.assertEqual(read.call_count, 4)
+        response = {'id': COMMENT, 'issueId': ISSUE, 'authorAgentId': AGENT, 'createdByRunId': RUN, 'body': body}
+        with patch.object(api, 'call', side_effect=[*api_rows(), response]) as read:
+            self.assertEqual(api.report((ISSUE, PROJECT), {'outcome': 'denied'}, lambda: False), COMMENT)
+        self.assertEqual(read.call_args.args, ('issues/' + ISSUE + '/comments', {'body': body}))
+        with patch.object(api, 'call', side_effect=[*api_rows(), ConnectionError()]) as read, \
+                self.assertRaises(ConnectionError):
+            api.report((ISSUE, PROJECT), {'outcome': 'denied'}, lambda: False)
+        self.assertEqual(read.call_count, 5)
+
+
+class PaperclipDispatch(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(pilot, 'load_policy', return_value=POLICY))
+        self.enterContext(patch.object(caps, 'read', return_value={
+            'profile': 'developer', 'revision': 'd' * 32, 'draining': False,
+            'binding': caps.project_binding(LOCAL, POLICY)}))
+
+    def test_replay_claim_is_exclusive_across_reopen(self):
+        with tempfile.TemporaryDirectory() as work, patch.object(sessions, 'SESSION_STATE', Path(work) / 'sessions'), \
+                patch.object(sessions, 'private_directory'):
+            pilot.claim_run(RUN)
+            with self.assertRaisesRegex(pilot.Refused, 'already claimed'):
+                pilot.claim_run(RUN)
+            pilot.claim_run(OTHER)
+            self.assertEqual({path.name for path in (Path(work) / 'paperclip-pc01-runs').iterdir()}, {RUN, OTHER})
+
+    def test_no_grant_never_dispatches(self):
+        conn, wrapper = socket.socketpair()
+        api = SimpleNamespace(policy=POLICY, run=RUN)
+        with conn, wrapper, patch.object(pilot, 'claim_run') as claim, \
+                patch.object(sessions, 'update_read_lock', side_effect=nullcontext), \
+                patch.object(sessions, 'registry_lock', side_effect=lambda **_: nullcontext()), \
+                patch.object(sessions, 'Journal'), patch.object(sessions, 'read_permit', return_value=None), \
+                patch.object(sessions, 'dispatch') as dispatch:
+            self.assertEqual(pilot.run_probe(conn, api, (ISSUE, PROJECT)), {'outcome': 'denied'})
+        claim.assert_called_once_with(RUN, deadline=ANY)
+        dispatch.assert_not_called()
+
+    def test_transient_registry_contention_rechecks_run_before_claiming(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        use_disposable_registry(self, work)
+        update_lock = self.enterContext(patch.object(sessions, 'update_read_lock', side_effect=nullcontext))
+        conn, wrapper = socket.socketpair()
+        api = SimpleNamespace(policy=POLICY, run=RUN, active_context=Mock())
+        with conn, wrapper, ExitStack() as reconciliation, \
+                patch.object(pilot, 'claim_run') as claim, patch.object(sessions, 'Journal'), \
+                patch.object(sessions, 'read_permit', return_value=None):
+            reconciliation.enter_context(sessions.registry_lock())
+
+            def check_context(*, deadline):
+                claim.assert_not_called()
+                self.assertGreater(deadline, time.monotonic())
+                reconciliation.close()
+                return ISSUE, PROJECT
+
+            api.active_context.side_effect = check_context
+            self.assertEqual(pilot.run_probe(conn, api, (ISSUE, PROJECT)), {'outcome': 'denied'})
+        self.assertEqual(api.active_context.call_count, 1)
+        claim.assert_called_once_with(RUN, deadline=api.active_context.call_args.kwargs['deadline'])
+        self.assertEqual(update_lock.call_count, 2)
+
+    def test_registry_wait_refuses_changed_authority_before_claiming(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        use_disposable_registry(self, work)
+        conn, wrapper = socket.socketpair()
+        api = SimpleNamespace(policy=POLICY, run=RUN, active_context=Mock(return_value=(OTHER, PROJECT)))
+        with conn, wrapper, sessions.registry_lock(), \
+                patch.object(sessions, 'update_read_lock', side_effect=nullcontext), \
+                patch.object(pilot, 'claim_run') as claim, patch.object(sessions, 'dispatch') as dispatch:
+            with self.assertRaisesRegex(pilot.Refused, 'task changed'):
+                pilot.run_probe(conn, api, (ISSUE, PROJECT))
+        self.assertEqual(api.active_context.call_count, 1)
+        claim.assert_not_called()
+        dispatch.assert_not_called()
+
+    def test_reauthorization_started_near_expiry_uses_remaining_budget(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        use_disposable_registry(self, work)
+        conn, wrapper = socket.socketpair()
+        api = pilot.PaperclipAPI(POLICY, request())
+        clock = Mock(return_value=100.0)
+        tcp = Mock()
+
+        def wait_for_peer(_conn, _seconds=0):
+            clock.return_value = 101.99
+            return False
+
+        def connect(_address, *, timeout):
+            self.assertAlmostEqual(timeout, 0.01)
+            clock.return_value = 102.0
+            return nullcontext(tcp)
+
+        with conn, wrapper, sessions.registry_lock(), patch.object(pilot.time, 'monotonic', clock), \
+                patch.object(pilot, 'peer_gone', side_effect=wait_for_peer), \
+                patch.object(sessions, 'update_read_lock', side_effect=nullcontext), \
+                patch.object(pilot.socket, 'create_connection', side_effect=connect) as dial, \
+                patch.object(pilot, 'claim_run') as claim, patch.object(sessions, 'dispatch') as dispatch:
+            with self.assertRaisesRegex(pilot.Refused, 'admission deadline expired'):
+                pilot.run_probe(conn, api, (ISSUE, PROJECT))
+        self.assertEqual(dial.call_count, 1)
+        tcp.settimeout.assert_not_called()
+        claim.assert_not_called()
+        dispatch.assert_not_called()
+
+    def test_expiry_after_registry_lock_acquisition_prevents_claim(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        use_disposable_registry(self, work)
+        conn, wrapper = socket.socketpair()
+        clock = Mock(return_value=100.0)
+        api = SimpleNamespace(policy=POLICY, run=RUN, active_context=Mock())
+        registry_lock = sessions.registry_lock
+
+        @contextmanager
+        def slow_acquire(*, blocking):
+            with registry_lock(blocking=blocking):
+                clock.return_value = 102.0
+                yield
+
+        with conn, wrapper, patch.object(pilot.time, 'monotonic', clock), \
+                patch.object(sessions, 'update_read_lock', side_effect=nullcontext), \
+                patch.object(sessions, 'registry_lock', side_effect=slow_acquire), \
+                patch.object(pilot, 'claim_run') as claim, patch.object(sessions, 'dispatch') as dispatch:
+            with self.assertRaisesRegex(pilot.Refused, 'admission deadline expired'):
+                pilot.run_probe(conn, api, (ISSUE, PROJECT))
+        api.active_context.assert_not_called()
+        claim.assert_not_called()
+        dispatch.assert_not_called()
+
+    def test_replay_scan_crossing_deadline_leaves_no_claim_or_dispatch(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        use_disposable_registry(self, work)
+        self.enterContext(patch.object(sessions, 'SESSION_STATE', work / 'sessions'))
+        self.enterContext(patch.object(sessions, 'private_directory'))
+        pilot.claim_run(OTHER)
+        claim = pilot.ledger_path(RUN)
+        conn, wrapper = socket.socketpair()
+        clock = Mock(return_value=100.0)
+        api = SimpleNamespace(policy=POLICY, run=RUN)
+        grant = {'project_id': LOCAL, 'session_id': SID, 'generation': GENERATION, 'profile': 'read-only'}
+        permit = {'request': grant, 'binding': {'path': '/tmp/executor-accept-paperclip-a'}}
+        session = SimpleNamespace(request=lambda: grant, entry={'state': 'authorized'})
+        list_directory = Path.iterdir
+
+        def scan(directory):
+            yield from list_directory(directory)
+            if directory == claim.parent:
+                clock.return_value = 100.0 + pilot.REGISTRY_WAIT_SECONDS
+
+        with conn, wrapper, patch.object(pilot.time, 'monotonic', clock), \
+                patch.object(Path, 'iterdir', scan), patch.object(sessions, 'update_read_lock', side_effect=nullcontext), \
+                patch.object(sessions, 'Journal'), patch.object(sessions, 'read_permit', return_value=permit), \
+                patch.object(sessions, 'lookup', return_value=session), \
+                patch.object(sessions, 'dispatch', return_value={'state': 'failed'}) as dispatch:
+            with self.assertRaisesRegex(pilot.Refused, 'admission deadline expired'):
+                pilot.run_probe(conn, api, (ISSUE, PROJECT))
+        self.assertTrue(pilot.ledger_path(OTHER).is_file())
+        self.assertFalse(claim.exists())
+        dispatch.assert_not_called()
+
+    def test_registry_wait_expires_or_stops_on_peer_loss_without_claiming(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        use_disposable_registry(self, work)
+        for disconnect, message in ((False, 'admission deadline expired'), (True, 'wrapper disconnected')):
+            with self.subTest(disconnect=disconnect):
+                conn, wrapper = socket.socketpair()
+                api = SimpleNamespace(policy=POLICY, run=RUN, active_context=Mock())
+                with conn, wrapper, sessions.registry_lock(), patch.object(pilot, 'REGISTRY_WAIT_SECONDS', 0.05), \
+                        patch.object(sessions, 'update_read_lock', side_effect=nullcontext), \
+                        patch.object(pilot, 'claim_run') as claim, patch.object(sessions, 'dispatch') as dispatch:
+                    if disconnect:
+                        wrapper.close()
+                    with self.assertRaisesRegex(pilot.Refused, message):
+                        pilot.run_probe(conn, api, (ISSUE, PROJECT))
+                api.active_context.assert_not_called()
+                claim.assert_not_called()
+                dispatch.assert_not_called()
+
+    def test_disconnect_after_dispatch_settles_only_open_invocation(self):
+        conn, wrapper = socket.socketpair()
+        api = SimpleNamespace(policy=POLICY, run=RUN)
+        grant = {'project_id': LOCAL, 'session_id': SID, 'generation': GENERATION, 'profile': 'developer'}
+        binding = caps.project_binding(LOCAL, POLICY)
+        permit = {'request': grant, 'binding': {'path': '/home/test/projects/executor-accept-paperclip-a', 'services': []},
+                  'paperclip_binding': binding}
+        with conn, wrapper, tempfile.NamedTemporaryFile() as output:
+            session = Mock(output=Path(output.name), entry={'state': 'authorized', 'paperclip_binding': binding})
+            session.request.return_value = grant
+            session.observe.return_value = ('active', '1' * 32)
+            dispatch = Mock(return_value={'state': 'starting'})
+
+            def start_and_drop(*args, **kwargs):
+                wrapper.close()
+                return dispatch(*args, **kwargs)
+
+            def marker(_session):
+                return dispatch.call_args.kwargs['paperclip']
+
+            with patch.object(pilot, 'claim_run'), \
+                    patch.object(sessions, 'update_read_lock', side_effect=nullcontext), \
+                    patch.object(sessions, 'registry_lock', side_effect=lambda **_: nullcontext()), \
+                    patch.object(sessions, 'Journal'), patch.object(sessions, 'read_permit', return_value=permit), \
+                    patch.object(sessions, 'lookup', return_value=session), \
+                    patch.object(sessions, 'private_file', side_effect=lambda *_args: os.dup(output.fileno())), \
+                    patch.object(sessions, 'dispatch', side_effect=start_and_drop), \
+                    patch.object(sessions, 'paperclip_run', side_effect=marker), \
+                    patch.object(sessions, 'stop_paperclip_run',
+                                 return_value={'settlement': 'confirmed', 'outcome': 'stopped'}) as settle:
+                result = pilot.run_probe(conn, api, (ISSUE, PROJECT))
+            self.assertEqual(result, {'outcome': 'stopped', 'session_id': SID, 'generation': GENERATION,
+                                      'profile': 'developer', 'mode': 'probe'})
+            self.assertEqual(settle.call_args.args[:2], (SID, RUN))
+            self.assertEqual(settle.call_args.kwargs['expected_marker'], dispatch.call_args.kwargs['paperclip'])
+            with self.assertRaises(OSError):
+                os.fstat(settle.call_args.args[2])
+
+    def test_exact_stop_rejects_successor_and_replaced_output(self):
+        with tempfile.NamedTemporaryFile() as old, tempfile.NamedTemporaryFile() as current:
+            session = SimpleNamespace(entry={'state': 'running'}, output=Path(current.name))
+            with patch.object(sessions, 'paperclip_run', return_value={'run_id': OTHER}), \
+                    patch.object(sessions, 'return_to_grant', return_value={'state': 'authorized'}) as keep:
+                with self.assertRaisesRegex(sessions.SessionError, 'no longer active'):
+                    sessions.settle_paperclip(None, session, RUN, old.fileno())
+                with self.assertRaisesRegex(sessions.SessionError, 'changed'):
+                    sessions.settle_paperclip(None, session, OTHER, old.fileno())
+                keep.assert_not_called()
+                sessions.settle_paperclip(None, session, OTHER, current.fileno())
+                keep.assert_called_once_with(None, session, paperclip={'run_id': OTHER}, outcome='stopped', proof=None)
+
+    def test_exact_stop_can_read_a_previous_run_receipt_without_touching_successor(self):
+        session = SimpleNamespace(session_id=SID, entry={'state': 'running'})
+        receipt = {'session_id': SID, 'run_id': RUN, 'settlement': 'confirmed', 'outcome': 'stopped'}
+        with patch.object(sessions, 'paperclip_run', return_value={'run_id': OTHER}), \
+                patch.object(pilot, 'read_settlement', return_value=receipt) as read, \
+                patch.object(sessions, 'return_to_grant') as stop:
+            self.assertEqual(sessions.settle_paperclip(None, session, RUN), receipt)
+        read.assert_called_once_with(RUN, SID)
+        stop.assert_not_called()
+
+    def test_open_invocation_does_not_record_stop_when_cleanup_is_unconfirmed(self):
+        session = SimpleNamespace(entry={'state': 'running'})
+        unknown = {'state': 'recovery_required'}
+        with patch.object(sessions, 'paperclip_run', return_value={'run_id': RUN}), \
+                patch.object(sessions, 'return_to_grant', return_value=unknown), \
+                patch.object(pilot, 'record_settlement') as record:
+            self.assertEqual(sessions.settle_paperclip(None, session, RUN), unknown)
+        record.assert_not_called()
+
+    def test_probe_result_allows_only_expected_mount_denial_and_fixed_changes(self):
+        base = {'schema': 'devstack-pc01-probe-v1', 'marker': 'devstack-pc01:project-a'}
+        for profile, fields, expected in (
+                ('read-only', {'create': 'denied', 'errno': 'EROFS'}, 'write denied (EROFS)'),
+                ('read-only', {'create': 'denied', 'errno': 'EACCES'}, None),
+                ('developer', {'create': 'verified', 'edit': 'verified', 'delete': 'verified'},
+                 'create, edit and delete verified'),
+                ('developer', {'create': 'verified', 'edit': 'verified', 'delete': 'verified', 'secret': 'x'}, None)):
+            with self.subTest(profile=profile, fields=fields), tempfile.TemporaryFile() as output:
+                output.write(b'ready 23 34\n' + json.dumps({**base, 'write': fields}).encode() + b'\ncomplete 99\n')
+                output.flush()
+                self.assertEqual(pilot.operation(output.fileno(), (23, 34), profile, 'probe', 100), expected)
+                self.assertIsNone(pilot.operation(output.fileno(), (23, 34), profile, 'probe', 99))
+
+    def test_common_admission_excludes_pilot_and_existing_checkout_writers_in_either_order(self):
+        root = {'source': [[8, 72, 0, 0, 0]]}
+        for incoming, active, incoming_pilot in (('developer', sessions.CHECKOUT_RW, True),
+                                                ('developer', 'developer', True),
+                                                ('developer', 'developer', False),
+                                                (sessions.CHECKOUT_RW, 'developer', False)):
+            with self.subTest(incoming=incoming, active=active, pilot_first=not incoming_pilot):
+                # Two IDs alias the same pinned checkout in this synthetic journal.
+                entry = {'state': 'running', 'binding': root,
+                         'request': {'project_id': LOCAL, 'profile': active}}
+                state = 'reserved' if incoming == sessions.CHECKOUT_RW else 'authorized'
+                session = Mock(session_id=SID, entry={'state': state})
+                session.request.return_value = {'project_id': 'd' * 32, 'profile': incoming}
+                journal = SimpleNamespace(records={GENERATION: entry}, base=Path('/unused'))
+                pilot_marker = {'run_id': RUN}
+                with patch.object(sessions, 'paperclip_run', return_value=None if incoming_pilot else pilot_marker), \
+                        patch.object(sessions, 'stop', return_value={'state': 'failed'}) as stop:
+                    if state == 'reserved':
+                        self.assertEqual(sessions.enqueue(journal, session, [], root), {'state': 'failed'})
+                        stop.assert_called_once_with(journal, session, 'start-failed')
+                    else:
+                        with self.assertRaisesRegex(sessions.SessionError, 'occupies the pilot checkout'):
+                            sessions.enqueue(journal, session, [], root, paperclip=pilot_marker if incoming_pilot else None)
+                        stop.assert_not_called()
+                session.enqueue.assert_not_called()
+
+
+class PaperclipSettlementRecovery(unittest.TestCase):
+    def setUp(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.base = work / 'sessions'
+        self.registry_lock = work / 'project-operations.lock'
+        self.enterContext(patch.object(sessions, 'SESSION_STATE', self.base))
+        self.enterContext(patch.object(sessions, 'PERMITS', work / 'permits'))
+        use_disposable_registry(self, work)
+        self.enterContext(patch.object(sessions, 'private_directory'))
+        self.enterContext(patch.object(sessions, 'private_file', side_effect=lambda path, _:
+                                      os.open(path, os.O_RDONLY | os.O_NOFOLLOW)))
+        self.enterContext(patch.object(sessions, 'read_control_json', side_effect=lambda path:
+                                      json.loads(path.read_bytes())))
+        self.enterContext(patch.object(sessions.DurableSession, 'observe', return_value=('absent', None)))
+        self.enterContext(patch.object(sessions.DurableSession, 'identity', return_value=[802, 803]))
+        self.enterContext(patch.object(sessions, 'verified_binding'))
+        self.drain = self.enterContext(patch.object(sessions, 'wait_for_cleanup'))
+        journal = sessions.Journal(self.base)
+        entry = authorized(SID, LOCAL, pilot.AGENT, GENERATION)
+        entry.update(state='starting', invocation='e' * 32)
+        sessions.publish_permit(entry)
+        entry = journal.save(SID, {**entry, 'state': 'running'})
+        session = sessions.DurableSession(self.base, SID, entry)
+        session.record.mkdir(mode=0o700)
+        (session.record / 'identity-s.json').touch(mode=0o600)
+        self.marker = session.record / 'paperclip-pc01.json'
+        self.output = session.output
+        self.stage_run(RUN)
+
+    def stage_run(self, run_id):
+        self.marker.write_bytes(sessions.encoded({'run_id': run_id, 'mode': 'probe', 'deadline': 1}))
+        self.marker.chmod(0o600)
+        self.output.write_bytes(b'fixed synthetic output\n')
+        self.output.chmod(0o600)
+        pilot.claim_run(run_id)
+
+    def reopen(self):
+        journal = sessions.Journal(self.base)
+        return journal, sessions.lookup(journal, SID)
+
+    def stop_from_cli(self, run_id=RUN):
+        return sessions.main(['stop-paperclip', SID, run_id])
+
+    def stage_successor(self):
+        journal, session = self.reopen()
+        successor = {**session.entry, 'state': 'starting', 'invocation': 'f' * 32}
+        sessions.publish_permit(successor)
+        journal.save(SID, {**successor, 'state': 'running'})
+        self.stage_run(OTHER)
+        self.drain.reset_mock()
+
+    def fail_registry_lock(self):
+        self.registry_lock.unlink(missing_ok=True)
+        self.registry_lock.mkdir()
+
+    def assert_successor_untouched(self):
+        current = sessions.read_permit(sessions.permit_path(LOCAL, pilot.AGENT))
+        self.assertEqual(current['invocation'], 'f' * 32)
+        self.assertEqual(json.loads(self.marker.read_bytes())['run_id'], OTHER)
+        self.assertTrue(self.output.exists())
+        self.drain.assert_not_called()
+
+    def test_intent_write_failure_leaves_exact_marker_and_unconfirmed_receipt(self):
+        with patch.object(pilot, 'prepare_settlement', side_effect=OSError('ledger unavailable')):
+            with self.assertRaisesRegex(OSError, 'ledger unavailable'):
+                self.stop_from_cli()
+        self.drain.assert_called_once()
+        self.assertTrue(self.output.exists())
+        self.assertTrue(self.marker.exists())
+        self.assertIsNone(pilot.read_settlement(RUN, SID))
+        self.assertEqual(self.stop_from_cli()['settlement'], 'confirmed')
+        self.assertFalse(self.marker.exists())
+
+    def test_interrupted_grant_checkpoint_recovers_original_outcome_without_output(self):
+        journal, session = self.reopen()
+        with patch.object(journal, 'save', side_effect=OSError('journal unavailable')):
+            with self.assertRaisesRegex(OSError, 'journal unavailable'):
+                sessions.settle_paperclip(journal, session, RUN, outcome='timed-out')
+        self.assertEqual(pilot.settlement_entry(RUN, SID)['settlement'], 'prepared')
+        self.assertIsNone(pilot.read_settlement(RUN, SID))
+        self.assertTrue(self.marker.exists())
+        self.assertFalse(self.output.exists())
+        receipt = self.stop_from_cli()
+        self.assertEqual((receipt['state'], receipt['outcome'], receipt['settlement']),
+                         ('authorized', 'timed-out', 'confirmed'))
+        self.assertFalse(self.marker.exists())
+
+    def test_publication_failure_after_authorization_recovers_then_leaves_successor_alone(self):
+        with patch.object(pilot, 'record_settlement', side_effect=OSError('receipt unavailable')):
+            with self.assertRaisesRegex(OSError, 'receipt unavailable'):
+                self.stop_from_cli()
+        journal, session = self.reopen()
+        self.assertEqual(session.entry['state'], 'authorized')
+        self.assertTrue(self.marker.exists())
+        self.assertIsNone(pilot.read_settlement(RUN, SID))
+        with self.assertRaisesRegex(sessions.SessionError, 'no longer available'):
+            sessions.dispatch(journal, SID, LOCAL, GENERATION, pilot.AGENT, 'read-only',
+                              paperclip={'cap_revision': '1' * 32})
+        receipt = sessions.refresh(journal, session)
+        self.assertEqual(receipt['settlement'], 'confirmed')
+        self.assertFalse(self.marker.exists())
+
+        self.stage_successor()
+        self.assertEqual(self.stop_from_cli(), receipt)
+        self.assertEqual(self.reopen()[1].entry['invocation'], 'f' * 32)
+        self.assertTrue(self.output.exists())
+        self.drain.assert_not_called()
+
+    def test_stale_cli_stop_during_lock_failure_returns_history_without_withdrawal(self):
+        receipt = self.stop_from_cli()
+        self.stage_successor()
+        self.fail_registry_lock()
+        self.assertEqual(self.stop_from_cli(), receipt)
+        with self.assertRaises(IsADirectoryError):
+            self.stop_from_cli(COMMENT)
+        self.assert_successor_untouched()
+
+    def test_unreadable_journal_cannot_authorize_exact_stop_even_with_current_marker(self):
+        receipt = self.stop_from_cli()
+        self.stage_successor()
+        (self.base / 'journal.json').write_bytes(b'invalid journal checkpoint')
+        self.assertEqual(self.stop_from_cli(), receipt)
+        with self.assertRaisesRegex(sessions.SessionError, 'journal requires administrator recovery'):
+            self.stop_from_cli(OTHER)
+        self.assert_successor_untouched()
+
+    def test_stale_broker_finalizer_with_failed_lock_returns_history_without_withdrawal(self):
+        old_marker = json.loads(self.marker.read_bytes())
+        output_fd = os.open(self.output, os.O_RDONLY)
+        try:
+            self.stop_from_cli()
+            self.stage_successor()
+            self.fail_registry_lock()
+            broker_fd = os.dup(output_fd)
+            conn, wrapper = socket.socketpair()
+            with conn, wrapper:
+                wrapper.close()
+                reservation = ({'session_id': SID, 'outcome': 'stopped'}, (old_marker, broker_fd))
+                with patch.object(pilot, 'reserve_probe', return_value=reservation):
+                    self.assertEqual(pilot.run_probe(conn, SimpleNamespace(run=RUN), (ISSUE, PROJECT))['outcome'],
+                                     'stopped')
+            with self.assertRaises(OSError):
+                os.fstat(broker_fd)
+            self.assert_successor_untouched()
+        finally:
+            os.close(output_fd)
+
+    def test_receipt_rename_without_directory_sync_keeps_marker_until_successful_retry(self):
+        ledger = pilot.ledger_path(RUN)
+        sync = sessions.sync_directory
+
+        def fail_confirmed_directory(path):
+            if path == ledger.parent and json.loads(ledger.read_bytes())['settlement'] == 'confirmed':
+                raise OSError('receipt directory sync failed')
+            sync(path)
+
+        with patch.object(sessions, 'sync_directory', side_effect=fail_confirmed_directory):
+            for _ in range(2):
+                with self.assertRaisesRegex(OSError, 'receipt directory sync failed'):
+                    self.stop_from_cli()
+                self.assertTrue(self.marker.exists())
+        self.assertEqual(self.stop_from_cli()['settlement'], 'confirmed')
+        self.assertFalse(self.marker.exists())
+
+    def test_revoked_worker_receipt_recovers_after_terminal_checkpoint(self):
+        journal, session = self.reopen()
+        with patch.object(pilot, 'record_settlement', side_effect=OSError('receipt unavailable')):
+            with self.assertRaisesRegex(OSError, 'receipt unavailable'):
+                sessions.stop(journal, session, 'revoked')
+        self.assertIsNone(sessions.read_permit(sessions.permit_path(LOCAL, pilot.AGENT)))
+        self.assertTrue(self.marker.exists())
+        self.assertIsNone(pilot.read_settlement(RUN, SID))
+        receipt = self.stop_from_cli()
+        self.assertEqual((receipt['state'], receipt['outcome'], receipt['settlement']),
+                         ('finished', 'revoked', 'confirmed'))
+        self.assertFalse(self.marker.exists())
+
+    def test_interrupted_revocation_recovers_requested_reason_before_terminal_intent(self):
+        journal, session = self.reopen()
+        with patch.object(sessions, 'drain_known', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                sessions.stop(journal, session, 'revoked')
+        pending = self.reopen()[1].entry
+        self.assertEqual((pending['state'], pending['stop_reason']), ('stopping', 'revoked'))
+        self.assertIsNone(pilot.settlement_entry(RUN, SID))
+        self.assertIsNone(sessions.read_permit(sessions.permit_path(LOCAL, pilot.AGENT)))
+
+        with patch.object(sessions, 'wait_for_cleanup', side_effect=sessions.CleanupPending('cleanup-unconfirmed')):
+            self.assertEqual(self.stop_from_cli()['state'], 'recovery_required')
+        self.assertEqual(self.reopen()[1].entry['stop_reason'], 'revoked')
+        receipt = self.stop_from_cli()
+        self.assertEqual((receipt['state'], receipt['outcome'], receipt['settlement']),
+                         ('finished', 'revoked', 'confirmed'))
+        self.assertNotIn('stop_reason', self.reopen()[1].entry)
+
+    def test_exact_retry_preserves_revocation_already_fenced_in_boot_store(self):
+        _, session = self.reopen()
+        permit = sessions.permit_path(LOCAL, pilot.AGENT)
+        self.assertIsNotNone(sessions.withdraw(permit, session.entry))
+        self.assertEqual(self.reopen()[1].entry['state'], 'running')
+        receipt = self.stop_from_cli()
+        self.assertEqual((receipt['state'], receipt['outcome'], receipt['settlement']),
+                         ('finished', 'revoked', 'confirmed'))
+
+    def test_controller_restart_recovers_revoke_after_withdrawal_before_stopping_checkpoint(self):
+        journal, session = self.reopen()
+        withdraw = sessions.withdraw
+        receipt_paths = []
+
+        def interrupt_after_rename(*args, **kwargs):
+            receipt_paths.append(withdraw(*args, **kwargs))
+            raise KeyboardInterrupt
+
+        # Run the real stop/withdraw path through the rename, then interrupt
+        # before stop can write the stopping journal record or drain.
+        with sessions.registry_lock(), patch.object(sessions, 'withdraw', side_effect=interrupt_after_rename):
+            with self.assertRaises(KeyboardInterrupt):
+                sessions.stop(journal, session, 'revoked')
+        self.assertEqual(self.reopen()[1].entry['state'], 'running')
+        self.assertIsNone(pilot.settlement_entry(RUN, SID))
+        self.assertIsNone(sessions.read_permit(sessions.permit_path(LOCAL, pilot.AGENT)))
+        receipt_path, = receipt_paths
+        self.assertTrue(receipt_path.is_file())
+        self.drain.assert_not_called()
+
+        # Reopen the on-disk journal through the daemon's restart path.
+        # Only OS worker observation and resource inventory are simulated.
+        journal_type = sessions.Journal
+        with sessions.registry_lock(), \
+                patch.object(sessions, 'Journal', side_effect=lambda: journal_type(self.base)), \
+                patch.object(sessions, 'resource_units', return_value=set()):
+            sessions.reconcile(restart=True)
+        self.drain.assert_called_once()
+        self.assertFalse(receipt_path.exists())
+        terminal = self.reopen()[1].entry
+        self.assertEqual((terminal['state'], terminal['reason']), ('finished', 'revoked'))
+        self.assertEqual(self.stop_from_cli()['outcome'], 'revoked')
+        self.assertFalse(self.marker.exists())
+
+    def test_pending_success_cannot_publish_after_grant_restoration_fails(self):
+        journal, session = self.reopen()
+        with patch.object(journal, 'save', side_effect=OSError('journal unavailable')):
+            with self.assertRaisesRegex(OSError, 'journal unavailable'):
+                sessions.settle_paperclip(journal, session, RUN, outcome='passed', proof='write denied (EROFS)')
+        self.assertEqual(pilot.settlement_entry(RUN, SID)['outcome'], 'passed')
+        journal, session = self.reopen()
+        with patch.object(sessions, 'verified_binding', side_effect=sessions.SessionError('binding lost')):
+            receipt = sessions.settle_paperclip(journal, session, RUN)
+        self.assertEqual((receipt['state'], receipt['outcome'], receipt['settlement']), ('failed', 'stopped', 'confirmed'))
+        self.assertNotIn('operation', receipt)
+
+    def test_replay_bookkeeping_keeps_one_reusable_scratch_slot(self):
+        path = pilot.ledger_path(RUN)
+        scratch = path.with_name('.settlement.tmp')
+        scratch.write_bytes(b'interrupted earlier write')
+        with patch.object(pilot, 'MAX_RUNS', 2):
+            pilot.claim_run(OTHER)
+            with self.assertRaisesRegex(pilot.Refused, 'ledger is full'):
+                pilot.claim_run(COMMENT)
+        self.stop_from_cli()
+        self.assertEqual({p.name for p in path.parent.iterdir()}, {RUN, OTHER})
+
+
+class PaperclipWorkerLease(unittest.TestCase):
+    @staticmethod
+    def deadline(seconds):
+        return time.clock_gettime_ns(time.CLOCK_BOOTTIME) + int(seconds * 1_000_000_000)
+
+    def test_worker_waiting_for_authority_expires_without_controller_progress(self):
+        sender, worker = socket.socketpair()
+        with sender, worker:
+            result = subprocess.run([sys.executable, '-I', '-S', '-c', pilot.WORKER, 'late-write',
+                                     'rw', '/home/synthetic/projects', str(self.deadline(0.5))],
+                                    stdin=worker, capture_output=True, timeout=4)
+        self.assertIn(result.returncode, (-signal.SIGALRM, 124))
+        self.assertEqual(result.stdout, b'')
+
+    def test_worker_rechecks_elapsed_boot_time_after_lease_release(self):
+        deadline = 5_000_000_000
+        clock = ('import time\n'
+                 f'readings = iter((0, {deadline}))\n'
+                 'time.clock_gettime_ns = lambda _: next(readings)\n')
+        sender, worker = socket.socketpair()
+        with sender, worker:
+            sender.sendall(b'+')
+            result = subprocess.run([sys.executable, '-I', '-S', '-c', clock + pilot.WORKER, 'late-write',
+                                     'rw', '/home/synthetic/projects', str(deadline)],
+                                    stdin=worker, capture_output=True, timeout=4)
+        self.assertEqual(result.returncode, 124)
+        self.assertEqual(result.stdout, b'')
+
+    def test_wrapper_disconnect_fences_an_open_lease_without_registry_progress(self):
+        conn, wrapper = socket.socketpair()
+        broker, worker = socket.socketpair()
+        with conn, wrapper, broker, worker, pilot.WorkerLease(conn, broker, self.deadline(4)) as lease:
+            wrapper.close()
+            worker.settimeout(2)
+            self.assertEqual(worker.recv(1), b'')
+            self.assertEqual(lease.reason, 'stopped')
+
+    def test_timeout_independently_fences_an_open_lease(self):
+        conn, wrapper = socket.socketpair()
+        broker, worker = socket.socketpair()
+        with conn, wrapper, broker, worker, pilot.WorkerLease(conn, broker, self.deadline(0.15)) as lease:
+            worker.settimeout(2)
+            self.assertEqual(worker.recv(1), b'')
+            self.assertEqual(lease.reason, 'timed-out')
+
+    def test_changed_paperclip_context_never_releases_the_waiting_worker(self):
+        conn, wrapper = socket.socketpair()
+        api = Mock(run=RUN)
+        api.active_context.return_value = (OTHER, PROJECT)
+        marker = {'run_id': RUN, 'deadline': self.deadline(4)}
+        worker = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        with tempfile.TemporaryDirectory(dir='/tmp') as work, tempfile.TemporaryFile() as output, conn, wrapper, worker:
+            def reserve(_, __, ___, listener):
+                endpoint = work + '/lease'
+                listener.bind(endpoint)
+                listener.listen(1)
+                worker.connect(endpoint)
+                return {'session_id': SID, 'outcome': 'stopped'}, (marker, os.dup(output.fileno()))
+
+            with patch.object(pilot, 'reserve_probe', side_effect=reserve), patch.object(pilot, 'peer_uid', return_value=0), \
+                    patch.object(sessions, 'stop_paperclip_run',
+                                 return_value={'settlement': 'confirmed', 'outcome': 'stopped'}) as settle:
+                with self.assertRaisesRegex(pilot.Refused, 'task changed before worker release'):
+                    pilot.run_probe(conn, api, (ISSUE, PROJECT))
+            self.assertEqual(worker.recv(1), b'')
+            self.assertEqual(settle.call_args.kwargs, {'expected_marker': marker, 'outcome': 'stopped', 'proof': None})
+
+
+class PaperclipWrapper(unittest.TestCase):
+    def test_wrapper_entry_refuses_missing_run_environment(self):
+        result = subprocess.run([sys.executable, '-I', '-S', str(ROOT / 'daemon/paperclip_pc01.py')],
+                                env={}, capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, 'DevStack synthetic PC-01: refused or unconfirmed\n')
+
+    def test_wrapper_and_broker_exchange_one_sanitized_receipt_over_unix_socket(self):
+        with tempfile.TemporaryDirectory(dir='/tmp') as work, socket.socket(socket.AF_UNIX) as listener:
+            endpoint = work + '/pilot.sock'
+            listener.bind(endpoint)
+            listener.listen(1)
+            api = Mock(run=RUN)
+            api.active_context.return_value = (ISSUE, PROJECT)
+            api.report.return_value = COMMENT
+            errors = []
+
+            def serve_one():
+                try:
+                    conn, _ = listener.accept()
+                    with conn:
+                        pilot.serve(conn, 1000)
+                except Exception as exc:
+                    errors.append(exc)
+
+            environ = {'PAPERCLIP_COMPANY_ID': COMPANY, 'PAPERCLIP_AGENT_ID': AGENT,
+                       'PAPERCLIP_RUN_ID': RUN, 'PAPERCLIP_API_KEY': token()}
+            with patch.object(pilot, 'SOCKET', endpoint), \
+                    patch.object(pilot, 'peer_uid', side_effect=lambda __: 1000 if threading.current_thread() is server else 0), \
+                    patch.object(pilot, 'load_policy', return_value=POLICY), \
+                    patch.object(pilot, 'PaperclipAPI', return_value=api), \
+                    patch.object(pilot, 'run_probe', return_value={'outcome': 'denied'}):
+                server = threading.Thread(target=serve_one, daemon=True)
+                server.start()
+                self.assertEqual(pilot.wrapper(environ), 1)
+                server.join(5)
+            self.assertFalse(server.is_alive())
+            self.assertEqual(errors, [])
+            api.report.assert_called_once()

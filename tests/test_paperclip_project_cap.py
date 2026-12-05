@@ -1,0 +1,293 @@
+import json
+from contextlib import nullcontext, redirect_stderr
+from io import StringIO
+import os
+from pathlib import Path
+import socket
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, call, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
+import paperclip_pc01 as pilot
+import paperclip_project_cap as caps
+import project_executor_sessions as sessions
+import project_isolation_preflight as preflight
+
+
+PROJECT, SIBLING, UNKNOWN, SESSION, GENERATION = (char * 32 for char in 'abcde')
+REMOTE = '10000000-0000-4000-8000-000000000001'
+ISSUE = '10000000-0000-4000-8000-000000000002'
+RUN = '10000000-0000-4000-8000-000000000003'
+SECOND_AGENT = 'paperclip-other-fixture'
+POLICY = {'projects': {REMOTE: PROJECT, RUN: SIBLING}, 'api_port': 3443,
+          'api_cert_sha256': 'f' * 64, 'company_id': REMOTE, 'agent_id': ISSUE, 'config_stamp': (1, 2, 3, 4, 5)}
+BINDING = caps.project_binding(PROJECT, POLICY)
+LOAD_POLICY = pilot.load_policy
+REQUEST = {'schema': 1, 'project_id': PROJECT, 'session_id': SESSION,
+           'generation': GENERATION, 'agent_id': pilot.AGENT, 'profile': 'developer'}
+
+
+class ProjectCap(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'sessions'
+        self.enterContext(patch.object(sessions, 'SESSION_STATE', self.base))
+        self.enterContext(patch.object(sessions, 'private_directory', side_effect=Path.lstat))
+        self.enterContext(patch.object(sessions, 'private_file', side_effect=self.open_file))
+        self.enterContext(patch.object(pilot, 'load_policy', return_value=POLICY))
+        self.enterContext(patch.object(caps, 'registered', return_value=(
+            {'isolated': True, 'slug': 'executor-accept-paperclip-a'}, PROJECT, None)))
+
+    @staticmethod
+    def open_file(path, _maximum):
+        return os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+
+    def configure(self, profile='developer', project=PROJECT):
+        expected = caps.read(project)['revision']
+        return caps.set_cap(project, expected, profile)['cap']['revision']
+
+    def test_default_deny_and_unmapped_project(self):
+        initial = caps.read(PROJECT)
+        self.assertEqual((initial['profile'], initial['binding'], initial['draining']), ('none', BINDING, False))
+        self.assertFalse(caps.allows(initial, 'read-only', binding=BINDING))
+        with self.assertRaisesRegex(ValueError, 'outside the managed'):
+            self.configure(project=UNKNOWN)
+        self.assertIsNone(caps.read(UNKNOWN)['binding'])
+
+    def test_repeat_none_revalidates_drain_without_changing_cap_revision(self):
+        with patch.object(caps, 'drain'):
+            revision = self.configure('none')
+        with patch.object(caps, 'drain') as drain:
+            result = caps.set_cap(PROJECT, revision, 'none')
+        drain.assert_called_once_with(PROJECT, 'none', BINDING)
+        self.assertEqual(result['cap']['revision'], revision)
+        self.assertEqual(result['drain'], 'confirmed')
+        with patch.object(caps, 'drain', side_effect=OSError('unconfirmed cleanup')), self.assertRaises(OSError):
+            caps.set_cap(PROJECT, revision, 'none')
+        self.assertEqual(caps.read(PROJECT)['profile'], 'none')
+
+    def test_stale_revision_and_sibling_remain_independent(self):
+        first = self.configure()
+        sibling = self.configure('read-only', SIBLING)
+        with patch.object(caps, 'drain') as drain:
+            lowered = self.configure('read-only')
+            drain.assert_called_once_with(PROJECT, 'read-only', BINDING)
+        with self.assertRaises(caps.StaleRevision):
+            caps.set_cap(PROJECT, first, 'none')
+        self.assertFalse(caps.allows(caps.read(PROJECT), 'developer', binding=BINDING))
+        self.assertTrue(caps.allows(caps.read(PROJECT), 'read-only', revision=lowered, binding=BINDING))
+        self.assertTrue(caps.allows(caps.read(SIBLING), 'read-only', revision=sibling,
+                                    binding=caps.project_binding(SIBLING, POLICY)))
+
+    def test_interruption_after_fence_retries_exact_change(self):
+        revision = self.configure()
+
+        def interrupted(project, profile, binding):
+            self.assertEqual((project, profile), (PROJECT, 'read-only'))
+            self.assertFalse(caps.allows(caps.read(project), 'read-only', revision=revision, binding=binding))
+            self.assertFalse(caps.allows_running(project, 'developer', binding))
+            raise OSError('artificial interruption before drain')
+
+        with patch.object(caps, 'drain', side_effect=interrupted), self.assertRaises(OSError):
+            caps.set_cap(PROJECT, revision, 'read-only')
+        self.assertTrue(caps.read(PROJECT)['draining'])
+        with self.assertRaises(caps.StaleRevision):
+            caps.set_cap(PROJECT, revision, 'developer')
+        with patch.object(caps, 'drain') as drain:
+            receipt = caps.set_cap(PROJECT, revision, 'read-only')
+        drain.assert_called_once_with(PROJECT, 'read-only', BINDING)
+        self.assertEqual(receipt['drain'], 'confirmed')
+        self.assertFalse(caps.read(PROJECT)['draining'])
+
+    def test_incomplete_intent_stays_fenced_for_manual_recovery(self):
+        revision = self.configure()
+        encode = sessions.encoded
+
+        def interrupted(data):
+            if isinstance(data, dict) and 'before' in data:
+                raise OSError('intent payload was not written')
+            return encode(data)
+
+        with patch.object(sessions, 'encoded', side_effect=interrupted), patch.object(caps, 'drain') as drain, \
+                self.assertRaises(OSError):
+            caps.set_cap(PROJECT, revision, 'none')
+        drain.assert_not_called()
+        self.assertEqual(caps.state_path(PROJECT, '.pending').read_bytes(), b'')
+        with self.assertRaises(json.JSONDecodeError):
+            caps.read(PROJECT)
+        with self.assertRaises(json.JSONDecodeError):
+            caps.set_cap(PROJECT, revision, 'none')
+
+    def test_cap_write_failure_keeps_fence_even_after_drain(self):
+        revision = self.configure()
+        with patch.object(sessions, 'replace_private', side_effect=OSError), patch.object(caps, 'drain') as drain, \
+                self.assertRaises(OSError):
+            caps.set_cap(PROJECT, revision, 'none')
+        drain.assert_called_once_with(PROJECT, 'none', BINDING)
+        self.assertTrue(caps.read(PROJECT)['draining'])
+        self.assertFalse(caps.allows_running(PROJECT, 'developer', BINDING))
+        with patch.object(caps, 'drain'):
+            self.assertEqual(caps.set_cap(PROJECT, revision, 'none')['cap']['profile'], 'none')
+
+    def test_commit_before_final_sync_failure_is_confirmed_and_recoverable(self):
+        initial = caps.read(PROJECT)['revision']
+        sync = sessions.sync_directory
+        pending = caps.state_path(PROJECT, '.pending')
+        committed = caps.state_path(PROJECT, '.json')
+        saved_intent = []
+
+        def interrupted(directory):
+            if directory == pending.parent and committed.exists():
+                if pending.exists():
+                    saved_intent.append(pending.read_bytes())
+                else:
+                    raise OSError('final fence removal was not synced')
+            return sync(directory)
+
+        with patch.object(sessions, 'sync_directory', side_effect=interrupted):
+            receipt = caps.set_cap(PROJECT, initial, 'developer')
+        self.assertEqual(receipt['state'], 'confirmed')
+        self.assertTrue(caps.allows(caps.read(PROJECT), 'developer', binding=BINDING))
+        pending.write_bytes(saved_intent[0])  # Simulate an old fence visible after crash recovery.
+        self.assertFalse(caps.allows(caps.read(PROJECT), 'developer', binding=BINDING))
+        self.assertEqual(caps.set_cap(PROJECT, initial, 'developer'), receipt)
+
+    def test_replacement_denies_old_cap_and_grant_after_reapproval(self):
+        policy_file = self.base.parent / 'policy.json'
+        payload = {key: value for key, value in POLICY.items() if key != 'config_stamp'}
+        payload['late_write_issue_ids'] = []
+        policy_file.write_bytes(sessions.encoded(payload))
+        with patch.object(pilot, 'CONFIG', policy_file), patch.object(pilot, 'load_policy', side_effect=LOAD_POLICY), \
+                patch.object(preflight, 'protected_parents'):
+            previous = self.configure()
+            old_binding = caps.read(PROJECT)['binding']
+            new_policy = policy_file.with_suffix('.replacement')
+            new_policy.write_bytes(policy_file.read_bytes())
+            new_policy.replace(policy_file)
+            view = caps.read(PROJECT)
+            self.assertEqual(view['profile'], 'none')
+            self.assertNotEqual(view['revision'], previous)
+            self.assertNotEqual(view['binding'], old_binding)
+            with self.assertRaises(caps.StaleRevision):
+                caps.set_cap(PROJECT, previous, 'developer')
+            with patch.object(caps, 'drain'):
+                revision = self.configure()
+            current = SimpleNamespace(request=lambda: REQUEST,
+                                      entry={'state': 'authorized', 'paperclip_binding': old_binding})
+            invocation = {'cap_revision': revision, 'paperclip_binding': view['binding']}
+            with patch.object(sessions, 'lookup', return_value=current), patch.object(sessions, 'permitted', return_value=True), \
+                    patch.object(sessions, 'paperclip_run', return_value=None):
+                with self.assertRaisesRegex(sessions.SessionError, 'cap does not permit'):
+                    sessions.dispatch(None, SESSION, PROJECT, GENERATION, pilot.AGENT, 'developer', paperclip=invocation)
+            journal = SimpleNamespace(generation=lambda _: {'request': REQUEST, 'paperclip_binding': old_binding})
+            with self.assertRaisesRegex(sessions.SessionError, 'different Paperclip grant binding'):
+                sessions.start(journal, PROJECT, GENERATION, pilot.AGENT, profile='developer')
+
+    def test_interrupted_reduction_can_be_narrowed_after_mapping_disappears(self):
+        revision = self.configure()
+        with patch.object(caps, 'drain', side_effect=OSError), self.assertRaises(OSError):
+            caps.set_cap(PROJECT, revision, 'read-only')
+        with patch.object(pilot, 'load_policy', side_effect=FileNotFoundError):
+            view = caps.read(PROJECT)
+            self.assertEqual((view['profile'], view['draining']), ('none', True))
+            with self.assertRaises(caps.StaleRevision):
+                caps.set_cap(PROJECT, revision, 'none')
+            with patch.object(caps, 'drain') as drain:
+                resolved = caps.set_cap(PROJECT, view['revision'], 'none')
+            drain.assert_called_once_with(PROJECT, 'none', None)
+            self.assertEqual((resolved['cap']['profile'], resolved['drain']), ('none', 'confirmed'))
+
+    def test_generic_launcher_refuses_reserved_identity_before_lookup(self):
+        with patch.object(sessions, 'lookup') as lookup:
+            with self.assertRaisesRegex(sessions.SessionError, 'authenticated Paperclip dispatch'):
+                sessions.dispatch(None, SESSION, PROJECT, GENERATION, pilot.AGENT, 'developer')
+        lookup.assert_not_called()
+
+    def test_revoke_drains_all_managed_identities_and_no_other_grants(self):
+        revision = self.configure()
+        permitted = {agent: {'request': {**REQUEST, 'agent_id': agent}}
+                     for agent in (pilot.AGENT, SECOND_AGENT)}
+        journal = SimpleNamespace(records={
+            'primary': {**permitted[pilot.AGENT], 'state': 'running'},
+            'secondary': {**permitted[SECOND_AGENT], 'state': 'starting'},
+            'ordinary': {'request': {**REQUEST, 'agent_id': 'ordinary'}, 'state': 'running'},
+            'sibling': {'request': {**REQUEST, 'project_id': SIBLING}, 'state': 'running'},
+        })
+
+        def revoke(_journal, project, agent):
+            self.assertEqual(project, PROJECT)
+            self.assertTrue(caps.read(project)['draining'])
+            del permitted[agent]
+
+        with patch.object(pilot, 'MANAGED_GRANT_AGENTS', {pilot.AGENT, SECOND_AGENT}), \
+                patch.object(sessions, 'Journal', return_value=journal), \
+                patch.object(sessions, 'permit_lock', side_effect=nullcontext), \
+                patch.object(sessions, 'permit_path', side_effect=lambda project, agent: (project, agent)), \
+                patch.object(sessions, 'read_permit', side_effect=lambda key: permitted.get(key[1])), \
+                patch.object(sessions, 'require_tracked_resources') as tracked, \
+                patch.object(sessions, 'revoke_agent', side_effect=revoke) as drain:
+            self.assertEqual(caps.set_cap(PROJECT, revision, 'none')['drain'], 'confirmed')
+        self.assertEqual(drain.call_args_list, [call(journal, PROJECT, SECOND_AGENT), call(journal, PROJECT, pilot.AGENT)])
+        tracked.assert_called_once_with(journal, project_id=PROJECT)
+
+    def test_release_fences_old_revision_even_after_cap_restored(self):
+        revision = self.configure()
+        with patch.object(caps, 'drain'):
+            self.configure('read-only')
+        live_revision = self.configure()
+        current = SimpleNamespace(request=lambda: REQUEST, entry={
+            'state': 'starting', 'invocation': 'f' * 32, 'paperclip_binding': BINDING})
+        marker = {'mode': 'probe', 'run_id': RUN, 'deadline': 1, 'cap_revision': revision, 'paperclip_binding': BINDING}
+        api = SimpleNamespace(policy=POLICY, run=RUN)
+        broker, worker = socket.socketpair()
+        wrapper = Mock()
+        with broker, worker, patch.object(pilot, 'admission_locks', side_effect=lambda *_: nullcontext()), \
+                patch.object(pilot, 'peer_gone', return_value=False), patch.object(pilot, 'seconds_left', return_value=1), \
+                patch.object(sessions, 'Journal'), patch.object(sessions, 'lookup', return_value=current), \
+                patch.object(sessions, 'paperclip_run', return_value=marker), \
+                patch.object(sessions, 'permitted', return_value=True):
+            diagnostic = StringIO()
+            with redirect_stderr(diagnostic), self.assertRaisesRegex(pilot.Refused, 'cap revision changed'):
+                pilot.release_probe(wrapper, api, (ISSUE, REMOTE), broker, REQUEST, marker)
+            self.assertEqual(diagnostic.getvalue(),
+                             f'DevStack PC-01 release refused: cap-revision-changed run {RUN} session {SESSION}\n')
+            worker.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                worker.recv(1)
+            marker['cap_revision'] = live_revision
+            pilot.release_probe(wrapper, api, (ISSUE, REMOTE), broker, REQUEST, marker)
+            self.assertEqual(worker.recv(1), b'+')
+
+    def test_common_dispatch_refuses_a_missing_or_stale_cap_before_unit_lookup(self):
+        revision = self.configure()
+        current = SimpleNamespace(request=lambda: REQUEST, entry={'state': 'authorized', 'paperclip_binding': BINDING},
+                                  observe=Mock(return_value=('active', 'f' * 32)))
+        arguments = (None, SESSION, PROJECT, GENERATION, pilot.AGENT, 'developer')
+        with patch.object(sessions, 'lookup', return_value=current), \
+                patch.object(sessions, 'permitted', return_value=True), \
+                patch.object(sessions, 'paperclip_run', return_value=None):
+            with self.assertRaises(ValueError):
+                sessions.dispatch(*arguments, paperclip={'cap_revision': None})
+            with self.assertRaisesRegex(sessions.SessionError, 'cap does not permit'):
+                sessions.dispatch(*arguments, paperclip={'cap_revision': caps.INITIAL_REVISION, 'paperclip_binding': BINDING})
+            current.observe.assert_not_called()
+            with self.assertRaisesRegex(sessions.SessionError, 'Previous executor unit'):
+                sessions.dispatch(*arguments, paperclip={'cap_revision': revision, 'paperclip_binding': BINDING})
+            current.observe.assert_called_once()
+
+    def test_periodic_reconciliation_stops_over_cap_marked_worker_after_interruption(self):
+        revision = self.configure()
+        with patch.object(caps, 'drain', side_effect=OSError), self.assertRaises(OSError):
+            caps.set_cap(PROJECT, revision, 'read-only')
+        session = SimpleNamespace(request=lambda: REQUEST, entry={'state': 'running', 'paperclip_binding': BINDING})
+        invocation = {'mode': 'probe', 'run_id': RUN, 'deadline': 1, 'cap_revision': revision, 'paperclip_binding': BINDING}
+        with patch.object(sessions, 'paperclip_run', return_value=invocation), \
+                patch.object(sessions, 'permitted', return_value=True), patch.object(sessions, 'stop') as stop:
+            self.assertEqual(sessions.refresh(None, session), stop.return_value)
+        stop.assert_called_once_with(None, session, 'revoked')
+
+
+if __name__ == '__main__':
+    unittest.main()
