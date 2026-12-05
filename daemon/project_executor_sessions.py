@@ -26,7 +26,8 @@ MODULES = (
     'project_pilot.py', 'project_isolation_preflight.py', 'project_runtime_identity.py',
     'project_idmap.py', 'project_mounts.py', 'project_access.py', 'project_data_views.py',
     'project_runtime.py', 'project_http.py', 'project_lifecycle.py', 'devstackd.py',
-    'managed_services.py', 'ai_project_tools.py', 'paperclip_pc01.py',
+    'managed_services.py', 'ai_project_tools.py', 'paperclip_pc01.py', 'paperclip_qwen.py',
+    'local_ai.py', 'llama_cpp_protocol.py', 'llama_cpp_transport.py',
 )
 
 
@@ -165,10 +166,10 @@ def validate_record(session_id, record):
             or (state not in TERMINAL | {'recovery_required'} and reason is not None)):
         raise SessionError('Invalid session state')
     if 'stop_reason' in record:
-        from paperclip_pc01 import AGENT as PAPERCLIP_AGENT
+        from paperclip_pc01 import GRANT_AGENTS
 
         requested = record['stop_reason']
-        if (request['agent_id'] != PAPERCLIP_AGENT or request['profile'] not in AGENT_PROFILES
+        if (request['agent_id'] not in GRANT_AGENTS or request['profile'] not in AGENT_PROFILES
                 or state not in ('stopping', 'recovery_required')
                 or not isinstance(requested, str) or requested not in REASONS):
             raise SessionError('Invalid pending Paperclip stop reason')
@@ -1034,12 +1035,12 @@ def read_paperclip_marker(record):
         fd = private_file(marker, 1024)
     except FileNotFoundError:
         return None
-    from paperclip_pc01 import uuid
+    from paperclip_pc01 import MODE_AGENTS, uuid
 
     with os.fdopen(fd, 'rb') as stream:
         invocation = json.load(stream)
     if (not isinstance(invocation, dict) or set(invocation) != {'run_id', 'mode', 'deadline'}
-            or invocation['mode'] not in ('probe', 'late-write')
+            or not isinstance(invocation['mode'], str) or invocation['mode'] not in MODE_AGENTS
             or type(invocation['deadline']) is not int or invocation['deadline'] <= 0):
         raise SessionError('Invalid Paperclip invocation')
     uuid(invocation['run_id'])
@@ -1049,10 +1050,10 @@ def read_paperclip_marker(record):
 def paperclip_run(session):
     invocation = read_paperclip_marker(session.record)
     if invocation is not None:
-        from paperclip_pc01 import AGENT as PAPERCLIP_AGENT
+        from paperclip_pc01 import MODE_AGENTS
 
         request = session.request()
-        if request['agent_id'] != PAPERCLIP_AGENT or request['profile'] not in AGENT_PROFILES:
+        if request['agent_id'] != MODE_AGENTS[invocation['mode']] or request['profile'] not in AGENT_PROFILES:
             raise SessionError('Invalid Paperclip invocation')
     return invocation
 
@@ -1150,9 +1151,9 @@ def stop(journal, session, reason='stopped'):
             if pilot is not None:
                 publish_paperclip_settlement(session, pilot)
         return result(entry)
-    from paperclip_pc01 import AGENT as PAPERCLIP_AGENT
+    from paperclip_pc01 import GRANT_AGENTS
 
-    paperclip = agent and session.request()['agent_id'] == PAPERCLIP_AGENT
+    paperclip = agent and session.request()['agent_id'] in GRANT_AGENTS
     stopping = {**entry, 'state': 'stopping', 'reason': None}
     if paperclip:
         # The worker may be interrupted again before physical drain can
@@ -1581,12 +1582,18 @@ def enqueue(journal, session, identity, binding, *, listener=None, paperclip=Non
 
 def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listener=None,
              read_tools=False, paperclip=None):
+    from paperclip_pc01 import MODE_AGENTS, QWEN_AGENT
+
     session = lookup(journal, sid)
     request = session.request()
     if (profile not in AGENT_PROFILES or
             (profile, project_id, generation, agent_id) !=
             tuple(request[k] for k in ('profile', 'project_id', 'generation', 'agent_id'))):
         raise SessionError('No matching agent grant')
+    workload = paperclip['mode'] if paperclip is not None else None
+    if ((paperclip is not None and MODE_AGENTS.get(workload) != agent_id)
+            or (agent_id == QWEN_AGENT and workload != 'qwen')):
+        raise SessionError('No matching Paperclip workload for this grant')
     if session.entry['state'] != 'authorized' or not permitted(session) or paperclip_run(session) is not None:
         raise SessionError('Agent grant is no longer available')
     if session.observe()[0] != 'absent':

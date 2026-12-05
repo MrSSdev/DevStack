@@ -20,8 +20,11 @@ import time
 
 ACCOUNT = 'devstack-paperclip'
 AGENT = 'paperclip-pc01'
+QWEN_AGENT = 'paperclip-qwen-pilot'
+GRANT_AGENTS = {AGENT, QWEN_AGENT}
 SOCKET = '/run/devstack-paperclip.sock'
 CONFIG = Path('/etc/devstack/paperclip-pc01.json')
+QWEN_CONFIG = CONFIG.with_name('paperclip-qwen-pilot.json')
 PROBE = CONFIG.with_name('paperclip-pc01-probe.py')
 PROBE_SHA256 = 'd0ca1438abcaa1249ce5d94ce05a83d82b6e603510737e84b00a10753315ee97'
 PAPERCLIP_SHA = '1ffe1fecb0d2dab06987d89069fe502842f75d9b'
@@ -38,6 +41,10 @@ MAX_RUNS = 1024
 LEDGER_SCRATCH = '.settlement.tmp'
 OUTCOMES = {'passed', 'denied', 'stopped', 'revoked', 'timed-out', 'probe-failed'}
 OPERATIONS = {'late write verified', 'write denied (EROFS)', 'create, edit and delete verified'}
+QWEN_PATH = 'qwen-fixture-note.txt'
+QWEN_EDIT = 'The synthetic Qwen edit was applied.\n'
+QWEN_OPERATIONS = {'project_read', 'project_write'}
+MODE_AGENTS = {'probe': AGENT, 'late-write': AGENT, 'qwen': QWEN_AGENT}
 
 
 class Refused(ValueError):
@@ -87,14 +94,19 @@ def protected_bytes(path, maximum):
         return stream.read(maximum + 1)
 
 
-def load_policy():
-    policy = json_object(protected_bytes(CONFIG, 4096))
-    if (set(policy) != {'api_port', 'api_cert_sha256', 'company_id', 'agent_id', 'projects', 'late_write_issue_ids'}
+def load_policy(path=None, *, qwen=False):
+    policy = json_object(protected_bytes(path if path is not None else CONFIG, 4096))
+    fields = {'api_port', 'api_cert_sha256', 'company_id', 'agent_id', 'projects'}
+    fields.add('fixture_port' if qwen else 'late_write_issue_ids')
+    late = policy.get('late_write_issue_ids', [])
+    if (set(policy) != fields
             or type(policy['api_port']) is not int or not 1024 <= policy['api_port'] <= 65535
             or not isinstance(policy['api_cert_sha256'], str)
             or not re.fullmatch(r'[0-9a-f]{64}', policy['api_cert_sha256'])
             or not isinstance(policy['projects'], dict) or not 1 <= len(policy['projects']) <= 2
-            or not isinstance(policy['late_write_issue_ids'], list) or len(policy['late_write_issue_ids']) > 16):
+            or not isinstance(late, list) or len(late) > 16
+            or qwen and (type(policy['fixture_port']) is not int or not 1024 <= policy['fixture_port'] <= 65535
+                         or policy['fixture_port'] == policy['api_port'])):
         raise Refused('Invalid Paperclip pilot configuration')
     from project_executor import identifier
 
@@ -103,9 +115,23 @@ def load_policy():
         identifier(local)
     if len(set(policy['projects'].values())) != len(policy['projects']):
         raise Refused('Ambiguous mapped checkout')
-    for value in [policy['company_id'], policy['agent_id'], *policy['late_write_issue_ids']]:
+    for value in [policy['company_id'], policy['agent_id'], *late]:
         uuid(value)
     return policy
+
+
+def request_policy(request):
+    identity = (request.get('company_id'), request.get('agent_id'))
+    try:
+        process = load_policy()
+        if identity == (process['company_id'], process['agent_id']):
+            return process
+    except FileNotFoundError:
+        pass
+    qwen = load_policy(QWEN_CONFIG, qwen=True)
+    if identity == (qwen['company_id'], qwen['agent_id']):
+        return qwen
+    raise Refused('No registered Paperclip workload')
 
 
 def token_shape(request, policy):
@@ -182,8 +208,9 @@ class PaperclipAPI:
             raise Refused('Expected the pinned private Paperclip instance')
         agent = self.call('agents/me', deadline=deadline)
         command = agent.get('adapterConfig')
+        args = [*ARGS, 'qwen'] if 'fixture_port' in self.policy else ARGS
         if ((agent.get('id'), agent.get('companyId'), agent.get('adapterType')) != (self.agent, self.company, 'process')
-                or not isinstance(command, dict) or command.get('command') != COMMAND or command.get('args') != ARGS):
+                or not isinstance(command, dict) or command.get('command') != COMMAND or command.get('args') != args):
             raise Refused('Unexpected Process configuration')
         run = self.call('heartbeat-runs/' + self.run, deadline=deadline)
         if (tuple(run.get(k) for k in ('id', 'agentId', 'companyId', 'status', 'scopeKind', 'runtimeMode'))
@@ -211,12 +238,14 @@ class PaperclipAPI:
         if self.active_context() != binding:
             raise Refused('Paperclip task changed before reporting')
         issue_id, _ = binding
-        text = f"DevStack synthetic PC-01 | {receipt['outcome']} | run {self.run}"
+        qwen = 'fixture_port' in self.policy
+        label = 'Qwen' if qwen else 'PC-01'
+        text = f"DevStack synthetic {label} | {receipt['outcome']} | run {self.run}"
         if 'session_id' in receipt:
             text += (f" | session {receipt['session_id']} | generation {receipt['generation']}"
                      f" | {receipt['profile']} | {receipt['mode']}")
         if receipt['outcome'] == 'passed':
-            text += ' | A marker verified | ' + receipt['operation']
+            text += (' | ' if qwen else ' | A marker verified | ') + receipt['operation']
         if disconnected():
             raise Refused('Paperclip wrapper disconnected')
         # Paperclip only honors clientRequestId for board-authored comments.
@@ -232,14 +261,15 @@ WORKER = r"""
 import os, runpy, signal, sys, threading, time
 from pathlib import Path
 
-mode, access, projects, deadline = sys.argv[1:]
+mode, access, projects, deadline, *fixture = sys.argv[1:]
 deadline = int(deadline)
 left = deadline - time.clock_gettime_ns(time.CLOCK_BOOTTIME)
 if left <= 0:
     sys.exit(124)
 signal.signal(signal.SIGALRM, signal.SIG_DFL)
 signal.setitimer(signal.ITIMER_REAL, left / 1_000_000_000)
-if os.read(0, 1) != b'+':
+command = os.read(0, 1)
+if command not in ((b'R', b'W') if mode == 'qwen' else (b'+',)):
     sys.exit(125)
 if time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= deadline:
     sys.exit(124)
@@ -260,8 +290,21 @@ assert flags & required == required and bool(flags & os.ST_RDONLY) == (access ==
 for outside in (projects, '/var/lib/devstack', '/opt/devstack', '/run/devstack-paperclip.sock'):
     assert not os.path.lexists(outside)
 print('ready', os.getuid(), os.getgid(), flush=True)
-sys.argv = ['/run/devstack-proof.py'] + (['late-write'] if mode == 'late-write' else [])
-runpy.run_path(sys.argv[0], run_name='__main__')
+if mode == 'qwen':
+    import json
+    path, content = fixture
+    tool = 'project_read' if command == b'R' else 'project_write'
+    args = {'path': path} if command == b'R' else {'path': path, 'content': content}
+    tools = runpy.run_path('/run/devstack-proof.py')
+    tools['validate'](tool, args, 'read-only' if access == 'ro' else 'developer')
+    try:
+        tools['file_action'](tool, args, deadline=deadline)
+    except TimeoutError:
+        sys.exit(124)
+    print(json.dumps({'operation': tool}), flush=True)
+else:
+    sys.argv = ['/run/devstack-proof.py'] + (['late-write'] if mode == 'late-write' else [])
+    runpy.run_path(sys.argv[0], run_name='__main__')
 completed = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
 if completed >= deadline:
     sys.exit(124)
@@ -274,14 +317,15 @@ def require_worker_window(invocation):
         raise Refused('Paperclip worker deadline elapsed')
 
 
-def connect_worker_lease(record):
+def connect_worker_lease(record, *, watch_exit=False):
     # The session record is root-private. Hand the sandbox only the read
     # side of an exact launch lease as stdin, with no token or control API.
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         peer.connect(str(record / 'paperclip-lease.sock'))
         if peer_uid(peer) != 0:
             raise Refused('Unexpected Paperclip lease owner')
-        peer.shutdown(socket.SHUT_WR)
+        if not watch_exit:
+            peer.shutdown(socket.SHUT_WR)
         os.dup2(peer.fileno(), 0)
 
 
@@ -291,18 +335,29 @@ def worker_argv(pinned, binding, readonly, invocation):
 
     require_worker_window(invocation)
     path = Path(binding['path'])
-    if (path.name not in CHECKOUTS or invocation['mode'] == 'late-write' and readonly
-            or binding.get('services', []) != [] or binding['request']['agent_id'] != AGENT):
+    mode = invocation['mode']
+    if (path.name not in CHECKOUTS or mode == 'late-write' and readonly
+            or binding.get('services', []) != [] or binding['request']['agent_id'] != MODE_AGENTS[mode]):
         raise Refused('Invalid synthetic checkout or service selection')
-    probe = protected_bytes(PROBE, 16384)
-    if hashlib.sha256(probe).hexdigest() != PROBE_SHA256:
-        raise Refused('Unexpected synthetic probe bytes')
-    source = file_data(probe.decode('ascii'), pinned)
+    fixture = []
+    if mode == 'qwen':
+        from project_isolation_preflight import protected_control, protected_parents
+
+        tools = Path(__file__).with_name('ai_project_tools.py')
+        protected_parents(tools)
+        protected_control(tools, directory=False)
+        source = file_data(tools.read_text(), pinned)
+        fixture = [QWEN_PATH, QWEN_EDIT]
+    else:
+        probe = protected_bytes(PROBE, 16384)
+        if hashlib.sha256(probe).hexdigest() != PROBE_SHA256:
+            raise Refused('Unexpected synthetic probe bytes')
+        source = file_data(probe.decode('ascii'), pinned)
     pinned.fds.append(socket_filter())
     return sandbox_argv(pinned.fds[0], None, source, pinned.fds[-1], {
         'profile': 'read' if readonly else 'write-cli',
-        'argv': [COMMAND, '-I', '-S', '-c', WORKER, invocation['mode'],
-                 'ro' if readonly else 'rw', str(path.parent), str(invocation['deadline'])],
+        'argv': [COMMAND, '-I', '-S', '-c', WORKER, mode,
+                 'ro' if readonly else 'rw', str(path.parent), str(invocation['deadline']), *fixture],
     })
 
 
@@ -319,6 +374,12 @@ def operation(output_fd, identity, profile, mode, deadline):
             return None
         result = json_object(lines[1])
     except (OSError, ValueError, RecursionError):
+        return None
+    if mode == 'qwen':
+        if result == {'operation': 'project_read'}:
+            return 'project_read'
+        if profile == 'developer' and result == {'operation': 'project_write'}:
+            return 'project_write'
         return None
     base = {'schema': 'devstack-pc01-probe-v1', 'marker': 'devstack-pc01:project-a'}
     if mode == 'late-write':
@@ -354,7 +415,7 @@ def ledger_path(run_id):
     return SESSION_STATE.with_name('paperclip-pc01-runs') / uuid(run_id)
 
 
-def claim_run(run_id, *, deadline=None):
+def claim_run(run_id, *, deadline=None, denied=False):
     from project_executor_sessions import private_directory, sync_directory
 
     path = ledger_path(run_id)
@@ -368,7 +429,15 @@ def claim_run(run_id, *, deadline=None):
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     except FileExistsError:
         raise Refused('Paperclip run was already claimed') from None
-    os.close(fd)
+    if denied:
+        # The exclusive entry fences all future deliveries even if writing
+        # the decision fails. A denial is reportable only after the syncs.
+        with os.fdopen(fd, 'wb') as saved:
+            saved.write(json.dumps({'schema': 1, 'run_id': run_id, 'outcome': 'denied'}).encode('ascii'))
+            saved.flush()
+            os.fsync(saved.fileno())
+    else:
+        os.close(fd)
     sync_directory(path.parent)
     sync_directory(path.parent.parent)
 
@@ -390,18 +459,22 @@ def settlement_entry(run_id, sid):
     outcome = receipt.get('outcome')
     state = receipt.get('state')
     reason = receipt.get('reason')
+    qwen = receipt.get('agent_id') == QWEN_AGENT
     fields = {'schema', 'session_id', 'project_id', 'agent_id', 'profile', 'generation', 'state', 'reason',
               'run_id', 'settlement', 'outcome'}
     if outcome == 'passed':
         fields.add('operation')
     if (receipt.get('session_id') != sid or receipt.get('run_id') != run_id
             or set(receipt) != fields or type(receipt['schema']) is not int or receipt['schema'] != 1
-            or receipt['agent_id'] != AGENT or receipt['profile'] not in ('read-only', 'developer')
+            or not isinstance(receipt['agent_id'], str) or receipt['agent_id'] not in GRANT_AGENTS
+            or receipt['profile'] not in ('read-only', 'developer')
             or receipt['settlement'] not in ('prepared', 'confirmed')
-            or not isinstance(outcome, str) or outcome not in OUTCOMES or outcome == 'denied'
+            or not isinstance(outcome, str) or outcome not in OUTCOMES or outcome == 'denied' and not qwen
             or state not in ('authorized', 'finished', 'failed')
             or (reason is not None if state == 'authorized' else not isinstance(reason, str) or reason not in REASONS)
-            or outcome == 'passed' and (not isinstance(receipt['operation'], str) or receipt['operation'] not in OPERATIONS)):
+            or outcome == 'passed' and (not isinstance(receipt['operation'], str)
+                                       or receipt['operation'] not in (QWEN_OPERATIONS if qwen else OPERATIONS)
+                                       or receipt['operation'] == 'project_write' and receipt['profile'] != 'developer')):
         raise Refused('Unexpected Paperclip settlement evidence')
     identifier(receipt['project_id'])
     identifier(receipt['generation'])
@@ -439,7 +512,8 @@ def prepare_settlement(run_id, ending, outcome, *, proof=None):
         return
     receipt = {**ending, 'run_id': run_id, 'settlement': 'prepared', 'outcome': outcome}
     if outcome == 'passed':
-        if proof not in OPERATIONS:
+        allowed = QWEN_OPERATIONS if ending['agent_id'] == QWEN_AGENT else OPERATIONS
+        if proof not in allowed or proof == 'project_write' and ending['profile'] != 'developer':
             raise Refused('Paperclip proof is unconfirmed')
         receipt['operation'] = proof
     replace_private(path, encoded(receipt), scratch=LEDGER_SCRATCH)
@@ -541,25 +615,33 @@ def reserve_probe(conn, api, binding, listener):
 
     issue_id, paperclip_project = binding
     project = api.policy['projects'].get(paperclip_project)
+    qwen = 'fixture_port' in api.policy
+    agent = QWEN_AGENT if qwen else AGENT
+    mode = 'qwen' if qwen else 'late-write' if issue_id in api.policy['late_write_issue_ids'] else 'probe'
     with admission_locks(conn, api, binding) as deadline:
-        claim_run(api.run, deadline=deadline)
-        if project is None:
-            return {'outcome': 'denied'}, None
-        journal = sessions.Journal()
-        session = sessions.authorized_agent_session(journal, project_id=project, agent_id=AGENT)
+        if not qwen:
+            claim_run(api.run, deadline=deadline)
+        session = None
+        if project is not None:
+            journal = sessions.Journal()
+            session = sessions.authorized_agent_session(journal, project_id=project, agent_id=agent)
+        if session is not None:
+            grant = session.request()
+            checkout = session.entry['binding']
+            if (Path(checkout['path']).name not in CHECKOUTS
+                    or grant['profile'] == 'developer' and checkout.get('services') != []
+                    or mode == 'late-write' and grant['profile'] != 'developer'):
+                session = None
+        if qwen:
+            if session is not None and sessions.paperclip_run(session) is not None:
+                raise Refused('Paperclip grant still has an active invocation')
+            claim_run(api.run, deadline=deadline, denied=session is None)
         if session is None:
-            return {'outcome': 'denied'}, None
-        grant = session.request()
-        checkout = session.entry['binding']
-        mode = 'late-write' if issue_id in api.policy['late_write_issue_ids'] else 'probe'
-        if (Path(checkout['path']).name not in CHECKOUTS
-                or grant['profile'] == 'developer' and checkout.get('services') != []
-                or mode == 'late-write' and grant['profile'] != 'developer'):
             return {'outcome': 'denied'}, None
         marker = {'run_id': api.run, 'mode': mode,
                   'deadline': time.clock_gettime_ns(time.CLOCK_BOOTTIME) + WORKER_SECONDS * 1_000_000_000}
         sid, profile = grant['session_id'], grant['profile']
-        started = sessions.dispatch(journal, sid, project, grant['generation'], AGENT, profile,
+        started = sessions.dispatch(journal, sid, project, grant['generation'], agent, profile,
                                     listener=listener, paperclip=marker)
         if started['state'] != 'starting':
             if started['state'] not in sessions.TERMINAL:
@@ -572,6 +654,72 @@ def reserve_probe(conn, api, binding, listener):
             raise
     return ({'outcome': 'stopped', 'session_id': sid, 'generation': grant['generation'],
              'profile': profile, 'mode': mode}, (marker, output_fd))
+
+
+def release_qwen(conn, api, binding, lease, result, marker):
+    """Release a fixed fixture opcode only for the exact current grant."""
+    from llama_cpp_transport import LocalTransport, TransportError
+    from paperclip_qwen import QwenBinding, propose
+    import project_executor_sessions as sessions
+
+    project = api.policy['projects'][binding[1]]
+    expected = QwenBinding(api.run, project, QWEN_AGENT, result['session_id'],
+                           result['generation'], result['profile'], ())
+    permit_path = sessions.permit_path(project, QWEN_AGENT)
+    expected_request = {'schema': 1, 'session_id': expected.session_id, 'project_id': project,
+                        'generation': expected.generation, 'agent_id': QWEN_AGENT, 'profile': expected.profile}
+
+    def live(candidate):
+        if (candidate != expected or lease.reason is not None or seconds_left(marker['deadline']) == 0
+                or peer_gone(lease.worker) or peer_gone(conn)):
+            return False
+        try:
+            permit = sessions.read_permit(permit_path)
+        except sessions.ERRORS:
+            return False
+        return permit is not None and permit['request'] == expected_request
+
+    if not live(expected):
+        return False
+    remaining = seconds_left(marker['deadline'])
+    if remaining == 0:
+        result['outcome'] = 'timed-out'
+        return False
+    transport = LocalTransport('127.0.0.1', api.policy['fixture_port'], deadline=remaining)
+    try:
+        batch = propose(transport, binding=expected, model='fixture-text-model',
+                        prompt='Use a single tool on the disposable Qwen marker.', is_current=live,
+                        allowed_tools=QWEN_OPERATIONS)
+    except TransportError:
+        result['outcome'] = lease.reason or ('timed-out' if seconds_left(marker['deadline']) == 0 else 'probe-failed')
+        return False
+    except ValueError:
+        result['outcome'] = 'denied'
+        return False
+    if batch == [('project_read', {'path': QWEN_PATH})]:
+        opcode = b'R'
+    elif expected.profile == 'developer' and batch == [('project_write', {'path': QWEN_PATH, 'content': QWEN_EDIT})]:
+        opcode = b'W'
+    else:
+        result['outcome'] = 'denied'
+        return False
+
+    with admission_locks(conn, api, binding) as deadline:
+        current = sessions.lookup(sessions.Journal(), expected.session_id)
+        if (current.entry['state'] not in {'starting', 'running'} or current.request() != expected_request
+                or sessions.paperclip_run(current) != marker or not sessions.permitted(current) or not live(expected)):
+            return False
+        if api.active_context(deadline=min(deadline, time.monotonic() + seconds_left(marker['deadline']))) != binding:
+            raise Refused('Paperclip task changed before Qwen operation')
+        current_permit = live(expected)
+        if seconds_left(marker['deadline']) == 0:
+            result['outcome'] = 'timed-out'
+            return False
+        if not current_permit:
+            return False
+        admission_time_left(deadline)
+        lease.worker.sendall(opcode)
+    return True
 
 
 def watch_worker(lease, result, marker, output_fd):
@@ -621,7 +769,10 @@ def run_probe(conn, api, binding):
                     # proof of current issue ownership, after actual launch.
                     if api.active_context() != binding:
                         raise Refused('Paperclip task changed before worker release')
-                    if lease.reason is None and not peer_gone(conn) and seconds_left(marker['deadline']) > 0:
+                    if marker['mode'] == 'qwen':
+                        if release_qwen(conn, api, binding, lease, result, marker):
+                            watch_worker(lease, result, marker, output_fd)
+                    elif lease.reason is None and not peer_gone(conn) and seconds_left(marker['deadline']) > 0:
                         worker.sendall(b'+')
                         watch_worker(lease, result, marker, output_fd)
                     elif seconds_left(marker['deadline']) == 0:
@@ -663,7 +814,7 @@ def serve(conn, expected_uid):
     if not line.endswith(b'\n') or line.count(b'\n') != 1 or len(line) > MAX_REQUEST:
         raise Refused('Invalid local request')
     request = json_object(line)
-    api = PaperclipAPI(load_policy(), request)
+    api = PaperclipAPI(request_policy(request), request)
     binding = api.active_context()
     receipt = run_probe(conn, api, binding)
     if not peer_gone(conn):
@@ -707,7 +858,7 @@ def main():
             with socket.socket(fileno=os.dup(0)) as conn:
                 serve(conn, pwd.getpwnam(ACCOUNT).pw_uid)
             return 0
-        if not sys.argv[1:] and os.geteuid() != 0:
+        if sys.argv[1:] in ([], ['qwen']) and os.geteuid() != 0:
             return wrapper(os.environ)
     except Exception:
         pass

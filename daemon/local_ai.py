@@ -212,6 +212,21 @@ def authorization_guard(journal, session):
     return authorized
 
 
+def read_model_reply(call, on_text):
+    complete = None
+    with call.open() as reply:
+        if reply.status != 200 or reply.content_type != 'text/event-stream':
+            raise TransportError('model_error')
+        for event in protocol.decode_chat_stream(reply.chunks):
+            if isinstance(event, protocol.TextDelta):
+                on_text(event.text)
+            elif isinstance(event, protocol.StreamComplete):
+                complete = event
+    if complete is None or complete.reason == 'length':
+        raise TransportError('incomplete_response')
+    return complete
+
+
 class Response:
     """Bounded UI output and a cancellable transport handle. Grants always come from the controller."""
     def __init__(self, call, req):
@@ -238,6 +253,13 @@ class Response:
         if not self.finished.wait(3):
             raise ValueError('Response cleanup still pending')
 
+    def append_text(self, text):
+        with self.lock:
+            self.text += text
+            if len(self.text.encode()) > 8192:
+                self.text = ''
+                raise TransportError('text_limit')
+
     def run(self, lease, permit, authorized):
         done = threading.Event()
 
@@ -257,21 +279,7 @@ class Response:
             watcher = threading.Thread(target=watch, daemon=True)
             try:
                 watcher.start()
-                complete = None
-                with self.call.open() as reply:
-                    if reply.status != 200 or reply.content_type != 'text/event-stream':
-                        raise TransportError('model_error')
-                    for event in protocol.decode_chat_stream(reply.chunks):
-                        if isinstance(event, protocol.TextDelta):
-                            with self.lock:
-                                self.text += event.text
-                                if len(self.text.encode()) > 8192:
-                                    self.text = ''
-                                    raise TransportError('text_limit')
-                        elif isinstance(event, protocol.StreamComplete):
-                            complete = event
-                if complete is None or complete.reason == 'length':
-                    raise TransportError('incomplete_response')
+                complete = read_model_reply(self.call, self.append_text)
                 batch = tool_batch(complete, self.req['profile'])
                 with self.lock:
                     if self.state == 'cancelled' or not live():

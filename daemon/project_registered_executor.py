@@ -569,7 +569,10 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None):
         if paperclip is not None:
             from paperclip_pc01 import connect_worker_lease, require_worker_window
             require_worker_window(paperclip)
-            connect_worker_lease(session.record)
+            if paperclip['mode'] == 'qwen':
+                connect_worker_lease(session.record, watch_exit=True)
+            else:
+                connect_worker_lease(session.record)
         drop_credentials(mapping)
         if channel:
             connect_terminal(terminal_fd)
