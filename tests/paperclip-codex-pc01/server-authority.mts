@@ -86,7 +86,17 @@ export async function serverAuthority(paperclip: string, root: string, runId: st
         return { status: 'completed', result: { receipt: 'fixture-only' } };
       },
     };
-    if (withCallback) callback = await callbackFixture(load, db, { ...binding, projectId }, root, tokenGateway, createAssignedMcpTools);
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    setupRunnerPrpWebSocketServer(server);
+    const address = server.address();
+    assert.ok(address && typeof address === 'object' && address.address === '127.0.0.1');
+    if (withCallback) {
+      process.env.PAPERCLIP_API_URL = `http://127.0.0.1:${address.port}`;
+      callback = await callbackFixture(load, db, { ...binding, projectId }, root, tokenGateway, createAssignedMcpTools);
+    }
     assigned = callback?.assigned ?? await createAssignedMcpTools({ gateway, gatewayPublicId, bearerToken: gatewayMarker, companyId });
     const authority = new PaperclipRunnerToolAuthority(db, { ...binding, apiToolsEnabled: false, assignedMcpTools: assigned });
     const getContext = async () => {
@@ -101,13 +111,6 @@ export async function serverAuthority(paperclip: string, root: string, runId: st
     assert.equal((await getContext()).projectId, projectId);
     console.log('Authorized native server context returned current company, agent, issue, run and project');
 
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(0, '127.0.0.1', resolve);
-    });
-    setupRunnerPrpWebSocketServer(server);
-    const address = server.address();
-    assert.ok(address && typeof address === 'object' && address.address === '127.0.0.1');
     const prpUrl = `ws://127.0.0.1:${address.port}/api/runner/v1/connect/${runId}`;
 
     let core: any;
