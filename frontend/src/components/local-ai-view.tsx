@@ -4,7 +4,7 @@ import { PanelMessage, ReadNotice, StateBadge, type UnavailableRead } from './ai
 import { PaperclipAccess } from './ai-panel/paperclip-access'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { request, runOperation } from '@/lib/api'
-import { capChangeNeedsDrain, confirmsCapChange, confirmedStopOutcome, isPaperclipSnapshot, paperclipRoutes, samePaperclipRun,
+import { browserConsentControl, capChangeNeedsDrain, confirmsCapChange, confirmedStopOutcome, isPaperclipSnapshot, paperclipRoutes, samePaperclipRun,
   type PaperclipSnapshot, type ProjectCapChange, type RunTarget } from '@/lib/paperclip-panel'
 
 const integrationLabels = { blocked: 'Zablokowana', unknown: 'Stan nieznany', verified: 'Zweryfikowana' }
@@ -86,14 +86,20 @@ export function LocalAiView({ csrf }: { csrf: string }) {
   function changeCap(change: ProjectCapChange) {
     const project = freshSnapshot()?.projects.find(item => item.project_id === change.project_id)
     const cap = project?.cap
-    if (!cap || cap.revision !== change.previous_revision || !project.set_cap_profiles.includes(change.profile)) return
-    const failure = change.profile === 'none' ? 'Nie potwierdzono cofnięcia dostępu i zakończenia sesji projektu.' :
+    if (!cap || cap.revision !== change.previous_revision) return
+    const requested = change.services ? (change.services.length ? 'on' : 'off') : undefined
+    const browser = requested ? browserConsentControl(project) : undefined
+    if (requested ? !browser || browser.action !== requested : !project.set_cap_profiles.includes(change.profile)) return
+    const failure = requested === 'off' ? 'Nie potwierdzono cofnięcia zgody i zakończenia pracy przeglądarki.' :
+      requested === 'on' ? 'Nie potwierdzono zgody na przeglądarkę. Sprawdź stan projektu po odświeżeniu.' :
+      change.profile === 'none' ? 'Nie potwierdzono cofnięcia dostępu i zakończenia sesji projektu.' :
       capChangeNeedsDrain(cap.profile, change.profile) ? 'Nie potwierdzono obniżenia limitu i zakończenia sesji projektu.' :
         'Nie potwierdzono zmiany limitu dostępu. Sprawdź stan projektu po odświeżeniu.'
     void operate(() => runOperation(paperclipRoutes.access, csrf, change, {
-      title: 'Zmiana limitu dostępu',
+      title: requested ? 'Zmiana zgody na przeglądarkę' : 'Zmiana limitu dostępu',
       onResult: reply => {
-        if (!confirmsCapChange(reply, change, cap.profile)) throw new Error(failure)
+        if (!confirmsCapChange(reply, change, cap.profile, browser?.consent)) throw new Error(failure)
+        if (requested) return requested === 'on' ? 'Zapisano zgodę na przeglądarkę' : 'Cofnięto zgodę na przeglądarkę'
         return change.profile === 'none' ? 'Cofnięto dostęp do projektu' : 'Potwierdzono zmianę limitu dostępu'
       },
       formatError: () => new Error(failure),
