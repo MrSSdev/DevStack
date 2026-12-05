@@ -147,6 +147,8 @@ sudo systemctl daemon-reload
 sudo install -o root -g root -m 0600 tests/fixtures/paperclip-pc01/probe.py /etc/devstack/paperclip-pc01-probe.py
 if [[ ${PC01_WORKLOAD_BROWSER:-} == 1 ]]; then
   bash tests/programmer-installed-ci.sh chrome-only
+fi
+if [[ ${PC01_WORKLOAD_BROWSER:-} == 1 || ${PC01_WORKLOAD_MAIL:-} == 1 ]]; then
   bash extensions/devstack-tools/install.sh
 fi
 if [[ ${PC01_WORKLOAD_MAIL:-} == 1 ]]; then

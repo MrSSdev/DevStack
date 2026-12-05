@@ -292,8 +292,31 @@ if mode == 'browser-homepage':
         sys.exit(1)
     print('{"schema":"devstack-paperclip-browser-v1","homepage":true}', flush=True)
 elif mode == 'private-mail':
-    tools = runpy.run_path('/run/devstack-proof.py')
-    tools['verify_private_test_message']()
+    try:
+        tools = runpy.run_path('/run/devstack-proof.py')
+        tools['verify_private_test_message']()
+    except Exception as error:
+        from traceback import extract_tb
+
+        frame = extract_tb(error.__traceback__)[-1]
+        errno = getattr(error, 'errno', None)
+        detail = f' errno={errno}' if isinstance(errno, int) else ''
+        try:
+            with open('/tmp/devstack-mailpit.log', 'rb') as log:
+                startup = log.read(4096).lower()
+            for phrase, code in ((b'permission denied', 'permission-denied'),
+                                 (b'operation not permitted', 'operation-not-permitted'),
+                                 (b'address already in use', 'address-in-use'),
+                                 (b'cannot assign requested address', 'address-unavailable'),
+                                 (b'no such file or directory', 'missing-file')):
+                if phrase in startup:
+                    detail += f' mailpit={code}'
+                    break
+        except OSError:
+            pass
+        print(f'Paperclip private_mail worker failed: {type(error).__name__} '
+              f'{Path(frame.filename).name}:{frame.lineno}{detail}', file=sys.stderr, flush=True)
+        sys.exit(1)
     print('{"schema":"devstack-paperclip-mail-v1","message":true}', flush=True)
     # Give the installed gate a bounded window to withdraw the exact lease
     # after capture while the private daemon is still in this cgroup.
@@ -797,11 +820,21 @@ def run_probe(conn, api, binding):
                 try:
                     # Inspect only the fixed launcher diagnostic. Diagnostic
                     # I/O must never prevent exact settlement below.
-                    raw = os.pread(output_fd, 1024, 0)
+                    raw = os.pread(output_fd, 4096, 0)
                     prefix = f'Paperclip {service} launch failed: '.encode('ascii')
                     detail = re.search(rb'^' + prefix + rb'([A-Za-z0-9_]+ [A-Za-z0-9_.-]+:[0-9]+)$', raw, re.M)
                     phase = 'after-attach' if attached else 'before-attach'
                     reason = detail[1].decode('ascii') if detail else 'no-launch-diagnostic'
+                    if service == 'private_mail' and detail is None:
+                        failure = re.search(rb'^Paperclip private_mail worker failed: '
+                                            rb'([A-Za-z0-9_]+ [A-Za-z0-9_.-]+:[0-9]+'
+                                            rb'(?: errno=[0-9-]+)?(?: mailpit=[a-z-]+)?)$', raw, re.M)
+                        if failure is not None:
+                            reason = failure[1].decode('ascii')
+                        elif raw.startswith(b'bwrap:'):
+                            reason = 'bubblewrap-rejected'
+                        elif raw.startswith(b'Traceback '):
+                            reason = 'before-ready-traceback'
                     print(f'DevStack PC-01 {service} diagnostic: run {api.run} session {sid} {phase} {reason}',
                           file=sys.stderr, flush=True)
                 except OSError:
