@@ -37,6 +37,45 @@ RELEASE = b'devstack-pc01:release\n'
 LATE = b'devstack-pc01:late-write\n'
 CONTROL_FILES = ['pc01-late-ready.txt', 'pc01-late-release.txt', 'pc01-late-write.txt']
 RUN_UUID = re.compile(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}')
+BOARD_LABEL = re.compile(r'[a-z][a-z0-9_.-]{0,95}')
+BOARD_TIME = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z')
+
+
+def board_metadata(value, *, ids=(), labels=(), times=(), flags=()):
+    if not isinstance(value, dict):
+        return None
+    facts = {}
+    for fields, pattern in ((ids, RUN_UUID), (labels, BOARD_LABEL), (times, BOARD_TIME)):
+        for field in fields:
+            item = value.get(field)
+            if field in value and (item is None or isinstance(item, str) and pattern.fullmatch(item)):
+                facts[field] = item
+    for field in flags:
+        if isinstance(value.get(field), bool):
+            facts[field] = value[field]
+    return facts
+
+
+def board_recovery(action):
+    facts = board_metadata(action, ids=('id', 'sourceIssueId'), labels=('status', 'kind', 'cause', 'ownerType'),
+                           times=('createdAt', 'updatedAt', 'resolvedAt'))
+    if facts is not None:
+        facts['source'] = board_metadata(action.get('evidence'), ids=('runId', 'sourceRunId'),
+                                         labels=('ownerLossReason', 'workspaceRestoreFailure', 'reason'))
+    return facts
+
+
+def board_run(run):
+    facts = board_metadata(run, ids=('id', 'issueId', 'agentId', 'wakeupRequestId', 'retryOfRunId'),
+                           labels=('status', 'runtimeMode', 'errorCode', 'invocationSource'),
+                           times=('createdAt', 'startedAt', 'finishedAt'))
+    result = run.get('resultJson') or {}
+    facts['result'] = board_metadata(result, labels=('stopReason', 'timeoutSource', 'failureCause'),
+                                     flags=('timeoutFired',))
+    facts['execution_wait'] = board_metadata(result.get('executionWait'), ids=('issueId', 'recoveryActionId', 'runId'))
+    facts['execution'] = board_metadata(run.get('execution'), ids=('predecessorRunId', 'successorRunId'),
+                                        labels=('phase', 'cause'))
+    return facts
 
 BOOT = """
 import { randomBytes } from "node:crypto";
@@ -217,6 +256,7 @@ class Paperclip:
     def resume_backlog(self, agent, issue, previous_run):
         path = 'issues/' + issue
         task = self.request(path)
+        self.record_resume('before-resume', issue, previous_run, task=task)
         assert (task['id'], task['status'], task['assigneeAgentId']) == (issue, 'backlog', agent)
         assert type(task['statusVersion']) is int
         runs = self.request(path + '/runs')
@@ -241,7 +281,48 @@ class Paperclip:
             assert observed == expected, 'successor did not come from board task resume'
             return row['runId'], row['wakeupRequestId']
 
-        return until(successor, 'Paperclip to start a distinct run on the resumed task', 35)
+        try:
+            return until(successor, 'Paperclip to start a distinct run on the resumed task', 35)
+        except (AssertionError, URLError, TimeoutError):
+            self.record_resume('awaiting-successor', issue, previous_run, inspect=True)
+            raise
+
+    def record_resume(self, stage, issue, previous_run, *, task=None, successor=None, inspect=False):
+        unavailable = []
+
+        def snapshot(label, path):
+            try:
+                return self.request(path)
+            except (AssertionError, URLError, TimeoutError):
+                unavailable.append(label)
+                return None
+
+        path = 'issues/' + issue
+        if task is None:
+            task = snapshot('task', path) or {}
+        facts = {'stage': stage, 'issue': issue, 'previous_run': previous_run,
+                 'task': board_metadata(task, ids=('id', 'assigneeAgentId', 'executionRunId', 'checkoutRunId'),
+                                        labels=('status',)),
+                 'blocker': board_metadata(task.get('executionBlocker'), ids=('recoveryActionId', 'runId', 'agentId'),
+                                           labels=('cause', 'runStatus'), flags=('canRetry', 'canContinue', 'workspaceRepairRequired')),
+                 'active_action': board_recovery(task.get('activeRecoveryAction'))}
+        if successor is not None:
+            facts['successor'] = board_run(successor)
+        if inspect:
+            blocker = facts['blocker'] or {}
+            source_ids = dict.fromkeys(filter(None, (previous_run, blocker.get('runId'))))
+            facts['sources'] = []
+            for source in source_ids:
+                run = snapshot('source-run', 'heartbeat-runs/' + source)
+                recovery = snapshot('source-recovery', path + '/recovery-actions?inspectSourceRunId=' + source)
+                facts['sources'].append({'id': source, 'run': board_run(run) if run else None,
+                                         'recovery_actions': [board_recovery(row) for row in (recovery or {}).get('actions', [])]})
+        if unavailable:
+            facts['unavailable'] = unavailable
+        line = json.dumps({'paperclip_lifecycle': facts}, sort_keys=True)
+        print(line, flush=True)
+        with (Path(os.environ['PC01_EVIDENCE_DIR']) / 'paperclip-lifecycle.jsonl').open('a') as stream:
+            stream.write(line + '\n')
 
     def settled(self, issue, run):
         def terminal():
@@ -401,10 +482,13 @@ class Cases:
         result = admin('cat', marker, check=False)
         return json.loads(result.stdout) if result.returncode == 0 else None
 
-    def result(self, case, issue, run, outcome, *, operation=None, session=None):
+    def result(self, case, issue, run, outcome, *, operation=None, session=None, previous_run=None):
         settled = self.paperclip.settled(issue, run)
         receipts = self.paperclip.receipts(issue, run, self.agent)
         if settled['status'] != ('succeeded' if outcome == 'passed' else 'failed') or len(receipts) != 1:
+            if previous_run is not None:
+                self.paperclip.record_resume('successor-failed-assertion', issue, previous_run,
+                                             successor=settled, inspect=True)
             self.failure_receipt(case, 'result', issue, run, outcome, settled, receipts, session)
             raise AssertionError('Paperclip task did not produce the expected installed result')
         body = receipts[0]['body']
@@ -465,7 +549,7 @@ class Cases:
         else:
             run, request = self.paperclip.resume_backlog(self.agent, issue, previous_run)
             facts = {'previous_run': previous_run, 'resume_request': request}
-        comment = self.result(name, issue, run, 'denied')
+        comment = self.result(name, issue, run, 'denied', previous_run=previous_run)
         assert sorted(inventory()) == before, 'denial created a session'
         self.record(name, issue=issue, run=run, comment=comment, **facts)
 
