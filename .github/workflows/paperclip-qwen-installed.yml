@@ -1,8 +1,8 @@
-name: Installed Qwen scratch investigation
+name: Installed Qwen create-only pilot
 
 on:
   push:
-    branches: [codex/106-qwen-scratch-investigation]
+    branches: [codex/106-qwen-create-only]
 
 permissions:
   contents: read
@@ -12,8 +12,8 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 40
     env:
-      QWEN_STACK: 2e9eadbd852762cde9f18c5580dd90ce7d0d28a6
-      QWEN_RUNTIME: 96a7faa8beb1a7c070f847da520fced13d236de3
+      QWEN_STACK: ${{ github.sha }}
+      QWEN_RUNTIME: 05959faa6c88be13b9cfaafdd45e7c24d96d8fe4
       PC01_BOOTSTRAP: aef4e5af2af9e3184b4c88e758cd3a22bd9c2449
       INSTALL_MODE: fresh
       EVENT_BASE: 2e9eadbd852762cde9f18c5580dd90ce7d0d28a6
@@ -23,7 +23,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 2e9eadbd852762cde9f18c5580dd90ce7d0d28a6
+          ref: ${{ github.sha }}
           path: qwen-stack
           persist-credentials: false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

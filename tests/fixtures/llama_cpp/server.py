@@ -27,7 +27,9 @@ TOOL_CALL = {
 USAGE = {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}
 QWEN_PATH = "qwen-fixture-note.txt"
 QWEN_EDIT = "The synthetic Qwen edit was applied.\n"
-QWEN_SCENARIOS = ("qwen-read", "qwen-write", "qwen-late-write")
+QWEN_CREATE_PATH = "qwen-fixture-output.txt"
+QWEN_CREATE = "The synthetic Qwen output was created.\n"
+QWEN_SCENARIOS = ("qwen-read", "qwen-write", "qwen-late-write", "qwen-create", "qwen-late-create")
 SCENARIOS = ("text", "tool", "malformed", "slow", "aborted", "project", "project-read",
              "late-project", "paced-text", "model-error", "unknown-health", "timeout", *QWEN_SCENARIOS)
 MAX_BODY = 64 * 1024
@@ -256,17 +258,21 @@ class _Handler(BaseHTTPRequestHandler):
             ("project_browser", {}),
         ]
         if scenario in QWEN_SCENARIOS:
-            calls = ([("project_read", {"path": QWEN_PATH})] if scenario == "qwen-read" else
-                     [("project_write", {"path": QWEN_PATH, "content": QWEN_EDIT})])
+            if scenario == "qwen-read":
+                calls = [("project_read", {"path": QWEN_PATH})]
+            elif scenario in ("qwen-create", "qwen-late-create"):
+                calls = [("project_write", {"path": QWEN_CREATE_PATH, "content": QWEN_CREATE})]
+            else:
+                calls = [("project_write", {"path": QWEN_PATH, "content": QWEN_EDIT})]
         for index, (name, args) in enumerate(calls):
             self._delta({"tool_calls": [{"index": index, "id": "fixture-project-" + str(index),
                          "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]})
         self.server.tool_deltas.set()
-        if scenario in ("late-project", "qwen-late-write"):
+        if scenario in ("late-project", "qwen-late-write", "qwen-late-create"):
             # Deliberately finish after the test has withdrawn the grant. A disconnected
             # client cannot undo the synthetic producer's work, or receive its late result.
             released = self.server.release_finish.wait(15)
-            if scenario == "qwen-late-write" and not released:
+            if scenario in ("qwen-late-write", "qwen-late-create") and not released:
                 return False
             self.server.late_finish.set()
         self._delta({}, finish="tool_calls")
