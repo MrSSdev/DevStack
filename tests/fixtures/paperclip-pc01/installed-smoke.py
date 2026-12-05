@@ -202,10 +202,19 @@ class Paperclip:
             'projectId': project, 'assigneeAgentId': agent, 'title': name, 'status': 'backlog',
         }, status=201)['id']
 
-    def wake(self, agent, issue):
-        return self.request(f'agents/{agent}/wakeup', {
-            'payload': {'issueId': issue}, 'idempotencyKey': secrets.token_hex(16),
-        }, status=202)['id']
+    def wake(self, agent, issue, previous_run=None):
+        fields = {'idempotencyKey': secrets.token_hex(16)}
+        if previous_run is None:
+            fields['payload'] = {'issueId': issue}
+        else:
+            # The pinned route derives the issue from the exact failed run.
+            fields.update(failedRunId=previous_run, reason='retry_failed_run')
+        reply = self.request(f'agents/{agent}/wakeup', fields, status=202)
+        run = reply.get('id')
+        assert isinstance(run, str) and re.fullmatch(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}', run), (
+            'Paperclip skipped wakeup' if reply.get('status') == 'skipped' else 'Paperclip returned no run UUID')
+        assert run != previous_run, 'Paperclip returned the prior run for a retry'
+        return run
 
     def settled(self, issue, run):
         def terminal():
@@ -357,8 +366,8 @@ class Cases:
     def status(self):
         return SUPPORT['session_command']('status', self.session, success=None)
 
-    def wake(self, issue):
-        return self.paperclip.wake(self.agent, issue)
+    def wake(self, issue, previous_run=None):
+        return self.paperclip.wake(self.agent, issue, previous_run)
 
     def result(self, issue, run, outcome, *, operation=None, session=None):
         settled = self.paperclip.settled(issue, run)
@@ -396,18 +405,23 @@ class Cases:
             row = json.loads(ledger.stdout)
             facts['controller_settlement'] = {key: row.get(key) for key in ('session_id', 'run_id', 'state', 'reason', 'settlement', 'outcome')}
         if session:
-            facts['controller_status'] = {key: self.status().get(key) for key in ('state', 'reason')}
+            status = self.status()
+            facts['controller_status'] = {key: status.get(key) for key in ('state', 'reason')}
+            unit = SUPPORT['executor_unit'](session)
+            props = admin('systemctl', 'show', '--property=ActiveState,SubState,Result', unit, check=False)
+            facts['worker_unit'] = dict(re.findall(r'^(ActiveState|SubState|Result)=([a-z-]+)$', props.stdout, re.M))
         message = json.dumps(facts, sort_keys=True)
         print(message, flush=True)
         (self.receipts.with_name('failure.json')).write_text(message + '\n')
 
-    def denied(self, name, project=A, issue=None):
+    def denied(self, name, project=A, issue=None, previous_run=None):
         issue = issue or self.issue(name, project)
         before = sorted(inventory())
-        run = self.wake(issue)
+        run = self.wake(issue, previous_run)
         comment = self.result(issue, run, 'denied')
         assert sorted(inventory()) == before, 'denial created a session'
-        self.record(name, issue=issue, run=run, comment=comment)
+        facts = {'previous_run': previous_run} if previous_run else {}
+        self.record(name, issue=issue, run=run, comment=comment, **facts)
 
     def allowed(self, name, operation):
         issue = self.issue(name)
@@ -645,7 +659,7 @@ class Cases:
         admin('/usr/bin/test', '-f', LEDGER / run)
         receipt = self.settlement(old, run, 'finished', 'revoked')
         self.record(name, issue=issue, run=run, session=old, new_profile=profile, settlement=receipt['settlement'])
-        self.denied('retry-after-' + name, issue=issue)
+        self.denied('retry-after-' + name, issue=issue, previous_run=run)
 
     def run(self):
         initial_b = (PROJECTS / B / 'pc01-marker.txt').read_bytes()
