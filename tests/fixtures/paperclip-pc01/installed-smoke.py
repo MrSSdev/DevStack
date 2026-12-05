@@ -740,6 +740,8 @@ class Cases:
         receipt = self.settlement(old, run, 'finished', 'revoked')
         self.record(name, issue=issue, run=run, session=old, new_profile=profile, settlement=receipt['settlement'])
         self.denied('retry-after-' + name, issue=issue, previous_run=run)
+        assert self.settlement(old, run, 'finished', 'revoked') == receipt
+        assert not (self.root / CONTROL_FILES[2]).exists()
 
     def run(self):
         initial_b = (PROJECTS / B / 'pc01-marker.txt').read_bytes()
