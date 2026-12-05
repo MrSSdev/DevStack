@@ -49,8 +49,9 @@ class InstalledPanel:
                                    request.header_value('x-csrf-token') == self.csrf))
 
     def active(self, target):
-        expect(self.integration.get_by_text('Zweryfikowana', exact=True)).to_be_visible()
         expect(self.sessions.get_by_text(target['run_id'], exact=True)).to_be_visible()
+        expect(self.integration.get_by_text('Stan nieznany', exact=True)).to_be_visible()
+        expect(self.integration.get_by_text('Zweryfikowana', exact=True)).to_have_count(0)
         expect(self.access.get_by_role('button', name='Zleć zmianę profilu').and_(self.page.locator(':enabled'))).to_have_count(0)
         expect(self.page.get_by_role('button', name='Wyślij do modelu')).to_have_count(0)
         expect(self.page.get_by_label('Model', exact=True)).to_have_count(0)
