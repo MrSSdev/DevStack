@@ -1740,6 +1740,14 @@ def launch(journal, session, nonce):
         launch_registered_locked(session, binding=entry['binding'], hold_seconds=20,
                                  paperclip=invocation_marker)
     except ERRORS as exc:
+        from paperclip_pc01 import BROWSER_MODE
+
+        if invocation_marker is not None and invocation_marker['mode'] == BROWSER_MODE:
+            import traceback
+
+            frame = traceback.extract_tb(exc.__traceback__)[-1]
+            print(f'Paperclip browser launch failed: {type(exc).__name__} '
+                  f'{Path(frame.filename).name}:{frame.lineno}', flush=True)
         if os.path.lexists(session.record / 'terminal.sock'):
             import syslog
             import traceback

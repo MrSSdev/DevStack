@@ -716,12 +716,14 @@ def run_probe(conn, api, binding):
             return result
         marker, output_fd = reserved
         sid = result['session_id']
+        attached = False
         try:
             ready, _, _ = select.select([conn, listener], [], [], seconds_left(marker['deadline']))
             if not ready:
                 result['outcome'] = 'timed-out'
             elif conn not in ready:
                 worker, _ = listener.accept()
+                attached = True
                 with worker, WorkerLease(conn, worker, marker['deadline']) as lease:
                     if peer_uid(worker) != 0:
                         raise Refused('Unexpected local Paperclip worker')
@@ -738,6 +740,19 @@ def run_probe(conn, api, binding):
             # Closing the listener also fences a launch still queued to
             # connect. The connected lease is closed before taking the lock.
             listener.close()
+            if marker.get('mode') == BROWSER_MODE and result['outcome'] in {'timed-out', 'probe-failed'}:
+                try:
+                    # Inspect only the fixed launcher diagnostic. Diagnostic
+                    # I/O must never prevent exact settlement below.
+                    raw = os.pread(output_fd, 1024, 0)
+                    detail = re.search(rb'^Paperclip browser launch failed: ([A-Za-z0-9_]+ [A-Za-z0-9_.-]+:[0-9]+)$',
+                                       raw, re.M)
+                    phase = 'after-attach' if attached else 'before-attach'
+                    reason = detail[1].decode('ascii') if detail else 'no-launch-diagnostic'
+                    print(f'DevStack PC-01 browser diagnostic: run {api.run} session {sid} {phase} {reason}',
+                          file=sys.stderr, flush=True)
+                except OSError:
+                    pass
             try:
                 ended = sessions.stop_paperclip_run(sid, api.run, output_fd, expected_marker=marker,
                                                     outcome=result['outcome'], proof=result.get('operation'))

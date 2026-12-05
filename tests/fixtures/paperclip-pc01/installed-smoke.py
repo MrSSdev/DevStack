@@ -921,6 +921,11 @@ with registry_lock():
                  'session': numeric_id(session)}
         if observations is not None:
             facts['readiness'] = observations
+        if case == 'workload-browser-homepage' and session:
+            prefix = f'DevStack PC-01 browser diagnostic: run {run} session {session} '
+            traces = admin('journalctl', '--quiet', '--no-pager', '-u', 'devstack-paperclip@*.service',
+                           '-o', 'cat', '--grep=^' + re.escape(prefix), check=False).stdout.splitlines()
+            facts['browser_diagnostic'] = [line.removeprefix(prefix) for line in traces if line.startswith(prefix)]
         ledger = admin('cat', LEDGER / run, check=False)
         facts['run_claimed'] = ledger.returncode == 0
         if ledger.returncode == 0 and ledger.stdout.strip():
