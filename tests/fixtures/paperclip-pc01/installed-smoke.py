@@ -432,6 +432,36 @@ def inventory():
     return admin('find', CONTROLLER_STATE, '-maxdepth', '1', '-type', 'd', '-name', 'session-*').stdout.splitlines()
 
 
+def controller_checkpoint():
+    return admin('sha256sum', Path(CONTROLLER_STATE) / 'journal.json').stdout.split()[0]
+
+
+def worker_journal_cursor():
+    lines = admin('journalctl', '--quiet', '--no-pager', '-n', '1', '-o', 'json', '--output-fields=__CURSOR').stdout.splitlines()
+    assert len(lines) == 1
+    return json.loads(lines[0])['__CURSOR']
+
+
+def worker_starts_since(cursor):
+    events = admin('journalctl', '--quiet', '--no-pager', '--after-cursor=' + cursor, '-o', 'json', '--output-fields=UNIT',
+                   'MESSAGE_ID=7d4958e842da4a758f6c1cdc7b36dcc5', 'MESSAGE_ID=39f53479d3a045ac8e11786248231fbf')
+    return [unit for line in events.stdout.splitlines()
+            if isinstance(unit := json.loads(line).get('UNIT'), str)
+            and re.fullmatch(r'devstack-executor-session-[a-f0-9]{32}\.service', unit)]
+
+
+def claim_without_dispatch(run):
+    assert RUN_UUID.fullmatch(run)
+    assert admin('stat', '-c', '%s %u %a', '--', LEDGER / run).stdout.split() == ['0', '0', '600'], (
+        'expected an exact claim without a durable dispatch settlement')
+
+
+def writer_evidence(holder, requester, *, holder_run=None):
+    result = admin('/usr/bin/python3', '-I', '-S', '-B', HERE / 'inspect-writer.py', holder, requester,
+                   'checkout' if holder_run else 'paperclip', holder_run or '-')
+    return json.loads(result.stdout)
+
+
 def verify_namespace(sid):
     unit = SUPPORT['executor_unit'](sid)
     cgroup = cmd('systemctl', 'show', '--property=ControlGroup', '--value', unit).stdout.strip()
@@ -572,10 +602,18 @@ class Cases:
         if previous_run is None:
             run = self.wake(issue)
         else:
+            checkpoint = controller_checkpoint()
+            cursor = worker_journal_cursor()
             run, request = self.paperclip.retry_task(self.agent, issue, previous_run)
             facts = {'previous_run': previous_run, 'task_retry_request': request}
         comment = self.result(name, issue, run, 'denied', previous_run=previous_run)
         assert sorted(inventory()) == before, 'denial created a session'
+        if previous_run is not None:
+            claim_without_dispatch(run)
+            assert controller_checkpoint() == checkpoint, 'denial changed the durable reservation journal'
+            assert not worker_starts_since(cursor), 'a DevStack executor started during the denied attempt'
+            assert self.invocation(self.session) is None, 'denial left a worker invocation'
+            facts.update(claim_only=True, durable_journal_unchanged=True, worker_unit_starts=0)
         self.record(name, issue=issue, run=run, comment=comment, **facts)
 
     def allowed(self, name, operation):
@@ -658,15 +696,17 @@ class Cases:
                 receipt['state'], receipt['outcome']) == ('confirmed', sid, run, state, outcome), receipt
         return receipt
 
-    def blocked_paperclip_writer(self, name):
+    def blocked_paperclip_writer(self, name, holder):
         issue = self.issue(name)
         before = sorted(inventory())
         run = self.wake(issue)
         assert self.paperclip.settled(issue, run)['status'] == 'failed'
         assert not self.paperclip.receipts(issue, run, self.agent)
+        claim_without_dispatch(run)
+        conflict = writer_evidence(holder, self.session)
         assert sorted(inventory()) == before and self.status()['state'] == 'authorized'
         verify_drain(self.session)
-        self.record(name, issue=issue, run=run, session=self.session)
+        self.record(name, issue=issue, run=run, session=self.session, conflict=conflict)
 
     def control(self):
         issue, run, cgroup = self.arm('positive-late-write')
@@ -758,7 +798,9 @@ class Cases:
         try:
             issue, run, cgroup = self.arm('paperclip-writer-first')
             blocked = SUPPORT['session_command'](*command, success=False)
-            assert isinstance(blocked, str) and any(word in blocked.lower() for word in ('writer', 'occupies')), blocked
+            assert isinstance(blocked, str) and blocked.strip() == (
+                'DevStack executor: A developer worker already occupies the pilot checkout'), blocked
+            conflict = writer_evidence(self.session, sid, holder_run=run)
             assert not writable_marker.exists()
             assert self.status()['state'] == 'running'
             self.release()
@@ -766,13 +808,13 @@ class Cases:
             assert (self.root / CONTROL_FILES[2]).read_bytes() == LATE
             verify_drain(self.session, cgroup)
             self.record('paperclip-writer-excludes-developer', issue=issue, run=run, session=self.session,
-                        blocked_session=sid, comment=comment)
+                        blocked_session=sid, comment=comment, conflict=conflict, controller_reason='writer-conflict')
 
             started = SUPPORT['session_command'](*command)
             assert started['state'] in ('starting', 'running'), started
             until(writable_marker.exists, 'independent Developer writer', 12)
             assert SUPPORT['session_running'](sid)
-            self.blocked_paperclip_writer('developer-writer-excludes-paperclip')
+            self.blocked_paperclip_writer('developer-writer-excludes-paperclip', sid)
             assert SUPPORT['session_running'](sid), 'independent writer ended before the denial'
             assert self.status()['state'] == 'authorized'
             verify_drain(self.session)
@@ -807,13 +849,14 @@ class Cases:
             issue, run, cgroup = self.arm('paperclip-before-disposable')
             blocked = SUPPORT['session_command'](*direct, success=False)
             assert (blocked['state'], blocked['reason']) == ('failed', 'start-failed'), blocked
+            conflict = writer_evidence(self.session, blocked['session_id'], holder_run=run)
             verify_drain(blocked['session_id'])
             assert not new.exists() and edit.read_bytes() == delete.read_bytes() == proof
             self.release()
             comment = self.result('paperclip-before-disposable', issue, run, 'passed', operation='late write verified', session=self.session)
             verify_drain(self.session, cgroup)
             self.record('paperclip-writer-excludes-disposable-writer', issue=issue, run=run,
-                        session=self.session, comment=comment)
+                        session=self.session, comment=comment, conflict=conflict, controller_reason=blocked['reason'])
 
             direct, second_paths, proof = prepare()
             clean_paths.extend(second_paths)
@@ -824,7 +867,7 @@ class Cases:
             until(lambda: SUPPORT['session_running'](sid), 'the registered disposable writer', 12)
             assert new.read_bytes() == proof and edit.read_bytes() == proof + b'edited\n'
             assert not delete.exists()
-            self.blocked_paperclip_writer('disposable-writer-excludes-paperclip')
+            self.blocked_paperclip_writer('disposable-writer-excludes-paperclip', sid)
             assert SUPPORT['session_running'](sid), 'registered disposable writer ended before the denial'
             assert self.status()['state'] == 'authorized'
             verify_drain(self.session)
@@ -838,6 +881,7 @@ class Cases:
 
     def withdraw(self, profile):
         name = 'revoke' if profile == 'none' else 'downgrade'
+        cursor = worker_journal_cursor()
         issue, run, cgroup = self.arm(name)
         old = self.session
         if profile == 'none':
@@ -851,6 +895,7 @@ class Cases:
         assert all(' | passed | ' not in row['body'] for row in self.paperclip.receipts(issue, run, self.agent))
         assert not (self.root / CONTROL_FILES[2]).exists()
         verify_drain(old, cgroup)
+        assert SUPPORT['executor_unit'](old) in worker_starts_since(cursor), 'journal did not observe the positive worker start'
         assert SUPPORT['session_command']('status', old)['state'] == 'finished'
         admin('/usr/bin/test', '-f', LEDGER / run)
         receipt = self.settlement(old, run, 'finished', 'revoked')
