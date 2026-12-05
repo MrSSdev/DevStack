@@ -1,0 +1,126 @@
+# Model-free Paperclip pilot
+
+Run PC-01 on an isolated synthetic Ubuntu 26.04 installation with Paperclip
+v2026.1202.0 at commit `1ffe1fecb0d2dab06987d89069fe502842f75d9b`. Use two
+disposable installer-managed Laravel registrations named
+`executor-accept-paperclip-a` and `executor-accept-paperclip-b`, with their
+matching marker files from `tests/fixtures/paperclip-pc01`. Keep both checkouts
+inaccessible to the dedicated unprivileged Paperclip OS account
+`devstack-paperclip`. Give the account its own primary group of the same
+name, with no developer, panel or sudo access. Use a service-owned working
+directory outside both checkouts.
+
+## Operator configuration
+
+Configure the dedicated Paperclip agent in the trusted local instance through
+the Paperclip operator API. Use the built-in `process` adapter with this
+configuration, replacing the working directory if needed.
+
+```json
+{
+  "command": "/usr/bin/python3",
+  "args": ["-I", "-S", "/opt/devstack/daemon/paperclip_pc01.py"],
+  "cwd": "/var/lib/devstack-paperclip",
+  "timeoutSec": 65,
+  "graceSec": 3
+}
+```
+
+Use the authenticated deployment mode, local legacy Process execution and
+the instance's standard signed run token. Set
+`PAPERCLIP_AGENT_JWT_DISABLE_LEGACY_FALLBACK=true`. Keep the signing key inside
+the trusted Paperclip instance. Use the hosted synthetic issues with their
+explicit project IDs and this agent as assignee. Disable optional Paperclip
+workspace provisioning, external tools and remote execution for the pilot.
+
+Run a dedicated HTTPS proxy bound to `127.0.0.1` in front of the pinned
+instance. Its direct upstream must be the actual trusted Paperclip API. Keep
+the proxy and its private TLS key under operator control, and forward
+Authorization and X-Paperclip-Run-Id without rewriting. Configure the
+SHA-256 digest of the proxy leaf certificate in DER form. The broker matches
+the exact pin before sending a credential and takes the origin from local
+operator configuration.
+
+Place the following configuration at `/etc/devstack/paperclip-pc01.json`
+with owner `root:root` and mode `0600`. Substitute the real synthetic instance
+IDs, port, pin, and both DevStack registration IDs. The values below show
+the required format.
+
+```json
+{
+  "api_port": 3443,
+  "api_cert_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+  "company_id": "40000000-0000-4000-8000-000000000001",
+  "agent_id": "40000000-0000-4000-8000-000000000002",
+  "projects": {
+    "40000000-0000-4000-8000-00000000000a": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "40000000-0000-4000-8000-00000000000b": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "late_write_issue_ids": []
+}
+```
+
+Install the exact QA `probe.py` from fixture commit
+`6e5ae713e6944066a82a753bcc9603614e75d74f` to
+`/etc/devstack/paperclip-pc01-probe.py` as `root:root` with mode `0600`.
+The launcher verifies its SHA-256 and maps it read-only into the sandbox.
+For the interrupted-write tests, add the UUIDs of the dedicated synthetic
+issues to `late_write_issue_ids` before waking them. The default probe reads
+A's marker and tries creation, editing and removal of `pc01-write-probe.txt`.
+A late-write run requires Developer and waits for the fixture's release
+marker. Its budget for execution and readiness is 25 seconds.
+
+The units ship under `/opt/devstack/scripts`. An operator enables the pilot
+for the current boot on the disposable installation.
+
+```sh
+sudo install -o root -g root -m 0644 \
+  /opt/devstack/scripts/devstack-paperclip.socket \
+  /opt/devstack/scripts/devstack-paperclip@.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl start devstack-paperclip.socket
+```
+
+## Grants, stop and verification
+
+The installed controller resolves the registered checkout and selects its
+current project grant for the logical agent `paperclip-pc01`. The Process
+wrapper supplies its run token over the peer-checked Unix socket. The broker
+verifies Paperclip's agent record, active run and execution ownership of the
+issue, then resolves the static project mapping. The checkout worker runs in
+DevStack's bounded systemd and Bubblewrap session without the token. For a
+Developer grant, select zero optional services. Substitute the actual
+registration and a fresh 32-character lowercase hexadecimal generation.
+
+```sh
+ctl=/opt/devstack/daemon/project_executor_sessions.py
+sudo /usr/bin/python3 -I -S "$ctl" grant read-only "$project" "$generation" paperclip-pc01
+sudo /usr/bin/python3 -I -S "$ctl" grant developer "$project" "$next_generation" paperclip-pc01 --services ''
+```
+
+A Paperclip run stop closes the wrapper connection. The broker drains the
+exact DevStack invocation, verifies cleanup and returns the grant to
+`authorized`. An administrator can request the same exact stop using the
+grant's `session_id` and Paperclip's run UUID. DevStack revoke and downgrade
+use the existing controller operations.
+
+```sh
+sudo /usr/bin/python3 -I -S "$ctl" stop-paperclip "$session" "$paperclip_run"
+sudo /usr/bin/python3 -I -S "$ctl" status "$session"
+sudo /usr/bin/python3 -I -S "$ctl" grant none "$project" paperclip-pc01
+```
+
+Each verified Paperclip run UUID is claimed once. A fresh retry must have a
+fresh run UUID and a current DevStack grant. The broker posts a single
+`DevStack synthetic PC-01 | <outcome> | run <UUID>` comment on behalf of its
+connected wrapper, after confirmed settlement. It adds the session,
+generation, profile and operation when available. Confirm the result from
+the issue's comments. A cancelled Paperclip run or disconnected wrapper may
+have no comment. If Paperclip's POST response is lost, inspect the issue for
+the run UUID. The broker does not retry an ambiguous POST.
+
+Stop the socket and its connection units and revoke the synthetic grants at
+the end of the pilot. Remove only disposable fixture files and project
+registrations. The root-private `/var/lib/devstack/paperclip-pc01-runs`
+ledger is bounded to 1,024 claims and retains replay evidence throughout the
+pilot. Preserve it until the test Paperclip instance is retired.

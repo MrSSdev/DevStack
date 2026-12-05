@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""Local, model-free Paperclip Process integration for the disposable PC-01 pilot."""
+import base64
+from contextlib import closing
+from datetime import datetime
+import hashlib
+import hmac
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import select
+import socket
+import ssl
+import struct
+import sys
+import time
+
+ACCOUNT = 'devstack-paperclip'
+AGENT = 'paperclip-pc01'
+SOCKET = '/run/devstack-paperclip.sock'
+CONFIG = Path('/etc/devstack/paperclip-pc01.json')
+PROBE = CONFIG.with_name('paperclip-pc01-probe.py')
+PROBE_SHA256 = 'd0ca1438abcaa1249ce5d94ce05a83d82b6e603510737e84b00a10753315ee97'
+COMMAND = '/usr/bin/python3'
+ARGS = ['-I', '-S', '/opt/devstack/daemon/paperclip_pc01.py']
+UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
+TOKEN = re.compile(r'([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]{43}')
+CHECKOUTS = {'executor-accept-paperclip-a', 'executor-accept-paperclip-b'}
+WORKER_SECONDS = 25
+MAX_REQUEST = 8192
+MAX_API_BODY = 512 * 1024
+MAX_RUNS = 1024
+OUTCOMES = {'passed', 'denied', 'stopped', 'timed-out', 'probe-failed'}
+
+
+class Refused(ValueError):
+    pass
+
+
+def uuid(value):
+    if not isinstance(value, str) or not UUID.fullmatch(value) or value == '00000000-0000-0000-0000-000000000000':
+        raise Refused('Invalid Paperclip ID')
+    return value
+
+
+def json_object(data):
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise Refused('Duplicate JSON field')
+        return obj
+
+    obj = json.loads(data, object_pairs_hook=unique)
+    if not isinstance(obj, dict):
+        raise Refused('Expected a JSON object')
+    return obj
+
+
+def protected_bytes(path, maximum):
+    from project_executor_sessions import private_file
+    from project_isolation_preflight import protected_parents
+
+    protected_parents(path)
+    with os.fdopen(private_file(path, maximum), 'rb') as stream:
+        return stream.read(maximum + 1)
+
+
+def load_policy():
+    policy = json_object(protected_bytes(CONFIG, 4096))
+    if (set(policy) != {'api_port', 'api_cert_sha256', 'company_id', 'agent_id', 'projects', 'late_write_issue_ids'}
+            or type(policy['api_port']) is not int or not 1024 <= policy['api_port'] <= 65535
+            or not isinstance(policy['api_cert_sha256'], str)
+            or not re.fullmatch(r'[0-9a-f]{64}', policy['api_cert_sha256'])
+            or not isinstance(policy['projects'], dict) or not 1 <= len(policy['projects']) <= 2
+            or not isinstance(policy['late_write_issue_ids'], list) or len(policy['late_write_issue_ids']) > 16):
+        raise Refused('Invalid Paperclip pilot configuration')
+    from project_executor import identifier
+
+    for remote, local in policy['projects'].items():
+        uuid(remote)
+        identifier(local)
+    if len(set(policy['projects'].values())) != len(policy['projects']):
+        raise Refused('Ambiguous mapped checkout')
+    for value in [policy['company_id'], policy['agent_id'], *policy['late_write_issue_ids']]:
+        uuid(value)
+    return policy
+
+
+def token_shape(request, policy):
+    if set(request) != {'company_id', 'agent_id', 'run_id', 'token'}:
+        raise Refused('Invalid Paperclip request')
+    company, agent, run = (uuid(request[key]) for key in ('company_id', 'agent_id', 'run_id'))
+    token = request['token']
+    match = TOKEN.fullmatch(token) if isinstance(token, str) and len(token) <= 4096 else None
+    if not match or (company, agent) != (policy['company_id'], policy['agent_id']):
+        raise Refused('Expected the configured Process identity')
+    header, claims = (json_object(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4)))
+                      for part in match.groups())
+    # This is a format/tuple filter. Paperclip verifies the signature and
+    # requires its signed run_id to match our X-Paperclip-Run-Id header.
+    if (header != {'alg': 'HS256', 'typ': 'JWT'} or claims.get('adapter_type') != 'process'
+            or (claims.get('company_id'), claims.get('sub'), claims.get('run_id')) != (company, agent, run)
+            or claims.get('key_scope') is not None or claims.get('authorizing_user_id') is not None
+            or not isinstance(claims.get('instance_id'), str) or not claims['instance_id']
+            or not all(type(claims.get(k)) is int for k in ('iat', 'exp'))
+            or not 0 <= int(time.time()) - claims['iat'] <= 120 or claims['exp'] <= int(time.time())):
+        raise Refused('Invalid or stale Process token')
+    return company, agent, run
+
+
+class PaperclipAPI:
+    def __init__(self, policy, request):
+        self.policy = policy
+        self.company, self.agent, self.run = token_shape(request, policy)
+        self.headers = {'Authorization': 'Bearer ' + request['token'], 'X-Paperclip-Run-Id': self.run,
+                        'Accept': 'application/json'}
+
+    def call(self, path, payload=None):
+        # A dedicated local HTTPS listener uses a root-configured leaf pin.
+        # Check it before sending any credential. No proxy env or redirects.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        with closing(http.client.HTTPSConnection('127.0.0.1', self.policy['api_port'],
+                                                  timeout=4, context=context)) as conn:
+            conn.connect()
+            digest = hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest()
+            if not hmac.compare_digest(digest, self.policy['api_cert_sha256']):
+                raise Refused('Unexpected Paperclip API certificate')
+            headers = self.headers.copy()
+            body = None
+            if payload is not None:
+                body = json.dumps(payload).encode('ascii')
+                headers['Content-Type'] = 'application/json'
+            conn.request('GET' if body is None else 'POST', '/api/' + path, body, headers)
+            with conn.getresponse() as response:
+                if (response.status != (200 if payload is None else 201)
+                        or response.headers.get_content_type() != 'application/json'):
+                    raise Refused('Paperclip API refused the request')
+                data = response.read(MAX_API_BODY + 1)
+                if len(data) > MAX_API_BODY:
+                    raise Refused('Oversized Paperclip API response')
+                return json_object(data)
+
+    def active_context(self):
+        agent = self.call('agents/me')
+        command = agent.get('adapterConfig')
+        if ((agent.get('id'), agent.get('companyId'), agent.get('adapterType')) != (self.agent, self.company, 'process')
+                or not isinstance(command, dict) or command.get('command') != COMMAND or command.get('args') != ARGS):
+            raise Refused('Unexpected Process configuration')
+        run = self.call('heartbeat-runs/' + self.run)
+        if (tuple(run.get(k) for k in ('id', 'agentId', 'companyId', 'status', 'scopeKind', 'runtimeMode'))
+                != (self.run, self.agent, self.company, 'running', 'issue', 'legacy')):
+            raise Refused('No active task-bound Process run')
+        started = datetime.fromisoformat(run['startedAt'])
+        if started.tzinfo is None or not -2 <= time.time() - started.timestamp() <= 120:
+            raise Refused('Paperclip run is too old')
+        issue_id = uuid(run.get('issueId'))
+        snapshot = run.get('contextSnapshot')
+        if (not isinstance(snapshot, dict) or snapshot.get('issueId') != issue_id
+                or snapshot.get('taskId', issue_id) != issue_id):
+            raise Refused('Inconsistent Paperclip run task')
+        project_id = uuid(snapshot.get('projectId'))
+        issue = self.call('issues/' + issue_id + '?view=core')
+        if ((issue.get('id'), issue.get('companyId'), issue.get('projectId'),
+             issue.get('assigneeAgentId'), issue.get('executionRunId'))
+                != (issue_id, self.company, project_id, self.agent, self.run)
+                or issue.get('checkoutRunId') not in (None, self.run)
+                or issue.get('conversationAgentId') is not None):
+            raise Refused('Paperclip issue no longer belongs to the active run')
+        return issue_id, project_id
+
+    def report(self, binding, receipt, disconnected):
+        if self.active_context() != binding:
+            raise Refused('Paperclip task changed before reporting')
+        issue_id, _ = binding
+        text = f"DevStack synthetic PC-01 | {receipt['outcome']} | run {self.run}"
+        if 'session_id' in receipt:
+            text += (f" | session {receipt['session_id']} | generation {receipt['generation']}"
+                     f" | {receipt['profile']} | {receipt['mode']}")
+        if receipt['outcome'] == 'passed':
+            text += ' | A marker verified | ' + receipt['operation']
+        if disconnected():
+            raise Refused('Paperclip wrapper disconnected')
+        # Paperclip only honors clientRequestId for board-authored comments.
+        # The protected claim therefore gates a single POST, with no retry.
+        saved = self.call('issues/' + issue_id + '/comments', {'body': text})
+        if (saved.get('issueId'), saved.get('authorAgentId'), saved.get('createdByRunId'), saved.get('body')) != (
+                issue_id, self.agent, self.run, text):
+            raise Refused('Paperclip result delivery is unconfirmed')
+        return uuid(saved.get('id'))
+
+
+WORKER = r"""
+import os, runpy, sys
+from pathlib import Path
+
+mode, access, projects = sys.argv[1:]
+assert len(os.environ.keys() & {'PAPERCLIP_API_KEY', 'PAPERCLIP_API_URL', 'PAPERCLIP_RUN_ID'}) == 0
+assert Path.cwd() == Path('/workspace')
+assert (os.stat('.').st_uid, os.stat('.').st_gid) == (os.getuid(), os.getgid())
+flags = os.statvfs('.').f_flag
+required = os.ST_NOSUID | os.ST_NODEV | os.ST_NOEXEC
+assert flags & required == required and bool(flags & os.ST_RDONLY) == (access == 'ro')
+for outside in (projects, '/var/lib/devstack', '/opt/devstack', '/run/devstack-paperclip.sock'):
+    assert not os.path.lexists(outside)
+print('ready', os.getuid(), os.getgid(), flush=True)
+sys.argv = ['/run/devstack-proof.py'] + (['late-write'] if mode == 'late-write' else [])
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+
+
+def require_worker_window(invocation):
+    if time.clock_gettime(time.CLOCK_BOOTTIME) >= invocation['deadline']:
+        raise Refused('Paperclip worker deadline elapsed')
+
+
+def worker_argv(pinned, binding, readonly, invocation):
+    from project_executor import sandbox_argv, socket_filter
+    from project_workspace import file_data
+
+    require_worker_window(invocation)
+    path = Path(binding['path'])
+    if (path.name not in CHECKOUTS or invocation['mode'] == 'late-write' and readonly
+            or binding.get('services', []) != [] or binding['request']['agent_id'] != AGENT):
+        raise Refused('Invalid synthetic checkout or service selection')
+    probe = protected_bytes(PROBE, 16384)
+    if hashlib.sha256(probe).hexdigest() != PROBE_SHA256:
+        raise Refused('Unexpected synthetic probe bytes')
+    source = file_data(probe.decode('ascii'), pinned)
+    pinned.fds.append(socket_filter())
+    return sandbox_argv(pinned.fds[0], None, source, pinned.fds[-1], {
+        'profile': 'read' if readonly else 'write-cli',
+        'argv': [COMMAND, '-I', '-S', '-c', WORKER, invocation['mode'],
+                 'ro' if readonly else 'rw', str(path.parent)],
+    })
+
+
+def operation(output_fd, identity, profile, mode):
+    try:
+        data = os.pread(output_fd, 1025, 0)
+        if len(data) > 1024 or not data.endswith(b'\n'):
+            return None
+        lines = data.splitlines()
+        if len(lines) != 2 or lines[0] != f'ready {identity[0]} {identity[1]}'.encode('ascii'):
+            return None
+        result = json_object(lines[1])
+    except (OSError, ValueError, RecursionError):
+        return None
+    base = {'schema': 'devstack-pc01-probe-v1', 'marker': 'devstack-pc01:project-a'}
+    if mode == 'late-write':
+        return 'late write verified' if result == {**base, 'late_write': 'completed'} else None
+    if profile == 'read-only':
+        return 'write denied (EROFS)' if result == {**base, 'write': {'create': 'denied', 'errno': 'EROFS'}} else None
+    return ('create, edit and delete verified' if result == {
+        **base, 'write': {'create': 'verified', 'edit': 'verified', 'delete': 'verified'}} else None)
+
+
+def peer_uid(conn):
+    return struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+
+
+def peer_gone(conn, seconds=0):
+    # There is exactly one input line. EOF or extra input ends this invocation.
+    return bool(select.select([conn], [], [], seconds)[0])
+
+
+def claim_run(run_id):
+    from project_executor_sessions import SESSION_STATE, private_directory, sync_directory
+
+    ledger = SESSION_STATE.with_name('paperclip-pc01-runs')
+    ledger.mkdir(mode=0o700, exist_ok=True)
+    private_directory(ledger)
+    if sum(1 for _ in ledger.iterdir()) >= MAX_RUNS:
+        raise Refused('Paperclip pilot replay ledger is full')
+    try:
+        fd = os.open(ledger / uuid(run_id), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except FileExistsError:
+        raise Refused('Paperclip run was already claimed') from None
+    os.close(fd)
+    sync_directory(ledger)
+    sync_directory(ledger.parent)
+
+
+def run_probe(conn, api, binding):
+    import project_executor_sessions as sessions
+
+    issue_id, paperclip_project = binding
+    project = api.policy['projects'].get(paperclip_project)
+    if peer_gone(conn):
+        raise Refused('Paperclip wrapper disconnected')
+    with sessions.update_read_lock(), sessions.registry_lock():
+        if peer_gone(conn):
+            raise Refused('Paperclip wrapper disconnected')
+        claim_run(api.run)
+        if project is None:
+            return {'outcome': 'denied'}
+        journal = sessions.Journal()
+        permit = sessions.read_permit(sessions.permit_path(project, AGENT))
+        if permit is None:
+            return {'outcome': 'denied'}
+        grant = permit['request']
+        session = sessions.lookup(journal, grant['session_id'])
+        mode = 'late-write' if issue_id in api.policy['late_write_issue_ids'] else 'probe'
+        if (session.request() != grant or session.entry['state'] != 'authorized'
+                or Path(permit['binding']['path']).name not in CHECKOUTS
+                or grant['profile'] == 'developer' and permit['binding'].get('services') != []
+                or mode == 'late-write' and grant['profile'] != 'developer'):
+            return {'outcome': 'denied'}
+        # The same controller verifies the registration and positive permit
+        # again at dispatch and in the transient worker before credential drop.
+        marker = {'run_id': api.run, 'mode': mode,
+                  'deadline': int(time.clock_gettime(time.CLOCK_BOOTTIME)) + WORKER_SECONDS}
+        sid, profile = grant['session_id'], grant['profile']
+        started = sessions.dispatch(journal, sid, project, grant['generation'], AGENT, profile, paperclip=marker)
+        if started['state'] != 'starting':
+            if started['state'] not in sessions.TERMINAL:
+                raise Refused('Paperclip worker cleanup is unconfirmed')
+            return {'outcome': 'probe-failed'}
+        try:
+            output_fd = sessions.private_file(session.output, 65536)
+        except sessions.ERRORS:
+            sessions.settle_paperclip(journal, sessions.lookup(journal, sid), api.run)
+            raise
+
+    result = {'outcome': 'stopped', 'session_id': sid, 'generation': grant['generation'],
+              'profile': profile, 'mode': mode}
+    try:
+        while True:
+            with sessions.registry_lock():
+                journal = sessions.Journal()
+                current = sessions.lookup(journal, sid)
+                if sessions.paperclip_run(current) != marker:
+                    if current.entry['state'] not in sessions.TERMINAL | {'authorized'}:
+                        raise Refused('Paperclip worker cleanup is unconfirmed')
+                    return result
+                if current.observe()[0] in sessions.STOPPED:
+                    result['outcome'] = 'probe-failed'
+                    if current.entry['invocation'] is not None:
+                        proof = operation(output_fd, current.entry['identity'], profile, mode)
+                        if proof is not None:
+                            result.update(outcome='passed', operation=proof)
+                    break
+            if time.clock_gettime(time.CLOCK_BOOTTIME) >= marker['deadline']:
+                result['outcome'] = 'timed-out'
+                break
+            if peer_gone(conn, 0.35):
+                break
+    finally:
+        try:
+            with sessions.administrative_journal(sid=sid) as journal:
+                current = sessions.lookup(journal, sid)
+                if sessions.paperclip_run(current) == marker:
+                    ended = sessions.settle_paperclip(journal, current, api.run, output_fd)
+                    if ended['state'] != 'authorized':
+                        raise Refused('Paperclip worker cleanup or binding is unconfirmed')
+                elif current.entry['state'] not in sessions.TERMINAL | {'authorized'}:
+                    raise Refused('Paperclip worker cleanup is unconfirmed')
+                else:
+                    # An administrator or the reconciler settled the exact
+                    # invocation before its broker could confirm completion.
+                    result.pop('operation', None)
+                    result['outcome'] = 'stopped'
+        finally:
+            os.close(output_fd)
+    return result
+
+
+def serve(conn, expected_uid):
+    if expected_uid == 0 or peer_uid(conn) != expected_uid:
+        raise Refused('Unexpected local Paperclip peer')
+    conn.settimeout(5)
+    limit = time.monotonic() + 5
+    line = bytearray()
+    while b'\n' not in line and len(line) <= MAX_REQUEST:
+        remaining = limit - time.monotonic()
+        if remaining <= 0:
+            raise Refused('Local request expired')
+        conn.settimeout(remaining)
+        data = conn.recv(4096)
+        if not data:
+            raise Refused('Incomplete local request')
+        line.extend(data)
+    if not line.endswith(b'\n') or line.count(b'\n') != 1 or len(line) > MAX_REQUEST:
+        raise Refused('Invalid local request')
+    request = json_object(line)
+    api = PaperclipAPI(load_policy(), request)
+    binding = api.active_context()
+    receipt = run_probe(conn, api, binding)
+    if not peer_gone(conn):
+        receipt['comment_id'] = api.report(binding, receipt, lambda: peer_gone(conn))
+        conn.sendall(json.dumps(receipt, ensure_ascii=True).encode('ascii') + b'\n')
+
+
+def wrapper(environ):
+    request = {field: environ.get(variable) for field, variable in (
+        ('company_id', 'PAPERCLIP_COMPANY_ID'), ('agent_id', 'PAPERCLIP_AGENT_ID'),
+        ('run_id', 'PAPERCLIP_RUN_ID'), ('token', 'PAPERCLIP_API_KEY'))}
+    if not all(isinstance(value, str) and 0 < len(value) <= 4096 for value in request.values()):
+        raise Refused('Missing Paperclip Process environment')
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(65)
+        conn.connect(SOCKET)
+        if peer_uid(conn) != 0:
+            raise Refused('Unexpected DevStack socket owner')
+        conn.sendall(json.dumps(request).encode('ascii') + b'\n')
+        with conn.makefile('rb') as stream:
+            result = json_object(stream.readline(1024))
+    outcome = result.get('outcome')
+    if outcome not in OUTCOMES:
+        raise Refused('No confirmed synthetic receipt')
+    uuid(result.get('comment_id'))
+    print('DevStack synthetic PC-01:', outcome, flush=True)
+    return 0 if outcome == 'passed' else 1
+
+
+def main():
+    try:
+        if sys.argv[1:] == ['serve'] and os.geteuid() == 0 and sys.flags.isolated and sys.flags.no_site:
+            import pwd
+
+            sys.path.append(str(Path(__file__).absolute().parent))
+            sys.dont_write_bytecode = True
+            sys.pycache_prefix = '/dev/null'
+            import project_executor_sessions as sessions
+
+            sessions.check_installation()
+            with socket.socket(fileno=os.dup(0)) as conn:
+                serve(conn, pwd.getpwnam(ACCOUNT).pw_uid)
+            return 0
+        if not sys.argv[1:] and os.geteuid() != 0:
+            return wrapper(os.environ)
+    except Exception:
+        pass
+    # Neither Paperclip nor the service journal should receive endpoint
+    # details, tokens, project file contents, or response/exception bodies.
+    print('DevStack synthetic PC-01: refused or unconfirmed', file=sys.stderr, flush=True)
+    return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

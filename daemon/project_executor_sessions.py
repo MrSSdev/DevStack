@@ -26,7 +26,7 @@ MODULES = (
     'project_pilot.py', 'project_isolation_preflight.py', 'project_runtime_identity.py',
     'project_idmap.py', 'project_mounts.py', 'project_access.py', 'project_data_views.py',
     'project_runtime.py', 'project_http.py', 'project_lifecycle.py', 'devstackd.py',
-    'managed_services.py', 'ai_project_tools.py',
+    'managed_services.py', 'ai_project_tools.py', 'paperclip_pc01.py',
 )
 
 
@@ -984,6 +984,41 @@ def remove_channel(session):
             raise SessionError('Unexpected terminal endpoint')
         endpoint.unlink()
         sync_directory(session.record)
+    marker = session.record / 'paperclip-pc01.json'
+    if os.path.lexists(marker):
+        os.close(private_file(marker, 1024))
+        marker.unlink()
+        sync_directory(session.record)
+
+
+def paperclip_run(session):
+    marker = session.record / 'paperclip-pc01.json'
+    try:
+        fd = private_file(marker, 1024)
+    except FileNotFoundError:
+        return None
+    from paperclip_pc01 import uuid
+
+    with os.fdopen(fd, 'rb') as stream:
+        invocation = json.load(stream)
+    if (not isinstance(invocation, dict) or set(invocation) != {'run_id', 'mode', 'deadline'}
+            or invocation['mode'] not in ('probe', 'late-write')
+            or type(invocation['deadline']) is not int or invocation['deadline'] <= 0):
+        raise SessionError('Invalid Paperclip invocation')
+    uuid(invocation['run_id'])
+    return invocation
+
+
+def settle_paperclip(journal, session, run_id, output_fd=None):
+    """Stop this invocation only and preserve the authorized grant after verified cleanup."""
+    invocation = paperclip_run(session)
+    if invocation is None or invocation['run_id'] != run_id:
+        raise SessionError('Paperclip invocation is no longer active')
+    if session.entry['state'] not in {'starting', 'running'}:
+        raise SessionError('Paperclip invocation cannot be settled')
+    if output_fd is not None and not os.path.samestat(os.fstat(output_fd), session.output.lstat()):
+        raise SessionError('Paperclip invocation output has changed')
+    return return_to_grant(journal, session)
 
 
 def stop(journal, session, reason='stopped'):
@@ -1122,14 +1157,22 @@ def refresh(journal, session):
             allowed = False
         if not allowed:
             return stop(journal, session, 'revoked')
+    pilot = paperclip_run(session)
     if entry['state'] == 'authorized':
         try:
             verified_binding(session, identity_slot='s', expected_binding=entry['binding'], live=True)
+            # A bridge can disappear after marking the invocation and before enqueue.
+            if pilot is not None and time.clock_gettime(time.CLOCK_BOOTTIME) >= pilot['deadline']:
+                if session.observe()[0] != 'absent' or os.path.lexists(session.output):
+                    return stop(journal, session, 'proof-incomplete')
+                remove_channel(session)
             return result(entry)
         except ERRORS:
             return stop(journal, session, 'binding-changed')
     if entry['state'] in {'reserved', 'stopping'}:
         return stop(journal, session, 'start-failed')
+    if pilot is not None and time.clock_gettime(time.CLOCK_BOOTTIME) >= pilot['deadline']:
+        return settle_paperclip(journal, session, pilot['run_id'])
     try:
         state, invocation = session.observe()
     except ERRORS:
@@ -1142,6 +1185,10 @@ def refresh(journal, session):
     if state == 'deactivating':
         return result({**entry, 'state': 'stopping'})
     if state in STOPPED:
+        if pilot is not None:
+            # The broker owns the result and exact open output inode. The
+            # deadline above is the fallback when the broker is lost.
+            return result(entry)
         try:
             passed = entry['invocation'] is not None and session.proof() == 'passed'
         except ERRORS:
@@ -1292,15 +1339,24 @@ def enqueue(journal, session, identity, binding):
         return stop(journal, session, 'start-failed')
 
 
-def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listener=None, read_tools=False):
+def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listener=None,
+             read_tools=False, paperclip=None):
     session = lookup(journal, sid)
     request = session.request()
     if (profile not in AGENT_PROFILES or
             (profile, project_id, generation, agent_id) !=
             tuple(request[k] for k in ('profile', 'project_id', 'generation', 'agent_id'))):
         raise SessionError('No matching agent grant')
-    if session.entry['state'] != 'authorized' or not permitted(session):
+    if session.entry['state'] != 'authorized' or not permitted(session) or paperclip_run(session) is not None:
         raise SessionError('Agent grant is no longer available')
+    # Serialize a pilot writer with any other developer worker on its checkout.
+    if profile == 'developer':
+        for other_id, other in journal.records.items():
+            if (other_id != sid and other['state'] in {'starting', 'running', 'stopping', 'recovery_required'}
+                    and other['request']['project_id'] == project_id
+                    and other['request']['profile'] in {CHECKOUT_RW, 'developer'}
+                    and (paperclip is not None or paperclip_run(DurableSession(journal.base, other_id, other)) is not None)):
+                raise SessionError('A developer worker already occupies the pilot checkout')
     if session.observe()[0] != 'absent':
         raise SessionError('Previous executor unit still awaits collection')
     try:
@@ -1331,6 +1387,8 @@ def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listene
         # connects to the pinned endpoint after dropping credentials.
         endpoint.chmod(0o666)
         listener.listen(1)
+    if paperclip is not None:
+        replace_private(session.record / 'paperclip-pc01.json', encoded(paperclip))
     return enqueue(journal, session, session.entry['identity'], session.entry['binding'])
 
 
@@ -1360,7 +1418,8 @@ def launch(journal, session, nonce):
                 raise SessionError('Agent permission was withdrawn')
             publish_permit(session.entry)
     try:
-        launch_registered_locked(session, binding=entry['binding'], hold_seconds=20)
+        launch_registered_locked(session, binding=entry['binding'], hold_seconds=20,
+                                 paperclip=paperclip_run(session))
     except ERRORS as exc:
         if os.path.lexists(session.record / 'terminal.sock'):
             import syslog
@@ -1606,6 +1665,13 @@ def main(argv):
                 with recover_on_storage_error(sid=sid):
                     session = lookup(journal, sid)
                 return stop(journal, session) if action == 'stop' else refresh(journal, session)
+        case ['stop-paperclip', sid, run_id]:
+            from paperclip_pc01 import uuid
+
+            identifier(sid)
+            uuid(run_id)
+            with administrative_journal(sid=sid) as journal:
+                return settle_paperclip(journal, lookup(journal, sid), run_id)
         case ['launch', sid, nonce]:
             close_inherited_fds()
             with registry_lock():
