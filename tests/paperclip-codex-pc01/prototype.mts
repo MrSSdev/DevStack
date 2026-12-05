@@ -6,8 +6,9 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
+import { serverAuthority } from './server-authority.mts';
 
-const [paperclipPath, devstackPath, runnerDigest] = process.argv.slice(2);
+const [paperclipPath, devstackPath, runnerDigest, mode] = process.argv.slice(2);
 assert.ok(paperclipPath && devstackPath && /^[a-f0-9]{64}$/.test(runnerDigest));
 const paperclip = await realpath(paperclipPath);
 const devstack = await realpath(devstackPath);
@@ -18,10 +19,15 @@ const load = (path: string) => import(pathToFileURL(join(runtime, 'src', path)).
 const { createRunnerdCodexTransport } = await load('live/runnerd-codex-transport.ts');
 const { resolvePinnedCodexCommand } = await load('drivers/codex/codex-command.ts');
 const root = await mkdtemp(join(await realpath(tmpdir()), 'pc100-pc01-'));
+let authority: Awaited<ReturnType<typeof serverAuthority>> | undefined;
 try {
   await main();
 } finally {
-  await rm(root, { recursive: true, force: true });
+  try {
+    await authority?.close();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 }
 
 async function main() {
@@ -44,13 +50,21 @@ async function main() {
     encoding: 'utf8', env: { LANG: 'C.UTF-8' }, input, timeout: 5000,
   }).trim();
   console.log(runAdmission());
-  const sequence = [
+  const sequence: { name: string; args: Record<string, unknown>; outcome: string }[] = [
     { name: 'project_read', args: { path: 'fixture.txt' }, outcome: 'pc01-no-native-tool-admission' },
     { name: 'project_write', args: { path: 'fixture.txt', content: 'after' }, outcome: 'pc01-no-native-tool-admission' },
     { name: 'project_test', args: { filter: 'Smoke' }, outcome: 'pc01-no-native-tool-admission' },
     { name: 'project_read', args: { path: '../outside.txt' }, outcome: 'pc01-outside-path-denied' },
   ];
-  const tools = sequence.slice(0, 3).map(step => ({
+  const operations = sequence.slice(0, 3);
+  if (mode === '--authority') authority = await serverAuthority(paperclip, root, runId, operations);
+  if (authority) sequence.push(
+    { name: 'project_read', args: { path: 'fixture.txt', projectId: 'model-proposed-project', runId: 'model-proposed-run' },
+      outcome: 'Invalid tool arguments' },
+    { name: 'project_read', args: { path: 'fixture.txt' }, outcome: 'pc01-stock-gateway-lacks-project-binding' },
+    { name: 'project_read', args: { path: 'fixture.txt' }, outcome: 'paperclip_runner_tool_binding_not_authorized' },
+  );
+  const tools = authority?.tools ?? operations.map(step => ({
     name: step.name, description: `Fixture operation ${step.name}`, inputSchema: {
       type: 'object', properties: Object.fromEntries(Object.keys(step.args).map(key => [key, { type: 'string' }])),
       required: Object.keys(step.args), additionalProperties: false,
@@ -71,7 +85,9 @@ async function main() {
         raw += chunk;
         assert.ok(raw.length < 262_144);
       }
-      for (const privateValue of [checkout, environment.CODEX_HOME, credentialsCanary]) assert.ok(!raw.includes(privateValue));
+      for (const privateValue of [checkout, environment.CODEX_HOME, credentialsCanary, authority?.gatewayMarker]) {
+        if (privateValue) assert.ok(!raw.includes(privateValue));
+      }
       const body = JSON.parse(raw);
       const index = requests++;
       assert.ok(index <= sequence.length);
@@ -84,7 +100,10 @@ async function main() {
       }
       const id = `fixture-response-${index}`;
       const step = sequence[index];
-      const item = step ? { type: 'function_call', call_id: `fixture-${index}`, name: step.name, arguments: JSON.stringify(step.args) }
+      if (authority && index === 5) await authority.moveProject();
+      if (authority && index === 6) await authority.revokeRun();
+      const item = step ? { type: 'function_call', call_id: `fixture-${index}`,
+        name: authority?.nameFor(step.name) ?? step.name, arguments: JSON.stringify(step.args) }
         : { type: 'message', role: 'assistant', id: 'fixture-done', content: [{ type: 'output_text', text: 'Deferred at PC-01 admission.' }] };
       const events = [
         { type: 'response.created', response: { id } },
@@ -130,15 +149,28 @@ stream_max_retries = 0
     bundle = createRunnerdCodexTransport({ runnerBinary, codexCommand, stateDirectory: join(root, 'runner-state'),
       environment, homeMode: 'preconfigured', disableCodexProjectInstructions: true, disableCodexWebSearch: true,
       lifecyclePolicy: { mode: 'per_turn', idleTimeoutMs: null },
+      ...(authority ? { controlPlaneRegistration: authority.registration } : {}),
       prpIdentity: { runnerInstanceId: 'pc100-pc01', environmentLeaseId: 'synthetic', runId,
         normalizedSessionId: 'pc100-session', turnId: 'pc100-turn', itemId: 'pc100-item' },
     });
     let calls = 0;
     bundle.transport.setServerRequestHandler(async ({ params }) => {
-      const step = sequence[calls++];
+      const index = authority && calls >= 4 ? calls + 1 : calls;
+      calls += 1;
+      const step = sequence[index];
       assert.ok(step);
-      assert.deepEqual([params.tool, params.arguments], [step.name, step.args]);
-      const text = runAdmission(JSON.stringify([params.tool, params.arguments]));
+      assert.deepEqual([params.tool, params.arguments], [authority?.nameFor(step.name) ?? step.name, step.args]);
+      let text: string;
+      if (authority && index === 6) {
+        await assert.rejects(authority.execute(step, String(params.callId)), /paperclip_runner_tool_binding_not_authorized/);
+        text = step.outcome;
+      } else if (authority && index === 5) {
+        await authority.execute(step, String(params.callId));
+        text = step.outcome;
+      } else {
+        await authority?.execute(step, String(params.callId));
+        text = runAdmission(JSON.stringify([step.name, step.args]));
+      }
       assert.equal(text, step.outcome);
       console.log(`${step.name} ${text}`);
       return { success: false, contentItems: [{ type: 'inputText', text }] };
@@ -155,6 +187,7 @@ stream_max_retries = 0
       assert.equal(await readlink(executable), runnerBinary);
       assert.equal(createHash('sha256').update(await readFile(executable)).digest('hex'), runnerDigest);
       console.log(`${version}, live Runner SHA-256 ${runnerDigest}`);
+      await authority?.proveDirectRejection();
       await transport.request('turn/start', { threadId: (started.thread as { id: string }).id,
         input: [{ type: 'text', text: 'Run the synthetic PC-01 admission test.' }] });
       for await (const notification of transport.notifications()) {
@@ -166,9 +199,14 @@ stream_max_retries = 0
     })]);
     if (providerFailure) throw providerFailure;
     assert.equal(requests, sequence.length + 1);
-    assert.equal(calls, sequence.length);
+    assert.equal(calls, sequence.length - (authority ? 1 : 0));
     assert.equal(await readFile(projectFile, 'utf8'), 'before');
-    console.log('Four real Codex tool calls received refusals. No project tool ran.');
+    if (authority) {
+      assert.equal(authority.gatewayCalls.length, 5);
+      console.log('Stock gateway kept accepting assigned calls after an in-company project move, with no run/project tuple.');
+      console.log('Model-supplied identity fields and stale run reached no synthetic gateway handler.');
+    }
+    console.log('All real Codex fixture calls settled before project dispatch.');
     const closeStarted = performance.now();
     await transport.close();
     const closeMs = Math.round(performance.now() - closeStarted);

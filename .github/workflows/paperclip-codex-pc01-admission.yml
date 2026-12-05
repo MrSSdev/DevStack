@@ -71,6 +71,16 @@ jobs:
             "$GITHUB_WORKSPACE/tests/paperclip-codex-pc01/prototype.mts" \
             "$GITHUB_WORKSPACE/.pc100-paperclip" "$GITHUB_WORKSPACE/.pc100-pc01" "$digest" \
             2>&1 | tee -a "$RUNNER_TEMP/pc100-pc01-evidence/admission.log"
+      - name: Verify stock native server authority and gateway projection in loopback only
+        run: |
+          set -euo pipefail
+          read -r digest built_path < "$RUNNER_TEMP/pc100-pc01-evidence/runner.sha256"
+          test "$built_path" = packages/paperclip-runner/runner/target/debug/paperclip-runnerd
+          bash tests/paperclip-codex-wire/isolated-ci.sh timeout --kill-after=10s 120s \
+            node --import "$GITHUB_WORKSPACE/.pc100-paperclip/packages/paperclip-runner/node_modules/tsx/dist/loader.mjs" \
+            "$GITHUB_WORKSPACE/tests/paperclip-codex-pc01/prototype.mts" \
+            "$GITHUB_WORKSPACE/.pc100-paperclip" "$GITHUB_WORKSPACE/.pc100-pc01" "$digest" --authority \
+            2>&1 | tee "$RUNNER_TEMP/pc100-pc01-evidence/authority.log"
       - name: Retain fixture evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
