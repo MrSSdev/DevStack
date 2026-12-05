@@ -194,6 +194,9 @@ stream_max_retries = 0
     const { result: started } = await receive(message => message.id === 2);
     assert.equal(started.modelProvider, "pc100_local");
     assert.equal(started.cwd, workspace);
+    assert.equal(started.approvalPolicy, "never");
+    assert.equal(started.activePermissionProfile?.id, threadParams.permissions);
+    console.log("Actual thread reported active permission profile", started.activePermissionProfile.id);
     console.log("Actual app-server opened the thread with the loopback provider and disposable cwd");
     send({ id: 3, method: "turn/start", params: {
       threadId: started.thread.id, input: [{ type: "text", text: "Run the synthetic filesystem canary." }],

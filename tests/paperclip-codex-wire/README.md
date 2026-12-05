@@ -19,17 +19,29 @@ The mock uses stdio and the Runner control plane and fixture PostgreSQL use
 loopback. Package installation and compilation happen before entering the
 namespace.
 
-This is a wire proof with synthetic data. Kernel enforcement of the Codex
-shell's filesystem policy, the DevStack controller integration, the official
-subscription login, and ASUS acceptance require separate evidence. In the
-Cloud executor, the pinned Codex CLI's sandbox smoke stopped on its
-owner-only app-server socket directory check. Independent Bubblewrap and
-`unshare` smoke tests also failed to write the UID map on the executor's
-read-only procfs. A real-Codex canary requires an Ubuntu runner that can
-launch the actual sandbox, a local deterministic inference endpoint and two
-synthetic files. The trusted provider must see its home canary, the shell
-must be denied both the home and checkout canaries, and the assigned read
-must still succeed. Keep the wire check independent of that gate.
+## Real Codex filesystem canary
+
+The separate Ubuntu 26.04 canary starts Codex 0.170.0 from Paperclip's locked
+npm dependency. It uses the pinned Runner's argument builder and thread
+parameter helper to select `paperclip-runner-workspace-only` with tool
+networking disabled. The real app-server must report that profile both from
+`config/read` and as the active profile on `thread/start`. The fixture
+records the CLI version and launch-argument digest.
+
+A deterministic HTTP Responses fixture listens only on loopback and
+rejects auth headers. It returns a single `exec_command` request followed by
+a closing message. The trusted fixture first reads all three synthetic
+files. Inside the actual Codex sandbox, the command must read the disposable
+workspace file and fail to open the provider-home and separate checkout
+files. The real app-server must report exit zero with the three expected
+markers, and the loopback fixture must receive the command result. The CI
+process drops privileges after creating a loopback-only network namespace.
+
+The canary exercises the real Codex executable and the generated Paperclip
+policy through app-server. The assigned-tool job separately exercises the
+real Runner daemon and server-side tool authority. DevStack controller
+integration, subscription sign-in, and ASUS acceptance require their own
+tests.
 
 ## Reproduce
 
@@ -54,6 +66,12 @@ The script copies the test into the disposable checkout for the duration of
 Vitest and removes it on exit. It starts Vitest with a clean environment and an
 empty credential home. The local command exercises the wire. For the separate
 network assertion, use the namespace invocation in the CI workflow.
+
+The filesystem canary requires Linux with the stock Codex sandbox working.
+Use the loopback-only invocation in `.github/workflows/paperclip-codex-sandbox-canary.yml`.
+The Cloud executor's mode-000 Codex socket directory failed the stock
+owner-only socket check. The hosted Ubuntu run supplies separate evidence
+for its own environment.
 
 An empty provider workspace has no project terminal, Git metadata, or package
 manifest. The fixed read proves one operation over the wire. Repository
