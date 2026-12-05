@@ -44,6 +44,21 @@ class Refused(ValueError):
     pass
 
 
+def admission_time_left(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise Refused('Project registry admission deadline expired')
+    return remaining
+
+
+class AdmissionSocket(ssl.SSLSocket):
+    def recv_into(self, buffer, nbytes=None, flags=0):
+        # http.client reads through a buffered socket file. Recalculate on
+        # every underlying read so partial headers or bodies cannot reset the budget.
+        self.settimeout(admission_time_left(self.deadline))
+        return super().recv_into(buffer, nbytes, flags)
+
+
 def uuid(value):
     if not isinstance(value, str) or not UUID.fullmatch(value) or value == '00000000-0000-0000-0000-000000000000':
         raise Refused('Invalid Paperclip ID')
@@ -122,15 +137,22 @@ class PaperclipAPI:
         self.headers = {'Authorization': 'Bearer ' + request['token'], 'X-Paperclip-Run-Id': self.run,
                         'Accept': 'application/json'}
 
-    def call(self, path, payload=None):
+    def call(self, path, payload=None, *, deadline=None):
         # A dedicated local HTTPS listener uses a root-configured leaf pin.
         # Check it before sending any credential. No proxy env or redirects.
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
-        with closing(http.client.HTTPSConnection('127.0.0.1', self.policy['api_port'],
-                                                  timeout=4, context=context)) as conn:
-            conn.connect()
+        address = ('127.0.0.1', self.policy['api_port'])
+        with closing(http.client.HTTPSConnection(*address, timeout=4, context=context)) as conn:
+            if deadline is None:
+                conn.connect()
+            else:
+                context.sslsocket_class = AdmissionSocket
+                with socket.create_connection(address, timeout=admission_time_left(deadline)) as tcp:
+                    tcp.settimeout(admission_time_left(deadline))
+                    conn.sock = context.wrap_socket(tcp, server_hostname=address[0])
+                conn.sock.deadline = deadline
             digest = hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest()
             if not hmac.compare_digest(digest, self.policy['api_cert_sha256']):
                 raise Refused('Unexpected Paperclip API certificate')
@@ -139,6 +161,8 @@ class PaperclipAPI:
             if payload is not None:
                 body = json.dumps(payload).encode('ascii')
                 headers['Content-Type'] = 'application/json'
+            if deadline is not None:
+                conn.sock.settimeout(admission_time_left(deadline))
             conn.request('GET' if body is None else 'POST', '/api/' + path, body, headers)
             with conn.getresponse() as response:
                 if (response.status != (200 if payload is None else 201)
@@ -147,19 +171,21 @@ class PaperclipAPI:
                 data = response.read(MAX_API_BODY + 1)
                 if len(data) > MAX_API_BODY:
                     raise Refused('Oversized Paperclip API response')
+                if deadline is not None:
+                    admission_time_left(deadline)
                 return json_object(data)
 
-    def active_context(self):
-        health = self.call('health')
+    def active_context(self, *, deadline=None):
+        health = self.call('health', deadline=deadline)
         if tuple(health.get(k) for k in ('status', 'commit', 'deploymentMode', 'deploymentExposure')) != (
                 'ok', PAPERCLIP_SHA, 'authenticated', 'private'):
             raise Refused('Expected the pinned private Paperclip instance')
-        agent = self.call('agents/me')
+        agent = self.call('agents/me', deadline=deadline)
         command = agent.get('adapterConfig')
         if ((agent.get('id'), agent.get('companyId'), agent.get('adapterType')) != (self.agent, self.company, 'process')
                 or not isinstance(command, dict) or command.get('command') != COMMAND or command.get('args') != ARGS):
             raise Refused('Unexpected Process configuration')
-        run = self.call('heartbeat-runs/' + self.run)
+        run = self.call('heartbeat-runs/' + self.run, deadline=deadline)
         if (tuple(run.get(k) for k in ('id', 'agentId', 'companyId', 'status', 'scopeKind', 'runtimeMode'))
                 != (self.run, self.agent, self.company, 'running', 'issue', 'legacy')):
             raise Refused('No active task-bound Process run')
@@ -172,7 +198,7 @@ class PaperclipAPI:
                 or snapshot.get('taskId', issue_id) != issue_id):
             raise Refused('Inconsistent Paperclip run task')
         project_id = uuid(snapshot.get('projectId'))
-        issue = self.call('issues/' + issue_id + '?view=core')
+        issue = self.call('issues/' + issue_id + '?view=core', deadline=deadline)
         if ((issue.get('id'), issue.get('companyId'), issue.get('projectId'),
              issue.get('assigneeAgentId'), issue.get('executionRunId'))
                 != (issue_id, self.company, project_id, self.agent, self.run)
@@ -484,9 +510,11 @@ def admission_locks(conn, api, binding):
     import project_executor_sessions as sessions
 
     deadline = time.monotonic() + REGISTRY_WAIT_SECONDS
-    while time.monotonic() < deadline:
+    while True:
+        admission_time_left(deadline)
         with ExitStack() as locks:
             locks.enter_context(sessions.update_read_lock())
+            admission_time_left(deadline)
             try:
                 locks.enter_context(sessions.registry_lock(blocking=False))
             except BlockingIOError:
@@ -494,18 +522,16 @@ def admission_locks(conn, api, binding):
             else:
                 if peer_gone(conn):
                     raise Refused('Paperclip wrapper disconnected')
+                admission_time_left(deadline)
                 yield
                 return
         # Reconciliation may briefly hold the registry lock. Drop the
         # maintenance lock while waiting and refresh authority outside both.
-        remaining = max(0, deadline - time.monotonic())
-        if peer_gone(conn, min(remaining, 0.25)):
+        if peer_gone(conn, min(admission_time_left(deadline), 0.25)):
             raise Refused('Paperclip wrapper disconnected')
-        if time.monotonic() >= deadline:
-            break
-        if api.active_context() != binding:
+        admission_time_left(deadline)
+        if api.active_context(deadline=deadline) != binding:
             raise Refused('Paperclip task changed while waiting for admission')
-    raise Refused('Project registry remained busy')
 
 
 def reserve_probe(conn, api, binding, listener):
