@@ -34,6 +34,7 @@ class PaperclipAdminTest(unittest.TestCase):
         self.ready = scope.enter_context(patch.object(panel, 'live_worker', return_value=True))
         self.current = scope.enter_context(patch.object(panel.time, 'clock_gettime_ns', return_value=900))
         self.receipt = scope.enter_context(patch.object(panel.pc01, 'read_settlement', return_value=None))
+        self.evidence = scope.enter_context(patch.object(panel, 'settlement_evidence', return_value=None))
         self.controller = scope.enter_context(patch.object(panel.sessions, 'run'))
         scope.enter_context(patch.object(panel, 'registered', return_value=({'isolated': True, 'slug': 'fixture'}, {}, None)))
 
@@ -56,14 +57,18 @@ class PaperclipAdminTest(unittest.TestCase):
         self.assertEqual(state['integration'], {'state': 'unknown'})
         self.assertEqual(state['active'], {'state': 'unknown'})
 
-    def test_verified_requires_exact_live_run(self):
+    def test_legacy_run_has_exact_stop_but_cannot_verify_current_policy(self):
         self.bind_run()
         state = panel.snapshot({})
-        self.assertEqual(state['integration'], {'state': 'verified'})
-        self.assertEqual(state['executors'], {'model_free': 'verified', 'qwen': 'unknown', 'codex': 'unknown'})
+        self.assertEqual(state['integration'], {'state': 'unknown'})
+        self.assertEqual(state['executors'], {'model_free': 'unknown', 'qwen': 'unknown', 'codex': 'unknown'})
         self.assertEqual(state['active']['runs'], [{**TARGET, 'state': 'running', 'can_stop': True, 'profile': 'developer'}])
         self.assertTrue(state['capabilities']['stop_exact_run'])
         self.assertFalse(state['capabilities']['project_profile_write'])
+        self.policy.return_value = {**POLICY, 'private_field': 'replacement-policy-same-mapping'}
+        replacement = panel.snapshot({})
+        self.assertEqual(replacement['integration'], {'state': 'unknown'})
+        self.assertEqual(replacement['active'], state['active'])
         self.ready.return_value = False
         self.assertEqual(panel.snapshot({})['active'], {'state': 'unknown'})
 
@@ -94,8 +99,23 @@ class PaperclipAdminTest(unittest.TestCase):
     def test_historical_stop_is_fenced_from_the_successor(self):
         self.bind_run()
         self.marker.return_value = {**MARKER, 'run_id': SUCCESSOR}
-        self.receipt.return_value = {**TARGET, 'settlement': 'confirmed', 'outcome': 'revoked', 'reason': 'private'}
+        self.evidence.return_value = {**TARGET, 'settlement': 'confirmed', 'outcome': 'revoked', 'reason': 'private'}
         self.assertEqual(panel.stop(TARGET), {**TARGET, 'settlement': 'confirmed', 'outcome': 'revoked'})
+        self.controller.assert_not_called()
+
+    def test_wrong_session_on_confirmed_receipt_is_stale(self):
+        self.evidence.return_value = {**TARGET, 'settlement': 'confirmed', 'outcome': 'stopped'}
+        wrong = {**TARGET, 'session_id': 'd' * 32}
+        self.assertEqual(panel.stop(wrong), {**wrong, 'settlement': 'unconfirmed', 'outcome': None, 'reason': 'stale'})
+        self.controller.assert_not_called()
+
+    def test_prepared_and_unreadable_storage_do_not_claim_staleness(self):
+        wrong = {**TARGET, 'session_id': 'd' * 32}
+        self.evidence.return_value = {**TARGET, 'settlement': 'prepared', 'outcome': 'stopped'}
+        unavailable = {**wrong, 'settlement': 'unconfirmed', 'outcome': None, 'reason': 'unavailable'}
+        self.assertEqual(panel.stop(wrong), unavailable)
+        self.evidence.side_effect = panel.pc01.Refused('invalid protected settlement')
+        self.assertEqual(panel.stop(wrong), unavailable)
         self.controller.assert_not_called()
 
     def test_busy_scope_waits_before_checking_the_tuple_and_never_guesses(self):
@@ -115,5 +135,5 @@ class PaperclipAdminTest(unittest.TestCase):
         self.assertEqual(panel.stop(TARGET), {**TARGET, 'settlement': 'unconfirmed', 'outcome': None, 'reason': 'unavailable'})
         self.controller.assert_called_once_with(['/usr/bin/python3', '-I', '-S', str(panel.sessions.INSTALLED),
                                                  'stop-paperclip', SESSION, RUN], timeout=24)
-        self.receipt.side_effect = [None, {**TARGET, 'settlement': 'confirmed', 'outcome': 'stopped'}]
+        self.receipt.return_value = {**TARGET, 'settlement': 'confirmed', 'outcome': 'stopped'}
         self.assertEqual(panel.stop(TARGET), {**TARGET, 'settlement': 'confirmed', 'outcome': 'stopped'})
