@@ -52,6 +52,16 @@ class QwenController(unittest.TestCase):
         claim.assert_not_called()
         dispatch.assert_not_called()
 
+    def test_qwen_grant_cannot_launch_a_generic_worker_or_pc01_probe(self):
+        request = pc01.authorized(pc01.SID, pc01.LOCAL, pilot.QWEN_AGENT, pc01.GENERATION)['request']
+        session = SimpleNamespace(request=lambda: request)
+        with patch.object(sessions, 'lookup', return_value=session), patch.object(sessions, 'enqueue') as enqueue:
+            for workload in (None, {'mode': 'probe'}):
+                with self.assertRaisesRegex(sessions.SessionError, 'No matching Paperclip workload'):
+                    sessions.dispatch(None, pc01.SID, pc01.LOCAL, pc01.GENERATION, pilot.QWEN_AGENT,
+                                      'read-only', paperclip=workload)
+        enqueue.assert_not_called()
+
     def test_qwen_release_needs_exact_grant_and_current_paperclip_owner(self):
         binding = (pc01.ISSUE, pc01.PROJECT)
         request = {'schema': 1, 'session_id': pc01.SID, 'project_id': pc01.LOCAL, 'generation': pc01.GENERATION,

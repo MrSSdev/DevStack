@@ -1582,12 +1582,18 @@ def enqueue(journal, session, identity, binding, *, listener=None, paperclip=Non
 
 def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listener=None,
              read_tools=False, paperclip=None):
+    from paperclip_pc01 import MODE_AGENTS, QWEN_AGENT
+
     session = lookup(journal, sid)
     request = session.request()
     if (profile not in AGENT_PROFILES or
             (profile, project_id, generation, agent_id) !=
             tuple(request[k] for k in ('profile', 'project_id', 'generation', 'agent_id'))):
         raise SessionError('No matching agent grant')
+    workload = paperclip['mode'] if paperclip is not None else None
+    if ((paperclip is not None and MODE_AGENTS.get(workload) != agent_id)
+            or (agent_id == QWEN_AGENT and workload != 'qwen')):
+        raise SessionError('No matching Paperclip workload for this grant')
     if session.entry['state'] != 'authorized' or not permitted(session) or paperclip_run(session) is not None:
         raise SessionError('Agent grant is no longer available')
     if session.observe()[0] != 'absent':
