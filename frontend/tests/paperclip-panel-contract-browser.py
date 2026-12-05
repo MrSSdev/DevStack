@@ -352,7 +352,8 @@ def check_browser_consent(browser, origin, width):
 
         observe("developer", 2, action=("on",))
         expect(checkbox).not_to_be_checked()
-        expect(enable).to_be_disabled()
+        expect(enable).to_have_count(0)
+        expect(disable).to_be_disabled()
         assert len(mutations) == 1
 
         def stale(route):
