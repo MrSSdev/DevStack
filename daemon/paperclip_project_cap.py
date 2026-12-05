@@ -104,10 +104,10 @@ def prepare(project, intent):
     # Keep even an invalid or partial fence on failure. It must never be
     # interpreted as an absent transaction or guessed at on a later retry.
     with os.fdopen(fd, 'wb') as stream:
+        sessions.sync_directory(directory)
         stream.write(sessions.encoded(intent))
         stream.flush()
         os.fsync(stream.fileno())
-    sessions.sync_directory(directory)
 
 
 def drain(project, profile):

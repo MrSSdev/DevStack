@@ -157,6 +157,23 @@ class ProjectCap(unittest.TestCase):
             pilot.release_probe(wrapper, api, (ISSUE, REMOTE), broker, REQUEST, marker)
             self.assertEqual(worker.recv(1), b'+')
 
+    def test_common_dispatch_refuses_a_missing_or_stale_cap_before_unit_lookup(self):
+        revision = self.configure()
+        current = SimpleNamespace(request=lambda: REQUEST, entry={'state': 'authorized'},
+                                  observe=Mock(return_value=('active', 'f' * 32)))
+        arguments = (None, SESSION, PROJECT, GENERATION, pilot.AGENT, 'developer')
+        with patch.object(sessions, 'lookup', return_value=current), \
+                patch.object(sessions, 'permitted', return_value=True), \
+                patch.object(sessions, 'paperclip_run', return_value=None):
+            with self.assertRaises(ValueError):
+                sessions.dispatch(*arguments, paperclip={'cap_revision': None})
+            with self.assertRaisesRegex(sessions.SessionError, 'cap does not permit'):
+                sessions.dispatch(*arguments, paperclip={'cap_revision': caps.INITIAL_REVISION})
+            current.observe.assert_not_called()
+            with self.assertRaisesRegex(sessions.SessionError, 'Previous executor unit'):
+                sessions.dispatch(*arguments, paperclip={'cap_revision': revision})
+            current.observe.assert_called_once()
+
     def test_periodic_reconciliation_stops_over_cap_marked_worker_after_interruption(self):
         revision = self.configure()
         with patch.object(caps, 'drain', side_effect=OSError), self.assertRaises(OSError):
