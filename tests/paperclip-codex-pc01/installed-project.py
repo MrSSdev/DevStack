@@ -37,10 +37,12 @@ def main():
         support['run']('sudo', '/usr/bin/python3', '-I', '/opt/devstack/daemon/project_pilot.py', 'activate', SLUG)
         project.chmod(0o700)
         marker = project / 'fixture.txt'
-        for trigger in ('stop', 'disconnect'):
+        for trigger in ('ro', 'revoke', 'lifecycle'):
             marker.write_bytes(b'before\n')
             generation = secrets.token_hex(16)
-            grant = support['session_command']('grant', 'developer', approved, generation, AGENT, '--services', '')
+            profile = 'read-only' if trigger == 'ro' else 'developer'
+            selection = () if trigger == 'ro' else ('--services', '')
+            grant = support['session_command']('grant', profile, approved, generation, AGENT, *selection)
             sid = grant['session_id']
             assert grant['state'] == 'authorized'
             try:
@@ -51,7 +53,8 @@ def main():
                                 '--import', str(paperclip / 'packages/paperclip-runner/node_modules/tsx/dist/loader.mjs'),
                                 str(fixture / 'prototype.mts'), str(paperclip), str(source), digest,
                                 '--installed-' + trigger], check=True, timeout=140)
-                assert marker.read_bytes() == b'before\nafter\n'
+                assert marker.read_bytes() == (b'before\nafter\n' if trigger == 'lifecycle' else b'before\n')
+                print(f'Marker verified after installed {trigger} scenario', flush=True)
                 support['session_cleanup'](sid)
             finally:
                 support['session_command']('grant', 'none', approved, AGENT)

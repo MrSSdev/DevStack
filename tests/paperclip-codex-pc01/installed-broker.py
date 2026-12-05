@@ -96,7 +96,7 @@ def prepare_worker(sessions, request, listener):
         if sessions.writer_conflict(journal, session, session.entry['binding'], paperclip=True):
             raise ValueError('Checkout already has a worker')
         result = sessions.dispatch(journal, request['session_id'], request['project_id'], request['generation'],
-                                   AGENT, 'developer', listener=listener)
+                                   AGENT, request['profile'], listener=listener, read_tools=request['profile'] == 'read-only')
         if result['state'] != 'starting':
             raise ValueError('Installed worker did not start')
         return session, sessions.private_file(session.output, 65536)
@@ -110,11 +110,21 @@ def exact_session(sessions, journal, request, fd):
     return session
 
 
-def run_installed(sessions, request, peer, stream, key, action, source):
+def prove_drained(current, path):
+    drained_by = time.monotonic() + 4
+    while path.exists() and time.monotonic() < drained_by:
+        time.sleep(.05)
+    if path.exists() or current.output.exists() or current.observe()[0] != 'absent':
+        raise ValueError('Installed worker resources remain')
+
+
+def run_installed(sessions, request, peer, stream, key, action, source, scenario):
     deadline = time.monotonic() + 20
     cancelled = False
     completed = False
+    revoked = False
     cgroup = None
+    readonly = request['profile'] == 'read-only'
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
         initial, output_fd = prepare_worker(sessions, request, listener)
         try:
@@ -142,8 +152,34 @@ def run_installed(sessions, request, peer, stream, key, action, source):
                     cgroup = Path('/sys/fs/cgroup' + current.cgroup)
                     if not (cgroup / 'cgroup.procs').read_text().strip():
                         raise ValueError('Installed unit lacks a populated cgroup')
+
+                if scenario == '--installed-revoke' and action == 'write':
+                    print(f'Pending write attached to populated {cgroup.name} before revoke', flush=True)
+                    subprocess.run(['/usr/bin/python3', '-I', '-S', str(DAEMON / 'project_executor_sessions.py'),
+                                    'grant', 'none', request['project_id'], AGENT], check=True,
+                                   stdout=subprocess.DEVNULL, timeout=15)
+                    with sessions.registry_lock():
+                        journal = sessions.Journal()
+                        if sessions.authorized_agent_session(journal, project_id=request['project_id'], agent_id=AGENT) is not None:
+                            raise ValueError('Revocation left an authorized grant')
+                        current = sessions.lookup(journal, request['session_id'])
+                        if current.request() != request or current.entry['state'] not in ('finished', 'failed'):
+                            raise ValueError('Revocation did not settle the exact original session')
+                        prove_drained(current, cgroup)
+                    revoked = True
+                    return 'revoked-drained', cgroup.name
+
+                if readonly:
+                    name, params = {'read': ('project_read', {'path': 'fixture.txt'}),
+                                    'write': ('project_write', {'path': 'fixture.txt', 'content': 'after'})}[action]
+                    payload = json.dumps([[name, params]]).encode()
+                else:
                     program = source + CHECK_NAMESPACE + FIXTURE[action] + '\n'
                     payload = json.dumps({'argv': ['/usr/bin/python3', '-I', '-S', '-c', program], 'tty': None}).encode()
+                with sessions.registry_lock():
+                    current = exact_session(sessions, sessions.Journal(), request, output_fd)
+                    if not sessions.permitted(current) or time.monotonic() >= deadline:
+                        raise ValueError('Installed grant changed at delivery')
                     worker.settimeout(1)
                     worker.sendall(struct.pack('!I', len(payload)) + payload)
                     worker.shutdown(socket.SHUT_WR)
@@ -156,46 +192,50 @@ def run_installed(sessions, request, peer, stream, key, action, source):
                     if action == 'hold' and output == b'fixture-held\n':
                         send(peer, key=key, state='running', cgroup=cgroup.name)
                 status, = struct.unpack('!i', receive_worker(peer, stream, worker, key, 4, deadline))
-                if status or action == 'hold' or output:
+                if readonly and action == 'read':
+                    if status or json.loads(output) != [{'tool': 'project_read', 'result': 'before\n'}]:
+                        raise ValueError('Read-only worker did not return the marker')
+                elif readonly and action == 'write':
+                    if status != 1 or output:
+                        raise ValueError('Read-only worker did not deny the edit')
+                elif status or action == 'hold' or output:
                     raise ValueError('Installed fixture did not establish its proof')
                 completed = True
         except Cancelled:
             cancelled = True
         finally:
             try:
-                with sessions.registry_lock():
-                    journal = sessions.Journal()
-                    current = sessions.lookup(journal, request['session_id'])
-                    if current.request() != request:
-                        raise ValueError('A different grant replaced the installed session')
-                    # Closing the channel fences its worker. Collection stays
-                    # scoped to the same output inode under the registry lock.
-                    expected = ('authorized',) if completed else ('finished', 'failed')
-                    try:
-                        current.output.lstat()
-                    except FileNotFoundError:
-                        # Periodic reconciliation can finish after channel
-                        # closure. Only inspect that checkpoint and resources.
-                        ending = current.entry
-                    else:
-                        exact_session(sessions, journal, request, output_fd)
-                        ending = sessions.complete_channel(journal, current, output_fd, completed)
-                    if ending['state'] not in expected:
-                        raise ValueError('Installed settlement is unconfirmed')
-                    path = Path('/sys/fs/cgroup' + current.cgroup)
-                    drained_by = time.monotonic() + 4
-                    while path.exists() and time.monotonic() < drained_by:
-                        time.sleep(.05)
-                    if path.exists() or current.output.exists() or current.observe()[0] != 'absent':
-                        raise ValueError('Installed worker resources remain')
+                if not revoked:
+                    with sessions.registry_lock():
+                        collect_worker(sessions, request, output_fd, completed)
             finally:
                 os.close(output_fd)
     if not (completed or cancelled and action == 'hold' and cgroup is not None):
         raise ValueError('Installed call did not reach a verified outcome')
-    return TOOLS[action], cgroup.name
+    return ('edit-denied-drained' if readonly and action == 'write' else TOOLS[action]), cgroup.name
 
 
-def serve(sessions, request, peer, binding, ledger):
+def collect_worker(sessions, request, output_fd, completed):
+    journal = sessions.Journal()
+    current = sessions.lookup(journal, request['session_id'])
+    if current.request() != request:
+        raise ValueError('A different grant replaced the installed session')
+    # Closing the channel fences its worker. Collection stays scoped to the
+    # same output inode under the registry lock.
+    expected = ('authorized',) if completed else ('finished', 'failed')
+    try:
+        current.output.lstat()
+    except FileNotFoundError:
+        ending = current.entry
+    else:
+        exact_session(sessions, journal, request, output_fd)
+        ending = sessions.complete_channel(journal, current, output_fd, completed)
+    if ending['state'] not in expected:
+        raise ValueError('Installed settlement is unconfirmed')
+    prove_drained(current, Path('/sys/fs/cgroup' + current.cgroup))
+
+
+def serve(sessions, request, peer, binding, ledger, scenario):
     source = (DAEMON / 'ai_project_tools.py').read_text()
     with peer.makefile('rb') as stream:
         send(peer, binding=binding)
@@ -222,7 +262,7 @@ def serve(sessions, request, peer, binding, ledger):
                 continue
             os.close(fd)
             sessions.sync_directory(ledger)
-            outcome, cgroup = run_installed(sessions, request, peer, stream, key, action, source)
+            outcome, cgroup = run_installed(sessions, request, peer, stream, key, action, source, scenario)
             terminal = {'action': action, 'terminal': outcome, 'cgroup': cgroup}
             sessions.replace_private(marker, sessions.encoded(terminal))
             send(peer, key=key, state=outcome, cgroup=cgroup)
@@ -244,8 +284,10 @@ def main():
 
     sessions.check_installation()
     project, sid, generation, uid, gid, path, isolate, node, *args = sys.argv[1:]
+    scenario = args[-1]
     request = {'schema': 1, 'project_id': sessions.identifier(project), 'session_id': sessions.identifier(sid),
-               'generation': sessions.identifier(generation), 'agent_id': AGENT, 'profile': 'developer'}
+               'generation': sessions.identifier(generation), 'agent_id': AGENT,
+               'profile': 'read-only' if scenario == '--installed-ro' else 'developer'}
     binding = {name: str(uuid4()) for name in ('companyId', 'agentId', 'issueId', 'projectId', 'runId')}
     binding['normalizedSessionId'] = 'pc100-session'
 
@@ -270,7 +312,7 @@ def main():
             child.close()
             parent.settimeout(90)
             try:
-                serve(sessions, request, parent, binding, root)
+                serve(sessions, request, parent, binding, root, scenario)
                 parent.close()
                 if fixture.wait(timeout=15):
                     raise ValueError('Installed callback fixture failed')

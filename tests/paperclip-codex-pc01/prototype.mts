@@ -21,8 +21,8 @@ const { createRunnerdCodexTransport } = await load('live/runnerd-codex-transport
 const { resolvePinnedCodexCommand } = await load('drivers/codex/codex-command.ts');
 const root = await mkdtemp(join(await realpath(tmpdir()), 'pc100-pc01-'));
 let authority: Awaited<ReturnType<typeof serverAuthority>> | undefined;
-const installed = mode === '--installed-stop' || mode === '--installed-disconnect'
-  ? installedChannel(Number(installedFd)) : undefined;
+const installed = mode?.startsWith('--installed-') ? installedChannel(Number(installedFd), mode) : undefined;
+const shortInstalled = mode === '--installed-ro' || mode === '--installed-revoke';
 try {
   await main();
 } finally {
@@ -63,7 +63,10 @@ async function main() {
   ];
   const operations = sequence.slice(0, 3);
   if (mode === '--authority' || callbackMode) authority = await serverAuthority(paperclip, root, runId, operations, callbackMode, installed);
-  if (installed) sequence.splice(0, sequence.length,
+  if (shortInstalled) sequence.splice(0, sequence.length,
+    { ...operations[0], outcome: 'read-drained' },
+    { ...operations[1], outcome: mode === '--installed-ro' ? 'edit-denied-drained' : 'revoked-drained' });
+  else if (installed) sequence.splice(0, sequence.length,
     { ...operations[0], outcome: 'read-drained' }, { ...operations[1], outcome: 'written-drained' },
     { ...operations[2], outcome: 'tested-drained' },
     // The stock gateway replays an identical side-effecting tool request.
@@ -128,7 +131,7 @@ async function main() {
       ];
       const sse = (event: typeof events[number]) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
       response.writeHead(200, { 'Content-Type': 'text/event-stream' });
-      if (callbackMode && !step) response.write(sse(events[0]));
+      if (callbackMode && !shortInstalled && !step) response.write(sse(events[0]));
       else response.end(events.map(sse).join(''));
     } catch (error) {
       providerFailure = error;
@@ -222,8 +225,34 @@ stream_max_retries = 0
         input: [{ type: 'text', text: 'Run the synthetic PC-01 admission test.' }] });
       if (callbackMode) {
         assert.ok(authority?.callback);
+        if (shortInstalled) {
+          for await (const notification of transport.notifications()) {
+            if (notification.method === 'turn/completed') break;
+          }
+          assert.equal(requests, sequence.length + 1);
+          await authority.callback.verifyReplay();
+          return;
+        }
         const pending = await authority.callback.waiting;
         assert.ok(pending.turnId && providerTurnId);
+        if (mode === '--installed-lifecycle') {
+          const key = Symbol.for('devstack.pc100.fixture.beforeInterrupt');
+          let fenced = false;
+          Reflect.set(globalThis, key, async (identity: { runId: string; turnId: string } | undefined) => {
+            assert.deepEqual([identity?.runId, identity?.turnId], [runId, pending.turnId]);
+            await pending.stop();
+            fenced = true;
+          });
+          try {
+            await transport.request('turn/interrupt', { threadId: (started.thread as { id: string }).id, turnId: providerTurnId });
+            assert.ok(fenced, 'Real Paperclip interrupt did not run the fixture fence');
+            console.log('Paperclip turn/interrupt entered the exact installed fence before Runner Stop acknowledgement');
+          } finally {
+            Reflect.deleteProperty(globalThis, key);
+          }
+          await authority.callback.verifyReplay();
+          return;
+        }
         if (mode === '--callback-disconnect' || mode === '--installed-disconnect') authority.disconnectLease();
         await pending.stop();
         if (mode === '--callback-stop' || mode === '--installed-stop') {

@@ -31,3 +31,11 @@ await replace(transport, '    const outcome = unwrapToolResponse(\n      await t
       ? fixture(call, () => this.#handler(request)) : this.#handler(request);
     const outcome = unwrapToolResponse(
       await invoke({`);
+
+await replace(transport, '    if (method === "turn/interrupt") {\n      await this.#command("turn.interrupt", params);', `    if (method === "turn/interrupt") {
+      const fixtureFence = Reflect.get(globalThis, Symbol.for('devstack.pc100.fixture.beforeInterrupt'));
+      if (typeof fixtureFence === 'function') {
+        if (params.threadId !== this.#threadId || params.turnId !== this.#turnId) throw new Error('Fixture interrupt ownership mismatch');
+        await fixtureFence(this.#core?.store.state.identity);
+      }
+      await this.#command("turn.interrupt", params);`);

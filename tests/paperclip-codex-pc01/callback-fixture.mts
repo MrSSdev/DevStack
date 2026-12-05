@@ -103,6 +103,8 @@ export async function callbackFixture(load: (path: string) => Promise<any>, db: 
   }
 
   const waiting = Promise.withResolvers<{ turnId: string; stop: () => Promise<Receipt> }>();
+  const short = installed?.scenario === '--installed-ro' || installed?.scenario === '--installed-revoke';
+  const workList = short ? ['read', 'write'] : installed ? ['read', 'write', 'test', 'hold'] : ['write', 'hold'];
   let calls = 0;
   let writtenKey = '';
   let current: ReturnType<typeof deliver> | ReturnType<InstalledChannel['deliver']> | undefined;
@@ -110,7 +112,7 @@ export async function callbackFixture(load: (path: string) => Promise<any>, db: 
   Reflect.set(globalThis, gatewayKey, async (received: Record<string, unknown>) => {
     const semantic = store.getStore();
     assert.ok(semantic && semantic.sourceEventId && semantic.correlation.runId === runId);
-    const work = (installed ? ['read', 'write', 'test', 'hold'] : ['write', 'hold'])[calls++];
+    const work = workList[calls++];
     assert.ok(work);
     const operation = work === 'read' ? read : work === 'write' ? write : work === 'hold' && installed ? installedHeldTest : heldTest;
     const action = work === 'read' ? 'project_read' : work === 'write' ? 'project_write' : 'project_test';
@@ -150,7 +152,10 @@ export async function callbackFixture(load: (path: string) => Promise<any>, db: 
       } });
     }
     const outcome = await broker.done;
-    assert.equal(outcome.state, { read: 'read-drained', write: 'written-drained', test: 'tested-drained', hold: 'cancelled-drained' }[work]);
+    const writeOutcome = installed?.scenario === '--installed-ro' ? 'edit-denied-drained' :
+      installed?.scenario === '--installed-revoke' ? 'revoked-drained' : 'written-drained';
+    assert.equal(outcome.state, { read: 'read-drained', write: writeOutcome, test: 'tested-drained', hold: 'cancelled-drained' }[work]);
+    if (installed) console.log(`Installed callback receipt ${outcome.state} for ${outcome.cgroup}`);
     console.log(`Temporary server callback ${action} recorded ${outcome.state} for ${key.slice(0, 12)}`);
     return { content: [{ type: 'text', text: outcome.state }] };
   });
@@ -158,10 +163,11 @@ export async function callbackFixture(load: (path: string) => Promise<any>, db: 
   return { assigned, nameFor: (name: string) => names[name], waiting: waiting.promise, privateMarker: server.token,
     async verifyReplay() {
       if (installed) {
-        assert.ok(installedWrite && calls === 4);
+        assert.ok(installedWrite && calls === workList.length);
         const replay = await installed.deliver(installedWrite, () => { throw new Error('Replay started a new worker'); }).done;
         assert.equal(replay.state, 'replayed');
-        assert.equal(replay.terminal?.terminal, 'written-drained');
+        assert.equal(replay.terminal?.terminal, installed.scenario === '--installed-ro' ? 'edit-denied-drained' :
+          installed.scenario === '--installed-revoke' ? 'revoked-drained' : 'written-drained');
         return;
       }
       assert.ok(writtenKey && calls === 2);
