@@ -44,7 +44,7 @@ jobs:
           printf 'PC01_EVIDENCE_DIR=%s\n' "$evidence" >> "$GITHUB_ENV"
           workload=311297cb6e0b7c328564cf5d2aef089632c73075
           regression=eaf5678275ee4b77f8da650e3c9da7c9f58e588f
-          ui=22c874ffcb4269c4484de3d06dc5d93900a6f620
+          ui=9cd6c4f594b2f48e33be0dab11188a580b68e222
           bash tests/verify-ci-revision.sh candidate | tee "$evidence/revisions.txt"
           git fetch --no-tags origin "$regression" "$ui"
           git merge-base --is-ancestor "$workload" "$EVENT_TOPIC"
