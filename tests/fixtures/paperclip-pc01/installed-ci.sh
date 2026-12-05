@@ -38,7 +38,7 @@ cleanup() {
 trap cleanup EXIT
 
 chmod 0755 "$work"
-install -d "$work"/{backport,rollback,paperclip,tls}
+install -d "$work"/{backport,rollback,paperclip}
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
   ubuntu-keyring debian-keyring distro-info-data libdistro-info-perl \

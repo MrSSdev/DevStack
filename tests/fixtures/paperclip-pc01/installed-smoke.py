@@ -3,6 +3,7 @@ from http.cookiejar import CookieJar
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import secrets
 import socket
@@ -25,6 +26,7 @@ UNIT = 'devstack-pc01-paperclip-ci.service'
 SOCKET = 'devstack-paperclip.socket'
 POLICY = Path('/etc/devstack/paperclip-pc01.json')
 PROXY = Path('/etc/nginx/conf.d/devstack-paperclip-pc01-ci.conf')
+TLS_DIR = Path('/etc/devstack/certs/paperclip-pc01-ci')
 PIN = '1ffe1fecb0d2dab06987d89069fe502842f75d9b'
 READY = b'devstack-pc01:ready\n'
 RELEASE = b'devstack-pc01:release\n'
@@ -41,6 +43,43 @@ if (address.address !== "127.0.0.1" || address.port !== Number(process.env.PORT)
   await instance.shutdown();
   throw new Error("Unexpected Paperclip listener");
 }
+"""
+
+WATCH_OUTPUT = r"""
+import json, re, sys, time
+from pathlib import Path
+
+output = Path(sys.argv[1])
+limit = time.monotonic() + 9
+last = []
+while time.monotonic() < limit:
+    try:
+        with output.open('r', errors='replace') as stream:
+            lines = stream.read(4096).splitlines()
+    except FileNotFoundError:
+        time.sleep(0.02)
+        continue
+    facts = []
+    for line in lines:
+        if re.fullmatch(r'(ready [0-9]+ [0-9]+|complete [0-9]+)', line):
+            facts.append(line.split()[0])
+        elif line.startswith('bwrap:'):
+            facts.append('bubblewrap-diagnostic')
+        elif match := re.fullmatch(r'([A-Za-z]+Error)(?:: .*)?', line):
+            facts.append(match[1])
+        elif match := re.search(r'line ([0-9]+), in ', line):
+            facts.append('trace-line-' + match[1])
+        elif line.startswith('{'):
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get('schema') == 'devstack-pc01-probe-v1':
+                facts.append('fixture-result')
+    if facts and facts != last:
+        print(json.dumps(facts), flush=True)
+        last = facts
+    time.sleep(0.02)
 """
 
 
@@ -191,8 +230,10 @@ class NoRedirects(HTTPRedirectHandler):
         return None
 
 
-def proxy(work, api_port, tls_port):
-    cert, key = work / 'tls' / 'proxy.pem', work / 'tls' / 'proxy-key.pem'
+def proxy(api_port, tls_port):
+    # The installed controller invokes Nginx from its private /tmp namespace.
+    admin('install', '-m', '0700', '-d', TLS_DIR)
+    cert, key = TLS_DIR / 'proxy.pem', TLS_DIR / 'proxy-key.pem'
     admin('openssl', 'req', '-new', '-x509', '-newkey', 'rsa:2048', '-noenc', '-days', '1',
           '-subj', '/CN=DevStack-PC01-CI', '-out', cert, '-keyout', key)
     admin('chmod', '0600', key)
@@ -320,10 +361,10 @@ class Cases:
 
     def result(self, issue, run, outcome, *, operation=None, session=None):
         settled = self.paperclip.settled(issue, run)
-        assert settled['status'] == ('succeeded' if outcome == 'passed' else 'failed'), (
-            outcome, settled['status'], settled.get('errorCode'))
         receipts = self.paperclip.receipts(issue, run, self.agent)
-        assert len(receipts) == 1, (outcome, len(receipts))
+        if settled['status'] != ('succeeded' if outcome == 'passed' else 'failed') or len(receipts) != 1:
+            self.failure_receipt(issue, run, outcome, settled, receipts, session)
+            raise AssertionError('Paperclip task did not produce the expected installed result')
         body = receipts[0]['body']
         assert body.startswith(f'DevStack synthetic PC-01 | {outcome} | run {run}'), body
         if operation is not None:
@@ -331,6 +372,33 @@ class Cases:
         if session is not None:
             assert (' | session ' + session + ' | ') in body, body
         return receipts[0]['id']
+
+    def failure_receipt(self, issue, run, expected, settled, receipts, session):
+        def numeric_id(value):
+            return value if re.fullmatch(r'[0-9a-f]{32}', value or '') else None
+
+        adapter = settled.get('resultJson') or {}
+        results = []
+        for stream in (adapter.get('stdout'), adapter.get('stderr')):
+            if isinstance(stream, str):
+                results.extend(re.findall(r'^DevStack synthetic PC-01: ([a-z-]+|refused or unconfirmed)$', stream, re.M))
+        comments = []
+        for row in receipts:
+            match = re.fullmatch(r'DevStack synthetic PC-01 \| ([a-z-]+) \| run ' + re.escape(run) + r'(?: \|.*)?', row['body'])
+            if match:
+                comments.append({'id': row['id'], 'outcome': match[1]})
+        facts = {'issue': issue, 'run': run, 'expected': expected, 'paperclip_status': settled['status'],
+                 'adapter_code': settled.get('errorCode'), 'adapter_result': results, 'receipts': comments,
+                 'session': numeric_id(session)}
+        ledger = admin('cat', LEDGER / run, check=False)
+        if ledger.returncode == 0 and ledger.stdout.strip():
+            row = json.loads(ledger.stdout)
+            facts['controller_settlement'] = {key: row.get(key) for key in ('session_id', 'run_id', 'state', 'reason', 'settlement', 'outcome')}
+        if session:
+            facts['controller_status'] = {key: self.status().get(key) for key in ('state', 'reason')}
+        message = json.dumps(facts, sort_keys=True)
+        print(message, flush=True)
+        (self.receipts.with_name('failure.json')).write_text(message + '\n')
 
     def denied(self, name, project=A, issue=None):
         issue = issue or self.issue(name, project)
@@ -342,8 +410,20 @@ class Cases:
 
     def allowed(self, name, operation):
         issue = self.issue(name)
-        run = self.wake(issue)
-        comment = self.result(issue, run, 'passed', operation=operation, session=self.session)
+        output = Path(CONTROLLER_STATE) / ('session-' + self.session) / 'output'
+        with subprocess.Popen(['sudo', '/usr/bin/python3', '-I', '-S', '-c', WATCH_OUTPUT, str(output)],
+                              stdout=subprocess.PIPE, text=True) as watcher:
+            try:
+                run = self.wake(issue)
+                comment = self.result(issue, run, 'passed', operation=operation, session=self.session)
+            except Exception:
+                trace, _ = watcher.communicate(timeout=12)
+                print('Sanitized worker observations: ' + trace.strip(), flush=True)
+                (self.receipts.with_name('failed-worker.jsonl')).write_text(trace)
+                raise
+            finally:
+                if watcher.poll() is None:
+                    watcher.terminate()
         assert self.status()['state'] == 'authorized'
         assert not (self.root / 'pc01-write-probe.txt').exists()
         verify_drain(self.session)
@@ -606,7 +686,7 @@ def main(work, node):
         Paperclip(origin, authenticated=False).request('issues/' + late['stop'] + '/comments', status=404)
         tls_port = claim_port()
         managed_proxy = True
-        cert_pin = proxy(work, api_port, tls_port)
+        cert_pin = proxy(api_port, tls_port)
         install_policy(tls_port, cert_pin, company, agent, {projects[slug]: key for slug, key in local.items()}, list(late.values()))
         admin('systemctl', 'start', SOCKET)
         Cases(paperclip, company, agent, projects, local, late).run()
@@ -619,14 +699,16 @@ def main(work, node):
         sudo_list = admin('systemctl', 'list-units', '--state=active,activating,deactivating',
                           '--no-legend', 'devstack-executor-session-*').stdout
         assert not sudo_list.strip(), sudo_list
+        if managed_proxy:
+            admin('rm', '-f', PROXY)
+            admin('systemctl', 'reload', 'nginx')
+            admin('rm', '-f', TLS_DIR / 'proxy.pem', TLS_DIR / 'proxy-key.pem')
+            admin('rmdir', TLS_DIR)
         for slug in reversed(created):
             if slug in SUPPORT['registry']():
                 SUPPORT['delete'](slug)
             assert slug not in SUPPORT['registry']() and not (PROJECTS / slug).exists()
         admin('rm', '-f', POLICY, '/etc/devstack/paperclip-pc01-probe.py')
-        if managed_proxy:
-            admin('rm', '-f', PROXY)
-            admin('systemctl', 'reload', 'nginx')
     print('PASS installed PC-01 project, broker socket and session cleanup', flush=True)
 
 
