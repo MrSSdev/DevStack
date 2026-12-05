@@ -225,10 +225,7 @@ class AdminPanel:
 def setup_panel(panel):
     panel.request(panel.state_path, 403)
     password = secrets.token_urlsafe(24)
-    hashed = cmd('/usr/bin/php', '-r', 'echo password_hash(stream_get_contents(STDIN), PASSWORD_ARGON2ID);',
-                 input=password).stdout
-    for name, value in [('auth.hash', hashed), ('auth.mode', 'required\n')]:
-        admin('install', '-o', 'root', '-g', 'devstackweb', '-m', '0640', '/dev/stdin', '/etc/devstack/' + name, input=value)
+    admin('/usr/bin/php', '/opt/devstack/scripts/configure-auth.php', '--password', input=(password + '\n') * 2)
     panel.request(panel.state_path, 401)
     panel.login(password)
     state = panel.state()
@@ -1082,6 +1079,11 @@ def main(work, node):
     managed_proxy = False
     panel_auth_changed = False
     try:
+        panel = AdminPanel()
+        assert admin('cat', '/etc/devstack/auth.mode').stdout.strip() == 'disabled'
+        admin('test', '!', '-e', '/etc/devstack/auth.hash')
+        panel_auth_changed = True
+        setup_panel(panel)
         for slug, marker in [(A, 'project-a'), (B, 'project-b')]:
             assert slug not in SUPPORT['registry']()
             assert not os.path.lexists(PROJECTS / slug)
@@ -1089,11 +1091,6 @@ def main(work, node):
             local[slug] = provision_project(slug, marker)
             checkouts[slug] = (PROJECTS / slug).lstat()
             assert SUPPORT['pilot']('activate', slug)['project_id'] == local[slug]
-        panel = AdminPanel()
-        assert admin('cat', '/etc/devstack/auth.mode').stdout.strip() == 'disabled'
-        admin('test', '!', '-e', '/etc/devstack/auth.hash')
-        panel_auth_changed = True
-        setup_panel(panel)
         verify_service_boundary()
         api_port = claim_port()
         origin = launch_paperclip(work, node, api_port)
@@ -1123,10 +1120,6 @@ def main(work, node):
         print('PASS configured idle integration stays unknown and access changes are unavailable', flush=True)
         Cases(paperclip, company, agent, projects, local, late, panel).run()
     finally:
-        if panel_auth_changed:
-            admin('install', '-o', 'root', '-g', 'devstackweb', '-m', '0640', '/dev/stdin', '/etc/devstack/auth.mode',
-                  input='disabled\n')
-            admin('rm', '-f', '/etc/devstack/auth.hash')
         for project in local.values():
             SUPPORT['session_command']('grant', 'none', project, AGENT)
         admin('systemctl', 'stop', SOCKET)
@@ -1154,6 +1147,9 @@ def main(work, node):
                 shutil.rmtree(path)
             assert not os.path.lexists(path)
         admin('rm', '-f', POLICY, '/etc/devstack/paperclip-pc01-probe.py')
+        if panel_auth_changed:
+            admin('/usr/bin/php', '/opt/devstack/scripts/configure-auth.php', '--no-password', '--i-understand-local-risk')
+            admin('rm', '-f', '/etc/devstack/auth.hash')
     print('PASS installed PC-01 project, broker socket and session cleanup', flush=True)
 
 
