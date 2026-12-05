@@ -63,7 +63,7 @@ export function installedChannel(fd: number) {
       send({ phase: 'begin', binding, turn: call.turn, call: call.call, action: call.action });
       return { ready: attached.promise, done: done.promise, cancel };
     },
-    close() { socket.end(); },
+    close() { socket.destroy(); },
   };
 }
 

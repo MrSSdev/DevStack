@@ -165,11 +165,21 @@ def run_installed(sessions, request, peer, stream, key, action, source):
             try:
                 with sessions.registry_lock():
                     journal = sessions.Journal()
-                    current = exact_session(sessions, journal, request, output_fd)
+                    current = sessions.lookup(journal, request['session_id'])
+                    if current.request() != request:
+                        raise ValueError('A different grant replaced the installed session')
                     # Closing the channel fences its worker. Collection stays
                     # scoped to the same output inode under the registry lock.
-                    ending = sessions.complete_channel(journal, current, output_fd, completed)
                     expected = ('authorized',) if completed else ('finished', 'failed')
+                    try:
+                        current.output.lstat()
+                    except FileNotFoundError:
+                        # Periodic reconciliation can finish after channel
+                        # closure. Only inspect that checkpoint and resources.
+                        ending = current.entry
+                    else:
+                        exact_session(sessions, journal, request, output_fd)
+                        ending = sessions.complete_channel(journal, current, output_fd, completed)
                     if ending['state'] not in expected:
                         raise ValueError('Installed settlement is unconfirmed')
                     path = Path('/sys/fs/cgroup' + current.cgroup)
@@ -261,6 +271,7 @@ def main():
             parent.settimeout(90)
             try:
                 serve(sessions, request, parent, binding, root)
+                parent.close()
                 if fixture.wait(timeout=15):
                     raise ValueError('Installed callback fixture failed')
                 print(f'PASS installed native callback {args[-1]} against DevStack {PIN}', flush=True)
