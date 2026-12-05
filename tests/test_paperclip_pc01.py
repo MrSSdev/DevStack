@@ -1,11 +1,12 @@
 import base64
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -81,10 +82,12 @@ class PaperclipAuthority(unittest.TestCase):
     def test_context_requires_current_issue_ownership_and_consistent_project(self):
         api = pilot.PaperclipAPI(POLICY, request())
         with patch.object(api, 'call', side_effect=api_rows()) as read:
-            self.assertEqual(api.active_context(), (ISSUE, PROJECT))
+            deadline = time.monotonic() + 2
+            self.assertEqual(api.active_context(deadline=deadline), (ISSUE, PROJECT))
             self.assertEqual([call.args for call in read.call_args_list],
                              [('health',), ('agents/me',), ('heartbeat-runs/' + RUN,),
                               ('issues/' + ISSUE + '?view=core',)])
+            self.assertEqual([call.kwargs for call in read.call_args_list], [{'deadline': deadline}] * 4)
         for index, changed in ((0, {'commit': '0' * 40}), (0, {'deploymentMode': 'local_trusted'}),
                                (1, {'adapterConfig': {}}), (2, {'status': 'cancelled'}), (2, {'issueId': OTHER}),
                                (3, {'executionRunId': OTHER}), (3, {'assigneeAgentId': OTHER}),
@@ -103,6 +106,28 @@ class PaperclipAuthority(unittest.TestCase):
             api.call('agents/me')
         conn.connect.assert_called_once()
         conn.request.assert_not_called()
+
+    def test_buffered_tls_reads_consume_one_deadline(self):
+        conn, peer = socket.socketpair()
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.sslsocket_class = pilot.AdmissionSocket
+        clock = Mock(return_value=1.0)
+        with conn, peer, context.wrap_socket(conn, do_handshake_on_connect=False) as tls, tls.makefile('rb') as stream:
+            tls.deadline = 2.0
+            timeouts = []
+
+            def read_piece(buffer, _nbytes, _flags):
+                timeouts.append(tls.gettimeout())
+                buffer[:1] = b'x'
+                clock.return_value += 0.5
+                return 1
+
+            with patch.object(pilot.time, 'monotonic', clock), \
+                    patch.object(ssl.SSLSocket, 'recv_into', side_effect=read_piece), \
+                    self.assertRaisesRegex(pilot.Refused, 'admission deadline expired'):
+                stream.readline()
+            self.assertEqual(timeouts, [1.0, 0.5])
 
     def test_report_checks_live_issue_then_posts_once_and_checks_receipt(self):
         api = pilot.PaperclipAPI(POLICY, request())
@@ -154,14 +179,15 @@ class PaperclipDispatch(unittest.TestCase):
                 patch.object(sessions, 'read_permit', return_value=None):
             reconciliation.enter_context(sessions.registry_lock())
 
-            def check_context():
+            def check_context(*, deadline):
                 claim.assert_not_called()
+                self.assertGreater(deadline, time.monotonic())
                 reconciliation.close()
                 return ISSUE, PROJECT
 
             api.active_context.side_effect = check_context
             self.assertEqual(pilot.run_probe(conn, api, (ISSUE, PROJECT)), {'outcome': 'denied'})
-        api.active_context.assert_called_once_with()
+        self.assertEqual(api.active_context.call_count, 1)
         claim.assert_called_once_with(RUN)
         self.assertEqual(update_lock.call_count, 2)
 
@@ -175,14 +201,67 @@ class PaperclipDispatch(unittest.TestCase):
                 patch.object(pilot, 'claim_run') as claim, patch.object(sessions, 'dispatch') as dispatch:
             with self.assertRaisesRegex(pilot.Refused, 'task changed'):
                 pilot.run_probe(conn, api, (ISSUE, PROJECT))
-        api.active_context.assert_called_once_with()
+        self.assertEqual(api.active_context.call_count, 1)
+        claim.assert_not_called()
+        dispatch.assert_not_called()
+
+    def test_reauthorization_started_near_expiry_uses_remaining_budget(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        use_disposable_registry(self, work)
+        conn, wrapper = socket.socketpair()
+        api = pilot.PaperclipAPI(POLICY, request())
+        clock = Mock(return_value=100.0)
+        tcp = Mock()
+
+        def wait_for_peer(_conn, _seconds=0):
+            clock.return_value = 101.99
+            return False
+
+        def connect(_address, *, timeout):
+            self.assertAlmostEqual(timeout, 0.01)
+            clock.return_value = 102.0
+            return nullcontext(tcp)
+
+        with conn, wrapper, sessions.registry_lock(), patch.object(pilot.time, 'monotonic', clock), \
+                patch.object(pilot, 'peer_gone', side_effect=wait_for_peer), \
+                patch.object(sessions, 'update_read_lock', side_effect=nullcontext), \
+                patch.object(pilot.socket, 'create_connection', side_effect=connect) as dial, \
+                patch.object(pilot, 'claim_run') as claim, patch.object(sessions, 'dispatch') as dispatch:
+            with self.assertRaisesRegex(pilot.Refused, 'admission deadline expired'):
+                pilot.run_probe(conn, api, (ISSUE, PROJECT))
+        self.assertEqual(dial.call_count, 1)
+        tcp.settimeout.assert_not_called()
+        claim.assert_not_called()
+        dispatch.assert_not_called()
+
+    def test_expiry_after_registry_lock_acquisition_prevents_claim(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        use_disposable_registry(self, work)
+        conn, wrapper = socket.socketpair()
+        clock = Mock(return_value=100.0)
+        api = SimpleNamespace(policy=POLICY, run=RUN, active_context=Mock())
+        registry_lock = sessions.registry_lock
+
+        @contextmanager
+        def slow_acquire(*, blocking):
+            with registry_lock(blocking=blocking):
+                clock.return_value = 102.0
+                yield
+
+        with conn, wrapper, patch.object(pilot.time, 'monotonic', clock), \
+                patch.object(sessions, 'update_read_lock', side_effect=nullcontext), \
+                patch.object(sessions, 'registry_lock', side_effect=slow_acquire), \
+                patch.object(pilot, 'claim_run') as claim, patch.object(sessions, 'dispatch') as dispatch:
+            with self.assertRaisesRegex(pilot.Refused, 'admission deadline expired'):
+                pilot.run_probe(conn, api, (ISSUE, PROJECT))
+        api.active_context.assert_not_called()
         claim.assert_not_called()
         dispatch.assert_not_called()
 
     def test_registry_wait_expires_or_stops_on_peer_loss_without_claiming(self):
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         use_disposable_registry(self, work)
-        for disconnect, message in ((False, 'registry remained busy'), (True, 'wrapper disconnected')):
+        for disconnect, message in ((False, 'admission deadline expired'), (True, 'wrapper disconnected')):
             with self.subTest(disconnect=disconnect):
                 conn, wrapper = socket.socketpair()
                 api = SimpleNamespace(policy=POLICY, run=RUN, active_context=Mock())
