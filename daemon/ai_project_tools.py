@@ -54,7 +54,13 @@ def validate(name, args, profile):
         raise ValueError('Expected a test name')
 
 
-def file_action(name, args):
+def require_file_window(deadline):
+    if deadline is not None and time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= deadline:
+        raise TimeoutError('Project file deadline elapsed')
+
+
+def file_action(name, args, *, deadline=None):
+    require_file_window(deadline)
     components = args['path'].split('/')
     directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     with ExitStack() as handles:
@@ -65,10 +71,12 @@ def file_action(name, args):
             handles.callback(os.close, parent)
         leaf = components[-1]
         if name == 'project_read':
+            require_file_window(deadline)
             fd = os.open(leaf, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
             with os.fdopen(fd, 'rb') as file:
                 if not stat.S_ISREG(os.fstat(fd).st_mode):
                     raise ValueError('Expected a project file')
+                require_file_window(deadline)
                 data = file.read(8193)
                 if len(data) > 8192:
                     raise ValueError('Project read exceeds the text limit')
@@ -83,11 +91,13 @@ def file_action(name, args):
             pass
         # Rename within the pinned directory. Never truncate a symlink or another hard link.
         tmp = '.ai-edit-' + os.urandom(16).hex()
+        require_file_window(deadline)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
         try:
             with os.fdopen(fd, 'wb') as file:
                 file.write(args['content'].encode())
                 os.fchmod(fd, mode)
+            require_file_window(deadline)
             os.replace(tmp, leaf, src_dir_fd=parent, dst_dir_fd=parent)
         finally:
             try:

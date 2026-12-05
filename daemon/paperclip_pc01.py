@@ -297,7 +297,10 @@ if mode == 'qwen':
     args = {'path': path} if command == b'R' else {'path': path, 'content': content}
     tools = runpy.run_path('/run/devstack-proof.py')
     tools['validate'](tool, args, 'read-only' if access == 'ro' else 'developer')
-    tools['file_action'](tool, args)
+    try:
+        tools['file_action'](tool, args, deadline=deadline)
+    except TimeoutError:
+        sys.exit(124)
     print(json.dumps({'operation': tool}), flush=True)
 else:
     sys.argv = ['/run/devstack-proof.py'] + (['late-write'] if mode == 'late-write' else [])
@@ -412,7 +415,7 @@ def ledger_path(run_id):
     return SESSION_STATE.with_name('paperclip-pc01-runs') / uuid(run_id)
 
 
-def claim_run(run_id, *, deadline=None):
+def claim_run(run_id, *, deadline=None, denied=False):
     from project_executor_sessions import private_directory, sync_directory
 
     path = ledger_path(run_id)
@@ -426,7 +429,15 @@ def claim_run(run_id, *, deadline=None):
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     except FileExistsError:
         raise Refused('Paperclip run was already claimed') from None
-    os.close(fd)
+    if denied:
+        # The exclusive entry fences all future deliveries even if writing
+        # the decision fails. A denial is reportable only after the syncs.
+        with os.fdopen(fd, 'wb') as saved:
+            saved.write(json.dumps({'schema': 1, 'run_id': run_id, 'outcome': 'denied'}).encode('ascii'))
+            saved.flush()
+            os.fsync(saved.fileno())
+    else:
+        os.close(fd)
     sync_directory(path.parent)
     sync_directory(path.parent.parent)
 
@@ -606,26 +617,27 @@ def reserve_probe(conn, api, binding, listener):
     project = api.policy['projects'].get(paperclip_project)
     qwen = 'fixture_port' in api.policy
     agent = QWEN_AGENT if qwen else AGENT
+    mode = 'qwen' if qwen else 'late-write' if issue_id in api.policy['late_write_issue_ids'] else 'probe'
     with admission_locks(conn, api, binding) as deadline:
         if not qwen:
             claim_run(api.run, deadline=deadline)
-        if project is None:
-            return {'outcome': 'denied'}, None
-        journal = sessions.Journal()
-        session = sessions.authorized_agent_session(journal, project_id=project, agent_id=agent)
+        session = None
+        if project is not None:
+            journal = sessions.Journal()
+            session = sessions.authorized_agent_session(journal, project_id=project, agent_id=agent)
+        if session is not None:
+            grant = session.request()
+            checkout = session.entry['binding']
+            if (Path(checkout['path']).name not in CHECKOUTS
+                    or grant['profile'] == 'developer' and checkout.get('services') != []
+                    or mode == 'late-write' and grant['profile'] != 'developer'):
+                session = None
+        if qwen:
+            if session is not None and sessions.paperclip_run(session) is not None:
+                raise Refused('Paperclip grant still has an active invocation')
+            claim_run(api.run, deadline=deadline, denied=session is None)
         if session is None:
             return {'outcome': 'denied'}, None
-        grant = session.request()
-        checkout = session.entry['binding']
-        mode = 'qwen' if qwen else 'late-write' if issue_id in api.policy['late_write_issue_ids'] else 'probe'
-        if (Path(checkout['path']).name not in CHECKOUTS
-                or grant['profile'] == 'developer' and checkout.get('services') != []
-                or mode == 'late-write' and grant['profile'] != 'developer'):
-            return {'outcome': 'denied'}, None
-        if qwen:
-            if sessions.paperclip_run(session) is not None:
-                raise Refused('Paperclip grant still has an active invocation')
-            claim_run(api.run, deadline=deadline)
         marker = {'run_id': api.run, 'mode': mode,
                   'deadline': time.clock_gettime_ns(time.CLOCK_BOOTTIME) + WORKER_SECONDS * 1_000_000_000}
         sid, profile = grant['session_id'], grant['profile']
@@ -699,8 +711,13 @@ def release_qwen(conn, api, binding, lease, result, marker):
             return False
         if api.active_context(deadline=min(deadline, time.monotonic() + seconds_left(marker['deadline']))) != binding:
             raise Refused('Paperclip task changed before Qwen operation')
-        if not live(expected):
+        current_permit = live(expected)
+        if seconds_left(marker['deadline']) == 0:
+            result['outcome'] = 'timed-out'
             return False
+        if not current_permit:
+            return False
+        admission_time_left(deadline)
         lease.worker.sendall(opcode)
     return True
 
