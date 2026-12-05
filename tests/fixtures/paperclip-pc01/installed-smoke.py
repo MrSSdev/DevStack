@@ -231,11 +231,14 @@ class Paperclip:
             if not fresh:
                 return None
             row = fresh[0]
-            context = row['contextSnapshot']
-            assert (row['agentId'], row['invocationSource'], context['source'], context['wakeReason']) == (
-                agent, 'automation', 'issue.status_change', 'issue_status_changed')
             for identifier in (row['runId'], row['wakeupRequestId']):
                 assert isinstance(identifier, str) and RUN_UUID.fullmatch(identifier)
+            detail = self.request('heartbeat-runs/' + row['runId'])
+            context = detail['contextSnapshot']
+            observed = (detail['wakeupRequestId'], detail['issueId'], detail['agentId'], detail['invocationSource'],
+                        context['source'], context['wakeReason'])
+            expected = (row['wakeupRequestId'], issue, agent, 'automation', 'issue.status_change', 'issue_status_changed')
+            assert observed == expected, 'successor did not come from board task resume'
             return row['runId'], row['wakeupRequestId']
 
         return until(successor, 'Paperclip to start a distinct run on the resumed task', 35)
