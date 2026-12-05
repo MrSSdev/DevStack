@@ -1,0 +1,272 @@
+"""Protected Paperclip ceilings. Callers hold the controller registry lock."""
+
+from hashlib import sha256
+import os
+import secrets
+
+import project_executor_sessions as sessions
+from project_pilot import registered
+
+
+PROFILES = {'none': 0, 'read-only': 1, 'developer': 2}
+INITIAL_REVISION = '0' * 32
+INITIAL = {'profile': 'none', 'revision': INITIAL_REVISION, 'binding': None, 'services': []}
+
+
+class StaleRevision(ValueError):
+    pass
+
+
+def state_directory():
+    return sessions.SESSION_STATE / 'paperclip-project-caps'
+
+
+def state_path(project, suffix):
+    return state_directory() / (sessions.identifier(project) + suffix)
+
+
+def read_record(path):
+    from paperclip_pc01 import json_object
+
+    try:
+        sessions.private_directory(path.parent)
+        fd = sessions.private_file(path, 1024)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, 'rb') as stream:
+        return json_object(stream.read(1025))
+
+
+def valid_cap(cap):
+    from paperclip_pc01 import SCOPE
+
+    if (not isinstance(cap, dict) or set(cap) - {'services'} != {'profile', 'revision', 'binding'}
+            or not isinstance(cap['profile'], str) or cap['profile'] not in PROFILES):
+        raise ValueError('Invalid protected Paperclip project cap')
+    binding = cap['binding']
+    if not (binding is None and cap['profile'] == 'none' or isinstance(binding, str) and SCOPE.fullmatch(binding)):
+        raise ValueError('Invalid Paperclip project binding')
+    sessions.identifier(cap['revision'])
+    cap = {**cap, 'services': validated_services(cap['profile'], cap.get('services', []))}
+    if cap['revision'] == INITIAL_REVISION and cap != INITIAL:
+        raise ValueError('Invalid initial Paperclip project cap')
+    return cap
+
+
+def validated_services(profile, services):
+    if services not in ([], ['browser'], ['private_mail'], ['browser', 'private_mail']) or (
+            services and profile != 'developer'):
+        raise ValueError('Paperclip services require a Developer cap and an approved selection')
+    return services
+
+
+def needs_service_selection(intent, binding):
+    if intent is None:
+        return False
+    before, after = intent['before'], intent['after']
+    return (before['binding'] == after['binding'] == binding and before['profile'] == after['profile']
+            and before.get('services', []) != after.get('services', []))
+
+
+def records(project):
+    current = read_record(state_path(project, '.json'))
+    current = INITIAL.copy() if current is None else valid_cap(current)
+    intent = read_record(state_path(project, '.pending'))
+    if intent is not None:
+        if not isinstance(intent, dict) or set(intent) != {'before', 'after', 'expected_revision'}:
+            raise ValueError('Invalid pending Paperclip project cap')
+        sessions.identifier(intent['expected_revision'])
+        before, after = valid_cap(intent['before']), valid_cap(intent['after'])
+        if current not in (before, after) or after['revision'] in (before['revision'], INITIAL_REVISION):
+            raise ValueError('Paperclip project cap requires administrator recovery')
+        intent = {**intent, 'before': before, 'after': after}
+    return current, intent
+
+
+def project_binding(project, policy):
+    sessions.identifier(project)
+    remote = [key for key, value in policy['projects'].items() if value == project]
+    if len(remote) != 1:
+        return None
+    identity = [policy[key] for key in ('config_stamp', 'api_cert_sha256', 'api_port', 'company_id', 'agent_id')]
+    return sha256(sessions.encoded(['paperclip-pc01', remote[0], project, *identity])).hexdigest()
+
+
+def live_binding(project):
+    from paperclip_pc01 import load_policy
+
+    try:
+        policy = load_policy()
+    except FileNotFoundError:
+        return None
+    return project_binding(project, policy)
+
+
+def snapshot(project, current, intent, binding):
+    if binding == current['binding']:
+        profile, revision = current['profile'], current['revision']
+    else:
+        profile = 'none'
+        revision = sha256(sessions.encoded([project, current['revision'], binding])).hexdigest()[:32]
+    view = {'profile': profile, 'revision': revision, 'binding': binding, 'draining': intent is not None}
+    if binding == current['binding'] and current['services']:
+        view['services'] = current['services']
+    return view
+
+
+def read(project):
+    current, intent = records(project)
+    return snapshot(project, current, intent, live_binding(project))
+
+
+def allows(cap, profile, *, revision=None, binding, service=None):
+    return (binding is not None and binding == cap['binding'] and not cap['draining']
+            and profile in ('read-only', 'developer')
+            and (revision is None or cap['revision'] == revision)
+            and PROFILES[profile] <= PROFILES[cap['profile']]
+            and (service is None or profile == 'developer' and service in cap.get('services', [])))
+
+
+def allows_running(project, profile, binding, *, service=None):
+    current, intent = records(project)
+    if binding is None or binding != live_binding(project) or binding != current['binding']:
+        return False
+    maximum = PROFILES[current['profile']]
+    if service is not None and (profile != 'developer' or service not in current['services']):
+        return False
+    if intent is not None:
+        if binding != intent['after']['binding'] or service is not None and service not in intent['after']['services']:
+            return False
+        maximum = min(PROFILES[intent['before']['profile']], PROFILES[intent['after']['profile']])
+    return PROFILES[profile] <= maximum
+
+
+def require_project(project, binding, *, allow_previous):
+    from paperclip_pc01 import CHECKOUTS
+
+    spec, _, _ = registered(None, project_id=project)
+    if not spec['isolated'] or spec['slug'] not in CHECKOUTS:
+        raise ValueError('Paperclip project requires a registered isolated checkout')
+    if binding is None and not allow_previous:
+        raise ValueError('Project is outside the managed Paperclip mapping')
+
+
+def prepare(project, intent):
+    directory = state_directory()
+    directory.parent.mkdir(mode=0o700, exist_ok=True)
+    sessions.private_directory(directory.parent)
+    directory.mkdir(mode=0o700, exist_ok=True)
+    sessions.private_directory(directory)
+    sessions.sync_directory(directory.parent)
+    path = state_path(project, '.pending')
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    # Keep even an invalid or partial fence on failure. It must never be
+    # interpreted as an absent transaction or guessed at on a later retry.
+    with os.fdopen(fd, 'wb') as stream:
+        sessions.sync_directory(directory)
+        stream.write(sessions.encoded(intent))
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def drain(project, profile, binding, *, removed_services=()):
+    from paperclip_pc01 import MANAGED_GRANT_AGENTS
+
+    def affected_grant(record):
+        if record.get('paperclip_binding') != binding or PROFILES[record['request']['profile']] > PROFILES[profile]:
+            return True
+        services = (record.get('binding') or {}).get('services') or []
+        return len(services) == 1 and services[0] in removed_services
+
+    journal = sessions.Journal()
+    with sessions.permit_lock():
+        affected = set()
+        for entry in journal.records.values():
+            req = entry['request']
+            if (req['project_id'] == project and req['agent_id'] in MANAGED_GRANT_AGENTS
+                    and req['profile'] in ('read-only', 'developer') and entry['state'] not in sessions.TERMINAL
+                    and affected_grant(entry)):
+                affected.add(req['agent_id'])
+        for agent in sorted(MANAGED_GRANT_AGENTS):
+            permit = sessions.read_permit(sessions.permit_path(project, agent))
+            if permit is not None and affected_grant(permit):
+                affected.add(agent)
+        for agent in sorted(affected):
+            sessions.revoke_agent(journal, project, agent)
+            if sessions.read_permit(sessions.permit_path(project, agent)) is not None:
+                raise sessions.SessionError('Paperclip project grant withdrawal is unconfirmed')
+        sessions.require_tracked_resources(journal, project_id=project)
+
+
+def set_cap(project, expected_revision, profile, *, services=None):
+    sessions.identifier(expected_revision)
+    if not isinstance(profile, str) or profile not in PROFILES:
+        raise ValueError('Invalid Paperclip project cap profile')
+    current, intent = records(project)
+    binding = live_binding(project)
+    view = snapshot(project, current, intent, binding)
+    # A profile-only request may preserve existing explicit consent for the
+    # same Developer binding. Legacy and replaced bindings start empty.
+    if services is None:
+        if needs_service_selection(intent, binding):
+            raise StaleRevision('Paperclip project cap requires explicit service recovery')
+        services = view.get('services', []) if profile == 'developer' else []
+    services = validated_services(profile, services)
+    require_project(project, binding, allow_previous=profile == 'none' and (current != INITIAL or intent is not None))
+    if intent is not None and (profile == intent['after']['profile'] and binding == intent['after']['binding']
+                               and services == intent['after']['services']
+                               and expected_revision in (intent['expected_revision'], view['revision'])):
+        # A previous attempt may have returned after writing the whole intent
+        # but before its file or directory fsync. Make it durable before drain.
+        fd = sessions.private_file(state_path(project, '.pending'), 1024)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        sessions.sync_directory(state_directory())
+    else:
+        if expected_revision != view['revision']:
+            raise StaleRevision('Paperclip project cap revision changed')
+        if intent is not None and not (profile == 'none' and binding != intent['after']['binding']):
+            raise StaleRevision('Paperclip project cap requires the pending change to finish')
+        if intent is None and (current['profile'], current['binding'], current['services']) == (profile, binding, services):
+            if profile == 'none':
+                # The committed cap already fences release. Grants enrolled
+                # since the last revoke still need confirmed withdrawal.
+                drain(project, profile, binding)
+                return confirmed(project, current, 'confirmed')
+            return confirmed(project, current, 'not_required')
+        after = {'profile': profile, 'revision': secrets.token_hex(16), 'binding': binding, 'services': services}
+        replacement = {'before': current, 'after': after, 'expected_revision': expected_revision}
+        if intent is None:
+            prepare(project, replacement)
+        else:
+            sessions.replace_private(state_path(project, '.pending'), sessions.encoded(replacement),
+                                     scratch='.' + project + '.intent-tmp')
+        intent = replacement
+    after = intent['after']
+    before = intent['before']
+    removed_services = set(before['services']) - set(after['services'])
+    needs_drain = (PROFILES[profile] < PROFILES[before['profile']]
+                   or before['binding'] is not None and before['binding'] != after['binding']
+                   or profile == 'none' or removed_services)
+    if removed_services:
+        drain(project, profile, after['binding'], removed_services=removed_services)
+    elif needs_drain:
+        drain(project, profile, after['binding'])
+    directory = state_directory()
+    sessions.replace_private(state_path(project, '.json'), sessions.encoded(after),
+                             scratch='.' + project + '.cap-tmp')
+    state_path(project, '.pending').unlink()
+    try:
+        sessions.sync_directory(directory)
+    except OSError:
+        # The cap was committed and synced before removing the fence. If
+        # that removal is lost on restart the matching intent fences replay.
+        pass
+    return confirmed(project, after, 'confirmed' if needs_drain else 'not_required')
+
+
+def confirmed(project, cap, drain_status):
+    return {'state': 'confirmed', 'project_id': project, 'cap': {'profile': cap['profile'], 'revision': cap['revision']},
+            'drain': drain_status}

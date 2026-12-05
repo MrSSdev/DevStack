@@ -123,5 +123,11 @@ if __name__ == '__main__':
         case ['backups', count]:
             verified = root_check('verify-backups', count, Path('previous-tree').read_text())
             evidence('backups-' + count + '.json', {'previous': PREVIOUS, 'verified': verified.splitlines()})
+        case ['pc01-backup', identifier]:
+            previous = json.loads((EVIDENCE / 'upgraded.json').read_text())
+            fingerprint = root_check('fingerprint-backup', identifier)
+            assert fingerprint == previous['payloadFingerprint']
+            evidence('pc01-backup.json', {'installedRevision': previous['installedRevision'],
+                                           'payloadFingerprint': fingerprint, 'backup': identifier})
         case _:
             sys.exit('Unexpected acceptance command')
