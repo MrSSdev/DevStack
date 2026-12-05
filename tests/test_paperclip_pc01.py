@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'daemon'))
 import paperclip_pc01 as pilot
 import project_executor_sessions as sessions
+import project_pilot
 from test_project_executor_sessions import authorized
 
 
@@ -149,20 +150,20 @@ class PaperclipDispatch(unittest.TestCase):
             with patch.object(pilot, 'claim_run'), \
                     patch.object(sessions, 'update_read_lock', side_effect=nullcontext), \
                     patch.object(sessions, 'registry_lock', side_effect=lambda **_: nullcontext()), \
-                    patch.object(sessions, 'administrative_journal', side_effect=lambda **kwargs: nullcontext(None)), \
                     patch.object(sessions, 'Journal'), patch.object(sessions, 'read_permit', return_value=permit), \
                     patch.object(sessions, 'lookup', return_value=session), \
                     patch.object(sessions, 'private_file', side_effect=lambda *_args: os.dup(output.fileno())), \
                     patch.object(sessions, 'dispatch', side_effect=start_and_drop), \
                     patch.object(sessions, 'paperclip_run', side_effect=marker), \
-                    patch.object(sessions, 'settle_paperclip', return_value={'state': 'authorized'}) as settle, \
-                    patch.object(pilot, 'read_settlement', return_value={'outcome': 'stopped'}):
+                    patch.object(sessions, 'stop_paperclip_run',
+                                 return_value={'settlement': 'confirmed', 'outcome': 'stopped'}) as settle:
                 result = pilot.run_probe(conn, api, (ISSUE, PROJECT))
             self.assertEqual(result, {'outcome': 'stopped', 'session_id': SID, 'generation': GENERATION,
                                       'profile': 'developer', 'mode': 'probe'})
-            self.assertEqual(settle.call_args.args[1:3], (session, RUN))
+            self.assertEqual(settle.call_args.args[:2], (SID, RUN))
+            self.assertEqual(settle.call_args.kwargs['expected_marker'], dispatch.call_args.kwargs['paperclip'])
             with self.assertRaises(OSError):
-                os.fstat(settle.call_args.args[3])
+                os.fstat(settle.call_args.args[2])
 
     def test_exact_stop_rejects_successor_and_replaced_output(self):
         with tempfile.NamedTemporaryFile() as old, tempfile.NamedTemporaryFile() as current:
@@ -241,8 +242,20 @@ class PaperclipSettlementRecovery(unittest.TestCase):
     def setUp(self):
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.base = work / 'sessions'
+        self.registry_lock = work / 'project-operations.lock'
         self.enterContext(patch.object(sessions, 'SESSION_STATE', self.base))
         self.enterContext(patch.object(sessions, 'PERMITS', work / 'permits'))
+        self.enterContext(patch.object(project_pilot, 'REGISTRY', work / 'projects.json'))
+        self.enterContext(patch.object(project_pilot, 'protected_parents'))
+        # Keep real open and flock on the disposable lock. Substitute only
+        # ownership metadata so this fixture runs as an ordinary test user.
+        def lock_stat(fd):
+            info = os.fstat(fd)
+            return SimpleNamespace(st_uid=0, st_mode=info.st_mode, st_nlink=info.st_nlink)
+
+        registry_os = SimpleNamespace(open=os.open, close=os.close, fstat=lock_stat, O_CREAT=os.O_CREAT,
+                                      O_RDONLY=os.O_RDONLY, O_NOFOLLOW=os.O_NOFOLLOW, O_CLOEXEC=os.O_CLOEXEC)
+        self.enterContext(patch.object(project_pilot, 'os', registry_os))
         self.enterContext(patch.object(sessions, 'private_directory'))
         self.enterContext(patch.object(sessions, 'private_file', side_effect=lambda path, _:
                                       os.open(path, os.O_RDONLY | os.O_NOFOLLOW)))
@@ -276,9 +289,26 @@ class PaperclipSettlementRecovery(unittest.TestCase):
         return journal, sessions.lookup(journal, SID)
 
     def stop_from_cli(self, run_id=RUN):
-        journal, _ = self.reopen()
-        with patch.object(sessions, 'administrative_journal', return_value=nullcontext(journal)):
-            return sessions.main(['stop-paperclip', SID, run_id])
+        return sessions.main(['stop-paperclip', SID, run_id])
+
+    def stage_successor(self):
+        journal, session = self.reopen()
+        successor = {**session.entry, 'state': 'starting', 'invocation': 'f' * 32}
+        sessions.publish_permit(successor)
+        journal.save(SID, {**successor, 'state': 'running'})
+        self.stage_run(OTHER)
+        self.drain.reset_mock()
+
+    def fail_registry_lock(self):
+        self.registry_lock.unlink(missing_ok=True)
+        self.registry_lock.mkdir()
+
+    def assert_successor_untouched(self):
+        current = sessions.read_permit(sessions.permit_path(LOCAL, pilot.AGENT))
+        self.assertEqual(current['invocation'], 'f' * 32)
+        self.assertEqual(json.loads(self.marker.read_bytes())['run_id'], OTHER)
+        self.assertTrue(self.output.exists())
+        self.drain.assert_not_called()
 
     def test_intent_write_failure_leaves_exact_marker_and_unconfirmed_receipt(self):
         with patch.object(pilot, 'prepare_settlement', side_effect=OSError('ledger unavailable')):
@@ -319,13 +349,50 @@ class PaperclipSettlementRecovery(unittest.TestCase):
         self.assertEqual(receipt['settlement'], 'confirmed')
         self.assertFalse(self.marker.exists())
 
-        journal.save(SID, {**session.entry, 'state': 'running', 'invocation': 'f' * 32})
-        self.stage_run(OTHER)
-        self.drain.reset_mock()
+        self.stage_successor()
         self.assertEqual(self.stop_from_cli(), receipt)
         self.assertEqual(self.reopen()[1].entry['invocation'], 'f' * 32)
         self.assertTrue(self.output.exists())
         self.drain.assert_not_called()
+
+    def test_stale_cli_stop_during_lock_failure_returns_history_without_withdrawal(self):
+        receipt = self.stop_from_cli()
+        self.stage_successor()
+        self.fail_registry_lock()
+        self.assertEqual(self.stop_from_cli(), receipt)
+        with self.assertRaises(IsADirectoryError):
+            self.stop_from_cli(COMMENT)
+        self.assert_successor_untouched()
+
+    def test_unreadable_journal_cannot_authorize_exact_stop_even_with_current_marker(self):
+        receipt = self.stop_from_cli()
+        self.stage_successor()
+        (self.base / 'journal.json').write_bytes(b'invalid journal checkpoint')
+        self.assertEqual(self.stop_from_cli(), receipt)
+        with self.assertRaisesRegex(sessions.SessionError, 'journal requires administrator recovery'):
+            self.stop_from_cli(OTHER)
+        self.assert_successor_untouched()
+
+    def test_stale_broker_finalizer_with_failed_lock_returns_history_without_withdrawal(self):
+        old_marker = json.loads(self.marker.read_bytes())
+        output_fd = os.open(self.output, os.O_RDONLY)
+        try:
+            self.stop_from_cli()
+            self.stage_successor()
+            self.fail_registry_lock()
+            broker_fd = os.dup(output_fd)
+            conn, wrapper = socket.socketpair()
+            with conn, wrapper:
+                wrapper.close()
+                reservation = ({'session_id': SID, 'outcome': 'stopped'}, (old_marker, broker_fd))
+                with patch.object(pilot, 'reserve_probe', return_value=reservation):
+                    self.assertEqual(pilot.run_probe(conn, SimpleNamespace(run=RUN), (ISSUE, PROJECT))['outcome'],
+                                     'stopped')
+            with self.assertRaises(OSError):
+                os.fstat(broker_fd)
+            self.assert_successor_untouched()
+        finally:
+            os.close(output_fd)
 
     def test_receipt_rename_without_directory_sync_keeps_marker_until_successful_retry(self):
         ledger = pilot.ledger_path(RUN)
@@ -356,6 +423,33 @@ class PaperclipSettlementRecovery(unittest.TestCase):
         self.assertEqual((receipt['state'], receipt['outcome'], receipt['settlement']),
                          ('finished', 'revoked', 'confirmed'))
         self.assertFalse(self.marker.exists())
+
+    def test_interrupted_revocation_recovers_requested_reason_before_terminal_intent(self):
+        journal, session = self.reopen()
+        with patch.object(sessions, 'drain_known', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                sessions.stop(journal, session, 'revoked')
+        pending = self.reopen()[1].entry
+        self.assertEqual((pending['state'], pending['stop_reason']), ('stopping', 'revoked'))
+        self.assertIsNone(pilot.settlement_entry(RUN, SID))
+        self.assertIsNone(sessions.read_permit(sessions.permit_path(LOCAL, pilot.AGENT)))
+
+        with patch.object(sessions, 'wait_for_cleanup', side_effect=sessions.CleanupPending('cleanup-unconfirmed')):
+            self.assertEqual(self.stop_from_cli()['state'], 'recovery_required')
+        self.assertEqual(self.reopen()[1].entry['stop_reason'], 'revoked')
+        receipt = self.stop_from_cli()
+        self.assertEqual((receipt['state'], receipt['outcome'], receipt['settlement']),
+                         ('finished', 'revoked', 'confirmed'))
+        self.assertNotIn('stop_reason', self.reopen()[1].entry)
+
+    def test_exact_retry_preserves_revocation_already_fenced_in_boot_store(self):
+        _, session = self.reopen()
+        permit = sessions.permit_path(LOCAL, pilot.AGENT)
+        self.assertIsNotNone(sessions.withdraw(permit, session.entry))
+        self.assertEqual(self.reopen()[1].entry['state'], 'running')
+        receipt = self.stop_from_cli()
+        self.assertEqual((receipt['state'], receipt['outcome'], receipt['settlement']),
+                         ('finished', 'revoked', 'confirmed'))
 
     def test_pending_success_cannot_publish_after_grant_restoration_fails(self):
         journal, session = self.reopen()
@@ -441,14 +535,12 @@ class PaperclipWorkerLease(unittest.TestCase):
                 return {'session_id': SID, 'outcome': 'stopped'}, (marker, os.dup(output.fileno()))
 
             with patch.object(pilot, 'reserve_probe', side_effect=reserve), patch.object(pilot, 'peer_uid', return_value=0), \
-                    patch.object(sessions, 'administrative_journal', return_value=nullcontext(None)), \
-                    patch.object(sessions, 'lookup'), patch.object(sessions, 'paperclip_run', return_value=marker), \
-                    patch.object(sessions, 'settle_paperclip') as settle, \
-                    patch.object(pilot, 'read_settlement', return_value={'outcome': 'stopped'}):
+                    patch.object(sessions, 'stop_paperclip_run',
+                                 return_value={'settlement': 'confirmed', 'outcome': 'stopped'}) as settle:
                 with self.assertRaisesRegex(pilot.Refused, 'task changed before worker release'):
                     pilot.run_probe(conn, api, (ISSUE, PROJECT))
             self.assertEqual(worker.recv(1), b'')
-            self.assertEqual(settle.call_args.kwargs, {'outcome': 'stopped', 'proof': None})
+            self.assertEqual(settle.call_args.kwargs, {'expected_marker': marker, 'outcome': 'stopped', 'proof': None})
 
 
 class PaperclipWrapper(unittest.TestCase):

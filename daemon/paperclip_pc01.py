@@ -380,8 +380,15 @@ def settlement_entry(run_id, sid):
 
 
 def read_settlement(run_id, sid):
+    from project_executor_sessions import sync_directory
+
     receipt = settlement_entry(run_id, sid)
-    return receipt if receipt is not None and receipt['settlement'] == 'confirmed' else None
+    if receipt is None or receipt['settlement'] != 'confirmed':
+        return None
+    # A failed publisher may have renamed the receipt before syncing the
+    # directory. Make the historical receipt durable before returning it.
+    sync_directory(ledger_path(run_id).parent)
+    return receipt
 
 
 def check_settlement_request(receipt, session):
@@ -421,7 +428,7 @@ def record_settlement(run_id, ended):
         sync_directory(path.parent)
         return prepared
     receipt = {**prepared, **ended, 'settlement': 'confirmed'}
-    if prepared['state'] == 'authorized' and ended['state'] != 'authorized':
+    if ended['reason'] == 'revoked' or prepared['state'] == 'authorized' and ended['state'] != 'authorized':
         receipt['outcome'] = 'revoked' if ended['reason'] == 'revoked' else 'stopped'
         receipt.pop('operation', None)
     replace_private(path, encoded(receipt), scratch=LEDGER_SCRATCH)
@@ -570,19 +577,15 @@ def run_probe(conn, api, binding):
             # connect. The connected lease is closed before taking the lock.
             listener.close()
             try:
-                with sessions.administrative_journal(sid=sid) as journal:
-                    current = sessions.lookup(journal, sid)
-                    if sessions.paperclip_run(current) == marker:
-                        sessions.settle_paperclip(journal, current, api.run, output_fd,
-                                                 outcome=result['outcome'], proof=result.get('operation'))
-                    ended = read_settlement(api.run, sid)
-                    if ended is None:
-                        raise Refused('Paperclip worker cleanup is unconfirmed')
-                    if ended['outcome'] == 'passed':
-                        result['operation'] = ended['operation']
-                    else:
-                        result.pop('operation', None)
-                    result['outcome'] = ended['outcome']
+                ended = sessions.stop_paperclip_run(sid, api.run, output_fd, expected_marker=marker,
+                                                    outcome=result['outcome'], proof=result.get('operation'))
+                if ended.get('settlement') != 'confirmed':
+                    raise Refused('Paperclip worker cleanup is unconfirmed')
+                if ended['outcome'] == 'passed':
+                    result['operation'] = ended['operation']
+                else:
+                    result.pop('operation', None)
+                result['outcome'] = ended['outcome']
             finally:
                 os.close(output_fd)
     return result
