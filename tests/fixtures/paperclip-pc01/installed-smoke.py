@@ -30,6 +30,8 @@ POLICY = Path('/etc/devstack/paperclip-pc01.json')
 PROXY = Path('/etc/nginx/conf.d/devstack-paperclip-pc01-ci.conf')
 TLS_DIR = Path('/etc/devstack/certs/paperclip-pc01-ci')
 PIN = '1ffe1fecb0d2dab06987d89069fe502842f75d9b'
+WORKER_BUDGET_NS = 25_000_000_000
+DRAIN_GRACE_NS = 7_000_000_000
 READY = b'devstack-pc01:ready\n'
 RELEASE = b'devstack-pc01:release\n'
 LATE = b'devstack-pc01:late-write\n'
@@ -401,15 +403,16 @@ class Cases:
                  'adapter_code': settled.get('errorCode'), 'adapter_result': results, 'receipts': comments,
                  'session': numeric_id(session)}
         ledger = admin('cat', LEDGER / run, check=False)
+        facts['run_claimed'] = ledger.returncode == 0
         if ledger.returncode == 0 and ledger.stdout.strip():
             row = json.loads(ledger.stdout)
             facts['controller_settlement'] = {key: row.get(key) for key in ('session_id', 'run_id', 'state', 'reason', 'settlement', 'outcome')}
         if session:
-            status = self.status()
-            facts['controller_status'] = {key: status.get(key) for key in ('state', 'reason')}
             unit = SUPPORT['executor_unit'](session)
             props = admin('systemctl', 'show', '--property=ActiveState,SubState,Result', unit, check=False)
             facts['worker_unit'] = dict(re.findall(r'^(ActiveState|SubState|Result)=([a-z-]+)$', props.stdout, re.M))
+            status = self.status()
+            facts['controller_status'] = {key: status.get(key) for key in ('state', 'reason')}
         message = json.dumps(facts, sort_keys=True)
         print(message, flush=True)
         (self.receipts.with_name('failure.json')).write_text(message + '\n')
@@ -455,7 +458,13 @@ class Cases:
                 return (self.root / CONTROL_FILES[0]).read_bytes() == READY
             except FileNotFoundError:
                 return False
-        until(ready, 'the synthetic late-write fixture to arm', 16)
+        try:
+            until(ready, 'the synthetic late-write fixture to arm', 16)
+        except AssertionError:
+            run_status = self.paperclip.request('heartbeat-runs/' + run)
+            receipts = self.paperclip.receipts(issue, run, self.agent)
+            self.failure_receipt(issue, run, 'worker-ready', run_status, receipts, self.session)
+            raise
         assert not (self.root / CONTROL_FILES[2]).exists()
         assert self.status()['state'] == 'running', self.status()
         return issue, run, verify_namespace(self.session)
@@ -537,11 +546,18 @@ class Cases:
         self.record('paperclip-cancel-drains-worker', issue=issue, run=run, session=self.session, **observed)
 
     def deadline(self):
-        started = time.monotonic()
+        started = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
         issue, run, cgroup = self.arm('unreleased-deadline')
-        until(lambda: not Path('/sys/fs/cgroup' + cgroup).exists(), 'unreleased worker to drain', 30)
-        elapsed_ms = round((time.monotonic() - started) * 1000)
-        assert elapsed_ms <= 32_000, elapsed_ms
+        armed = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        invocation_path = Path(CONTROLLER_STATE) / ('session-' + self.session) / 'paperclip-pc01.json'
+        invocation = json.loads(admin('cat', invocation_path).stdout)
+        assert (invocation['run_id'], invocation['mode']) == (run, 'late-write'), invocation
+        deadline = invocation['deadline']
+        assert started <= deadline - WORKER_BUDGET_NS <= armed < deadline, invocation
+        remaining = (deadline + DRAIN_GRACE_NS - time.clock_gettime_ns(time.CLOCK_BOOTTIME)) / 1_000_000_000
+        until(lambda: not Path('/sys/fs/cgroup' + cgroup).exists(), 'unreleased worker to drain', remaining)
+        drained = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        assert drained <= deadline + DRAIN_GRACE_NS, (deadline, drained)
         comment = self.result(issue, run, 'timed-out', session=self.session)
         self.settlement(self.session, run, 'authorized', 'timed-out')
         self.release()
@@ -549,7 +565,9 @@ class Cases:
         assert self.status()['state'] == 'authorized'
         verify_drain(self.session, cgroup)
         self.record('unreleased-deadline', issue=issue, run=run, session=self.session,
-                    comment=comment, worker_drained_ms=elapsed_ms)
+                    comment=comment, arm_ms=round((armed - started) / 1_000_000),
+                    worker_drained_ms=round((drained - (deadline - WORKER_BUDGET_NS)) / 1_000_000),
+                    after_deadline_ms=round((drained - deadline) / 1_000_000))
 
     def writers_exclude_each_other(self):
         agent = 'pc01-independent-writer'
