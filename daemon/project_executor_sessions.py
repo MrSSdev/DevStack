@@ -79,6 +79,7 @@ from project_runtime_identity import (AGENT_END, AGENT_FIRST, HOME, SHELL, SESSI
 MAX_RESERVATIONS = 64
 MAX_PROOFS = 4
 MAX_LIVE = 8
+PAPERCLIP_CAP_STALE_EXIT = 3
 RUNTIME_SECONDS = 35
 MAX_JOURNAL = 128 * 1024
 UNIT_PREFIX = 'devstack-executor-session-'
@@ -1983,11 +1984,15 @@ def main(argv):
         case ['stop-paperclip', sid, run_id]:
             return stop_paperclip_run(sid, run_id)
         case ['set-paperclip-project-cap', project, revision, profile]:
-            from paperclip_project_cap import set_cap
+            from paperclip_project_cap import StaleRevision, set_cap
 
             with update_read_lock(), registry_lock():
                 require_current_installation()
-                return set_cap(project, revision, profile)
+                try:
+                    return set_cap(project, revision, profile)
+                except StaleRevision as exc:
+                    print('DevStack executor: ' + str(exc), file=sys.stderr)
+                    raise SystemExit(PAPERCLIP_CAP_STALE_EXIT) from None
         case ['launch', sid, nonce]:
             close_inherited_fds()
             with registry_lock():

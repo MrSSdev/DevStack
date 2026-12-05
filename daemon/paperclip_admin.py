@@ -15,7 +15,6 @@ AUTH_MODE = Path('/etc/devstack/auth.mode')
 TARGET_FIELDS = {'project_id', 'session_id', 'run_id'}
 CAP_FIELDS = {'project_id', 'profile', 'previous_revision'}
 CAP_PROFILES = ('none', 'read-only', 'developer')
-CAP_STALE_EXIT = 3
 
 
 def require_admin_mode():
@@ -232,7 +231,7 @@ def access(data):
     try:
         response = sessions.run(['/usr/bin/python3', '-I', '-S', str(sessions.INSTALLED),
                                  'set-paperclip-project-cap', project, revision, profile], timeout=24)
-        if response.returncode == CAP_STALE_EXIT:
+        if response.returncode == sessions.PAPERCLIP_CAP_STALE_EXIT:
             return {'state': 'stale', 'project_id': project}
         if response.returncode or len(response.stdout) > 1024:
             return unconfirmed

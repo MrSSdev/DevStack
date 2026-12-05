@@ -9,6 +9,7 @@ ORIGIN = 'https://devstack.test'
 STATE = '/api/paperclip/admin/state'
 STOP = '/api/paperclip/admin/stop'
 ACCESS = '/api/paperclip/admin/access'
+PROFILE_LABELS = {'none': 'Brak dostępu', 'read-only': 'Tylko odczyt', 'developer': 'Odczyt i zapis'}
 
 
 class InstalledPanel:
@@ -50,9 +51,7 @@ class InstalledPanel:
 
     def active(self, target):
         expect(self.sessions.get_by_text(target['run_id'], exact=True)).to_be_visible()
-        expect(self.integration.get_by_text('Stan nieznany', exact=True)).to_be_visible()
-        expect(self.integration.get_by_text('Zweryfikowana', exact=True)).to_have_count(0)
-        expect(self.access.get_by_role('button', name='Zleć zmianę profilu').and_(self.page.locator(':enabled'))).to_have_count(0)
+        expect(self.integration.get_by_text('Zweryfikowana', exact=True)).to_be_visible()
         expect(self.page.get_by_role('button', name='Wyślij do modelu')).to_have_count(0)
         expect(self.page.get_by_label('Model', exact=True)).to_have_count(0)
 
@@ -68,6 +67,7 @@ class InstalledPanel:
         assert self.dialog.evaluate('dialog => dialog.scrollWidth <= dialog.clientWidth')
 
     def stale_dialog(self, target):
+        self.stale_start = len(self.mutations)
         self.open_stop(target, 320)
         self.page.keyboard.press('Escape')
         expect(self.dialog).to_have_count(0)
@@ -86,7 +86,7 @@ class InstalledPanel:
         expect(self.dialog).to_have_count(0)
         self.active(target)
         expect(self.sessions.get_by_text(previous['run_id'], exact=True)).to_have_count(0)
-        assert not self.mutations, 'The stale dialog submitted a mutation'
+        assert len(self.mutations) == self.stale_start, 'The stale dialog submitted a mutation'
         self.events.append({'case': 'stale-dialog', 'before': previous, 'successor': target,
                             'browser_mutations': 0, 'unauthenticated': 401, 'csrf_missing': 403})
 
@@ -111,11 +111,51 @@ class InstalledPanel:
         self.events.append({'case': 'keyboard-stop', 'width': width, 'target': target,
                             'origin_verified': True, 'csrf_verified': True, 'outcome': 'stopped'})
 
+    def access_denials(self, target):
+        session = self.anonymous.request.get(ORIGIN + '/api/session').json()
+        assert not session['authenticated']
+        assert self.anonymous.request.post(ORIGIN + ACCESS, data=target,
+                                           headers={'Origin': ORIGIN, 'X-CSRF-Token': session['csrf']}).status == 401
+        assert self.context.request.post(ORIGIN + ACCESS, data=target, headers={'Origin': ORIGIN}).status == 403
+        assert self.context.request.post(ORIGIN + ACCESS, data=target,
+                                         headers={'Origin': 'https://invalid.test', 'X-CSRF-Token': self.csrf}).status == 403
+
+    def change_cap(self, target, width):
+        self.page.set_viewport_size({'width': width, 'height': 640})
+        self.access.get_by_label('Projekt', exact=True).select_option(target['project_id'])
+        choice = self.access.get_by_role('radio', name=PROFILE_LABELS[target['profile']], exact=True)
+        expect(choice).to_be_enabled()
+        assert self.page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        choice.press('Space')
+        expect(choice).to_be_checked()
+        apply = self.access.get_by_role('button', name='Zleć zmianę profilu', exact=True)
+        expect(apply).to_be_enabled()
+        start = len(self.mutations)
+        with self.page.expect_response(lambda response: urlsplit(response.url).path == ACCESS
+                                       and response.request.method == 'POST') as received:
+            apply.press('Enter')
+        response = received.value
+        assert response.status == 200, ('keyboard cap change', width, response.status)
+        reply = response.json()
+        assert reply['ok'] is True
+        result = reply['result']
+        assert result['state'] == 'confirmed' and result['project_id'] == target['project_id']
+        assert result['cap']['profile'] == target['profile'] and result['cap']['revision'] != target['previous_revision']
+        assert result['drain'] in ('confirmed', 'not_required')
+        assert self.mutations[start:] == [(ACCESS, target, True, True)]
+        expect(self.access.get_by_role('status').filter(has_text='Zapisany limit')).to_contain_text(
+            PROFILE_LABELS[target['profile']])
+        self.events.append({'case': 'keyboard-cap', 'width': width, 'target': target,
+                            'cap': result['cap'], 'drain': result['drain'], 'csrf_verified': True, 'origin_verified': True})
+        return result
+
     def finish(self, destination):
         import json
 
         assert not self.errors, self.errors
-        assert [event['case'] for event in self.events] == ['stale-dialog', 'keyboard-stop', 'keyboard-stop']
-        assert [event['width'] for event in self.events[1:]] == [320, 360]
+        assert sum(event['case'] == 'stale-dialog' for event in self.events) == 1
+        assert [event['width'] for event in self.events if event['case'] == 'keyboard-stop'] == [320, 360]
+        assert [(event['target']['profile'], event['width']) for event in self.events
+                if event['case'] == 'keyboard-cap'] == [('read-only', 320), ('developer', 360), ('read-only', 320), ('none', 360)]
         Path(destination).write_text(json.dumps(self.events, indent=2) + '\n')
-        print('PASS installed Chromium exact Stop at 320 and 360 and stale successor', flush=True)
+        print('PASS installed Chromium project limits, exact Stop at 320 and 360, and stale successor', flush=True)

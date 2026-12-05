@@ -3,6 +3,7 @@ from contextlib import ExitStack, closing
 from http.cookiejar import CookieJar
 from http.client import HTTPSConnection
 from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ import ssl
 import stat
 import subprocess
 import sys
+from threading import Event, Thread
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -43,6 +45,7 @@ LATE = b'devstack-pc01:late-write\n'
 CONTROL_FILES = ['pc01-late-ready.txt', 'pc01-late-release.txt', 'pc01-late-write.txt']
 WITHDRAWAL_CASES = ('revoke', 'downgrade')
 RUN_UUID = re.compile(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}')
+GATED_CASES = {'project-cap-release-control', 'project-cap-before-release', 'project-cap-downgrade-before-release'}
 BOARD_LABEL = re.compile(r'[a-z][a-z0-9_.-]{0,95}')
 BOARD_TIME = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z')
 
@@ -210,15 +213,17 @@ class AdminPanel:
         assert result['default_project_access'] == 'none'
         assert result['executors']['qwen'] == result['executors']['codex'] == 'unknown'
         assert result['capabilities'] == {
-            'stop_exact_run': bool(result['active'].get('runs')), 'project_profile_write': False,
-            'revoke_and_drain': False, 'emergency_stop': False, 'services_write': False,
+            'stop_exact_run': bool(result['active'].get('runs')),
+            'project_profile_write': any(row['set_cap_profiles'] for row in result['projects']),
+            'revoke_and_drain': any('none' in row['set_cap_profiles'] for row in result['projects']),
+            'emergency_stop': False, 'services_write': False,
         }
         return result
 
     def current(self, target):
         state = self.state()
         expect = {**target, 'state': 'running', 'can_stop': True, 'profile': 'developer'}
-        return (state['integration'] == {'state': 'unknown'} and state['executors']['model_free'] == 'unknown'
+        return (state['integration'] == {'state': 'verified'} and state['executors']['model_free'] == 'verified'
                 and state['active'] == {'state': 'confirmed', 'runs': [expect]})
 
     def settled_stop(self, target, outcome):
@@ -465,19 +470,90 @@ class NoRedirects(HTTPRedirectHandler):
         return None
 
 
-def proxy(api_port, tls_port):
+class ReleaseCheck:
+    def __init__(self, issue, session):
+        self.issue_path = f'/api/issues/{issue}?view=core'
+        self.session = session
+        self.arrived = Event()
+        self.released = Event()
+        self.timed_out = Event()
+
+
+class ReleaseGate:
+    """Hold the selected fixture issue's authority check after its worker connects."""
+
+    def __init__(self):
+        self.check = None
+        gate = self
+
+        class GateRequest(BaseHTTPRequestHandler):
+            def log_message(self, _format, *_args):
+                return
+
+            def do_GET(self):
+                if self.headers.get('Authorization') or self.headers.get('X-Paperclip-Run-Id'):
+                    self.send_error(403)
+                    return
+                check = gate.check
+                if check is not None and self.headers.get('X-PC01-Fixture-URI') == check.issue_path:
+                    marker = Path(CONTROLLER_STATE) / ('session-' + check.session) / 'paperclip-pc01.json'
+                    if admin('test', '-f', marker, check=False).returncode == 0:
+                        check.arrived.set()
+                        if not check.released.wait(3.5):
+                            check.timed_out.set()
+                            self.send_error(503)
+                            return
+                self.send_response(204)
+                self.end_headers()
+
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), GateRequest)
+        self.port = self.server.server_port
+        self.thread = Thread(target=self.server.serve_forever)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_):
+        if self.check is not None:
+            self.check.released.set()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+
+
+def proxy(api_port, tls_port, gate, gated_issues):
     # The installed controller invokes Nginx from its private /tmp namespace.
     admin('install', '-m', '0700', '-d', TLS_DIR)
     cert, key = TLS_DIR / 'proxy.pem', TLS_DIR / 'proxy-key.pem'
     admin('openssl', 'req', '-new', '-x509', '-newkey', 'rsa:2048', '-noenc', '-days', '1',
           '-subj', '/CN=DevStack-PC01-CI', '-out', cert, '-keyout', key)
     admin('chmod', '0600', key)
+    assert all(RUN_UUID.fullmatch(issue) for issue in gated_issues)
+    gated_locations = ''.join(f"""
+    location = /api/issues/{issue} {{
+        auth_request /pc01-fixture-gate;
+        proxy_pass http://127.0.0.1:{api_port};
+        proxy_set_header Host 127.0.0.1:{api_port};
+        proxy_set_header Authorization $http_authorization;
+        proxy_set_header X-Paperclip-Run-Id $http_x_paperclip_run_id;
+    }}
+""" for issue in gated_issues)
     write_config(PROXY, f"""
 server {{
     listen 127.0.0.1:{tls_port} ssl;
     ssl_certificate {cert};
     ssl_certificate_key {key};
     access_log off;
+{gated_locations}
+    location = /pc01-fixture-gate {{
+        internal;
+        proxy_pass http://127.0.0.1:{gate.port};
+        proxy_pass_request_body off;
+        proxy_pass_request_headers off;
+        proxy_set_header Content-Length "";
+        proxy_set_header X-PC01-Fixture-URI $request_uri;
+    }}
     location /api/ {{
         proxy_pass http://127.0.0.1:{api_port};
         proxy_set_header Host 127.0.0.1:{api_port};
@@ -607,12 +683,11 @@ def verify_drain(sid, cgroup=None):
 
 
 class Cases:
-    def __init__(self, paperclip, company, agent, projects, local, late, panel, browser):
+    def __init__(self, paperclip, company, agent, projects, local, late, gate, panel, browser):
         self.paperclip, self.company, self.agent = paperclip, company, agent
         self.projects, self.local, self.late = projects, local, late
-        self.panel = panel
-        self.browser = browser
         self.session = None
+        self.gate, self.panel, self.browser = gate, panel, browser
         self.root = PROJECTS / A
         self.receipts = Path(os.environ['PC01_EVIDENCE_DIR']) / 'cases.jsonl'
 
@@ -634,6 +709,87 @@ class Cases:
         assert grant['state'] == 'authorized', grant
         self.session = grant['session_id']
         return grant
+
+    def set_project_cap(self, previous_revision, profile, *, width=None, controller=False):
+        target = {'project_id': self.local[A], 'profile': profile, 'previous_revision': previous_revision}
+        if controller:
+            result = SUPPORT['session_command']('set-paperclip-project-cap', self.local[A], previous_revision, profile)
+        elif self.browser and width:
+            result = self.browser.change_cap(target, width)
+        else:
+            response = self.panel.request('/api/paperclip/admin/access', 200, target)
+            assert response['ok'] is True
+            result = response['result']
+        assert (result['state'], result['project_id'], result['cap']['profile']) == ('confirmed', self.local[A], profile)
+        assert result['cap']['revision'] != previous_revision
+        return result
+
+    def project_cap(self):
+        script = '''
+import json, sys
+sys.path.insert(0, '/opt/devstack/daemon')
+from paperclip_project_cap import read
+from project_executor_sessions import registry_lock
+with registry_lock():
+    state = read(sys.argv[1])
+    print(json.dumps({key: state[key] for key in ('profile', 'revision', 'draining')}))
+'''
+        return json.loads(admin('/usr/bin/python3', '-I', '-S', '-c', script, self.local[A]).stdout)
+
+    def cap_denied(self, name):
+        checkpoint = controller_checkpoint()
+        cursor = worker_journal_cursor()
+        run = self.denied(name)
+        claim_without_dispatch(run)
+        assert controller_checkpoint() == checkpoint
+        assert not worker_starts_since(cursor)
+
+    def check_cap_release(self, name, cap, change=None):
+        issue = self.late[name]
+        sid = self.session
+        self.gate.check = check = ReleaseCheck(issue, sid)
+        cursor = worker_journal_cursor()
+        revision = cap['revision']
+        try:
+            run = self.wake(issue)
+            assert check.arrived.wait(12), 'worker never reached the held release check'
+            marker = self.invocation(sid)
+            assert (marker['run_id'], marker['cap_revision']) == (run, revision)
+            cgroup = admin('systemctl', 'show', '--property=ControlGroup', '--value', SUPPORT['executor_unit'](sid)).stdout.strip()
+            assert cgroup and (Path('/sys/fs/cgroup' + cgroup) / 'cgroup.events').exists()
+            output = Path(CONTROLLER_STATE) / ('session-' + sid) / 'output'
+            admin('test', '-f', output)
+            admin('test', '!', '-s', output)
+            if change is None:
+                assert self.project_cap()['revision'] == revision
+            else:
+                changed = self.set_project_cap(revision, change, controller=True)
+                assert changed['drain'] == ('confirmed' if change == 'read-only' else 'not_required')
+                admin('test', '!', '-s', output)
+        finally:
+            check.released.set()
+        assert not check.timed_out.is_set(), 'authority gate elapsed before the fixture released it'
+        if change is None:
+            operation = 'write denied (EROFS)'
+            comment = self.result(name, issue, run, 'passed', operation=operation, session=sid)
+            self.settlement(sid, run, 'authorized', 'passed')
+            facts = {'revision_unchanged': True, 'first_release': 'passed', 'comment': comment, 'operation': operation}
+        else:
+            assert self.paperclip.settled(issue, run)['status'] == 'failed'
+            self.settlement(sid, run, 'authorized', 'stopped')
+            message = f'DevStack PC-01 release refused: cap-revision-changed run {run} session {sid}'
+
+            def exact_refusal():
+                events = admin('journalctl', '--quiet', '--no-pager', '--after-cursor=' + cursor,
+                               '-u', 'devstack-paperclip@*.service', '-o', 'cat', 'MESSAGE=' + message)
+                return events.stdout.splitlines().count(message) == 1
+
+            until(exact_refusal, 'the exact cap-revision refusal in the service journal', 6)
+            facts = {'first_release_fenced': True, 'refusal_reason': 'cap-revision-changed',
+                     'from_profile': cap['profile'], 'to_profile': change}
+        verify_drain(sid, cgroup)
+        self.record(name, issue=issue, run=run, session=sid, verified_drain=True, **facts)
+        return cap if change is None else changed['cap']
 
     def status(self):
         return SUPPORT['session_command']('status', self.session, success=None)
@@ -845,15 +1001,6 @@ class Cases:
         issue, run, cgroup = self.arm('stop')
         target = {'project_id': self.local[A], 'session_id': self.session, 'run_id': run}
         until(lambda: self.panel.current(target), 'the observed admin run and session', 5)
-        policy = json.loads(admin('cat', POLICY).stdout)
-        temporary_policy = POLICY.with_suffix('.ci-next')
-        try:
-            write_config(temporary_policy, json.dumps({**policy, 'company_id': str(uuid4())}))
-            admin('mv', '-T', temporary_policy, POLICY)
-            until(lambda: self.panel.current(target), 'unknown policy verification with the old run still live', 3)
-        finally:
-            write_config(temporary_policy, json.dumps(policy))
-            admin('mv', '-T', temporary_policy, POLICY)
         if self.browser:
             self.browser.stale_dialog(target)
         for args in ({'origin': None}, {'origin': 'https://invalid.test'}, {'csrf': False}):
@@ -874,7 +1021,7 @@ class Cases:
         verify_drain(self.session, cgroup)
         self.record('stop-preserves-grant', issue=issue, run=run, session=self.session, comment=comment,
                     settlement=stopped['settlement'],
-                    admin_http=['exact-live', 'replacement-policy-unknown', 'origin', 'csrf', 'stale', 'confirmed'])
+                    admin_http=['exact-live', 'verified-policy', 'origin', 'csrf', 'stale', 'confirmed'])
         self.allowed('fresh-run-after-stop', 'create, edit and delete verified')
         next_issue, next_run, next_group = self.arm('stop-successor')
         wrong_session = {**target, 'session_id': secrets.token_hex(16)}
@@ -920,6 +1067,71 @@ class Cases:
             self.panel.request(path, 404, body)
             assert SUPPORT['rpc'](op, success=False, **(body or ids)) == 'Nieobslugiwana operacja.'
         print('PASS retired chat, cancel and response rejected through authenticated HTTPS and local RPC', flush=True)
+
+    def denied_cap_storage(self):
+        project = self.local[B]
+        sibling = next(row for row in self.panel.state()['projects'] if row['project_id'] == project)
+        path = Path(CONTROLLER_STATE) / 'paperclip-project-caps' / (project + '.pending')
+        admin('test', '!', '-e', path)
+        try:
+            write_config(path, '{"incomplete":true}')
+            target = {'project_id': project, 'profile': 'developer', 'previous_revision': sibling['cap']['revision']}
+            unavailable = self.panel.request('/api/paperclip/admin/access', 503, target)
+            assert unavailable['result'] == {'state': 'unconfirmed', 'project_id': project}
+            unavailable_row = next(row for row in self.panel.state()['projects'] if row['project_id'] == project)
+            assert unavailable_row['cap'] is None and not unavailable_row['set_cap_profiles']
+        finally:
+            admin('rm', '-f', path)
+        assert next(row for row in self.panel.state()['projects'] if row['project_id'] == project) == sibling
+        print('PASS invalid protected cap state yields 503 and leaves the sibling cap unchanged', flush=True)
+
+    def browser_revoke(self, revision):
+        developer = self.set_project_cap(revision, 'developer')['cap']
+        self.grant('developer')
+        issue, run, cgroup = self.arm('browser-cap-revoke')
+        sid = self.session
+        target = {'project_id': self.local[A], 'session_id': sid, 'run_id': run}
+        until(lambda: self.panel.current(target), 'verified worker before browser revoke', 5)
+        revoked = self.set_project_cap(developer['revision'], 'none', width=360)
+        assert revoked['drain'] == 'confirmed'
+        verify_drain(sid, cgroup)
+        self.settlement(sid, run, 'finished', 'revoked')
+        self.release()
+        assert self.paperclip.settled(issue, run)['status'] == 'failed'
+        assert not (self.root / CONTROL_FILES[2]).exists()
+        self.record('browser-cap-revoke', issue=issue, run=run, session=sid, verified_drain=True)
+        return revoked
+
+    def browser_mapping_replacement(self, revision):
+        prior = self.set_project_cap(revision, 'developer')['cap']
+        self.grant('developer')
+        issue, run, cgroup = self.arm('browser-mapping-replacement')
+        sid = self.session
+        target = {'project_id': self.local[A], 'session_id': sid, 'run_id': run}
+        until(lambda: self.panel.current(target), 'verified worker before policy replacement', 5)
+        policy = json.loads(admin('cat', POLICY).stdout)
+        temporary = POLICY.with_suffix('.ci-next')
+        try:
+            write_config(temporary, json.dumps({**policy, 'company_id': str(uuid4())}))
+            admin('mv', '-T', temporary, POLICY)
+            replacement = self.panel.state()
+            project = next(row for row in replacement['projects'] if row['project_id'] == self.local[A])
+            assert replacement['integration'] == {'state': 'unknown'}
+            assert project['cap']['profile'] == 'none' and project['cap']['revision'] != prior['revision']
+            assert project['access'] == {'state': 'unknown'}
+            stale = self.panel.request('/api/paperclip/admin/access', 409, {
+                'project_id': self.local[A], 'profile': 'read-only', 'previous_revision': prior['revision'],
+            })
+            assert stale['result'] == {'state': 'stale', 'project_id': self.local[A]}
+            verify_drain(sid, cgroup)
+            self.release()
+            assert self.paperclip.settled(issue, run)['status'] == 'failed'
+            assert not (self.root / CONTROL_FILES[2]).exists()
+            self.record('browser-mapping-replacement', issue=issue, run=run, session=sid,
+                        verification='unknown', stale_refused=True, verified_drain=True)
+        finally:
+            write_config(temporary, json.dumps(policy))
+            admin('mv', '-T', temporary, POLICY)
 
     def cancel(self):
         issue, run, cgroup = self.arm('cancel')
@@ -1106,12 +1318,24 @@ class Cases:
         initial_b = (PROJECTS / B / 'pc01-marker.txt').read_bytes()
         self.denied('no-grant')
         self.denied('unmapped-project', project='unmapped')
+        self.grant('developer')
+        self.cap_denied('project-cap-default-deny')
+        initial = self.project_cap()
+        if self.browser:
+            self.browser.access_denials({'project_id': self.local[A], 'profile': 'read-only',
+                                         'previous_revision': initial['revision']})
+        cap = self.set_project_cap(initial['revision'], 'read-only', width=320)['cap']
+        self.denied_cap_storage()
+        self.cap_denied('project-cap-refuses-developer-grant')
+        SUPPORT['session_command']('grant', 'none', self.local[A], AGENT)
+        self.cap_denied('project-cap-positive-no-grant')
         self.grant('read-only')
         self.allowed('read-only', 'write denied (EROFS)')
+        self.check_cap_release('project-cap-release-control', cap)
+        cap = self.check_cap_release('project-cap-before-release', cap, 'developer')
+        cap = self.check_cap_release('project-cap-downgrade-before-release', cap, 'read-only')
+        cap = self.set_project_cap(cap['revision'], 'developer', width=360)['cap']
         self.grant('developer')
-        state = self.panel.state()
-        assert state['integration'] == {'state': 'unknown'} and state['active'] == {'state': 'confirmed', 'runs': []}, state
-        print('PASS idle authorized grant remains absent from the admin run inventory', flush=True)
         self.allowed('read-write', 'create, edit and delete verified')
         self.denied('sibling-no-grant', project=B)
         self.control()
@@ -1128,6 +1352,30 @@ class Cases:
         self.grant('developer')
         self.withdraw('read-only')
         self.allowed('read-only-after-downgrade', 'write denied (EROFS)')
+        self.grant('developer')
+        issue, run, cgroup = self.arm('project-cap-downgrade')
+        sid = self.session
+        lowered = self.set_project_cap(cap['revision'], 'read-only', width=320)
+        assert lowered['drain'] == 'confirmed'
+        verify_drain(sid, cgroup)
+        self.settlement(sid, run, 'finished', 'revoked')
+        self.release()
+        assert self.paperclip.settled(issue, run)['status'] == 'failed'
+        assert not (self.root / CONTROL_FILES[2]).exists()
+        stale = self.panel.request('/api/paperclip/admin/access', 409, {
+            'project_id': self.local[A], 'profile': 'none', 'previous_revision': cap['revision'],
+        })
+        assert stale['result'] == {'state': 'stale', 'project_id': self.local[A]}
+        self.record('project-cap-downgrade', issue=issue, run=run, session=sid, verified_drain=True, stale_refused=True)
+        self.grant('read-only')
+        self.allowed('project-cap-read-only-after-drain', 'write denied (EROFS)')
+        revoked = (self.browser_revoke(lowered['cap']['revision']) if self.browser
+                   else self.set_project_cap(lowered['cap']['revision'], 'none'))
+        assert revoked['drain'] == 'confirmed' and self.status()['reason'] == 'revoked'
+        self.grant('read-only')
+        self.cap_denied('project-cap-revoked')
+        if self.browser:
+            self.browser_mapping_replacement(revoked['cap']['revision'])
         assert (PROJECTS / B / 'pc01-marker.txt').read_bytes() == initial_b
         assert not any((PROJECTS / B / name).exists() for name in [*CONTROL_FILES, 'pc01-write-probe.txt', 'pc01-direct.txt'])
         self.record('sibling-unchanged')
@@ -1167,30 +1415,28 @@ def main(work, node):
         company = paperclip.company()
         projects = {slug: paperclip.project(company, slug) for slug in [A, B, 'unmapped']}
         agent = paperclip.agent(company)
-        late_cases = ('positive-late-write', 'stop', 'stop-successor', 'cancel', 'unreleased-deadline', 'paperclip-writer-first',
-                      'paperclip-before-disposable', 'revoke', 'downgrade')
-        if browser:
-            late_cases += ('browser-stop-320', 'browser-stop-360')
+        browser_cases = ('browser-stop-320', 'browser-stop-360', 'browser-cap-revoke', 'browser-mapping-replacement') if browser else ()
         late = {name: paperclip.issue(company, projects[A], None if name in WITHDRAWAL_CASES else agent, name,
                                       status='todo' if name in WITHDRAWAL_CASES else 'backlog')
-                for name in late_cases}
+                for name in ('positive-late-write', 'stop', 'stop-successor', 'cancel', 'unreleased-deadline', 'paperclip-writer-first',
+                             'paperclip-before-disposable', 'revoke', 'downgrade', 'project-cap-downgrade',
+                             *sorted(GATED_CASES), *browser_cases)}
         Paperclip(origin, authenticated=False).request('issues/' + late['stop'] + '/comments', status=404)
         tls_port = claim_port()
         managed_proxy = True
-        cert_pin = proxy(api_port, tls_port)
-        install_policy(tls_port, cert_pin, company, agent, {projects[slug]: key for slug, key in local.items()}, list(late.values()))
-        admin('systemctl', 'start', SOCKET)
-        state = panel.state()
-        assert state['integration'] == {'state': 'unknown'}, state
-        assert state['active'] == {'state': 'confirmed', 'runs': []}
-        assert {p['name']: p['project_id'] for p in state['projects']} == local
-        assert all(row == {'project_id': local[row['name']], 'name': row['name'], 'cap': None,
-                           'access': {'state': 'unknown'}, 'set_cap_profiles': []} for row in state['projects'])
-        panel.request('/api/paperclip/admin/access', 404, {})
-        print('PASS configured idle integration stays unknown and access changes are unavailable', flush=True)
-        Cases(paperclip, company, agent, projects, local, late, panel, browser).run()
-        if browser:
-            browser.finish(Path(os.environ['PC01_EVIDENCE_DIR']) / 'browser.json')
+        with ReleaseGate() as gate:
+            cert_pin = proxy(api_port, tls_port, gate, [late[name] for name in sorted(GATED_CASES)])
+            late_write = [issue for name, issue in late.items() if name not in GATED_CASES]
+            install_policy(tls_port, cert_pin, company, agent, {projects[slug]: key for slug, key in local.items()}, late_write)
+            admin('systemctl', 'start', SOCKET)
+            state = panel.state()
+            assert state['integration'] == {'state': 'unknown'} and not state['active'].get('runs')
+            assert {row['name']: row['project_id'] for row in state['projects']} == local
+            assert all(row['cap']['profile'] == 'none' and row['access'] == {'state': 'unknown'}
+                       for row in state['projects'])
+            Cases(paperclip, company, agent, projects, local, late, gate, panel, browser).run()
+            if browser:
+                browser.finish(Path(os.environ['PC01_EVIDENCE_DIR']) / 'browser.json')
     finally:
         browsers.close()
         for project in local.values():
@@ -1219,7 +1465,7 @@ def main(work, node):
                 assert shutil.rmtree.avoids_symlink_attacks
                 shutil.rmtree(path)
             assert not os.path.lexists(path)
-        admin('rm', '-f', POLICY, '/etc/devstack/paperclip-pc01-probe.py')
+        admin('rm', '-f', POLICY, POLICY.with_suffix('.ci-next'), '/etc/devstack/paperclip-pc01-probe.py')
         if panel_auth_changed:
             admin('/usr/bin/php', '/opt/devstack/scripts/configure-auth.php', '--no-password', '--i-understand-local-risk')
             admin('rm', '-f', '/etc/devstack/auth.hash')
