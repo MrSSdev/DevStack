@@ -90,13 +90,25 @@ def file_action(name, args, *, deadline=None):
         except FileNotFoundError:
             pass
         # Rename within the pinned directory. Never truncate a symlink or another hard link.
+        staged_data = args['content'].encode() if deadline is not None else None
         tmp = '.ai-edit-' + os.urandom(16).hex()
         require_file_window(deadline)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
         try:
-            with os.fdopen(fd, 'wb') as file:
-                file.write(args['content'].encode())
-                os.fchmod(fd, mode)
+            if staged_data is None:
+                with os.fdopen(fd, 'wb') as file:
+                    file.write(args['content'].encode())
+                    os.fchmod(fd, mode)
+            else:
+                # With a deadline, closing the descriptor must not flush buffered bytes.
+                try:
+                    require_file_window(deadline)
+                    if os.write(fd, staged_data) != len(staged_data):
+                        raise OSError('Incomplete project edit')
+                    require_file_window(deadline)
+                    os.fchmod(fd, mode)
+                finally:
+                    os.close(fd)
             require_file_window(deadline)
             os.replace(tmp, leaf, src_dir_fd=parent, dst_dir_fd=parent)
         finally:

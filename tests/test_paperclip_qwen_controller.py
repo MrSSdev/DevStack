@@ -152,6 +152,46 @@ class QwenController(unittest.TestCase):
                 tools.file_action(name, args, deadline=100)
             opened.assert_not_called()
 
+    def test_qwen_staging_stops_if_creation_or_write_crosses_deadline(self):
+        data = pilot.QWEN_EDIT.encode()
+        for boundary in ('create', 'write'):
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as work:
+                marker = Path(work) / pilot.QWEN_PATH
+                marker.write_text('original\n')
+                clock = Mock(return_value=99)
+                open_file, write, unlink = os.open, os.write, os.unlink
+                staged_sizes = []
+
+                def pinned_open(path, *args, **kwargs):
+                    fd = open_file(work if path == '.' else path, *args, **kwargs)
+                    if boundary == 'create' and path.startswith('.ai-edit-'):
+                        clock.return_value = 100
+                    return fd
+
+                def write_staging(fd, content):
+                    count = write(fd, content)
+                    if boundary == 'write':
+                        clock.return_value = 100
+                    return count
+
+                def unlink_staging(path, *, dir_fd=None):
+                    staged_sizes.append(os.stat(path, dir_fd=dir_fd, follow_symlinks=False).st_size)
+                    unlink(path, dir_fd=dir_fd)
+
+                with patch.object(tools.time, 'clock_gettime_ns', clock), \
+                        patch.object(tools.os, 'open', side_effect=pinned_open), \
+                        patch.object(tools.os, 'write', side_effect=write_staging) as staged_write, \
+                        patch.object(tools.os, 'fchmod', wraps=os.fchmod) as chmod, \
+                        patch.object(tools.os, 'replace', wraps=os.replace) as replace, \
+                        patch.object(tools.os, 'unlink', side_effect=unlink_staging), self.assertRaises(TimeoutError):
+                    tools.file_action('project_write', {'path': pilot.QWEN_PATH, 'content': pilot.QWEN_EDIT}, deadline=100)
+                self.assertEqual(staged_write.call_count, int(boundary == 'write'))
+                chmod.assert_not_called()
+                replace.assert_not_called()
+                self.assertEqual(staged_sizes, [len(data) if boundary == 'write' else 0])
+                self.assertEqual(marker.read_text(), 'original\n')
+                self.assertEqual(list(Path(work).iterdir()), [marker])
+
     def test_deadline_crossed_during_staging_preserves_original_fixture_file(self):
         with tempfile.TemporaryDirectory() as work:
             marker = Path(work) / pilot.QWEN_PATH
