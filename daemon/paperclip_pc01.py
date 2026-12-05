@@ -20,6 +20,7 @@ import time
 
 ACCOUNT = 'devstack-paperclip'
 AGENT = 'paperclip-pc01'
+MANAGED_GRANT_AGENTS = frozenset({AGENT})
 SOCKET = '/run/devstack-paperclip.sock'
 CONFIG = Path('/etc/devstack/paperclip-pc01.json')
 PROBE = CONFIG.with_name('paperclip-pc01-probe.py')
@@ -28,6 +29,7 @@ PAPERCLIP_SHA = '1ffe1fecb0d2dab06987d89069fe502842f75d9b'
 COMMAND = '/usr/bin/python3'
 ARGS = ['-I', '-S', '/opt/devstack/daemon/paperclip_pc01.py']
 UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
+SCOPE = re.compile(r'[0-9a-f]{64}')
 TOKEN = re.compile(r'([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]{43}')
 CHECKOUTS = {'executor-accept-paperclip-a', 'executor-accept-paperclip-b'}
 WORKER_SECONDS = 25
@@ -88,7 +90,18 @@ def protected_bytes(path, maximum):
 
 
 def load_policy():
-    policy = json_object(protected_bytes(CONFIG, 4096))
+    from project_executor_sessions import private_file
+    from project_isolation_preflight import protected_parents
+
+    def stamp(info):
+        return (info.st_dev, info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size)
+
+    protected_parents(CONFIG)
+    with os.fdopen(private_file(CONFIG, 4096), 'rb') as stream:
+        source = stamp(os.fstat(stream.fileno()))
+        policy = json_object(stream.read(4097))
+        if source != stamp(os.fstat(stream.fileno())):
+            raise Refused('Paperclip policy changed while being read')
     if (set(policy) != {'api_port', 'api_cert_sha256', 'company_id', 'agent_id', 'projects', 'late_write_issue_ids'}
             or type(policy['api_port']) is not int or not 1024 <= policy['api_port'] <= 65535
             or not isinstance(policy['api_cert_sha256'], str)
@@ -105,6 +118,7 @@ def load_policy():
         raise Refused('Ambiguous mapped checkout')
     for value in [policy['company_id'], policy['agent_id'], *policy['late_write_issue_ids']]:
         uuid(value)
+    policy['config_stamp'] = source
     return policy
 
 
@@ -537,13 +551,20 @@ def admission_locks(conn, api, binding):
 
 
 def reserve_probe(conn, api, binding, listener):
+    import paperclip_project_cap as caps
     import project_executor_sessions as sessions
 
     issue_id, paperclip_project = binding
     project = api.policy['projects'].get(paperclip_project)
     with admission_locks(conn, api, binding) as deadline:
+        if api.policy != load_policy():
+            raise Refused('Paperclip mapping changed while waiting for admission')
         claim_run(api.run, deadline=deadline)
         if project is None:
+            return {'outcome': 'denied'}, None
+        approval = caps.project_binding(project, api.policy)
+        cap = caps.read(project)
+        if not caps.allows(cap, 'read-only', binding=approval):
             return {'outcome': 'denied'}, None
         journal = sessions.Journal()
         permit = sessions.read_permit(sessions.permit_path(project, AGENT))
@@ -553,11 +574,13 @@ def reserve_probe(conn, api, binding, listener):
         session = sessions.lookup(journal, grant['session_id'])
         mode = 'late-write' if issue_id in api.policy['late_write_issue_ids'] else 'probe'
         if (session.request() != grant or session.entry['state'] != 'authorized'
+                or permit.get('paperclip_binding') != approval or session.entry.get('paperclip_binding') != approval
+                or not caps.allows(cap, grant['profile'], binding=approval)
                 or Path(permit['binding']['path']).name not in CHECKOUTS
                 or grant['profile'] == 'developer' and permit['binding'].get('services') != []
                 or mode == 'late-write' and grant['profile'] != 'developer'):
             return {'outcome': 'denied'}, None
-        marker = {'run_id': api.run, 'mode': mode,
+        marker = {'run_id': api.run, 'mode': mode, 'cap_revision': cap['revision'], 'paperclip_binding': approval,
                   'deadline': time.clock_gettime_ns(time.CLOCK_BOOTTIME) + WORKER_SECONDS * 1_000_000_000}
         sid, profile = grant['session_id'], grant['profile']
         started = sessions.dispatch(journal, sid, project, grant['generation'], AGENT, profile,
@@ -573,6 +596,38 @@ def reserve_probe(conn, api, binding, listener):
             raise
     return ({'outcome': 'stopped', 'session_id': sid, 'generation': grant['generation'],
              'profile': profile, 'mode': mode}, (marker, output_fd))
+
+
+def release_probe(conn, api, binding, worker, result, marker):
+    import paperclip_project_cap as caps
+    import project_executor_sessions as sessions
+
+    project = api.policy['projects'][binding[1]]
+    with admission_locks(conn, api, binding):
+        approval = caps.project_binding(project, api.policy)
+        cap = caps.read(project)
+        if (api.policy != load_policy() or marker.get('paperclip_binding') != approval
+                or not caps.allows(cap, result['profile'], binding=approval)):
+            raise Refused('Paperclip project cap or mapping changed before release')
+        current = sessions.lookup(sessions.Journal(), result['session_id'])
+        expected = {'schema': 1, 'session_id': result['session_id'], 'project_id': project, 'agent_id': AGENT,
+                    'generation': result['generation'], 'profile': result['profile']}
+        if (current.request() != expected or current.entry['state'] not in {'starting', 'running'}
+                or sessions.paperclip_run(current) != marker or not sessions.permitted(current)
+                or current.entry.get('paperclip_binding') != approval or current.entry['invocation'] is None):
+            raise Refused('Paperclip grant or invocation changed before release')
+        if peer_gone(conn):
+            raise Refused('Paperclip wrapper disconnected before release')
+        remaining = seconds_left(marker['deadline'])
+        if remaining == 0:
+            raise Refused('Paperclip worker deadline elapsed')
+        if cap['revision'] != marker['cap_revision']:
+            sid = sessions.identifier(result['session_id'])
+            print(f'DevStack PC-01 release refused: cap-revision-changed run {uuid(api.run)} session {sid}',
+                  file=sys.stderr, flush=True)
+            raise Refused('Paperclip project cap revision changed before release')
+        worker.settimeout(min(remaining, 1))
+        worker.sendall(b'+')
 
 
 def watch_worker(lease, result, marker, output_fd):
@@ -623,7 +678,7 @@ def run_probe(conn, api, binding):
                     if api.active_context() != binding:
                         raise Refused('Paperclip task changed before worker release')
                     if lease.reason is None and not peer_gone(conn) and seconds_left(marker['deadline']) > 0:
-                        worker.sendall(b'+')
+                        release_probe(conn, api, binding, worker, result, marker)
                         watch_worker(lease, result, marker, output_fd)
                     elif seconds_left(marker['deadline']) == 0:
                         result['outcome'] = 'timed-out'

@@ -272,6 +272,7 @@ if not sys.argv[2]:
     files += ('daemon/windows_widgets_version.py', 'scripts/core-release.py')
     files += ('daemon/project_executor.py', 'daemon/project_registered_executor.py',
               'daemon/project_executor_sessions.py', 'daemon/paperclip_pc01.py', 'daemon/paperclip_admin.py',
+              'daemon/paperclip_project_cap.py',
               'scripts/devstack-baseline.py')
 for rel in files:
     path = root / rel
