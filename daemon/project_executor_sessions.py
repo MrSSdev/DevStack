@@ -1039,13 +1039,13 @@ def read_paperclip_marker(record):
         fd = private_file(marker, 1024)
     except FileNotFoundError:
         return None
-    from paperclip_pc01 import SCOPE, uuid
+    from paperclip_pc01 import BROWSER_MODE, SCOPE, uuid
 
     with os.fdopen(fd, 'rb') as stream:
         invocation = json.load(stream)
     if (not isinstance(invocation, dict)
             or set(invocation) - {'cap_revision', 'paperclip_binding'} != {'run_id', 'mode', 'deadline'}
-            or invocation['mode'] not in ('probe', 'late-write')
+            or invocation['mode'] not in ('probe', 'late-write', BROWSER_MODE)
             or type(invocation['deadline']) is not int or invocation['deadline'] <= 0):
         raise SessionError('Invalid Paperclip invocation')
     uuid(invocation['run_id'])
@@ -1055,6 +1055,8 @@ def read_paperclip_marker(record):
         binding = invocation['paperclip_binding']
         if 'cap_revision' not in invocation or not isinstance(binding, str) or not SCOPE.fullmatch(binding):
             raise SessionError('Invalid Paperclip invocation binding')
+    if invocation['mode'] == BROWSER_MODE and 'paperclip_binding' not in invocation:
+        raise SessionError('Browser workload requires a bound Paperclip revision')
     return invocation
 
 
@@ -1106,11 +1108,13 @@ def paperclip_cap_stop_reason(session, invocation):
     if 'cap_revision' not in invocation:
         return None  # Older markers remain available for lifecycle recovery.
     from paperclip_project_cap import allows_running
+    from paperclip_pc01 import BROWSER_MODE
 
     request = session.request()
     try:
         binding = invocation.get('paperclip_binding')
-        if binding != session.entry.get('paperclip_binding') or not allows_running(request['project_id'], request['profile'], binding):
+        if binding != session.entry.get('paperclip_binding') or not allows_running(
+                request['project_id'], request['profile'], binding, browser=invocation['mode'] == BROWSER_MODE):
             return 'revoked'
         return None
     except ERRORS:
@@ -1648,7 +1652,7 @@ def enqueue(journal, session, identity, binding, *, listener=None, paperclip=Non
 
 def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listener=None,
              read_tools=False, paperclip=None):
-    from paperclip_pc01 import MANAGED_GRANT_AGENTS
+    from paperclip_pc01 import BROWSER_MODE, MANAGED_GRANT_AGENTS
 
     if agent_id in MANAGED_GRANT_AGENTS and paperclip is None:
         raise SessionError('Managed Paperclip grants require authenticated Paperclip dispatch')
@@ -1665,8 +1669,10 @@ def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listene
 
         cap_revision = identifier(paperclip.get('cap_revision'))
         binding = paperclip.get('paperclip_binding')
+        browser = paperclip.get('mode') == BROWSER_MODE
         if (agent_id not in MANAGED_GRANT_AGENTS or binding != session.entry.get('paperclip_binding')
-                or not allows(read(project_id), profile, revision=cap_revision, binding=binding)):
+                or browser and session.entry['binding'].get('services') != ['browser']
+                or not allows(read(project_id), profile, revision=cap_revision, binding=binding, browser=browser)):
             raise SessionError('Paperclip project cap does not permit this dispatch')
     if session.observe()[0] != 'absent':
         raise SessionError('Previous executor unit still awaits collection')
@@ -1983,13 +1989,18 @@ def main(argv):
                 return stop(journal, session) if action == 'stop' else refresh(journal, session)
         case ['stop-paperclip', sid, run_id]:
             return stop_paperclip_run(sid, run_id)
-        case ['set-paperclip-project-cap', project, revision, profile]:
+        case ['set-paperclip-project-cap', project, revision, profile, *selection]:
             from paperclip_project_cap import StaleRevision, set_cap
 
+            services = None
+            if selection:
+                if len(selection) != 2 or selection[0] != '--services' or selection[1] not in ('', 'browser'):
+                    raise SessionError('Expected --services with browser or an empty selection')
+                services = ['browser'] if selection[1] else []
             with update_read_lock(), registry_lock():
                 require_current_installation()
                 try:
-                    return set_cap(project, revision, profile)
+                    return set_cap(project, revision, profile, services=services)
                 except StaleRevision as exc:
                     print('DevStack executor: ' + str(exc), file=sys.stderr)
                     raise SystemExit(PAPERCLIP_CAP_STALE_EXIT) from None

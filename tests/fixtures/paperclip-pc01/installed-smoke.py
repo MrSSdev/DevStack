@@ -46,6 +46,10 @@ CONTROL_FILES = ['pc01-late-ready.txt', 'pc01-late-release.txt', 'pc01-late-writ
 WITHDRAWAL_CASES = ('revoke', 'downgrade')
 RUN_UUID = re.compile(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}')
 GATED_CASES = {'project-cap-release-control', 'project-cap-before-release', 'project-cap-downgrade-before-release'}
+WORKLOAD_BROWSER = os.environ.get('PC01_WORKLOAD_BROWSER') == '1'
+BROWSER_HELD = {'workload-browser-stop', 'workload-browser-withdraw'}
+BROWSER_CASES = BROWSER_HELD | {'workload-browser-no-consent', 'workload-browser-no-service',
+                               'workload-browser-read-only', 'workload-browser-homepage', 'workload-browser-withdrawn'}
 BOARD_LABEL = re.compile(r'[a-z][a-z0-9_.-]{0,95}')
 BOARD_TIME = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z')
 
@@ -567,11 +571,14 @@ server {{
     return admin('openssl', 'x509', '-in', cert, '-noout', '-fingerprint', '-sha256').stdout.strip().split('=', 1)[1].replace(':', '').lower()
 
 
-def install_policy(port, pin, company, agent, projects, late_issues):
-    write_config(POLICY, json.dumps({
+def install_policy(port, pin, company, agent, projects, late_issues, browser_issues=()):
+    policy = {
         'api_port': port, 'api_cert_sha256': pin, 'company_id': company, 'agent_id': agent,
         'projects': projects, 'late_write_issue_ids': late_issues,
-    }))
+    }
+    if browser_issues:
+        policy['browser_issue_ids'] = list(browser_issues)
+    write_config(POLICY, json.dumps(policy))
 
 
 def verify_service_boundary():
@@ -703,8 +710,8 @@ class Cases:
     def issue(self, name, project=A):
         return self.paperclip.issue(self.company, self.projects[project], self.agent, name)
 
-    def grant(self, profile):
-        suffix = ('--services', '') if profile == 'developer' else ()
+    def grant(self, profile, *, service=''):
+        suffix = ('--services', service) if profile == 'developer' else ()
         grant = SUPPORT['session_command']('grant', profile, self.local[A], secrets.token_hex(16), AGENT, *suffix)
         assert grant['state'] == 'authorized', grant
         self.session = grant['session_id']
@@ -743,6 +750,81 @@ with registry_lock():
         claim_without_dispatch(run)
         assert controller_checkpoint() == checkpoint
         assert not worker_starts_since(cursor)
+
+    def browser_consent(self, enabled):
+        previous = self.project_cap()['revision']
+        receipt = SUPPORT['session_command']('set-paperclip-project-cap', self.local[A], previous,
+                                             'developer', '--services', 'browser' if enabled else '')
+        assert receipt['state'] == 'confirmed' and receipt['cap']['profile'] == 'developer'
+        assert receipt['cap']['revision'] != previous
+        return receipt
+
+    def browser_workload_denied(self, name):
+        checkpoint = controller_checkpoint()
+        cursor = worker_journal_cursor()
+        run = self.denied(name, issue=self.late[name])
+        claim_without_dispatch(run)
+        assert controller_checkpoint() == checkpoint and not worker_starts_since(cursor)
+
+    def hold_browser_workload(self, name, *, withdraw):
+        issue = self.late[name]
+        sid = self.session
+        self.gate.check = check = ReleaseCheck(issue, sid)
+        run = self.wake(issue)
+        try:
+            assert check.arrived.wait(12), 'browser worker did not reach the release gate'
+            assert self.invocation(sid)['run_id'] == run
+            assert self.invocation(sid)['mode'] == 'browser-homepage'
+            groups = []
+            for unit in (SUPPORT['executor_unit'](sid), f'devstack-browser-{sid}.service'):
+                group = admin('systemctl', 'show', '--property=ControlGroup', '--value', unit).stdout.strip()
+                assert group == f'/system.slice/{unit}'
+                cgroup = Path('/sys/fs/cgroup' + group)
+                assert 'populated 1' in (cgroup / 'cgroup.events').read_text().splitlines()
+                groups.append(cgroup)
+            output = Path(CONTROLLER_STATE) / ('session-' + sid) / 'output'
+            admin('test', '-f', output)
+            admin('test', '!', '-s', output)
+            if withdraw:
+                assert self.browser_consent(False)['drain'] == 'confirmed'
+                self.settlement(sid, run, 'finished', 'revoked')
+            else:
+                self.settlement(sid, run, 'authorized', 'stopped')
+            verify_drain(sid, groups[0].as_posix().removeprefix('/sys/fs/cgroup'))
+            for group in groups:
+                assert not group.exists() or 'populated 0' in (group / 'cgroup.events').read_text().splitlines()
+        finally:
+            check.released.set()
+        assert not check.timed_out.is_set(), 'authority gate elapsed before explicit browser cleanup'
+        assert self.paperclip.settled(issue, run)['status'] == 'failed'
+        self.record(name, issue=issue, run=run, session=sid, worker_drained=True, companion_drained=True,
+                    developer_ceiling=self.project_cap()['profile'] == 'developer')
+
+    def browser_workload(self):
+        (self.root / 'public/paperclip-browser.html').write_text(
+            '<!doctype html><title>DevStack Paperclip browser fixture</title><p>Private fixture</p>\n')
+        self.grant('developer', service='browser')
+        self.browser_workload_denied('workload-browser-no-consent')
+        assert self.browser_consent(True)['drain'] == 'not_required'
+        self.grant('developer')
+        self.browser_workload_denied('workload-browser-no-service')
+        self.grant('read-only')
+        self.browser_workload_denied('workload-browser-read-only')
+        self.grant('developer', service='browser')
+        name = 'workload-browser-homepage'
+        issue = self.late[name]
+        run = self.wake(issue)
+        comment = self.result(name, issue, run, 'passed', session=self.session)
+        assert self.paperclip.receipts(issue, run, self.agent)[0]['body'].endswith(' | fixture homepage title verified')
+        proof = self.settlement(self.session, run, 'authorized', 'passed')
+        assert proof['operation'] == 'fixture homepage title verified'
+        verify_drain(self.session)
+        self.record(name, issue=issue, run=run, session=self.session, comment=comment, title_verified=True)
+        self.hold_browser_workload('workload-browser-stop', withdraw=False)
+        self.hold_browser_workload('workload-browser-withdraw', withdraw=True)
+        assert self.project_cap()['profile'] == 'developer'
+        self.grant('developer', service='browser')
+        self.browser_workload_denied('workload-browser-withdrawn')
 
     def check_cap_release(self, name, cap, change=None):
         issue = self.late[name]
@@ -1339,6 +1421,9 @@ with registry_lock():
         cap = self.check_cap_release('project-cap-before-release', cap, 'developer')
         cap = self.check_cap_release('project-cap-downgrade-before-release', cap, 'read-only')
         cap = self.set_project_cap(cap['revision'], 'developer', width=360)['cap']
+        if WORKLOAD_BROWSER:
+            self.browser_workload()
+            cap = self.project_cap()
         self.grant('developer')
         self.allowed('read-write', 'create, edit and delete verified')
         self.denied('sibling-no-grant', project=B)
@@ -1430,14 +1515,17 @@ def main(work, node):
                                       status='todo' if name in WITHDRAWAL_CASES else 'backlog')
                 for name in ('positive-late-write', 'stop', 'stop-successor', 'cancel', 'unreleased-deadline', 'paperclip-writer-first',
                              'paperclip-before-disposable', 'revoke', 'downgrade', 'project-cap-downgrade',
-                             *sorted(GATED_CASES), *browser_cases)}
+                             *sorted(GATED_CASES), *browser_cases, *sorted(BROWSER_CASES if WORKLOAD_BROWSER else ()))}
         Paperclip(origin, authenticated=False).request('issues/' + late['stop'] + '/comments', status=404)
         tls_port = claim_port()
         managed_proxy = True
         with ReleaseGate() as gate:
-            cert_pin = proxy(api_port, tls_port, gate, [late[name] for name in sorted(GATED_CASES)])
-            late_write = [issue for name, issue in late.items() if name not in GATED_CASES]
-            install_policy(tls_port, cert_pin, company, agent, {projects[slug]: key for slug, key in local.items()}, late_write)
+            gated = GATED_CASES | (BROWSER_HELD if WORKLOAD_BROWSER else set())
+            cert_pin = proxy(api_port, tls_port, gate, [late[name] for name in sorted(gated)])
+            late_write = [issue for name, issue in late.items() if name not in GATED_CASES | BROWSER_CASES]
+            workloads = [late[name] for name in sorted(BROWSER_CASES)] if WORKLOAD_BROWSER else []
+            install_policy(tls_port, cert_pin, company, agent, {projects[slug]: key for slug, key in local.items()},
+                           late_write, workloads)
             admin('systemctl', 'start', SOCKET)
             state = panel.state()
             assert state['integration'] == {'state': 'unknown'} and not state['active'].get('runs')

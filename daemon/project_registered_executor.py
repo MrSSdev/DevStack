@@ -514,7 +514,10 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None):
     profile = request['profile']
     if profile not in DIRECT_PROFILES:
         raise ValueError('Unsupported checkout profile')
-    readonly = profile in (CHECKOUT_RO, 'read-only')
+    from paperclip_pc01 import BROWSER_MODE
+
+    browser = paperclip is not None and paperclip['mode'] == BROWSER_MODE
+    readonly = browser or profile in (CHECKOUT_RO, 'read-only')
     with checkout_binding(session, binding) as (root, _, mapping), PinnedProject(work) as pinned:
         validate_shared_tree(root, mapping, mount_id(root), checkout=True)
         channel = profile in AGENT_PROFILES and os.path.lexists(session.record / 'terminal.sock')
@@ -553,6 +556,9 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None):
             args = sandbox_argv(pinned.fds[0], None, source, pinned.fds[-1], {
                 'profile': 'read', 'argv': ['/usr/bin/python3', '-I', '-S', '/run/devstack-proof.py', 'read'],
             })
+        elif browser:
+            from paperclip_pc01 import browser_argv
+            args = browser_argv(pinned, binding, mapping, session, paperclip)
         elif paperclip is not None:
             from paperclip_pc01 import worker_argv
             args = worker_argv(pinned, binding, readonly, paperclip)

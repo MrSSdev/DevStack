@@ -40,6 +40,7 @@ jobs:
             install: fresh
           - revision: topic
             install: fresh
+            workload_browser: '1'
           - revision: topic
             install: upgrade
     env:
@@ -48,6 +49,7 @@ jobs:
       EVENT_TOPIC: ${{ github.event.pull_request.head.sha }}
       REVISION: ${{ matrix.revision }}
       INSTALL_MODE: ${{ matrix.install }}
+      PC01_WORKLOAD_BROWSER: ${{ matrix.workload_browser }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

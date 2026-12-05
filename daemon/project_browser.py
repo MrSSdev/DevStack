@@ -44,6 +44,18 @@ def available(release):
     return True
 
 
+def companion_ready(session):
+    unit = f'devstack-browser-{session.session_id}.service'
+    socket_path = Path('/run') / session.runtime_directory / 'browser-channel/endpoint/control.sock'
+    try:
+        if not stat.S_ISSOCK(socket_path.lstat().st_mode):
+            return False
+        return subprocess.run(['/usr/bin/systemctl', 'is-active', '--quiet', unit], timeout=2,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def start_browser(session, work, domain, release, net):
     # Full UUID, encoded to fit a Linux account name. PID 1 owns the separate
     # short-lived browser identity. A static account must never be selected.

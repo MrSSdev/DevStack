@@ -87,12 +87,16 @@ async function action(tab, req, browser) {
     throw Error('Page outside grant');
   }
   switch (req.op) {
+    case 'open_fixture_home':
     case 'open': {
-      const url = new URL(string(req.path), origin);
+      const fixture = req.op === 'open_fixture_home';
+      if (fixture && Object.keys(req).length !== 1) throw Error('Expected fixed fixture homepage');
+      const url = new URL(fixture ? '/' : string(req.path), origin);
       if (url.protocol !== 'https:' || url.origin !== origin || url.username || url.password) throw Error('Origin outside grant');
       const response = await page.goto(url.href, { waitUntil: 'domcontentloaded' });
       if (!response?.ok() || new URL(page.url()).origin !== origin) throw Error('Project navigation failed');
       tab.tls = (await response.securityDetails())?.protocol;
+      if (fixture) return page.url() === url.href && (await page.title()) === 'DevStack Paperclip browser fixture';
       return tab.tls;
     }
     case 'fill':

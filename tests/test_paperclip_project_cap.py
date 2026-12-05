@@ -48,6 +48,44 @@ class ProjectCap(unittest.TestCase):
         expected = caps.read(project)['revision']
         return caps.set_cap(project, expected, profile)['cap']['revision']
 
+    def test_browser_consent_is_explicit_and_scope_bound(self):
+        default_revision = self.configure()
+        self.assertFalse(caps.allows(caps.read(PROJECT), 'developer', binding=BINDING, browser=True))
+        with self.assertRaises(ValueError):
+            caps.set_cap(PROJECT, default_revision, 'read-only', services=['browser'])
+        enabled = caps.set_cap(PROJECT, default_revision, 'developer', services=['browser'])
+        revision = enabled['cap']['revision']
+        self.assertNotEqual(revision, default_revision)
+        self.assertTrue(caps.allows(caps.read(PROJECT), 'developer', revision=revision, binding=BINDING, browser=True))
+        self.assertFalse(caps.allows(caps.read(PROJECT), 'read-only', binding=BINDING, browser=True))
+        replacement = {**POLICY, 'config_stamp': (7, 8, 9, 10, 11)}
+        with patch.object(pilot, 'load_policy', return_value=replacement):
+            view = caps.read(PROJECT)
+            self.assertEqual(view['profile'], 'none')
+            self.assertFalse(caps.allows(view, 'developer', binding=view['binding'], browser=True))
+
+    def test_browser_reduction_fences_and_recovers_without_lowering_profile(self):
+        revision = caps.set_cap(PROJECT, caps.read(PROJECT)['revision'], 'developer',
+                                services=['browser'])['cap']['revision']
+
+        def interrupt(project, profile, binding, *, browser_removed):
+            self.assertTrue(browser_removed)
+            self.assertEqual(profile, 'developer')
+            self.assertTrue(caps.read(project)['draining'])
+            self.assertFalse(caps.allows(caps.read(project), profile, binding=binding, browser=True))
+            self.assertFalse(caps.allows_running(project, profile, binding, browser=True))
+            self.assertTrue(caps.allows_running(project, profile, binding))
+            raise OSError('interrupted drain')
+
+        with patch.object(caps, 'drain', side_effect=interrupt), self.assertRaises(OSError):
+            caps.set_cap(PROJECT, revision, 'developer', services=[])
+        with patch.object(caps, 'drain') as drain:
+            receipt = caps.set_cap(PROJECT, revision, 'developer', services=[])
+        drain.assert_called_once_with(PROJECT, 'developer', BINDING, browser_removed=True)
+        self.assertEqual((receipt['cap']['profile'], receipt['drain']), ('developer', 'confirmed'))
+        self.assertFalse(caps.allows(caps.read(PROJECT), 'developer', binding=BINDING, browser=True))
+        self.assertTrue(caps.allows(caps.read(PROJECT), 'developer', binding=BINDING))
+
     def test_default_deny_and_unmapped_project(self):
         initial = caps.read(PROJECT)
         self.assertEqual((initial['profile'], initial['binding'], initial['draining']), ('none', BINDING, False))

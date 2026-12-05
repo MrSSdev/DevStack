@@ -10,7 +10,7 @@ from project_pilot import registered
 
 PROFILES = {'none': 0, 'read-only': 1, 'developer': 2}
 INITIAL_REVISION = '0' * 32
-INITIAL = {'profile': 'none', 'revision': INITIAL_REVISION, 'binding': None}
+INITIAL = {'profile': 'none', 'revision': INITIAL_REVISION, 'binding': None, 'services': []}
 
 
 class StaleRevision(ValueError):
@@ -40,16 +40,23 @@ def read_record(path):
 def valid_cap(cap):
     from paperclip_pc01 import SCOPE
 
-    if (not isinstance(cap, dict) or set(cap) != {'profile', 'revision', 'binding'}
+    if (not isinstance(cap, dict) or set(cap) - {'services'} != {'profile', 'revision', 'binding'}
             or not isinstance(cap['profile'], str) or cap['profile'] not in PROFILES):
         raise ValueError('Invalid protected Paperclip project cap')
     binding = cap['binding']
     if not (binding is None and cap['profile'] == 'none' or isinstance(binding, str) and SCOPE.fullmatch(binding)):
         raise ValueError('Invalid Paperclip project binding')
     sessions.identifier(cap['revision'])
+    cap = {**cap, 'services': browser_services(cap['profile'], cap.get('services', []))}
     if cap['revision'] == INITIAL_REVISION and cap != INITIAL:
         raise ValueError('Invalid initial Paperclip project cap')
     return cap
+
+
+def browser_services(profile, services):
+    if services != [] and (profile != 'developer' or services != ['browser']):
+        raise ValueError('Paperclip browser consent requires a Developer cap and the browser-only selection')
+    return services
 
 
 def records(project):
@@ -91,7 +98,10 @@ def snapshot(project, current, intent, binding):
     else:
         profile = 'none'
         revision = sha256(sessions.encoded([project, current['revision'], binding])).hexdigest()[:32]
-    return {'profile': profile, 'revision': revision, 'binding': binding, 'draining': intent is not None}
+    view = {'profile': profile, 'revision': revision, 'binding': binding, 'draining': intent is not None}
+    if binding == current['binding'] and current['services']:
+        view['services'] = current['services']
+    return view
 
 
 def read(project):
@@ -99,20 +109,23 @@ def read(project):
     return snapshot(project, current, intent, live_binding(project))
 
 
-def allows(cap, profile, *, revision=None, binding):
+def allows(cap, profile, *, revision=None, binding, browser=False):
     return (binding is not None and binding == cap['binding'] and not cap['draining']
             and profile in ('read-only', 'developer')
             and (revision is None or cap['revision'] == revision)
-            and PROFILES[profile] <= PROFILES[cap['profile']])
+            and PROFILES[profile] <= PROFILES[cap['profile']]
+            and (not browser or profile == 'developer' and cap.get('services') == ['browser']))
 
 
-def allows_running(project, profile, binding):
+def allows_running(project, profile, binding, *, browser=False):
     current, intent = records(project)
     if binding is None or binding != live_binding(project) or binding != current['binding']:
         return False
     maximum = PROFILES[current['profile']]
+    if browser and (profile != 'developer' or current['services'] != ['browser']):
+        return False
     if intent is not None:
-        if binding != intent['after']['binding']:
+        if binding != intent['after']['binding'] or browser and intent['after']['services'] != ['browser']:
             return False
         maximum = min(PROFILES[intent['before']['profile']], PROFILES[intent['after']['profile']])
     return PROFILES[profile] <= maximum
@@ -146,7 +159,7 @@ def prepare(project, intent):
         os.fsync(stream.fileno())
 
 
-def drain(project, profile, binding):
+def drain(project, profile, binding, *, browser_removed=False):
     from paperclip_pc01 import MANAGED_GRANT_AGENTS
 
     journal = sessions.Journal()
@@ -156,12 +169,14 @@ def drain(project, profile, binding):
             req = entry['request']
             if (req['project_id'] == project and req['agent_id'] in MANAGED_GRANT_AGENTS
                     and req['profile'] in ('read-only', 'developer') and entry['state'] not in sessions.TERMINAL
-                    and (entry.get('paperclip_binding') != binding or PROFILES[req['profile']] > PROFILES[profile])):
+                    and (entry.get('paperclip_binding') != binding or PROFILES[req['profile']] > PROFILES[profile]
+                         or browser_removed and (entry['binding'] or {}).get('services') == ['browser'])):
                 affected.add(req['agent_id'])
         for agent in sorted(MANAGED_GRANT_AGENTS):
             permit = sessions.read_permit(sessions.permit_path(project, agent))
             if (permit is not None and (permit.get('paperclip_binding') != binding
-                                       or PROFILES[permit['request']['profile']] > PROFILES[profile])):
+                                       or PROFILES[permit['request']['profile']] > PROFILES[profile]
+                                       or browser_removed and permit['binding'].get('services') == ['browser'])):
                 affected.add(agent)
         for agent in sorted(affected):
             sessions.revoke_agent(journal, project, agent)
@@ -170,15 +185,21 @@ def drain(project, profile, binding):
         sessions.require_tracked_resources(journal, project_id=project)
 
 
-def set_cap(project, expected_revision, profile):
+def set_cap(project, expected_revision, profile, *, services=None):
     sessions.identifier(expected_revision)
     if not isinstance(profile, str) or profile not in PROFILES:
         raise ValueError('Invalid Paperclip project cap profile')
     current, intent = records(project)
     binding = live_binding(project)
     view = snapshot(project, current, intent, binding)
+    # A profile-only request may preserve existing explicit consent for the
+    # same Developer binding. Legacy and replaced bindings start empty.
+    if services is None:
+        services = view.get('services', []) if profile == 'developer' else []
+    services = browser_services(profile, services)
     require_project(project, binding, allow_previous=profile == 'none' and (current != INITIAL or intent is not None))
     if intent is not None and (profile == intent['after']['profile'] and binding == intent['after']['binding']
+                               and services == intent['after']['services']
                                and expected_revision in (intent['expected_revision'], view['revision'])):
         # A previous attempt may have returned after writing the whole intent
         # but before its file or directory fsync. Make it durable before drain.
@@ -193,14 +214,14 @@ def set_cap(project, expected_revision, profile):
             raise StaleRevision('Paperclip project cap revision changed')
         if intent is not None and not (profile == 'none' and binding != intent['after']['binding']):
             raise StaleRevision('Paperclip project cap requires the pending change to finish')
-        if intent is None and (current['profile'], current['binding']) == (profile, binding):
+        if intent is None and (current['profile'], current['binding'], current['services']) == (profile, binding, services):
             if profile == 'none':
                 # The committed cap already fences release. Grants enrolled
                 # since the last revoke still need confirmed withdrawal.
                 drain(project, profile, binding)
                 return confirmed(project, current, 'confirmed')
             return confirmed(project, current, 'not_required')
-        after = {'profile': profile, 'revision': secrets.token_hex(16), 'binding': binding}
+        after = {'profile': profile, 'revision': secrets.token_hex(16), 'binding': binding, 'services': services}
         replacement = {'before': current, 'after': after, 'expected_revision': expected_revision}
         if intent is None:
             prepare(project, replacement)
@@ -210,10 +231,13 @@ def set_cap(project, expected_revision, profile):
         intent = replacement
     after = intent['after']
     before = intent['before']
+    browser_removed = before['services'] == ['browser'] and not after['services']
     needs_drain = (PROFILES[profile] < PROFILES[before['profile']]
                    or before['binding'] is not None and before['binding'] != after['binding']
-                   or profile == 'none')
-    if needs_drain:
+                   or profile == 'none' or browser_removed)
+    if browser_removed:
+        drain(project, profile, after['binding'], browser_removed=True)
+    elif needs_drain:
         drain(project, profile, after['binding'])
     directory = state_directory()
     sessions.replace_private(state_path(project, '.json'), sessions.encoded(after),

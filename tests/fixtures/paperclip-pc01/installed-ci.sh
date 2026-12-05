@@ -145,6 +145,10 @@ sudo install -m 0644 /opt/devstack/scripts/devstack-paperclip-instance.service /
 units_installed=true
 sudo systemctl daemon-reload
 sudo install -o root -g root -m 0600 tests/fixtures/paperclip-pc01/probe.py /etc/devstack/paperclip-pc01-probe.py
+if [[ ${PC01_WORKLOAD_BROWSER:-} == 1 ]]; then
+  bash tests/programmer-installed-ci.sh chrome-only
+  bash extensions/devstack-tools/install.sh
+fi
 py=/usr/bin/python3
 if [[ ${PC01_PANEL_BROWSER:-} == 1 ]]; then
   sudo apt-get install -y --no-install-recommends python3-venv

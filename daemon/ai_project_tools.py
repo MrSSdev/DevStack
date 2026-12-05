@@ -7,8 +7,9 @@ import stat
 import struct
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
 SPECS = {
@@ -97,11 +98,28 @@ def file_action(name, args):
         return 'saved'
 
 
-def open_project():
+FIXTURE_HOMEPAGE = '<!doctype html><title>DevStack Paperclip browser fixture</title><p>Private fixture</p>\n'
+
+
+def open_project(*, fixture_homepage=False):
     # E2.3 gives each terminal a fresh network namespace. Its trusted project
     # HTTPS listener forwards only to this private Laravel development port.
-    server = subprocess.Popen(['/usr/bin/php', '-S', '127.0.0.1:8000', '-t', 'public',
-                               '/run/programmer/laravel-router.php'], stdin=subprocess.DEVNULL,
+    argv = ['/usr/bin/php', '-S', '127.0.0.1:8000', '-t']
+    with TemporaryDirectory() if fixture_homepage else nullcontext() as docroot:
+        if fixture_homepage:
+            # Stage only the fixed bytes from the checked-out synthetic page.
+            # Neither the real application's router nor its secrets are read.
+            page = file_action('project_read', {'path': 'public/paperclip-browser.html'})
+            if page != FIXTURE_HOMEPAGE:
+                raise ValueError('Fixed Paperclip homepage is unavailable')
+            (Path(docroot) / 'index.html').write_text(page, encoding='utf-8')
+            return visit_homepage([*argv, docroot], b'{"op":"open_fixture_home"}\n')
+        return visit_homepage([*argv, 'public', '/run/programmer/laravel-router.php'],
+                              b'{"op":"open","path":"/"}\n')
+
+
+def visit_homepage(argv, request):
+    server = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         deadline = time.monotonic() + 5
@@ -116,7 +134,7 @@ def open_project():
             channel.settimeout(20)
             channel.connect('/run/programmer/browser/control.sock')
             with channel.makefile('rb') as stream:
-                channel.sendall(b'{"op":"open","path":"/"}\n')
+                channel.sendall(request)
                 reply = json.loads(stream.readline(4096))
                 if not reply.get('value'):
                     raise ValueError('Managed browser could not open the project')
