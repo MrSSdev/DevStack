@@ -235,8 +235,9 @@ def check_browser_consent(browser, origin, width):
         page.on("pageerror", lambda error: errors.append(str(error)))
 
         def observe(profile, revision, *, consent="off", effective="inactive", action=(), recovery=False):
-            project["cap"] = {"profile": profile, "revision": revisions[revision]}
-            project["browser"] = {"consent": consent, "effective": effective, "set_consent": list(action)}
+            project["cap"] = {"profile": profile, "revision": revisions[revision],
+                              "services": ["browser"] if profile == "developer" and consent == "on" else []}
+            project["browser"] = {"consent": consent, "effective": effective, "supported": True, "set_consent": list(action)}
             project["access"] = {"state": "recovery_required" if recovery else "unknown"}
             project["set_cap_profiles"] = [] if recovery else ["none", "read-only", "developer"]
 
@@ -351,7 +352,7 @@ def check_browser_consent(browser, origin, width):
 
         observe("developer", 2, action=("on",))
         expect(checkbox).not_to_be_checked()
-        expect(enable).to_have_count(0)
+        expect(enable).to_be_disabled()
         assert len(mutations) == 1
 
         def stale(route):
@@ -433,8 +434,8 @@ def check_stalled_refresh(browser, origin):
         page.clock.install()
         shell = app_responses()
         project = {"project_id": PROJECT, "name": "Przeglądarka", "access": {"state": "unknown"},
-                   "cap": {"profile": "developer", "revision": "a" * 32}, "set_cap_profiles": ["developer"],
-                   "browser": {"consent": "off", "effective": "inactive", "set_consent": ["on"]}}
+                   "cap": {"profile": "developer", "revision": "a" * 32, "services": []}, "set_cap_profiles": ["developer"],
+                   "browser": {"consent": "off", "effective": "inactive", "supported": True, "set_consent": ["on"]}}
         snapshot = {"integration": {"state": "verified"}, "projects": [project],
                     "active": {"state": "confirmed", "runs": [active_run(RUNS[0], can_stop=True)]}}
         reads, mutations, held = [], [], []

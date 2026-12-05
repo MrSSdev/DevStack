@@ -15,6 +15,7 @@ AUTH_MODE = Path('/etc/devstack/auth.mode')
 TARGET_FIELDS = {'project_id', 'session_id', 'run_id'}
 CAP_FIELDS = {'project_id', 'profile', 'previous_revision'}
 CAP_PROFILES = ('none', 'read-only', 'developer')
+SERVICES = ('browser', 'private_mail')
 VERIFY_CHECKOUT = '''
 import sys
 sys.dont_write_bytecode = True
@@ -111,6 +112,15 @@ def cap_controller():
     return paperclip_project_cap
 
 
+def service_supported(caps, service, policy, spec, account, browser_available):
+    try:
+        if service == 'browser':
+            return browser_available and caps.fixed_browser_checkout(spec, account)
+        return caps.mail_enrolled(policy, spec)
+    except sessions.ERRORS:
+        return None
+
+
 def observe_projects(view, policy, caps, browser_available=False):
     rows, caps_by_project = [], {}
     if policy is not None:
@@ -122,8 +132,9 @@ def observe_projects(view, policy, caps, browser_available=False):
             except sessions.ERRORS:
                 continue
             row = {'project_id': project, 'name': spec['slug'], 'cap': None,
-                   'access': {'state': 'unknown'}, 'set_cap_profiles': [],
-                   'browser': {'consent': 'unknown', 'effective': 'unknown', 'set_consent': []}}
+                   'access': {'state': 'unknown'}, 'set_cap_profiles': []}
+            for service in SERVICES:
+                row[service] = {'consent': 'unknown', 'effective': 'unknown', 'supported': None, 'set_consent': []}
             rows.append(row)
             if caps is None:
                 continue
@@ -135,27 +146,32 @@ def observe_projects(view, policy, caps, browser_available=False):
             except sessions.ERRORS:
                 continue
             caps_by_project[project] = cap
-            row['cap'] = {key: cap[key] for key in ('profile', 'revision')}
-            allowed = cap.get('services') == ['browser']
-            row['browser'] = {'consent': 'on' if allowed else 'off', 'effective': 'unknown', 'set_consent': []}
-            supported = (browser_available and cap['profile'] == 'developer'
-                         and caps.fixed_browser_checkout(spec, account))
+            selection = cap.get('services', [])
+            row['cap'] = {'profile': cap['profile'], 'revision': cap['revision'], 'services': selection}
+            recovery = set()
             if intent is None:
                 row['set_cap_profiles'] = list(CAP_PROFILES)
-                if supported and not allowed:
-                    row['browser']['set_consent'] = ['on']
-                elif allowed:
-                    row['browser']['set_consent'] = ['off']
             else:
                 row['access'] = {'state': 'recovery_required'}
                 after = intent['after']
                 if not caps.needs_service_selection(intent, binding):
                     row['set_cap_profiles'] = [after['profile'] if after['binding'] == binding else 'none']
                 elif after['binding'] == binding and after['profile'] == 'developer':
-                    if not after['services']:
-                        row['browser']['set_consent'] = ['off']
-                    elif supported:
-                        row['browser']['set_consent'] = ['on']
+                    recovery = set(intent['before']['services']) ^ set(after['services'])
+            for service in SERVICES:
+                allowed = service in selection
+                supported = service_supported(caps, service, policy, spec, account, browser_available)
+                state = {'consent': 'on' if allowed else 'off', 'effective': 'unknown',
+                         'supported': supported, 'set_consent': []}
+                if cap['profile'] == 'developer':
+                    if intent is None and (allowed or supported is True):
+                        state['set_consent'] = ['off' if allowed else 'on']
+                    elif recovery == {service}:
+                        if service not in after['services']:
+                            state['set_consent'] = ['off']
+                        elif supported is True:
+                            state['set_consent'] = ['on']
+                row[service] = state
     view['projects'] = rows
     view['capabilities']['project_profile_write'] = any(row['set_cap_profiles'] for row in rows)
     view['capabilities']['revoke_and_drain'] = any('none' in row['set_cap_profiles'] for row in rows)
@@ -185,13 +201,13 @@ def verified_profiles(active, records, markers, caps_by_project, caps, deadline)
         project, sid, profile = run['project_id'], run['session_id'], run['profile']
         marker, cap = markers[sid], caps_by_project.get(project)
         binding, revision = marker.get('paperclip_binding'), marker.get('cap_revision')
-        browser = marker['mode'] == pc01.BROWSER_MODE
+        service = pc01.SERVICE_WORKLOADS.get(marker['mode'])
         worker = sessions.DurableSession(sessions.SESSION_STATE, sid, records[sid])
         cap_matches = (cap is not None and binding is not None and revision is not None
                 and records[sid].get('paperclip_binding') == binding
-                and caps.allows(cap, profile, revision=revision, binding=binding, browser=browser))
+                and caps.allows(cap, profile, revision=revision, binding=binding, service=service))
         if (cap_matches and recheck_bound_worker(worker, marker, deadline)
-                and (not browser or browser_companion(worker, deadline))):
+                and (service != 'browser' or browser_companion(worker, deadline))):
             verified[sid] = profile
     return verified
 
@@ -208,6 +224,35 @@ def browser_companion(worker, deadline):
                 and 'populated 1' in (group / 'cgroup.events').read_text().splitlines())
     except sessions.ERRORS:
         return False
+
+
+def mail_capture_live(worker, deadline):
+    from project_workspace import private_mail_files
+
+    if time.monotonic() >= deadline or (worker.entry['binding'] or {}).get('services') != ['private_mail']:
+        return False
+    try:
+        software = private_mail_files()
+        if not software:
+            return False
+        fd = sessions.private_file(worker.output, 65536)
+        with os.fdopen(fd, 'rb') as stream:
+            proof = stream.read(1025).splitlines()
+        if (len(proof) != 2 or proof[1] != b'{"schema":"devstack-paperclip-mail-v1","message":true}'):
+            return False
+        group = sessions.CGROUP / worker.cgroup.lstrip('/') / 'cgroup.procs'
+        processes = group.read_text().splitlines()
+        for pid in processes:
+            if not pid.isdecimal() or time.monotonic() >= deadline:
+                return False
+            try:
+                if os.path.samestat(software[0].stat(), Path('/proc', pid, 'exe').stat()):
+                    return pid in group.read_text().splitlines() and time.monotonic() < deadline
+            except FileNotFoundError:
+                continue
+    except sessions.ERRORS:
+        return False
+    return False
 
 
 def snapshot(data):
@@ -281,10 +326,17 @@ def snapshot(data):
                     row['access'] = {'state': 'confirmed', 'profile': profiles.pop()}
                 cap = current_caps.get(row['project_id'])
                 if cap is not None and exact and not cap['draining']:
-                    observed = any(markers[run['session_id']]['mode'] == pc01.BROWSER_MODE for run in runs)
+                    browser = any(markers[run['session_id']]['mode'] == pc01.BROWSER_MODE for run in runs)
                     companion = any(sessions.BROWSER_PREFIX + run['session_id'] + '.service' in resources for run in runs)
-                    if observed or not companion:
-                        row['browser']['effective'] = 'active' if observed else 'inactive'
+                    if browser or not companion:
+                        row['browser']['effective'] = 'active' if browser else 'inactive'
+                    mail = [run['session_id'] for run in runs
+                            if markers[run['session_id']]['mode'] == pc01.MAIL_MODE]
+                    if not mail:
+                        row['private_mail']['effective'] = 'inactive'
+                    elif any(mail_capture_live(sessions.DurableSession(sessions.SESSION_STATE, sid, records[sid]),
+                                               deadline) for sid in mail):
+                        row['private_mail']['effective'] = 'active'
             if active and len(verified) == len(active):
                 view['integration'] = {'state': 'verified'}
                 view['executors']['model_free'] = 'verified'
@@ -303,7 +355,8 @@ def access(data):
     services = data.get('services')
     explicit = 'services' in data
     if (set(data) != CAP_FIELDS | ({'services'} if explicit else set()) or data['profile'] not in CAP_PROFILES
-            or explicit and (data['profile'] != 'developer' or services not in ([], ['browser']))):
+            or explicit and (data['profile'] != 'developer' or not isinstance(services, list)
+                             or services not in ([], ['browser'], ['private_mail'], list(SERVICES)))):
         raise ValueError('Paperclip access requires a project, profile and previous revision')
     project = sessions.identifier(data['project_id'])
     revision = sessions.identifier(data['previous_revision'])
@@ -314,23 +367,35 @@ def access(data):
         return unconfirmed
     try:
         if explicit:
-            policy = pilot_policy() if services else None
-            if services and not caps.browser_runtime_available(policy):
-                return unconfirmed
             with stop_scope_lock():
                 current = caps.read(project)
-                if current['revision'] == revision and current['profile'] != 'developer':
+                if current['revision'] != revision:
+                    return {'state': 'stale', 'project_id': project}
+                if current['profile'] != 'developer':
                     return unconfirmed
-                if services:
-                    if policy != pilot_policy() or project not in policy['projects'].values():
+                _, intent = caps.records(project)
+                before = current.get('services', [])
+                if intent is not None:
+                    if (not caps.needs_service_selection(intent, current['binding'])
+                            or services != intent['after']['services']):
+                        return unconfirmed
+                    before = intent['before']['services']
+                if len(set(services) ^ set(before)) != 1:
+                    return unconfirmed
+                added = set(services) - set(before)
+                if added:
+                    policy = pilot_policy()
+                    if not policy or caps.project_binding(project, policy) != current['binding']:
                         return unconfirmed
                     spec, _, account = registered(None, project_id=project)
-                    if not spec['isolated'] or spec['slug'] not in pc01.CHECKOUTS or not caps.fixed_browser_checkout(spec, account):
+                    service = next(iter(added))
+                    browser_available = service == 'browser' and caps.browser_runtime_available(policy)
+                    if service_supported(caps, service, policy, spec, account, browser_available) is not True:
                         return unconfirmed
         argv = ['/usr/bin/python3', '-I', '-S', str(sessions.INSTALLED),
                 'set-paperclip-project-cap', project, revision, profile]
         if explicit:
-            argv.extend(('--services', 'browser' if services else ''))
+            argv.extend(('--services', ','.join(services)))
         response = sessions.run(argv, timeout=21 if explicit else 24)
         if response.returncode == sessions.PAPERCLIP_CAP_STALE_EXIT:
             return {'state': 'stale', 'project_id': project}
@@ -343,7 +408,8 @@ def access(data):
         cap = result['cap']
         fields = {'profile', 'revision'} | ({'services'} if explicit else set())
         if (not isinstance(cap, dict) or set(cap) != fields or cap['profile'] != profile
-                or explicit and cap['services'] != services):
+                or explicit and (cap['services'] != services
+                                 or set(before) - set(services) and result['drain'] != 'confirmed')):
             return unconfirmed
         sessions.identifier(cap['revision'])
         return result

@@ -40,6 +40,8 @@ class ProjectCap(unittest.TestCase):
         self.enterContext(patch.object(caps, 'registered', return_value=(
             {'isolated': True, 'slug': 'executor-accept-paperclip-a'}, PROJECT, None)))
         self.browser_enrollment = caps.browser_enrollment
+        self.mail_enrolled = caps.mail_enrolled
+        self.enterContext(patch.object(caps, 'mail_enrolled', return_value=True))
         self.enterContext(patch.object(caps, 'browser_enrollment', side_effect=lambda *_: nullcontext()))
 
     @staticmethod
@@ -97,6 +99,44 @@ class ProjectCap(unittest.TestCase):
                 patch.object(caps, 'drain'):
             receipt = caps.set_cap(PROJECT, enabled['cap']['revision'], 'developer', services=[])
         self.assertEqual(receipt['drain'], 'confirmed')
+
+    def test_mail_enrollment_change_at_commit_preserves_browser_and_allows_withdrawal(self):
+        import paperclip_admin as panel
+        import project_workspace
+
+        revision = caps.set_cap(PROJECT, self.configure(), 'developer', services=['browser'])['cap']['revision']
+        target = {'project_id': PROJECT, 'previous_revision': revision, 'profile': 'developer',
+                  'services': ['browser', 'private_mail']}
+        policy = {**POLICY, 'mail_issue_ids': [ISSUE]}
+        spec = {'isolated': True, 'slug': 'executor-accept-paperclip-a', 'settings': {'local_mail': True}}
+        with patch.object(pilot, 'load_policy', return_value=policy), \
+                patch.object(caps, 'mail_enrolled', self.mail_enrolled), \
+                patch.object(project_workspace, 'private_mail_files', side_effect=[(self.base,), ()]), \
+                patch.object(caps, 'registered', return_value=(spec, PROJECT, None)), \
+                patch.object(panel, 'registered', side_effect=caps.registered), \
+                patch.object(panel, 'require_admin_mode'), patch.object(panel, 'stop_scope_lock', return_value=nullcontext()), \
+                patch.object(caps, 'browser_enrollment', side_effect=AssertionError('browser selection is unchanged')):
+            def commit(argv, *, timeout):
+                self.assertEqual(argv[-5:], [PROJECT, revision, 'developer', '--services', 'browser,private_mail'])
+                with self.assertRaisesRegex(ValueError, 'inbox enrollment is unavailable'):
+                    caps.set_cap(PROJECT, revision, 'developer', services=target['services'])
+                return Mock(returncode=2, stdout='')
+
+            with patch.object(sessions, 'run', side_effect=commit) as delegated:
+                self.assertEqual(panel.access(target), {'state': 'unconfirmed', 'project_id': PROJECT})
+                delegated.assert_called_once()
+            self.assertEqual(caps.read(PROJECT)['revision'], revision)
+            self.assertEqual(caps.read(PROJECT)['services'], ['browser'])
+            self.assertFalse(caps.state_path(PROJECT, '.pending').exists())
+
+        enabled = caps.set_cap(PROJECT, revision, 'developer', services=target['services'])
+        with patch.object(caps, 'mail_enrolled', side_effect=AssertionError('withdrawal must not need readiness')), \
+                patch.object(caps, 'browser_enrollment', side_effect=AssertionError('browser selection is unchanged')), \
+                patch.object(caps, 'drain') as drain:
+            result = caps.set_cap(PROJECT, enabled['cap']['revision'], 'developer', services=['browser'])
+        drain.assert_called_once_with(PROJECT, 'developer', BINDING, removed_services={'private_mail'})
+        self.assertEqual(result['drain'], 'confirmed')
+        self.assertEqual(caps.read(PROJECT)['services'], ['browser'])
 
     def test_browser_reduction_fences_and_recovers_without_lowering_profile(self):
         revision = caps.set_cap(PROJECT, caps.read(PROJECT)['revision'], 'developer',

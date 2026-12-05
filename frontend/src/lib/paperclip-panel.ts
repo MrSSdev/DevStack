@@ -6,13 +6,15 @@ export const paperclipRoutes = {
   stop: '/api/paperclip/admin/stop',
 } as const
 
-export type PaperclipCap = { profile: AccessProfile; revision: string }
-type BrowserConsent = 'on' | 'off'
-type BrowserSelection = readonly [] | readonly ['browser']
-type PaperclipBrowser = {
-  consent: BrowserConsent | 'unknown'
+export const paperclipServices = ['browser', 'private_mail'] as const
+export type PaperclipService = typeof paperclipServices[number]
+export type PaperclipCap = { profile: AccessProfile; revision: string; services?: readonly PaperclipService[] }
+type Consent = 'on' | 'off'
+type PaperclipServiceState = {
+  consent: Consent | 'unknown'
+  supported: boolean | null
   effective: 'active' | 'inactive' | 'unknown'
-  set_consent: [] | [BrowserConsent]
+  set_consent: [] | [Consent]
 }
 export type PaperclipProject = {
   project_id: string
@@ -21,11 +23,12 @@ export type PaperclipProject = {
   access: { state: 'confirmed'; profile: AccessProfile } | { state: 'unknown' | 'recovery_required' }
   set_cap_profiles: AccessProfile[]
   browser?: unknown
+  private_mail?: unknown
 }
 export type RunTarget = Readonly<{ project_id: string; session_id: string; run_id: string }>
 export type PaperclipRun = RunTarget & { state: 'starting' | 'running' | 'stopping' | 'recovery_required'; can_stop: boolean }
 export type ProjectCapChange = Readonly<{ project_id: string; previous_revision: string } & (
-  { profile: AccessProfile; services?: never } | { profile: 'developer'; services: BrowserSelection }
+  { profile: AccessProfile; services?: never } | { profile: 'developer'; services: readonly PaperclipService[] }
 )>
 export type PaperclipSnapshot = {
   integration: { state: 'blocked' | 'unknown' | 'verified'; reason?: unknown }
@@ -45,8 +48,17 @@ const profile = (value: unknown): value is AccessProfile =>
 const cap = (value: unknown): value is PaperclipCap => record(value) && profile(value.profile) && nonempty(value.revision)
 const distinct = (values: readonly unknown[]) => new Set(values).size === values.length
 
-function browserState(value: unknown): value is PaperclipBrowser {
+function sameSelection(value: unknown, selection: readonly PaperclipService[]) {
+  return Array.isArray(value) && value.length === selection.length && selection.every((item, index) => value[index] === item)
+}
+
+function serviceSelection(value: unknown): value is readonly PaperclipService[] {
+  return Array.isArray(value) && sameSelection(value, paperclipServices.filter(service => value.includes(service)))
+}
+
+function serviceState(value: unknown): value is PaperclipServiceState {
   return record(value) && (value.consent === 'on' || value.consent === 'off' || value.consent === 'unknown') &&
+    (value.supported === null || typeof value.supported === 'boolean') &&
     (value.effective === 'active' || value.effective === 'inactive' || value.effective === 'unknown') &&
     Array.isArray(value.set_consent) && (value.set_consent.length === 0 || (value.set_consent.length === 1 &&
       (value.set_consent[0] === 'on' || value.set_consent[0] === 'off')))
@@ -85,29 +97,42 @@ export function capChangeNeedsDrain(previous: AccessProfile, next: AccessProfile
   return next === 'none' || profileRank[next] < profileRank[previous]
 }
 
-export function browserConsentControl(project: PaperclipProject, integration: PaperclipSnapshot['integration']) {
-  const { cap, browser } = project
-  if (cap?.profile !== 'developer' || !localId(cap.revision) || !browserState(browser) || browser.consent === 'unknown') return
+export function paperclipServiceState(project: PaperclipProject, integration: PaperclipSnapshot['integration'],
+  service: PaperclipService) {
+  const { cap } = project
+  const observation = project[service]
+  if (cap?.profile !== 'developer' || !localId(cap.revision) || !serviceSelection(cap.services) ||
+      !serviceState(observation) || observation.consent !== (cap.services.includes(service) ? 'on' : 'off')) return
   const blocked = integration.state === 'blocked' || integration.reason === 'disabled'
-  if (browser.effective === 'active' && (browser.consent !== 'on' || blocked)) return
-  const [action] = browser.set_consent
-  if (!action || (blocked && action === 'on') ||
-      (action === browser.consent && project.access.state !== 'recovery_required')) return
-  return { action, consent: browser.consent, effective: browser.effective }
+  if (observation.effective === 'active' && (observation.consent !== 'on' || blocked)) return
+  const [action] = observation.set_consent
+  if ((action === 'on' && (blocked || observation.supported !== true)) ||
+      (action === observation.consent && project.access.state !== 'recovery_required')) return
+  const selection = action && paperclipServices.filter(item =>
+    item === service ? action === 'on' : cap.services?.includes(item))
+  return { action, selection, consent: observation.consent, supported: observation.supported, effective: observation.effective }
+}
+
+export function selectedServiceChange(project: PaperclipProject, integration: PaperclipSnapshot['integration'],
+  change: ProjectCapChange) {
+  if (!serviceSelection(change.services)) return
+  const matches = paperclipServices.flatMap(service => {
+    const current = paperclipServiceState(project, integration, service)
+    return current?.action && current.selection && sameSelection(change.services, current.selection)
+      ? [{ service, action: current.action, consent: current.consent }] : []
+  })
+  if (matches.length === 1) return matches[0]
 }
 
 export function confirmsCapChange(value: unknown, change: ProjectCapChange, previous: AccessProfile,
-  previousConsent?: BrowserConsent) {
+  service?: { action: Consent; consent: Consent }) {
   if (!record(value) || value.state !== 'confirmed' || value.project_id !== change.project_id || !cap(value.cap) ||
       value.cap.profile !== change.profile) return false
   if (change.services) {
-    const { services } = value.cap as PaperclipCap & { services?: unknown }
-    const requested = change.services.length ? 'on' : 'off'
-    return previousConsent !== undefined && localId(value.cap.revision) &&
-      (previousConsent === requested || value.cap.revision !== change.previous_revision) &&
-      Array.isArray(services) && services.length === change.services.length &&
-      (services.length === 0 || services[0] === 'browser') &&
-      (value.drain === 'confirmed' || (requested === 'on' && value.drain === 'not_required'))
+    return service !== undefined && localId(value.cap.revision) &&
+      (service.action === service.consent || value.cap.revision !== change.previous_revision) &&
+      sameSelection(value.cap.services, change.services) &&
+      (value.drain === 'confirmed' || (service.action === 'on' && value.drain === 'not_required'))
   }
   return (change.profile === previous || value.cap.revision !== change.previous_revision) &&
     (value.drain === 'confirmed' || (!capChangeNeedsDrain(previous, change.profile) && value.drain === 'not_required'))

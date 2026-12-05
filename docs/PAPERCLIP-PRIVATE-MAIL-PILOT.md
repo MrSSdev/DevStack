@@ -27,3 +27,19 @@ network namespaces and unchanged messages in the runner and concurrent sibling
 inboxes. It verifies denial without consent or the exact grant and at Read-only,
 live Mailpit drain on withdrawal, and denial afterward. A separately granted
 Chromium run then exercises the retained browser consent and Developer ceiling.
+
+In the password-authenticated DevStack panel, choose the project's Developer
+ceiling before changing inbox consent. The inbox and managed browser have
+separate save and withdrawal controls. Each change sends the complete selection
+with the last observed cap revision. The administrator operation accepts one
+service change at a time. The other selection comes from the same revision.
+A stale revision requires refreshing before retrying.
+
+Availability is based on the protected task enrollment, registered checkout
+and installed runtime. Saved consent and observed use have separate fields.
+Active inbox use requires a live exact Paperclip worker, its current grant and
+cap revision, the fixed capture receipt and a Mailpit process in that worker's
+cgroup. Service withdrawal reports success only after the controller confirms
+drain. If a service-only change cannot be confirmed, reload and retry the
+offered action. A pending root change affecting both services requires the
+existing root recovery command with the intended exact selection.

@@ -66,7 +66,7 @@ function devstack_paperclip_access(array $body, ?string $origin, callable $respo
     if (count($body) !== ($explicit ? 4 : 3) || !is_string($project) || !is_string($revision) ||
         !preg_match('/\A[0-9a-f]{32}\z/', $project) || !preg_match('/\A[0-9a-f]{32}\z/', $revision) ||
         !in_array($profile, ['none', 'read-only', 'developer'], true) ||
-        ($explicit && ($profile !== 'developer' || ($services !== [] && $services !== ['browser'])))) {
+        ($explicit && ($profile !== 'developer' || !in_array($services, [[], ['browser'], ['private_mail'], ['browser', 'private_mail']], true)))) {
         $respond(422, ['ok' => false, 'error' => 'Wymagany projekt, profil i poprzednia rewizja limitu.']);
     }
     session_write_close();

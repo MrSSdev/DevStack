@@ -58,7 +58,9 @@ class PaperclipAdminTest(unittest.TestCase):
         self.assertEqual(state['active'], {'state': 'confirmed', 'runs': []})
         self.assertEqual(state['projects'], [{'project_id': PROJECT, 'name': 'fixture', 'cap': None,
                                               'access': {'state': 'unknown'}, 'set_cap_profiles': [],
-                                              'browser': {'consent': 'unknown', 'effective': 'unknown', 'set_consent': []}}])
+                                              'browser': {'consent': 'unknown', 'effective': 'unknown', 'supported': None, 'set_consent': []},
+                                              'private_mail': {'consent': 'unknown', 'effective': 'unknown',
+                                                               'supported': None, 'set_consent': []}}])
         self.assertNotIn('omit-me', json.dumps(state))
         self.policy.return_value = None
         self.assertEqual(panel.snapshot({})['integration'], {'state': 'blocked', 'reason': 'disabled'})
@@ -155,14 +157,15 @@ class PaperclipAdminTest(unittest.TestCase):
         cap = {'profile': 'developer', 'revision': REVISION, 'binding': BINDING, 'draining': False}
         caps.records.return_value = (cap, None)
         caps.snapshot.return_value = cap
-        caps.allows.side_effect = lambda item, profile, *, revision, binding, browser=False: (
+        caps.mail_enrolled.return_value = False
+        caps.allows.side_effect = lambda item, profile, *, revision, binding, service=None: (
             profile == item['profile'] and revision == item['revision'] and binding == item['binding'])
         self.hot.return_value = {SESSION: {**LIVE, 'paperclip_binding': BINDING}}
         self.marker.return_value = {**MARKER, 'paperclip_binding': BINDING, 'cap_revision': REVISION}
         view = panel.snapshot({})
         self.assertEqual(view['integration'], {'state': 'verified'})
         self.assertEqual(view['projects'][0]['access'], {'state': 'confirmed', 'profile': 'developer'})
-        self.assertEqual(view['projects'][0]['cap'], {'profile': 'developer', 'revision': REVISION})
+        self.assertEqual(view['projects'][0]['cap'], {'profile': 'developer', 'revision': REVISION, 'services': []})
         self.assertNotIn(BINDING, json.dumps(view))
         self.permit.return_value = False
         withdrawn = panel.snapshot({})
@@ -238,9 +241,49 @@ class PaperclipAdminTest(unittest.TestCase):
             panel.access(CAP_REQUEST)
         self.controller.assert_not_called()
 
+    def test_mail_status_requires_exact_current_cap_and_live_capture(self):
+        self.bind_run()
+        caps = self.caps.return_value = Mock()
+        cap = {'profile': 'developer', 'revision': REVISION, 'binding': BINDING, 'draining': False,
+               'services': ['browser', 'private_mail']}
+        caps.records.return_value = (cap, None)
+        caps.snapshot.return_value = cap
+        caps.mail_enrolled.return_value = True
+        self.hot.return_value = {SESSION: {**LIVE, 'paperclip_binding': BINDING}}
+        self.marker.return_value = {**MARKER, 'paperclip_binding': BINDING, 'cap_revision': REVISION,
+                                    'mode': panel.pc01.MAIL_MODE}
+        with patch.object(panel, 'mail_capture_live', return_value=False) as observed:
+            row = panel.snapshot({})['projects'][0]
+            self.assertEqual(row['private_mail']['effective'], 'unknown')
+            observed.return_value = True
+            self.assertEqual(panel.snapshot({})['projects'][0]['private_mail'], {
+                'consent': 'on', 'supported': True, 'effective': 'active', 'set_consent': ['off']})
+            caps.allows.return_value = False
+            observed.reset_mock()
+            self.assertEqual(panel.snapshot({})['projects'][0]['private_mail']['effective'], 'unknown')
+            observed.assert_not_called()
+
+    def test_inbox_withdrawal_requires_exact_preserved_selection_and_drain(self):
+        caps = self.caps.return_value = Mock()
+        caps.read.return_value = {'profile': 'developer', 'revision': REVISION,
+                                  'services': ['browser', 'private_mail']}
+        caps.records.return_value = (None, None)
+        target = {**CAP_REQUEST, 'profile': 'developer', 'services': ['browser']}
+        receipt = {'state': 'confirmed', 'project_id': PROJECT,
+                   'cap': {'profile': 'developer', 'revision': NEXT_REVISION, 'services': ['browser']},
+                   'drain': 'confirmed'}
+        self.assertEqual(panel.access({**target, 'services': []})['state'], 'unconfirmed')
+        self.controller.assert_not_called()
+        self.controller.return_value = subprocess.CompletedProcess([], 0, stdout=json.dumps({
+            **receipt, 'drain': 'not_required'}))
+        self.assertEqual(panel.access(target)['state'], 'unconfirmed')
+        self.controller.return_value = subprocess.CompletedProcess([], 0, stdout=json.dumps(receipt))
+        self.assertEqual(panel.access(target), receipt)
+
     def test_explicit_browser_access_returns_only_matching_controller_receipt(self):
         self.caps.return_value = Mock()
-        self.caps.return_value.read.return_value = {'profile': 'developer', 'revision': REVISION}
+        self.caps.return_value.read.return_value = {'profile': 'developer', 'revision': REVISION, 'services': ['browser']}
+        self.caps.return_value.records.return_value = (None, None)
         target = {**CAP_REQUEST, 'profile': 'developer', 'services': []}
         receipt = {'state': 'confirmed', 'project_id': PROJECT,
                    'cap': {'profile': 'developer', 'revision': NEXT_REVISION, 'services': []}, 'drain': 'confirmed'}

@@ -1,5 +1,6 @@
 """Chromium against the installed loopback panel, using unmodified network traffic."""
 import json
+import os
 from pathlib import Path
 import shutil
 from urllib.parse import urlsplit
@@ -16,9 +17,9 @@ PROFILE_LABELS = {'none': 'Brak dostępu', 'read-only': 'Tylko odczyt', 'develop
 class InstalledPanel:
     def __init__(self, stack, password):
         pw = stack.enter_context(sync_playwright())
-        executable = shutil.which('google-chrome')
-        assert executable, 'Hosted Chromium executable missing'
-        browser = pw.chromium.launch(executable_path=executable, chromium_sandbox=True)
+        self.executable = shutil.which('google-chrome')
+        assert self.executable, 'Hosted Chromium executable missing'
+        browser = pw.chromium.launch(executable_path=self.executable, chromium_sandbox=True)
         stack.callback(browser.close)
         self.context = browser.new_context(viewport={'width': 320, 'height': 640}, is_mobile=True,
                                            has_touch=True, service_workers='block')
@@ -187,37 +188,51 @@ class InstalledPanel:
                      'cap': result['cap'], 'drain': result['drain'], 'csrf_verified': True, 'origin_verified': True})
         return result
 
-    def browser_state(self, project, consent, usage, width):
+    service_labels = {
+        'browser': ('Zarządzana przeglądarka', 'zarządzaną przeglądarkę', 'przeglądarkę'),
+        'private_mail': ('Prywatna skrzynka testowa', 'prywatną skrzynkę testową', 'prywatną skrzynkę testową'),
+    }
+
+    def service_state(self, project, service, consent, usage, width):
         self.page.set_viewport_size({'width': width, 'height': 640})
         self.access.get_by_label('Projekt', exact=True).select_option(project)
-        group = self.access.get_by_role('group', name='Zarządzana przeglądarka', exact=True)
+        group = self.access.get_by_role('group', name=self.service_labels[service][0], exact=True)
         if consent is None:
-            expect(group).to_have_count(0)
+            expect(group.get_by_role('checkbox')).to_have_count(0)
             return
         expect(group.get_by_role('status').filter(has_text='Zapisana zgoda')).to_contain_text(
             'Włączona' if consent else 'Wyłączona')
         expect(group.get_by_role('status').filter(has_text='Zaobserwowane użycie')).to_contain_text(usage)
         assert self.page.evaluate('document.documentElement.scrollWidth <= innerWidth')
 
-    def change_browser_consent(self, target, width):
-        previous, saved = self.display_revision(target, width)
-        assert previous == 'developer'
-        enabled = bool(target['services'])
-        checkbox = self.access.get_by_role('checkbox', name='Zezwól na zarządzaną przeglądarkę', exact=True)
+    def browser_state(self, project, consent, usage, width):
+        self.service_state(project, 'browser', consent, usage, width)
+
+    def change_service_consent(self, target, service, width, *, live=False):
+        if live:
+            self.service_state(target['project_id'], service, True, 'Aktywne', width)
+            saved = self.access.get_by_role('status').filter(has_text='Zapisany limit')
+        else:
+            previous, saved = self.display_revision(target, width)
+            assert previous == 'developer'
+        enabled = service in target['services']
+        name, allow, subject = self.service_labels[service]
+        group = self.access.get_by_role('group', name=name, exact=True)
+        checkbox = group.get_by_role('checkbox', name='Zezwól na ' + allow, exact=True)
         if enabled:
             expect(checkbox).not_to_be_checked()
         else:
             expect(checkbox).to_be_checked()
         checkbox.press('Space')
-        action = 'Zapisz zgodę na przeglądarkę' if enabled else 'Cofnij zgodę na przeglądarkę'
-        apply = self.access.get_by_role('button', name=action, exact=True)
+        action = ('Zapisz zgodę na ' if enabled else 'Cofnij zgodę na ') + subject
+        apply = group.get_by_role('button', name=action, exact=True)
         expect(apply).to_be_enabled()
         start = len(self.mutations)
         with self.page.expect_response(lambda response: urlsplit(response.url).path == ACCESS
                                        and response.request.method == 'POST') as received:
             apply.press('Enter')
         response = received.value
-        assert response.status == 200, ('keyboard browser consent', response.status)
+        assert response.status == 200, ('keyboard service consent', service, response.status)
         reply = response.json()
         assert reply['ok'] is True and reply['result']['state'] == 'confirmed'
         result = reply['result']
@@ -228,9 +243,10 @@ class InstalledPanel:
         assert self.mutations[start:] == [(ACCESS, target, True, True)]
         expect(saved).to_contain_text(PROFILE_LABELS['developer'])
         if enabled:
-            self.browser_state(target['project_id'], True, 'Nieaktywne', width)
-        self.record({'case': 'keyboard-browser-consent', 'width': width, 'target': target,
-                     'cap': result['cap'], 'drain': result['drain'], 'csrf_verified': True, 'origin_verified': True})
+            self.service_state(target['project_id'], service, True, 'Nieaktywne', width)
+        self.record({'case': 'keyboard-' + service + '-consent', 'width': width, 'target': target,
+                     'cap': result['cap'], 'drain': result['drain'], 'observed_live': live,
+                     'csrf_verified': True, 'origin_verified': True})
         return result
 
     def mapping_unknown(self):
@@ -249,8 +265,14 @@ class InstalledPanel:
                 if event['case'] == 'keyboard-cap'] == [
                     ('read-only', 320), ('developer', 360), ('read-only', 320), ('none', 360), ('none', 360)]
         assert self.events[-1] == {'case': 'replacement-policy', 'verification': 'unknown'}
-        if any(event['case'] == 'keyboard-browser-consent' for event in self.events):
-            assert [(event['target']['services'], event['width']) for event in self.events
-                    if event['case'] == 'keyboard-browser-consent'] == [(['browser'], 320), ([], 360)]
+        mail = os.environ.get('PC01_WORKLOAD_MAIL') == '1'
+        browser_changes = [(['browser'], 320), ([], 360)]
+        if mail:
+            browser_changes.append((['browser', 'private_mail'], 320))
+        assert [(event['target']['services'], event['width']) for event in self.events
+                if event['case'] == 'keyboard-browser-consent'] == browser_changes
+        assert [(event['target']['services'], event['width'], event['observed_live']) for event in self.events
+                if event['case'] == 'keyboard-private_mail-consent'] == (
+                    [(['private_mail'], 320, False), (['browser'], 360, True)] if mail else [])
         Path(destination).write_text(json.dumps(self.events, indent=2) + '\n')
         print('PASS installed Chromium project limits, exact Stop at 320 and 360, and stale successor', flush=True)

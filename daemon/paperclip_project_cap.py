@@ -12,6 +12,8 @@ from project_pilot import registered
 
 
 PROFILES = {'none': 0, 'read-only': 1, 'developer': 2}
+SERVICES = ('browser', 'private_mail')
+SERVICE_SELECTIONS = ([], ['browser'], ['private_mail'], list(SERVICES))
 INITIAL_REVISION = '0' * 32
 INITIAL = {'profile': 'none', 'revision': INITIAL_REVISION, 'binding': None, 'services': []}
 
@@ -78,9 +80,26 @@ def browser_enrollment(project, binding):
         yield
 
 
-def require_browser_increase(readiness, project, before, binding, services):
-    if services and (before['binding'] != binding or before['services'] != services):
+def mail_enrolled(policy, spec):
+    from paperclip_pc01 import CHECKOUTS
+    from project_workspace import private_mail_files
+
+    return (bool(policy and policy.get('mail_issue_ids')) and spec['isolated']
+            and spec['slug'] in CHECKOUTS and spec['settings']['local_mail'] is True
+            and bool(private_mail_files()))
+
+
+def require_service_increases(readiness, project, before, binding, services):
+    added = set(services) - set(before['services'] if before['binding'] == binding else ())
+    if 'browser' in added:
         readiness.enter_context(browser_enrollment(project, binding))
+    if 'private_mail' in added:
+        from paperclip_pc01 import load_policy
+        policy = load_policy()
+        spec, _, _ = registered(None, project_id=project)
+        if (binding is None or project_binding(project, policy) != binding or not mail_enrolled(policy, spec)
+                or load_policy() != policy):
+            raise ValueError('Fixed Paperclip inbox enrollment is unavailable')
 
 
 def state_directory():
@@ -120,7 +139,7 @@ def valid_cap(cap):
 
 
 def validated_services(profile, services):
-    if services not in ([], ['browser'], ['private_mail'], ['browser', 'private_mail']) or (
+    if services not in SERVICE_SELECTIONS or (
             services and profile != 'developer'):
         raise ValueError('Paperclip services require a Developer cap and an approved selection')
     return services
@@ -287,7 +306,7 @@ def apply_cap(project, expected_revision, profile, services, current, intent, bi
     if intent is not None and (profile == intent['after']['profile'] and binding == intent['after']['binding']
                                and services == intent['after']['services']
                                and expected_revision in (intent['expected_revision'], view['revision'])):
-        require_browser_increase(readiness, project, intent['before'], binding, services)
+        require_service_increases(readiness, project, intent['before'], binding, services)
         # A previous attempt may have returned after writing the whole intent
         # but before its file or directory fsync. Make it durable before drain.
         fd = sessions.private_file(state_path(project, '.pending'), 1024)
@@ -308,7 +327,7 @@ def apply_cap(project, expected_revision, profile, services, current, intent, bi
                 drain(project, profile, binding)
                 return confirmed(project, current, 'confirmed')
             return confirmed(project, current, 'not_required')
-        require_browser_increase(readiness, project, current, binding, services)
+        require_service_increases(readiness, project, current, binding, services)
         after = {'profile': profile, 'revision': secrets.token_hex(16), 'binding': binding, 'services': services}
         replacement = {'before': current, 'after': after, 'expected_revision': expected_revision}
         if intent is None:

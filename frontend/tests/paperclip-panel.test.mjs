@@ -4,8 +4,13 @@ import { createServer } from 'vite'
 
 const server = await createServer({ server: { middlewareMode: true, ws: false } })
 after(() => server.close())
-const { browserConsentControl, isPaperclipSnapshot, confirmsCapChange, confirmedStopOutcome } =
+const { paperclipServiceState, selectedServiceChange, isPaperclipSnapshot, confirmsCapChange, confirmedStopOutcome } =
   await server.ssrLoadModule('/src/lib/paperclip-panel.ts')
+
+const browserConsentControl = (candidate, integration) => {
+  const state = paperclipServiceState(candidate, integration, 'browser')
+  return state && { action: state.action, consent: state.consent, effective: state.effective }
+}
 
 const target = { project_id: 'a'.repeat(32), session_id: 'b'.repeat(32), run_id: '40000000-0000-4000-8000-000000000001' }
 const run = { ...target, state: 'running', can_stop: true }
@@ -35,8 +40,8 @@ test('requires the new exact cap and verified drain before confirming withdrawal
 
 test('uses only a valid exact browser action for the saved Developer cap or recovery', () => {
   const control = candidate => browserConsentControl(candidate, { state: 'unknown' })
-  const developer = { ...project, cap: { profile: 'developer', revision: 'b'.repeat(32) },
-    browser: { consent: 'off', effective: 'unknown', set_consent: ['on'] } }
+  const developer = { ...project, cap: { profile: 'developer', revision: 'b'.repeat(32), services: [] },
+    browser: { supported: true, consent: 'off', effective: 'unknown', set_consent: ['on'] } }
   assert.equal(isPaperclipSnapshot({ ...snapshot, projects: [developer] }), true)
   assert.deepEqual(control(developer), { action: 'on', consent: 'off', effective: 'unknown' })
   assert.equal(control({ ...developer, cap: { ...developer.cap, profile: 'read-only' } }), undefined)
@@ -53,14 +58,15 @@ test('uses only a valid exact browser action for the saved Developer cap or reco
 })
 
 test('filters contradictory browser observations and keeps a genuine withdrawal action', () => {
-  const developer = { ...project, cap: { profile: 'developer', revision: 'b'.repeat(32) },
-    browser: { consent: 'off', effective: 'active', set_consent: ['on'] } }
+  const developer = { ...project, cap: { profile: 'developer', revision: 'b'.repeat(32), services: [] },
+    browser: { supported: true, consent: 'off', effective: 'active', set_consent: ['on'] } }
   const blocked = { state: 'blocked', reason: 'disabled' }
   assert.equal(browserConsentControl(developer, { state: 'unknown' }), undefined)
   const activation = { ...developer, browser: { ...developer.browser, effective: 'inactive' } }
   assert.equal(browserConsentControl(activation, blocked), undefined)
   assert.equal(browserConsentControl(activation, { state: 'unknown', reason: 'disabled' }), undefined)
-  const withdrawal = { ...developer, browser: { consent: 'on', effective: 'unknown', set_consent: ['off'] } }
+  const withdrawal = { ...developer, cap: { ...developer.cap, services: ['browser'] },
+    browser: { supported: true, consent: 'on', effective: 'unknown', set_consent: ['off'] } }
   assert.deepEqual(browserConsentControl(withdrawal, blocked), { action: 'off', consent: 'on', effective: 'unknown' })
   assert.equal(browserConsentControl({ ...withdrawal, browser: { ...withdrawal.browser, effective: 'active' } }, blocked), undefined)
 })
@@ -70,16 +76,36 @@ test('confirms the explicit browser selection and requires drain for withdrawal 
   const change = { project_id: target.project_id, previous_revision: before, profile: 'developer', services: [] }
   const receipt = { state: 'confirmed', project_id: target.project_id,
     cap: { profile: 'developer', revision: after, services: [] }, drain: 'confirmed' }
-  assert.equal(confirmsCapChange(receipt, change, 'developer', 'on'), true)
-  assert.equal(confirmsCapChange({ ...receipt, drain: 'not_required' }, change, 'developer', 'on'), false)
+  assert.equal(confirmsCapChange(receipt, change, 'developer', { action: 'off', consent: 'on' }), true)
+  assert.equal(confirmsCapChange({ ...receipt, drain: 'not_required' }, change, 'developer', { action: 'off', consent: 'on' }), false)
   for (const services of [['browser'], ['dependencies'], undefined]) {
-    assert.equal(confirmsCapChange({ ...receipt, cap: { ...receipt.cap, services } }, change, 'developer', 'on'), false)
+    assert.equal(confirmsCapChange({ ...receipt, cap: { ...receipt.cap, services } }, change, 'developer', { action: 'off', consent: 'on' }), false)
   }
   const sameRevision = { ...receipt, cap: { ...receipt.cap, revision: before } }
-  assert.equal(confirmsCapChange(sameRevision, change, 'developer', 'on'), false)
-  assert.equal(confirmsCapChange(sameRevision, change, 'developer', 'off'), true)
+  assert.equal(confirmsCapChange(sameRevision, change, 'developer', { action: 'off', consent: 'on' }), false)
+  assert.equal(confirmsCapChange(sameRevision, change, 'developer', { action: 'off', consent: 'off' }), true)
   const enabled = { ...receipt, cap: { ...receipt.cap, services: ['browser'] }, drain: 'not_required' }
-  assert.equal(confirmsCapChange(enabled, { ...change, services: ['browser'] }, 'developer', 'off'), true)
+  assert.equal(confirmsCapChange(enabled, { ...change, services: ['browser'] }, 'developer', { action: 'on', consent: 'off' }), true)
+})
+
+test('accepts only the changed service against the full observed selection', () => {
+  const selection = ['browser', 'private_mail']
+  const current = { ...project, cap: { profile: 'developer', revision: 'b'.repeat(32), services: selection },
+    browser: { supported: true, consent: 'on', effective: 'inactive', set_consent: ['off'] },
+    private_mail: { supported: false, consent: 'on', effective: 'unknown', set_consent: ['off'] } }
+  const integration = { state: 'unknown' }
+  const change = { project_id: target.project_id, profile: 'developer',
+    previous_revision: current.cap.revision, services: ['browser'] }
+  assert.deepEqual(selectedServiceChange(current, integration, change),
+    { service: 'private_mail', consent: 'on', action: 'off' })
+  assert.equal(selectedServiceChange(current, integration, { ...change, services: [] }), undefined)
+  assert.equal(selectedServiceChange({ ...current, cap: { ...current.cap, services: undefined } }, integration, change), undefined)
+  const receipt = { state: 'confirmed', project_id: target.project_id, drain: 'confirmed',
+    cap: { profile: 'developer', revision: 'c'.repeat(32), services: ['browser'] } }
+  const operation = selectedServiceChange(current, integration, change)
+  assert.equal(confirmsCapChange(receipt, change, 'developer', operation), true)
+  assert.equal(confirmsCapChange({ ...receipt, drain: 'not_required' }, change, 'developer', operation), false)
+  assert.equal(confirmsCapChange({ ...receipt, cap: { ...receipt.cap, services: [] } }, change, 'developer', operation), false)
 })
 
 test('accepts Stop outcomes only for the exact observed run and confirmed settlement', () => {

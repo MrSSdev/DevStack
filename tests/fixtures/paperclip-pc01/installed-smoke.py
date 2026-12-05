@@ -804,20 +804,26 @@ with registry_lock():
         assert controller_checkpoint() == checkpoint
         assert not worker_starts_since(cursor)
 
-    def browser_consent(self, enabled):
-        previous = self.project_cap()['revision']
-        target = {'project_id': self.local[A], 'previous_revision': previous, 'profile': 'developer',
-                  'services': ['browser'] if enabled else []}
+    def service_consent(self, service, enabled, *, live=False):
+        cap = self.project_cap()
+        selection = cap.get('services', [])
+        desired = [item for item in ('browser', 'private_mail')
+                   if (enabled if item == service else item in selection)]
+        target = {'project_id': self.local[A], 'previous_revision': cap['revision'], 'profile': 'developer',
+                  'services': desired}
         if self.browser:
-            receipt = self.browser.change_browser_consent(target, 320 if enabled else 360)
+            receipt = self.browser.change_service_consent(target, service, 320 if enabled else 360, live=live)
         else:
             reply = self.panel.request('/api/paperclip/admin/access', 200, target)
             assert reply['ok'] is True
             receipt = reply['result']
         assert receipt['state'] == 'confirmed' and receipt['cap']['profile'] == 'developer'
-        assert receipt['cap']['revision'] != previous
-        assert receipt['cap']['services'] == target['services']
+        assert receipt['cap']['revision'] != cap['revision']
+        assert receipt['cap']['services'] == desired
         return receipt
+
+    def browser_consent(self, enabled):
+        return self.service_consent('browser', enabled)
 
     def service_workload_denied(self, name):
         checkpoint = controller_checkpoint()
@@ -916,7 +922,7 @@ with registry_lock():
             '<script>setTimeout(() => { document.documentElement.dataset.ready = "yes"; }, 6000);</script>\n')
         rows = {row['project_id']: row for row in self.panel.state()['projects']}
         initial = rows[self.local[A]]
-        assert initial['browser'] == {'consent': 'off', 'effective': 'inactive', 'set_consent': ['on']}
+        assert initial['browser'] == {'consent': 'off', 'effective': 'inactive', 'supported': True, 'set_consent': ['on']}
         assert rows[self.local[B]]['browser']['set_consent'] == []
         if self.browser:
             self.browser.browser_state(self.local[B], None, '', 320)
@@ -932,7 +938,7 @@ with registry_lock():
         assert self.browser_consent(True)['drain'] == 'not_required'
         self.panel.request('/api/paperclip/admin/access', 409, {**base, 'services': []})
         row = next(row for row in self.panel.state()['projects'] if row['project_id'] == self.local[A])
-        assert row['browser'] == {'consent': 'on', 'effective': 'inactive', 'set_consent': ['off']}
+        assert row['browser'] == {'consent': 'on', 'effective': 'inactive', 'supported': True, 'set_consent': ['off']}
         self.grant('developer')
         self.service_workload_denied('workload-browser-no-service')
         self.grant('read-only')
@@ -962,14 +968,6 @@ with registry_lock():
         verify_drain(self.session)
         self.record(name, issue=issue, run=run, session=self.session, comment=comment, title_verified=True)
 
-    def set_mail_consent(self, selection):
-        old = self.project_cap()
-        receipt = SUPPORT['session_command']('set-paperclip-project-cap', self.local[A], old['revision'],
-                                             'developer', '--services', selection)
-        assert receipt['state'] == 'confirmed' and receipt['cap']['profile'] == 'developer'
-        assert receipt['cap']['revision'] != old['revision']
-        return receipt
-
     def mail_workload(self):
         # The runner's own disposable mailbox is a concurrent control. Its
         # message must still be the latest after both private SMTP operations.
@@ -993,7 +991,25 @@ with registry_lock():
         assert str(sentinel['Subject']).encode() in host_capture
         self.grant('developer', service='private_mail')
         self.service_workload_denied('workload-mail-no-consent')
-        assert self.set_mail_consent('browser,private_mail')['drain'] == 'not_required'
+        before = self.project_cap()
+        target = {'project_id': self.local[A], 'previous_revision': before['revision'], 'profile': 'developer',
+                  'services': ['private_mail']}
+        if self.browser:
+            self.browser.access_denials(target)
+            self.browser.service_state(self.local[A], 'private_mail', False, 'Nieaktywne', 320)
+        assert self.service_consent('private_mail', True)['drain'] == 'not_required'
+        self.panel.request('/api/paperclip/admin/access', 409, target)
+        current = self.project_cap()
+        assert current['services'] == ['private_mail']
+        # Replacing the whole selection to flip both services is refused by the
+        # panel authority even though the root recovery command can select both.
+        self.panel.request('/api/paperclip/admin/access', 503,
+                           {**target, 'previous_revision': current['revision'], 'services': ['browser']})
+        assert self.project_cap() == current
+        if WORKLOAD_BROWSER:
+            assert self.browser_consent(True)['drain'] == 'not_required'
+        if self.browser:
+            self.browser.service_state(self.local[A], 'private_mail', True, 'Nieaktywne', 320)
         self.grant('developer')
         self.service_workload_denied('workload-mail-no-service')
         self.grant('read-only')
@@ -1032,11 +1048,14 @@ with registry_lock():
         cgroup = '/system.slice/' + SUPPORT['executor_unit'](sid)
         assert private_mail_namespace(sid) not in (sibling_net, admin('readlink', '/proc/1/ns/net').stdout.strip())
         assert not self.paperclip.receipts(issue, run, self.agent)
-        assert self.set_mail_consent('browser')['drain'] == 'confirmed'
+        assert self.service_consent('private_mail', False, live=True)['drain'] == 'confirmed'
         self.settlement(sid, run, 'finished', 'revoked')
         verify_drain(sid, cgroup)
         assert self.paperclip.settled(issue, run)['status'] == 'failed'
-        assert self.project_cap()['services'] == ['browser']
+        assert self.project_cap().get('services', []) == (['browser'] if WORKLOAD_BROWSER else [])
+        if self.browser:
+            self.browser.service_state(self.local[A], 'private_mail', False, 'Nieaktywne', 360)
+            self.browser.browser_state(self.local[A], True, 'Nieaktywne', 360)
         assert host_message() == host_capture
         check_sibling()
         self.record(name, issue=issue, run=run, session=sid, mailpit_drained=True, separate_network=True,
@@ -1720,7 +1739,6 @@ def main(work, node):
         browser = None
         if os.environ.get('PC01_PANEL_BROWSER') == '1':
             browser = runpy.run_path(str(HERE / 'installed-panel.py'))['InstalledPanel'](browsers, password)
-        del password
         for slug, marker in [(A, 'project-a'), (B, 'project-b')]:
             assert slug not in SUPPORT['registry']()
             assert not os.path.lexists(PROJECTS / slug)
@@ -1765,6 +1783,13 @@ def main(work, node):
             Cases(paperclip, company, agent, projects, local, late, gate, panel, browser).run()
             if browser:
                 browser.finish(Path(os.environ['PC01_EVIDENCE_DIR']) / 'browser.json')
+        if os.environ.get('PC01_PANEL_PWA') == '1':
+            assert browser and WORKLOAD_MAIL
+            regression = HERE.parents[1] / 'browser-smoke.py'
+            subprocess.run([sys.executable, '-I', str(regression), '--group', 'pwa'], check=True, cwd=work,
+                           env={**os.environ, 'DEVSTACK_E2E_PASSWORD': password, 'DEVSTACK_E2E_ISOLATED': '1',
+                                'DEVSTACK_CHROMIUM': browser.executable})
+            print('PASS stock installed PWA regression group', flush=True)
     finally:
         browsers.close()
         for project in local.values():
