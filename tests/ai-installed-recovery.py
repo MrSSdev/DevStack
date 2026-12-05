@@ -1,5 +1,6 @@
 """Exercise installed controller paths on the owned Ubuntu fixture."""
 from contextlib import ExitStack
+import json
 from pathlib import Path
 import os
 import shutil
@@ -104,6 +105,21 @@ def boot_recovery(sid):
     print('PASS E2.4a installed missing receipt blocked on current boot, prior-boot fixture completed after verified runtime absence')
 
 
+def adapter_fixture():
+    # Keep response state in one private, test-only process. Calls use the
+    # installed adapter and controller, with no daemon RPC for these methods.
+    adapter = local_ai.LocalAI(sessions.installed_core().config)
+    wait_for(lambda: adapter.availability()['state'] == 'ready')
+    methods = {'chat': adapter.chat, 'response': adapter.response, 'cancel': adapter.cancel}
+    for line in sys.stdin:
+        request = json.loads(line)
+        try:
+            reply = {'result': methods[request['method']](request['data'])}
+        except sessions.ERRORS as exc:
+            reply = {'error': str(exc)}
+        print(json.dumps(reply), flush=True)
+
+
 if __name__ == '__main__':
     if os.environ.get('DEVSTACK_E2E_ISOLATED') != '1' or os.geteuid() != 0:
         raise SystemExit('Run only in the installed disposable AI fixture')
@@ -112,5 +128,7 @@ if __name__ == '__main__':
         cancel_faults(*ids)
     elif mode == 'boot' and len(ids) == 1:
         boot_recovery(*ids)
+    elif mode == 'adapter' and not ids:
+        adapter_fixture()
     else:
         raise SystemExit('Unexpected fixture arguments')

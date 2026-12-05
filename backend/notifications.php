@@ -25,10 +25,9 @@ final class DevStackNotices
     // raw request bodies. Columns: category, destination, success title,
     // error title, Windows eligibility, project scope, public RPC message.
     public const POST_OPERATIONS = [
+        '/api/paperclip/admin/stop' => ['project', '/#/extensions/local-ai', 'Potwierdzono wynik zakończenia uruchomienia Paperclip', 'Zatrzymywanie uruchomienia Paperclip', false, 'none', false],
         '/api/ai/profile' => ['project', '/#/extensions/local-ai', 'Potwierdzono przydział AI', 'Zmiana przydziału AI', false, 'none', false],
         '/api/ai/stop' => ['project', '/#/extensions/local-ai', 'Zatrzymano sesję AI', 'Zatrzymywanie sesji AI', false, 'none', false],
-        '/api/ai/chat' => ['project', '/#/extensions/local-ai', 'Przyjęto żądanie modelu', 'Żądanie modelu', false, 'none', false],
-        '/api/ai/cancel' => ['project', '/#/extensions/local-ai', 'Anulowano odbiór odpowiedzi', 'Anulowanie odpowiedzi', false, 'none', false],
         '/api/projects' => ['project', '/#/projects', 'Projekt utworzony', 'Tworzenie projektu', true, 'project', true],
         '/api/projects/delete' => ['project', '/#/projects', 'Projekt usunięty', 'Usuwanie projektu', true, 'deleted-project', true],
         '/api/config' => ['project', '/#/projects', 'Zapisano konfigurację Nginx', 'Zapis konfiguracji Nginx', true, 'project', true],

@@ -2130,9 +2130,21 @@ def ai_operation(method, *, privileged=True):
     return handle_ai
 
 
-OPS = {'ai_availability': ai_operation('availability', privileged=False), 'ai_state': ai_operation('snapshot'),
-       'ai_profile': ai_operation('profile'), 'ai_stop': ai_operation('stop'), 'ai_chat': ai_operation('chat'),
-       'ai_cancel': ai_operation('cancel'), 'ai_response': ai_operation('response'),
+def paperclip_admin_state(data):
+    from paperclip_admin import snapshot
+
+    return snapshot(data)
+
+
+def paperclip_admin_stop(data):
+    from paperclip_admin import stop
+
+    return stop(data)
+
+
+OPS = {'paperclip_admin_state': paperclip_admin_state, 'paperclip_admin_stop': paperclip_admin_stop,
+       'ai_availability': ai_operation('availability', privileged=False), 'ai_state': ai_operation('snapshot'),
+       'ai_profile': ai_operation('profile'), 'ai_stop': ai_operation('stop'),
        'extension_navigation': extension_navigation, 'extension_detail': extension_detail,
        'extension_preview': extension_preview, 'extension_projects': extension_projects,
        'extension_operation': extension_operation, 'extension_summary': extension_summary,
