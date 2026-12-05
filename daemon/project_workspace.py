@@ -376,11 +376,13 @@ def private_mail_files():
     return paths
 
 
-def start_private_mail():
+def start_private_mail(*, in_memory=False):
+    database = ':memory:' if in_memory else '/tmp/mailpit.db'
     with open('/tmp/devstack-mailpit.log', 'wb') as log:
         return subprocess.Popen(['/opt/devstack-mailpit/mailpit', '--listen', '127.0.0.1:8025',
-                                 '--smtp', '127.0.0.1:1025', '--database', '/tmp/mailpit.db',
+                                 '--smtp', '127.0.0.1:1025', '--database', database,
                                  '--disable-version-check', '--smtp-disable-rdns'],
+                                cwd='/tmp' if in_memory else None,
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
 
 
@@ -399,7 +401,9 @@ def verify_private_test_message():
     message['Subject'] = 'DevStack private test inbox'
     message['Message-ID'] = '<' + secrets.token_hex(16) + '@paperclip-fixture.invalid>'
     message.set_content('This message belongs to the disposable private inbox.\n')
-    mailpit = start_private_mail()
+    # The fixed worker keeps the existing 64 KiB file limit. Mailpit still
+    # creates an empty database name in its working directory in memory mode.
+    mailpit = start_private_mail(in_memory=True)
     deadline = time.monotonic() + 5
 
     # Retry readiness only. Submission itself happens once.

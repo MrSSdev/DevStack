@@ -308,6 +308,7 @@ elif mode == 'private-mail':
                                  (b'operation not permitted', 'operation-not-permitted'),
                                  (b'address already in use', 'address-in-use'),
                                  (b'cannot assign requested address', 'address-unavailable'),
+                                 (b'disk i/o error', 'disk-io'),
                                  (b'no such file or directory', 'missing-file')):
                 if phrase in startup:
                     detail += f' mailpit={code}'

@@ -8,7 +8,7 @@ import struct
 import sys
 import threading
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, mock_open, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
 import project_browser
@@ -17,6 +17,15 @@ from project_executor import sandbox_argv
 
 
 class WorkspaceTests(unittest.TestCase):
+    def test_private_mail_fixture_uses_in_memory_storage_without_changing_ordinary_mail(self):
+        with patch('project_workspace.open', mock_open()), patch('project_workspace.subprocess.Popen') as spawn:
+            workspace.start_private_mail(in_memory=True)
+            self.assertIn(':memory:', spawn.call_args.args[0])
+            self.assertEqual(spawn.call_args.kwargs['cwd'], '/tmp')
+            workspace.start_private_mail()
+            self.assertIn('/tmp/mailpit.db', spawn.call_args.args[0])
+            self.assertIsNone(spawn.call_args.kwargs['cwd'])
+
     def test_private_mail_reads_only_the_message_sent_through_local_capture(self):
         sent = []
         with patch('project_workspace.start_private_mail'), patch('smtplib.SMTP') as smtp, \
@@ -29,6 +38,7 @@ class WorkspaceTests(unittest.TestCase):
             response.read.side_effect = lambda _: sent[-1].as_bytes().replace(b'\n', b'\r\n')
             workspace.start_private_mail.return_value.poll.return_value = None
             workspace.verify_private_test_message()
+            workspace.start_private_mail.assert_called_once_with(in_memory=True)
             smtp.assert_called_once_with('127.0.0.1', 1025, local_hostname='localhost', timeout=1)
             transport.send_message.assert_called_once_with(
                 sent[0], 'paperclip-fixture@sender.invalid', ['private-inbox@recipient.invalid'])

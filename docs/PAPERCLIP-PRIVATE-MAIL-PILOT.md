@@ -15,7 +15,7 @@ pending releases and confirms the drain of the affected service grant. An
 interrupted service-only change uses the same explicit root recovery command.
 
 After release, the worker starts one Mailpit instance in its read-only checkout
-sandbox with a fresh loopback namespace and temporary inbox. It sends one
+sandbox with a fresh loopback namespace and in-memory inbox. It sends one
 synthetic message to a reserved `.invalid` address via local SMTP. It checks the
 message ID, headers and body via the same capture's fixed raw-message GET. The
 result carries only the verification outcome. The process has no relay, host
