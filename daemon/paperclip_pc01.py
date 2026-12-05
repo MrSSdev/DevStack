@@ -352,7 +352,7 @@ def browser_argv(pinned, binding, mapping, session, invocation):
         net, package_cert = prepare_network(mapping, slug, domain, lock, pinned.path,
                                             browser=True, dependencies=False)
         try:
-            browser_dir = start_browser(session, pinned.path, domain, release, net)
+            browser_dir = start_browser(session, pinned.path, domain, release, net, fixture_only=True)
         finally:
             os.close(net)
     if browser_dir is None or package_cert is not None:

@@ -404,9 +404,12 @@ return require '/workspace/vendor/laravel/framework/src/Illuminate/Foundation/re
         hosts += ''.join(f'{ip} {name}\n' for name, ip in PACKAGE_HOSTS.items())
     data('/etc/hosts', hosts)
     data('/etc/nsswitch.conf', 'hosts: files\npasswd: files\ngroup: files\n')
-    for source, dest in ((Path(__file__), WORKER),
-                         (Path('/var/lib/devstack/ca/rootCA.pem'), '/run/programmer/ca.pem'),
-                         (Path(__file__).with_name('wsl_ca.py'), '/run/programmer/trust.py')):
+    sources = [(Path(__file__), WORKER),
+               (Path('/var/lib/devstack/ca/rootCA.pem'), '/run/programmer/ca.pem'),
+               (Path(__file__).with_name('wsl_ca.py'), '/run/programmer/trust.py')]
+    if paperclip_deadline is not None:
+        sources.append((Path(__file__).with_name('ai_project_tools.py'), '/run/programmer/homepage.py'))
+    for source, dest in sources:
         protected_parents(source)
         protected_control(source, directory=False)
         fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
@@ -452,12 +455,10 @@ return require '/workspace/vendor/laravel/framework/src/Illuminate/Foundation/re
     mounts.fds.append(socket_filter(developer=True))
     argv = ['/usr/bin/python3', '-I', '-S', WORKER, 'worker']
     if paperclip_deadline is not None:
-        from paperclip_pc01 import BROWSER_MODE, WORKER as LEASE_WORKER, protected_bytes
+        from paperclip_pc01 import BROWSER_MODE, WORKER as LEASE_WORKER
 
         if release is not None or package_cert is not None or private_mail or browser_dir is None:
             raise ValueError('Browser lease requires a browser-only workspace')
-        source = protected_bytes(Path(__file__).with_name('ai_project_tools.py'), 16384).decode('utf-8')
-        data('/run/programmer/homepage.py', source)
         argv = ['/usr/bin/python3', '-I', '-S', '-c', LEASE_WORKER, BROWSER_MODE, 'ro',
                 str(Path(binding['path']).parent), str(paperclip_deadline)]
     return sandbox_argv(view, None, None, mounts.fds[-1], {'profile': 'developer', 'argv': argv,

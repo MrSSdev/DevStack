@@ -70,6 +70,7 @@ def records(project):
         before, after = valid_cap(intent['before']), valid_cap(intent['after'])
         if current not in (before, after) or after['revision'] in (before['revision'], INITIAL_REVISION):
             raise ValueError('Paperclip project cap requires administrator recovery')
+        intent = {**intent, 'before': before, 'after': after}
     return current, intent
 
 

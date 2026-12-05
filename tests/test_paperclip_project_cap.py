@@ -86,6 +86,22 @@ class ProjectCap(unittest.TestCase):
         self.assertFalse(caps.allows(caps.read(PROJECT), 'developer', binding=BINDING, browser=True))
         self.assertTrue(caps.allows(caps.read(PROJECT), 'developer', binding=BINDING))
 
+    def test_upgrade_resumes_legacy_cap_intent_without_browser_consent(self):
+        version = self.configure()
+        previous = {'profile': 'developer', 'revision': version, 'binding': BINDING}
+        next_version = '8' * 32
+        update = {'profile': 'read-only', 'revision': next_version, 'binding': BINDING}
+        caps.state_path(PROJECT, '.json').write_bytes(sessions.encoded(previous))
+        caps.state_path(PROJECT, '.pending').write_bytes(sessions.encoded({
+            'before': previous, 'after': update, 'expected_revision': version,
+        }))
+        self.assertFalse(caps.allows_running(PROJECT, 'developer', BINDING, browser=True))
+        with patch.object(caps, 'drain') as drain:
+            receipt = caps.set_cap(PROJECT, version, 'read-only')
+        drain.assert_called_once_with(PROJECT, 'read-only', BINDING)
+        self.assertEqual(receipt['cap'], {'profile': 'read-only', 'revision': next_version})
+        self.assertNotIn('services', caps.read(PROJECT))
+
     def test_default_deny_and_unmapped_project(self):
         initial = caps.read(PROJECT)
         self.assertEqual((initial['profile'], initial['binding'], initial['draining']), ('none', BINDING, False))

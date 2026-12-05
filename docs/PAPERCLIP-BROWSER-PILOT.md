@@ -25,9 +25,10 @@ from a read-only view of the registered Laravel checkout. It serves only the
 expected static bytes and accepts only the fixed root page and synthetic
 title in Chromium. The Laravel application and project credentials are not
 used. The worker receives no provider credentials or arbitrary target. The
-browser socket stays inside the isolated worker and companion. The private
-namespace has no package relay or mailbox. Ordinary checkout browsing uses
-the existing path.
+browser socket stays inside the isolated worker and companion. The fixture
+companion accepts only the fixed homepage operation and sends only a `GET`
+to that page. The private namespace has no package relay or mailbox.
+Ordinary checkout browsing uses the existing path.
 
 The hosted topic-fresh PC-01 gate installs the supported browser and tools.
 It requires the exact title proof, separately verified worker and companion
