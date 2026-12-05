@@ -1,0 +1,50 @@
+name: Standalone Paperclip Process smoke
+
+on:
+  pull_request:
+    branches: [main-dot]
+    paths:
+      - '.github/workflows/paperclip-process-smoke.yml'
+      - 'tests/fixtures/paperclip-pc01/process-*'
+      - 'tests/verify-ci-revision.sh'
+
+permissions:
+  contents: read
+
+jobs:
+  standalone-paperclip-process:
+    if: >-
+      github.repository == 'MrSSdev/DevStack' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    name: Standalone Paperclip Process (candidate)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    env:
+      EVENT_REF: refs/heads/${{ github.base_ref }}
+      EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+      EVENT_TOPIC: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the PR candidate
+        shell: bash
+        run: |
+          export PC01_EVIDENCE_DIR="$RUNNER_TEMP/pc01-paperclip-evidence"
+          mkdir "$PC01_EVIDENCE_DIR"
+          printf 'PC01_EVIDENCE_DIR=%s\n' "$PC01_EVIDENCE_DIR" >> "$GITHUB_ENV"
+          bash tests/verify-ci-revision.sh candidate | tee "$PC01_EVIDENCE_DIR/revision.txt"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Run pinned authenticated Paperclip on loopback
+        run: bash tests/fixtures/paperclip-pc01/process-ci.sh
+      - name: Upload sanitized standalone evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: standalone-paperclip-process-${{ github.sha }}
+          path: ${{ runner.temp }}/pc01-paperclip-evidence/
+          if-no-files-found: error
+          retention-days: 7

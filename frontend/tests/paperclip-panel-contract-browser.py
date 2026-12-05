@@ -1,0 +1,311 @@
+"""Exercise the real Paperclip panel with intercepted backend replies.
+
+The responses below are intercepted only in the test browser. The current
+#103 panel is expected to fail because it does not consume this contract.
+"""
+
+import argparse
+import re
+from urllib.parse import urlparse
+
+from playwright.sync_api import expect, sync_playwright
+
+
+STATE = "/api/paperclip/admin/state"
+ACCESS = "/api/paperclip/admin/access"
+STOP = "/api/paperclip/admin/stop"
+PROJECT = "a" * 32
+SESSION = "b" * 32
+RUNS = [f"40000000-0000-4000-8000-{i:012d}" for i in range(1, 4)]
+
+
+def active_run(run_id, *, can_stop):
+    return {"project_id": PROJECT, "session_id": SESSION, "run_id": run_id,
+            "state": "running", "can_stop": can_stop}
+
+
+def app_responses():
+    return {
+        "/api/session": {"authenticated": True, "csrf": "panel-fixture", "password_required": True},
+        "/api/state": {"services": {}, "projects": [], "preferences": {"theme": "light"}},
+        "/api/extensions": [{"id": "local-ai", "menu": {"label": "AI", "icon": "package", "order": 90}}],
+        "/api/notifications/poll": {"items": [], "unread": 0, "categories": []},
+    }
+
+
+def check_panel(browser, origin, width):
+    with browser.new_context(viewport={"width": width, "height": 640}, is_mobile=True, has_touch=True,
+                             service_workers="block") as context:
+        page = context.new_page()
+        page.set_default_timeout(8000)
+        project = {"project_id": PROJECT, "name": "Projekt " + "długanazwafikstury" * 8,
+                   "cap": None, "access": {"state": "unknown"}, "set_cap_profiles": []}
+        snapshot = {"integration": {"state": "blocked", "reason": "disabled"}, "projects": [project],
+                    "active": {"state": "confirmed", "runs": []}, "default_project_access": "none",
+                    "executors": {"model_free": {"state": "unknown"}, "qwen": {"state": "unknown"},
+                                  "codex": {"state": "unknown"}}}
+        shell = app_responses()
+        stops, grant_changes, unexpected, errors = [], [], [], []
+        read_mode = "missing"
+        page.on("pageerror", lambda error: errors.append(str(error)))
+
+        def respond(route):
+            request = route.request
+            path = urlparse(request.url).path
+            if (request.method, path) == ("GET", STATE):
+                if read_mode == "missing":
+                    route.fulfill(status=404, json={"ok": False})
+                    return
+                if read_mode == "fake_envelope":
+                    route.fulfill(json={**snapshot, "ok": True, "integration": {"state": "verified"},
+                                        "active": {"state": "confirmed", "runs": [active_run(RUNS[0], can_stop=True)]}})
+                    return
+                result = {"integration": {"state": "verified"}, "projects": []} if read_mode == "invalid" else snapshot
+            elif (request.method, path) == ("POST", STOP):
+                stops.append((request.post_data_json, request.header_value("x-csrf-token")))
+                result = {"settlement": "confirmed", "project_id": PROJECT, "session_id": SESSION,
+                          "run_id": RUNS[1], "outcome": "stopped"}
+                if len(stops) == 1:
+                    # The controller has already admitted a successor by the next read.
+                    snapshot["active"]["runs"] = [active_run(RUNS[2], can_stop=True)]
+                elif len(stops) == 3:
+                    # The exact current receipt is invalid without an object result in the envelope.
+                    route.fulfill(json={**result, "run_id": RUNS[2], "ok": True})
+                    return
+            elif (request.method, path) == ("POST", ACCESS):
+                grant_changes.append((request.post_data_json, request.header_value("x-csrf-token")))
+                if len(grant_changes) == 1:
+                    project["access"] = {"state": "recovery_required"}
+                    route.fulfill(status=503, json={"ok": False, "error": "Cleanup unconfirmed"})
+                    return
+                project["cap"] = {"profile": "none", "revision": "revoked"}
+                project["access"] = {"state": "confirmed", "profile": "none"}
+                snapshot["active"]["runs"] = []
+                result = {"state": "confirmed", "project_id": PROJECT, "cap": project["cap"], "drain": "confirmed"}
+            elif path.startswith(("/api/ai/", "/api/paperclip/")):
+                unexpected.append((request.method, path))
+                route.fulfill(status=404, json={"ok": False})
+                return
+            else:
+                result = shell.get(path, {})
+            route.fulfill(json={"ok": True, "result": result})
+
+        page.route("**/api/**", respond)
+        page.goto(origin.rstrip("/") + "/#/extensions/local-ai")
+        integration = page.get_by_role("region", name="Integracja Paperclip", exact=True)
+        access = page.get_by_role("region", name="Dostęp do projektu", exact=True)
+        sessions = page.get_by_role("region", name="Sesje agentów", exact=True)
+        dialog = page.get_by_role("alertdialog", name="Zatrzymać tę sesję?", exact=True)
+        apply = access.get_by_role("button", name="Zleć zmianę profilu", exact=True)
+        rw = access.get_by_role("radio", name="Odczyt i zapis", exact=True)
+        confirmed = access.get_by_role("status").filter(has_text="Potwierdzony profil")
+        stop = sessions.get_by_role("button", name="Zatrzymaj sesję", exact=True)
+        confirm_stop = dialog.get_by_role("button", name="Potwierdź zatrzymanie", exact=True)
+        expect(integration.get_by_text("Stan nieznany", exact=True)).to_be_visible()
+        expect(confirmed).to_have_count(0)
+        expect(stop).to_have_count(0)
+        with page.expect_response(lambda response: urlparse(response.url).path == STATE and response.status == 200):
+            read_mode = "invalid"
+        expect(integration.get_by_text("Stan nieznany", exact=True)).to_be_visible()
+        expect(integration.get_by_text("Zweryfikowana", exact=True)).to_have_count(0)
+        with page.expect_response(lambda response: urlparse(response.url).path == STATE and response.status == 200):
+            read_mode = "fake_envelope"
+        # This poll is scheduled only after the prior response has been parsed.
+        with page.expect_request(lambda request: urlparse(request.url).path == STATE):
+            pass
+        expect(integration.get_by_text("Stan nieznany", exact=True)).to_be_visible()
+        expect(integration.get_by_text("Zweryfikowana", exact=True)).to_have_count(0)
+        expect(stop).to_have_count(0)
+        read_mode = "snapshot"
+        expect(integration.get_by_text("Zablokowana", exact=True)).to_be_visible()
+        access.get_by_label("Projekt", exact=True).select_option(PROJECT)
+        expect(access.get_by_role("status").filter(has_text="Zapisany limit")).to_contain_text("Stan nieznany")
+        expect(confirmed).to_have_count(0)
+        expect(apply.and_(page.locator(":enabled"))).to_have_count(0)
+        expect(stop).to_have_count(0)
+
+        snapshot["integration"]["state"] = "unknown"
+        snapshot["active"] = {"state": "unknown"}
+        project["cap"] = {"profile": "developer", "revision": "stored-rw"}
+        project["access"] = {"state": "unknown"}
+        expect(integration.get_by_text("Stan nieznany", exact=True)).to_be_visible()
+        expect(access.get_by_role("status").filter(has_text="Zapisany limit")).to_contain_text("Odczyt i zapis")
+        expect(confirmed).to_have_count(0)
+        expect(sessions.get_by_text("Stan nieznany", exact=True)).to_be_visible()
+        expect(sessions.get_by_text("Brak sesji agentów.", exact=True)).to_have_count(0)
+        expect(apply.and_(page.locator(":enabled"))).to_have_count(0)
+        expect(stop).to_have_count(0)
+
+        snapshot["integration"]["state"] = "verified"
+        snapshot["active"] = {"state": "confirmed", "runs": [active_run(RUNS[0], can_stop=False)]}
+        project["cap"] = None
+        expect(integration.get_by_text("Zweryfikowana", exact=True)).to_be_visible()
+        expect(access.get_by_role("status").filter(has_text="Zapisany limit")).to_contain_text("Stan nieznany")
+        expect(confirmed).to_have_count(0)
+        expect(apply.and_(page.locator(":enabled"))).to_have_count(0)
+
+        # Cap writes are exercised only after a future backend advertises a known revision and allowed profiles.
+        project["cap"] = {"profile": "read-only", "revision": "confirmed-ro"}
+        project["access"] = {"state": "confirmed", "profile": "read-only"}
+        project["set_cap_profiles"] = ["none", "read-only"]
+        expect(confirmed).to_contain_text("Tylko odczyt")
+        expect(rw.and_(page.locator(":enabled"))).to_have_count(0)
+        access.get_by_role("radio", name="Brak dostępu", exact=True).check()
+        expect(apply).to_be_enabled()
+        expect(confirmed).to_contain_text("Tylko odczyt")
+        expect(sessions.get_by_text(RUNS[0], exact=True)).to_be_visible()
+        expect(stop).to_have_count(0)
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+        snapshot["active"]["runs"][0]["can_stop"] = True
+        expect(stop).to_be_visible()
+        stop.focus()
+        page.keyboard.press("Enter")
+        expect(dialog.get_by_text(SESSION, exact=True)).to_be_visible()
+        expect(dialog.get_by_text(RUNS[0], exact=True)).to_be_visible()
+        expect(dialog.get_by_role("button", name="Anuluj", exact=True)).to_be_focused()
+        assert dialog.evaluate("dialog => dialog.scrollWidth <= dialog.clientWidth")
+        page.keyboard.press("Escape")
+        expect(dialog).to_have_count(0)
+        expect(stop).to_be_focused()
+
+        stop.press("Enter")
+        expect(dialog.get_by_text(RUNS[0], exact=True)).to_be_visible()
+        snapshot["active"]["runs"] = [active_run(RUNS[1], can_stop=True)]
+        expect(dialog).to_have_count(0)
+        expect(sessions.get_by_text(RUNS[1], exact=True)).to_be_visible()
+        assert not stops
+        stop.press("Enter")
+        expect(dialog.get_by_text(SESSION, exact=True)).to_be_visible()
+        expect(dialog.get_by_text(RUNS[1], exact=True)).to_be_visible()
+        confirm_stop.press("Enter")
+        expect(sessions.get_by_text(RUNS[2], exact=True)).to_be_visible()
+        expect(sessions.get_by_text(RUNS[1], exact=True)).to_have_count(0)
+        expect(sessions.get_by_role("heading", name="Sesje agentów", exact=True)).to_be_focused()
+        expect(confirmed).to_contain_text("Tylko odczyt")
+        assert stops == [({"project_id": PROJECT, "session_id": SESSION, "run_id": RUNS[1]}, "panel-fixture")]
+
+        stop.press("Enter")
+        expect(dialog.get_by_text(RUNS[2], exact=True)).to_be_visible()
+        confirm_stop.press("Enter")
+        expect(integration.get_by_role("alert")).to_contain_text(f"Nie potwierdzono zatrzymania uruchomienia {RUNS[2]}")
+        expect(sessions.get_by_text(RUNS[2], exact=True)).to_be_visible()
+        assert stops[-1] == ({"project_id": PROJECT, "session_id": SESSION, "run_id": RUNS[2]}, "panel-fixture")
+
+        stop.press("Enter")
+        confirm_stop.press("Enter")
+        expect(integration.get_by_role("alert")).to_contain_text(f"Nie potwierdzono zatrzymania uruchomienia {RUNS[2]}")
+        expect(sessions.get_by_text(RUNS[2], exact=True)).to_be_visible()
+        assert len(stops) == 3 and stops[2] == stops[1]
+
+        no_access = access.get_by_role("radio", name="Brak dostępu", exact=True)
+        no_access.press("Space")
+        expect(no_access).to_be_checked()
+        apply.press("Enter")
+        expect(integration.get_by_role("alert")).to_contain_text("Nie potwierdzono cofnięcia dostępu")
+        expect(access.get_by_role("alert")).to_contain_text("Wymagane odzyskanie")
+        expect(access.get_by_role("status").filter(has_text="Zapisany limit")).to_contain_text("Tylko odczyt")
+        expect(confirmed).to_have_count(0)
+        expect(sessions.get_by_text(RUNS[2], exact=True)).to_be_visible()
+        no_access.press("Space")
+        expect(no_access).to_be_checked()
+        apply.press("Enter")
+        expect(confirmed).to_contain_text("Brak dostępu")
+        expect(sessions.get_by_text("Brak sesji agentów.", exact=True)).to_be_visible()
+        assert grant_changes == [({"project_id": PROJECT, "profile": "none", "previous_revision": "confirmed-ro"},
+                                  "panel-fixture")] * 2
+        expect(access.get_by_role("checkbox")).to_have_count(0)
+        expect(page.get_by_role("button", name=re.compile("awaryjn|wyślij do modelu", re.I))).to_have_count(0)
+        expect(page.get_by_label("Model", exact=True)).to_have_count(0)
+        expect(page.get_by_role("textbox", name="Polecenie")).to_have_count(0)
+        expect(page.get_by_text("Lokalny llama.cpp", exact=True)).to_have_count(0)
+        assert not unexpected, unexpected
+        assert not errors, errors
+
+
+def check_stalled_refresh(browser, origin):
+    with browser.new_context(viewport={"width": 320, "height": 640}, service_workers="block") as context:
+        page = context.new_page()
+        page.clock.install()
+        shell = app_responses()
+        snapshot = {"integration": {"state": "verified"}, "projects": [],
+                    "active": {"state": "confirmed", "runs": [active_run(RUNS[0], can_stop=True)]}}
+        reads, mutations, held = [], [], []
+        stall = False
+        intercept_marker = "Paperclip refresh intercepted by the stalled-read fixture"
+
+        def respond(route):
+            request = route.request
+            path = urlparse(request.url).path
+            if path == STATE:
+                reads.append(request)
+                if stall:
+                    held.append(route)
+                    page.evaluate("message => console.debug(message)", intercept_marker)
+                    return
+                result = snapshot
+            elif path.startswith("/api/paperclip/admin/") and request.method == "POST":
+                mutations.append(request)
+                result = {}
+            else:
+                result = shell.get(path, {})
+            route.fulfill(json={"ok": True, "result": result})
+
+        page.route("**/api/**", respond)
+        page.goto(origin.rstrip("/") + "/#/extensions/local-ai")
+        integration = page.get_by_role("region", name="Integracja Paperclip", exact=True)
+        stop = page.get_by_role("button", name="Zatrzymaj sesję", exact=True)
+        dialog = page.get_by_role("alertdialog", name="Zatrzymać tę sesję?", exact=True)
+        stop.focus()
+        page.keyboard.press("Enter")
+        expect(dialog.get_by_text(RUNS[0], exact=True)).to_be_visible()
+
+        page.clock.pause_at(page.evaluate("Date.now() + 500"))
+        initial_reads = len(reads)
+        stall = True
+        # The route callback travels over Chromium's protocol independently of the clock.
+        with page.expect_console_message(predicate=lambda message: message.text == intercept_marker):
+            page.clock.run_for(2000)
+        assert len(reads) == initial_reads + 1 and len(held) == 1
+        stalled_request = held[0].request
+        page.clock.fast_forward(5000)
+        assert stalled_request.failure is None
+        expect(integration.get_by_text("Stan nieznany", exact=True)).to_be_visible()
+        expect(dialog).to_have_count(0)
+        expect(stop).to_have_count(0)
+        page.keyboard.press("Enter")
+        assert not mutations
+
+        # Advance the deadline, then wait for the failure of this exact intercepted request.
+        with page.expect_event("requestfailed", predicate=lambda request: request == stalled_request):
+            page.clock.fast_forward(10000)
+        assert stalled_request.failure and len(reads) == initial_reads + 1
+        held[0].abort()
+        assert not mutations
+
+        # Timeout rejection schedules the retry asynchronously. Give the retry timer
+        # running time and wait for the actual response before checking the UI.
+        stall = False
+        with page.expect_response(lambda response: urlparse(response.url).path == STATE and response.ok):
+            page.clock.resume()
+        expect(integration.get_by_text("Zweryfikowana", exact=True)).to_be_visible()
+        expect(stop).to_be_visible()
+        expect(dialog).to_have_count(0)
+        assert not mutations
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--origin", required=True, help="Origin serving the implemented Paperclip panel")
+    parser.add_argument("--chromium", default="/usr/bin/chromium")
+    args = parser.parse_args()
+    with sync_playwright() as playwright, playwright.chromium.launch(executable_path=args.chromium) as browser:
+        for width in (320, 360):
+            check_panel(browser, args.origin, width)
+            print(f"PASS Paperclip panel contract at {width}px, including replacement, exact Stop and revoke")
+        check_stalled_refresh(browser, args.origin)
+        print("PASS stalled refresh expires the open Stop dialog, aborts the hung read and recovers without a mutation")
+
+
+if __name__ == "__main__":
+    main()

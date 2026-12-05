@@ -79,6 +79,23 @@ test('raw POST is restricted to explicit local exceptions',async()=>{
   await excluded.api.runOperation('/api/reveal','csrf',{}, {title:'invalid'})
   assert.ok(!excluded.events.some(e=>e[0]==='fetch'))
 })
+test('Paperclip reads and Stop require an own, strictly successful object result', async () => {
+  const exact = { settlement: 'confirmed', notification_id: notificationId }
+  for (const invalid of [null, { ok: true, ...exact }, { ok: 'true', result: exact }, { ok: true, result: null },
+    { ok: true, result: [] }, Object.create({ ok: true, result: exact }), Object.assign(Object.create({ result: exact }), { ok: true })]) {
+    const { api, events } = fixture(invalid)
+    await assert.rejects(api.request('GET', '/api/paperclip/admin/state'), /Nieprawidłowa odpowiedź administratora Paperclip/)
+    assert.equal(await api.runOperation('/api/paperclip/admin/stop', 'csrf', {}, { title: 'stop' }), undefined)
+    assert.ok(!events.some(([kind]) => ['success', 'info', 'ack'].includes(kind)))
+  }
+  const { api, events } = fixture({ ok: true, result: exact })
+  assert.equal(await api.runOperation('/api/paperclip/admin/stop', 'csrf', {}, { title: 'stop' }), exact)
+  assert.ok(events.some(([kind, id]) => kind === 'ack' && id === notificationId))
+  const legacySession = { ok: true, authenticated: true, csrf: 'csrf' }
+  assert.equal(await fixture(legacySession).api.request('GET', '/api/session'), legacySession)
+  const legacyList = ['notice']
+  assert.equal(await fixture({ ok: true, result: legacyList }).api.request('GET', '/api/extensions'), legacyList)
+})
 function sources(url){
   return readdirSync(url,{withFileTypes:true}).flatMap(entry=>{
     const child=new URL(entry.name+(entry.isDirectory()?'/':''),url)
