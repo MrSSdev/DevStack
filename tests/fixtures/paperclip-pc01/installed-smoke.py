@@ -754,10 +754,14 @@ with registry_lock():
 
     def browser_consent(self, enabled):
         previous = self.project_cap()['revision']
-        receipt = SUPPORT['session_command']('set-paperclip-project-cap', self.local[A], previous,
-                                             'developer', '--services', 'browser' if enabled else '')
+        target = {'project_id': self.local[A], 'previous_revision': previous, 'profile': 'developer',
+                  'services': ['browser'] if enabled else []}
+        reply = self.panel.request('/api/paperclip/admin/access', 200, target)
+        assert reply['ok'] is True
+        receipt = reply['result']
         assert receipt['state'] == 'confirmed' and receipt['cap']['profile'] == 'developer'
         assert receipt['cap']['revision'] != previous
+        assert receipt['cap']['services'] == target['services']
         return receipt
 
     def browser_workload_denied(self, name):
@@ -814,6 +818,17 @@ with registry_lock():
             return log.stdout.splitlines() == ['Paperclip fixed homepage awaiting readiness']
 
         until(chromium_arrived, 'Chromium to open the fixed local page', 15)
+        def effective_browser():
+            state = self.panel.state()
+            row = next((value for value in state['projects'] if value['project_id'] == self.local[A]), None)
+            if row and row['browser']['effective'] == 'active':
+                assert row['browser']['consent'] == 'on'
+                assert state['integration'] == {'state': 'verified'}
+                assert any((item['run_id'], item['session_id']) == (run, sid) for item in state['active']['runs'])
+                return row
+            return None
+
+        until(effective_browser, 'the exact live managed browser observation', 4.5)
         marker = self.invocation(sid)
         assert (marker['run_id'], marker['mode']) == (run, 'browser-homepage')
         groups = [Path('/sys/fs/cgroup/system.slice') / unit for unit in (worker_unit, browser_unit)]
@@ -827,15 +842,28 @@ with registry_lock():
         verify_drain(sid, f'/system.slice/{worker_unit}')
         assert not self.paperclip.receipts(issue, run, self.agent)
         self.record(name, issue=issue, run=run, session=sid, chromium_opened=True, paperclip_cancelled=True,
-                    worker_drained=True, companion_drained=True, devstack_outcome='stopped')
+                    worker_drained=True, companion_drained=True, devstack_outcome='stopped', observed_browser=True)
 
     def browser_workload(self):
         (self.root / 'public/paperclip-browser.html').write_text(
             '<!doctype html><title>DevStack Paperclip browser fixture</title><p>Private fixture</p>'
             '<script>setTimeout(() => { document.documentElement.dataset.ready = "yes"; }, 6000);</script>\n')
+        rows = {row['project_id']: row for row in self.panel.state()['projects']}
+        initial = rows[self.local[A]]
+        assert initial['browser'] == {'consent': 'off', 'effective': 'inactive', 'set_consent': ['on']}
+        assert rows[self.local[B]]['browser']['set_consent'] == []
+        base = {'project_id': self.local[A], 'previous_revision': initial['cap']['revision'],
+                'profile': 'developer', 'services': ['browser']}
+        for args in ({'origin': None}, {'csrf': False}):
+            self.panel.request('/api/paperclip/admin/access', 403, base, **args)
+        self.panel.request('/api/paperclip/admin/access', 422, {**base, 'profile': 'read-only'})
+        self.panel.request('/api/paperclip/admin/access', 422, {**base, 'services': ['mail']})
         self.grant('developer', service='browser')
         self.browser_workload_denied('workload-browser-no-consent')
         assert self.browser_consent(True)['drain'] == 'not_required'
+        self.panel.request('/api/paperclip/admin/access', 409, {**base, 'services': []})
+        row = next(row for row in self.panel.state()['projects'] if row['project_id'] == self.local[A])
+        assert row['browser'] == {'consent': 'on', 'effective': 'inactive', 'set_consent': ['off']}
         self.grant('developer')
         self.browser_workload_denied('workload-browser-no-service')
         self.grant('read-only')
@@ -854,8 +882,12 @@ with registry_lock():
         self.hold_browser_workload('workload-browser-stop', withdraw=False)
         self.hold_browser_workload('workload-browser-withdraw', withdraw=True)
         assert self.project_cap()['profile'] == 'developer'
+        row = next(row for row in self.panel.state()['projects'] if row['project_id'] == self.local[A])
+        assert row['browser']['consent'] == 'off' and row['browser']['effective'] == 'inactive'
         self.grant('developer', service='browser')
         self.browser_workload_denied('workload-browser-withdrawn')
+        self.grant('developer')
+        self.allowed('workload-checkout-after-browser-withdrawal', 'create, edit and delete verified')
 
     def check_cap_release(self, name, cap, change=None):
         issue = self.late[name]

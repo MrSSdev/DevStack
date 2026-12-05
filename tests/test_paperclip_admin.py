@@ -154,7 +154,7 @@ class PaperclipAdminTest(unittest.TestCase):
         cap = {'profile': 'developer', 'revision': REVISION, 'binding': BINDING, 'draining': False}
         caps.records.return_value = (cap, None)
         caps.snapshot.return_value = cap
-        caps.allows.side_effect = lambda item, profile, *, revision, binding: (
+        caps.allows.side_effect = lambda item, profile, *, revision, binding, browser=False: (
             profile == item['profile'] and revision == item['revision'] and binding == item['binding'])
         self.hot.return_value = {SESSION: {**LIVE, 'paperclip_binding': BINDING}}
         self.marker.return_value = {**MARKER, 'paperclip_binding': BINDING, 'cap_revision': REVISION}
@@ -236,3 +236,19 @@ class PaperclipAdminTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'administrator required'):
             panel.access(CAP_REQUEST)
         self.controller.assert_not_called()
+
+    def test_explicit_browser_access_returns_only_matching_controller_receipt(self):
+        self.caps.return_value = Mock()
+        self.caps.return_value.read.return_value = {'profile': 'developer', 'revision': REVISION}
+        target = {**CAP_REQUEST, 'profile': 'developer', 'services': []}
+        receipt = {'state': 'confirmed', 'project_id': PROJECT,
+                   'cap': {'profile': 'developer', 'revision': NEXT_REVISION, 'services': []}, 'drain': 'confirmed'}
+        self.controller.return_value = subprocess.CompletedProcess([], 0, stdout=json.dumps(receipt))
+        self.assertEqual(panel.access(target), receipt)
+        self.assertEqual(self.controller.call_args.args[0][-2:], ['--services', ''])
+        self.controller.return_value = subprocess.CompletedProcess([], 0, stdout=json.dumps({
+            **receipt, 'cap': {**receipt['cap'], 'services': ['browser']}}))
+        self.assertEqual(panel.access(target)['state'], 'unconfirmed')
+        for body in ({**target, 'services': ['mail']}, {**target, 'profile': 'read-only'}):
+            with self.assertRaises(ValueError):
+                panel.access(body)

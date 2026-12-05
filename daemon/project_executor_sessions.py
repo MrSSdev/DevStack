@@ -2008,7 +2008,10 @@ def main(argv):
             with update_read_lock(), registry_lock():
                 require_current_installation()
                 try:
-                    return set_cap(project, revision, profile, services=services)
+                    receipt = set_cap(project, revision, profile, services=services)
+                    if services is not None:
+                        receipt['cap']['services'] = services
+                    return receipt
                 except StaleRevision as exc:
                     print('DevStack executor: ' + str(exc), file=sys.stderr)
                     raise SystemExit(PAPERCLIP_CAP_STALE_EXIT) from None

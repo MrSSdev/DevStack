@@ -44,13 +44,13 @@ def available(release):
     return True
 
 
-def companion_ready(session):
+def companion_ready(session, *, timeout=2):
     unit = f'devstack-browser-{session.session_id}.service'
     socket_path = Path('/run') / session.runtime_directory / 'browser-channel/endpoint/control.sock'
     try:
         if not stat.S_ISSOCK(socket_path.lstat().st_mode):
             return False
-        return subprocess.run(['/usr/bin/systemctl', 'is-active', '--quiet', unit], timeout=2,
+        return subprocess.run(['/usr/bin/systemctl', 'is-active', '--quiet', unit], timeout=timeout,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False

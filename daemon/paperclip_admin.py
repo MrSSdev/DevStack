@@ -4,6 +4,7 @@ from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import time
 
 import paperclip_pc01 as pc01
@@ -111,12 +112,52 @@ def cap_controller():
     return paperclip_project_cap
 
 
-def observe_projects(view, policy, caps):
+def browser_runtime_available(policy):
+    if not policy or not policy.get('browser_issue_ids'):
+        return False
+    from project_browser import available
+    from project_workspace import tools_release
+
+    try:
+        with tools_release() as (release, _):
+            return available(release)
+    except sessions.ERRORS:
+        return False
+
+
+def fixed_browser_checkout(spec, account):
+    from ai_project_tools import FIXTURE_HOMEPAGE
+    from project_access import PATH_FLAGS, descriptor_path
+    from project_isolation_preflight import directory_chain
+    from project_mounts import mount_id
+    from project_registered_executor import check_source_node, checkout_descriptor
+
+    owner = (account.pw_uid, account.pw_gid)
+    path = Path(account.pw_dir) / 'projects' / spec['slug']
+    expected = FIXTURE_HOMEPAGE.encode('utf-8')
+    try:
+        with checkout_descriptor(SimpleNamespace(path=path, developer=owner)) as checkout:
+            mount = mount_id(checkout)
+            with directory_chain(checkout, ('public',), mount) as public:
+                fd = os.open('paperclip-browser.html', PATH_FLAGS, dir_fd=public)
+                try:
+                    info = check_source_node(fd, owner, mount, directory=False, marker=False)
+                    if info.st_size != len(expected):
+                        return False
+                    with open(descriptor_path(fd), 'rb') as stream:
+                        return stream.read(len(expected) + 1) == expected
+                finally:
+                    os.close(fd)
+    except sessions.ERRORS:
+        return False
+
+
+def observe_projects(view, policy, caps, browser_available=False):
     rows, caps_by_project = [], {}
     if policy is not None:
         for project in sorted(policy['projects'].values()):
             try:
-                spec, _, _ = registered(None, project_id=project)
+                spec, _, account = registered(None, project_id=project)
                 if not spec['isolated']:
                     continue
             except sessions.ERRORS:
@@ -135,13 +176,26 @@ def observe_projects(view, policy, caps):
                 continue
             caps_by_project[project] = cap
             row['cap'] = {key: cap[key] for key in ('profile', 'revision')}
+            allowed = cap.get('services') == ['browser']
+            row['browser'] = {'consent': 'on' if allowed else 'off', 'effective': 'unknown', 'set_consent': []}
+            supported = (browser_available and cap['profile'] == 'developer'
+                         and fixed_browser_checkout(spec, account))
             if intent is None:
                 row['set_cap_profiles'] = list(CAP_PROFILES)
+                if supported and not allowed:
+                    row['browser']['set_consent'] = ['on']
+                elif allowed:
+                    row['browser']['set_consent'] = ['off']
             else:
                 row['access'] = {'state': 'recovery_required'}
                 after = intent['after']
                 if not caps.needs_service_selection(intent, binding):
                     row['set_cap_profiles'] = [after['profile'] if after['binding'] == binding else 'none']
+                elif after['binding'] == binding and after['profile'] == 'developer':
+                    if not after['services']:
+                        row['browser']['set_consent'] = ['off']
+                    elif supported:
+                        row['browser']['set_consent'] = ['on']
     view['projects'] = rows
     view['capabilities']['project_profile_write'] = any(row['set_cap_profiles'] for row in rows)
     view['capabilities']['revoke_and_drain'] = any('none' in row['set_cap_profiles'] for row in rows)
@@ -171,13 +225,29 @@ def verified_profiles(active, records, markers, caps_by_project, caps, deadline)
         project, sid, profile = run['project_id'], run['session_id'], run['profile']
         marker, cap = markers[sid], caps_by_project.get(project)
         binding, revision = marker.get('paperclip_binding'), marker.get('cap_revision')
-        if (cap is not None and binding is not None and revision is not None
+        browser = marker['mode'] == pc01.BROWSER_MODE
+        worker = sessions.DurableSession(sessions.SESSION_STATE, sid, records[sid])
+        cap_matches = (cap is not None and binding is not None and revision is not None
                 and records[sid].get('paperclip_binding') == binding
-                and caps.allows(cap, profile, revision=revision, binding=binding)
-                and recheck_bound_worker(sessions.DurableSession(sessions.SESSION_STATE, sid, records[sid]),
-                                         marker, deadline)):
+                and caps.allows(cap, profile, revision=revision, binding=binding, browser=browser))
+        if (cap_matches and (not browser or browser_companion(worker, deadline))
+                and recheck_bound_worker(worker, marker, deadline)):
             verified[sid] = profile
     return verified
+
+
+def browser_companion(worker, deadline):
+    from project_browser import companion_ready
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 or (worker.entry['binding'] or {}).get('services') != ['browser']:
+        return False
+    group = sessions.CGROUP / 'system.slice' / (sessions.BROWSER_PREFIX + worker.session_id + '.service')
+    try:
+        return (companion_ready(worker, timeout=min(remaining, 0.8))
+                and 'populated 1' in (group / 'cgroup.events').read_text().splitlines())
+    except sessions.ERRORS:
+        return False
 
 
 def snapshot(data):
@@ -195,10 +265,13 @@ def snapshot(data):
     }
     try:
         caps = cap_controller()
+        policy = pilot_policy()
+        browser_available = browser_runtime_available(policy)
         with sessions.registry_lock(blocking=False):
-            policy = pilot_policy()
+            if policy != pilot_policy():
+                return view
             records, markers = pilot_records()
-            observe_projects(view, policy, caps)
+            observe_projects(view, policy, caps, browser_available)
 
         # Do not hold the admission lock while querying systemd. Recheck the
         # exact snapshot before reporting observations made outside that lock.
@@ -230,18 +303,24 @@ def snapshot(data):
 
         with sessions.registry_lock(blocking=False):
             current_policy = pilot_policy()
-            current_caps = observe_projects(view, current_policy, caps)
+            current_caps = observe_projects(view, current_policy, caps, browser_available and policy == current_policy)
             if (policy != current_policy or (records, markers) != pilot_records()
                     or any(time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= marker['deadline']
                            for marker in markers.values())):
                 return view
             verified = verified_profiles(active, records, markers, current_caps, caps,
                                          min(deadline, time.monotonic() + 2.5))
+            if current_policy != pilot_policy():
+                return view
             for row in view['projects']:
-                profiles = {run['profile'] for run in active if run['project_id'] == row['project_id']}
-                if len(profiles) == 1 and all(run['session_id'] in verified for run in active
-                                              if run['project_id'] == row['project_id']):
+                runs = [run for run in active if run['project_id'] == row['project_id']]
+                profiles = {run['profile'] for run in runs}
+                exact = all(run['session_id'] in verified for run in runs)
+                if len(profiles) == 1 and exact:
                     row['access'] = {'state': 'confirmed', 'profile': profiles.pop()}
+                if 'browser' in row and exact and not current_caps[row['project_id']]['draining']:
+                    row['browser']['effective'] = ('active' if any(
+                        markers[run['session_id']]['mode'] == pc01.BROWSER_MODE for run in runs) else 'inactive')
             if active and len(verified) == len(active):
                 view['integration'] = {'state': 'verified'}
                 view['executors']['model_free'] = 'verified'
@@ -257,17 +336,38 @@ def snapshot(data):
 
 def access(data):
     require_admin_mode()
-    if set(data) != CAP_FIELDS or data['profile'] not in CAP_PROFILES:
+    services = data.get('services')
+    explicit = 'services' in data
+    if (set(data) != CAP_FIELDS | ({'services'} if explicit else set()) or data['profile'] not in CAP_PROFILES
+            or explicit and (data['profile'] != 'developer' or services not in ([], ['browser']))):
         raise ValueError('Paperclip access requires a project, profile and previous revision')
     project = sessions.identifier(data['project_id'])
     revision = sessions.identifier(data['previous_revision'])
     profile = data['profile']
     unconfirmed = {'state': 'unconfirmed', 'project_id': project}
-    if cap_controller() is None:
+    caps = cap_controller()
+    if caps is None:
         return unconfirmed
     try:
-        response = sessions.run(['/usr/bin/python3', '-I', '-S', str(sessions.INSTALLED),
-                                 'set-paperclip-project-cap', project, revision, profile], timeout=24)
+        if explicit:
+            policy = pilot_policy() if services else None
+            if services and not browser_runtime_available(policy):
+                return unconfirmed
+            with stop_scope_lock():
+                current = caps.read(project)
+                if current['revision'] == revision and current['profile'] != 'developer':
+                    return unconfirmed
+                if services:
+                    if policy != pilot_policy() or project not in policy['projects'].values():
+                        return unconfirmed
+                    spec, _, account = registered(None, project_id=project)
+                    if not spec['isolated'] or spec['slug'] not in pc01.CHECKOUTS or not fixed_browser_checkout(spec, account):
+                        return unconfirmed
+        argv = ['/usr/bin/python3', '-I', '-S', str(sessions.INSTALLED),
+                'set-paperclip-project-cap', project, revision, profile]
+        if explicit:
+            argv.extend(('--services', 'browser' if services else ''))
+        response = sessions.run(argv, timeout=21 if explicit else 24)
         if response.returncode == sessions.PAPERCLIP_CAP_STALE_EXIT:
             return {'state': 'stale', 'project_id': project}
         if response.returncode or len(response.stdout) > 1024:
@@ -277,7 +377,9 @@ def access(data):
                 or result['project_id'] != project or result['drain'] not in ('confirmed', 'not_required')):
             return unconfirmed
         cap = result['cap']
-        if not isinstance(cap, dict) or set(cap) != {'profile', 'revision'} or cap['profile'] != profile:
+        fields = {'profile', 'revision'} | ({'services'} if explicit else set())
+        if (not isinstance(cap, dict) or set(cap) != fields or cap['profile'] != profile
+                or explicit and cap['services'] != services):
             return unconfirmed
         sessions.identifier(cap['revision'])
         return result

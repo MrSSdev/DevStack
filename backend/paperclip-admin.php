@@ -61,13 +61,17 @@ function devstack_paperclip_access(array $body, ?string $origin, callable $respo
     $project = $body['project_id'] ?? null;
     $profile = $body['profile'] ?? null;
     $revision = $body['previous_revision'] ?? null;
-    if (count($body) !== 3 || !is_string($project) || !is_string($revision) ||
+    $explicit = array_key_exists('services', $body);
+    $services = $body['services'] ?? null;
+    if (count($body) !== ($explicit ? 4 : 3) || !is_string($project) || !is_string($revision) ||
         !preg_match('/\A[0-9a-f]{32}\z/', $project) || !preg_match('/\A[0-9a-f]{32}\z/', $revision) ||
-        !in_array($profile, ['none', 'read-only', 'developer'], true)) {
+        !in_array($profile, ['none', 'read-only', 'developer'], true) ||
+        ($explicit && ($profile !== 'developer' || ($services !== [] && $services !== ['browser'])))) {
         $respond(422, ['ok' => false, 'error' => 'Wymagany projekt, profil i poprzednia rewizja limitu.']);
     }
     session_write_close();
     $target = ['project_id' => $project, 'profile' => $profile, 'previous_revision' => $revision];
+    if ($explicit) $target['services'] = $services;
     try {
         $result = devstack_rpc('paperclip_admin_access', $target);
     } catch (Throwable) {
@@ -79,10 +83,13 @@ function devstack_paperclip_access(array $body, ?string $origin, callable $respo
         $drain = $result['drain'] ?? null;
         if (($result['state'] ?? null) === 'confirmed' && ($cap['profile'] ?? null) === $profile &&
             is_string($next) && preg_match('/\A[0-9a-f]{32}\z/', $next) &&
+            (!$explicit || ($cap['services'] ?? null) === $services) &&
             in_array($drain, ['confirmed', 'not_required'], true)) {
+            $confirmedCap = ['profile' => $profile, 'revision' => $next];
+            if ($explicit) $confirmedCap['services'] = $services;
             $respond(200, ['ok' => true, 'result' => [
                 'state' => 'confirmed', 'project_id' => $project,
-                'cap' => ['profile' => $profile, 'revision' => $next], 'drain' => $drain,
+                'cap' => $confirmedCap, 'drain' => $drain,
             ]]);
         }
         if (($result['state'] ?? null) === 'stale') {
