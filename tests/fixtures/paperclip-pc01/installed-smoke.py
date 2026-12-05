@@ -41,6 +41,7 @@ LATE = b'devstack-pc01:late-write\n'
 CONTROL_FILES = ['pc01-late-ready.txt', 'pc01-late-release.txt', 'pc01-late-write.txt']
 WITHDRAWAL_CASES = ('revoke', 'downgrade')
 RUN_UUID = re.compile(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}')
+GATED_CASES = {'project-cap-release-control', 'project-cap-before-release', 'project-cap-downgrade-before-release'}
 BOARD_LABEL = re.compile(r'[a-z][a-z0-9_.-]{0,95}')
 BOARD_TIME = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z')
 
@@ -382,14 +383,20 @@ class NoRedirects(HTTPRedirectHandler):
         return None
 
 
-class ReleaseGate:
-    """Hold one fixture issue's authority check after its worker connects."""
-
-    def __init__(self):
-        self.session = None
+class ReleaseCheck:
+    def __init__(self, issue, session):
+        self.issue_path = f'/api/issues/{issue}?view=core'
+        self.session = session
         self.arrived = Event()
         self.released = Event()
         self.timed_out = Event()
+
+
+class ReleaseGate:
+    """Hold the selected fixture issue's authority check after its worker connects."""
+
+    def __init__(self):
+        self.check = None
         gate = self
 
         class GateRequest(BaseHTTPRequestHandler):
@@ -400,12 +407,13 @@ class ReleaseGate:
                 if self.headers.get('Authorization') or self.headers.get('X-Paperclip-Run-Id'):
                     self.send_error(403)
                     return
-                if gate.session:
-                    marker = Path(CONTROLLER_STATE) / ('session-' + gate.session) / 'paperclip-pc01.json'
+                check = gate.check
+                if check is not None and self.headers.get('X-PC01-Fixture-URI') == check.issue_path:
+                    marker = Path(CONTROLLER_STATE) / ('session-' + check.session) / 'paperclip-pc01.json'
                     if admin('test', '-f', marker, check=False).returncode == 0:
-                        gate.arrived.set()
-                        if not gate.released.wait(3.5):
-                            gate.timed_out.set()
+                        check.arrived.set()
+                        if not check.released.wait(3.5):
+                            check.timed_out.set()
                             self.send_error(503)
                             return
                 self.send_response(204)
@@ -420,38 +428,44 @@ class ReleaseGate:
         return self
 
     def __exit__(self, *_):
-        self.released.set()
+        if self.check is not None:
+            self.check.released.set()
         self.server.shutdown()
         self.server.server_close()
         self.thread.join()
 
 
-def proxy(api_port, tls_port, gate, gated_issue):
+def proxy(api_port, tls_port, gate, gated_issues):
     # The installed controller invokes Nginx from its private /tmp namespace.
     admin('install', '-m', '0700', '-d', TLS_DIR)
     cert, key = TLS_DIR / 'proxy.pem', TLS_DIR / 'proxy-key.pem'
     admin('openssl', 'req', '-new', '-x509', '-newkey', 'rsa:2048', '-noenc', '-days', '1',
           '-subj', '/CN=DevStack-PC01-CI', '-out', cert, '-keyout', key)
     admin('chmod', '0600', key)
-    write_config(PROXY, f"""
-server {{
-    listen 127.0.0.1:{tls_port} ssl;
-    ssl_certificate {cert};
-    ssl_certificate_key {key};
-    access_log off;
-    location = /api/issues/{gated_issue} {{
+    assert all(RUN_UUID.fullmatch(issue) for issue in gated_issues)
+    gated_locations = ''.join(f"""
+    location = /api/issues/{issue} {{
         auth_request /pc01-fixture-gate;
         proxy_pass http://127.0.0.1:{api_port};
         proxy_set_header Host 127.0.0.1:{api_port};
         proxy_set_header Authorization $http_authorization;
         proxy_set_header X-Paperclip-Run-Id $http_x_paperclip_run_id;
     }}
+""" for issue in gated_issues)
+    write_config(PROXY, f"""
+server {{
+    listen 127.0.0.1:{tls_port} ssl;
+    ssl_certificate {cert};
+    ssl_certificate_key {key};
+    access_log off;
+{gated_locations}
     location = /pc01-fixture-gate {{
         internal;
         proxy_pass http://127.0.0.1:{gate.port};
         proxy_pass_request_body off;
         proxy_pass_request_headers off;
         proxy_set_header Content-Length "";
+        proxy_set_header X-PC01-Fixture-URI $request_uri;
     }}
     location /api/ {{
         proxy_pass http://127.0.0.1:{api_port};
@@ -635,13 +649,15 @@ with registry_lock():
         assert controller_checkpoint() == checkpoint
         assert not worker_starts_since(cursor)
 
-    def change_cap_before_release(self, revision):
-        name = 'project-cap-before-release'
+    def check_cap_release(self, name, cap, change=None):
         issue = self.late[name]
-        self.gate.session = sid = self.session
-        run = self.wake(issue)
+        sid = self.session
+        self.gate.check = check = ReleaseCheck(issue, sid)
+        cursor = worker_journal_cursor()
+        revision = cap['revision']
         try:
-            assert self.gate.arrived.wait(12), 'worker never reached the held release check'
+            run = self.wake(issue)
+            assert check.arrived.wait(12), 'worker never reached the held release check'
             marker = self.invocation(sid)
             assert (marker['run_id'], marker['cap_revision']) == (run, revision)
             cgroup = admin('systemctl', 'show', '--property=ControlGroup', '--value', SUPPORT['executor_unit'](sid)).stdout.strip()
@@ -649,17 +665,36 @@ with registry_lock():
             output = Path(CONTROLLER_STATE) / ('session-' + sid) / 'output'
             admin('test', '-f', output)
             admin('test', '!', '-s', output)
-            increased = self.set_project_cap(revision, 'developer')
-            assert increased['drain'] == 'not_required'
-            admin('test', '!', '-s', output)
+            if change is None:
+                assert self.project_cap()['revision'] == revision
+            else:
+                changed = self.set_project_cap(revision, change)
+                assert changed['drain'] == ('confirmed' if change == 'read-only' else 'not_required')
+                admin('test', '!', '-s', output)
         finally:
-            self.gate.released.set()
-        assert not self.gate.timed_out.is_set(), 'authority gate elapsed before the cap changed'
-        assert self.paperclip.settled(issue, run)['status'] == 'failed'
-        self.settlement(sid, run, 'authorized', 'stopped')
+            check.released.set()
+        assert not check.timed_out.is_set(), 'authority gate elapsed before the fixture released it'
+        if change is None:
+            operation = 'write denied (EROFS)'
+            comment = self.result(name, issue, run, 'passed', operation=operation, session=sid)
+            self.settlement(sid, run, 'authorized', 'passed')
+            facts = {'revision_unchanged': True, 'first_release': 'passed', 'comment': comment, 'operation': operation}
+        else:
+            assert self.paperclip.settled(issue, run)['status'] == 'failed'
+            self.settlement(sid, run, 'authorized', 'stopped')
+            message = f'DevStack PC-01 release refused: cap-revision-changed run {run} session {sid}'
+
+            def exact_refusal():
+                events = admin('journalctl', '--quiet', '--no-pager', '--after-cursor=' + cursor,
+                               '-u', 'devstack-paperclip@*.service', '-o', 'cat', 'MESSAGE=' + message)
+                return events.stdout.splitlines().count(message) == 1
+
+            until(exact_refusal, 'the exact cap-revision refusal in the service journal', 6)
+            facts = {'first_release_fenced': True, 'refusal_reason': 'cap-revision-changed',
+                     'from_profile': cap['profile'], 'to_profile': change}
         verify_drain(sid, cgroup)
-        self.record(name, issue=issue, run=run, session=sid, first_release_fenced=True, verified_drain=True)
-        return increased['cap']
+        self.record(name, issue=issue, run=run, session=sid, verified_drain=True, **facts)
+        return cap if change is None else changed['cap']
 
     def status(self):
         return SUPPORT['session_command']('status', self.session, success=None)
@@ -1079,7 +1114,10 @@ with registry_lock():
         self.cap_denied('project-cap-positive-no-grant')
         self.grant('read-only')
         self.allowed('read-only', 'write denied (EROFS)')
-        cap = self.change_cap_before_release(cap['revision'])
+        self.check_cap_release('project-cap-release-control', cap)
+        cap = self.check_cap_release('project-cap-before-release', cap, 'developer')
+        cap = self.check_cap_release('project-cap-downgrade-before-release', cap, 'read-only')
+        cap = self.set_project_cap(cap['revision'], 'developer')['cap']
         self.grant('developer')
         self.allowed('read-write', 'create, edit and delete verified')
         self.denied('sibling-no-grant', project=B)
@@ -1143,13 +1181,13 @@ def main(work, node):
                                       status='todo' if name in WITHDRAWAL_CASES else 'backlog')
                 for name in ('positive-late-write', 'stop', 'stop-successor', 'cancel', 'unreleased-deadline', 'paperclip-writer-first',
                              'paperclip-before-disposable', 'revoke', 'downgrade', 'project-cap-downgrade',
-                             'project-cap-before-release')}
+                             *sorted(GATED_CASES))}
         Paperclip(origin, authenticated=False).request('issues/' + late['stop'] + '/comments', status=404)
         tls_port = claim_port()
         managed_proxy = True
         with ReleaseGate() as gate:
-            cert_pin = proxy(api_port, tls_port, gate, late['project-cap-before-release'])
-            late_write = [issue for name, issue in late.items() if name != 'project-cap-before-release']
+            cert_pin = proxy(api_port, tls_port, gate, [late[name] for name in sorted(GATED_CASES)])
+            late_write = [issue for name, issue in late.items() if name not in GATED_CASES]
             install_policy(tls_port, cert_pin, company, agent, {projects[slug]: key for slug, key in local.items()}, late_write)
             admin('systemctl', 'start', SOCKET)
             Cases(paperclip, company, agent, projects, local, late, gate).run()

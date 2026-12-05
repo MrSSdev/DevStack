@@ -605,8 +605,9 @@ def release_probe(conn, api, binding, worker, result, marker):
     project = api.policy['projects'][binding[1]]
     with admission_locks(conn, api, binding):
         approval = caps.project_binding(project, api.policy)
+        cap = caps.read(project)
         if (api.policy != load_policy() or marker.get('paperclip_binding') != approval
-                or not caps.allows(caps.read(project), result['profile'], revision=marker['cap_revision'], binding=approval)):
+                or not caps.allows(cap, result['profile'], binding=approval)):
             raise Refused('Paperclip project cap or mapping changed before release')
         current = sessions.lookup(sessions.Journal(), result['session_id'])
         expected = {'schema': 1, 'session_id': result['session_id'], 'project_id': project, 'agent_id': AGENT,
@@ -620,6 +621,11 @@ def release_probe(conn, api, binding, worker, result, marker):
         remaining = seconds_left(marker['deadline'])
         if remaining == 0:
             raise Refused('Paperclip worker deadline elapsed')
+        if cap['revision'] != marker['cap_revision']:
+            sid = sessions.identifier(result['session_id'])
+            print(f'DevStack PC-01 release refused: cap-revision-changed run {uuid(api.run)} session {sid}',
+                  file=sys.stderr, flush=True)
+            raise Refused('Paperclip project cap revision changed before release')
         worker.settimeout(min(remaining, 1))
         worker.sendall(b'+')
 

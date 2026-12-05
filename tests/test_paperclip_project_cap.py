@@ -1,5 +1,6 @@
 import json
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stderr
+from io import StringIO
 import os
 from pathlib import Path
 import socket
@@ -227,7 +228,7 @@ class ProjectCap(unittest.TestCase):
         current = SimpleNamespace(request=lambda: REQUEST, entry={
             'state': 'starting', 'invocation': 'f' * 32, 'paperclip_binding': BINDING})
         marker = {'mode': 'probe', 'run_id': RUN, 'deadline': 1, 'cap_revision': revision, 'paperclip_binding': BINDING}
-        api = SimpleNamespace(policy=POLICY)
+        api = SimpleNamespace(policy=POLICY, run=RUN)
         broker, worker = socket.socketpair()
         wrapper = Mock()
         with broker, worker, patch.object(pilot, 'admission_locks', side_effect=lambda *_: nullcontext()), \
@@ -235,8 +236,11 @@ class ProjectCap(unittest.TestCase):
                 patch.object(sessions, 'Journal'), patch.object(sessions, 'lookup', return_value=current), \
                 patch.object(sessions, 'paperclip_run', return_value=marker), \
                 patch.object(sessions, 'permitted', return_value=True):
-            with self.assertRaisesRegex(pilot.Refused, 'cap or mapping changed'):
+            diagnostic = StringIO()
+            with redirect_stderr(diagnostic), self.assertRaisesRegex(pilot.Refused, 'cap revision changed'):
                 pilot.release_probe(wrapper, api, (ISSUE, REMOTE), broker, REQUEST, marker)
+            self.assertEqual(diagnostic.getvalue(),
+                             f'DevStack PC-01 release refused: cap-revision-changed run {RUN} session {SESSION}\n')
             worker.setblocking(False)
             with self.assertRaises(BlockingIOError):
                 worker.recv(1)
