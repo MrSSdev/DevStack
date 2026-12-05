@@ -1,8 +1,8 @@
-name: Installed Paperclip Qwen acceptance
+name: Installed Qwen scratch investigation
 
 on:
   push:
-    branches: [codex/106-qwen-installed-ci]
+    branches: [codex/106-qwen-scratch-investigation]
 
 permissions:
   contents: read

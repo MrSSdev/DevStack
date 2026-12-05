@@ -16,6 +16,7 @@ import time
 from typing import Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from paperclip_qwen_scratch_probe import report_worker_mounts
 from server import MODEL, QWEN_EDIT, QWEN_PATH, serve_fixture
 
 PAPERCLIP_PIN = '1ffe1fecb0d2dab06987d89069fe502842f75d9b'
@@ -307,6 +308,7 @@ class QwenCases:
             assert tracee is not None
             proc = Path('/proc') / tracee
             start_time = (proc / 'stat').read_text().rpartition(') ')[2].split()[19]
+            report_worker_mounts(run_command('sudo', 'cat', str(proc / 'mountinfo')).stdout)
             with (Path(os.environ['PC01_EVIDENCE_DIR']) / 'released-write-trace.txt').open('x') as log:
                 # Delay the exact worker's commit long enough to see the
                 # staging file, while staying within the controller drain budget.
