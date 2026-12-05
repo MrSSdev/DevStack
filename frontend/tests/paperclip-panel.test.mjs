@@ -34,21 +34,35 @@ test('requires the new exact cap and verified drain before confirming withdrawal
 })
 
 test('uses only a valid exact browser action for the saved Developer cap or recovery', () => {
+  const control = candidate => browserConsentControl(candidate, { state: 'unknown' })
   const developer = { ...project, cap: { profile: 'developer', revision: 'b'.repeat(32) },
     browser: { consent: 'off', effective: 'unknown', set_consent: ['on'] } }
   assert.equal(isPaperclipSnapshot({ ...snapshot, projects: [developer] }), true)
-  assert.deepEqual(browserConsentControl(developer), { action: 'on', consent: 'off', effective: 'unknown' })
-  assert.equal(browserConsentControl({ ...developer, cap: { ...developer.cap, profile: 'read-only' } }), undefined)
-  assert.equal(browserConsentControl({ ...developer, cap: { ...developer.cap, revision: 'old' } }), undefined)
-  assert.equal(browserConsentControl({ ...developer, browser: { ...developer.browser, consent: 'unknown' } }), undefined)
+  assert.deepEqual(control(developer), { action: 'on', consent: 'off', effective: 'unknown' })
+  assert.equal(control({ ...developer, cap: { ...developer.cap, profile: 'read-only' } }), undefined)
+  assert.equal(control({ ...developer, cap: { ...developer.cap, revision: 'old' } }), undefined)
+  assert.equal(control({ ...developer, browser: { ...developer.browser, consent: 'unknown' } }), undefined)
   const sameConsent = { ...developer, browser: { ...developer.browser, set_consent: ['off'] } }
-  assert.equal(browserConsentControl(sameConsent), undefined)
-  assert.equal(browserConsentControl({ ...sameConsent, access: { state: 'recovery_required' } })?.action, 'off')
+  assert.equal(control(sameConsent), undefined)
+  assert.equal(control({ ...sameConsent, access: { state: 'recovery_required' } })?.action, 'off')
   for (const actions of [['on', 'off'], ['dependencies']]) {
     const invalid = { ...developer, browser: { ...developer.browser, set_consent: actions } }
     assert.equal(isPaperclipSnapshot({ ...snapshot, projects: [invalid] }), true)
-    assert.equal(browserConsentControl(invalid), undefined)
+    assert.equal(control(invalid), undefined)
   }
+})
+
+test('filters contradictory browser observations and keeps a genuine withdrawal action', () => {
+  const developer = { ...project, cap: { profile: 'developer', revision: 'b'.repeat(32) },
+    browser: { consent: 'off', effective: 'active', set_consent: ['on'] } }
+  const blocked = { state: 'blocked', reason: 'disabled' }
+  assert.equal(browserConsentControl(developer, { state: 'unknown' }), undefined)
+  const activation = { ...developer, browser: { ...developer.browser, effective: 'inactive' } }
+  assert.equal(browserConsentControl(activation, blocked), undefined)
+  assert.equal(browserConsentControl(activation, { state: 'unknown', reason: 'disabled' }), undefined)
+  const withdrawal = { ...developer, browser: { consent: 'on', effective: 'unknown', set_consent: ['off'] } }
+  assert.deepEqual(browserConsentControl(withdrawal, blocked), { action: 'off', consent: 'on', effective: 'unknown' })
+  assert.equal(browserConsentControl({ ...withdrawal, browser: { ...withdrawal.browser, effective: 'active' } }, blocked), undefined)
 })
 
 test('confirms the explicit browser selection and requires drain for withdrawal and retry', () => {

@@ -84,11 +84,12 @@ export function LocalAiView({ csrf }: { csrf: string }) {
     ? { state: 'unknown' } : observation
 
   function changeCap(change: ProjectCapChange) {
-    const project = freshSnapshot()?.projects.find(item => item.project_id === change.project_id)
+    const snapshot = freshSnapshot()
+    const project = snapshot?.projects.find(item => item.project_id === change.project_id)
     const cap = project?.cap
-    if (!cap || cap.revision !== change.previous_revision) return
+    if (!snapshot || !cap || cap.revision !== change.previous_revision) return
     const requested = change.services ? (change.services.length ? 'on' : 'off') : undefined
-    const browser = requested ? browserConsentControl(project) : undefined
+    const browser = requested ? browserConsentControl(project, snapshot.integration) : undefined
     if (requested ? !browser || browser.action !== requested : !project.set_cap_profiles.includes(change.profile)) return
     const failure = requested === 'off' ? 'Nie potwierdzono cofnięcia zgody i zakończenia pracy przeglądarki.' :
       requested === 'on' ? 'Nie potwierdzono zgody na przeglądarkę. Sprawdź stan projektu po odświeżeniu.' :
@@ -144,7 +145,6 @@ export function LocalAiView({ csrf }: { csrf: string }) {
       </CardContent>
     </Card>
   </section>}
-  projectAccess={<PaperclipAccess projects={state.state === 'ready' ? { state: 'ready', value: state.value.projects } : state}
-    pending={pending} onRequest={changeCap} />}
+  projectAccess={<PaperclipAccess state={state} pending={pending} onRequest={changeCap} />}
   agentSessions={{ sessions, onRequestStop: session => { if (session.run) stopRun(session.run) } }} />
 }
