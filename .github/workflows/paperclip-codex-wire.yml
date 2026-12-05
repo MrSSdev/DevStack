@@ -1,0 +1,69 @@
+name: Paperclip Codex assigned-tool wire
+
+on:
+  pull_request:
+    branches: [main-dot]
+    paths:
+      - '.github/workflows/paperclip-codex-wire.yml'
+      - 'tests/paperclip-codex-wire/**'
+
+permissions:
+  contents: read
+
+jobs:
+  wire:
+    if: github.repository == 'MrSSdev/DevStack'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: paperclipai/paperclip
+          ref: 1ffe1fecb0d2dab06987d89069fe502842f75d9b
+          path: .pc100-paperclip
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.22.3'
+      - name: Install pinned dependencies and build Runner
+        working-directory: .pc100-paperclip
+        env:
+          CARGO_PROFILE_DEV_DEBUG: '0'
+        run: |
+          mkdir -p "$RUNNER_TEMP/pc100-evidence"
+          exec > >(tee "$RUNNER_TEMP/pc100-evidence/build.log") 2>&1
+          git rev-parse HEAD
+          node --version
+          corepack pnpm --version
+          test "$(corepack pnpm --version)" = 9.15.4
+          corepack pnpm --filter paperclip --filter @paperclipai/paperclip-runner... --filter @paperclipai/server... install --ignore-scripts --frozen-lockfile
+          node scripts/ensure-plugin-build-deps.mjs
+          rustup toolchain install 1.97.0 --profile minimal
+          rustc +1.97.0 --version
+          cargo +1.97.0 build --locked --manifest-path packages/paperclip-runner/runner/Cargo.toml -p paperclip-runner-core --bin paperclip-runnerd
+      - name: Run the fixture with loopback only
+        run: |
+          printf 'DevStack topic %s\n' "$(git rev-parse HEAD)" | tee "$RUNNER_TEMP/pc100-evidence/wire.log"
+          sudo -- unshare --net -- bash -euc '
+            ip link set dev lo up
+            exec setpriv --reuid="$1" --regid="$2" --init-groups --no-new-privs \
+              env -i PATH="$3" LANG=C.UTF-8 PC100_REQUIRE_LOOPBACK_NAMESPACE=1 \
+              bash "$4" "$5"
+          ' bash "$(id -u)" "$(id -g)" "$PATH" \
+            "$GITHUB_WORKSPACE/tests/paperclip-codex-wire/run.sh" "$GITHUB_WORKSPACE/.pc100-paperclip" \
+            2>&1 | tee -a "$RUNNER_TEMP/pc100-evidence/wire.log"
+      - name: Retain fixture logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pc100-codex-wire-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/pc100-evidence/
+          retention-days: 7
+          if-no-files-found: warn
