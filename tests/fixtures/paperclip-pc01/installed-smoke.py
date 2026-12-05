@@ -37,6 +37,7 @@ READY = b'devstack-pc01:ready\n'
 RELEASE = b'devstack-pc01:release\n'
 LATE = b'devstack-pc01:late-write\n'
 CONTROL_FILES = ['pc01-late-ready.txt', 'pc01-late-release.txt', 'pc01-late-write.txt']
+WITHDRAWAL_CASES = ('revoke', 'downgrade')
 RUN_UUID = re.compile(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}')
 BOARD_LABEL = re.compile(r'[a-z][a-z0-9_.-]{0,95}')
 BOARD_TIME = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z')
@@ -242,9 +243,9 @@ class Paperclip:
             'runtimeConfig': {'heartbeat': {'enabled': False}},
         }, status=201)['id']
 
-    def issue(self, company, project, agent, name):
+    def issue(self, company, project, agent, name, *, status='backlog'):
         return self.request(f'companies/{company}/issues', {
-            'projectId': project, 'assigneeAgentId': agent, 'title': name, 'status': 'backlog',
+            'projectId': project, 'assigneeAgentId': agent, 'title': name, 'status': status,
         }, status=201)['id']
 
     def wake(self, agent, issue):
@@ -256,16 +257,23 @@ class Paperclip:
             'Paperclip skipped wakeup' if reply.get('status') == 'skipped' else 'Paperclip returned no run UUID')
         return run
 
-    def start_backlog(self, agent, issue):
+    def start_unassigned_task(self, agent, issue):
         path = 'issues/' + issue
         task = self.request(path)
-        assert (task['id'], task['status'], task['assigneeAgentId']) == (issue, 'backlog', agent)
-        assert type(task['statusVersion']) is int
+        assert (task['id'], task['status'], task['assigneeAgentId']) == (issue, 'todo', None)
         assert self.request(path + '/runs') == [], 'withdrawal task ran before its board start'
-        promoted = self.request(path, {'status': 'todo', 'expectedStatusVersion': task['statusVersion']}, method='PATCH')
-        assert (promoted['id'], promoted['status'], promoted['assigneeAgentId']) == (issue, 'todo', agent)
+        assigned = self.request(path, {'assigneeAgentId': agent}, method='PATCH')
+        assert (assigned['id'], assigned['status'], assigned['assigneeAgentId']) == (issue, 'todo', agent)
         run, _ = self.wait_task_attempt(agent, issue)
         return run
+
+    def close_test_issue(self, issue, expected_runs):
+        path = 'issues/' + issue
+        runs = self.request(path + '/runs')
+        assert {row['runId'] for row in runs} == set(expected_runs), 'test issue has an unexpected run before closure'
+        closed = self.request(path, {'status': 'cancelled', 'assigneeAgentId': None}, method='PATCH')
+        assert (closed['id'], closed['status'], closed['assigneeAgentId']) == (issue, 'cancelled', None)
+        assert {row['runId'] for row in self.request(path + '/runs')} == set(expected_runs), 'test issue ran during closure'
 
     def retry_task(self, agent, issue, previous_run):
         path = 'issues/' + issue
@@ -303,11 +311,10 @@ class Paperclip:
             assert (detail['wakeupRequestId'], detail['issueId'], detail['agentId']) == (row['wakeupRequestId'], issue, agent)
             if retry_id is None:
                 assert (detail['invocationSource'], context['source'], context['wakeReason']) == (
-                    'automation', 'issue.status_change', 'issue_status_changed'), 'initial run did not come from board task start'
+                    'assignment', 'issue.update', 'issue_assigned'), board_run(detail)
             else:
                 assert (detail['invocationSource'], context['wakeReason'], context['previousRunId'],
-                        context['taskRetryRequestId']) == ('on_demand', 'task_retry', previous_run, retry_id), (
-                    'successor did not come from the exact board Task Retry')
+                        context['taskRetryRequestId']) == ('on_demand', 'task_retry', previous_run, retry_id), board_run(detail)
             return row['runId'], row['wakeupRequestId']
 
         return until(successor, 'Paperclip to start the exact board-requested run', 35)
@@ -509,7 +516,9 @@ class Cases:
         self.root = PROJECTS / A
         self.receipts = Path(os.environ['PC01_EVIDENCE_DIR']) / 'cases.jsonl'
 
-    def record(self, case, **facts):
+    def record(self, case, *, keep_issue=False, **facts):
+        if 'issue' in facts and not keep_issue:
+            self.paperclip.close_test_issue(facts['issue'], (facts['run'],))
         proof = {'case': case, 'outcome': 'passed', **facts}
         row = json.dumps(proof, sort_keys=True)
         print(row, flush=True)
@@ -614,7 +623,8 @@ class Cases:
             assert not worker_starts_since(cursor), 'a DevStack executor started during the denied attempt'
             assert self.invocation(self.session) is None, 'denial left a worker invocation'
             facts.update(claim_only=True, durable_journal_unchanged=True, worker_unit_starts=0)
-        self.record(name, issue=issue, run=run, comment=comment, **facts)
+        self.record(name, issue=issue, run=run, comment=comment, keep_issue=previous_run is not None, **facts)
+        return run
 
     def allowed(self, name, operation):
         issue = self.issue(name)
@@ -641,7 +651,7 @@ class Cases:
         issue = self.late[name]
         for file in CONTROL_FILES:
             (self.root / file).unlink(missing_ok=True)
-        run = self.paperclip.start_backlog(self.agent, issue) if name in ('revoke', 'downgrade') else self.wake(issue)
+        run = self.paperclip.start_unassigned_task(self.agent, issue) if name in WITHDRAWAL_CASES else self.wake(issue)
         observed_runs = set()
         ready_file_seen = False
 
@@ -899,10 +909,11 @@ class Cases:
         assert SUPPORT['session_command']('status', old)['state'] == 'finished'
         admin('/usr/bin/test', '-f', LEDGER / run)
         receipt = self.settlement(old, run, 'finished', 'revoked')
-        self.record(name, issue=issue, run=run, session=old, new_profile=profile, settlement=receipt['settlement'])
-        self.denied('retry-after-' + name, issue=issue, previous_run=run)
+        self.record(name, issue=issue, run=run, session=old, new_profile=profile, settlement=receipt['settlement'], keep_issue=True)
+        successor = self.denied('retry-after-' + name, issue=issue, previous_run=run)
         assert self.settlement(old, run, 'finished', 'revoked') == receipt
         assert not (self.root / CONTROL_FILES[2]).exists()
+        self.paperclip.close_test_issue(issue, (run, successor))
 
     def run(self):
         initial_b = (PROJECTS / B / 'pc01-marker.txt').read_bytes()
@@ -950,7 +961,8 @@ def main(work, node):
         company = paperclip.company()
         projects = {slug: paperclip.project(company, slug) for slug in [A, B, 'unmapped']}
         agent = paperclip.agent(company)
-        late = {name: paperclip.issue(company, projects[A], agent, name)
+        late = {name: paperclip.issue(company, projects[A], None if name in WITHDRAWAL_CASES else agent, name,
+                                      status='todo' if name in WITHDRAWAL_CASES else 'backlog')
                 for name in ('positive-late-write', 'stop', 'stop-successor', 'cancel', 'unreleased-deadline', 'paperclip-writer-first',
                              'paperclip-before-disposable', 'revoke', 'downgrade')}
         Paperclip(origin, authenticated=False).request('issues/' + late['stop'] + '/comments', status=404)
