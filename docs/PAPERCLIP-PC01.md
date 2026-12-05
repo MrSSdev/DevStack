@@ -13,8 +13,8 @@ directory outside both checkouts.
 ## Operator configuration
 
 Configure the dedicated Paperclip agent in the trusted local instance through
-the Paperclip operator API. Use the built-in `process` adapter with this
-configuration, replacing the working directory if needed.
+the Paperclip operator API. Set `adapterType` to `process` and `runner` to
+`legacy`, using this `adapterConfig`.
 
 ```json
 {
@@ -38,8 +38,9 @@ instance. Its direct upstream must be the actual trusted Paperclip API. Keep
 the proxy and its private TLS key under operator control, and forward
 Authorization and X-Paperclip-Run-Id without rewriting. Configure the
 SHA-256 digest of the proxy leaf certificate in DER form. The broker matches
-the exact pin before sending a credential and takes the origin from local
-operator configuration.
+the exact pin and checks `/api/health` for the expected commit and
+authenticated/private deployment before sending a credential. It takes the
+origin from local operator configuration.
 
 Place the following configuration at `/etc/devstack/paperclip-pc01.json`
 with owner `root:root` and mode `0600`. Substitute the real synthetic instance

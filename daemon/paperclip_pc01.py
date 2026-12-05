@@ -23,6 +23,7 @@ SOCKET = '/run/devstack-paperclip.sock'
 CONFIG = Path('/etc/devstack/paperclip-pc01.json')
 PROBE = CONFIG.with_name('paperclip-pc01-probe.py')
 PROBE_SHA256 = 'd0ca1438abcaa1249ce5d94ce05a83d82b6e603510737e84b00a10753315ee97'
+PAPERCLIP_SHA = '1ffe1fecb0d2dab06987d89069fe502842f75d9b'
 COMMAND = '/usr/bin/python3'
 ARGS = ['-I', '-S', '/opt/devstack/daemon/paperclip_pc01.py']
 UUID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')
@@ -32,7 +33,7 @@ WORKER_SECONDS = 25
 MAX_REQUEST = 8192
 MAX_API_BODY = 512 * 1024
 MAX_RUNS = 1024
-OUTCOMES = {'passed', 'denied', 'stopped', 'timed-out', 'probe-failed'}
+OUTCOMES = {'passed', 'denied', 'stopped', 'revoked', 'timed-out', 'probe-failed'}
 
 
 class Refused(ValueError):
@@ -129,7 +130,7 @@ class PaperclipAPI:
             digest = hashlib.sha256(conn.sock.getpeercert(binary_form=True)).hexdigest()
             if not hmac.compare_digest(digest, self.policy['api_cert_sha256']):
                 raise Refused('Unexpected Paperclip API certificate')
-            headers = self.headers.copy()
+            headers = {'Accept': 'application/json'} if path == 'health' else self.headers.copy()
             body = None
             if payload is not None:
                 body = json.dumps(payload).encode('ascii')
@@ -145,6 +146,10 @@ class PaperclipAPI:
                 return json_object(data)
 
     def active_context(self):
+        health = self.call('health')
+        if tuple(health.get(k) for k in ('status', 'commit', 'deploymentMode', 'deploymentExposure')) != (
+                'ok', PAPERCLIP_SHA, 'authenticated', 'private'):
+            raise Refused('Expected the pinned private Paperclip instance')
         agent = self.call('agents/me')
         command = agent.get('adapterConfig')
         if ((agent.get('id'), agent.get('companyId'), agent.get('adapterType')) != (self.agent, self.company, 'process')
@@ -291,7 +296,9 @@ def run_probe(conn, api, binding):
     project = api.policy['projects'].get(paperclip_project)
     if peer_gone(conn):
         raise Refused('Paperclip wrapper disconnected')
-    with sessions.update_read_lock(), sessions.registry_lock():
+    # Keep fresh Paperclip authority from waiting behind a host operation.
+    # The controller still serializes admission with grants and hosting.
+    with sessions.update_read_lock(), sessions.registry_lock(blocking=False):
         if peer_gone(conn):
             raise Refused('Paperclip wrapper disconnected')
         claim_run(api.run)
@@ -335,7 +342,7 @@ def run_probe(conn, api, binding):
                 if sessions.paperclip_run(current) != marker:
                     if current.entry['state'] not in sessions.TERMINAL | {'authorized'}:
                         raise Refused('Paperclip worker cleanup is unconfirmed')
-                    return result
+                    break
                 if current.observe()[0] in sessions.STOPPED:
                     result['outcome'] = 'probe-failed'
                     if current.entry['invocation'] is not None:
@@ -362,7 +369,7 @@ def run_probe(conn, api, binding):
                     # An administrator or the reconciler settled the exact
                     # invocation before its broker could confirm completion.
                     result.pop('operation', None)
-                    result['outcome'] = 'stopped'
+                    result['outcome'] = 'revoked' if current.entry.get('reason') == 'revoked' else 'stopped'
         finally:
             os.close(output_fd)
     return result

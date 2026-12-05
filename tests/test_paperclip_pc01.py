@@ -42,6 +42,8 @@ def request():
 
 def api_rows():
     return [
+        {'status': 'ok', 'commit': pilot.PAPERCLIP_SHA, 'deploymentMode': 'authenticated',
+         'deploymentExposure': 'private'},
         {'id': AGENT, 'companyId': COMPANY, 'adapterType': 'process',
          'adapterConfig': {'command': pilot.COMMAND, 'args': pilot.ARGS}},
         {'id': RUN, 'companyId': COMPANY, 'agentId': AGENT, 'status': 'running', 'scopeKind': 'issue',
@@ -64,10 +66,12 @@ class PaperclipAuthority(unittest.TestCase):
         with patch.object(api, 'call', side_effect=api_rows()) as read:
             self.assertEqual(api.active_context(), (ISSUE, PROJECT))
             self.assertEqual([call.args for call in read.call_args_list],
-                             [('agents/me',), ('heartbeat-runs/' + RUN,), ('issues/' + ISSUE + '?view=core',)])
-        for index, changed in ((0, {'adapterConfig': {}}), (1, {'status': 'cancelled'}), (1, {'issueId': OTHER}),
-                               (2, {'executionRunId': OTHER}), (2, {'assigneeAgentId': OTHER}),
-                               (2, {'projectId': OTHER}), (2, {'checkoutRunId': OTHER})):
+                             [('health',), ('agents/me',), ('heartbeat-runs/' + RUN,),
+                              ('issues/' + ISSUE + '?view=core',)])
+        for index, changed in ((0, {'commit': '0' * 40}), (0, {'deploymentMode': 'local_trusted'}),
+                               (1, {'adapterConfig': {}}), (2, {'status': 'cancelled'}), (2, {'issueId': OTHER}),
+                               (3, {'executionRunId': OTHER}), (3, {'assigneeAgentId': OTHER}),
+                               (3, {'projectId': OTHER}), (3, {'checkoutRunId': OTHER})):
             with self.subTest(changed=changed):
                 rows = api_rows()
                 rows[index].update(changed)
@@ -89,7 +93,7 @@ class PaperclipAuthority(unittest.TestCase):
         for binding, disconnected in (((OTHER, PROJECT), False), ((ISSUE, PROJECT), True)):
             with patch.object(api, 'call', side_effect=api_rows()) as read, self.assertRaises(pilot.Refused):
                 api.report(binding, {'outcome': 'denied'}, lambda: disconnected)
-            self.assertEqual(read.call_count, 3)
+            self.assertEqual(read.call_count, 4)
         response = {'id': COMMENT, 'issueId': ISSUE, 'authorAgentId': AGENT, 'createdByRunId': RUN, 'body': body}
         with patch.object(api, 'call', side_effect=[*api_rows(), response]) as read:
             self.assertEqual(api.report((ISSUE, PROJECT), {'outcome': 'denied'}, lambda: False), COMMENT)
@@ -97,7 +101,7 @@ class PaperclipAuthority(unittest.TestCase):
         with patch.object(api, 'call', side_effect=[*api_rows(), ConnectionError()]) as read, \
                 self.assertRaises(ConnectionError):
             api.report((ISSUE, PROJECT), {'outcome': 'denied'}, lambda: False)
-        self.assertEqual(read.call_count, 4)
+        self.assertEqual(read.call_count, 5)
 
 
 class PaperclipDispatch(unittest.TestCase):
@@ -115,7 +119,7 @@ class PaperclipDispatch(unittest.TestCase):
         api = SimpleNamespace(policy=POLICY, run=RUN)
         with conn, wrapper, patch.object(pilot, 'claim_run') as claim, \
                 patch.object(sessions, 'update_read_lock', side_effect=nullcontext), \
-                patch.object(sessions, 'registry_lock', side_effect=nullcontext), \
+                patch.object(sessions, 'registry_lock', side_effect=lambda **_: nullcontext()), \
                 patch.object(sessions, 'Journal'), patch.object(sessions, 'read_permit', return_value=None), \
                 patch.object(sessions, 'dispatch') as dispatch:
             self.assertEqual(pilot.run_probe(conn, api, (ISSUE, PROJECT)), {'outcome': 'denied'})
@@ -142,7 +146,7 @@ class PaperclipDispatch(unittest.TestCase):
 
             with patch.object(pilot, 'claim_run'), \
                     patch.object(sessions, 'update_read_lock', side_effect=nullcontext), \
-                    patch.object(sessions, 'registry_lock', side_effect=nullcontext), \
+                    patch.object(sessions, 'registry_lock', side_effect=lambda **_: nullcontext()), \
                     patch.object(sessions, 'administrative_journal', side_effect=lambda **kwargs: nullcontext(None)), \
                     patch.object(sessions, 'Journal'), patch.object(sessions, 'read_permit', return_value=permit), \
                     patch.object(sessions, 'lookup', return_value=session), \

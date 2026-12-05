@@ -997,11 +997,12 @@ def paperclip_run(session):
         fd = private_file(marker, 1024)
     except FileNotFoundError:
         return None
-    from paperclip_pc01 import uuid
+    from paperclip_pc01 import AGENT as PAPERCLIP_AGENT, uuid
 
     with os.fdopen(fd, 'rb') as stream:
         invocation = json.load(stream)
-    if (not isinstance(invocation, dict) or set(invocation) != {'run_id', 'mode', 'deadline'}
+    if (session.request()['agent_id'] != PAPERCLIP_AGENT or session.request()['profile'] not in AGENT_PROFILES
+            or not isinstance(invocation, dict) or set(invocation) != {'run_id', 'mode', 'deadline'}
             or invocation['mode'] not in ('probe', 'late-write')
             or type(invocation['deadline']) is not int or invocation['deadline'] <= 0):
         raise SessionError('Invalid Paperclip invocation')
