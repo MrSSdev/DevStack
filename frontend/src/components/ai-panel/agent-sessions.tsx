@@ -101,7 +101,9 @@ export function AgentSessions({ sessions, onRequestStop }: AgentSessionsProps) {
 
   function confirm() {
     if (!target || !onRequestStop) return
-    if (returnFocus.current) returnFocus.current.trigger = null
+    // The exact-run refresh can remove the entire row, including its heading.
+    if (target.run) returnFocus.current = null
+    else if (returnFocus.current) returnFocus.current.trigger = null
     setSelected(null)
     onRequestStop(target)
   }
