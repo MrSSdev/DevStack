@@ -68,6 +68,7 @@ pin=8e54da01418915757eb9f6e4bbb4f5213651bb17
 test "$(git -C "$starter" rev-parse 'v1.0.1^{commit}')" = "$pin"
 git -C "$starter" bundle create "$RUNNER_TEMP/starter.bundle" refs/tags/v1.0.1
 python3 tests/programmer-installed.py "$RUNNER_TEMP/starter.bundle" "$RUNNER_TEMP/programmer-public-ca.pem"
+python3 -I -S tests/fixtures/paperclip-browser/installed.py
 
 mkdir -p "$HOME/.pki/nssdb"
 if [[ ! -f $HOME/.pki/nssdb/cert9.db ]]; then certutil -N --empty-password -d "sql:$HOME/.pki/nssdb"; fi
