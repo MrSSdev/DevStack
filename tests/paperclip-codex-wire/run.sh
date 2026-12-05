@@ -4,8 +4,8 @@ set -euo pipefail
 readonly paperclip_commit=1ffe1fecb0d2dab06987d89069fe502842f75d9b
 readonly node_version=v24.22.3
 
-if [[ $# -ne 1 ]]; then
-  echo "Usage: bash tests/paperclip-codex-wire/run.sh /path/to/disposable-paperclip-checkout" >&2
+if [[ $# -lt 1 || $# -gt 2 ]]; then
+  echo "Usage: bash tests/paperclip-codex-wire/run.sh /path/to/disposable-paperclip-checkout [build-digest-file]" >&2
   exit 2
 fi
 
@@ -17,7 +17,16 @@ git -C "$upstream_dir" diff --quiet HEAD --
 runner="$upstream_dir/packages/paperclip-runner/runner/target/debug/paperclip-runnerd"
 test -x "$runner"
 printf 'Paperclip %s\nNode %s\n' "$paperclip_commit" "$node_version"
-sha256sum "$runner"
+runner=$(realpath -- "$runner")
+if [[ $# -eq 2 ]]; then
+  read -r digest built_path < "$2"
+  [[ "$built_path" == packages/paperclip-runner/runner/target/debug/paperclip-runnerd ]]
+else
+  [[ ${PC100_REQUIRE_LOOPBACK_NAMESPACE:-0} != 1 ]]
+  digest=$(sha256sum "$runner" | cut -d' ' -f1)
+fi
+[[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+printf '%s  %s\n' "$digest" "$runner" | sha256sum --check
 
 if [[ ${PC100_REQUIRE_LOOPBACK_NAMESPACE:-0} == 1 ]]; then
   [[ $(ip -o link show | awk -F ': ' '{print $2}') == lo ]]
@@ -42,5 +51,8 @@ trap cleanup EXIT
 copied_fixture=true
 
 cd -- "$upstream_dir/server"
-env -i PATH="$PATH" LANG=C.UTF-8 CI=true NO_COLOR=1   CODEX_HOME="$test_home" PAPERCLIP_HOME="$test_home" PAPERCLIP_TEST_HOST_HOME="$test_home"   ../node_modules/.bin/vitest run --config vitest.config.ts \
+env -i PATH="$PATH" LANG=C.UTF-8 CI=true NO_COLOR=1 TMPDIR="${TMPDIR:-/tmp}" \
+  PC100_RUNNER_PATH="$runner" PC100_RUNNER_SHA256="$digest" \
+  CODEX_HOME="$test_home" PAPERCLIP_HOME="$test_home" PAPERCLIP_TEST_HOST_HOME="$test_home" \
+  ../node_modules/.bin/vitest run --config vitest.config.ts \
   src/services/native-runtime/devstack-pc100-assigned-tool-wire.test.ts --reporter=verbose

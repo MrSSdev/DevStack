@@ -1,17 +1,22 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { mkdir, mkdtemp, readFile, readlink, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agents, companies, createDb, heartbeatRuns, issues } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { expect, it } from "vitest";
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
-import { createRunnerdCodexTransport, defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
+import { createRunnerdCodexTransport } from "../../vendor/paperclip-runner/index.js";
 import type { ToolGatewayService } from "../tool-gateway.js";
 import { createAssignedMcpTools } from "./assigned-mcp-tools.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 
 it("dispatches an assigned read over native Codex PRP without checkout delivery", async () => {
+  const runnerPath = process.env.PC100_RUNNER_PATH;
+  const expectedDigest = process.env.PC100_RUNNER_SHA256;
+  if (!runnerPath || !expectedDigest) throw new Error("Runner build identity is required");
+  expect(await realpath(runnerPath)).toBe(runnerPath);
   const database = await startRecoveryPostgres("pc100-assigned-tool-db-");
   const root = await mkdtemp(join(tmpdir(), "pc100-assigned-tool-"));
   try {
@@ -110,7 +115,7 @@ for await (const raw of createInterface({input:process.stdin})) {
 `, { mode: 0o700 });
 
     const bundle = createRunnerdCodexTransport({
-      runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: provider, codexArgs: [],
+      runnerBinary: runnerPath, codexCommand: provider, codexArgs: [],
       stateDirectory, sourceCodexHome: providerHome, environment: {},
       lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null },
       prpIdentity: { runnerInstanceId: "pc100-runner", environmentLeaseId: "pc100-environment", runId,
@@ -133,6 +138,15 @@ for await (const raw of createInterface({input:process.stdin})) {
     try {
       await bundle.transport.request("initialize", {});
       await bundle.transport.request("thread/start", { cwd: workspace, dynamicTools: authority.definitions() });
+      const runnerPid = bundle.evidence().runnerPid;
+      if (!runnerPid) throw new Error("Runner did not report a live PID after opening the thread");
+      const executable = `/proc/${runnerPid}/exe`;
+      expect(await readlink(executable)).toBe(runnerPath);
+      const digest = createHash("sha256");
+      for await (const chunk of createReadStream(executable)) digest.update(chunk);
+      const launchedDigest = digest.digest("hex");
+      expect(launchedDigest).toBe(expectedDigest);
+      console.log(`Live Runner PID ${runnerPid} executable ${runnerPath} matched build SHA-256 ${launchedDigest}`);
       await bundle.transport.request("turn/start", { input: [{ type: "text", text: "Read the assigned synthetic fixture." }] });
       await Promise.race([
         (async () => {

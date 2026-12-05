@@ -13,11 +13,20 @@ the issue loses its execution binding.
 The mock checks that neither the checkout path nor the static gateway fixture
 value is passed over the provider wire or in the provider environment. The
 trusted app-server reads an inert file in its generated provider home. The
-standalone CI job runs the test as the ordinary runner user in a fresh Linux
-network namespace with loopback as its only interface and no default routes.
-The mock uses stdio and the Runner control plane and fixture PostgreSQL use
-loopback. Package installation and compilation happen before entering the
-namespace.
+wire job records the freshly built Runner path and SHA-256 before execution.
+After the native transport opens a thread, the test resolves and hashes the
+live Runner's `/proc/<pid>/exe` and requires both to match the build. The mock
+uses stdio. The Runner control plane and fixture PostgreSQL use loopback.
+
+Both CI jobs use private PID, mount, and network namespaces. The only
+network interface is loopback and there are no default routes. Before
+starting either test, the fixture checks that private mounts at `/run`,
+`/tmp`, `/var/tmp`, and `/dev/shm` hide a host-side socket probe and the
+pathname sockets inventoried from the runner's original network namespace.
+It refuses to proceed if an inventoried pathname socket remains visible.
+The test process runs as the ordinary runner user with no supplementary
+groups and no new privileges. Package installation and compilation take
+place before entering these namespaces.
 
 ## Real Codex filesystem canary
 
@@ -34,8 +43,7 @@ a closing message. The trusted fixture first reads all three synthetic
 files. Inside the actual Codex sandbox, the command must read the disposable
 workspace file and fail to open the provider-home and separate checkout
 files. The real app-server must report exit zero with the three expected
-markers, and the loopback fixture must receive the command result. The CI
-process drops privileges after creating a loopback-only network namespace.
+markers, and the loopback fixture must receive the command result.
 
 The canary exercises the real Codex executable and the generated Paperclip
 policy through app-server. The assigned-tool job separately exercises the
@@ -64,8 +72,10 @@ bash tests/paperclip-codex-wire/run.sh /path/to/disposable-paperclip-checkout
 
 The script copies the test into the disposable checkout for the duration of
 Vitest and removes it on exit. It starts Vitest with a clean environment and an
-empty credential home. The local command exercises the wire. For the separate
-network assertion, use the namespace invocation in the CI workflow.
+empty credential home. The local command exercises the wire and checks the
+live executable against the checkout binary. CI additionally requires the
+digest recorded immediately after the build and uses the namespace launcher
+to verify host socket isolation.
 
 The filesystem canary requires Linux with the stock Codex sandbox working.
 Use the loopback-only invocation in `.github/workflows/paperclip-codex-sandbox-canary.yml`.

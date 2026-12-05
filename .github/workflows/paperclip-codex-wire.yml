@@ -48,16 +48,14 @@ jobs:
           rustup toolchain install 1.97.0 --profile minimal
           rustc +1.97.0 --version
           cargo +1.97.0 build --locked --manifest-path packages/paperclip-runner/runner/Cargo.toml -p paperclip-runner-core --bin paperclip-runnerd
+          sha256sum packages/paperclip-runner/runner/target/debug/paperclip-runnerd \
+            | tee "$RUNNER_TEMP/pc100-evidence/runner.sha256"
       - name: Run the fixture with loopback only
         run: |
           printf 'DevStack topic %s\n' "$(git rev-parse HEAD)" | tee "$RUNNER_TEMP/pc100-evidence/wire.log"
-          sudo -- unshare --net -- bash -euc '
-            ip link set dev lo up
-            exec setpriv --reuid="$1" --regid="$2" --init-groups --no-new-privs \
-              env -i PATH="$3" LANG=C.UTF-8 PC100_REQUIRE_LOOPBACK_NAMESPACE=1 \
-              bash "$4" "$5"
-          ' bash "$(id -u)" "$(id -g)" "$PATH" \
-            "$GITHUB_WORKSPACE/tests/paperclip-codex-wire/run.sh" "$GITHUB_WORKSPACE/.pc100-paperclip" \
+          bash tests/paperclip-codex-wire/isolated-ci.sh \
+            bash "$GITHUB_WORKSPACE/tests/paperclip-codex-wire/run.sh" "$GITHUB_WORKSPACE/.pc100-paperclip" \
+            "$RUNNER_TEMP/pc100-evidence/runner.sha256" \
             2>&1 | tee -a "$RUNNER_TEMP/pc100-evidence/wire.log"
       - name: Retain fixture logs
         if: always()

@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/paperclip-codex-sandbox-canary.yml'
       - 'tests/paperclip-codex-wire/sandbox-canary.mts'
+      - 'tests/paperclip-codex-wire/isolated-ci.sh'
 
 permissions:
   contents: read
@@ -45,17 +46,9 @@ jobs:
       - name: Probe the real Codex tool sandbox with loopback only
         run: |
           printf 'DevStack topic %s\n' "$(git rev-parse HEAD)" | tee "$RUNNER_TEMP/pc100-canary-evidence/canary.log"
-          sudo -- unshare --net -- bash -euc '
-            ip link set dev lo up
-            exec setpriv --reuid="$1" --regid="$2" --init-groups --no-new-privs \
-              env -i PATH="$3" LANG=C.UTF-8 TMPDIR="$4" bash -euc '\''
-                [[ $(ip -o link show | cut -d: -f2 | tr -d " ") == lo ]]
-                [[ -z $(ip -4 route show default) && -z $(ip -6 route show default) ]]
-                echo "Network namespace has only loopback and no default routes"
-                exec node --import "$1/packages/paperclip-runner/node_modules/tsx/dist/loader.mjs" "$2" "$1"
-              '\'' bash "$5" "$6"
-          ' bash "$(id -u)" "$(id -g)" "$PATH" "$RUNNER_TEMP" "$GITHUB_WORKSPACE/.pc100-paperclip" \
-            "$GITHUB_WORKSPACE/tests/paperclip-codex-wire/sandbox-canary.mts" \
+          bash tests/paperclip-codex-wire/isolated-ci.sh \
+            node --import "$GITHUB_WORKSPACE/.pc100-paperclip/packages/paperclip-runner/node_modules/tsx/dist/loader.mjs" \
+            "$GITHUB_WORKSPACE/tests/paperclip-codex-wire/sandbox-canary.mts" "$GITHUB_WORKSPACE/.pc100-paperclip" \
             2>&1 | tee -a "$RUNNER_TEMP/pc100-canary-evidence/canary.log"
       - name: Retain real Codex canary logs
         if: always()
