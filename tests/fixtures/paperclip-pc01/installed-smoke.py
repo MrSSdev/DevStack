@@ -793,7 +793,13 @@ with registry_lock():
             project = next(row for row in self.panel.state()['projects'] if row['project_id'] == self.local[A])
             assert project['browser']['consent'] == 'on' and project['browser']['effective'] == 'unknown'
             if withdraw:
-                assert self.browser_consent(False)['drain'] == 'confirmed'
+                fixture = self.root / 'public/paperclip-browser.html'
+                expected = fixture.read_bytes()
+                fixture.unlink()
+                try:
+                    assert self.browser_consent(False)['drain'] == 'confirmed'
+                finally:
+                    fixture.write_bytes(expected)
                 self.settlement(sid, run, 'finished', 'revoked')
             else:
                 self.settlement(sid, run, 'authorized', 'stopped')
@@ -805,6 +811,7 @@ with registry_lock():
         assert not check.timed_out.is_set(), 'authority gate elapsed before explicit browser cleanup'
         assert self.paperclip.settled(issue, run)['status'] == 'failed'
         self.record(name, issue=issue, run=run, session=sid, worker_drained=True, companion_drained=True,
+                    withdrawn_without_fixture=withdraw,
                     developer_ceiling=self.project_cap()['profile'] == 'developer')
 
     def cancel_browser_workload(self):

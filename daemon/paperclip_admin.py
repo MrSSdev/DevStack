@@ -4,7 +4,6 @@ from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
-from types import SimpleNamespace
 import time
 
 import paperclip_pc01 as pc01
@@ -112,46 +111,6 @@ def cap_controller():
     return paperclip_project_cap
 
 
-def browser_runtime_available(policy):
-    if not policy or not policy.get('browser_issue_ids'):
-        return False
-    from project_browser import available
-    from project_workspace import tools_release
-
-    try:
-        with tools_release() as (release, _):
-            return available(release)
-    except sessions.ERRORS:
-        return False
-
-
-def fixed_browser_checkout(spec, account):
-    from ai_project_tools import FIXTURE_HOMEPAGE
-    from project_access import PATH_FLAGS, descriptor_path
-    from project_isolation_preflight import directory_chain
-    from project_mounts import mount_id
-    from project_registered_executor import check_source_node, checkout_descriptor
-
-    owner = (account.pw_uid, account.pw_gid)
-    path = Path(account.pw_dir) / 'projects' / spec['slug']
-    expected = FIXTURE_HOMEPAGE.encode('utf-8')
-    try:
-        with checkout_descriptor(SimpleNamespace(path=path, developer=owner)) as checkout:
-            mount = mount_id(checkout)
-            with directory_chain(checkout, ('public',), mount) as public:
-                fd = os.open('paperclip-browser.html', PATH_FLAGS, dir_fd=public)
-                try:
-                    info = check_source_node(fd, owner, mount, directory=False, marker=False)
-                    if info.st_size != len(expected):
-                        return False
-                    with open(descriptor_path(fd), 'rb') as stream:
-                        return stream.read(len(expected) + 1) == expected
-                finally:
-                    os.close(fd)
-    except sessions.ERRORS:
-        return False
-
-
 def observe_projects(view, policy, caps, browser_available=False):
     rows, caps_by_project = [], {}
     if policy is not None:
@@ -180,7 +139,7 @@ def observe_projects(view, policy, caps, browser_available=False):
             allowed = cap.get('services') == ['browser']
             row['browser'] = {'consent': 'on' if allowed else 'off', 'effective': 'unknown', 'set_consent': []}
             supported = (browser_available and cap['profile'] == 'developer'
-                         and fixed_browser_checkout(spec, account))
+                         and caps.fixed_browser_checkout(spec, account))
             if intent is None:
                 row['set_cap_profiles'] = list(CAP_PROFILES)
                 if supported and not allowed:
@@ -267,7 +226,7 @@ def snapshot(data):
     try:
         caps = cap_controller()
         policy = pilot_policy()
-        browser_available = browser_runtime_available(policy)
+        browser_available = bool(caps and policy and policy.get('browser_issue_ids') and caps.browser_runtime_available(policy))
         with sessions.registry_lock(blocking=False):
             if policy != pilot_policy():
                 return view
@@ -356,7 +315,7 @@ def access(data):
     try:
         if explicit:
             policy = pilot_policy() if services else None
-            if services and not browser_runtime_available(policy):
+            if services and not caps.browser_runtime_available(policy):
                 return unconfirmed
             with stop_scope_lock():
                 current = caps.read(project)
@@ -366,7 +325,7 @@ def access(data):
                     if policy != pilot_policy() or project not in policy['projects'].values():
                         return unconfirmed
                     spec, _, account = registered(None, project_id=project)
-                    if not spec['isolated'] or spec['slug'] not in pc01.CHECKOUTS or not fixed_browser_checkout(spec, account):
+                    if not spec['isolated'] or spec['slug'] not in pc01.CHECKOUTS or not caps.fixed_browser_checkout(spec, account):
                         return unconfirmed
         argv = ['/usr/bin/python3', '-I', '-S', str(sessions.INSTALLED),
                 'set-paperclip-project-cap', project, revision, profile]

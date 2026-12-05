@@ -48,8 +48,8 @@ jobs:
           git fetch --no-tags origin "$regression"
           git merge-base --is-ancestor "$workload" "$EVENT_TOPIC"
           git diff --exit-code "$regression" HEAD -- tests/ai-installed-browser.cjs
-          git diff --exit-code "$workload" HEAD -- daemon/paperclip_pc01.py daemon/paperclip_project_cap.py daemon/programmer_browser.cjs
-          git diff "$workload" HEAD -- daemon/project_executor_sessions.py daemon/project_browser.py daemon/paperclip_admin.py +            > "$evidence/controller-adapter.patch"
+          git diff --exit-code "$workload" HEAD -- daemon/paperclip_pc01.py daemon/programmer_browser.cjs
+          git diff "$workload" HEAD -- daemon/project_executor_sessions.py daemon/project_browser.py daemon/paperclip_admin.py daemon/paperclip_project_cap.py +            > "$evidence/controller-adapter.patch"
           printf 'workload=%s regression=%s\n' "$workload" "$regression" | tee "$evidence/composition.txt"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:

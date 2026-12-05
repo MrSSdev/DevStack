@@ -39,6 +39,8 @@ class ProjectCap(unittest.TestCase):
         self.enterContext(patch.object(pilot, 'load_policy', return_value=POLICY))
         self.enterContext(patch.object(caps, 'registered', return_value=(
             {'isolated': True, 'slug': 'executor-accept-paperclip-a'}, PROJECT, None)))
+        self.browser_enrollment = caps.browser_enrollment
+        self.enterContext(patch.object(caps, 'browser_enrollment', side_effect=lambda *_: nullcontext()))
 
     @staticmethod
     def open_file(path, _maximum):
@@ -63,6 +65,38 @@ class ProjectCap(unittest.TestCase):
             view = caps.read(PROJECT)
             self.assertEqual(view['profile'], 'none')
             self.assertFalse(caps.allows(view, 'developer', binding=view['binding'], browser=True))
+
+    def test_browser_eligibility_loss_after_preflight_keeps_cap_and_allows_withdrawal(self):
+        import paperclip_admin as panel
+        import project_browser
+        import project_workspace
+
+        revision = self.configure()
+        target = {'project_id': PROJECT, 'previous_revision': revision, 'profile': 'developer', 'services': ['browser']}
+        supported = {**POLICY, 'browser_issue_ids': [ISSUE]}
+        with patch.object(pilot, 'load_policy', return_value=supported), \
+                patch.object(caps, 'browser_enrollment', self.browser_enrollment), \
+                patch.object(caps, 'fixed_browser_checkout', side_effect=[True, False]), \
+                patch.object(project_browser, 'available', return_value=True), \
+                patch.object(project_workspace, 'tools_release', side_effect=lambda: nullcontext((self.base, None))), \
+                patch.object(panel, 'require_admin_mode'), patch.object(panel, 'stop_scope_lock', return_value=nullcontext()), \
+                patch.object(panel, 'registered', side_effect=caps.registered):
+            def commit(argv, *, timeout):
+                self.assertEqual(argv[-5:], [PROJECT, revision, 'developer', '--services', 'browser'])
+                with self.assertRaisesRegex(ValueError, 'enrollment is unavailable'):
+                    caps.set_cap(PROJECT, revision, 'developer', services=['browser'])
+                return Mock(returncode=2, stdout='')
+
+            with patch.object(sessions, 'run', side_effect=commit) as delegated:
+                self.assertEqual(panel.access(target), {'state': 'unconfirmed', 'project_id': PROJECT})
+                delegated.assert_called_once()
+            self.assertEqual(caps.read(PROJECT)['revision'], revision)
+            self.assertFalse(caps.state_path(PROJECT, '.pending').exists())
+        enabled = caps.set_cap(PROJECT, revision, 'developer', services=['browser'])
+        with patch.object(caps, 'browser_enrollment', side_effect=AssertionError('withdrawal must not need readiness')), \
+                patch.object(caps, 'drain'):
+            receipt = caps.set_cap(PROJECT, enabled['cap']['revision'], 'developer', services=[])
+        self.assertEqual(receipt['drain'], 'confirmed')
 
     def test_browser_reduction_fences_and_recovers_without_lowering_profile(self):
         revision = caps.set_cap(PROJECT, caps.read(PROJECT)['revision'], 'developer',

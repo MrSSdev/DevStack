@@ -1,8 +1,11 @@
 """Protected Paperclip ceilings. Callers hold the controller registry lock."""
 
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 import os
+from pathlib import Path
 import secrets
+from types import SimpleNamespace
 
 import project_executor_sessions as sessions
 from project_pilot import registered
@@ -15,6 +18,69 @@ INITIAL = {'profile': 'none', 'revision': INITIAL_REVISION, 'binding': None, 'se
 
 class StaleRevision(ValueError):
     pass
+
+
+def browser_runtime_available(policy):
+    if not policy or not policy.get('browser_issue_ids'):
+        return False
+    from project_browser import available
+    from project_workspace import tools_release
+
+    try:
+        with tools_release() as (release, _):
+            return available(release)
+    except sessions.ERRORS:
+        return False
+
+
+def fixed_browser_checkout(spec, account):
+    from ai_project_tools import FIXTURE_HOMEPAGE
+    from project_access import PATH_FLAGS, descriptor_path
+    from project_isolation_preflight import directory_chain
+    from project_mounts import mount_id
+    from project_registered_executor import check_source_node, checkout_descriptor
+
+    owner = (account.pw_uid, account.pw_gid)
+    path = Path(account.pw_dir) / 'projects' / spec['slug']
+    expected = FIXTURE_HOMEPAGE.encode('utf-8')
+    try:
+        with checkout_descriptor(SimpleNamespace(path=path, developer=owner)) as checkout:
+            mount = mount_id(checkout)
+            with directory_chain(checkout, ('public',), mount) as public:
+                fd = os.open('paperclip-browser.html', PATH_FLAGS, dir_fd=public)
+                try:
+                    info = check_source_node(fd, owner, mount, directory=False, marker=False)
+                    if info.st_size != len(expected):
+                        return False
+                    with open(descriptor_path(fd), 'rb') as stream:
+                        return stream.read(len(expected) + 1) == expected
+                finally:
+                    os.close(fd)
+    except sessions.ERRORS:
+        return False
+
+
+@contextmanager
+def browser_enrollment(project, binding):
+    from paperclip_pc01 import load_policy
+    from project_browser import available
+    from project_workspace import tools_release
+
+    policy = load_policy()
+    if binding is None or not policy.get('browser_issue_ids') or project_binding(project, policy) != binding:
+        raise ValueError('Fixed Paperclip browser workload is unavailable')
+    spec, _, account = registered(None, project_id=project)
+    with tools_release() as (release, _):
+        if not available(release) or not fixed_browser_checkout(spec, account) or load_policy() != policy:
+            raise ValueError('Fixed Paperclip browser enrollment is unavailable')
+        # Keep Tools publication pinned through the cap commit. The workload
+        # independently checks the fixed fixture at execution.
+        yield
+
+
+def require_browser_increase(readiness, project, before, binding, services):
+    if services and (before['binding'] != binding or before['services'] != services):
+        readiness.enter_context(browser_enrollment(project, binding))
 
 
 def state_directory():
@@ -209,9 +275,15 @@ def set_cap(project, expected_revision, profile, *, services=None):
         services = view.get('services', []) if profile == 'developer' else []
     services = browser_services(profile, services)
     require_project(project, binding, allow_previous=profile == 'none' and (current != INITIAL or intent is not None))
+    with ExitStack() as readiness:
+        return apply_cap(project, expected_revision, profile, services, current, intent, binding, view, readiness)
+
+
+def apply_cap(project, expected_revision, profile, services, current, intent, binding, view, readiness):
     if intent is not None and (profile == intent['after']['profile'] and binding == intent['after']['binding']
                                and services == intent['after']['services']
                                and expected_revision in (intent['expected_revision'], view['revision'])):
+        require_browser_increase(readiness, project, intent['before'], binding, services)
         # A previous attempt may have returned after writing the whole intent
         # but before its file or directory fsync. Make it durable before drain.
         fd = sessions.private_file(state_path(project, '.pending'), 1024)
@@ -232,6 +304,7 @@ def set_cap(project, expected_revision, profile, *, services=None):
                 drain(project, profile, binding)
                 return confirmed(project, current, 'confirmed')
             return confirmed(project, current, 'not_required')
+        require_browser_increase(readiness, project, current, binding, services)
         after = {'profile': profile, 'revision': secrets.token_hex(16), 'binding': binding, 'services': services}
         replacement = {'before': current, 'after': after, 'expected_revision': expected_revision}
         if intent is None:
