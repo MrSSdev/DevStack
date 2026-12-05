@@ -451,6 +451,41 @@ class PaperclipSettlementRecovery(unittest.TestCase):
         self.assertEqual((receipt['state'], receipt['outcome'], receipt['settlement']),
                          ('finished', 'revoked', 'confirmed'))
 
+    def test_controller_restart_recovers_revoke_after_withdrawal_before_stopping_checkpoint(self):
+        journal, session = self.reopen()
+        withdraw = sessions.withdraw
+        receipt_paths = []
+
+        def interrupt_after_rename(*args, **kwargs):
+            receipt_paths.append(withdraw(*args, **kwargs))
+            raise KeyboardInterrupt
+
+        # Run the real stop/withdraw path through the rename, then interrupt
+        # before stop can write the stopping journal record or drain.
+        with sessions.registry_lock(), patch.object(sessions, 'withdraw', side_effect=interrupt_after_rename):
+            with self.assertRaises(KeyboardInterrupt):
+                sessions.stop(journal, session, 'revoked')
+        self.assertEqual(self.reopen()[1].entry['state'], 'running')
+        self.assertIsNone(pilot.settlement_entry(RUN, SID))
+        self.assertIsNone(sessions.read_permit(sessions.permit_path(LOCAL, pilot.AGENT)))
+        receipt_path, = receipt_paths
+        self.assertTrue(receipt_path.is_file())
+        self.drain.assert_not_called()
+
+        # Reopen the on-disk journal through the daemon's restart path.
+        # Only OS worker observation and resource inventory are simulated.
+        journal_type = sessions.Journal
+        with sessions.registry_lock(), \
+                patch.object(sessions, 'Journal', side_effect=lambda: journal_type(self.base)), \
+                patch.object(sessions, 'resource_units', return_value=set()):
+            sessions.reconcile(restart=True)
+        self.drain.assert_called_once()
+        self.assertFalse(receipt_path.exists())
+        terminal = self.reopen()[1].entry
+        self.assertEqual((terminal['state'], terminal['reason']), ('finished', 'revoked'))
+        self.assertEqual(self.stop_from_cli()['outcome'], 'revoked')
+        self.assertFalse(self.marker.exists())
+
     def test_pending_success_cannot_publish_after_grant_restoration_fails(self):
         journal, session = self.reopen()
         with patch.object(journal, 'save', side_effect=OSError('journal unavailable')):

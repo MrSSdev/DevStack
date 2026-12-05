@@ -97,6 +97,7 @@ CGROUP = Path('/sys/fs/cgroup')
 MAINTENANCE_LOCK = SESSION_STATE.with_name('executor-update.lock')
 EMPTY_HISTORY = '0' * 64
 PERMITS = Path('/run/devstack-agent-permits')
+REVOKED_RECEIPT_TAG = '.revoked-'
 ERRORS = (sqlite3.Error, OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError, RecursionError)
 LIVE_DIAGNOSTICS = frozenset({
     'Registered proof binding changed', 'Registered proof source changed during verification',
@@ -869,17 +870,21 @@ def permitted(session):
                                       for k in ('request', 'nonce', 'identity', 'binding'))
 
 
-def withdraw(path, entry):
+def withdraw(path, entry, *, revoked=False):
     # Rename in root-private /run before touching persistent state. Only an
     # explicit new grant can publish a permit; restart never reconstructs it.
     original = read_permit(path)
     if original is not None and (original['nonce'], original['request']) == (entry['nonce'], entry['request']):
-        target = path.with_suffix('.withdrawn')
+        sid = entry['request']['session_id']
+        prefix = sid + (REVOKED_RECEIPT_TAG if revoked else '.')
+        # Preserve explicit PC-01 revocation in the same atomic rename that
+        # fences access. A controller restart can recover it before any
+        # durable stopping checkpoint was written.
+        target = path.with_name(prefix + '0.withdrawn') if revoked else path.with_suffix('.withdrawn')
         if os.path.lexists(target):
             # Never overwrite an older or unrecognized receipt. Reserve a
             # distinct protected destination before moving the positive permit.
-            fd, name = tempfile.mkstemp(prefix=entry['request']['session_id'] + '.',
-                                        suffix='.withdrawn', dir=PERMITS)
+            fd, name = tempfile.mkstemp(prefix=prefix, suffix='.withdrawn', dir=PERMITS)
             os.close(fd)
             target = Path(name)
         os.replace(path, target)
@@ -1144,8 +1149,9 @@ def stop(journal, session, reason='stopped'):
         return result(entry)
     from paperclip_pc01 import AGENT as PAPERCLIP_AGENT
 
+    paperclip = agent and session.request()['agent_id'] == PAPERCLIP_AGENT
     stopping = {**entry, 'state': 'stopping', 'reason': None}
-    if agent and session.request()['agent_id'] == PAPERCLIP_AGENT:
+    if paperclip:
         # The worker may be interrupted again before physical drain can
         # produce its settlement intent. Retain the requested disposition
         # alongside any later cleanup diagnostic.
@@ -1158,7 +1164,7 @@ def stop(journal, session, reason='stopped'):
         req = session.request()
         permit = permit_path(req['project_id'], req['agent_id'])
         try:
-            withdrawn = withdraw(permit, entry)
+            withdrawn = withdraw(permit, entry, revoked=True) if paperclip and reason == 'revoked' else withdraw(permit, entry)
         except ERRORS:
             # The durable stopping checkpoint independently bars dispatch when
             # /run is unavailable. Still drain on failure of either store.
@@ -1192,6 +1198,8 @@ def stop(journal, session, reason='stopped'):
             retained = retained_reader_receipt(permit, entry)
             if retained is not None:
                 wait_response_reader(retained)
+                if paperclip and retained.name.startswith(sid + REVOKED_RECEIPT_TAG):
+                    reason = 'revoked'
             elif withdrawal_failed or withdrawn is not None:
                 raise SessionError('Missing withdrawal evidence')
             elif entry['binding'] is not None:
