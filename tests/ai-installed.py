@@ -16,6 +16,7 @@ from urllib.error import HTTPError
 from urllib.request import HTTPCookieProcessor, HTTPSHandler, ProxyHandler, Request, build_opener
 
 ROOT = Path(__file__).resolve().parent
+CHAT_ENABLED_BASE = '893c7e8c7cf60934bec74e9a7b09ff659f3259bc'
 sys.path.insert(0, str(ROOT / 'fixtures/llama_cpp'))
 from server import MODEL, serve_fixture
 
@@ -308,6 +309,94 @@ def direct_chat_denied(panel, fixture, row):
     print('PASS direct chat, response and cancel refused at HTTP and Unix RPC; no inference or tool run', flush=True)
 
 
+def exact_chat_upgrade(panel, project, password):
+    assert os.environ.get('GITHUB_ACTIONS') == 'true'
+    source = ROOT.parent
+    target = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip()
+    assert target != CHAT_ENABLED_BASE
+    subprocess.run(['git', 'merge-base', '--is-ancestor', CHAT_ENABLED_BASE, target], cwd=source, check=True)
+    checkout = support['DEV_SOURCE']
+    assert not checkout.exists() and not checkout.is_symlink()
+
+    def installed_revision(expected):
+        record = json.loads(sudo('cat', '/opt/devstack/core-release.json', capture_output=True).stdout)
+        assert (record['source'], record['revision']) == ('git', expected), record
+
+    def build(revision):
+        subprocess.run(['git', 'switch', '--detach', revision], cwd=checkout, check=True)
+        subprocess.run(['bash', 'scripts/build-frontend.sh'], cwd=checkout, check=True, timeout=180)
+        subprocess.run(['python3', 'scripts/core-release.py', 'verify-revision', revision], cwd=checkout, check=True)
+
+    def apply(revision):
+        result = subprocess.run(['sudo', 'bash', 'scripts/apply-update.sh', '--expected-sha', revision],
+                                cwd=checkout, capture_output=True, text=True, timeout=120)
+        print(result.stdout + result.stderr, end='', flush=True)
+        return result
+
+    installed_revision(target)
+    print(f'Checking exact direct-chat upgrade {CHAT_ENABLED_BASE} -> {target}', flush=True)
+    subprocess.run(['git', 'worktree', 'add', '--detach', str(checkout), CHAT_ENABLED_BASE], cwd=source, check=True)
+    try:
+        build(CHAT_ENABLED_BASE)
+        apply(CHAT_ENABLED_BASE).check_returncode()
+        installed_revision(CHAT_ENABLED_BASE)
+        build(target)
+
+        with serve_fixture(scenario='paced-text') as fixture, endpoint(fixture.server_address[1]):
+            panel.available('ready')
+            assert panel.snapshot()['admin'] and not marker.exists()
+            prior = panel.profile(project, 'developer')
+            stale_body = chat_data(prior)
+            response_path = f"/api/ai/response/{project}/{prior['session_id']}"
+            accepted = panel.request('/api/ai/chat', stale_body)
+            assert accepted['state'] == 'accepted' and fixture.stream_started.wait(5)
+            assert panel.request(response_path)['state'] == 'streaming'
+
+            blocked = apply(target)
+            assert blocked.returncode and 'could not be confirmed idle' in blocked.stderr, blocked
+            installed_revision(CHAT_ENABLED_BASE)
+            assert panel.request(response_path)['state'] == 'streaming'
+            cancel_body = {**session_data(prior), 'response': accepted['response_id']}
+            assert panel.request('/api/ai/cancel', cancel_body)['state'] == 'cancelled'
+            assert fixture.disconnected.wait(5)
+            assert support['session_command']('status', prior['session_id'])['state'] == 'authorized'
+            closed = panel.stop(prior)
+            assert closed['state'] == 'finished' and closed['reason'] == 'stopped'
+            support['session_cleanup'](prior['session_id'])
+
+            fixture.chat_requested.clear()
+            fixture.scenario = 'project'
+            apply(target).check_returncode()
+            installed_revision(target)
+            assert panel.snapshot()['admin'], 'The stale client should still have its authenticated session'
+            for path, body in [('/api/ai/chat', stale_body), ('/api/ai/cancel', cancel_body), (response_path, None)]:
+                assert panel.request(path, body, status=404) == {'ok': False, 'error': 'Nieznana operacja API.'}
+            assert support['session_command']('status', prior['session_id']) == closed
+
+            fresh = Panel()
+            fresh.login(password)
+            assert fresh.snapshot()['admin']
+            fresh.available('ready')
+            row = fresh.profile(project, 'developer')
+            assert row['state'] == 'authorized'
+            # Bind the same legacy payload to a live grant. Refusal must not
+            # depend on the old session having ended before the swap.
+            assert panel.request('/api/ai/chat', {**stale_body, 'session': row['session_id']}, status=404) == {
+                'ok': False, 'error': 'Nieznana operacja API.'}
+            assert not fixture.chat_requested.is_set() and not marker.exists()
+            stopped = fresh.stop(row)
+            assert (stopped['session_id'], stopped['state'], stopped['reason']) == (row['session_id'], 'finished', 'stopped')
+            support['session_cleanup'](row['session_id'])
+            row = fresh.profile(project, 'read-only')
+            assert fresh.profile(project, 'none', row['session_id'])['state'] == 'revoked'
+            assert support['session_command']('status', row['session_id'])['reason'] == 'revoked'
+            support['session_cleanup'](row['session_id'])
+    finally:
+        subprocess.run(['git', 'worktree', 'remove', '--force', str(checkout)], cwd=source, check=True)
+    print(f'PASS installed AI upgrade {CHAT_ENABLED_BASE} -> {target}: idle guard, terminal receipt, '
+          'stale requests refused before inference or tools, and fresh grant, stop and revoke', flush=True)
+
+
 def exercise_adapter(panel, adapter, fixture, row, project, other):
     assert adapter.chat({**row, 'project_id': other}, rejected=True) == 'No matching local agent session'
     fixture.scenario = 'paced-text'
@@ -495,6 +584,7 @@ def main():
             for headers in ({'Origin': 'https://wrong.invalid'}, {'X-CSRF-Token': 'invalid'}):
                 panel.request('/api/ai/profile', payload, status=403, headers=headers)
             if gate == 'runtime':
+                exact_chat_upgrade(panel, project, password)
                 runtime(panel, fixture, project, other)
             else:
                 workspace_availability(panel, fixture, project, other, password)
