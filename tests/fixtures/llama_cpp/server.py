@@ -25,8 +25,11 @@ TOOL_CALL = {
     "function": {"name": TOOL_NAME, "arguments": "".join(TOOL_ARGS)},
 }
 USAGE = {"prompt_tokens": 4, "completion_tokens": 2, "total_tokens": 6}
+QWEN_PATH = "qwen-fixture-note.txt"
+QWEN_EDIT = "The synthetic Qwen edit was applied.\n"
+QWEN_SCENARIOS = ("qwen-read", "qwen-write", "qwen-late-write")
 SCENARIOS = ("text", "tool", "malformed", "slow", "aborted", "project", "project-read",
-             "late-project", "paced-text", "model-error", "unknown-health", "timeout")
+             "late-project", "paced-text", "model-error", "unknown-health", "timeout", *QWEN_SCENARIOS)
 MAX_BODY = 64 * 1024
 IO_TIMEOUT = 1
 MAX_SLOW_DELAY = 3
@@ -149,6 +152,7 @@ class _Handler(BaseHTTPRequestHandler):
         request = self._read_chat()
         if request is None:
             return
+        self.server.record_chat(request)
         scenario = self.headers.get("X-Fixture-Scenario", self.server.scenario)
         if scenario not in SCENARIOS:
             self._error(400, "invalid_request_error", "Unknown fixture scenario")
@@ -211,8 +215,9 @@ class _Handler(BaseHTTPRequestHandler):
             if scenario == "timeout":
                 self.server.stopping.wait(7)
                 return
-            if scenario in ("project", "project-read", "late-project"):
-                self._project_tools(scenario)
+            if scenario in ("project", "project-read", "late-project", *QWEN_SCENARIOS):
+                if not self._project_tools(scenario):
+                    return
                 self._chunk(b"data: [DONE]\n\n")
                 self.wfile.write(b"0\r\n\r\n")
                 return
@@ -250,16 +255,22 @@ class _Handler(BaseHTTPRequestHandler):
             ("project_read", {"path": path}), ("project_build", {}), ("project_test", {"filter": "ProfileUpdateTest"}),
             ("project_browser", {}),
         ]
+        if scenario in QWEN_SCENARIOS:
+            calls = ([("project_read", {"path": QWEN_PATH})] if scenario == "qwen-read" else
+                     [("project_write", {"path": QWEN_PATH, "content": QWEN_EDIT})])
         for index, (name, args) in enumerate(calls):
             self._delta({"tool_calls": [{"index": index, "id": "fixture-project-" + str(index),
                          "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}]})
         self.server.tool_deltas.set()
-        if scenario == "late-project":
+        if scenario in ("late-project", "qwen-late-write"):
             # Deliberately finish after the test has withdrawn the grant. A disconnected
             # client cannot undo the synthetic producer's work, or receive its late result.
-            self.server.release_finish.wait(15)
+            released = self.server.release_finish.wait(15)
+            if scenario == "qwen-late-write" and not released:
+                return False
             self.server.late_finish.set()
         self._delta({}, finish="tool_calls")
+        return True
 
 
 class _FixtureServer(ThreadingTCPServer):
@@ -276,8 +287,25 @@ class _FixtureServer(ThreadingTCPServer):
         self.late_finish = Event()
         self._lock = Lock()
         self._connections = set()
+        self._chat_count = 0
+        self._offered_tools = ()
         super().__init__((HOST, 0), _Handler)
         self.base_url = f"http://{HOST}:{self.server_address[1]}"
+
+    def record_chat(self, request):
+        offered = request.get("tools")
+        names = (
+            item["function"]["name"] for item in offered
+            if isinstance(item, dict) and isinstance(item.get("function"), dict)
+            and isinstance(item["function"].get("name"), str)
+        ) if isinstance(offered, list) else ()
+        with self._lock:
+            self._chat_count += 1
+            self._offered_tools = tuple(names)
+
+    def chat_observation(self):
+        with self._lock:
+            return self._chat_count, self._offered_tools
 
     def is_loading(self, *, health_check):
         with self._lock:
