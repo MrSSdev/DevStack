@@ -69,7 +69,12 @@ For the interrupted-write tests, add the UUIDs of the dedicated synthetic
 issues to `late_write_issue_ids` before waking them. The default probe reads
 A's marker and tries creation, editing and removal of `pc01-write-probe.txt`.
 A late-write run requires Developer and waits for the fixture's release
-marker. Its budget for execution and readiness is 25 seconds.
+marker. Admission and proof use a 25-second `CLOCK_BOOTTIME` budget that
+includes suspend. The worker's secondary `ITIMER_REAL` signal on Linux uses
+the monotonic clock, which pauses during suspend. An expired worker cannot
+start the probe or produce a passing proof. For a probe already released
+before suspend, lease shutdown and cleanup can follow resume. Immediate
+cessation at resume is outside the pilot contract. [Linux clock semantics](https://man7.org/linux/man-pages/man2/clock_gettime.2.html), [Linux interval timer setup](https://github.com/torvalds/linux/blob/v6.18/kernel/fork.c#L1683).
 
 The units ship under `/opt/devstack/scripts`. An operator enables the pilot
 for the current boot on the disposable installation.
@@ -113,9 +118,14 @@ verified DevStack Stop. Require a receipt with `settlement: confirmed` for
 that exact run and session. The controller verifies the worker, cgroup,
 runtime directory, mounts and credentials before writing it. A repeat returns
 the historical receipt, even if a newer run has already used the grant.
-An interrupted cleanup can require recovery. Confirmed exact stop returns a
-valid grant to `authorized`. DevStack revoke and downgrade use the existing
-controller operations.
+After the drain, DevStack persists an intent for that exact run and keeps
+the grant fenced until it can publish the receipt from the persisted
+controller state. If storage fails, the administrator may see an error after
+the worker has drained. The marker remains available for reconciliation or
+an exact `stop-paperclip` retry once storage is readable and writable. Missing
+or conflicting evidence requires administrator recovery. Confirmed exact stop
+returns a valid grant to `authorized`. DevStack revoke and downgrade use the
+existing controller operations.
 
 ```sh
 sudo /usr/bin/python3 -I -S "$ctl" stop-paperclip "$session" "$paperclip_run"
@@ -136,5 +146,6 @@ the issue for the run UUID. The broker does not retry an ambiguous POST.
 Stop the socket and its connection units and revoke the synthetic grants at
 the end of the pilot. Remove only disposable fixture files and project
 registrations. The root-private `/var/lib/devstack/paperclip-pc01-runs`
-ledger is bounded to 1,024 claims and retains replay evidence throughout the
-pilot. Preserve it until the test Paperclip instance is retired.
+ledger is bounded to 1,024 claims plus one reusable temporary file. Each run
+retains its replay claim and any settlement in one file. Preserve the ledger
+until the test Paperclip instance is retired.
