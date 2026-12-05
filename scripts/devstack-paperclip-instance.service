@@ -1,0 +1,22 @@
+[Unit]
+Description=DevStack Paperclip PC-01 invocation
+BindsTo=devstackd.service
+After=devstackd.service
+
+[Service]
+Type=exec
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -I -S /opt/devstack/daemon/paperclip_pc01.py serve
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RuntimeMaxSec=60s
+TimeoutStopSec=3s
