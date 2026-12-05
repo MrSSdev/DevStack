@@ -14,6 +14,7 @@ import sys
 import time
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from uuid import uuid4
 
 HERE = Path(__file__).resolve().parent
 SUPPORT = runpy.run_path(str(HERE.parents[1] / 'project-activation-smoke.py'))
@@ -75,6 +76,8 @@ def board_run(run):
     facts['execution_wait'] = board_metadata(result.get('executionWait'), ids=('issueId', 'recoveryActionId', 'runId'))
     facts['execution'] = board_metadata(run.get('execution'), ids=('predecessorRunId', 'successorRunId'),
                                         labels=('phase', 'cause'))
+    facts['context'] = board_metadata(run.get('contextSnapshot'), ids=('issueId', 'previousRunId', 'taskRetryRequestId'),
+                                      labels=('source', 'wakeReason'))
     return facts
 
 BOOT = """
@@ -253,21 +256,43 @@ class Paperclip:
             'Paperclip skipped wakeup' if reply.get('status') == 'skipped' else 'Paperclip returned no run UUID')
         return run
 
-    def resume_backlog(self, agent, issue, previous_run):
+    def start_backlog(self, agent, issue):
         path = 'issues/' + issue
         task = self.request(path)
-        self.record_resume('before-resume', issue, previous_run, task=task)
         assert (task['id'], task['status'], task['assigneeAgentId']) == (issue, 'backlog', agent)
         assert type(task['statusVersion']) is int
-        runs = self.request(path + '/runs')
-        assert [row['runId'] for row in runs] == [previous_run], 'unexpected task runs before resume'
+        assert self.request(path + '/runs') == [], 'withdrawal task ran before its board start'
         promoted = self.request(path, {'status': 'todo', 'expectedStatusVersion': task['statusVersion']}, method='PATCH')
         assert (promoted['id'], promoted['status'], promoted['assigneeAgentId']) == (issue, 'todo', agent)
+        run, _ = self.wait_task_attempt(agent, issue)
+        return run
+
+    def retry_task(self, agent, issue, previous_run):
+        path = 'issues/' + issue
+        task = self.request(path)
+        self.record_resume('before-task-retry', issue, previous_run, task=task)
+        assert (task['id'], task['assigneeAgentId']) == (issue, agent)
+        assert task['status'] in ('todo', 'in_progress', 'in_review', 'blocked'), 'task is ineligible for board Retry'
+        runs = self.request(path + '/runs')
+        assert [row['runId'] for row in runs] == [previous_run], 'unexpected task runs before Retry'
+        try:
+            receipt = self.request(path + '/retry', {'observedRunId': previous_run, 'idempotencyKey': str(uuid4())}, status=202)
+            assert (receipt['accepted'], receipt['stale'], receipt['observedRunId']) == (True, False, previous_run)
+            retry_id = receipt['requestId']
+            assert isinstance(retry_id, str) and RUN_UUID.fullmatch(retry_id)
+            run, _ = self.wait_task_attempt(agent, issue, previous_run=previous_run, retry_id=retry_id)
+        except (AssertionError, URLError, TimeoutError):
+            self.record_resume('awaiting-task-retry', issue, previous_run, inspect=True)
+            raise
+        return run, retry_id
+
+    def wait_task_attempt(self, agent, issue, *, previous_run=None, retry_id=None):
+        path = 'issues/' + issue
 
         def successor():
             rows = self.request(path + '/runs')
             fresh = [row for row in rows if row['runId'] != previous_run]
-            assert len(fresh) <= 1, 'task resume produced multiple runs'
+            assert len(fresh) <= 1, 'board action produced multiple runs'
             if not fresh:
                 return None
             row = fresh[0]
@@ -275,17 +300,17 @@ class Paperclip:
                 assert isinstance(identifier, str) and RUN_UUID.fullmatch(identifier)
             detail = self.request('heartbeat-runs/' + row['runId'])
             context = detail['contextSnapshot']
-            observed = (detail['wakeupRequestId'], detail['issueId'], detail['agentId'], detail['invocationSource'],
-                        context['source'], context['wakeReason'])
-            expected = (row['wakeupRequestId'], issue, agent, 'automation', 'issue.status_change', 'issue_status_changed')
-            assert observed == expected, 'successor did not come from board task resume'
+            assert (detail['wakeupRequestId'], detail['issueId'], detail['agentId']) == (row['wakeupRequestId'], issue, agent)
+            if retry_id is None:
+                assert (detail['invocationSource'], context['source'], context['wakeReason']) == (
+                    'automation', 'issue.status_change', 'issue_status_changed'), 'initial run did not come from board task start'
+            else:
+                assert (detail['invocationSource'], context['wakeReason'], context['previousRunId'],
+                        context['taskRetryRequestId']) == ('on_demand', 'task_retry', previous_run, retry_id), (
+                    'successor did not come from the exact board Task Retry')
             return row['runId'], row['wakeupRequestId']
 
-        try:
-            return until(successor, 'Paperclip to start a distinct run on the resumed task', 35)
-        except (AssertionError, URLError, TimeoutError):
-            self.record_resume('awaiting-successor', issue, previous_run, inspect=True)
-            raise
+        return until(successor, 'Paperclip to start the exact board-requested run', 35)
 
     def record_resume(self, stage, issue, previous_run, *, task=None, successor=None, inspect=False):
         unavailable = []
@@ -547,8 +572,8 @@ class Cases:
         if previous_run is None:
             run = self.wake(issue)
         else:
-            run, request = self.paperclip.resume_backlog(self.agent, issue, previous_run)
-            facts = {'previous_run': previous_run, 'resume_request': request}
+            run, request = self.paperclip.retry_task(self.agent, issue, previous_run)
+            facts = {'previous_run': previous_run, 'task_retry_request': request}
         comment = self.result(name, issue, run, 'denied', previous_run=previous_run)
         assert sorted(inventory()) == before, 'denial created a session'
         self.record(name, issue=issue, run=run, comment=comment, **facts)
@@ -578,7 +603,7 @@ class Cases:
         issue = self.late[name]
         for file in CONTROL_FILES:
             (self.root / file).unlink(missing_ok=True)
-        run = self.wake(issue)
+        run = self.paperclip.start_backlog(self.agent, issue) if name in ('revoke', 'downgrade') else self.wake(issue)
         observed_runs = set()
         ready_file_seen = False
 
@@ -602,8 +627,15 @@ class Cases:
         except AssertionError:
             run_status = self.paperclip.request('heartbeat-runs/' + run)
             receipts = self.paperclip.receipts(issue, run, self.agent)
+            unexpected = []
+            for other in sorted(observed_runs - {run}):
+                try:
+                    unexpected.append(board_run(self.paperclip.request('heartbeat-runs/' + other)))
+                except (AssertionError, URLError, TimeoutError):
+                    unexpected.append({'id': other, 'board_read_available': False})
             self.failure_receipt(name, 'arm', issue, run, 'worker-ready', run_status, receipts, self.session,
-                                 observations={'ready_file_seen': ready_file_seen, 'observed_runs': sorted(observed_runs)})
+                                 observations={'ready_file_seen': ready_file_seen, 'observed_runs': sorted(observed_runs),
+                                               'unexpected_attempts': unexpected})
             raise
         assert not (self.root / CONTROL_FILES[2]).exists()
         assert self.status()['state'] == 'running', self.status()
