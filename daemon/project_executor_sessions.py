@@ -1039,13 +1039,13 @@ def read_paperclip_marker(record):
         fd = private_file(marker, 1024)
     except FileNotFoundError:
         return None
-    from paperclip_pc01 import BROWSER_MODE, SCOPE, uuid
+    from paperclip_pc01 import SERVICE_WORKLOADS, SCOPE, uuid
 
     with os.fdopen(fd, 'rb') as stream:
         invocation = json.load(stream)
     if (not isinstance(invocation, dict)
             or set(invocation) - {'cap_revision', 'paperclip_binding'} != {'run_id', 'mode', 'deadline'}
-            or invocation['mode'] not in ('probe', 'late-write', BROWSER_MODE)
+            or invocation['mode'] not in ('probe', 'late-write', *SERVICE_WORKLOADS)
             or type(invocation['deadline']) is not int or invocation['deadline'] <= 0):
         raise SessionError('Invalid Paperclip invocation')
     uuid(invocation['run_id'])
@@ -1055,8 +1055,8 @@ def read_paperclip_marker(record):
         binding = invocation['paperclip_binding']
         if 'cap_revision' not in invocation or not isinstance(binding, str) or not SCOPE.fullmatch(binding):
             raise SessionError('Invalid Paperclip invocation binding')
-    if invocation['mode'] == BROWSER_MODE and 'paperclip_binding' not in invocation:
-        raise SessionError('Browser workload requires a bound Paperclip revision')
+    if invocation['mode'] in SERVICE_WORKLOADS and 'paperclip_binding' not in invocation:
+        raise SessionError('Service workload requires a bound Paperclip revision')
     return invocation
 
 
@@ -1108,13 +1108,13 @@ def paperclip_cap_stop_reason(session, invocation):
     if 'cap_revision' not in invocation:
         return None  # Older markers remain available for lifecycle recovery.
     from paperclip_project_cap import allows_running
-    from paperclip_pc01 import BROWSER_MODE
+    from paperclip_pc01 import SERVICE_WORKLOADS
 
     request = session.request()
     try:
         binding = invocation.get('paperclip_binding')
         if binding != session.entry.get('paperclip_binding') or not allows_running(
-                request['project_id'], request['profile'], binding, browser=invocation['mode'] == BROWSER_MODE):
+                request['project_id'], request['profile'], binding, service=SERVICE_WORKLOADS.get(invocation['mode'])):
             return 'revoked'
         return None
     except ERRORS:
@@ -1652,7 +1652,7 @@ def enqueue(journal, session, identity, binding, *, listener=None, paperclip=Non
 
 def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listener=None,
              read_tools=False, paperclip=None):
-    from paperclip_pc01 import BROWSER_MODE, MANAGED_GRANT_AGENTS
+    from paperclip_pc01 import MANAGED_GRANT_AGENTS, SERVICE_WORKLOADS
 
     if agent_id in MANAGED_GRANT_AGENTS and paperclip is None:
         raise SessionError('Managed Paperclip grants require authenticated Paperclip dispatch')
@@ -1669,10 +1669,10 @@ def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listene
 
         cap_revision = identifier(paperclip.get('cap_revision'))
         binding = paperclip.get('paperclip_binding')
-        browser = paperclip.get('mode') == BROWSER_MODE
+        service = SERVICE_WORKLOADS.get(paperclip.get('mode'))
         if (agent_id not in MANAGED_GRANT_AGENTS or binding != session.entry.get('paperclip_binding')
-                or browser and session.entry['binding'].get('services') != ['browser']
-                or not allows(read(project_id), profile, revision=cap_revision, binding=binding, browser=browser)):
+                or service is not None and session.entry['binding'].get('services') != [service]
+                or not allows(read(project_id), profile, revision=cap_revision, binding=binding, service=service)):
             raise SessionError('Paperclip project cap does not permit this dispatch')
     if session.observe()[0] != 'absent':
         raise SessionError('Previous executor unit still awaits collection')
@@ -1740,13 +1740,14 @@ def launch(journal, session, nonce):
         launch_registered_locked(session, binding=entry['binding'], hold_seconds=20,
                                  paperclip=invocation_marker)
     except ERRORS as exc:
-        from paperclip_pc01 import BROWSER_MODE
+        from paperclip_pc01 import SERVICE_WORKLOADS
 
-        if invocation_marker is not None and invocation_marker['mode'] == BROWSER_MODE:
+        service = SERVICE_WORKLOADS.get(invocation_marker['mode']) if invocation_marker is not None else None
+        if service is not None:
             import traceback
 
             frame = traceback.extract_tb(exc.__traceback__)[-1]
-            print(f'Paperclip browser launch failed: {type(exc).__name__} '
+            print(f'Paperclip {service} launch failed: {type(exc).__name__} '
                   f'{Path(frame.filename).name}:{frame.lineno}', flush=True)
         if os.path.lexists(session.record / 'terminal.sock'):
             import syslog
@@ -2002,9 +2003,9 @@ def main(argv):
 
             services = None
             if selection:
-                if len(selection) != 2 or selection[0] != '--services' or selection[1] not in ('', 'browser'):
-                    raise SessionError('Expected --services with browser or an empty selection')
-                services = ['browser'] if selection[1] else []
+                if len(selection) != 2 or selection[0] != '--services':
+                    raise SessionError('Expected --services with the approved comma-separated selection')
+                services = selection[1].split(',') if selection[1] else []
             with update_read_lock(), registry_lock():
                 require_current_installation()
                 try:

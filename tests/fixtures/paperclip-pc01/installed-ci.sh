@@ -149,6 +149,14 @@ if [[ ${PC01_WORKLOAD_BROWSER:-} == 1 ]]; then
   bash tests/programmer-installed-ci.sh chrome-only
   bash extensions/devstack-tools/install.sh
 fi
+if [[ ${PC01_WORKLOAD_MAIL:-} == 1 ]]; then
+  sudo bash scripts/install-mailpit.sh || {
+    rc=$?
+    [[ $rc == 22 ]] || exit "$rc"
+    sleep 20
+    sudo bash scripts/install-mailpit.sh
+  }
+fi
 py=/usr/bin/python3
 if [[ ${PC01_PANEL_BROWSER:-} == 1 ]]; then
   sudo apt-get install -y --no-install-recommends python3-venv

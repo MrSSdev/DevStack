@@ -50,30 +50,30 @@ class ProjectCap(unittest.TestCase):
 
     def test_browser_consent_is_explicit_and_scope_bound(self):
         default_revision = self.configure()
-        self.assertFalse(caps.allows(caps.read(PROJECT), 'developer', binding=BINDING, browser=True))
+        self.assertFalse(caps.allows(caps.read(PROJECT), 'developer', binding=BINDING, service='browser'))
         with self.assertRaises(ValueError):
             caps.set_cap(PROJECT, default_revision, 'read-only', services=['browser'])
         enabled = caps.set_cap(PROJECT, default_revision, 'developer', services=['browser'])
         revision = enabled['cap']['revision']
         self.assertNotEqual(revision, default_revision)
-        self.assertTrue(caps.allows(caps.read(PROJECT), 'developer', revision=revision, binding=BINDING, browser=True))
-        self.assertFalse(caps.allows(caps.read(PROJECT), 'read-only', binding=BINDING, browser=True))
+        self.assertTrue(caps.allows(caps.read(PROJECT), 'developer', revision=revision, binding=BINDING, service='browser'))
+        self.assertFalse(caps.allows(caps.read(PROJECT), 'read-only', binding=BINDING, service='browser'))
         replacement = {**POLICY, 'config_stamp': (7, 8, 9, 10, 11)}
         with patch.object(pilot, 'load_policy', return_value=replacement):
             view = caps.read(PROJECT)
             self.assertEqual(view['profile'], 'none')
-            self.assertFalse(caps.allows(view, 'developer', binding=view['binding'], browser=True))
+            self.assertFalse(caps.allows(view, 'developer', binding=view['binding'], service='browser'))
 
     def test_browser_reduction_fences_and_recovers_without_lowering_profile(self):
         revision = caps.set_cap(PROJECT, caps.read(PROJECT)['revision'], 'developer',
                                 services=['browser'])['cap']['revision']
 
-        def interrupt(project, profile, binding, *, browser_removed):
-            self.assertTrue(browser_removed)
+        def interrupt(project, profile, binding, *, removed_services):
+            self.assertEqual(removed_services, {'browser'})
             self.assertEqual(profile, 'developer')
             self.assertTrue(caps.read(project)['draining'])
-            self.assertFalse(caps.allows(caps.read(project), profile, binding=binding, browser=True))
-            self.assertFalse(caps.allows_running(project, profile, binding, browser=True))
+            self.assertFalse(caps.allows(caps.read(project), profile, binding=binding, service='browser'))
+            self.assertFalse(caps.allows_running(project, profile, binding, service='browser'))
             self.assertTrue(caps.allows_running(project, profile, binding))
             raise OSError('interrupted drain')
 
@@ -83,10 +83,35 @@ class ProjectCap(unittest.TestCase):
             caps.set_cap(PROJECT, revision, 'developer')
         with patch.object(caps, 'drain') as drain:
             receipt = caps.set_cap(PROJECT, revision, 'developer', services=[])
-        drain.assert_called_once_with(PROJECT, 'developer', BINDING, browser_removed=True)
+        drain.assert_called_once_with(PROJECT, 'developer', BINDING, removed_services={'browser'})
         self.assertEqual((receipt['cap']['profile'], receipt['drain']), ('developer', 'confirmed'))
-        self.assertFalse(caps.allows(caps.read(PROJECT), 'developer', binding=BINDING, browser=True))
+        self.assertFalse(caps.allows(caps.read(PROJECT), 'developer', binding=BINDING, service='browser'))
         self.assertTrue(caps.allows(caps.read(PROJECT), 'developer', binding=BINDING))
+
+    def test_private_mail_withdrawal_keeps_browser_consent_and_fences_stale_mail(self):
+        revision = self.configure()
+        self.assertFalse(caps.allows(caps.read(PROJECT), 'developer', binding=BINDING, service='private_mail'))
+        revision = caps.set_cap(PROJECT, revision, 'developer',
+                                services=['browser', 'private_mail'])['cap']['revision']
+        self.assertTrue(caps.allows(caps.read(PROJECT), 'developer', binding=BINDING, service='private_mail'))
+        self.assertFalse(caps.allows(caps.read(PROJECT), 'read-only', binding=BINDING, service='private_mail'))
+
+        def interrupted(project, profile, binding, *, removed_services):
+            self.assertEqual(removed_services, {'private_mail'})
+            self.assertFalse(caps.allows_running(project, profile, binding, service='private_mail'))
+            self.assertTrue(caps.allows_running(project, profile, binding, service='browser'))
+            raise OSError('interrupted mail-only drain')
+
+        with patch.object(caps, 'drain', side_effect=interrupted), self.assertRaises(OSError):
+            caps.set_cap(PROJECT, revision, 'developer', services=['browser'])
+        with self.assertRaisesRegex(caps.StaleRevision, 'explicit service recovery'):
+            caps.set_cap(PROJECT, revision, 'developer')
+        with patch.object(caps, 'drain') as drain:
+            result = caps.set_cap(PROJECT, revision, 'developer', services=['browser'])
+        drain.assert_called_once_with(PROJECT, 'developer', BINDING, removed_services={'private_mail'})
+        self.assertEqual(result['drain'], 'confirmed')
+        self.assertTrue(caps.allows(caps.read(PROJECT), 'developer', binding=BINDING, service='browser'))
+        self.assertFalse(caps.allows(caps.read(PROJECT), 'developer', binding=BINDING, service='private_mail'))
 
     def test_upgrade_resumes_legacy_cap_intent_without_browser_consent(self):
         version = self.configure()
@@ -97,7 +122,7 @@ class ProjectCap(unittest.TestCase):
         caps.state_path(PROJECT, '.pending').write_bytes(sessions.encoded({
             'before': previous, 'after': update, 'expected_revision': version,
         }))
-        self.assertFalse(caps.allows_running(PROJECT, 'developer', BINDING, browser=True))
+        self.assertFalse(caps.allows_running(PROJECT, 'developer', BINDING, service='browser'))
         with patch.object(caps, 'drain') as drain:
             receipt = caps.set_cap(PROJECT, version, 'read-only')
         drain.assert_called_once_with(PROJECT, 'read-only', BINDING)

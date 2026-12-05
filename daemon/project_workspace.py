@@ -376,6 +376,60 @@ def private_mail_files():
     return paths
 
 
+def start_private_mail():
+    with open('/tmp/devstack-mailpit.log', 'wb') as log:
+        return subprocess.Popen(['/opt/devstack-mailpit/mailpit', '--listen', '127.0.0.1:8025',
+                                 '--smtp', '127.0.0.1:1025', '--database', '/tmp/mailpit.db',
+                                 '--disable-version-check', '--smtp-disable-rdns'],
+                                stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+
+
+def verify_private_test_message():
+    from contextlib import closing
+    from email.message import EmailMessage
+    from email.parser import BytesParser
+    from email.policy import default
+    import secrets
+    import smtplib
+    import time
+
+    sender, recipient = 'paperclip-fixture@sender.invalid', 'private-inbox@recipient.invalid'
+    message = EmailMessage()
+    message['From'], message['To'] = sender, recipient
+    message['Subject'] = 'DevStack private test inbox'
+    message['Message-ID'] = '<' + secrets.token_hex(16) + '@paperclip-fixture.invalid>'
+    message.set_content('This message belongs to the disposable private inbox.\n')
+    mailpit = start_private_mail()
+    deadline = time.monotonic() + 5
+
+    # Retry readiness only. Submission itself happens once.
+    while True:
+        if mailpit.poll() is not None or time.monotonic() >= deadline:
+            raise ValueError('Private Mailpit did not become ready')
+        try:
+            smtp = smtplib.SMTP('127.0.0.1', 1025, local_hostname='localhost', timeout=1)
+            break
+        except ConnectionRefusedError:
+            time.sleep(0.05)
+    with smtp:
+        if smtp.send_message(message, sender, [recipient]):
+            raise ValueError('Private Mailpit refused the fixture')
+
+    # This inbox belongs to a new loopback namespace and tmpfs. Compare the
+    # raw captured message with our nonce rather than reporting mail contents.
+    with closing(http.client.HTTPConnection('127.0.0.1', 8025, timeout=2)) as inbox:
+        inbox.request('GET', '/api/v1/message/latest/raw')
+        with inbox.getresponse() as response:
+            capture = response.read(4097)
+            if response.status != 200 or len(capture) > 4096:
+                raise ValueError('Private Mailpit capture is unavailable')
+    received = BytesParser(policy=default).parsebytes(capture)
+    if (any(received[field] != message[field] for field in ('From', 'To', 'Subject', 'Message-ID'))
+            or received.get_content_type() != 'text/plain'
+            or received.get_content().replace('\r\n', '\n') != message.get_content()):
+        raise ValueError('Private Mailpit capture did not match the exact message')
+
+
 def workspace_args(mounts, view, mapping, binding, release, package_cert, browser_dir=None, *,
                    private_mail=True, paperclip_deadline=None):
     from project_executor import sandbox_argv, socket_filter
@@ -511,11 +565,7 @@ def run_command(channel):
             subprocess.run(['/usr/bin/python3', '-I', '-S', '/run/programmer/trust.py'],
                            stdin=pem, stdout=subprocess.DEVNULL, check=True)
     if Path('/opt/devstack-mailpit/mailpit').is_file():
-        with open('/tmp/devstack-mailpit.log', 'wb') as log:
-            subprocess.Popen(['/opt/devstack-mailpit/mailpit', '--listen', '127.0.0.1:8025',
-                              '--smtp', '127.0.0.1:1025', '--database', '/tmp/mailpit.db',
-                              '--disable-version-check', '--smtp-disable-rdns'],
-                             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+        start_private_mail()
     receipt(f'ready {os.getuid()} {os.getgid()}')
     status = execute(channel, argv)
     receipt('PASS: agent checkout rw')

@@ -41,7 +41,10 @@ LEDGER_SCRATCH = '.settlement.tmp'
 OUTCOMES = {'passed', 'denied', 'stopped', 'revoked', 'timed-out', 'probe-failed'}
 BROWSER_MODE = 'browser-homepage'
 BROWSER_PROOF = 'fixture homepage title verified'
-OPERATIONS = {'late write verified', 'write denied (EROFS)', 'create, edit and delete verified', BROWSER_PROOF}
+MAIL_MODE = 'private-mail'
+MAIL_PROOF = 'private test message verified'
+SERVICE_WORKLOADS = {BROWSER_MODE: 'browser', MAIL_MODE: 'private_mail'}
+OPERATIONS = {'late write verified', 'write denied (EROFS)', 'create, edit and delete verified', BROWSER_PROOF, MAIL_PROOF}
 
 
 class Refused(ValueError):
@@ -104,14 +107,14 @@ def load_policy():
         policy = json_object(stream.read(4097))
         if source != stamp(os.fstat(stream.fileno())):
             raise Refused('Paperclip policy changed while being read')
-    if (set(policy) - {'browser_issue_ids'} != {
+    if (set(policy) - {'browser_issue_ids', 'mail_issue_ids'} != {
             'api_port', 'api_cert_sha256', 'company_id', 'agent_id', 'projects', 'late_write_issue_ids'}
             or type(policy['api_port']) is not int or not 1024 <= policy['api_port'] <= 65535
             or not isinstance(policy['api_cert_sha256'], str)
             or not re.fullmatch(r'[0-9a-f]{64}', policy['api_cert_sha256'])
             or not isinstance(policy['projects'], dict) or not 1 <= len(policy['projects']) <= 2
-            or not isinstance(policy['late_write_issue_ids'], list) or len(policy['late_write_issue_ids']) > 16
-            or not isinstance(policy.get('browser_issue_ids', []), list) or len(policy.get('browser_issue_ids', [])) > 16):
+            or any(not isinstance(issues, list) or len(issues) > 16 for issues in (
+                policy['late_write_issue_ids'], policy.get('browser_issue_ids', []), policy.get('mail_issue_ids', [])))):
         raise Refused('Invalid Paperclip pilot configuration')
     from project_executor import identifier
 
@@ -120,10 +123,10 @@ def load_policy():
         identifier(local)
     if len(set(policy['projects'].values())) != len(policy['projects']):
         raise Refused('Ambiguous mapped checkout')
-    browser_issues = policy.get('browser_issue_ids', [])
-    for value in [policy['company_id'], policy['agent_id'], *policy['late_write_issue_ids'], *browser_issues]:
+    late, browser, mail = (policy.get(field, []) for field in ('late_write_issue_ids', 'browser_issue_ids', 'mail_issue_ids'))
+    for value in [policy['company_id'], policy['agent_id'], *late, *browser, *mail]:
         uuid(value)
-    if not set(browser_issues).isdisjoint(policy['late_write_issue_ids']):
+    if not set(late).isdisjoint(browser) or not set(mail).isdisjoint([*late, *browser]):
         raise Refused('Ambiguous Paperclip fixture workload')
     policy['config_stamp'] = source
     return policy
@@ -237,7 +240,7 @@ class PaperclipAPI:
             text += (f" | session {receipt['session_id']} | generation {receipt['generation']}"
                      f" | {receipt['profile']} | {receipt['mode']}")
         if receipt['outcome'] == 'passed':
-            if receipt['mode'] != BROWSER_MODE:
+            if receipt['mode'] not in SERVICE_WORKLOADS:
                 text += ' | A marker verified'
             text += ' | ' + receipt['operation']
         if disconnected():
@@ -288,6 +291,13 @@ if mode == 'browser-homepage':
     if tools['open_project'](fixture_homepage=True) != 'opened':
         sys.exit(1)
     print('{"schema":"devstack-paperclip-browser-v1","homepage":true}', flush=True)
+elif mode == 'private-mail':
+    tools = runpy.run_path('/run/devstack-proof.py')
+    tools['verify_private_test_message']()
+    print('{"schema":"devstack-paperclip-mail-v1","message":true}', flush=True)
+    # Give the installed gate a bounded window to withdraw the exact lease
+    # after capture while the private daemon is still in this cgroup.
+    time.sleep(6)
 else:
     sys.argv = ['/run/devstack-proof.py'] + (['late-write'] if mode == 'late-write' else [])
     runpy.run_path(sys.argv[0], run_name='__main__')
@@ -361,6 +371,35 @@ def browser_argv(pinned, binding, mapping, session, invocation):
                           private_mail=False, paperclip_deadline=invocation['deadline'])
 
 
+def mail_argv(pinned, binding, invocation):
+    from project_executor import sandbox_argv, socket_filter
+    from project_isolation_preflight import protected_control, protected_parents
+    from project_workspace import private_mail_files
+
+    require_worker_window(invocation)
+    account = binding['request']
+    if (Path(binding['path']).name not in CHECKOUTS or account['agent_id'] != AGENT
+            or account['profile'] != 'developer' or binding.get('services') != ['private_mail']
+            or binding['routing'][1] is not True):
+        raise Refused('Private test mail requires an isolated fixture and a mail-only Developer grant')
+    software = private_mail_files()
+    if not software:
+        raise Refused('Private Mailpit is unavailable')
+    source = Path(__file__).with_name('project_workspace.py')
+    protected_parents(source)
+    protected_control(source, directory=False)
+    worker = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+    pinned.fds.append(worker)
+    pinned.fds.append(socket_filter(developer=True))
+    mounts = [option for path in software for option in ('--ro-bind', str(path), str(path))]
+    # The read-only sandbox provides a fresh loopback namespace and tmpfs.
+    # Only its socket filter is widened to use the in-session TCP listeners.
+    return sandbox_argv(pinned.fds[0], None, worker, pinned.fds[-1], {
+        'profile': 'read', 'argv': [COMMAND, '-I', '-S', '-c', WORKER, MAIL_MODE, 'ro',
+                                   str(Path(binding['path']).parent), str(invocation['deadline'])],
+    }, extra_mounts=mounts)
+
+
 def operation(output_fd, identity, profile, mode, deadline):
     try:
         data = os.pread(output_fd, 1025, 0)
@@ -378,6 +417,9 @@ def operation(output_fd, identity, profile, mode, deadline):
     if mode == BROWSER_MODE:
         return BROWSER_PROOF if profile == 'developer' and result.get('homepage') is True and result == {
             'schema': 'devstack-paperclip-browser-v1', 'homepage': True} else None
+    if mode == MAIL_MODE:
+        return MAIL_PROOF if profile == 'developer' and result.get('message') is True and result == {
+            'schema': 'devstack-paperclip-mail-v1', 'message': True} else None
     base = {'schema': 'devstack-pc01-probe-v1', 'marker': 'devstack-pc01:project-a'}
     if mode == 'late-write':
         return 'late write verified' if result == {**base, 'late_write': 'completed'} else None
@@ -616,14 +658,20 @@ def reserve_probe(conn, api, binding, listener):
             return {'outcome': 'denied'}, None
         grant = permit['request']
         session = sessions.lookup(journal, grant['session_id'])
-        browser = issue_id in api.policy.get('browser_issue_ids', [])
-        mode = BROWSER_MODE if browser else 'late-write' if issue_id in api.policy['late_write_issue_ids'] else 'probe'
+        if issue_id in api.policy.get('mail_issue_ids', []):
+            mode = MAIL_MODE
+        elif issue_id in api.policy.get('browser_issue_ids', []):
+            mode = BROWSER_MODE
+        else:
+            mode = 'late-write' if issue_id in api.policy['late_write_issue_ids'] else 'probe'
+        service = SERVICE_WORKLOADS.get(mode)
         if (session.request() != grant or session.entry['state'] != 'authorized'
                 or permit.get('paperclip_binding') != approval or session.entry.get('paperclip_binding') != approval
-                or not caps.allows(cap, grant['profile'], binding=approval, browser=browser)
+                or not caps.allows(cap, grant['profile'], binding=approval, service=service)
                 or Path(permit['binding']['path']).name not in CHECKOUTS
                 or grant['profile'] == 'developer'
-                and permit['binding'].get('services') != (['browser'] if browser else [])
+                and permit['binding'].get('services') != ([service] if service is not None else [])
+                or service == 'private_mail' and permit['binding']['routing'][1] is not True
                 or mode == 'late-write' and grant['profile'] != 'developer'):
             return {'outcome': 'denied'}, None
         marker = {'run_id': api.run, 'mode': mode, 'cap_revision': cap['revision'], 'paperclip_binding': approval,
@@ -652,9 +700,9 @@ def release_probe(conn, api, binding, worker, result, marker):
     with admission_locks(conn, api, binding):
         approval = caps.project_binding(project, api.policy)
         cap = caps.read(project)
-        browser = marker['mode'] == BROWSER_MODE
+        service = SERVICE_WORKLOADS.get(marker['mode'])
         if (api.policy != load_policy() or marker.get('paperclip_binding') != approval
-                or not caps.allows(cap, result['profile'], binding=approval, browser=browser)):
+                or not caps.allows(cap, result['profile'], binding=approval, service=service)):
             raise Refused('Paperclip project cap or mapping changed before release')
         current = sessions.lookup(sessions.Journal(), result['session_id'])
         expected = {'schema': 1, 'session_id': result['session_id'], 'project_id': project, 'agent_id': AGENT,
@@ -663,10 +711,14 @@ def release_probe(conn, api, binding, worker, result, marker):
                 or sessions.paperclip_run(current) != marker or not sessions.permitted(current)
                 or current.entry.get('paperclip_binding') != approval or current.entry['invocation'] is None):
             raise Refused('Paperclip grant or invocation changed before release')
-        if browser:
+        if service is not None and current.entry['binding'].get('services') != [service]:
+            raise Refused('Paperclip service grant changed before release')
+        if service == 'private_mail' and current.entry['binding']['routing'][1] is not True:
+            raise Refused('Paperclip private mailbox is unavailable')
+        if service == 'browser':
             from project_browser import companion_ready
 
-            if current.entry['binding'].get('services') != ['browser'] or not companion_ready(current):
+            if not companion_ready(current):
                 raise Refused('Exact Paperclip browser companion is unavailable')
         if peer_gone(conn):
             raise Refused('Paperclip wrapper disconnected before release')
@@ -740,16 +792,17 @@ def run_probe(conn, api, binding):
             # Closing the listener also fences a launch still queued to
             # connect. The connected lease is closed before taking the lock.
             listener.close()
-            if marker.get('mode') == BROWSER_MODE and result['outcome'] in {'timed-out', 'probe-failed'}:
+            service = SERVICE_WORKLOADS.get(marker.get('mode'))
+            if service is not None and result['outcome'] in {'timed-out', 'probe-failed'}:
                 try:
                     # Inspect only the fixed launcher diagnostic. Diagnostic
                     # I/O must never prevent exact settlement below.
                     raw = os.pread(output_fd, 1024, 0)
-                    detail = re.search(rb'^Paperclip browser launch failed: ([A-Za-z0-9_]+ [A-Za-z0-9_.-]+:[0-9]+)$',
-                                       raw, re.M)
+                    prefix = f'Paperclip {service} launch failed: '.encode('ascii')
+                    detail = re.search(rb'^' + prefix + rb'([A-Za-z0-9_]+ [A-Za-z0-9_.-]+:[0-9]+)$', raw, re.M)
                     phase = 'after-attach' if attached else 'before-attach'
                     reason = detail[1].decode('ascii') if detail else 'no-launch-diagnostic'
-                    print(f'DevStack PC-01 browser diagnostic: run {api.run} session {sid} {phase} {reason}',
+                    print(f'DevStack PC-01 {service} diagnostic: run {api.run} session {sid} {phase} {reason}',
                           file=sys.stderr, flush=True)
                 except OSError:
                     pass
