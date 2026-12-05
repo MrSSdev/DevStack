@@ -4,7 +4,7 @@ from pathlib import Path
 import shutil
 from urllib.parse import urlsplit
 
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import Error as PlaywrightError, expect, sync_playwright
 
 ORIGIN = 'https://devstack.test'
 STATE = '/api/paperclip/admin/state'
@@ -130,18 +130,25 @@ class InstalledPanel:
 
     def display_revision(self, target, width):
         self.page.set_viewport_size({'width': width, 'height': 640})
-        def current_revision(response):
-            if urlsplit(response.url).path != STATE or response.status != 200:
+        def current_revision(request):
+            if urlsplit(request.url).path != STATE or request.method != 'GET':
                 return False
-            return any(row['project_id'] == target['project_id']
-                       and (row['cap'] or {}).get('revision') == target['previous_revision']
-                       for row in response.json()['result']['projects'])
+            response = request.response()
+            if response is None or response.status != 200:
+                return False
+            try:
+                return any(row['project_id'] == target['project_id']
+                           and (row['cap'] or {}).get('revision') == target['previous_revision']
+                           for row in response.json()['result']['projects'])
+            except PlaywrightError:
+                return False
 
         # Some controller differential cases update the cap outside this
         # browser. Discard older UI observations before pressing any key.
-        with self.page.expect_response(current_revision, timeout=10000) as observed:
-            self.page.reload()
-        cap = next(row['cap'] for row in observed.value.json()['result']['projects']
+        self.page.reload(wait_until='domcontentloaded')
+        with self.page.expect_event('requestfinished', predicate=current_revision, timeout=10000) as observed:
+            pass
+        cap = next(row['cap'] for row in observed.value.response().json()['result']['projects']
                    if row['project_id'] == target['project_id'])
         self.access.get_by_label('Projekt', exact=True).select_option(target['project_id'])
         saved = self.access.get_by_role('status').filter(has_text='Zapisany limit')
