@@ -218,7 +218,7 @@ class AdminPanel:
     def current(self, target):
         state = self.state()
         expect = {**target, 'state': 'running', 'can_stop': True, 'profile': 'developer'}
-        return (state['integration'] == {'state': 'verified'} and state['executors']['model_free'] == 'verified'
+        return (state['integration'] == {'state': 'unknown'} and state['executors']['model_free'] == 'unknown'
                 and state['active'] == {'state': 'confirmed', 'runs': [expect]})
 
     def settled_stop(self, target, outcome):
@@ -842,7 +842,16 @@ class Cases:
     def stop(self):
         issue, run, cgroup = self.arm('stop')
         target = {'project_id': self.local[A], 'session_id': self.session, 'run_id': run}
-        until(lambda: self.panel.current(target), 'the verified admin run and session', 5)
+        until(lambda: self.panel.current(target), 'the observed admin run and session', 5)
+        policy = json.loads(admin('cat', POLICY).stdout)
+        temporary_policy = POLICY.with_suffix('.ci-next')
+        try:
+            write_config(temporary_policy, json.dumps({**policy, 'company_id': str(uuid4())}))
+            admin('mv', '-T', temporary_policy, POLICY)
+            until(lambda: self.panel.current(target), 'unknown policy verification with the old run still live', 3)
+        finally:
+            write_config(temporary_policy, json.dumps(policy))
+            admin('mv', '-T', temporary_policy, POLICY)
         for args in ({'origin': None}, {'origin': 'https://invalid.test'}, {'csrf': False}):
             self.panel.request(self.panel.stop_path, 403, target, **args)
         self.panel.request(self.panel.stop_path, 422, {**target, 'scope': 'all'})
@@ -860,9 +869,13 @@ class Cases:
         assert not (self.root / CONTROL_FILES[2]).exists()
         verify_drain(self.session, cgroup)
         self.record('stop-preserves-grant', issue=issue, run=run, session=self.session, comment=comment,
-                    settlement=stopped['settlement'], admin_http=['verified', 'origin', 'csrf', 'stale', 'confirmed'])
+                    settlement=stopped['settlement'],
+                    admin_http=['exact-live', 'replacement-policy-unknown', 'origin', 'csrf', 'stale', 'confirmed'])
         self.allowed('fresh-run-after-stop', 'create, edit and delete verified')
         next_issue, next_run, next_group = self.arm('stop-successor')
+        wrong_session = {**target, 'session_id': secrets.token_hex(16)}
+        stale = self.panel.request(self.panel.stop_path, 409, wrong_session)
+        assert stale['result'] == {**wrong_session, 'settlement': 'unconfirmed', 'outcome': None, 'reason': 'stale'}
         self.panel.settled_stop(target, 'stopped')
         until(lambda: self.panel.current({**target, 'run_id': next_run}), 'the live successor after historical Stop', 3)
         assert self.settlement(self.session, run, 'authorized', 'stopped') == stopped

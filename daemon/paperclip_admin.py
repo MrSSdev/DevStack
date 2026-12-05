@@ -145,10 +145,9 @@ def snapshot(data):
                 return view
         view['active'] = {'state': 'confirmed', 'runs': active}
         view['capabilities']['stop_exact_run'] = bool(active)
-        if active and all(run['project_id'] in mapped for run in active):
-            view['integration'] = {'state': 'verified'}
-            view['executors']['model_free'] = 'verified'
-        elif not active and policy is None:
+        # The current marker proves a live admitted run. It does not record
+        # which policy admitted it, so it cannot verify the policy loaded now.
+        if not active and policy is None:
             view['integration'] = {'state': 'blocked', 'reason': 'disabled'}
             view['executors']['model_free'] = 'disabled'
     except sessions.ERRORS:
@@ -172,6 +171,26 @@ def stop_scope_lock():
     raise BlockingIOError('Paperclip scope observation is busy')
 
 
+def settlement_evidence(run_id):
+    # Discover the stored identity from the protected run-keyed ledger,
+    # then ask the controller's reader to validate the complete record.
+    try:
+        data = pc01.protected_bytes(pc01.ledger_path(run_id), 4096)
+    except FileNotFoundError:
+        return None
+    if not data:
+        return None
+    owner = sessions.identifier(pc01.json_object(data).get('session_id'))
+    entry = pc01.settlement_entry(run_id, owner)
+    if entry is None:
+        raise sessions.SessionError('Settlement evidence changed')
+    if entry['settlement'] == 'confirmed':
+        entry = pc01.read_settlement(run_id, owner)
+        if entry is None:
+            raise sessions.SessionError('Settlement evidence changed')
+    return entry
+
+
 def stop(data):
     require_admin_mode()
     if set(data) != TARGET_FIELDS:
@@ -184,26 +203,30 @@ def stop(data):
     unavailable = {**stale, 'reason': 'unavailable'}
     try:
         with stop_scope_lock():
-            receipt = pc01.read_settlement(run_id, sid)
-            if receipt is None:
-                entry = hot_records().get(sid)
-                if (entry is None or entry['request']['agent_id'] != pc01.AGENT
-                        or entry['request']['project_id'] != project):
+            evidence = settlement_evidence(run_id)
+            if evidence is not None and evidence['settlement'] == 'confirmed':
+                if any(evidence[key] != value for key, value in target.items()):
                     return stale
-                worker = sessions.DurableSession(sessions.SESSION_STATE, sid, entry)
-                marker = sessions.paperclip_run(worker)
-                if marker is None or marker['run_id'] != run_id:
-                    return stale
+                return {**target, 'settlement': 'confirmed', 'outcome': evidence['outcome']}
+            if evidence is not None and any(evidence[key] != value for key, value in target.items()):
+                return unavailable
+            entry = hot_records().get(sid)
+            if (entry is None or entry['request']['agent_id'] != pc01.AGENT
+                    or entry['request']['project_id'] != project):
+                return unavailable if evidence is not None else stale
+            worker = sessions.DurableSession(sessions.SESSION_STATE, sid, entry)
+            marker = sessions.paperclip_run(worker)
+            if marker is None or marker['run_id'] != run_id:
+                return unavailable if evidence is not None else stale
 
-        if receipt is None:
-            # Only the installed controller performs settlement. It rechecks
-            # the exact run before acting, even when this session has a successor.
-            try:
-                sessions.run(['/usr/bin/python3', '-I', '-S', str(sessions.INSTALLED),
-                              'stop-paperclip', sid, run_id], timeout=24)
-            except sessions.ERRORS:
-                pass
-            receipt = pc01.read_settlement(run_id, sid)
+        # Only the installed controller performs settlement. It rechecks the
+        # exact run before acting, even when this session has a successor.
+        try:
+            sessions.run(['/usr/bin/python3', '-I', '-S', str(sessions.INSTALLED),
+                          'stop-paperclip', sid, run_id], timeout=24)
+        except sessions.ERRORS:
+            pass
+        receipt = pc01.read_settlement(run_id, sid)
         if receipt is None:
             return unavailable
         if any(receipt[key] != value for key, value in target.items()):
