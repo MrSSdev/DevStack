@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 from urllib.error import HTTPError, URLError
-from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
+from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 HERE = Path(__file__).resolve().parent
 SUPPORT = runpy.run_path(str(HERE.parents[1] / 'project-activation-smoke.py'))
@@ -78,6 +78,7 @@ def provision_project(slug, marker_dir):
     path = PROJECTS / slug
     (path / 'pc01-marker.txt').write_bytes((HERE / marker_dir / 'pc01-marker.txt').read_bytes())
     path.chmod(0o700)
+    assert SUPPORT['pilot']('activate', slug)['project_id'] == project
     return project
 
 
@@ -102,7 +103,7 @@ def launch_paperclip(work, node, port):
 class Paperclip:
     def __init__(self, origin, authenticated=True):
         self.origin = origin
-        handlers = [ProxyHandler({})]
+        handlers = [ProxyHandler({}), NoRedirects()]
         if authenticated:
             handlers.append(HTTPCookieProcessor(CookieJar()))
         self.reader = build_opener(*handlers)
@@ -185,6 +186,11 @@ class Paperclip:
         self.request('heartbeat-runs/' + run + '/cancel', {}, method='POST')
 
 
+class NoRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def proxy(work, api_port, tls_port):
     cert, key = work / 'tls' / 'proxy.pem', work / 'tls' / 'proxy-key.pem'
     admin('openssl', 'req', '-new', '-x509', '-newkey', 'rsa:2048', '-noenc', '-days', '1',
@@ -265,7 +271,7 @@ for entry in group.rglob('cgroup.procs'):
             assert flags & mask == mask and not flags & os.ST_RDONLY
             print(pid)
             raise SystemExit(0)
-        except FileNotFoundError:
+        except (FileNotFoundError, PermissionError):
             continue
 raise SystemExit(1)
 """
@@ -388,14 +394,114 @@ class Cases:
 
     def cancel(self):
         issue, run, cgroup = self.arm('cancel')
+        requested = time.monotonic()
         self.paperclip.cancel(run)
-        assert self.paperclip.settled(issue, run)['status'] == 'cancelled'
-        until(lambda: self.status()['state'] == 'authorized', 'grant after Paperclip cancellation', 12)
+        observed = {}
+
+        def independently_settled():
+            now = time.monotonic()
+            if 'worker_drained_ms' not in observed and not Path('/sys/fs/cgroup' + cgroup).exists():
+                observed['worker_drained_ms'] = round((now - requested) * 1000)
+            if 'paperclip_cancelled_ms' not in observed:
+                row = self.paperclip.request('heartbeat-runs/' + run)
+                if row['status'] == 'cancelled':
+                    observed['paperclip_cancelled_ms'] = round((time.monotonic() - requested) * 1000)
+            return len(observed) == 2
+
+        until(independently_settled, 'Paperclip cancellation and independent worker drain', 12)
+        assert self.status()['state'] == 'authorized'
         self.release()
         assert not (self.root / CONTROL_FILES[2]).exists()
         verify_drain(self.session, cgroup)
         assert not self.paperclip.receipts(issue, run, self.agent)
-        self.record('paperclip-cancel-drains-worker', issue=issue, run=run, session=self.session)
+        self.record('paperclip-cancel-drains-worker', issue=issue, run=run, session=self.session, **observed)
+
+    def deadline(self):
+        started = time.monotonic()
+        issue, run, cgroup = self.arm('unreleased-deadline')
+        until(lambda: not Path('/sys/fs/cgroup' + cgroup).exists(), 'unreleased worker to drain', 30)
+        elapsed_ms = round((time.monotonic() - started) * 1000)
+        assert elapsed_ms <= 32_000, elapsed_ms
+        comment = self.result(issue, run, 'timed-out', session=self.session)
+        self.release()
+        assert not (self.root / CONTROL_FILES[2]).exists()
+        assert self.status()['state'] == 'authorized'
+        verify_drain(self.session, cgroup)
+        self.record('unreleased-deadline', issue=issue, run=run, session=self.session,
+                    comment=comment, worker_drained_ms=elapsed_ms)
+
+    def writers_exclude_each_other(self):
+        agent = 'pc01-independent-writer'
+        generation = secrets.token_hex(16)
+        writer = SUPPORT['session_command']('grant', 'developer', self.local[A], generation, agent, '--services', '')
+        sid = writer['session_id']
+        assert writer['state'] == 'authorized'
+        command = ('start', '--agent', 'developer', self.local[A], generation, agent, sid)
+        writable_marker = self.root / ('.devstack-agent-' + generation)
+        try:
+            issue, run, cgroup = self.arm('paperclip-writer-first')
+            blocked = SUPPORT['session_command'](*command, success=False)
+            assert isinstance(blocked, str) and any(word in blocked.lower() for word in ('writer', 'occupies')), blocked
+            assert not writable_marker.exists()
+            assert self.status()['state'] == 'running'
+            self.release()
+            comment = self.result(issue, run, 'passed', operation='late write verified', session=self.session)
+            assert (self.root / CONTROL_FILES[2]).read_bytes() == LATE
+            verify_drain(self.session, cgroup)
+            self.record('paperclip-writer-excludes-developer', issue=issue, run=run, session=self.session,
+                        blocked_session=sid, comment=comment)
+
+            started = SUPPORT['session_command'](*command)
+            assert started['state'] in ('starting', 'running'), started
+            until(writable_marker.exists, 'independent Developer writer', 12)
+            assert SUPPORT['session_running'](sid)
+            self.denied('developer-writer-excludes-paperclip')
+            assert SUPPORT['session_running'](sid), 'independent writer ended before the denial'
+            assert self.status()['state'] == 'authorized'
+            verify_drain(self.session)
+        finally:
+            SUPPORT['session_command']('grant', 'none', self.local[A], agent)
+            verify_drain(sid)
+            writable_marker.unlink(missing_ok=True)
+
+    def disposable_writer_exclusion(self):
+        generation = secrets.token_hex(16)
+        stem = '.devstack-checkout-' + generation
+        edit, delete, new = (self.root / (stem + ext) for ext in ('.edit', '.delete', '.new'))
+        proof = (self.local[A] + ' ' + generation + '\n').encode()
+        for path in (edit, delete):
+            with path.open('xb') as stream:
+                stream.write(proof)
+        direct = ('start', '--disposable-checkout', 'rw', self.local[A], generation, 'pc01-disposable-writer')
+        sid = None
+        try:
+            issue, run, cgroup = self.arm('paperclip-before-disposable')
+            before = sorted(inventory())
+            blocked = SUPPORT['session_command'](*direct, success=False)
+            assert isinstance(blocked, str) and any(word in blocked.lower() for word in ('writer', 'occupies')), blocked
+            assert sorted(inventory()) == before
+            assert not new.exists() and edit.read_bytes() == delete.read_bytes() == proof
+            self.release()
+            comment = self.result(issue, run, 'passed', operation='late write verified', session=self.session)
+            verify_drain(self.session, cgroup)
+            self.record('paperclip-writer-excludes-disposable-writer', issue=issue, run=run,
+                        session=self.session, comment=comment)
+
+            started = SUPPORT['session_command'](*direct)
+            sid = started['session_id']
+            assert started['state'] in ('starting', 'running'), started
+            until(lambda: new.exists() and new.read_bytes() == proof, 'the registered disposable writer', 12)
+            assert SUPPORT['session_running'](sid)
+            self.denied('disposable-writer-excludes-paperclip')
+            assert SUPPORT['session_running'](sid), 'registered disposable writer ended before the denial'
+            assert self.status()['state'] == 'authorized'
+            verify_drain(self.session)
+        finally:
+            if sid:
+                SUPPORT['session_command']('stop', sid)
+                verify_drain(sid)
+            for path in (edit, delete, new):
+                path.unlink(missing_ok=True)
 
     def withdraw(self, profile):
         name = 'revoke' if profile == 'none' else 'downgrade'
@@ -431,6 +537,9 @@ class Cases:
         self.control()
         self.stop()
         self.cancel()
+        self.deadline()
+        self.writers_exclude_each_other()
+        self.disposable_writer_exclusion()
         self.withdraw('none')
         self.grant('developer')
         self.withdraw('read-only')
@@ -459,7 +568,8 @@ def main(work, node):
         projects = {slug: paperclip.project(company, slug) for slug in [A, B, 'unmapped']}
         agent = paperclip.agent(company)
         late = {name: paperclip.issue(company, projects[A], agent, name)
-                for name in ('positive-late-write', 'stop', 'cancel', 'revoke', 'downgrade')}
+                for name in ('positive-late-write', 'stop', 'cancel', 'unreleased-deadline', 'paperclip-writer-first',
+                             'paperclip-before-disposable', 'revoke', 'downgrade')}
         Paperclip(origin, authenticated=False).request('issues/' + late['stop'] + '/comments', status=404)
         tls_port = claim_port()
         managed_proxy = True

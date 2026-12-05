@@ -14,6 +14,8 @@ on:
       - 'scripts/devstack-paperclip*'
       - 'scripts/install.sh'
       - 'scripts/core-release.py'
+      - 'scripts/update.sh'
+      - 'scripts/apply-update.sh'
 
 permissions:
   contents: read
@@ -23,18 +25,25 @@ jobs:
     if: >-
       github.repository == 'MrSSdev/DevStack' &&
       github.event.pull_request.head.repo.full_name == github.repository
-    name: Installed PC-01 (${{ matrix.revision }})
+    name: Installed PC-01 (${{ matrix.revision }}, ${{ matrix.install }})
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        revision: [candidate, topic]
+        include:
+          - revision: candidate
+            install: fresh
+          - revision: topic
+            install: fresh
+          - revision: topic
+            install: upgrade
     env:
       EVENT_REF: refs/heads/${{ github.base_ref }}
       EVENT_BASE: ${{ github.event.pull_request.base.sha }}
       EVENT_TOPIC: ${{ github.event.pull_request.head.sha }}
       REVISION: ${{ matrix.revision }}
+      INSTALL_MODE: ${{ matrix.install }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -61,7 +70,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: installed-pc01-${{ matrix.revision }}-${{ github.sha }}
+          name: installed-pc01-${{ matrix.revision }}-${{ matrix.install }}-${{ github.sha }}
           path: ${{ runner.temp }}/pc01-installed-evidence/
           if-no-files-found: error
           retention-days: 7

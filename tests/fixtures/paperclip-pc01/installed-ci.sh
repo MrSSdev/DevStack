@@ -13,6 +13,8 @@ account_created=false
 units_installed=false
 old_bwrap=
 backport_installed=false
+target=$(git rev-parse HEAD)
+source_dir=$PWD
 
 cleanup() {
   local result=$?
@@ -42,7 +44,7 @@ sudo apt-get install -y --no-install-recommends \
   ubuntu-keyring debian-keyring distro-info-data libdistro-info-perl \
   build-essential debhelper devscripts fakeroot bash-completion docbook-xml \
   docbook-xsl iproute2 libcap-dev libcap2-bin libipc-run-perl libselinux-dev \
-  meson perl pkgconf python3 xsltproc bubblewrap composer php8.5-cli php8.5-bcmath \
+  meson perl pkgconf python3 xsltproc bubblewrap composer jq php8.5-cli php8.5-bcmath \
   php8.5-curl php8.5-intl php8.5-zip php8.5-xml php8.5-mbstring php8.5-sqlite3
 
 # Use the same authenticated source and compatibility transform as the existing
@@ -81,8 +83,32 @@ mkdir -p "$HOME/projects" "$HOME/.local/bin"
 ln -sf "$(command -v node)" "$HOME/.local/bin/node"
 ln -sf "$(command -v npm)" "$HOME/.local/bin/npm"
 composer global require laravel/installer --no-interaction --no-ansi --no-progress --prefer-dist
-bash scripts/build-frontend.sh
-printf '2\nDISABLE\n' | sudo bash scripts/install.sh --core-only
+case "$INSTALL_MODE" in
+  fresh)
+    bash scripts/build-frontend.sh
+    printf '2\nDISABLE\n' | sudo bash scripts/install.sh --core-only
+    ;;
+  upgrade)
+    git merge-base --is-ancestor "$EVENT_BASE" "$target"
+    git branch pc01-ci-upstream "$target"
+    checkout="$HOME/projects/devstack-source"
+    git clone --no-local --single-branch --branch pc01-ci-upstream "$source_dir" "$checkout"
+    (
+      cd "$checkout"
+      git switch -c main "$EVENT_BASE"
+      git branch --set-upstream-to=origin/pc01-ci-upstream
+      test "$(git rev-parse HEAD)" = "$EVENT_BASE"
+      bash scripts/build-frontend.sh
+      printf '2\nDISABLE\n' | sudo bash scripts/install.sh --core-only
+      test "$(jq -er '.revision' /opt/devstack/core-release.json)" = "$EVENT_BASE"
+      bash scripts/update.sh --expected-sha "$target"
+      test "$(git rev-parse HEAD)" = "$target"
+    )
+    ;;
+  *) printf 'Unexpected install mode\n' >&2; exit 2 ;;
+esac
+[[ $(jq -er '.revision' /opt/devstack/core-release.json) == "$target" ]]
+printf 'install=%s event_base=%s installed=%s\n' "$INSTALL_MODE" "$EVENT_BASE" "$target" | tee "$PC01_EVIDENCE_DIR/install.txt"
 printf 'allow-passwordless\n' | sudo tee /etc/devstack/engine-access.mode >/dev/null
 sudo test -f /opt/devstack/daemon/paperclip_pc01.py
 sudo test -f /opt/devstack/scripts/devstack-paperclip.socket
