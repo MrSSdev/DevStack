@@ -26,7 +26,7 @@ MODULES = (
     'project_pilot.py', 'project_isolation_preflight.py', 'project_runtime_identity.py',
     'project_idmap.py', 'project_mounts.py', 'project_access.py', 'project_data_views.py',
     'project_runtime.py', 'project_http.py', 'project_lifecycle.py', 'devstackd.py',
-    'managed_services.py', 'ai_project_tools.py',
+    'managed_services.py', 'ai_project_tools.py', 'paperclip_pc01.py', 'paperclip_project_cap.py',
 )
 
 
@@ -79,6 +79,7 @@ from project_runtime_identity import (AGENT_END, AGENT_FIRST, HOME, SHELL, SESSI
 MAX_RESERVATIONS = 64
 MAX_PROOFS = 4
 MAX_LIVE = 8
+PAPERCLIP_CAP_STALE_EXIT = 3
 RUNTIME_SECONDS = 35
 MAX_JOURNAL = 128 * 1024
 UNIT_PREFIX = 'devstack-executor-session-'
@@ -97,6 +98,7 @@ CGROUP = Path('/sys/fs/cgroup')
 MAINTENANCE_LOCK = SESSION_STATE.with_name('executor-update.lock')
 EMPTY_HISTORY = '0' * 64
 PERMITS = Path('/run/devstack-agent-permits')
+REVOKED_RECEIPT_TAG = '.revoked-'
 ERRORS = (sqlite3.Error, OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError, RecursionError)
 LIVE_DIAGNOSTICS = frozenset({
     'Registered proof binding changed', 'Registered proof source changed during verification',
@@ -143,7 +145,7 @@ def numbers(value, count, *, positive=False):
 
 
 def validate_record(session_id, record):
-    if (not isinstance(record, dict) or set(record) != {
+    if (not isinstance(record, dict) or set(record) - {'stop_reason', 'paperclip_binding'} != {
             'request', 'nonce', 'state', 'binding', 'invocation', 'identity', 'reason'}):
         raise SessionError('Invalid session record')
     identifier(session_id)
@@ -157,12 +159,27 @@ def validate_record(session_id, record):
         raise SessionError('Invalid registered proof request')
     identifier(request['project_id'])
     identifier(request['generation'])
+    if 'paperclip_binding' in record:
+        from paperclip_pc01 import MANAGED_GRANT_AGENTS, SCOPE
+
+        binding = record['paperclip_binding']
+        if (request['agent_id'] not in MANAGED_GRANT_AGENTS or request['profile'] not in AGENT_PROFILES
+                or not isinstance(binding, str) or not SCOPE.fullmatch(binding)):
+            raise SessionError('Invalid Paperclip grant binding')
     state, reason = record['state'], record['reason']
     if (not isinstance(state, str) or state not in STATES
             or (state in TERMINAL | {'recovery_required'}
                 and (not isinstance(reason, str) or reason not in REASONS))
             or (state not in TERMINAL | {'recovery_required'} and reason is not None)):
         raise SessionError('Invalid session state')
+    if 'stop_reason' in record:
+        from paperclip_pc01 import AGENT as PAPERCLIP_AGENT
+
+        requested = record['stop_reason']
+        if (request['agent_id'] != PAPERCLIP_AGENT or request['profile'] not in AGENT_PROFILES
+                or state not in ('stopping', 'recovery_required')
+                or not isinstance(requested, str) or requested not in REASONS):
+            raise SessionError('Invalid pending Paperclip stop reason')
     identity = record['identity']
     if identity is not None and (not numbers(identity, 2, positive=True)
                                  or any(n >= 2**32 - 1 for n in identity)):
@@ -223,8 +240,15 @@ def encoded(data):
     return (json.dumps(data, sort_keys=True) + '\n').encode()
 
 
-def replace_private(path, payload):
-    fd, temporary = tempfile.mkstemp(prefix='.journal-', dir=path.parent)
+def replace_private(path, payload, *, scratch=None):
+    if scratch is None:
+        fd, temporary = tempfile.mkstemp(prefix='.journal-', dir=path.parent)
+        temporary = Path(temporary)
+    else:
+        # The caller holds the registry lock across both writing and rename.
+        temporary = path.with_name(scratch)
+        temporary.unlink(missing_ok=True)
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
     try:
         with os.fdopen(fd, 'wb') as stream:
             stream.write(payload)
@@ -233,7 +257,7 @@ def replace_private(path, payload):
         os.replace(temporary, path)
         sync_directory(path.parent)
     finally:
-        Path(temporary).unlink(missing_ok=True)
+        temporary.unlink(missing_ok=True)
 
 
 class Journal:
@@ -568,9 +592,14 @@ class DurableSession(RegisteredSession):
 
     def enqueue(self):
         terminal = self.request()['profile'] == 'developer' and os.path.lexists(self.record / 'terminal.sock')
+        seconds = RUNTIME_SECONDS
+        if paperclip_run(self) is not None:
+            from paperclip_pc01 import WORKER_SECONDS
+
+            seconds = WORKER_SECONDS
         limits = (['--property=RuntimeMaxSec=1800s', '--property=MemoryMax=3G',
                    '--property=LimitFSIZE=1G', '--property=TasksMax=512', '--property=CPUQuota=200%']
-                  if terminal else [f'--property=RuntimeMaxSec={RUNTIME_SECONDS}s',
+                  if terminal else [f'--property=RuntimeMaxSec={seconds}s',
                                     '--property=MemoryMax=256M', '--property=LimitFSIZE=64K',
                                     '--property=CPUQuota=100%'])
         if terminal:
@@ -588,13 +617,13 @@ class DurableSession(RegisteredSession):
                     '--property=StandardOutput=file:' + str(self.output),
                     *self.launch_command()], timeout=12)
 
-    def observe(self):
+    def observe(self, *, timeout=5):
         result = run([SYSTEMCTL, 'show', '--no-pager', '--all',
                       '--property=Id,LoadState,ActiveState,Transient,User,Description,'
                       'ExecStart,ExecStartPre,ExecStartPost,FragmentPath,DropInPaths,'
                       'ControlGroup,InvocationID,RuntimeDirectory,KillMode,Restart,'
                       'PrivateMounts,NoNewPrivileges',
-                      '--', self.unit], timeout=5)
+                      '--', self.unit], timeout=timeout)
         pairs = [line.split('=', 1) for line in result.stdout.splitlines() if '=' in line]
         fields = dict(pairs)
         state = fields.get('ActiveState')
@@ -845,21 +874,25 @@ def publish_permit(entry):
 def permitted(session):
     req = session.request()
     permit = read_permit(permit_path(req['project_id'], req['agent_id']))
-    return permit is not None and all(permit[k] == session.entry[k]
-                                      for k in ('request', 'nonce', 'identity', 'binding'))
+    return permit is not None and all(permit.get(k) == session.entry.get(k)
+                                      for k in ('request', 'nonce', 'identity', 'binding', 'paperclip_binding'))
 
 
-def withdraw(path, entry):
+def withdraw(path, entry, *, revoked=False):
     # Rename in root-private /run before touching persistent state. Only an
     # explicit new grant can publish a permit; restart never reconstructs it.
     original = read_permit(path)
     if original is not None and (original['nonce'], original['request']) == (entry['nonce'], entry['request']):
-        target = path.with_suffix('.withdrawn')
+        sid = entry['request']['session_id']
+        prefix = sid + (REVOKED_RECEIPT_TAG if revoked else '.')
+        # Preserve explicit PC-01 revocation in the same atomic rename that
+        # fences access. A controller restart can recover it before any
+        # durable stopping checkpoint was written.
+        target = path.with_name(prefix + '0.withdrawn') if revoked else path.with_suffix('.withdrawn')
         if os.path.lexists(target):
             # Never overwrite an older or unrecognized receipt. Reserve a
             # distinct protected destination before moving the positive permit.
-            fd, name = tempfile.mkstemp(prefix=entry['request']['session_id'] + '.',
-                                        suffix='.withdrawn', dir=PERMITS)
+            fd, name = tempfile.mkstemp(prefix=prefix, suffix='.withdrawn', dir=PERMITS)
             os.close(fd)
             target = Path(name)
         os.replace(path, target)
@@ -976,14 +1009,170 @@ def forget_withdrawal(entry, path=None):
 
 
 def remove_channel(session):
-    endpoint = session.record / 'terminal.sock'
-    if os.path.lexists(endpoint):
-        private_directory(session.record)
-        info = endpoint.lstat()
-        if info.st_uid or not stat.S_ISSOCK(info.st_mode):
-            raise SessionError('Unexpected terminal endpoint')
-        endpoint.unlink()
+    for name in ('terminal.sock', 'paperclip-lease.sock'):
+        endpoint = session.record / name
+        if os.path.lexists(endpoint):
+            private_directory(session.record)
+            info = endpoint.lstat()
+            if info.st_uid or not stat.S_ISSOCK(info.st_mode):
+                raise SessionError('Unexpected executor endpoint')
+            endpoint.unlink()
+            sync_directory(session.record)
+
+
+def publish_paperclip_settlement(session, pilot):
+    from paperclip_pc01 import record_settlement
+
+    # Re-sync an observed checkpoint in case the last rename completed but
+    # its directory sync failed. The marker fences reuse until publication.
+    sync_directory(session.base)
+    receipt = record_settlement(pilot['run_id'], result(session.entry))
+    marker = session.record / 'paperclip-pc01.json'
+    marker.unlink()
+    sync_directory(session.record)
+    return receipt
+
+
+def read_paperclip_marker(record):
+    marker = record / 'paperclip-pc01.json'
+    try:
+        fd = private_file(marker, 1024)
+    except FileNotFoundError:
+        return None
+    from paperclip_pc01 import BROWSER_MODE, SCOPE, uuid
+
+    with os.fdopen(fd, 'rb') as stream:
+        invocation = json.load(stream)
+    if (not isinstance(invocation, dict)
+            or set(invocation) - {'cap_revision', 'paperclip_binding'} != {'run_id', 'mode', 'deadline'}
+            or invocation['mode'] not in ('probe', 'late-write', BROWSER_MODE)
+            or type(invocation['deadline']) is not int or invocation['deadline'] <= 0):
+        raise SessionError('Invalid Paperclip invocation')
+    uuid(invocation['run_id'])
+    if 'cap_revision' in invocation:
+        identifier(invocation['cap_revision'])
+    if 'paperclip_binding' in invocation:
+        binding = invocation['paperclip_binding']
+        if 'cap_revision' not in invocation or not isinstance(binding, str) or not SCOPE.fullmatch(binding):
+            raise SessionError('Invalid Paperclip invocation binding')
+    if invocation['mode'] == BROWSER_MODE and 'paperclip_binding' not in invocation:
+        raise SessionError('Browser workload requires a bound Paperclip revision')
+    return invocation
+
+
+def paperclip_run(session):
+    invocation = read_paperclip_marker(session.record)
+    if invocation is not None:
+        from paperclip_pc01 import AGENT as PAPERCLIP_AGENT
+
+        request = session.request()
+        if request['agent_id'] != PAPERCLIP_AGENT or request['profile'] not in AGENT_PROFILES:
+            raise SessionError('Invalid Paperclip invocation')
+    return invocation
+
+
+def stop_paperclip_run(sid, run_id, output_fd=None, *, expected_marker=None, outcome='stopped', proof=None):
+    from paperclip_pc01 import read_settlement, uuid
+
+    identifier(sid)
+    uuid(run_id)
+    # The session ID is reused by successive runs. Before the run is
+    # positively matched, neither a failed lock nor an unreadable journal
+    # authorizes the grant-wide storage recovery used by administrative stop.
+    with ExitStack() as locks:
+        try:
+            locks.enter_context(registry_lock())
+            require_current_installation()
+            record = SESSION_STATE / ('session-' + sid)
+            try:
+                private_directory(record)
+                marker = read_paperclip_marker(record)
+            except FileNotFoundError:
+                marker = None
+            if (marker is None or marker['run_id'] != run_id
+                    or expected_marker is not None and marker != expected_marker):
+                raise SessionError('Paperclip invocation is no longer active')
+            journal = Journal(SESSION_STATE)
+            session = lookup(journal, sid)
+            if paperclip_run(session) != marker:
+                raise SessionError('Paperclip invocation changed before exact stop')
+        except ERRORS:
+            historical = read_settlement(run_id, sid)
+            if historical is None:
+                raise
+            return historical
+        return settle_paperclip(journal, session, run_id, output_fd, outcome=outcome, proof=proof)
+
+
+def paperclip_cap_stop_reason(session, invocation):
+    if 'cap_revision' not in invocation:
+        return None  # Older markers remain available for lifecycle recovery.
+    from paperclip_project_cap import allows_running
+    from paperclip_pc01 import BROWSER_MODE
+
+    request = session.request()
+    try:
+        binding = invocation.get('paperclip_binding')
+        if binding != session.entry.get('paperclip_binding') or not allows_running(
+                request['project_id'], request['profile'], binding, browser=invocation['mode'] == BROWSER_MODE):
+            return 'revoked'
+        return None
+    except ERRORS:
+        return 'readiness-lost'
+
+
+def settle_paperclip(journal, session, run_id, output_fd=None, *, outcome='stopped', proof=None):
+    """Stop this invocation only and preserve the authorized grant after verified cleanup."""
+    from paperclip_pc01 import prepare_settlement, read_settlement, settlement_entry
+
+    invocation = paperclip_run(session)
+    if invocation is None or invocation['run_id'] != run_id:
+        if output_fd is None:
+            settled = read_settlement(run_id, session.session_id)
+            if settled is not None:
+                return settled
+        raise SessionError('Paperclip invocation is no longer active')
+    state = session.entry['state']
+    if state in TERMINAL:
+        drain_boot_receipts(sid=session.session_id, journal=journal)
+        return publish_paperclip_settlement(session, invocation)
+    cap_reason = paperclip_cap_stop_reason(session, invocation)
+    if cap_reason is not None:
+        ended = stop(journal, session, cap_reason)
+        return read_settlement(run_id, session.session_id) or ended
+    if state == 'authorized':
+        prepared = settlement_entry(run_id, session.session_id)
+        if session.observe()[0] != 'absent' or os.path.lexists(session.output):
+            if prepared is not None:
+                raise SessionError('Unexpected resources after Paperclip grant restoration')
+            ended = stop(journal, session, 'proof-incomplete')
+            return read_settlement(run_id, session.session_id) or ended
+        if prepared is None:
+            # The bridge may have staged its marker and exited before the
+            # controller saved or started a worker.
+            wait_for_cleanup(session, session.entry['identity'])
+            prepare_settlement(run_id, result(session.entry), outcome, proof=proof)
+        remove_channel(session)
         sync_directory(session.record)
+        return publish_paperclip_settlement(session, invocation)
+    if state in {'stopping', 'recovery_required'}:
+        ended = stop(journal, session, 'proof-incomplete')
+        return read_settlement(run_id, session.session_id) or ended
+    if state not in {'starting', 'running'}:
+        raise SessionError('Paperclip invocation cannot be settled')
+    if output_fd is not None:
+        try:
+            output = session.output.lstat()
+        except FileNotFoundError:
+            if settlement_entry(run_id, session.session_id) is None:
+                raise SessionError('Paperclip invocation output is missing') from None
+        else:
+            if not os.path.samestat(os.fstat(output_fd), output):
+                raise SessionError('Paperclip invocation output has changed')
+    ended = return_to_grant(journal, session, paperclip=invocation, outcome=outcome, proof=proof)
+    if ended['state'] in TERMINAL and ended.get('settlement') != 'confirmed':
+        return read_settlement(run_id, session.session_id) or ended
+    return ended
 
 
 def stop(journal, session, reason='stopped'):
@@ -992,20 +1181,34 @@ def stop(journal, session, reason='stopped'):
     if entry['state'] in TERMINAL:
         if agent:
             drain_boot_receipts(sid=sid, journal=journal)
+            pilot = paperclip_run(session)
+            if pilot is not None:
+                publish_paperclip_settlement(session, pilot)
         return result(entry)
+    from paperclip_pc01 import AGENT as PAPERCLIP_AGENT
+
+    paperclip = agent and session.request()['agent_id'] == PAPERCLIP_AGENT
+    stopping = {**entry, 'state': 'stopping', 'reason': None}
+    if paperclip:
+        # The worker may be interrupted again before physical drain can
+        # produce its settlement intent. Retain the requested disposition
+        # alongside any later cleanup diagnostic.
+        if reason != 'revoked':
+            reason = entry.get('stop_reason', reason)
+        stopping['stop_reason'] = reason
     withdrawn = None
     withdrawal_failed = False
     if agent:
         req = session.request()
         permit = permit_path(req['project_id'], req['agent_id'])
         try:
-            withdrawn = withdraw(permit, entry)
+            withdrawn = withdraw(permit, entry, revoked=True) if paperclip and reason == 'revoked' else withdraw(permit, entry)
         except ERRORS:
             # The durable stopping checkpoint independently bars dispatch when
             # /run is unavailable. Still drain on failure of either store.
             withdrawal_failed = True
     try:
-        session.entry = entry = journal.save(sid, {**entry, 'state': 'stopping', 'reason': None})
+        session.entry = entry = journal.save(sid, stopping)
     except ERRORS:
         # A failed journal checkpoint cannot keep a verified service alive.
         drain_and_confirm(session)
@@ -1013,6 +1216,7 @@ def stop(journal, session, reason='stopped'):
             wait_response_reader(withdrawn)
         raise
     uncertain = 'unit-unconfirmed'
+    settling_paperclip = False
     try:
         drain_known(session)
         uncertain = 'identity-unconfirmed'
@@ -1032,6 +1236,8 @@ def stop(journal, session, reason='stopped'):
             retained = retained_reader_receipt(permit, entry)
             if retained is not None:
                 wait_response_reader(retained)
+                if paperclip and retained.name.startswith(sid + REVOKED_RECEIPT_TAG):
+                    reason = 'revoked'
             elif withdrawal_failed or withdrawn is not None:
                 raise SessionError('Missing withdrawal evidence')
             elif entry['binding'] is not None:
@@ -1042,6 +1248,21 @@ def stop(journal, session, reason='stopped'):
                         {session.unit, BROWSER_PREFIX + sid + '.service'} & resource_units()):
                     raise SessionError('Prior reader cleanup unconfirmed')
         uncertain = 'output-unconfirmed'
+        pilot = paperclip_run(session)
+        if pilot is not None:
+            from paperclip_pc01 import check_settlement_request, prepare_settlement, settlement_entry
+
+            settling_paperclip = True
+            prepared = settlement_entry(pilot['run_id'], sid)
+            if prepared is not None:
+                check_settlement_request(prepared, session.request())
+                if prepared['state'] in TERMINAL and reason != 'revoked':
+                    reason = prepared['reason']
+        ending = {**entry, 'binding': None, 'invocation': None, 'identity': identity, 'reason': reason,
+                  'state': 'finished' if reason in {'proof-passed', 'stopped', 'revoked'} else 'failed'}
+        ending.pop('stop_reason', None)
+        if pilot is not None:
+            prepare_settlement(pilot['run_id'], result(ending), 'revoked' if reason == 'revoked' else 'stopped')
         if os.path.lexists(session.output):
             private_directory(session.record)
             with os.fdopen(private_file(session.output, 65536), 'rb') as output:
@@ -1055,23 +1276,30 @@ def stop(journal, session, reason='stopped'):
             session.output.unlink()
             sync_directory(session.record)
         remove_channel(session)
-        terminal = journal.save(sid, {**entry, 'binding': None, 'invocation': None,
-                                        'identity': identity, 'reason': reason,
-                                        'state': 'finished' if reason in {
-                                            'proof-passed', 'stopped', 'revoked'} else 'failed'})
+        if pilot is not None:
+            sync_directory(session.record)
+        terminal = journal.save(sid, ending)
     except CleanupPending as exc:
         uncertain = exc.args[0]
     except ERRORS:
-        pass
+        if settling_paperclip:
+            # The verified worker was already drained. Keep the exact
+            # marker and stopping checkpoint for a retry when I/O recovers.
+            raise
     else:
         if agent and retained is not None and retained.suffix == '.withdrawn':
             forget_withdrawal(entry, retained)
+        if pilot is not None:
+            session.entry = terminal
+            publish_paperclip_settlement(session, pilot)
         return result(terminal)
     return result(journal.save(sid, {**entry, 'state': 'recovery_required', 'reason': uncertain}))
 
 
-def return_to_grant(journal, session):
+def return_to_grant(journal, session, *, paperclip=None, outcome='stopped', proof=None):
     entry = session.entry
+    settling_paperclip = False
+    stop_reason = 'proof-incomplete'
     try:
         drain_and_confirm(session)
         deadline = time.monotonic() + 3
@@ -1082,13 +1310,34 @@ def return_to_grant(journal, session):
         verified_binding(session, expected_binding=entry['binding'])
         with permit_lock():
             if not permitted(session):
+                if paperclip is not None:
+                    stop_reason = 'revoked'
                 raise SessionError('Agent permission was withdrawn')
-            os.close(private_file(session.output, 65536))
-            session.output.unlink()
+            ending = {**entry, 'state': 'authorized', 'invocation': None}
+            if paperclip is not None:
+                from paperclip_pc01 import prepare_settlement, settlement_entry
+
+                settling_paperclip = True
+                existing = settlement_entry(paperclip['run_id'], session.session_id)
+                if existing is None or os.path.lexists(session.output):
+                    os.close(private_file(session.output, 65536))
+                prepare_settlement(paperclip['run_id'], result(ending), outcome, proof=proof)
+                session.output.unlink(missing_ok=True)
+            else:
+                os.close(private_file(session.output, 65536))
+                session.output.unlink()
             remove_channel(session)
-            session.entry = journal.save(session.session_id, {**entry, 'state': 'authorized', 'invocation': None})
+            if paperclip is not None:
+                sync_directory(session.record)
+            session.entry = journal.save(session.session_id, ending)
     except ERRORS:
-        return stop(journal, session, 'proof-incomplete')
+        if settling_paperclip:
+            # This invocation stays fenced by its marker. Retry preparation
+            # or the grant checkpoint while the exact evidence still exists.
+            raise
+        return stop(journal, session, stop_reason)
+    if paperclip is not None:
+        return publish_paperclip_settlement(session, paperclip)
     return result(session.entry)
 
 
@@ -1113,7 +1362,10 @@ def complete_channel(journal, session, output_fd, completed):
 
 def refresh(journal, session):
     entry = session.entry
+    pilot = paperclip_run(session)
     if entry['state'] in TERMINAL | {'recovery_required'}:
+        if pilot is not None and entry['state'] in TERMINAL:
+            settle_paperclip(journal, session, pilot['run_id'])
         return result(entry)
     if entry['state'] in {'authorized', 'starting', 'running'} and session.request()['profile'] in AGENT_PROFILES:
         try:
@@ -1122,14 +1374,36 @@ def refresh(journal, session):
             allowed = False
         if not allowed:
             return stop(journal, session, 'revoked')
+    if pilot is not None:
+        from paperclip_pc01 import settlement_entry
+
+        cap_reason = paperclip_cap_stop_reason(session, pilot)
+        if cap_reason is not None:
+            return stop(journal, session, cap_reason)
+        if settlement_entry(pilot['run_id'], session.session_id) is not None:
+            return settle_paperclip(journal, session, pilot['run_id'])
     if entry['state'] == 'authorized':
         try:
             verified_binding(session, identity_slot='s', expected_binding=entry['binding'], live=True)
-            return result(entry)
         except ERRORS:
             return stop(journal, session, 'binding-changed')
+        # A bridge can disappear after marking the invocation and before enqueue.
+        if pilot is not None and time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= pilot['deadline']:
+            return settle_paperclip(journal, session, pilot['run_id'], outcome='timed-out')
+        return result(entry)
     if entry['state'] in {'reserved', 'stopping'}:
         return stop(journal, session, 'start-failed')
+    if pilot is not None and time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= pilot['deadline']:
+        # The kernel and worker enforce expiry independently. Reconciliation
+        # can collect an orphan while preserving a proof completed in time.
+        from paperclip_pc01 import read_operation
+
+        try:
+            proof = read_operation(session, pilot)
+        except ERRORS:
+            proof = None
+        return settle_paperclip(journal, session, pilot['run_id'],
+                                outcome='passed' if proof else 'timed-out', proof=proof)
     try:
         state, invocation = session.observe()
     except ERRORS:
@@ -1142,6 +1416,10 @@ def refresh(journal, session):
     if state == 'deactivating':
         return result({**entry, 'state': 'stopping'})
     if state in STOPPED:
+        if pilot is not None:
+            # The broker owns the result and exact open output inode. The
+            # deadline above is the fallback when the broker is lost.
+            return result(entry)
         try:
             passed = entry['invocation'] is not None and session.proof() == 'passed'
         except ERRORS:
@@ -1208,12 +1486,22 @@ def start(journal, project_id, generation, agent_id, *, profile=PROFILE, service
         raise SessionError('Unsupported registered executor profile')
     policy = grant_services(profile, services) if services is not None else None
     agent = profile in AGENT_PROFILES
+    from paperclip_pc01 import MANAGED_GRANT_AGENTS
+
+    paperclip_binding = None
+    if agent_id in MANAGED_GRANT_AGENTS:
+        from paperclip_project_cap import live_binding
+
+        if not agent or not (paperclip_binding := live_binding(project_id)):
+            raise SessionError('Managed Paperclip grants require an approved project mapping')
     with recover_on_storage_error(project=project_id, agent=agent_id) if agent else nullcontext():
         previous = journal.generation(generation)
     if previous is not None:
         request = previous['request']
         if (request['project_id'], request['agent_id'], request['profile']) != (project_id, agent_id, profile):
             raise SessionError('Proof generation already belongs to another request')
+        if previous.get('paperclip_binding') != paperclip_binding:
+            raise SessionError('Proof generation belongs to a different Paperclip grant binding')
         if previous['binding'] is not None and grant_services(profile, previous['binding'].get('services')) != grant_services(profile, policy):
             raise SessionError('Proof generation already belongs to another service policy')
         return refresh(journal, DurableSession(journal.base, request['session_id'], previous))
@@ -1224,11 +1512,12 @@ def start(journal, project_id, generation, agent_id, *, profile=PROFILE, service
             with recover_on_storage_error(project=project_id, agent=agent_id):
                 locks.enter_context(update_read_lock())
             with replacement(journal, project_id, agent_id):
-                return issue(journal, project_id, generation, agent_id, profile, services=policy)
+                return issue(journal, project_id, generation, agent_id, profile, services=policy,
+                             paperclip_binding=paperclip_binding)
     return issue(journal, project_id, generation, agent_id, profile)
 
 
-def issue(journal, project_id, generation, agent_id, profile, *, services=None):
+def issue(journal, project_id, generation, agent_id, profile, *, services=None, paperclip_binding=None):
     agent = profile in AGENT_PROFILES
     if journal.ambiguous_dirs:
         raise SessionError('Untracked executor resources require administrator recovery')
@@ -1250,9 +1539,11 @@ def issue(journal, project_id, generation, agent_id, profile, *, services=None):
         raise SessionError('Session ID collision')
     request = {'schema': 1, 'session_id': sid, 'project_id': project_id,
                'generation': generation, 'agent_id': agent_id, 'profile': profile}
-    entry = journal.save(sid, {'request': request, 'nonce': secrets.token_hex(16),
-                               'state': 'reserved', 'binding': None, 'invocation': None,
-                               'identity': None, 'reason': None})
+    entry = {'request': request, 'nonce': secrets.token_hex(16), 'state': 'reserved', 'binding': None,
+             'invocation': None, 'identity': None, 'reason': None}
+    if paperclip_binding is not None:
+        entry['paperclip_binding'] = paperclip_binding
+    entry = journal.save(sid, entry)
     session = DurableSession(journal.base, sid, entry)
     try:
         if session.observe()[0] != 'absent' or os.path.lexists(RUNTIME / session.runtime_directory):
@@ -1276,8 +1567,75 @@ def issue(journal, project_id, generation, agent_id, profile, *, services=None):
     return enqueue(journal, session, identity, binding)
 
 
-def enqueue(journal, session, identity, binding):
+def writer_conflict(journal, session, binding, paperclip):
+    writers = {CHECKOUT_RW, 'developer'}
+    if session.request()['profile'] not in writers:
+        return None
+    # These checked records share the registry lock through enqueue. Match
+    # the pinned root as well as the registration to handle aliases safely.
+    for sid, entry in journal.records.items():
+        if (sid == session.session_id or entry['state'] not in {'starting', 'running', 'stopping', 'recovery_required'}
+                or entry['request']['profile'] not in writers):
+            continue
+        other = entry['binding']
+        same_checkout = (entry['request']['project_id'] == session.request()['project_id']
+                         or other is not None and other['source'][0][:2] == binding['source'][0][:2])
+        if not same_checkout:
+            continue
+        marker = None if paperclip else paperclip_run(DurableSession(journal.base, sid, entry))
+        if paperclip or marker is not None:
+            return sid, marker['run_id'] if marker is not None else None
+    return None
+
+
+def audit_writer_conflict(base, session, paperclip, conflict):
+    # Called at the actual refusal under the registry lock. Keep only the last
+    # 32 decisions in root-private state and leave the refusal in force on I/O errors.
+    path = base / 'paperclip-writer-conflicts.json'
     try:
+        holder, holder_run = conflict
+        event = {
+            'reason': 'writer-conflict',
+            'request_session': session.session_id,
+            'request_generation': session.request()['generation'],
+            'request_run': paperclip['run_id'] if paperclip is not None else None,
+            'holder_session': holder,
+            'holder_run': holder_run,
+        }
+        private_directory(base)
+        try:
+            with os.fdopen(private_file(path, 16 * 1024), 'rb') as stream:
+                events = json.load(stream)
+        except FileNotFoundError:
+            events = []
+        if isinstance(events, list):
+            replace_private(path, encoded([*events[-31:], event]), scratch='.paperclip-writer-conflicts.tmp')
+    except ERRORS:
+        pass
+
+
+def enqueue(journal, session, identity, binding, *, listener=None, paperclip=None):
+    conflict = writer_conflict(journal, session, binding, paperclip is not None)
+    if conflict is not None:
+        audit_writer_conflict(journal.base, session, paperclip, conflict)
+        if session.entry['state'] == 'reserved':
+            return stop(journal, session, 'start-failed')
+        raise SessionError('A developer worker already occupies the pilot checkout')
+    if listener is not None and paperclip is None:
+        # Preserve existing terminal preparation and its refusal semantics.
+        endpoint = session.record / 'terminal.sock'
+        listener.bind(str(endpoint))
+        endpoint.chmod(0o666)
+        listener.listen(1)
+    try:
+        if paperclip is not None:
+            endpoint = session.record / 'paperclip-lease.sock'
+            listener.bind(str(endpoint))
+            # The private reservation protects the host name. The trusted
+            # pilot launcher attaches before dropping credentials.
+            endpoint.chmod(0o600)
+            listener.listen(1)
+            replace_private(session.record / 'paperclip-pc01.json', encoded(paperclip))
         fd = os.open(session.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
         os.close(fd)
         sync_directory(session.record)
@@ -1292,15 +1650,30 @@ def enqueue(journal, session, identity, binding):
         return stop(journal, session, 'start-failed')
 
 
-def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listener=None, read_tools=False):
+def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listener=None,
+             read_tools=False, paperclip=None):
+    from paperclip_pc01 import BROWSER_MODE, MANAGED_GRANT_AGENTS
+
+    if agent_id in MANAGED_GRANT_AGENTS and paperclip is None:
+        raise SessionError('Managed Paperclip grants require authenticated Paperclip dispatch')
     session = lookup(journal, sid)
     request = session.request()
     if (profile not in AGENT_PROFILES or
             (profile, project_id, generation, agent_id) !=
             tuple(request[k] for k in ('profile', 'project_id', 'generation', 'agent_id'))):
         raise SessionError('No matching agent grant')
-    if session.entry['state'] != 'authorized' or not permitted(session):
+    if session.entry['state'] != 'authorized' or not permitted(session) or paperclip_run(session) is not None:
         raise SessionError('Agent grant is no longer available')
+    if paperclip is not None:
+        from paperclip_project_cap import allows, read
+
+        cap_revision = identifier(paperclip.get('cap_revision'))
+        binding = paperclip.get('paperclip_binding')
+        browser = paperclip.get('mode') == BROWSER_MODE
+        if (agent_id not in MANAGED_GRANT_AGENTS or binding != session.entry.get('paperclip_binding')
+                or browser and session.entry['binding'].get('services') != ['browser']
+                or not allows(read(project_id), profile, revision=cap_revision, binding=binding, browser=browser)):
+            raise SessionError('Paperclip project cap does not permit this dispatch')
     if session.observe()[0] != 'absent':
         raise SessionError('Previous executor unit still awaits collection')
     try:
@@ -1322,16 +1695,13 @@ def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listene
             # the old unit is absent. Emergency recovery can identify a new
             # unit before its launcher publishes its fresh invocation.
             publish_permit(session.entry)
-    if listener is not None:
-        if profile != ('read-only' if read_tools else 'developer'):
-            raise SessionError('Terminal requires a developer grant')
-        endpoint = session.record / 'terminal.sock'
-        listener.bind(str(endpoint))
-        # The root-only reservation protects the host name. The launcher
-        # connects to the pinned endpoint after dropping credentials.
-        endpoint.chmod(0o666)
-        listener.listen(1)
-    return enqueue(journal, session, session.entry['identity'], session.entry['binding'])
+    if paperclip is not None:
+        if listener is None or read_tools:
+            raise SessionError('Paperclip launch requires its private lease')
+    elif listener is not None and profile != ('read-only' if read_tools else 'developer'):
+        raise SessionError('Terminal requires a developer grant')
+    return enqueue(journal, session, session.entry['identity'], session.entry['binding'],
+                   listener=listener, paperclip=paperclip)
 
 
 def launch(journal, session, nonce):
@@ -1340,6 +1710,13 @@ def launch(journal, session, nonce):
     if (entry['state'] != 'starting' or entry['invocation'] is not None
             or nonce != entry['nonce']):
         raise SessionError('Executor launch is not reserved')
+    from paperclip_pc01 import MANAGED_GRANT_AGENTS
+
+    invocation_marker = paperclip_run(session)
+    if session.request()['agent_id'] in MANAGED_GRANT_AGENTS and (
+            invocation_marker is None or paperclip_cap_stop_reason(session, invocation_marker) is not None
+            or not entry.get('paperclip_binding')):
+        raise SessionError('Managed Paperclip grants require a current authenticated reservation')
     if session.request()['profile'] in AGENT_PROFILES and not permitted(session):
         raise SessionError('Agent permission was withdrawn')
     state, invocation = session.observe()
@@ -1360,8 +1737,17 @@ def launch(journal, session, nonce):
                 raise SessionError('Agent permission was withdrawn')
             publish_permit(session.entry)
     try:
-        launch_registered_locked(session, binding=entry['binding'], hold_seconds=20)
+        launch_registered_locked(session, binding=entry['binding'], hold_seconds=20,
+                                 paperclip=invocation_marker)
     except ERRORS as exc:
+        from paperclip_pc01 import BROWSER_MODE
+
+        if invocation_marker is not None and invocation_marker['mode'] == BROWSER_MODE:
+            import traceback
+
+            frame = traceback.extract_tb(exc.__traceback__)[-1]
+            print(f'Paperclip browser launch failed: {type(exc).__name__} '
+                  f'{Path(frame.filename).name}:{frame.lineno}', flush=True)
         if os.path.lexists(session.record / 'terminal.sock'):
             import syslog
             import traceback
@@ -1424,12 +1810,12 @@ def reconcile(*, restart=False, project_id=None, revoke=False):
         journal = Journal()
     blocked = []
     for sid, entry in journal.records.items():
-        if entry['state'] in TERMINAL:
-            continue
         if project_id is not None and entry['request']['project_id'] != project_id:
             continue
         session = DurableSession(journal.base, sid, entry)
         try:
+            if entry['state'] in TERMINAL and paperclip_run(session) is None:
+                continue
             if restart or revoke:
                 observed = stop(journal, session, 'controller-restarted' if restart else 'revoked')
             else:
@@ -1450,6 +1836,9 @@ def assert_idle():
     journal = Journal()
     if any(entry['state'] not in TERMINAL for entry in journal.records.values()):
         raise SessionError('Executor update refused: stop or recover all sessions before swapping code')
+    if any(paperclip_run(DurableSession(journal.base, sid, entry)) is not None
+           for sid, entry in journal.records.items()):
+        raise SessionError('Executor update refused: pending Paperclip settlement')
     if require_tracked_resources(journal):
         raise SessionError('Executor update refused: transient units or runtime directories remain')
     if boot_receipts():
@@ -1606,6 +1995,23 @@ def main(argv):
                 with recover_on_storage_error(sid=sid):
                     session = lookup(journal, sid)
                 return stop(journal, session) if action == 'stop' else refresh(journal, session)
+        case ['stop-paperclip', sid, run_id]:
+            return stop_paperclip_run(sid, run_id)
+        case ['set-paperclip-project-cap', project, revision, profile, *selection]:
+            from paperclip_project_cap import StaleRevision, set_cap
+
+            services = None
+            if selection:
+                if len(selection) != 2 or selection[0] != '--services' or selection[1] not in ('', 'browser'):
+                    raise SessionError('Expected --services with browser or an empty selection')
+                services = ['browser'] if selection[1] else []
+            with update_read_lock(), registry_lock():
+                require_current_installation()
+                try:
+                    return set_cap(project, revision, profile, services=services)
+                except StaleRevision as exc:
+                    print('DevStack executor: ' + str(exc), file=sys.stderr)
+                    raise SystemExit(PAPERCLIP_CAP_STALE_EXIT) from None
         case ['launch', sid, nonce]:
             close_inherited_fds()
             with registry_lock():
@@ -1613,7 +2019,7 @@ def main(argv):
                 journal = Journal()
                 launch(journal, lookup(journal, sid), nonce)
         case _:
-            raise SessionError('Expected grant, start, status, stop or retire with exact session arguments')
+            raise SessionError('Expected a supported controller command with exact arguments')
 
 
 if __name__ == '__main__':

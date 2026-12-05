@@ -1,168 +1,144 @@
-import { useEffect, useState } from 'react'
-import { AiPanel, type AccessProfile, type AiProject, type AiSession, type AiProvider, type DeveloperService,
-  type ManagedAgent, type PanelList } from './ai-panel'
-import { Button } from '@/components/ui/button'
+import { useEffect, useId, useRef, useState } from 'react'
+import { AiPanel, type AiSession, type PanelList, type PanelRead } from './ai-panel'
+import { PanelMessage, ReadNotice, StateBadge, type UnavailableRead } from './ai-panel/panel-state'
+import { PaperclipAccess } from './ai-panel/paperclip-access'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { request, runOperation } from '@/lib/api'
-import { useChatDraft } from './use-chat-draft'
+import { capChangeNeedsDrain, confirmsCapChange, confirmedStopOutcome, isPaperclipSnapshot, paperclipRoutes, samePaperclipRun,
+  type PaperclipSnapshot, type ProjectCapChange, type RunTarget } from '@/lib/paperclip-panel'
 
-type Receipt = { session_id: string; project_id: string; agent_id: string; profile: AccessProfile;
-  state: AiSession['state']; services?: DeveloperService[] }
-type Snapshot = {
-  agent?: string; agents: ManagedAgent[]; admin: boolean
-  availability: { state: 'ready' | 'offline' | 'loading' | 'unknown'; models: string[] }
-  projects: { id: string; name: string; eligible: boolean; developer_available: boolean;
-    available_services: DeveloperService[] }[]
-  sessions: Receipt[]; last_response?: Record<string, string>
-}
-type Reply = { state: 'idle' | 'streaming' | 'executing' | 'complete' | 'cancelled' | 'failed'
-  response_id: string | null; text: string; tools: { tool: string; result: string }[]; error: string | null }
-type Mutation = { op: string; project: string; agent?: string; session?: string; profile?: AccessProfile; error?: string }
-
-const responseLabel: Record<Reply['state'], string> = {
-  idle: 'Brak odpowiedzi', streaming: 'Odbieranie odpowiedzi', executing: 'Wykonywanie narzędzi w sesji',
-  complete: 'Zakończono', cancelled: 'Anulowano odbiór odpowiedzi', failed: 'Żądanie nie powiodło się',
-}
-const terminal = (receipt: Receipt) => receipt.state === 'finished' || receipt.state === 'failed'
-
-function useRead<T>(url: string | null, revision: number) {
-  const [received, setReceived] = useState<{ url: string; revision: number; value?: T; error?: string }>()
-  useEffect(() => {
-    if (!url) return
-    const controller = new AbortController()
-    let timer: ReturnType<typeof setTimeout>
-    async function read() {
-      try {
-        const value = await request<T>('GET', url!, undefined, undefined, controller.signal)
-        if (!controller.signal.aborted) setReceived({ url: url!, revision, value })
-      } catch {
-        if (!controller.signal.aborted) setReceived({ url: url!, revision, error: 'Nie udało się potwierdzić stanu w DevStack.' })
-      } finally {
-        if (!controller.signal.aborted) timer = setTimeout(read, document.hidden ? 10000 : 1500)
-      }
-    }
-    void read()
-    return () => { controller.abort(); clearTimeout(timer) }
-  }, [url, revision])
-  return received?.url === url ? received : undefined
-}
+const integrationLabels = { blocked: 'Zablokowana', unknown: 'Stan nieznany', verified: 'Zweryfikowana' }
+const readTimeoutMs = 10000
+const snapshotMaxAgeMs = 5000
+type Observation = UnavailableRead | { state: 'ready'; value: PaperclipSnapshot; expiresAt: number }
 
 export function LocalAiView({ csrf }: { csrf: string }) {
-  const [revision, setRevision] = useState(0)
-  const [project, setProject] = useState('')
-  const [agent, setAgent] = useState('')
-  const [modelChoice, setModelChoice] = useState('')
-  const [mutation, setMutation] = useState<Mutation>()
-  const state = useRead<Snapshot>('/api/ai/state', revision)
-  const snapshot = state?.value
-  const selectedAgent = snapshot?.agents.find(item => item.id === agent) ?? snapshot?.agents[0]
-  const selected = snapshot?.projects.some(p => p.id === project) ? project : snapshot?.projects[0]?.id
-  const assigned = (id: string) => snapshot?.sessions.find(row => row.agent_id === selectedAgent?.id && row.project_id === id && !terminal(row))
-  const active = selected ? assigned(selected) : undefined
-  const localModelSelected = !!selectedAgent && selectedAgent.id === snapshot?.agent
-  const responseSessionId = localModelSelected ? active?.session_id ?? (selected && snapshot?.last_response?.[selected]) : undefined
-  const response = useRead<Reply>(responseSessionId && selected && snapshot?.admin ? '/api/ai/response/' + selected + '/' + responseSessionId : null, revision)
-  const busy = !!mutation && !mutation.error
-  const enabled = !!snapshot?.admin && !busy
-  const reply = response?.value
-  const availability = snapshot?.availability
-  const models = availability?.state === 'ready' ? availability.models : []
-  const model = models.includes(modelChoice) ? modelChoice : models[0]
-  const unavailable = state?.error ? { state: 'error' as const, message: state.error } : { state: 'loading' as const }
-  const draftScope = snapshot && (snapshot.admin
-    ? JSON.stringify([selectedAgent?.id, selected, active?.session_id]) : null)
-  // Keep the visible draft while refreshing. Sending requires both reads from the current revision.
-  const readsConfirmed = state?.revision === revision && response?.revision === revision
-  const chatTarget = enabled && readsConfirmed && localModelSelected && selected && model && active?.state === 'authorized' && reply &&
-    reply.state !== 'streaming' && reply.state !== 'executing'
-    ? { project: selected, session: active.session_id, model }
-    : undefined
-  const draft = useChatDraft(draftScope, chatTarget)
+  const title = useId()
+  const [observation, setObservation] = useState<Observation>({ state: 'loading' })
+  const [pending, setPending] = useState(false)
+  const [refresh, setRefresh] = useState(0)
+  const [error, setError] = useState<string>()
+  const mutation = useRef(false)
+  const readGeneration = useRef(0)
 
-  async function operate(op: string, body: Record<string, unknown>, target: Mutation) {
-    draft.invalidateSubmission()
-    setMutation(target)
-    let failure: string | undefined
-    const result = await runOperation('/api/ai/' + op, csrf, body, {
-      title: 'Operacja AI',
-      onError: error => { failure = error instanceof Error ? error.message : 'Odmowa operacji.' },
-    })
-    setRevision(value => value + 1)
-    if (result !== undefined) setMutation(undefined)
-    else if (failure !== undefined) setMutation({ ...target, error: failure })
+  useEffect(() => {
+    if (pending) return
+    const generation = readGeneration.current
+    let cancelled = false
+    let controller: AbortController | undefined
+    let pollTimer: ReturnType<typeof setTimeout>
+    let deadline: ReturnType<typeof setTimeout>
+    const stale = () => cancelled || generation !== readGeneration.current
+    async function poll() {
+      const read = new AbortController()
+      controller = read
+      deadline = setTimeout(() => read.abort(), readTimeoutMs)
+      try {
+        const reply = await request<unknown>('GET', paperclipRoutes.state, undefined, undefined, read.signal)
+        if (!stale() && !read.signal.aborted) setObservation(isPaperclipSnapshot(reply)
+          ? { state: 'ready', value: reply, expiresAt: performance.now() + snapshotMaxAgeMs } : { state: 'unknown' })
+      } catch {
+        if (!stale()) setObservation({ state: 'unknown' })
+      } finally {
+        clearTimeout(deadline)
+        if (!stale()) pollTimer = setTimeout(poll, document.hidden ? 10000 : 1500)
+      }
+    }
+    void poll()
+    return () => {
+      cancelled = true
+      controller?.abort()
+      clearTimeout(deadline)
+      clearTimeout(pollTimer)
+    }
+  }, [pending, refresh])
+
+  useEffect(() => {
+    if (observation.state !== 'ready') return
+    const timer = setTimeout(() => setObservation(current => current === observation ? { state: 'unknown' } : current),
+      Math.max(0, observation.expiresAt - performance.now()))
+    return () => clearTimeout(timer)
+  }, [observation])
+
+  async function operate(action: () => Promise<unknown>, failure: string) {
+    if (mutation.current) return
+    mutation.current = true
+    ++readGeneration.current
+    setPending(true)
+    setError(undefined)
+    try {
+      if (await action() === undefined) setError(failure)
+    } finally {
+      // Refresh capabilities and receipts before accepting another command.
+      setObservation({ state: 'loading' })
+      mutation.current = false
+      setPending(false)
+      setRefresh(value => value + 1)
+    }
   }
 
-  const providers: PanelList<AiProvider> = availability ? { state: 'ready', value: [{
-    id: 'llama-cpp', name: 'Lokalny llama.cpp', state: availability.state,
-    models: { state: 'ready', value: models.map(id => ({ id, name: id, state: 'ready' as const })) },
-  } as AiProvider] } : unavailable
-  const projects: PanelList<AiProject> = snapshot ? { state: 'ready', value: snapshot.projects.map(p => {
-    const row = assigned(p.id)
-    const transition = row && ['reserved', 'stopping', 'recovery_required'].includes(row.state)
-    return { ...p, sessionId: row?.session_id ?? null, services: row?.services,
-      developerAvailable: p.developer_available, availableServices: p.available_services,
-      access: transition ? { state: 'unknown' } :
-      !p.eligible && !row ? { state: 'error', message: 'Projekt wymaga gotowego, izolowanego środowiska Laravel.' } :
-        { state: 'ready', value: row?.profile ?? 'none' },
-      profileChange: mutation?.op === 'profile' && mutation.agent === selectedAgent?.id && mutation.project === p.id && mutation.profile ?
-        (mutation.error ? { state: 'error', message: mutation.error } : { state: 'pending', profile: mutation.profile }) : undefined }
-  }) } : unavailable
-  const sessions: PanelList<AiSession> = snapshot ? { state: 'ready', value: snapshot.sessions.map(row => ({
-    id: row.session_id, agentName: snapshot.agents.find(item => item.id === row.agent_id)?.name ?? row.agent_id, state: row.state,
-    projectName: snapshot.projects.find(p => p.id === row.project_id)?.name ?? row.project_id,
-    stop: mutation?.op === 'stop' && mutation.session === row.session_id ?
-      (mutation.error ? { state: 'error', message: mutation.error, canRetry: true } : { state: 'pending' }) :
-      { state: snapshot.admin && !busy ? 'available' : 'unavailable' },
-  })) } : unavailable
+  function freshSnapshot() {
+    return observation.state === 'ready' && performance.now() < observation.expiresAt ? observation.value : undefined
+  }
+  const state: PanelRead<PaperclipSnapshot> = observation.state === 'ready' && !freshSnapshot()
+    ? { state: 'unknown' } : observation
 
-  return <div className="space-y-3">
-    {snapshot && !snapshot.admin && <p role="status">Przydziały, sesje i rozmowy wymagają zalogowania hasłem administratora.</p>}
-    <AiPanel providers={providers} projectAccess={{
-      agents: snapshot?.agents ?? [], selectedAgentId: selectedAgent?.id ?? null, projects,
-      onAgentChange: id => {
-        if (id !== selectedAgent?.id) draft.invalidateSubmission()
-        setAgent(id)
+  function changeCap(change: ProjectCapChange) {
+    const project = freshSnapshot()?.projects.find(item => item.project_id === change.project_id)
+    const cap = project?.cap
+    if (!cap || cap.revision !== change.previous_revision || !project.set_cap_profiles.includes(change.profile)) return
+    const failure = change.profile === 'none' ? 'Nie potwierdzono cofnięcia dostępu i zakończenia sesji projektu.' :
+      capChangeNeedsDrain(cap.profile, change.profile) ? 'Nie potwierdzono obniżenia limitu i zakończenia sesji projektu.' :
+        'Nie potwierdzono zmiany limitu dostępu. Sprawdź stan projektu po odświeżeniu.'
+    void operate(() => runOperation(paperclipRoutes.access, csrf, change, {
+      title: 'Zmiana limitu dostępu',
+      onResult: reply => {
+        if (!confirmsCapChange(reply, change, cap.profile)) throw new Error(failure)
+        return change.profile === 'none' ? 'Cofnięto dostęp do projektu' : 'Potwierdzono zmianę limitu dostępu'
       },
-      selectedProjectId: selected ?? null, onProjectChange: id => {
-        if (id !== selected) draft.invalidateSubmission()
-        setProject(id)
+      formatError: () => new Error(failure),
+    }), failure)
+  }
+
+  function stopRun(target: RunTarget) {
+    const snapshot = freshSnapshot()
+    if (snapshot?.active.state !== 'confirmed' || !snapshot.active.runs.some(run =>
+      samePaperclipRun(run, target) && run.can_stop && run.state !== 'stopping')) return
+    const failure = `Nie potwierdzono zatrzymania uruchomienia ${target.run_id}.`
+    void operate(() => runOperation(paperclipRoutes.stop, csrf, target, {
+      title: 'Zatrzymywanie uruchomienia',
+      onResult: reply => {
+        const outcome = confirmedStopOutcome(reply, target)
+        if (!outcome) throw new Error(failure)
+        const title = `${outcome.label} · ${target.run_id}`
+        return outcome.stopped ? title : { kind: 'info', title }
       },
-      onRequestProfileChange: snapshot?.admin ? change => {
-        if (busy) return
-        const target = { op: 'profile', project: change.projectId, agent: change.agentId, profile: change.profile }
-        void operate('profile', { project: change.projectId, agent: change.agentId, profile: change.profile, services: change.services,
-          previous: change.previousSessionId, generation: crypto.randomUUID().replaceAll('-', '') }, target)
-      } : undefined,
-    }} agentSessions={{ sessions, onRequestStop: snapshot?.admin ? id => {
-      const row = snapshot.sessions.find(item => item.session_id === id)
-      if (row && !busy) void operate('stop', { project: row.project_id, agent: row.agent_id, session: id },
-        { op: 'stop', project: row.project_id, agent: row.agent_id, session: id })
-    } : undefined }} />
-    {snapshot?.admin && localModelSelected && <Card>
-      <CardHeader><CardTitle aria-level={2}>Zadanie dla modelu</CardTitle></CardHeader>
+      formatError: () => new Error(failure),
+    }), failure)
+  }
+
+  const sessions: PanelList<AiSession> = state.state !== 'ready' ? state : state.value.active.state === 'unknown' ?
+    { state: 'unknown' } : { state: 'ready', value: state.value.active.runs.map(run => ({
+      id: run.session_id,
+      run: { project_id: run.project_id, session_id: run.session_id, run_id: run.run_id },
+      agentName: 'Paperclip',
+      projectName: state.value.projects.find(project => project.project_id === run.project_id)?.name ?? run.project_id,
+      state: run.state,
+      stop: { state: run.can_stop && !pending ? 'available' : 'unavailable' },
+    })) }
+
+  return <AiPanel status={<section aria-labelledby={title} className="min-w-0">
+    <Card>
+      <CardHeader><CardTitle id={title} aria-level={2}>Integracja Paperclip</CardTitle></CardHeader>
       <CardContent className="space-y-3">
-        <label className="block">Model<select value={model ?? ''} disabled={!models.length} onChange={e => setModelChoice(e.target.value)}
-          className="block w-full rounded-md border bg-background p-2">
-          {!models.length && <option value="">Brak dostępnego modelu</option>}
-          {models.map(id => <option key={id}>{id}</option>)}
-        </select></label>
-        <label className="block">Polecenie<textarea maxLength={8192} value={draft.prompt} onChange={e => draft.edit(e.target.value)}
-          className="block min-h-16 w-full rounded-md border bg-background p-2"/></label>
-        <div className="flex flex-wrap gap-2"><Button disabled={!draft.canSubmit} onClick={() => {
-          const submission = draft.takeSubmission()
-          if (submission) void operate('chat', submission, { op: 'chat', project: submission.project })
-        }}>Wyślij do modelu</Button>
-          {selected && responseSessionId && reply?.state === 'streaming' && reply.response_id && <Button variant="outline" disabled={!enabled}
-            onClick={() => void operate('cancel', { project: selected, session: responseSessionId, response: reply.response_id },
-              { op: 'cancel', project: selected })}>Anuluj odpowiedź</Button>}</div>
-        {!active && <p>Przydziel projekt, aby rozpocząć sesję.</p>}
-        {response?.error && <p role="alert">{response.error}</p>}
-        {mutation?.error && mutation.project === selected && <p role="alert">{mutation.error}</p>}
-        {reply && reply.state !== 'idle' && <><p role="status">{responseLabel[reply.state]} {reply.error}</p>
-          <pre className="whitespace-pre-wrap wrap-anywhere">{reply.text}</pre>
-          <ul>{reply.tools.map((tool, i) => <li key={i}><strong>{tool.tool}</strong>
-            <pre className="whitespace-pre-wrap wrap-anywhere">{tool.result}</pre></li>)}</ul></>}
+        {state.state === 'ready' ? <div role="status"><StateBadge ready={state.value.integration.state === 'verified'}>
+          {integrationLabels[state.value.integration.state]}
+        </StateBadge></div> : <ReadNotice read={state} />}
+        {error && <PanelMessage error>{error}</PanelMessage>}
       </CardContent>
-    </Card>}
-  </div>
+    </Card>
+  </section>}
+  projectAccess={<PaperclipAccess projects={state.state === 'ready' ? { state: 'ready', value: state.value.projects } : state}
+    pending={pending} onRequest={changeCap} />}
+  agentSessions={{ sessions, onRequestStop: session => { if (session.run) stopRun(session.run) } }} />
 }

@@ -257,7 +257,8 @@ def socket_filter(*, developer=False):
 
 def sandbox_argv(view_fd, git_fd, proof_fd, filter_fd, request, *, extra_mounts=()):
     developer = request['profile'] == 'developer'
-    bind = '--bind-fd' if developer or request['profile'] == 'write-cli' else '--ro-bind-fd'
+    writable = (developer or request['profile'] == 'write-cli') and not request.get('readonly_workspace', False)
+    bind = '--bind-fd' if writable else '--ro-bind-fd'
     args = ['/usr/bin/bwrap', '--unshare-user', '--unshare-pid', '--unshare-net',
             '--unshare-ipc', '--unshare-uts', '--disable-userns', '--cap-drop', 'ALL',
             '--die-with-parent', '--new-session', '--clearenv']
