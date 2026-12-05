@@ -44,7 +44,7 @@ sudo apt-get install -y --no-install-recommends \
   ubuntu-keyring debian-keyring distro-info-data libdistro-info-perl \
   build-essential debhelper devscripts fakeroot bash-completion docbook-xml \
   docbook-xsl iproute2 libcap-dev libcap2-bin libipc-run-perl libselinux-dev \
-  meson perl pkgconf python3 xsltproc bubblewrap composer jq php8.5-cli php8.5-bcmath \
+  meson perl pkgconf python3 xsltproc bubblewrap composer jq nodejs npm php8.5-cli php8.5-bcmath \
   php8.5-curl php8.5-intl php8.5-zip php8.5-xml php8.5-mbstring php8.5-sqlite3
 
 # Use the same authenticated source and compatibility transform as the existing
@@ -77,6 +77,8 @@ sudo apt-get -y --no-remove install "$candidate"
 backport_installed=true
 [[ $(stat -c '%a %u %g' /usr/bin/bwrap) == '755 0 0' && -z $(getcap /usr/bin/bwrap) ]]
 [[ $(/usr/bin/bwrap --version) == 'bubblewrap 0.13.1' ]]
+# Bubblewrap binds the distro tools tree. Actions' Node lives outside it.
+[[ -d /usr/share/nodejs && -x /usr/bin/node && -x /usr/bin/npm ]]
 
 sudo chmod go-w /opt
 mkdir -p "$HOME/projects" "$HOME/.local/bin"
