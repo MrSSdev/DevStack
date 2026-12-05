@@ -77,7 +77,10 @@ for the current boot on the disposable installation.
 ```sh
 sudo install -o root -g root -m 0644 \
   /opt/devstack/scripts/devstack-paperclip.socket \
-  /opt/devstack/scripts/devstack-paperclip@.service /etc/systemd/system/
+  /etc/systemd/system/devstack-paperclip.socket
+sudo install -o root -g root -m 0644 \
+  /opt/devstack/scripts/devstack-paperclip-instance.service \
+  /etc/systemd/system/devstack-paperclip@.service
 sudo systemctl daemon-reload
 sudo systemctl start devstack-paperclip.socket
 ```
@@ -89,9 +92,13 @@ current project grant for the logical agent `paperclip-pc01`. The Process
 wrapper supplies its run token over the peer-checked Unix socket. The broker
 verifies Paperclip's agent record, active run and execution ownership of the
 issue, then resolves the static project mapping. The checkout worker runs in
-DevStack's bounded systemd and Bubblewrap session without the token. For a
-Developer grant, select zero optional services. Substitute the actual
-registration and a fresh 32-character lowercase hexadecimal generation.
+DevStack's bounded systemd and Bubblewrap session without the token. The
+broker checks live Paperclip ownership again after the worker attaches to its
+private lease. The worker can start the probe only after that check. Wrapper
+loss closes the lease independently of registry locking. The worker has an
+absolute deadline and a systemd lifetime limit. For a Developer grant, select
+zero optional services. Substitute the actual registration and a fresh
+32-character lowercase hexadecimal generation.
 
 ```sh
 ctl=/opt/devstack/daemon/project_executor_sessions.py
@@ -99,11 +106,16 @@ sudo /usr/bin/python3 -I -S "$ctl" grant read-only "$project" "$generation" pape
 sudo /usr/bin/python3 -I -S "$ctl" grant developer "$project" "$next_generation" paperclip-pc01 --services ''
 ```
 
-A Paperclip run stop closes the wrapper connection. The broker drains the
-exact DevStack invocation, verifies cleanup and returns the grant to
-`authorized`. An administrator can request the same exact stop using the
-grant's `session_id` and Paperclip's run UUID. DevStack revoke and downgrade
-use the existing controller operations.
+Paperclip's Stop reports cancellation of its own Process wrapper. That status
+can appear while DevStack is still draining the checkout worker. Use
+`stop-paperclip` with the grant's `session_id` and Paperclip's run UUID for
+verified DevStack Stop. Require a receipt with `settlement: confirmed` for
+that exact run and session. The controller verifies the worker, cgroup,
+runtime directory, mounts and credentials before writing it. A repeat returns
+the historical receipt, even if a newer run has already used the grant.
+An interrupted cleanup can require recovery. Confirmed exact stop returns a
+valid grant to `authorized`. DevStack revoke and downgrade use the existing
+controller operations.
 
 ```sh
 sudo /usr/bin/python3 -I -S "$ctl" stop-paperclip "$session" "$paperclip_run"
@@ -116,9 +128,10 @@ fresh run UUID and a current DevStack grant. The broker posts a single
 `DevStack synthetic PC-01 | <outcome> | run <UUID>` comment on behalf of its
 connected wrapper, after confirmed settlement. It adds the session,
 generation, profile and operation when available. Confirm the result from
-the issue's comments. A cancelled Paperclip run or disconnected wrapper may
-have no comment. If Paperclip's POST response is lost, inspect the issue for
-the run UUID. The broker does not retry an ambiguous POST.
+the issue's comments. Deadline expiry is `timed-out`. A cancelled Paperclip
+run or disconnected wrapper may have no comment. Use the exact DevStack
+receipt to verify its cleanup. If Paperclip's POST response is lost, inspect
+the issue for the run UUID. The broker does not retry an ambiguous POST.
 
 Stop the socket and its connection units and revoke the synthetic grants at
 the end of the pilot. Remove only disposable fixture files and project

@@ -567,8 +567,9 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None):
         if channel:
             workspace_output(mapping, readonly=readonly)
         if paperclip is not None:
-            from paperclip_pc01 import require_worker_window
+            from paperclip_pc01 import connect_worker_lease, require_worker_window
             require_worker_window(paperclip)
+            connect_worker_lease(session.record)
         drop_credentials(mapping)
         if channel:
             connect_terminal(terminal_fd)
