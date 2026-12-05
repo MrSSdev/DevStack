@@ -15,6 +15,7 @@ import socket
 import ssl
 import struct
 import sys
+import threading
 import time
 
 ACCOUNT = 'devstack-paperclip'
@@ -34,6 +35,7 @@ MAX_REQUEST = 8192
 MAX_API_BODY = 512 * 1024
 MAX_RUNS = 1024
 OUTCOMES = {'passed', 'denied', 'stopped', 'revoked', 'timed-out', 'probe-failed'}
+OPERATIONS = {'late write verified', 'write denied (EROFS)', 'create, edit and delete verified'}
 
 
 class Refused(ValueError):
@@ -199,10 +201,26 @@ class PaperclipAPI:
 
 
 WORKER = r"""
-import os, runpy, sys
+import os, runpy, signal, sys, threading, time
 from pathlib import Path
 
-mode, access, projects = sys.argv[1:]
+mode, access, projects, deadline = sys.argv[1:]
+deadline = int(deadline)
+left = deadline - time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+if left <= 0:
+    sys.exit(124)
+signal.signal(signal.SIGALRM, signal.SIG_DFL)
+signal.setitimer(signal.ITIMER_REAL, left / 1_000_000_000)
+if os.read(0, 1) != b'+':
+    sys.exit(125)
+
+def watch_lease():
+    try:
+        os.read(0, 1)
+    finally:
+        os._exit(125)
+
+threading.Thread(target=watch_lease, daemon=True).start()
 assert len(os.environ.keys() & {'PAPERCLIP_API_KEY', 'PAPERCLIP_API_URL', 'PAPERCLIP_RUN_ID'}) == 0
 assert Path.cwd() == Path('/workspace')
 assert (os.stat('.').st_uid, os.stat('.').st_gid) == (os.getuid(), os.getgid())
@@ -214,12 +232,27 @@ for outside in (projects, '/var/lib/devstack', '/opt/devstack', '/run/devstack-p
 print('ready', os.getuid(), os.getgid(), flush=True)
 sys.argv = ['/run/devstack-proof.py'] + (['late-write'] if mode == 'late-write' else [])
 runpy.run_path(sys.argv[0], run_name='__main__')
+completed = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+if completed >= deadline:
+    sys.exit(124)
+print('complete', completed, flush=True)
 """
 
 
 def require_worker_window(invocation):
-    if time.clock_gettime(time.CLOCK_BOOTTIME) >= invocation['deadline']:
+    if time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= invocation['deadline']:
         raise Refused('Paperclip worker deadline elapsed')
+
+
+def connect_worker_lease(record):
+    # The session record is root-private. Hand the sandbox only the read
+    # side of an exact launch lease as stdin, with no token or control API.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.connect(str(record / 'paperclip-lease.sock'))
+        if peer_uid(peer) != 0:
+            raise Refused('Unexpected Paperclip lease owner')
+        peer.shutdown(socket.SHUT_WR)
+        os.dup2(peer.fileno(), 0)
 
 
 def worker_argv(pinned, binding, readonly, invocation):
@@ -239,17 +272,20 @@ def worker_argv(pinned, binding, readonly, invocation):
     return sandbox_argv(pinned.fds[0], None, source, pinned.fds[-1], {
         'profile': 'read' if readonly else 'write-cli',
         'argv': [COMMAND, '-I', '-S', '-c', WORKER, invocation['mode'],
-                 'ro' if readonly else 'rw', str(path.parent)],
+                 'ro' if readonly else 'rw', str(path.parent), str(invocation['deadline'])],
     })
 
 
-def operation(output_fd, identity, profile, mode):
+def operation(output_fd, identity, profile, mode, deadline):
     try:
         data = os.pread(output_fd, 1025, 0)
         if len(data) > 1024 or not data.endswith(b'\n'):
             return None
         lines = data.splitlines()
-        if len(lines) != 2 or lines[0] != f'ready {identity[0]} {identity[1]}'.encode('ascii'):
+        if len(lines) != 3 or lines[0] != f'ready {identity[0]} {identity[1]}'.encode('ascii'):
+            return None
+        completion = re.fullmatch(rb'complete ([1-9][0-9]{0,19})', lines[2])
+        if completion is None or int(completion[1]) >= deadline:
             return None
         result = json_object(lines[1])
     except (OSError, ValueError, RecursionError):
@@ -263,6 +299,16 @@ def operation(output_fd, identity, profile, mode):
         **base, 'write': {'create': 'verified', 'edit': 'verified', 'delete': 'verified'}} else None)
 
 
+def read_operation(session, invocation):
+    from project_executor_sessions import private_file
+
+    if session.entry['invocation'] is None:
+        return None
+    with os.fdopen(private_file(session.output, 65536), 'rb') as output:
+        return operation(output.fileno(), session.entry['identity'], session.request()['profile'],
+                         invocation['mode'], invocation['deadline'])
+
+
 def peer_uid(conn):
     return struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
 
@@ -272,42 +318,130 @@ def peer_gone(conn, seconds=0):
     return bool(select.select([conn], [], [], seconds)[0])
 
 
-def claim_run(run_id):
+def ledger_path(run_id):
     from project_executor_sessions import SESSION_STATE, private_directory, sync_directory
 
+    run_id = uuid(run_id)
     ledger = SESSION_STATE.with_name('paperclip-pc01-runs')
-    ledger.mkdir(mode=0o700, exist_ok=True)
+    try:
+        ledger.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    else:
+        sync_directory(ledger.parent)
     private_directory(ledger)
-    if sum(1 for _ in ledger.iterdir()) >= MAX_RUNS:
+    return ledger / run_id
+
+
+def claim_run(run_id):
+    from project_executor_sessions import sync_directory
+
+    path = ledger_path(run_id)
+    if sum(1 for _ in path.parent.iterdir()) >= MAX_RUNS:
         raise Refused('Paperclip pilot replay ledger is full')
     try:
-        fd = os.open(ledger / uuid(run_id), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     except FileExistsError:
         raise Refused('Paperclip run was already claimed') from None
     os.close(fd)
-    sync_directory(ledger)
-    sync_directory(ledger.parent)
+    sync_directory(path.parent)
 
 
-def run_probe(conn, api, binding):
+def read_settlement(run_id, sid):
+    from project_executor_sessions import private_file
+
+    try:
+        fd = private_file(ledger_path(run_id), 4096)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, 'rb') as stream:
+        data = stream.read()
+    if not data:
+        return None
+    receipt = json_object(data)
+    if (receipt.get('session_id') != sid or receipt.get('run_id') != run_id
+            or receipt.get('settlement') != 'confirmed' or receipt.get('outcome') not in OUTCOMES
+            or receipt.get('state') not in ('authorized', 'finished', 'failed')
+            or receipt['outcome'] == 'passed' and receipt.get('operation') not in OPERATIONS):
+        raise Refused('Unexpected Paperclip settlement evidence')
+    return receipt
+
+
+def record_settlement(run_id, ended, outcome, *, proof=None):
+    from project_executor_sessions import encoded, private_file, replace_private
+
+    path = ledger_path(run_id)
+    os.close(private_file(path, 4096))
+    receipt = read_settlement(run_id, ended['session_id'])
+    if receipt is None:
+        receipt = {**ended, 'run_id': run_id, 'settlement': 'confirmed', 'outcome': outcome}
+        if outcome == 'passed':
+            if proof not in OPERATIONS:
+                raise Refused('Paperclip proof is unconfirmed')
+            receipt['operation'] = proof
+        replace_private(path, encoded(receipt))
+    return receipt
+
+
+def seconds_left(deadline):
+    return max(0, (deadline - time.clock_gettime_ns(time.CLOCK_BOOTTIME)) / 1_000_000_000)
+
+
+class WorkerLease:
+    """Fence the exact sandbox upon wrapper loss independently of registry progress."""
+
+    def __init__(self, wrapper, worker, deadline):
+        self.wrapper = wrapper
+        self.worker = worker
+        self.deadline = deadline
+        self.finished = threading.Event()
+        self.reason = None
+        self.watcher = threading.Thread(target=self.watch)
+
+    def watch(self):
+        while not self.finished.is_set():
+            remaining = seconds_left(self.deadline)
+            if remaining == 0:
+                self.reason = 'timed-out'
+                break
+            if peer_gone(self.wrapper, min(remaining, 0.10)):
+                self.reason = 'stopped'
+                break
+        if self.reason is not None:
+            self.fence()
+
+    def fence(self):
+        try:
+            self.worker.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    def __enter__(self):
+        self.watcher.start()
+        return self
+
+    def __exit__(self, *_exc):
+        self.fence()
+        self.finished.set()
+        self.watcher.join()
+
+
+def reserve_probe(conn, api, binding, listener):
     import project_executor_sessions as sessions
 
     issue_id, paperclip_project = binding
     project = api.policy['projects'].get(paperclip_project)
-    if peer_gone(conn):
-        raise Refused('Paperclip wrapper disconnected')
-    # Keep fresh Paperclip authority from waiting behind a host operation.
-    # The controller still serializes admission with grants and hosting.
+    # Keep initial Paperclip authority from waiting behind a host operation.
     with sessions.update_read_lock(), sessions.registry_lock(blocking=False):
         if peer_gone(conn):
             raise Refused('Paperclip wrapper disconnected')
         claim_run(api.run)
         if project is None:
-            return {'outcome': 'denied'}
+            return {'outcome': 'denied'}, None
         journal = sessions.Journal()
         permit = sessions.read_permit(sessions.permit_path(project, AGENT))
         if permit is None:
-            return {'outcome': 'denied'}
+            return {'outcome': 'denied'}, None
         grant = permit['request']
         session = sessions.lookup(journal, grant['session_id'])
         mode = 'late-write' if issue_id in api.policy['late_write_issue_ids'] else 'probe'
@@ -315,63 +449,97 @@ def run_probe(conn, api, binding):
                 or Path(permit['binding']['path']).name not in CHECKOUTS
                 or grant['profile'] == 'developer' and permit['binding'].get('services') != []
                 or mode == 'late-write' and grant['profile'] != 'developer'):
-            return {'outcome': 'denied'}
-        # The same controller verifies the registration and positive permit
-        # again at dispatch and in the transient worker before credential drop.
+            return {'outcome': 'denied'}, None
         marker = {'run_id': api.run, 'mode': mode,
-                  'deadline': int(time.clock_gettime(time.CLOCK_BOOTTIME)) + WORKER_SECONDS}
+                  'deadline': time.clock_gettime_ns(time.CLOCK_BOOTTIME) + WORKER_SECONDS * 1_000_000_000}
         sid, profile = grant['session_id'], grant['profile']
-        started = sessions.dispatch(journal, sid, project, grant['generation'], AGENT, profile, paperclip=marker)
+        started = sessions.dispatch(journal, sid, project, grant['generation'], AGENT, profile,
+                                    listener=listener, paperclip=marker)
         if started['state'] != 'starting':
             if started['state'] not in sessions.TERMINAL:
                 raise Refused('Paperclip worker cleanup is unconfirmed')
-            return {'outcome': 'probe-failed'}
+            return {'outcome': 'probe-failed'}, None
         try:
             output_fd = sessions.private_file(session.output, 65536)
         except sessions.ERRORS:
-            sessions.settle_paperclip(journal, sessions.lookup(journal, sid), api.run)
+            sessions.settle_paperclip(journal, sessions.lookup(journal, sid), api.run, outcome='probe-failed')
             raise
+    return ({'outcome': 'stopped', 'session_id': sid, 'generation': grant['generation'],
+             'profile': profile, 'mode': mode}, (marker, output_fd))
 
-    result = {'outcome': 'stopped', 'session_id': sid, 'generation': grant['generation'],
-              'profile': profile, 'mode': mode}
-    try:
-        while True:
-            with sessions.registry_lock():
-                journal = sessions.Journal()
-                current = sessions.lookup(journal, sid)
-                if sessions.paperclip_run(current) != marker:
-                    if current.entry['state'] not in sessions.TERMINAL | {'authorized'}:
-                        raise Refused('Paperclip worker cleanup is unconfirmed')
-                    break
-                if current.observe()[0] in sessions.STOPPED:
-                    result['outcome'] = 'probe-failed'
-                    if current.entry['invocation'] is not None:
-                        proof = operation(output_fd, current.entry['identity'], profile, mode)
-                        if proof is not None:
-                            result.update(outcome='passed', operation=proof)
-                    break
-            if time.clock_gettime(time.CLOCK_BOOTTIME) >= marker['deadline']:
-                result['outcome'] = 'timed-out'
-                break
-            if peer_gone(conn, 0.35):
-                break
-    finally:
-        try:
-            with sessions.administrative_journal(sid=sid) as journal:
-                current = sessions.lookup(journal, sid)
-                if sessions.paperclip_run(current) == marker:
-                    ended = sessions.settle_paperclip(journal, current, api.run, output_fd)
-                    if ended['state'] != 'authorized':
-                        raise Refused('Paperclip worker cleanup or binding is unconfirmed')
-                elif current.entry['state'] not in sessions.TERMINAL | {'authorized'}:
-                    raise Refused('Paperclip worker cleanup is unconfirmed')
+
+def watch_worker(lease, result, marker, output_fd):
+    import project_executor_sessions as sessions
+
+    while True:
+        with sessions.registry_lock():
+            current = sessions.lookup(sessions.Journal(), result['session_id'])
+            if sessions.paperclip_run(current) != marker:
+                return
+            if current.observe()[0] in sessions.STOPPED:
+                proof = None
+                if current.entry['invocation'] is not None:
+                    proof = operation(output_fd, current.entry['identity'], result['profile'],
+                                      result['mode'], marker['deadline'])
+                if proof is not None:
+                    result.update(outcome='passed', operation=proof)
                 else:
-                    # An administrator or the reconciler settled the exact
-                    # invocation before its broker could confirm completion.
-                    result.pop('operation', None)
-                    result['outcome'] = 'revoked' if current.entry.get('reason') == 'revoked' else 'stopped'
+                    expired = 'timed-out' if seconds_left(marker['deadline']) == 0 else 'probe-failed'
+                    result['outcome'] = lease.reason or expired
+                return
+        if lease.reason is not None:
+            result['outcome'] = lease.reason
+            return
+        time.sleep(0.15)
+
+
+def run_probe(conn, api, binding):
+    import project_executor_sessions as sessions
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        result, reserved = reserve_probe(conn, api, binding, listener)
+        if reserved is None:
+            return result
+        marker, output_fd = reserved
+        sid = result['session_id']
+        try:
+            ready, _, _ = select.select([conn, listener], [], [], seconds_left(marker['deadline']))
+            if not ready:
+                result['outcome'] = 'timed-out'
+            elif conn not in ready:
+                worker, _ = listener.accept()
+                with worker, WorkerLease(conn, worker, marker['deadline']) as lease:
+                    if peer_uid(worker) != 0:
+                        raise Refused('Unexpected local Paperclip worker')
+                    # The sandbox cannot touch project data until this second
+                    # proof of current issue ownership, after actual launch.
+                    if api.active_context() != binding:
+                        raise Refused('Paperclip task changed before worker release')
+                    if lease.reason is None and not peer_gone(conn) and seconds_left(marker['deadline']) > 0:
+                        worker.sendall(b'+')
+                        watch_worker(lease, result, marker, output_fd)
+                    elif seconds_left(marker['deadline']) == 0:
+                        result['outcome'] = 'timed-out'
         finally:
-            os.close(output_fd)
+            # Closing the listener also fences a launch still queued to
+            # connect. The connected lease is closed before taking the lock.
+            listener.close()
+            try:
+                with sessions.administrative_journal(sid=sid) as journal:
+                    current = sessions.lookup(journal, sid)
+                    if sessions.paperclip_run(current) == marker:
+                        sessions.settle_paperclip(journal, current, api.run, output_fd,
+                                                 outcome=result['outcome'], proof=result.get('operation'))
+                    ended = read_settlement(api.run, sid)
+                    if ended is None:
+                        raise Refused('Paperclip worker cleanup is unconfirmed')
+                    if ended['outcome'] == 'passed':
+                        result['operation'] = ended['operation']
+                    else:
+                        result.pop('operation', None)
+                    result['outcome'] = ended['outcome']
+            finally:
+                os.close(output_fd)
     return result
 
 
