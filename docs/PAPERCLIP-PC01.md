@@ -125,7 +125,11 @@ the worker has drained. The marker remains available for reconciliation or
 an exact `stop-paperclip` retry once storage is readable and writable. Missing
 or conflicting evidence requires administrator recovery. Confirmed exact stop
 returns a valid grant to `authorized`. DevStack revoke and downgrade use the
-existing controller operations.
+existing controller operations. The stopping checkpoint retains the requested
+revocation outcome while cleanup is retried. If the exact-run command cannot
+open the registry or journal, it can return an already confirmed receipt for
+that run. Otherwise it reports the failure and leaves grant-wide recovery to
+the existing administrative controls.
 
 ```sh
 sudo /usr/bin/python3 -I -S "$ctl" stop-paperclip "$session" "$paperclip_run"

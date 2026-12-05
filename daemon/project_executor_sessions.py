@@ -143,7 +143,7 @@ def numbers(value, count, *, positive=False):
 
 
 def validate_record(session_id, record):
-    if (not isinstance(record, dict) or set(record) != {
+    if (not isinstance(record, dict) or set(record) - {'stop_reason'} != {
             'request', 'nonce', 'state', 'binding', 'invocation', 'identity', 'reason'}):
         raise SessionError('Invalid session record')
     identifier(session_id)
@@ -163,6 +163,14 @@ def validate_record(session_id, record):
                 and (not isinstance(reason, str) or reason not in REASONS))
             or (state not in TERMINAL | {'recovery_required'} and reason is not None)):
         raise SessionError('Invalid session state')
+    if 'stop_reason' in record:
+        from paperclip_pc01 import AGENT as PAPERCLIP_AGENT
+
+        requested = record['stop_reason']
+        if (request['agent_id'] != PAPERCLIP_AGENT or request['profile'] not in AGENT_PROFILES
+                or state not in ('stopping', 'recovery_required')
+                or not isinstance(requested, str) or requested not in REASONS):
+            raise SessionError('Invalid pending Paperclip stop reason')
     identity = record['identity']
     if identity is not None and (not numbers(identity, 2, positive=True)
                                  or any(n >= 2**32 - 1 for n in identity)):
@@ -1012,23 +1020,66 @@ def publish_paperclip_settlement(session, pilot):
     return receipt
 
 
-def paperclip_run(session):
-    marker = session.record / 'paperclip-pc01.json'
+def read_paperclip_marker(record):
+    marker = record / 'paperclip-pc01.json'
     try:
         fd = private_file(marker, 1024)
     except FileNotFoundError:
         return None
-    from paperclip_pc01 import AGENT as PAPERCLIP_AGENT, uuid
+    from paperclip_pc01 import uuid
 
     with os.fdopen(fd, 'rb') as stream:
         invocation = json.load(stream)
-    if (session.request()['agent_id'] != PAPERCLIP_AGENT or session.request()['profile'] not in AGENT_PROFILES
-            or not isinstance(invocation, dict) or set(invocation) != {'run_id', 'mode', 'deadline'}
+    if (not isinstance(invocation, dict) or set(invocation) != {'run_id', 'mode', 'deadline'}
             or invocation['mode'] not in ('probe', 'late-write')
             or type(invocation['deadline']) is not int or invocation['deadline'] <= 0):
         raise SessionError('Invalid Paperclip invocation')
     uuid(invocation['run_id'])
     return invocation
+
+
+def paperclip_run(session):
+    invocation = read_paperclip_marker(session.record)
+    if invocation is not None:
+        from paperclip_pc01 import AGENT as PAPERCLIP_AGENT
+
+        request = session.request()
+        if request['agent_id'] != PAPERCLIP_AGENT or request['profile'] not in AGENT_PROFILES:
+            raise SessionError('Invalid Paperclip invocation')
+    return invocation
+
+
+def stop_paperclip_run(sid, run_id, output_fd=None, *, expected_marker=None, outcome='stopped', proof=None):
+    from paperclip_pc01 import read_settlement, uuid
+
+    identifier(sid)
+    uuid(run_id)
+    # The session ID is reused by successive runs. Before the run is
+    # positively matched, neither a failed lock nor an unreadable journal
+    # authorizes the grant-wide storage recovery used by administrative stop.
+    with ExitStack() as locks:
+        try:
+            locks.enter_context(registry_lock())
+            require_current_installation()
+            record = SESSION_STATE / ('session-' + sid)
+            try:
+                private_directory(record)
+                marker = read_paperclip_marker(record)
+            except FileNotFoundError:
+                marker = None
+            if (marker is None or marker['run_id'] != run_id
+                    or expected_marker is not None and marker != expected_marker):
+                raise SessionError('Paperclip invocation is no longer active')
+            journal = Journal(SESSION_STATE)
+            session = lookup(journal, sid)
+            if paperclip_run(session) != marker:
+                raise SessionError('Paperclip invocation changed before exact stop')
+        except ERRORS:
+            historical = read_settlement(run_id, sid)
+            if historical is None:
+                raise
+            return historical
+        return settle_paperclip(journal, session, run_id, output_fd, outcome=outcome, proof=proof)
 
 
 def settle_paperclip(journal, session, run_id, output_fd=None, *, outcome='stopped', proof=None):
@@ -1051,7 +1102,8 @@ def settle_paperclip(journal, session, run_id, output_fd=None, *, outcome='stopp
         if session.observe()[0] != 'absent' or os.path.lexists(session.output):
             if prepared is not None:
                 raise SessionError('Unexpected resources after Paperclip grant restoration')
-            return stop(journal, session, 'proof-incomplete')
+            ended = stop(journal, session, 'proof-incomplete')
+            return read_settlement(run_id, session.session_id) or ended
         if prepared is None:
             # The bridge may have staged its marker and exited before the
             # controller saved or started a worker.
@@ -1090,6 +1142,16 @@ def stop(journal, session, reason='stopped'):
             if pilot is not None:
                 publish_paperclip_settlement(session, pilot)
         return result(entry)
+    from paperclip_pc01 import AGENT as PAPERCLIP_AGENT
+
+    stopping = {**entry, 'state': 'stopping', 'reason': None}
+    if agent and session.request()['agent_id'] == PAPERCLIP_AGENT:
+        # The worker may be interrupted again before physical drain can
+        # produce its settlement intent. Retain the requested disposition
+        # alongside any later cleanup diagnostic.
+        if reason != 'revoked':
+            reason = entry.get('stop_reason', reason)
+        stopping['stop_reason'] = reason
     withdrawn = None
     withdrawal_failed = False
     if agent:
@@ -1102,7 +1164,7 @@ def stop(journal, session, reason='stopped'):
             # /run is unavailable. Still drain on failure of either store.
             withdrawal_failed = True
     try:
-        session.entry = entry = journal.save(sid, {**entry, 'state': 'stopping', 'reason': None})
+        session.entry = entry = journal.save(sid, stopping)
     except ERRORS:
         # A failed journal checkpoint cannot keep a verified service alive.
         drain_and_confirm(session)
@@ -1148,10 +1210,11 @@ def stop(journal, session, reason='stopped'):
             prepared = settlement_entry(pilot['run_id'], sid)
             if prepared is not None:
                 check_settlement_request(prepared, session.request())
-                if prepared['state'] in TERMINAL:
+                if prepared['state'] in TERMINAL and reason != 'revoked':
                     reason = prepared['reason']
         ending = {**entry, 'binding': None, 'invocation': None, 'identity': identity, 'reason': reason,
                   'state': 'finished' if reason in {'proof-passed', 'stopped', 'revoked'} else 'failed'}
+        ending.pop('stop_reason', None)
         if pilot is not None:
             prepare_settlement(pilot['run_id'], result(ending), 'revoked' if reason == 'revoked' else 'stopped')
         if os.path.lexists(session.output):
@@ -1190,6 +1253,7 @@ def stop(journal, session, reason='stopped'):
 def return_to_grant(journal, session, *, paperclip=None, outcome='stopped', proof=None):
     entry = session.entry
     settling_paperclip = False
+    stop_reason = 'proof-incomplete'
     try:
         drain_and_confirm(session)
         deadline = time.monotonic() + 3
@@ -1200,6 +1264,8 @@ def return_to_grant(journal, session, *, paperclip=None, outcome='stopped', proo
         verified_binding(session, expected_binding=entry['binding'])
         with permit_lock():
             if not permitted(session):
+                if paperclip is not None:
+                    stop_reason = 'revoked'
                 raise SessionError('Agent permission was withdrawn')
             ending = {**entry, 'state': 'authorized', 'invocation': None}
             if paperclip is not None:
@@ -1223,7 +1289,7 @@ def return_to_grant(journal, session, *, paperclip=None, outcome='stopped', proo
             # This invocation stays fenced by its marker. Retry preparation
             # or the grant checkpoint while the exact evidence still exists.
             raise
-        return stop(journal, session, 'proof-incomplete')
+        return stop(journal, session, stop_reason)
     if paperclip is not None:
         return publish_paperclip_settlement(session, paperclip)
     return result(session.entry)
@@ -1808,12 +1874,7 @@ def main(argv):
                     session = lookup(journal, sid)
                 return stop(journal, session) if action == 'stop' else refresh(journal, session)
         case ['stop-paperclip', sid, run_id]:
-            from paperclip_pc01 import uuid
-
-            identifier(sid)
-            uuid(run_id)
-            with administrative_journal(sid=sid) as journal:
-                return settle_paperclip(journal, lookup(journal, sid), run_id)
+            return stop_paperclip_run(sid, run_id)
         case ['launch', sid, nonce]:
             close_inherited_fds()
             with registry_lock():
