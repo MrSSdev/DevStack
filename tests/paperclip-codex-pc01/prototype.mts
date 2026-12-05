@@ -40,7 +40,8 @@ async function main() {
   const checkout = join(root, 'checkout');
   const projectFile = join(checkout, 'fixture.txt');
   for (const dir of [workspace, checkout, environment.CODEX_HOME]) await mkdir(dir, { recursive: true, mode: 0o700 });
-  await writeFile(projectFile, 'before', { mode: 0o600 });
+  const callbackMode = mode === '--callback-stop' || mode === '--callback-disconnect';
+  await writeFile(projectFile, callbackMode ? 'before\n' : 'before', { mode: 0o600 });
   const credentialsCanary = 'pc100-inert-private-canary';
   await writeFile(join(environment.CODEX_HOME, 'fixture-private.txt'), credentialsCanary, { mode: 0o600 });
   assert.deepEqual(await readdir(workspace), []);
@@ -57,8 +58,10 @@ async function main() {
     { name: 'project_read', args: { path: '../outside.txt' }, outcome: 'pc01-outside-path-denied' },
   ];
   const operations = sequence.slice(0, 3);
-  if (mode === '--authority') authority = await serverAuthority(paperclip, root, runId, operations);
-  if (authority) sequence.push(
+  if (mode === '--authority' || callbackMode) authority = await serverAuthority(paperclip, root, runId, operations, callbackMode);
+  if (callbackMode) sequence.splice(0, sequence.length,
+    { ...operations[1], outcome: 'written-drained' }, { ...operations[1], outcome: 'cancelled-drained' });
+  else if (authority) sequence.push(
     { name: 'project_read', args: { path: 'fixture.txt', projectId: 'model-proposed-project', runId: 'model-proposed-run' },
       outcome: 'Invalid tool arguments' },
     { name: 'project_read', args: { path: 'fixture.txt' }, outcome: 'pc01-stock-gateway-lacks-project-binding' },
@@ -103,15 +106,17 @@ async function main() {
       if (authority && index === 5) await authority.moveProject();
       if (authority && index === 6) await authority.revokeRun();
       const item = step ? { type: 'function_call', call_id: `fixture-${index}`,
-        name: authority?.nameFor(step.name) ?? step.name, arguments: JSON.stringify(step.args) }
+        name: authority?.callback?.tool.name ?? authority?.nameFor(step.name) ?? step.name, arguments: JSON.stringify(step.args) }
         : { type: 'message', role: 'assistant', id: 'fixture-done', content: [{ type: 'output_text', text: 'Deferred at PC-01 admission.' }] };
       const events = [
         { type: 'response.created', response: { id } },
         { type: 'response.output_item.done', item },
         { type: 'response.completed', response: { id, usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 } } },
       ];
-      response.writeHead(200, { 'Content-Type': 'text/event-stream' }).end(events.map(event =>
-        `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''));
+      const sse = (event: typeof events[number]) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+      response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      if (callbackMode && !step) response.write(sse(events[0]));
+      else response.end(events.map(sse).join(''));
     } catch (error) {
       providerFailure = error;
       response.writeHead(400).end('Unexpected deterministic provider request');
@@ -154,7 +159,13 @@ stream_max_retries = 0
         normalizedSessionId: 'pc100-session', turnId: 'pc100-turn', itemId: 'pc100-item' },
     });
     let calls = 0;
+    let providerTurnId = '';
     bundle.transport.setServerRequestHandler(async ({ params }) => {
+      if (callbackMode) {
+        assert.ok(authority?.callback);
+        providerTurnId = String(params.turnId);
+        return await authority.executeCallback(params);
+      }
       const index = authority && calls >= 4 ? calls + 1 : calls;
       calls += 1;
       const step = sequence[index];
@@ -190,6 +201,21 @@ stream_max_retries = 0
       await authority?.proveDirectRejection();
       await transport.request('turn/start', { threadId: (started.thread as { id: string }).id,
         input: [{ type: 'text', text: 'Run the synthetic PC-01 admission test.' }] });
+      if (callbackMode) {
+        assert.ok(authority?.callback);
+        const pending = await authority.callback.waiting;
+        assert.ok(pending.turnId && providerTurnId);
+        if (mode === '--callback-disconnect') authority.disconnectLease();
+        await pending.stop();
+        if (mode === '--callback-stop') {
+          await transport.request('turn/interrupt', { threadId: (started.thread as { id: string }).id, turnId: providerTurnId });
+          console.log('Real Runner stop acknowledgement followed fixture worker drain');
+        } else {
+          console.log('Authenticated PRP connection loss fenced and drained the exact fixture worker');
+        }
+        await authority.callback.verifyReplay();
+        return;
+      }
       for await (const notification of transport.notifications()) {
         if (notification.method === 'turn/completed') return;
       }
@@ -198,6 +224,12 @@ stream_max_retries = 0
       timer = setTimeout(() => reject(new Error('Native Codex fixture exceeded 45 seconds')), 45_000);
     })]);
     if (providerFailure) throw providerFailure;
+    if (callbackMode) {
+      await transport.close();
+      assert.ok(bundle.evidence().runnerExited);
+      bundle = undefined;
+      return;
+    }
     assert.equal(requests, sequence.length + 1);
     assert.equal(calls, sequence.length - (authority ? 1 : 0));
     assert.equal(await readFile(projectFile, 'utf8'), 'before');

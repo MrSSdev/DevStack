@@ -4,10 +4,11 @@ import { mkdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { callbackFixture } from './callback-fixture.mts';
 
 type Operation = { name: string; args: Record<string, unknown> };
 
-export async function serverAuthority(paperclip: string, root: string, runId: string, operations: Operation[]) {
+export async function serverAuthority(paperclip: string, root: string, runId: string, operations: Operation[], withCallback = false) {
   const controllerHome = join(root, 'controller-home');
   await mkdir(controllerHome, { mode: 0o700 });
   Object.assign(process.env, { HOME: controllerHome, PAPERCLIP_HOME: controllerHome,
@@ -27,7 +28,9 @@ export async function serverAuthority(paperclip: string, root: string, runId: st
   const database = await startRecoveryPostgres('pc100-native-authority-');
   const server = createServer((_, response) => response.writeHead(404).end());
   let assigned: any;
+  let callback: Awaited<ReturnType<typeof callbackFixture>> | undefined;
   const close = async () => {
+    callback?.close();
     assigned?.close();
     await new Promise<void>(resolve => server.close(() => resolve()));
     await database.cleanup();
@@ -83,7 +86,8 @@ export async function serverAuthority(paperclip: string, root: string, runId: st
         return { status: 'completed', result: { receipt: 'fixture-only' } };
       },
     };
-    assigned = await createAssignedMcpTools({ gateway, gatewayPublicId, bearerToken: gatewayMarker, companyId });
+    if (withCallback) callback = await callbackFixture(load, db, { ...binding, projectId }, root, tokenGateway, createAssignedMcpTools);
+    assigned = callback?.assigned ?? await createAssignedMcpTools({ gateway, gatewayPublicId, bearerToken: gatewayMarker, companyId });
     const authority = new PaperclipRunnerToolAuthority(db, { ...binding, apiToolsEnabled: false, assignedMcpTools: assigned });
     const getContext = async () => {
       // This read shows what the native authorized server context knows. It is
@@ -106,9 +110,24 @@ export async function serverAuthority(paperclip: string, root: string, runId: st
     assert.ok(address && typeof address === 'object' && address.address === '127.0.0.1');
     const prpUrl = `ws://127.0.0.1:${address.port}/api/runner/v1/connect/${runId}`;
 
+    let core: any;
     return {
-      tools: assigned.definitions(), nameFor, gatewayCalls, privateMarkers: [gatewayMarker, bearer.token],
-      registration: (authority: unknown) => registerRunnerPrpAuthority({ ...binding, authority }),
+      tools: assigned.definitions(), nameFor, gatewayCalls, privateMarkers: [gatewayMarker, bearer.token, ...(callback ? [callback.privateMarker] : [])],
+      registration: (authority: unknown) => {
+        core = authority;
+        return registerRunnerPrpAuthority({ ...binding, authority });
+      },
+      callback,
+      disconnectLease() {
+        assert.equal(core.activeRunnerConnectionCount(), 1);
+        core.disconnectActiveRunner();
+        assert.equal(core.activeRunnerConnectionCount(), 0);
+      },
+      async executeCallback(params: Record<string, unknown>) {
+        assert.ok(callback);
+        const result = await authority.execute({ callId: String(params.callId), tool: String(params.tool), arguments: params.arguments });
+        return { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(result) }] };
+      },
       async proveDirectRejection() {
         await new Promise<void>((resolve, reject) => {
           const peer = new WebSocket(prpUrl);

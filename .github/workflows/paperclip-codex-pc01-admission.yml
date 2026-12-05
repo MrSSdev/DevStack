@@ -81,6 +81,27 @@ jobs:
             "$GITHUB_WORKSPACE/tests/paperclip-codex-pc01/prototype.mts" \
             "$GITHUB_WORKSPACE/.pc100-paperclip" "$GITHUB_WORKSPACE/.pc100-pc01" "$digest" --authority \
             2>&1 | tee "$RUNNER_TEMP/pc100-pc01-evidence/authority.log"
+      - name: Exercise the temporary server callback and synthetic worker in loopback only
+        run: |
+          set -euo pipefail
+          fixture="$GITHUB_WORKSPACE/tests/paperclip-codex-pc01"
+          disposable="$GITHUB_WORKSPACE/.pc100-paperclip-callback"
+          cp -a --reflink=auto "$GITHUB_WORKSPACE/.pc100-paperclip" "$disposable"
+          trap 'rm -rf -- "$disposable"' EXIT
+          test "$(git -C "$disposable" rev-parse HEAD)" = "$PAPERCLIP_SHA"
+          git -C "$disposable" diff --quiet HEAD --
+          node "$fixture/fixture-overlay.mts" "$disposable"
+          git -C "$disposable" diff --check
+          git -C "$disposable" diff | sha256sum | tee "$RUNNER_TEMP/pc100-pc01-evidence/callback-overlay.sha256"
+          git -C "$GITHUB_WORKSPACE/.pc100-paperclip" diff --quiet HEAD --
+          read -r digest built_path < "$RUNNER_TEMP/pc100-pc01-evidence/runner.sha256"
+          test "$built_path" = packages/paperclip-runner/runner/target/debug/paperclip-runnerd
+          for trigger in stop disconnect; do
+            bash tests/paperclip-codex-wire/isolated-ci.sh timeout --kill-after=10s 120s \
+              node --import "$disposable/packages/paperclip-runner/node_modules/tsx/dist/loader.mjs" \
+              "$fixture/prototype.mts" "$disposable" "$GITHUB_WORKSPACE/.pc100-pc01" "$digest" "--callback-$trigger" \
+              2>&1 | tee "$RUNNER_TEMP/pc100-pc01-evidence/callback-$trigger.log"
+          done
       - name: Retain fixture evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
