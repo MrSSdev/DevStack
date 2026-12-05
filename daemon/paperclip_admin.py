@@ -1,4 +1,4 @@
-"""Sanitized administrator read and exact Stop for the installed PC-01 pilot."""
+"""Sanitized administrator operations for the installed PC-01 pilot."""
 
 from contextlib import ExitStack, contextmanager
 import json
@@ -13,6 +13,9 @@ from project_pilot import registered
 
 AUTH_MODE = Path('/etc/devstack/auth.mode')
 TARGET_FIELDS = {'project_id', 'session_id', 'run_id'}
+CAP_FIELDS = {'project_id', 'profile', 'previous_revision'}
+CAP_PROFILES = ('none', 'read-only', 'developer')
+CAP_STALE_EXIT = 3
 
 
 def require_admin_mode():
@@ -83,6 +86,65 @@ def live_worker(worker, marker):
             and time.clock_gettime_ns(time.CLOCK_BOOTTIME) < marker['deadline'])
 
 
+def cap_controller():
+    try:
+        import paperclip_project_cap
+    except ModuleNotFoundError as exc:
+        if exc.name != 'paperclip_project_cap':
+            raise
+        return None
+    return paperclip_project_cap
+
+
+def observe_projects(view, policy, caps):
+    rows, caps_by_project = [], {}
+    if policy is not None:
+        for project in sorted(policy['projects'].values()):
+            try:
+                spec, _, _ = registered(None, project_id=project)
+                if not spec['isolated']:
+                    continue
+            except sessions.ERRORS:
+                continue
+            row = {'project_id': project, 'name': spec['slug'], 'cap': None,
+                   'access': {'state': 'unknown'}, 'set_cap_profiles': []}
+            rows.append(row)
+            if caps is None:
+                continue
+            try:
+                binding = caps.project_binding(project, policy)
+                caps.require_project(project, binding, allow_previous=False)
+                saved, intent = caps.records(project)
+                cap = caps.snapshot(project, saved, intent, binding)
+            except sessions.ERRORS:
+                continue
+            caps_by_project[project] = cap
+            row['cap'] = {key: cap[key] for key in ('profile', 'revision')}
+            if intent is None:
+                row['set_cap_profiles'] = list(CAP_PROFILES)
+            else:
+                row['access'] = {'state': 'recovery_required'}
+                after = intent['after']
+                row['set_cap_profiles'] = [after['profile'] if after['binding'] == binding else 'none']
+    view['projects'] = rows
+    view['capabilities']['project_profile_write'] = any(row['set_cap_profiles'] for row in rows)
+    view['capabilities']['revoke_and_drain'] = any('none' in row['set_cap_profiles'] for row in rows)
+    return caps_by_project
+
+
+def verified_profiles(active, records, markers, caps_by_project, caps):
+    verified = {}
+    for run in active:
+        project, sid, profile = run['project_id'], run['session_id'], run['profile']
+        marker, cap = markers[sid], caps_by_project.get(project)
+        binding, revision = marker.get('paperclip_binding'), marker.get('cap_revision')
+        if (cap is not None and binding is not None and revision is not None
+                and records[sid].get('paperclip_binding') == binding
+                and caps.allows(cap, profile, revision=revision, binding=binding)):
+            verified[sid] = profile
+    return verified
+
+
 def snapshot(data):
     require_admin_mode()
     if data:
@@ -97,18 +159,11 @@ def snapshot(data):
                          'revoke_and_drain': False, 'emergency_stop': False, 'services_write': False},
     }
     try:
+        caps = cap_controller()
         with sessions.registry_lock(blocking=False):
             policy = pilot_policy()
             records, markers = pilot_records()
-            mapped = set(policy['projects'].values()) if policy is not None else set()
-            for project in sorted(mapped):
-                try:
-                    spec, _, _ = registered(None, project_id=project)
-                except sessions.ERRORS:
-                    continue
-                if spec['isolated']:
-                    view['projects'].append({'project_id': project, 'name': spec['slug'], 'cap': None,
-                                             'access': {'state': 'unknown'}, 'set_cap_profiles': []})
+            observe_projects(view, policy, caps)
 
         # Do not hold the admission lock while querying systemd. Recheck the
         # exact snapshot before reporting observations made outside that lock.
@@ -139,20 +194,59 @@ def snapshot(data):
                            'profile': request['profile']})
 
         with sessions.registry_lock(blocking=False):
-            if (policy != pilot_policy() or (records, markers) != pilot_records()
+            current_policy = pilot_policy()
+            current_caps = observe_projects(view, current_policy, caps)
+            if (policy != current_policy or (records, markers) != pilot_records()
                     or any(time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= marker['deadline']
                            for marker in markers.values())):
                 return view
+            verified = verified_profiles(active, records, markers, current_caps, caps)
+            for row in view['projects']:
+                profiles = {run['profile'] for run in active if run['project_id'] == row['project_id']}
+                if len(profiles) == 1 and all(run['session_id'] in verified for run in active
+                                              if run['project_id'] == row['project_id']):
+                    row['access'] = {'state': 'confirmed', 'profile': profiles.pop()}
+            if active and len(verified) == len(active):
+                view['integration'] = {'state': 'verified'}
+                view['executors']['model_free'] = 'verified'
         view['active'] = {'state': 'confirmed', 'runs': active}
         view['capabilities']['stop_exact_run'] = bool(active)
-        # The current marker proves a live admitted run. It does not record
-        # which policy admitted it, so it cannot verify the policy loaded now.
         if not active and policy is None:
             view['integration'] = {'state': 'blocked', 'reason': 'disabled'}
             view['executors']['model_free'] = 'disabled'
     except sessions.ERRORS:
         pass
     return view
+
+
+def access(data):
+    require_admin_mode()
+    if set(data) != CAP_FIELDS or data['profile'] not in CAP_PROFILES:
+        raise ValueError('Paperclip access requires a project, profile and previous revision')
+    project = sessions.identifier(data['project_id'])
+    revision = sessions.identifier(data['previous_revision'])
+    profile = data['profile']
+    unconfirmed = {'state': 'unconfirmed', 'project_id': project}
+    if cap_controller() is None:
+        return unconfirmed
+    try:
+        response = sessions.run(['/usr/bin/python3', '-I', '-S', str(sessions.INSTALLED),
+                                 'set-paperclip-project-cap', project, revision, profile], timeout=24)
+        if response.returncode == CAP_STALE_EXIT:
+            return {'state': 'stale', 'project_id': project}
+        if response.returncode or len(response.stdout) > 1024:
+            return unconfirmed
+        result = pc01.json_object(response.stdout)
+        if (set(result) != {'state', 'project_id', 'cap', 'drain'} or result['state'] != 'confirmed'
+                or result['project_id'] != project or result['drain'] not in ('confirmed', 'not_required')):
+            return unconfirmed
+        cap = result['cap']
+        if not isinstance(cap, dict) or set(cap) != {'profile', 'revision'} or cap['profile'] != profile:
+            return unconfirmed
+        sessions.identifier(cap['revision'])
+        return result
+    except sessions.ERRORS:
+        return unconfirmed
 
 
 @contextmanager

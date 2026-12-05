@@ -52,3 +52,44 @@ function devstack_paperclip_stop(array $body, ?string $origin, callable $respond
     $respond(503, ['ok' => false, 'error' => 'Nie potwierdzono zakończenia uruchomienia Paperclip.',
                    'result' => $unconfirmed + ['reason' => 'unavailable']], true);
 }
+
+function devstack_paperclip_access(array $body, ?string $origin, callable $respond): never
+{
+    if (!devstack_ai_admin() || $origin !== 'https://devstack.test') {
+        $respond(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem i żądanie z panelu DevStack.']);
+    }
+    $project = $body['project_id'] ?? null;
+    $profile = $body['profile'] ?? null;
+    $revision = $body['previous_revision'] ?? null;
+    if (count($body) !== 3 || !is_string($project) || !is_string($revision) ||
+        !preg_match('/\A[0-9a-f]{32}\z/', $project) || !preg_match('/\A[0-9a-f]{32}\z/', $revision) ||
+        !in_array($profile, ['none', 'read-only', 'developer'], true)) {
+        $respond(422, ['ok' => false, 'error' => 'Wymagany projekt, profil i poprzednia rewizja limitu.']);
+    }
+    session_write_close();
+    $target = ['project_id' => $project, 'profile' => $profile, 'previous_revision' => $revision];
+    try {
+        $result = devstack_rpc('paperclip_admin_access', $target);
+    } catch (Throwable) {
+        $result = [];
+    }
+    if (($result['project_id'] ?? null) === $project) {
+        $cap = $result['cap'] ?? null;
+        $next = is_array($cap) ? ($cap['revision'] ?? null) : null;
+        $drain = $result['drain'] ?? null;
+        if (($result['state'] ?? null) === 'confirmed' && ($cap['profile'] ?? null) === $profile &&
+            is_string($next) && preg_match('/\A[0-9a-f]{32}\z/', $next) &&
+            in_array($drain, ['confirmed', 'not_required'], true)) {
+            $respond(200, ['ok' => true, 'result' => [
+                'state' => 'confirmed', 'project_id' => $project,
+                'cap' => ['profile' => $profile, 'revision' => $next], 'drain' => $drain,
+            ]]);
+        }
+        if (($result['state'] ?? null) === 'stale') {
+            $respond(409, ['ok' => false, 'error' => 'Limit projektu zmienił się. Odśwież stan.',
+                           'result' => ['state' => 'stale', 'project_id' => $project]]);
+        }
+    }
+    $respond(503, ['ok' => false, 'error' => 'Nie potwierdzono zmiany limitu dostępu Paperclip.',
+                   'result' => ['state' => 'unconfirmed', 'project_id' => $project]], true);
+}

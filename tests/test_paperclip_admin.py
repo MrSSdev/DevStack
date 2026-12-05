@@ -5,6 +5,7 @@ import subprocess
 import sys
 import unittest
 from unittest.mock import patch
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
 import paperclip_admin as panel
@@ -19,6 +20,10 @@ POLICY = {'projects': {'synthetic-board-project': PROJECT}, 'private_field': 'om
 GRANT = {'state': 'authorized', 'request': {'project_id': PROJECT, 'agent_id': panel.pc01.AGENT, 'profile': 'developer'}}
 LIVE = {**GRANT, 'state': 'running'}
 MARKER = {'run_id': RUN, 'deadline': 1000, 'mode': 'late-write'}
+REVISION = 'e' * 32
+NEXT_REVISION = 'f' * 32
+BINDING = '1' * 64
+CAP_REQUEST = {'project_id': PROJECT, 'profile': 'read-only', 'previous_revision': REVISION}
 
 
 class PaperclipAdminTest(unittest.TestCase):
@@ -36,6 +41,7 @@ class PaperclipAdminTest(unittest.TestCase):
         self.receipt = scope.enter_context(patch.object(panel.pc01, 'read_settlement', return_value=None))
         self.evidence = scope.enter_context(patch.object(panel, 'settlement_evidence', return_value=None))
         self.controller = scope.enter_context(patch.object(panel.sessions, 'run'))
+        self.caps = scope.enter_context(patch.object(panel, 'cap_controller', return_value=None))
         scope.enter_context(patch.object(panel, 'registered', return_value=({'isolated': True, 'slug': 'fixture'}, {}, None)))
 
     def bind_run(self):
@@ -137,3 +143,53 @@ class PaperclipAdminTest(unittest.TestCase):
                                                  'stop-paperclip', SESSION, RUN], timeout=24)
         self.receipt.return_value = {**TARGET, 'settlement': 'confirmed', 'outcome': 'stopped'}
         self.assertEqual(panel.stop(TARGET), {**TARGET, 'settlement': 'confirmed', 'outcome': 'stopped'})
+
+    def test_bound_runtime_verification_requires_live_grant_binding_and_cap_revision(self):
+        self.bind_run()
+        caps = self.caps.return_value = Mock()
+        caps.project_binding.return_value = BINDING
+        cap = {'profile': 'developer', 'revision': REVISION, 'binding': BINDING, 'draining': False}
+        caps.records.return_value = (cap, None)
+        caps.snapshot.return_value = cap
+        caps.allows.side_effect = lambda item, profile, *, revision, binding: (
+            profile == item['profile'] and revision == item['revision'] and binding == item['binding'])
+        self.hot.return_value = {SESSION: {**LIVE, 'paperclip_binding': BINDING}}
+        self.marker.return_value = {**MARKER, 'paperclip_binding': BINDING, 'cap_revision': REVISION}
+        view = panel.snapshot({})
+        self.assertEqual(view['integration'], {'state': 'verified'})
+        self.assertEqual(view['projects'][0]['access'], {'state': 'confirmed', 'profile': 'developer'})
+        self.assertEqual(view['projects'][0]['cap'], {'profile': 'developer', 'revision': REVISION})
+        self.assertNotIn(BINDING, json.dumps(view))
+        self.marker.return_value = {**self.marker.return_value, 'cap_revision': NEXT_REVISION}
+        self.assertEqual(panel.snapshot({})['integration'], {'state': 'unknown'})
+        self.marker.return_value = {**self.marker.return_value, 'cap_revision': REVISION}
+        self.hot.return_value = {SESSION: {**LIVE, 'paperclip_binding': '2' * 64}}
+        self.assertEqual(panel.snapshot({})['projects'][0]['access'], {'state': 'unknown'})
+
+    def test_access_stale_is_typed_and_receipt_must_match(self):
+        self.caps.return_value = Mock()
+        self.controller.return_value = subprocess.CompletedProcess([], 3, stderr='fixed stale diagnostic')
+        self.assertEqual(panel.access(CAP_REQUEST), {'state': 'stale', 'project_id': PROJECT})
+        self.controller.assert_called_once_with(['/usr/bin/python3', '-I', '-S', str(panel.sessions.INSTALLED),
+                                                 'set-paperclip-project-cap', PROJECT, REVISION, 'read-only'],
+                                                timeout=24)
+        self.controller.return_value = subprocess.CompletedProcess([], 2, stderr='revision changed')
+        self.assertEqual(panel.access(CAP_REQUEST), {'state': 'unconfirmed', 'project_id': PROJECT})
+        receipt = {'state': 'confirmed', 'project_id': PROJECT, 'cap': {'profile': 'read-only',
+                                                                     'revision': NEXT_REVISION},
+                   'drain': 'confirmed'}
+        self.controller.return_value = subprocess.CompletedProcess([], 0, stdout=json.dumps(receipt))
+        self.assertEqual(panel.access(CAP_REQUEST), receipt)
+        self.controller.return_value = subprocess.CompletedProcess([], 0,
+                                                                     stdout=json.dumps({**receipt, 'project_id': SIBLING}))
+        self.assertEqual(panel.access(CAP_REQUEST), {'state': 'unconfirmed', 'project_id': PROJECT})
+
+    def test_access_refuses_without_controller_admin_or_exact_fields(self):
+        self.assertEqual(panel.access(CAP_REQUEST), {'state': 'unconfirmed', 'project_id': PROJECT})
+        for body in ({**CAP_REQUEST, 'scope': 'all'}, {**CAP_REQUEST, 'profile': 'services'}):
+            with self.assertRaises(ValueError):
+                panel.access(body)
+        self.admin.side_effect = ValueError('administrator required')
+        with self.assertRaisesRegex(ValueError, 'administrator required'):
+            panel.access(CAP_REQUEST)
+        self.controller.assert_not_called()

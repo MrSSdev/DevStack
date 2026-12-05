@@ -123,6 +123,9 @@ try {
     if ($method === 'POST' && $path === '/api/paperclip/admin/stop') {
         devstack_paperclip_stop($body, $origin, $respond);
     }
+    if ($method === 'POST' && $path === '/api/paperclip/admin/access') {
+        devstack_paperclip_access($body, $origin, $respond);
+    }
     if ($method === 'GET' && $path === '/api/ai/state') {
         $admin = devstack_ai_admin();
         session_write_close();
