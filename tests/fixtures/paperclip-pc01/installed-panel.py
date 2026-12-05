@@ -1,4 +1,5 @@
 """Chromium against the installed loopback panel, using unmodified network traffic."""
+import json
 from pathlib import Path
 import shutil
 from urllib.parse import urlsplit
@@ -49,6 +50,10 @@ class InstalledPanel:
                                    request.header_value('origin') == ORIGIN,
                                    request.header_value('x-csrf-token') == self.csrf))
 
+    def record(self, event):
+        self.events.append(event)
+        print('Chromium ' + json.dumps(event, sort_keys=True), flush=True)
+
     def active(self, target):
         expect(self.sessions.get_by_text(target['run_id'], exact=True)).to_be_visible()
         expect(self.integration.get_by_text('Zweryfikowana', exact=True)).to_be_visible()
@@ -87,8 +92,8 @@ class InstalledPanel:
         self.active(target)
         expect(self.sessions.get_by_text(previous['run_id'], exact=True)).to_have_count(0)
         assert len(self.mutations) == self.stale_start, 'The stale dialog submitted a mutation'
-        self.events.append({'case': 'stale-dialog', 'before': previous, 'successor': target,
-                            'browser_mutations': 0, 'unauthenticated': 401, 'csrf_missing': 403})
+        self.record({'case': 'stale-dialog', 'before': previous, 'successor': target,
+                     'browser_mutations': 0, 'unauthenticated': 401, 'csrf_missing': 403})
 
     def confirm(self, target, width):
         self.open_stop(target, width)
@@ -108,8 +113,8 @@ class InstalledPanel:
         expect(self.dialog).to_have_count(0)
         expect(self.sessions.get_by_role('heading', name='Sesje agentów', exact=True)).to_be_focused()
         expect(self.sessions.get_by_text(target['run_id'], exact=True)).to_have_count(0)
-        self.events.append({'case': 'keyboard-stop', 'width': width, 'target': target,
-                            'origin_verified': True, 'csrf_verified': True, 'outcome': 'stopped'})
+        self.record({'case': 'keyboard-stop', 'width': width, 'target': target,
+                     'origin_verified': True, 'csrf_verified': True, 'outcome': 'stopped'})
 
     def access_denials(self, target):
         session = self.anonymous.request.get(ORIGIN + '/api/session').json()
@@ -122,7 +127,22 @@ class InstalledPanel:
 
     def change_cap(self, target, width):
         self.page.set_viewport_size({'width': width, 'height': 640})
+        def current_revision(response):
+            if urlsplit(response.url).path != STATE or response.status != 200:
+                return False
+            return any(row['project_id'] == target['project_id']
+                       and (row['cap'] or {}).get('revision') == target['previous_revision']
+                       for row in response.json()['result']['projects'])
+
+        # Some controller differential cases update the cap outside this
+        # browser. Discard older UI observations before pressing any key.
+        with self.page.expect_response(current_revision, timeout=10000) as observed:
+            self.page.reload()
+        previous = next(row['cap']['profile'] for row in observed.value.json()['result']['projects']
+                        if row['project_id'] == target['project_id'])
         self.access.get_by_label('Projekt', exact=True).select_option(target['project_id'])
+        saved = self.access.get_by_role('status').filter(has_text='Zapisany limit')
+        expect(saved).to_contain_text(PROFILE_LABELS[previous])
         choice = self.access.get_by_role('radio', name=PROFILE_LABELS[target['profile']], exact=True)
         expect(choice).to_be_enabled()
         assert self.page.evaluate('document.documentElement.scrollWidth <= innerWidth')
@@ -143,15 +163,12 @@ class InstalledPanel:
         assert result['cap']['profile'] == target['profile'] and result['cap']['revision'] != target['previous_revision']
         assert result['drain'] in ('confirmed', 'not_required')
         assert self.mutations[start:] == [(ACCESS, target, True, True)]
-        expect(self.access.get_by_role('status').filter(has_text='Zapisany limit')).to_contain_text(
-            PROFILE_LABELS[target['profile']])
-        self.events.append({'case': 'keyboard-cap', 'width': width, 'target': target,
-                            'cap': result['cap'], 'drain': result['drain'], 'csrf_verified': True, 'origin_verified': True})
+        expect(saved).to_contain_text(PROFILE_LABELS[target['profile']])
+        self.record({'case': 'keyboard-cap', 'width': width, 'target': target,
+                     'cap': result['cap'], 'drain': result['drain'], 'csrf_verified': True, 'origin_verified': True})
         return result
 
     def finish(self, destination):
-        import json
-
         assert not self.errors, self.errors
         assert sum(event['case'] == 'stale-dialog' for event in self.events) == 1
         assert [event['width'] for event in self.events if event['case'] == 'keyboard-stop'] == [320, 360]
