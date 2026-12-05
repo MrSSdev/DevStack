@@ -1,0 +1,60 @@
+name: Paperclip Codex filesystem canary
+
+on:
+  pull_request:
+    branches: [main-dot]
+    paths:
+      - '.github/workflows/paperclip-codex-sandbox-canary.yml'
+      - 'tests/paperclip-codex-wire/sandbox-canary.mts'
+      - 'tests/paperclip-codex-wire/isolated-ci.sh'
+
+permissions:
+  contents: read
+
+jobs:
+  filesystem-canary:
+    if: github.repository == 'MrSSdev/DevStack'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: paperclipai/paperclip
+          ref: 1ffe1fecb0d2dab06987d89069fe502842f75d9b
+          path: .pc100-paperclip
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.22.3'
+      - name: Install the locked Paperclip and Codex dependencies
+        working-directory: .pc100-paperclip
+        run: |
+          mkdir -p "$RUNNER_TEMP/pc100-canary-evidence"
+          exec > >(tee "$RUNNER_TEMP/pc100-canary-evidence/setup.log") 2>&1
+          test "$(git rev-parse HEAD)" = 1ffe1fecb0d2dab06987d89069fe502842f75d9b
+          test "$(node --version)" = v24.22.3
+          test "$(corepack pnpm --version)" = 9.15.4
+          corepack pnpm --filter paperclip --filter @paperclipai/paperclip-runner... --filter @paperclipai/server... install --ignore-scripts --frozen-lockfile
+          node scripts/ensure-plugin-build-deps.mjs
+      - name: Probe the real Codex tool sandbox with loopback only
+        run: |
+          printf 'DevStack topic %s\n' "$(git rev-parse HEAD)" | tee "$RUNNER_TEMP/pc100-canary-evidence/canary.log"
+          bash tests/paperclip-codex-wire/isolated-ci.sh \
+            node --import "$GITHUB_WORKSPACE/.pc100-paperclip/packages/paperclip-runner/node_modules/tsx/dist/loader.mjs" \
+            "$GITHUB_WORKSPACE/tests/paperclip-codex-wire/sandbox-canary.mts" "$GITHUB_WORKSPACE/.pc100-paperclip" \
+            2>&1 | tee -a "$RUNNER_TEMP/pc100-canary-evidence/canary.log"
+      - name: Retain real Codex canary logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pc100-codex-canary-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/pc100-canary-evidence/
+          retention-days: 7
+          if-no-files-found: warn
