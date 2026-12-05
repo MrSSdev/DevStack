@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import subprocess
 import sys
 import time
 from typing import Callable
@@ -239,6 +240,86 @@ class QwenCases:
                     replacement_session=successor[0] if successor else None)
         return successor
 
+    def interrupt_released_write(self, grant, before_bytes):
+        sid, generation = grant
+        run_command = self.support['run']
+        executor = self.support['executor_unit'](sid)
+        self.a.write_bytes(before_bytes)
+        assert not list(self.a.parent.glob('.ai-edit-*'))
+        issue, run, before = self.start('stop-after-release', 'qwen-late-write')
+        deadline = time.monotonic() + 10
+        tracee = None
+        tracer = None
+        staged = None
+        try:
+            wait_for(self.fixture.tool_deltas.is_set, deadline, 'the staged write proposal')
+            marker = STATE / ('session-' + sid) / 'paperclip-pc01.json'
+            recorded = run_command('sudo', 'cat', str(marker))
+            assert json.loads(recorded.stdout)['run_id'] == run
+            live = unit_processes(run_command, 'devstack-paperclip@*.service', executor)
+            assert executor in live and sum(name.startswith('devstack-paperclip@') for name in live) == 1
+            for pid in (live[executor] / 'cgroup.procs').read_text().split():
+                try:
+                    argv = Path('/proc', pid, 'cmdline').read_bytes().rstrip(b'\0').split(b'\0')
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                if argv[1:4] == [b'-I', b'-S', b'-c'] and argv[5:7] == [b'qwen', b'rw']:
+                    assert argv[-2:] == [QWEN_PATH.encode(), QWEN_EDIT.encode()]
+                    assert tracee is None
+                    tracee = pid
+            assert tracee is not None
+            proc = Path('/proc') / tracee
+            start_time = (proc / 'stat').read_text().rpartition(') ')[2].split()[19]
+            with (Path(os.environ['PC01_EVIDENCE_DIR']) / 'released-write-trace.txt').open('x') as log:
+                # Only the exact fixture worker's atomic commit is delayed. The
+                # installed workload, authority checks and stop path stay intact.
+                tracer = subprocess.Popen(['sudo', '/usr/bin/strace', '-e', 'trace=renameat,renameat2',
+                                           '-e', 'inject=renameat,renameat2:delay_enter=20s', '-p', tracee],
+                                          stdout=log, stderr=log)
+                wait_for(lambda: bool(re.search(r'^TracerPid:\s+[1-9][0-9]*$', (proc / 'status').read_text(), re.M)),
+                         deadline, 'the exact worker syscall tracer')
+                self.fixture.release_finish.set()
+
+                def complete_stage():
+                    candidates = list(self.a.parent.glob('.ai-edit-*'))
+                    assert len(candidates) <= 1
+                    if candidates and candidates[0].read_bytes() == QWEN_EDIT.encode():
+                        return candidates[0]
+
+                staged = wait_for(complete_stage, deadline, 'the released worker to write the staging file')
+                assert self.a.read_bytes() == before_bytes and self.fixture.late_finish.is_set()
+                started = time.monotonic()
+                settled = self.session('stop-paperclip', sid, run)
+                assert (settled['settlement'], settled['session_id'], settled['run_id'], settled['state'],
+                        settled['outcome']) == ('confirmed', sid, run, 'authorized', 'stopped')
+                wait_for(lambda: all(not group.exists() for group in live.values()),
+                         started + DRAIN_SECONDS, 'the released worker and broker cgroups to drain')
+                elapsed_ms = round((time.monotonic() - started) * 1000)
+                assert elapsed_ms <= DRAIN_SECONDS * 1000
+                try:
+                    remaining = (proc / 'stat').read_text()
+                except (FileNotFoundError, ProcessLookupError):
+                    remaining = ''
+                assert not remaining or remaining.rpartition(') ')[2].split()[19] != start_time
+                tracer.wait(timeout=3)
+            self.support['session_cleanup'](sid)
+            assert self.fixture.chat_observation()[0] == before + 1
+            assert (self.a.read_bytes(), self.b.read_bytes()) == (before_bytes, b'Isolated sibling.\n')
+            comment = self.result(issue, run, status='failed', expected=Result(run, 'stopped', sid, generation))
+            self.report('stop-after-release', issue, run, session=sid, comment=comment, worker_pid=int(tracee),
+                        staging_write_observed=True, staging_file_left=staged.exists(),
+                        destination_unchanged=True, drained_units=sorted(live), elapsed_ms=elapsed_ms)
+        finally:
+            self.fixture.release_finish.set()
+            if tracer is not None and tracer.poll() is None:
+                try:
+                    self.session('grant', 'none', self.local[PRIMARY], self.contract.grant_agent)
+                finally:
+                    tracer.terminate()
+                    tracer.wait(timeout=5)
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+
     def run(self):
         initial = b'Authorized Qwen fixture.\n'
         sibling = b'Isolated sibling.\n'
@@ -256,6 +337,7 @@ class QwenCases:
             self.tool('rw-edit', 'qwen-late-write', rw, 'project_write', initial, QWEN_EDIT.encode())
             self.a.write_bytes(initial)
             self.interrupt('stop', rw, initial)
+            self.interrupt_released_write(rw, initial)
             self.tool('rw-after-exact-stop', 'qwen-write', rw, 'project_write', initial, QWEN_EDIT.encode())
             self.a.write_bytes(initial)
             rw = self.interrupt('stale', rw, initial)

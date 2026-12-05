@@ -35,7 +35,8 @@ hook = '''sudo install -o root -g root -m 0600 tests/fixtures/paperclip-pc01/pro
 python3 -I tests/fixtures/paperclip-pc01/installed-smoke.py "$work" "$(command -v node)"
 '''
 assert source.count(hook) == 1 and source.endswith(hook)
-Path(sys.argv[2]).write_text(source.replace(hook, '''python3 -I "$QWEN_ENTRY" "$work" "$(command -v node)"
+Path(sys.argv[2]).write_text(source.replace(hook, '''sudo apt-get install -y --no-install-recommends strace
+python3 -I "$QWEN_ENTRY" "$work" "$(command -v node)"
 '''))
 PY
 cd "$stack"
