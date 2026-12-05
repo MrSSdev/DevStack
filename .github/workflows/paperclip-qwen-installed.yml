@@ -12,18 +12,18 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 40
     env:
-      QWEN_STACK: 20cdfc70f3975b2451a2a5fba043bbe889f2ab4c
-      QWEN_RUNTIME: 69c6b8adb72f5114c23f905e74abaf2ef1674eee
+      QWEN_STACK: 2e9eadbd852762cde9f18c5580dd90ce7d0d28a6
+      QWEN_RUNTIME: 96a7faa8beb1a7c070f847da520fced13d236de3
       PC01_BOOTSTRAP: aef4e5af2af9e3184b4c88e758cd3a22bd9c2449
       INSTALL_MODE: fresh
-      EVENT_BASE: 20cdfc70f3975b2451a2a5fba043bbe889f2ab4c
+      EVENT_BASE: 2e9eadbd852762cde9f18c5580dd90ce7d0d28a6
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 20cdfc70f3975b2451a2a5fba043bbe889f2ab4c
+          ref: 2e9eadbd852762cde9f18c5580dd90ce7d0d28a6
           path: qwen-stack
           persist-credentials: false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

@@ -148,14 +148,20 @@ def main(work, node):
         if panel_configured:
             admin('php', '/opt/devstack/scripts/configure-auth.php', '--no-password', '--i-understand-local-risk')
         for slug, identity in reversed(list(created.items())):
+            checkout = support['PROJECTS'] / slug
+            if os.path.lexists(checkout):
+                live = checkout.lstat()
+                assert stat.S_ISDIR(live.st_mode) and os.path.samestat(live, identity)
             if slug in support['registry']():
                 support['delete'](slug)
-            checkout = support['PROJECTS'] / slug
             if os.path.lexists(checkout):
                 live = checkout.lstat()
                 assert stat.S_ISDIR(live.st_mode) and os.path.samestat(live, identity)
                 assert shutil.rmtree.avoids_symlink_attacks
                 shutil.rmtree(checkout)
+            assert not os.path.lexists(checkout) and slug not in support['registry']()
+            print(json.dumps({'suite': 'installed-paperclip-qwen', 'case': 'harness-project-disposal',
+                              'project': slug, 'disposable_checkout_removed': True}), flush=True)
         admin('rm', '-f', POLICY)
 
 

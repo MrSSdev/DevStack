@@ -285,6 +285,9 @@ class QwenCases:
         tracee = None
         tracer = None
         staged = None
+        staging_identity = None
+        product_drained = False
+        cleanup_state = 'unconfirmed'
         try:
             wait_for(self.fixture.tool_deltas.is_set, deadline, 'the staged write proposal')
             marker = STATE / ('session-' + sid) / 'paperclip-pc01.json'
@@ -321,6 +324,7 @@ class QwenCases:
                         return candidates[0]
 
                 staged = wait_for(complete_stage, deadline, 'the released worker to write the staging file')
+                staging_identity = staged.lstat()
                 assert self.a.read_bytes() == before_bytes and self.fixture.late_finish.is_set()
                 started = time.monotonic()
                 settled = self.session('stop-paperclip', sid, run)
@@ -337,22 +341,32 @@ class QwenCases:
                 assert not remaining or remaining.rpartition(') ')[2].split()[19] != start_time
                 tracer.wait(timeout=3)
             self.support['session_cleanup'](sid)
+            product_drained = True
             assert self.fixture.chat_observation()[0] == before + 1
             assert (self.a.read_bytes(), self.b.read_bytes()) == (before_bytes, b'Isolated sibling.\n')
             comment = self.result(issue, run, status='failed', expected=Result(run, 'stopped', sid, generation))
             self.report('stop-after-release', issue, run, session=sid, comment=comment, worker_pid=int(tracee),
-                        staging_write_observed=True, staging_file_left=staged.exists(),
-                        destination_unchanged=True, drained_units=sorted(live), elapsed_ms=elapsed_ms)
+                        destination_unchanged=True, drained_units=sorted(live),
+                        product_process_cleanup='confirmed', elapsed_ms=elapsed_ms)
         finally:
             self.fixture.release_finish.set()
+            if staged is not None:
+                try:
+                    remaining = staged.lstat()
+                except FileNotFoundError:
+                    staging_state = 'absent'
+                else:
+                    staging_state = 'same-inode-present' if os.path.samestat(remaining, staging_identity) else 'different-inode-present'
+                cleanup_state = ('confirmed' if staging_state == 'absent' else 'residue-present') if product_drained else 'unconfirmed'
+                self.report('post-release-staging', issue, run, session=sid, staging_state=staging_state,
+                            product_staging_cleanup=cleanup_state, harness_unlinked_staging=False)
             if tracer is not None and tracer.poll() is None:
                 try:
                     self.session('grant', 'none', self.local[PRIMARY], self.contract.grant_agent)
                 finally:
                     tracer.terminate()
                     tracer.wait(timeout=5)
-            if staged is not None:
-                staged.unlink(missing_ok=True)
+        return cleanup_state
 
     def run(self):
         initial = b'Authorized Qwen fixture.\n'
@@ -378,11 +392,12 @@ class QwenCases:
             self.a.write_bytes(initial)
             self.interrupt('revoke', rw, initial)
             self.denied('fresh-run-after-revoke')
-            self.interrupt_released_write(self.grant('developer'), initial)
+            staging_cleanup = self.interrupt_released_write(self.grant('developer'), initial)
             assert self.b.read_bytes() == sibling
         finally:
             self.fixture.release_finish.set()
             self.session('grant', 'none', self.local[PRIMARY], self.contract.grant_agent)
+        return staging_cleanup
 
 
 def require_installed_runner():
@@ -412,7 +427,8 @@ def run_installed(*, support, board, panel, company, agent, projects, local, fix
     assert all(path.is_dir() and not path.is_symlink() and path.resolve().parent == support['PROJECTS'].resolve()
                for path in checkouts)
     assert not os.path.samefile(*checkouts)
-    QwenCases(support=support, board=board, panel=panel, company=company, agent=agent, projects=projects, local=local,
-              fixture=fixture, contract=contract).run()
-    print(json.dumps({'suite': 'installed-paperclip-qwen', 'status': 'passed', 'devstack_sha': installed_sha,
+    staging = QwenCases(support=support, board=board, panel=panel, company=company, agent=agent,
+                        projects=projects, local=local, fixture=fixture, contract=contract).run()
+    print(json.dumps({'suite': 'installed-paperclip-qwen', 'status': 'functional-checks-passed',
+                      'product_staging_cleanup': staging, 'devstack_sha': installed_sha,
                       'paperclip_commit': PAPERCLIP_PIN}, sort_keys=True), flush=True)
