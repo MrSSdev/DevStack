@@ -75,6 +75,8 @@ async function main() {
   }));
   let requests = 0;
   let providerFailure: unknown;
+  const callbackFailure = Promise.withResolvers<never>();
+  void callbackFailure.promise.catch(() => undefined);
   const provider = createServer(async (request, response) => {
     try {
       assert.equal(request.socket.remoteAddress, '127.0.0.1');
@@ -99,7 +101,8 @@ async function main() {
       } else {
         const output = body.input.find((entry: { type: string; call_id: string }) =>
           entry.type === 'function_call_output' && entry.call_id === `fixture-${index - 1}`);
-        assert.ok(output && JSON.stringify(output.output).includes(sequence[index - 1].outcome));
+        assert.ok(output && JSON.stringify(output.output).includes(sequence[index - 1].outcome),
+          `Missing expected result for fixture request ${index}`);
       }
       const id = `fixture-response-${index}`;
       const step = sequence[index];
@@ -120,6 +123,7 @@ async function main() {
     } catch (error) {
       providerFailure = error;
       response.writeHead(400).end('Unexpected deterministic provider request');
+      if (callbackMode) callbackFailure.reject(error);
     }
   });
   await new Promise<void>((resolve, reject) => {
@@ -164,7 +168,12 @@ stream_max_retries = 0
       if (callbackMode) {
         assert.ok(authority?.callback);
         providerTurnId = String(params.turnId);
-        return await authority.executeCallback(params);
+        try {
+          return await authority.executeCallback(params);
+        } catch (error) {
+          callbackFailure.reject(error);
+          throw error;
+        }
       }
       const index = authority && calls >= 4 ? calls + 1 : calls;
       calls += 1;
@@ -220,7 +229,7 @@ stream_max_retries = 0
         if (notification.method === 'turn/completed') return;
       }
       throw new Error('No completed Codex turn');
-    })(), new Promise<never>((_, reject) => {
+    })(), callbackFailure.promise, new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error('Native Codex fixture exceeded 45 seconds')), 45_000);
     })]);
     if (providerFailure) throw providerFailure;
