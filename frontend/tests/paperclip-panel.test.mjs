@@ -4,7 +4,7 @@ import { createServer } from 'vite'
 
 const server = await createServer({ server: { middlewareMode: true, ws: false } })
 after(() => server.close())
-const { isPaperclipSnapshot, confirmsCapChange, confirmedStopOutcome } =
+const { browserConsentControl, isPaperclipSnapshot, confirmsCapChange, confirmedStopOutcome } =
   await server.ssrLoadModule('/src/lib/paperclip-panel.ts')
 
 const target = { project_id: 'a'.repeat(32), session_id: 'b'.repeat(32), run_id: '40000000-0000-4000-8000-000000000001' }
@@ -31,6 +31,41 @@ test('requires the new exact cap and verified drain before confirming withdrawal
   assert.equal(confirmsCapChange({ ...receipt, drain: 'not_required' }, change, 'developer'), false)
   assert.equal(confirmsCapChange({ ...receipt, cap: { ...receipt.cap, revision: 'before' } }, change, 'developer'), false)
   assert.equal(confirmsCapChange({ ...receipt, project_id: 'c'.repeat(32) }, change, 'developer'), false)
+})
+
+test('uses only a valid exact browser action for the saved Developer cap or recovery', () => {
+  const developer = { ...project, cap: { profile: 'developer', revision: 'b'.repeat(32) },
+    browser: { consent: 'off', effective: 'unknown', set_consent: ['on'] } }
+  assert.equal(isPaperclipSnapshot({ ...snapshot, projects: [developer] }), true)
+  assert.deepEqual(browserConsentControl(developer), { action: 'on', consent: 'off', effective: 'unknown' })
+  assert.equal(browserConsentControl({ ...developer, cap: { ...developer.cap, profile: 'read-only' } }), undefined)
+  assert.equal(browserConsentControl({ ...developer, cap: { ...developer.cap, revision: 'old' } }), undefined)
+  assert.equal(browserConsentControl({ ...developer, browser: { ...developer.browser, consent: 'unknown' } }), undefined)
+  const sameConsent = { ...developer, browser: { ...developer.browser, set_consent: ['off'] } }
+  assert.equal(browserConsentControl(sameConsent), undefined)
+  assert.equal(browserConsentControl({ ...sameConsent, access: { state: 'recovery_required' } })?.action, 'off')
+  for (const actions of [['on', 'off'], ['dependencies']]) {
+    const invalid = { ...developer, browser: { ...developer.browser, set_consent: actions } }
+    assert.equal(isPaperclipSnapshot({ ...snapshot, projects: [invalid] }), true)
+    assert.equal(browserConsentControl(invalid), undefined)
+  }
+})
+
+test('confirms the explicit browser selection and requires drain for withdrawal and retry', () => {
+  const before = 'b'.repeat(32), after = 'c'.repeat(32)
+  const change = { project_id: target.project_id, previous_revision: before, profile: 'developer', services: [] }
+  const receipt = { state: 'confirmed', project_id: target.project_id,
+    cap: { profile: 'developer', revision: after, services: [] }, drain: 'confirmed' }
+  assert.equal(confirmsCapChange(receipt, change, 'developer', 'on'), true)
+  assert.equal(confirmsCapChange({ ...receipt, drain: 'not_required' }, change, 'developer', 'on'), false)
+  for (const services of [['browser'], ['dependencies'], undefined]) {
+    assert.equal(confirmsCapChange({ ...receipt, cap: { ...receipt.cap, services } }, change, 'developer', 'on'), false)
+  }
+  const sameRevision = { ...receipt, cap: { ...receipt.cap, revision: before } }
+  assert.equal(confirmsCapChange(sameRevision, change, 'developer', 'on'), false)
+  assert.equal(confirmsCapChange(sameRevision, change, 'developer', 'off'), true)
+  const enabled = { ...receipt, cap: { ...receipt.cap, services: ['browser'] }, drain: 'not_required' }
+  assert.equal(confirmsCapChange(enabled, { ...change, services: ['browser'] }, 'developer', 'off'), true)
 })
 
 test('accepts Stop outcomes only for the exact observed run and confirmed settlement', () => {

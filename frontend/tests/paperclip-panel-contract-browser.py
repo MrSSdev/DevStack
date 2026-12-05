@@ -1,8 +1,4 @@
-"""Exercise the real Paperclip panel with intercepted backend replies.
-
-The responses below are intercepted only in the test browser. The current
-#103 panel is expected to fail because it does not consume this contract.
-"""
+"""Exercise the real Paperclip panel with backend replies intercepted in the test browser."""
 
 import argparse
 import re
@@ -223,12 +219,200 @@ def check_panel(browser, origin, width):
         assert not errors, errors
 
 
+def check_browser_consent(browser, origin, width):
+    with browser.new_context(viewport={"width": width, "height": 640}, is_mobile=True, has_touch=True,
+                             service_workers="block") as context:
+        page = context.new_page()
+        page.set_default_timeout(8000)
+        revisions = [f"{i:032x}" for i in range(1, 9)]
+        project = {"project_id": PROJECT, "name": "Projekt z przeglądarką", "access": {"state": "unknown"},
+                   "set_cap_profiles": ["none", "read-only", "developer"]}
+        snapshot = {"integration": {"state": "unknown"}, "projects": [project],
+                    "active": {"state": "confirmed", "runs": []}, "capabilities": {"services_write": False}}
+        shell = app_responses()
+        mutations, unexpected, errors = [], [], []
+        reply = None
+        page.on("pageerror", lambda error: errors.append(str(error)))
+
+        def observe(profile, revision, *, consent="off", effective="inactive", action=(), recovery=False):
+            project["cap"] = {"profile": profile, "revision": revisions[revision]}
+            project["browser"] = {"consent": consent, "effective": effective, "set_consent": list(action)}
+            project["access"] = {"state": "recovery_required" if recovery else "unknown"}
+            project["set_cap_profiles"] = [] if recovery else ["none", "read-only", "developer"]
+
+        def respond(route):
+            request = route.request
+            path = urlparse(request.url).path
+            if (request.method, path) == ("GET", STATE):
+                result = snapshot
+            elif (request.method, path) == ("POST", ACCESS):
+                mutations.append((request.post_data_json, request.header_value("x-csrf-token")))
+                if reply is not None:
+                    reply(route)
+                    return
+                route.fulfill(status=500, json={"ok": False})
+                return
+            elif path.startswith(("/api/ai/", "/api/paperclip/")):
+                unexpected.append((request.method, path))
+                route.fulfill(status=404, json={"ok": False})
+                return
+            else:
+                result = shell.get(path, {})
+            route.fulfill(json={"ok": True, "result": result})
+
+        def accepted(route, profile, revision, drain, services=None):
+            cap = {"profile": profile, "revision": revisions[revision]}
+            if services is not None:
+                cap["services"] = services
+            route.fulfill(json={"ok": True, "result": {"state": "confirmed", "project_id": PROJECT,
+                                                      "cap": cap, "drain": drain}})
+
+        def assert_request(profile, revision, services=None):
+            target = {"project_id": PROJECT, "profile": profile, "previous_revision": revisions[revision]}
+            if services is not None:
+                target["services"] = services
+            assert mutations[-1] == (target, "panel-fixture")
+
+        # Even a server-advertised action cannot make a read-only cap eligible.
+        observe("read-only", 0, action=("on",))
+        page.route("**/api/**", respond)
+        page.goto(origin.rstrip("/") + "/#/extensions/local-ai")
+        integration = page.get_by_role("region", name="Integracja Paperclip", exact=True)
+        access = page.get_by_role("region", name="Dostęp do projektu", exact=True)
+        checkbox = access.get_by_role("checkbox", name="Zezwól na zarządzaną przeglądarkę", exact=True)
+        saved = access.get_by_role("status").filter(has_text="Zapisana zgoda")
+        effective = access.get_by_role("status").filter(has_text="Zaobserwowane użycie")
+        apply = access.get_by_role("button", name="Zleć zmianę profilu", exact=True)
+        enable = access.get_by_role("button", name="Zapisz zgodę na przeglądarkę", exact=True)
+        disable = access.get_by_role("button", name="Cofnij zgodę na przeglądarkę", exact=True)
+        rw = access.get_by_role("radio", name="Odczyt i zapis", exact=True)
+        ro = access.get_by_role("radio", name="Tylko odczyt", exact=True)
+        saved_cap = access.get_by_role("status").filter(has_text="Zapisany limit")
+        expect(saved_cap).to_contain_text("Tylko odczyt")
+        rw.press("Space")
+        expect(checkbox).to_have_count(0)
+        assert not mutations
+
+        def promote(route):
+            observe("developer", 1)
+            accepted(route, "developer", 1, "not_required")
+
+        reply = promote
+        apply.press("Enter")
+        expect(saved_cap).to_contain_text("Odczyt i zapis")
+        expect(apply).to_be_disabled()
+        expect(checkbox).to_have_count(0)
+        assert_request("developer", 0)
+        assert len(mutations) == 1
+
+        observe("developer", 1, action=("on",))
+        expect(checkbox).to_be_visible()
+        expect(checkbox).not_to_be_checked()
+        checkbox.press("Space")
+        expect(checkbox).to_be_focused()
+        expect(checkbox).to_be_checked()
+        expect(saved).to_contain_text("Wyłączona")
+        expect(effective).to_contain_text("Nieaktywne")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+        observe("developer", 1)
+        expect(checkbox).to_have_count(0)
+        expect(enable).to_have_count(0)
+        expect(apply).to_be_disabled()
+        page.keyboard.press("Enter")
+        assert len(mutations) == 1
+        observe("developer", 1, action=("on",))
+        expect(checkbox).not_to_be_checked()
+        checkbox.press("Space")
+        expect(enable).to_be_enabled()
+
+        observe("developer", 2, action=("on",))
+        expect(checkbox).not_to_be_checked()
+        expect(enable).to_have_count(0)
+        assert len(mutations) == 1
+
+        def stale(route):
+            observe("developer", 3, action=("on",))
+            route.fulfill(status=409, json={"ok": False, "result": {"state": "stale", "project_id": PROJECT}})
+
+        reply = stale
+        checkbox.press("Space")
+        enable.press("Enter")
+        expect(integration.get_by_role("alert")).to_contain_text("Nie potwierdzono zgody")
+        expect(checkbox).not_to_be_checked()
+        assert_request("developer", 2, ["browser"])
+        assert len(mutations) == 2
+
+        def enable_saved(route):
+            observe("developer", 4, consent="on", effective="unknown", action=("off",))
+            accepted(route, "developer", 4, "not_required", ["browser"])
+
+        reply = enable_saved
+        checkbox.press("Space")
+        enable.press("Enter")
+        expect(saved).to_contain_text("Włączona")
+        expect(effective).to_contain_text("Stan nieznany")
+        expect(checkbox).to_be_checked()
+        assert_request("developer", 3, ["browser"])
+        project["browser"]["effective"] = "active"
+        expect(effective.get_by_text("Aktywne", exact=True)).to_be_visible()
+
+        def missing_drain(route):
+            observe("developer", 4, consent="on", effective="unknown", action=("off",), recovery=True)
+            accepted(route, "developer", 5, "not_required", [])
+
+        reply = missing_drain
+        checkbox.press("Space")
+        disable.press("Enter")
+        expect(integration.get_by_role("alert")).to_contain_text("Nie potwierdzono cofnięcia zgody")
+        expect(access.get_by_role("alert")).to_contain_text("Wymagane odzyskanie")
+        expect(saved).to_contain_text("Włączona")
+        expect(effective).to_contain_text("Stan nieznany")
+        expect(checkbox).to_be_checked()
+        assert_request("developer", 4, [])
+
+        def recovered(route):
+            observe("developer", 5, action=("on",))
+            accepted(route, "developer", 5, "confirmed", [])
+
+        reply = recovered
+        checkbox.press("Space")
+        disable.press("Enter")
+        expect(saved).to_contain_text("Wyłączona")
+        expect(effective).to_contain_text("Nieaktywne")
+        expect(checkbox).not_to_be_checked()
+        expect(saved_cap).to_contain_text("Odczyt i zapis")
+        assert_request("developer", 4, [])
+
+        # Leaving Developer discards the browser draft and sends only the profile change.
+        def downgrade(route):
+            observe("read-only", 6)
+            accepted(route, "read-only", 6, "confirmed")
+
+        reply = downgrade
+        checkbox.press("Space")
+        expect(enable).to_be_enabled()
+        ro.press("Space")
+        expect(checkbox).to_have_count(0)
+        expect(enable).to_have_count(0)
+        apply.press("Enter")
+        expect(saved_cap).to_contain_text("Tylko odczyt")
+        expect(checkbox).to_have_count(0)
+        assert_request("read-only", 5)
+        assert len(mutations) == 6
+        assert not unexpected, unexpected
+        assert not errors, errors
+
+
 def check_stalled_refresh(browser, origin):
     with browser.new_context(viewport={"width": 320, "height": 640}, service_workers="block") as context:
         page = context.new_page()
         page.clock.install()
         shell = app_responses()
-        snapshot = {"integration": {"state": "verified"}, "projects": [],
+        project = {"project_id": PROJECT, "name": "Przeglądarka", "access": {"state": "unknown"},
+                   "cap": {"profile": "developer", "revision": "a" * 32}, "set_cap_profiles": ["developer"],
+                   "browser": {"consent": "off", "effective": "inactive", "set_consent": ["on"]}}
+        snapshot = {"integration": {"state": "verified"}, "projects": [project],
                     "active": {"state": "confirmed", "runs": [active_run(RUNS[0], can_stop=True)]}}
         reads, mutations, held = [], [], []
         stall = False
@@ -254,6 +438,9 @@ def check_stalled_refresh(browser, origin):
         page.route("**/api/**", respond)
         page.goto(origin.rstrip("/") + "/#/extensions/local-ai")
         integration = page.get_by_role("region", name="Integracja Paperclip", exact=True)
+        checkbox = page.get_by_role("checkbox", name="Zezwól na zarządzaną przeglądarkę", exact=True)
+        checkbox.press("Space")
+        expect(checkbox).to_be_checked()
         stop = page.get_by_role("button", name="Zatrzymaj sesję", exact=True)
         dialog = page.get_by_role("alertdialog", name="Zatrzymać tę sesję?", exact=True)
         stop.focus()
@@ -273,6 +460,7 @@ def check_stalled_refresh(browser, origin):
         expect(integration.get_by_text("Stan nieznany", exact=True)).to_be_visible()
         expect(dialog).to_have_count(0)
         expect(stop).to_have_count(0)
+        expect(checkbox).to_have_count(0)
         page.keyboard.press("Enter")
         assert not mutations
 
@@ -291,6 +479,8 @@ def check_stalled_refresh(browser, origin):
         expect(integration.get_by_text("Zweryfikowana", exact=True)).to_be_visible()
         expect(stop).to_be_visible()
         expect(dialog).to_have_count(0)
+        expect(checkbox).to_be_visible()
+        expect(checkbox).not_to_be_checked()
         assert not mutations
 
 
@@ -303,6 +493,8 @@ def main():
         for width in (320, 360):
             check_panel(browser, args.origin, width)
             print(f"PASS Paperclip panel contract at {width}px, including replacement, exact Stop and revoke")
+            check_browser_consent(browser, args.origin, width)
+            print(f"PASS Paperclip browser consent at {width}px, including keyboard, revisions, drain and downgrade")
         check_stalled_refresh(browser, args.origin)
         print("PASS stalled refresh expires the open Stop dialog, aborts the hung read and recovers without a mutation")
 
