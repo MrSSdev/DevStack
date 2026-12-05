@@ -98,6 +98,17 @@ class PaperclipAdminTest(unittest.TestCase):
         self.assertEqual(panel.stop(TARGET), {**TARGET, 'settlement': 'confirmed', 'outcome': 'revoked'})
         self.controller.assert_not_called()
 
+    def test_busy_scope_waits_before_checking_the_tuple_and_never_guesses(self):
+        self.bind_run()
+        self.scope.side_effect = [BlockingIOError('busy'), nullcontext()]
+        with patch.object(panel.time, 'sleep') as wait:
+            self.assertEqual(panel.stop({**TARGET, 'project_id': SIBLING})['reason'], 'stale')
+        wait.assert_called_once()
+        self.scope.side_effect = BlockingIOError('busy')
+        with patch.object(panel.time, 'sleep'):
+            self.assertEqual(panel.stop(TARGET)['reason'], 'unavailable')
+        self.controller.assert_not_called()
+
     def test_stop_requires_durable_receipt_even_when_cli_reports_success(self):
         self.bind_run()
         self.controller.return_value = subprocess.CompletedProcess([], 0, stdout='successful-looking-stdout')

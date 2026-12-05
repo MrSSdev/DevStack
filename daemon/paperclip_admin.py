@@ -1,5 +1,6 @@
 """Sanitized administrator read and exact Stop for the installed PC-01 pilot."""
 
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -155,6 +156,22 @@ def snapshot(data):
     return view
 
 
+@contextmanager
+def stop_scope_lock():
+    # A concurrent registry reader can briefly delay the scope decision. Retry
+    # only the lock acquisition, before consulting or acting on any target.
+    for _ in range(12):
+        with ExitStack() as locks:
+            try:
+                locks.enter_context(sessions.registry_lock(blocking=False))
+            except BlockingIOError:
+                time.sleep(0.05)
+            else:
+                yield
+                return
+    raise BlockingIOError('Paperclip scope observation is busy')
+
+
 def stop(data):
     require_admin_mode()
     if set(data) != TARGET_FIELDS:
@@ -166,7 +183,7 @@ def stop(data):
     stale = {**target, 'settlement': 'unconfirmed', 'outcome': None, 'reason': 'stale'}
     unavailable = {**stale, 'reason': 'unavailable'}
     try:
-        with sessions.registry_lock(blocking=False):
+        with stop_scope_lock():
             receipt = pc01.read_settlement(run_id, sid)
             if receipt is None:
                 entry = hot_records().get(sid)

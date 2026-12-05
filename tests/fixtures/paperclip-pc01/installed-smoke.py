@@ -852,7 +852,7 @@ class Cases:
             response = self.panel.request(self.panel.stop_path, 409, stale)
             assert response['ok'] is False
             assert response['result'] == {**stale, 'settlement': 'unconfirmed', 'outcome': None, 'reason': 'stale'}
-        assert self.panel.current(target), 'stale or invalid Stop affected the live run'
+        until(lambda: self.panel.current(target), 'the same live run after stale Stop requests', 3)
         self.panel.settled_stop(target, 'stopped')
         stopped = self.settlement(self.session, run, 'authorized', 'stopped')
         self.release()
@@ -864,7 +864,7 @@ class Cases:
         self.allowed('fresh-run-after-stop', 'create, edit and delete verified')
         next_issue, next_run, next_group = self.arm('stop-successor')
         self.panel.settled_stop(target, 'stopped')
-        assert self.panel.current({**target, 'run_id': next_run}), 'historical admin Stop affected the successor'
+        until(lambda: self.panel.current({**target, 'run_id': next_run}), 'the live successor after historical Stop', 3)
         assert self.settlement(self.session, run, 'authorized', 'stopped') == stopped
         assert self.status()['state'] == 'running'
         self.release()
