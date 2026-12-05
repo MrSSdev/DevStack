@@ -12,7 +12,7 @@ test "$(git -C "$bootstrap" rev-parse HEAD)" = "$PC01_BOOTSTRAP"
 git -C "$stack" fetch --no-tags origin "$QWEN_RUNTIME"
 test "$(git -C "$stack" rev-parse FETCH_HEAD)" = "$QWEN_RUNTIME"
 git -C "$stack" diff --exit-code "$QWEN_RUNTIME" "$QWEN_STACK" -- \
-  daemon/paperclip_pc01.py daemon/paperclip_qwen.py daemon/project_executor_sessions.py \
+  daemon/paperclip_pc01.py daemon/paperclip_qwen.py daemon/project_executor_sessions.py daemon/ai_project_tools.py \
   scripts/core-release.py scripts/devstack-paperclip.socket scripts/devstack-paperclip-instance.service
 printf 'harness=%s stack=%s qwen_runtime=%s pc01_bootstrap=%s\n' \
   "$(git rev-parse HEAD)" "$QWEN_STACK" "$QWEN_RUNTIME" "$PC01_BOOTSTRAP" | tee "$PC01_EVIDENCE_DIR/revisions.txt"

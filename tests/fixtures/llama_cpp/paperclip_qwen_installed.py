@@ -102,6 +102,11 @@ class QwenCases:
                      self.fixture.late_finish, self.fixture.disconnected):
             flag.clear()
         before, _ = self.fixture.chat_observation()
+        if case == 'revoke':
+            issue = self.board.request(f'companies/{self.company}/issues', {
+                'title': case, 'status': 'todo', 'projectId': self.projects[project],
+            }, status=201)['id']
+            return issue, self.board.start_unassigned_task(self.agent, issue), before
         issue = self.board.issue(self.company, self.projects[project], self.agent, case)
         return issue, self.board.wake(self.agent, issue), before
 
@@ -156,9 +161,36 @@ class QwenCases:
         snapshot = self.a.read_bytes(), self.b.read_bytes()
         issue, run, before = self.start(case, 'qwen-write', project)
         comment = self.result(issue, run, status='failed', expected=Result(run, 'denied'))
+        self.denial_claim(run)
         assert self.fixture.chat_observation()[0] == before
         assert (self.a.read_bytes(), self.b.read_bytes()) == snapshot
-        self.report(case, issue, run, comment=comment, inference_requests=0)
+        self.report(case, issue, run, comment=comment, inference_requests=0, durable_denial=True)
+
+    def denial_claim(self, run):
+        path = str(LEDGER / run)
+        run_command = self.support['run']
+        assert run_command('sudo', 'stat', '-c', '%u:%a:%F', path).stdout.strip() == '0:600:regular file'
+        payload = json.loads(run_command('sudo', 'cat', path).stdout)
+        assert payload == {'schema': 1, 'run_id': run, 'outcome': 'denied'}
+
+    def retry_denial(self, issue, previous_run, grant):
+        old, _ = grant
+        before, _ = self.fixture.chat_observation()
+        snapshot = self.a.read_bytes(), self.b.read_bytes()
+        self.fixture.scenario = 'qwen-write'
+        run, retry = self.board.retry_task(self.agent, issue, previous_run)
+        assert run != previous_run
+        comment = self.result(issue, run, status='failed', expected=Result(run, 'denied'))
+        self.denial_claim(run)
+        old_receipt = self.session('stop-paperclip', old, previous_run)
+        assert (old_receipt['settlement'], old_receipt['session_id'], old_receipt['run_id'],
+                old_receipt['outcome']) == ('confirmed', old, previous_run, 'revoked')
+        assert self.binding(PRIMARY)[1] is None
+        assert self.fixture.chat_observation()[0] == before
+        assert (self.a.read_bytes(), self.b.read_bytes()) == snapshot
+        self.board.close_test_issue(issue, [previous_run, run])
+        self.report('retry-after-revoke', issue, run, comment=comment, previous_run=previous_run,
+                    retry=retry, durable_denial=True, inference_requests=0)
 
     def tool(self, case, scenario, grant, operation, before_bytes, after_bytes, *, denied=False):
         sid, generation = grant
@@ -238,6 +270,8 @@ class QwenCases:
         self.report(case, issue, run, session=sid, comment=comment,
                     drained_units=sorted(exact), elapsed_ms=elapsed_ms,
                     replacement_session=successor[0] if successor else None)
+        if case == 'revoke':
+            self.retry_denial(issue, run, grant)
         return successor
 
     def interrupt_released_write(self, grant, before_bytes):
