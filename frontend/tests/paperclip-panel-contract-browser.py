@@ -230,8 +230,9 @@ def check_stalled_refresh(browser, origin):
         shell = app_responses()
         snapshot = {"integration": {"state": "verified"}, "projects": [],
                     "active": {"state": "confirmed", "runs": [active_run(RUNS[0], can_stop=True)]}}
-        reads, stops, held = [], [], []
+        reads, mutations, held = [], [], []
         stall = False
+        intercept_marker = "Paperclip refresh intercepted by the stalled-read fixture"
 
         def respond(route):
             request = route.request
@@ -240,10 +241,11 @@ def check_stalled_refresh(browser, origin):
                 reads.append(request)
                 if stall:
                     held.append(route)
+                    page.evaluate("message => console.debug(message)", intercept_marker)
                     return
                 result = snapshot
-            elif path == STOP:
-                stops.append(request)
+            elif path.startswith("/api/paperclip/admin/") and request.method == "POST":
+                mutations.append(request)
                 result = {}
             else:
                 result = shell.get(path, {})
@@ -258,25 +260,38 @@ def check_stalled_refresh(browser, origin):
         page.keyboard.press("Enter")
         expect(dialog.get_by_text(RUNS[0], exact=True)).to_be_visible()
 
+        page.clock.pause_at(page.evaluate("Date.now() + 500"))
         initial_reads = len(reads)
         stall = True
-        page.clock.run_for(5500)
-        assert len(reads) == initial_reads + 1 and len(held) == 1 and held[0].request.failure is None
+        # The route callback travels over Chromium's protocol independently of the clock.
+        with page.expect_console_message(predicate=lambda message: message.text == intercept_marker):
+            page.clock.run_for(2000)
+        assert len(reads) == initial_reads + 1 and len(held) == 1
+        stalled_request = held[0].request
+        page.clock.fast_forward(5000)
+        assert stalled_request.failure is None
         expect(integration.get_by_text("Stan nieznany", exact=True)).to_be_visible()
         expect(dialog).to_have_count(0)
         expect(stop).to_have_count(0)
         page.keyboard.press("Enter")
-        assert not stops
+        assert not mutations
 
-        stall = False
-        with page.expect_event("requestfailed", predicate=lambda request: urlparse(request.url).path == STATE):
-            page.clock.run_for(10000)
-        assert held[0].request.failure and len(reads) >= initial_reads + 2
+        # Advance the deadline, then wait for the failure of this exact intercepted request.
+        with page.expect_event("requestfailed", predicate=lambda request: request == stalled_request):
+            page.clock.fast_forward(10000)
+        assert stalled_request.failure and len(reads) == initial_reads + 1
         held[0].abort()
+        assert not mutations
+
+        # Timeout rejection schedules the retry asynchronously. Give the retry timer
+        # running time and wait for the actual response before checking the UI.
+        stall = False
+        with page.expect_response(lambda response: urlparse(response.url).path == STATE and response.ok):
+            page.clock.resume()
         expect(integration.get_by_text("Zweryfikowana", exact=True)).to_be_visible()
         expect(stop).to_be_visible()
         expect(dialog).to_have_count(0)
-        assert not stops
+        assert not mutations
 
 
 def main():
