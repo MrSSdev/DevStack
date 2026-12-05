@@ -8,7 +8,7 @@ import struct
 import sys
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
 import project_browser
@@ -17,6 +17,27 @@ from project_executor import sandbox_argv
 
 
 class WorkspaceTests(unittest.TestCase):
+    def test_private_mail_reads_only_the_message_sent_through_local_capture(self):
+        sent = []
+        with patch('project_workspace.start_private_mail'), patch('smtplib.SMTP') as smtp, \
+                patch('project_workspace.http.client.HTTPConnection') as api:
+            transport = smtp.return_value
+            transport.send_message.side_effect = lambda message, *_: sent.append(message)
+            response = api.return_value.getresponse.return_value = MagicMock()
+            response.__enter__.return_value = response
+            response.status = 200
+            response.read.side_effect = lambda _: sent[-1].as_bytes().replace(b'\n', b'\r\n')
+            workspace.start_private_mail.return_value.poll.return_value = None
+            workspace.verify_private_test_message()
+            smtp.assert_called_once_with('127.0.0.1', 1025, local_hostname='localhost', timeout=1)
+            transport.send_message.assert_called_once_with(
+                sent[0], 'paperclip-fixture@sender.invalid', ['private-inbox@recipient.invalid'])
+            api.assert_called_once_with('127.0.0.1', 8025, timeout=2)
+            api.return_value.request.assert_called_once_with('GET', '/api/v1/message/latest/raw')
+            response.read.side_effect = lambda _: sent[0].as_bytes()
+            with self.assertRaisesRegex(ValueError, 'did not match the exact message'):
+                workspace.verify_private_test_message()
+
     def test_developer_argv_refuses_the_host_network(self):
         with patch('project_executor.os.stat'), patch('project_executor.os.path.samestat', return_value=True):
             with self.assertRaisesRegex(ValueError, 'own network namespace'):

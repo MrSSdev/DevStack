@@ -1,7 +1,8 @@
 """Installed, model-free Paperclip PC-01 acceptance on disposable Ubuntu CI."""
 from contextlib import ExitStack, closing
+from email.message import EmailMessage
 from http.cookiejar import CookieJar
-from http.client import HTTPSConnection
+from http.client import HTTPConnection, HTTPSConnection
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -11,6 +12,7 @@ import re
 import runpy
 import secrets
 import shutil
+import smtplib
 import socket
 import ssl
 import stat
@@ -51,6 +53,9 @@ BROWSER_HELD = {'workload-browser-stop', 'workload-browser-withdraw'}
 BROWSER_CASES = BROWSER_HELD | {'workload-browser-no-consent', 'workload-browser-no-service',
                                'workload-browser-read-only', 'workload-browser-homepage', 'workload-browser-withdrawn',
                                'workload-browser-cancel-after-navigation'}
+WORKLOAD_MAIL = os.environ.get('PC01_WORKLOAD_MAIL') == '1'
+MAIL_CASES = {'workload-mail-no-consent', 'workload-mail-no-service', 'workload-mail-read-only',
+              'workload-mail-capture', 'workload-mail-withdraw', 'workload-mail-withdrawn'}
 BOARD_LABEL = re.compile(r'[a-z][a-z0-9_.-]{0,95}')
 BOARD_TIME = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z')
 
@@ -255,7 +260,7 @@ def setup_panel(panel):
 
 
 def provision_project(slug, marker_dir):
-    SUPPORT['create'](slug, laravel=True, starter_kit='none', local_mail=False)
+    SUPPORT['create'](slug, laravel=True, starter_kit='none', local_mail=WORKLOAD_MAIL and slug == A)
     project = SUPPORT['wait_installer'](slug)
     path = PROJECTS / slug
     (path / 'pc01-marker.txt').write_bytes((HERE / marker_dir / 'pc01-marker.txt').read_bytes())
@@ -572,13 +577,15 @@ server {{
     return admin('openssl', 'x509', '-in', cert, '-noout', '-fingerprint', '-sha256').stdout.strip().split('=', 1)[1].replace(':', '').lower()
 
 
-def install_policy(port, pin, company, agent, projects, late_issues, browser_issues=()):
+def install_policy(port, pin, company, agent, projects, late_issues, browser_issues=(), mail_issues=()):
     policy = {
         'api_port': port, 'api_cert_sha256': pin, 'company_id': company, 'agent_id': agent,
         'projects': projects, 'late_write_issue_ids': late_issues,
     }
     if browser_issues:
         policy['browser_issue_ids'] = list(browser_issues)
+    if mail_issues:
+        policy['mail_issue_ids'] = list(mail_issues)
     write_config(POLICY, json.dumps(policy))
 
 
@@ -740,7 +747,8 @@ from paperclip_project_cap import read
 from project_executor_sessions import registry_lock
 with registry_lock():
     state = read(sys.argv[1])
-    print(json.dumps({key: state[key] for key in ('profile', 'revision', 'draining')}))
+    print(json.dumps({key: state[key] for key in ('profile', 'revision', 'draining')} |
+                     {'services': state.get('services', [])}))
 '''
         return json.loads(admin('/usr/bin/python3', '-I', '-S', '-c', script, self.local[A]).stdout)
 
@@ -767,7 +775,7 @@ with registry_lock():
         assert receipt['cap']['services'] == target['services']
         return receipt
 
-    def browser_workload_denied(self, name):
+    def service_workload_denied(self, name):
         checkpoint = controller_checkpoint()
         cursor = worker_journal_cursor()
         run = self.denied(name, issue=self.late[name])
@@ -876,15 +884,15 @@ with registry_lock():
         self.panel.request('/api/paperclip/admin/access', 422, {**base, 'profile': 'read-only'})
         self.panel.request('/api/paperclip/admin/access', 422, {**base, 'services': ['mail']})
         self.grant('developer', service='browser')
-        self.browser_workload_denied('workload-browser-no-consent')
+        self.service_workload_denied('workload-browser-no-consent')
         assert self.browser_consent(True)['drain'] == 'not_required'
         self.panel.request('/api/paperclip/admin/access', 409, {**base, 'services': []})
         row = next(row for row in self.panel.state()['projects'] if row['project_id'] == self.local[A])
         assert row['browser'] == {'consent': 'on', 'effective': 'inactive', 'set_consent': ['off']}
         self.grant('developer')
-        self.browser_workload_denied('workload-browser-no-service')
+        self.service_workload_denied('workload-browser-no-service')
         self.grant('read-only')
-        self.browser_workload_denied('workload-browser-read-only')
+        self.service_workload_denied('workload-browser-read-only')
         self.grant('developer', service='browser')
         name = 'workload-browser-homepage'
         issue = self.late[name]
@@ -904,9 +912,88 @@ with registry_lock():
         if self.browser:
             self.browser.browser_state(self.local[A], False, 'Nieaktywne', 360)
         self.grant('developer', service='browser')
-        self.browser_workload_denied('workload-browser-withdrawn')
+        self.service_workload_denied('workload-browser-withdrawn')
         self.grant('developer')
         self.allowed('workload-checkout-after-browser-withdrawal', 'create, edit and delete verified')
+
+    def set_mail_consent(self, selection):
+        old = self.project_cap()
+        receipt = SUPPORT['session_command']('set-paperclip-project-cap', self.local[A], old['revision'],
+                                             'developer', '--services', selection)
+        assert receipt['state'] == 'confirmed' and receipt['cap']['profile'] == 'developer'
+        assert receipt['cap']['revision'] != old['revision']
+        return receipt
+
+    def mail_workload(self):
+        # The runner's own disposable mailbox is a concurrent control. Its
+        # message must still be the latest after both private SMTP operations.
+        sentinel = EmailMessage()
+        sentinel['From'] = sentinel['To'] = 'host-fixture@devstack.invalid'
+        sentinel['Subject'] = f'Runner mailbox control {uuid4()}'
+        sentinel.set_content('Synthetic CI control.\n')
+        with smtplib.SMTP('127.0.0.1', 1025, local_hostname='localhost', timeout=5) as smtp:
+            assert not smtp.send_message(sentinel)
+
+        def host_message():
+            with closing(HTTPConnection('127.0.0.1', 8025, timeout=3)) as mailbox:
+                mailbox.request('GET', '/api/v1/message/latest/raw')
+                with mailbox.getresponse() as response:
+                    assert response.status == 200
+                    raw = response.read(4097)
+                    assert len(raw) <= 4096
+                    return raw
+
+        host_capture = host_message()
+        assert str(sentinel['Subject']).encode() in host_capture
+        self.grant('developer', service='private_mail')
+        self.service_workload_denied('workload-mail-no-consent')
+        assert self.set_mail_consent('browser,private_mail')['drain'] == 'not_required'
+        self.grant('developer')
+        self.service_workload_denied('workload-mail-no-service')
+        self.grant('read-only')
+        self.service_workload_denied('workload-mail-read-only')
+        self.grant('developer', service='private_mail')
+
+        name = 'workload-mail-capture'
+        issue, sid = self.late[name], self.session
+        run = self.wake(issue)
+        comment = self.result(name, issue, run, 'passed', session=sid)
+        assert self.settlement(sid, run, 'authorized', 'passed')['operation'] == 'private test message verified'
+        assert self.paperclip.receipts(issue, run, self.agent)[0]['body'].endswith(' | private test message verified')
+        verify_drain(sid)
+        assert host_message() == host_capture
+        self.record(name, issue=issue, run=run, session=sid, comment=comment, host_mailbox_unchanged=True)
+
+        name = 'workload-mail-withdraw'
+        issue = self.late[name]
+        run = self.wake(issue)
+        output = Path(CONTROLLER_STATE) / ('session-' + sid) / 'output'
+        proof_line = '{"schema":"devstack-paperclip-mail-v1","message":true}'
+        until(lambda: proof_line in admin('cat', output, check=False).stdout.splitlines(),
+              'the private message capture inside the live worker', 15)
+        marker = self.invocation(sid)
+        assert (marker['run_id'], marker['mode']) == (run, 'private-mail')
+        cgroup = '/system.slice/' + SUPPORT['executor_unit'](sid)
+        directory = Path('/sys/fs/cgroup' + cgroup)
+        processes = (directory / 'cgroup.procs').read_text().splitlines()
+        private = [pid for pid in processes if admin('readlink', f'/proc/{pid}/exe', check=False).stdout.strip()
+                   == '/opt/devstack-mailpit/mailpit']
+        assert len(private) == 1
+        namespace = admin('readlink', f'/proc/{private[0]}/ns/net').stdout.strip()
+        assert re.fullmatch(r'net:\[\d+\]', namespace)
+        assert namespace != admin('readlink', '/proc/1/ns/net').stdout.strip()
+        assert not self.paperclip.receipts(issue, run, self.agent)
+        assert self.set_mail_consent('browser')['drain'] == 'confirmed'
+        self.settlement(sid, run, 'finished', 'revoked')
+        verify_drain(sid, cgroup)
+        assert self.paperclip.settled(issue, run)['status'] == 'failed'
+        assert self.project_cap()['services'] == ['browser']
+        assert host_message() == host_capture
+        self.record(name, issue=issue, run=run, session=sid, mailpit_drained=True, separate_network=True,
+                    host_mailbox_unchanged=True, browser_consent_retained=True, developer_ceiling=True)
+        self.grant('developer', service='private_mail')
+        self.service_workload_denied('workload-mail-withdrawn')
+
 
     def check_cap_release(self, name, cap, change=None):
         issue = self.late[name]
@@ -1003,11 +1090,12 @@ with registry_lock():
                  'session': numeric_id(session)}
         if observations is not None:
             facts['readiness'] = observations
-        if case == 'workload-browser-homepage' and session:
-            prefix = f'DevStack PC-01 browser diagnostic: run {run} session {session} '
+        service = {'workload-browser-homepage': 'browser', 'workload-mail-capture': 'private_mail'}.get(case)
+        if service is not None and session:
+            prefix = f'DevStack PC-01 {service} diagnostic: run {run} session {session} '
             traces = admin('journalctl', '--quiet', '--no-pager', '-u', 'devstack-paperclip@*.service',
                            '-o', 'cat', '--grep=^' + re.escape(prefix), check=False).stdout.splitlines()
-            facts['browser_diagnostic'] = [line.removeprefix(prefix) for line in traces if line.startswith(prefix)]
+            facts[service + '_diagnostic'] = [line.removeprefix(prefix) for line in traces if line.startswith(prefix)]
         ledger = admin('cat', LEDGER / run, check=False)
         facts['run_claimed'] = ledger.returncode == 0
         if ledger.returncode == 0 and ledger.stdout.strip():
@@ -1511,6 +1599,9 @@ with registry_lock():
         if WORKLOAD_BROWSER:
             self.browser_workload()
             cap = self.project_cap()
+        if WORKLOAD_MAIL:
+            self.mail_workload()
+            cap = self.project_cap()
         self.grant('developer')
         self.allowed('read-write', 'create, edit and delete verified')
         self.denied('sibling-no-grant', project=B)
@@ -1602,17 +1693,19 @@ def main(work, node):
                                       status='todo' if name in WITHDRAWAL_CASES else 'backlog')
                 for name in ('positive-late-write', 'stop', 'stop-successor', 'cancel', 'unreleased-deadline', 'paperclip-writer-first',
                              'paperclip-before-disposable', 'revoke', 'downgrade', 'project-cap-downgrade',
-                             *sorted(GATED_CASES), *browser_cases, *sorted(BROWSER_CASES if WORKLOAD_BROWSER else ()))}
+                             *sorted(GATED_CASES), *browser_cases, *sorted(BROWSER_CASES if WORKLOAD_BROWSER else ()),
+                             *sorted(MAIL_CASES if WORKLOAD_MAIL else ()))}
         Paperclip(origin, authenticated=False).request('issues/' + late['stop'] + '/comments', status=404)
         tls_port = claim_port()
         managed_proxy = True
         with ReleaseGate() as gate:
             gated = GATED_CASES | (BROWSER_HELD if WORKLOAD_BROWSER else set())
             cert_pin = proxy(api_port, tls_port, gate, [late[name] for name in sorted(gated)])
-            late_write = [issue for name, issue in late.items() if name not in GATED_CASES | BROWSER_CASES]
+            late_write = [issue for name, issue in late.items() if name not in GATED_CASES | BROWSER_CASES | MAIL_CASES]
             workloads = [late[name] for name in sorted(BROWSER_CASES)] if WORKLOAD_BROWSER else []
+            mail = [late[name] for name in sorted(MAIL_CASES)] if WORKLOAD_MAIL else []
             install_policy(tls_port, cert_pin, company, agent, {projects[slug]: key for slug, key in local.items()},
-                           late_write, workloads)
+                           late_write, workloads, mail)
             admin('systemctl', 'start', SOCKET)
             state = panel.state()
             assert state['integration'] == {'state': 'unknown'} and not state['active'].get('runs')

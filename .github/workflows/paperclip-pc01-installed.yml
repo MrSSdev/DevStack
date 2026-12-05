@@ -41,6 +41,7 @@ jobs:
           - revision: topic
             install: fresh
             workload_browser: '1'
+            workload_mail: '1'
           - revision: topic
             install: upgrade
     env:
@@ -50,6 +51,7 @@ jobs:
       REVISION: ${{ matrix.revision }}
       INSTALL_MODE: ${{ matrix.install }}
       PC01_WORKLOAD_BROWSER: ${{ matrix.workload_browser }}
+      PC01_WORKLOAD_MAIL: ${{ matrix.workload_mail }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
