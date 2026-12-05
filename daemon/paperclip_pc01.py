@@ -43,7 +43,10 @@ OUTCOMES = {'passed', 'denied', 'stopped', 'revoked', 'timed-out', 'probe-failed
 OPERATIONS = {'late write verified', 'write denied (EROFS)', 'create, edit and delete verified'}
 QWEN_PATH = 'qwen-fixture-note.txt'
 QWEN_EDIT = 'The synthetic Qwen edit was applied.\n'
-QWEN_OPERATIONS = {'project_read', 'project_write'}
+QWEN_CREATE_PATH = 'qwen-fixture-output.txt'
+QWEN_CREATE = 'The synthetic Qwen output was created.\n'
+QWEN_TOOLS = {'project_read', 'project_write'}
+QWEN_OPERATIONS = QWEN_TOOLS | {'project_create'}
 MODE_AGENTS = {'probe': AGENT, 'late-write': AGENT, 'qwen': QWEN_AGENT}
 
 
@@ -269,7 +272,7 @@ if left <= 0:
 signal.signal(signal.SIGALRM, signal.SIG_DFL)
 signal.setitimer(signal.ITIMER_REAL, left / 1_000_000_000)
 command = os.read(0, 1)
-if command not in ((b'R', b'W') if mode == 'qwen' else (b'+',)):
+if command not in ((b'R', b'W', b'C') if mode == 'qwen' else (b'+',)):
     sys.exit(125)
 if time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= deadline:
     sys.exit(124)
@@ -292,13 +295,43 @@ for outside in (projects, '/var/lib/devstack', '/opt/devstack', '/run/devstack-p
 print('ready', os.getuid(), os.getgid(), flush=True)
 if mode == 'qwen':
     import json
-    path, content = fixture
+    path, content, create_path, create_content = fixture
     tool = 'project_read' if command == b'R' else 'project_write'
     args = {'path': path} if command == b'R' else {'path': path, 'content': content}
     tools = runpy.run_path('/run/devstack-proof.py')
-    tools['validate'](tool, args, 'read-only' if access == 'ro' else 'developer')
     try:
-        tools['file_action'](tool, args, deadline=deadline)
+        if command == b'C':
+            if access != 'rw':
+                sys.exit(125)
+            from contextlib import ExitStack
+            tool = 'project_create'
+            data = create_content.encode()
+            require_window = tools['require_file_window']
+            with ExitStack() as handles:
+                parent = os.open('.', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                handles.callback(os.close, parent)
+                require_window(deadline)
+                try:
+                    fd = os.open('.', os.O_WRONLY | os.O_TMPFILE, 0o600, dir_fd=parent)
+                    handles.callback(os.close, fd)
+                    require_window(deadline)
+                    if os.write(fd, data) != len(data):
+                        sys.exit(125)
+                    os.fchmod(fd, 0o600)
+                    owner = os.fstat(fd)
+                    if (owner.st_uid, owner.st_gid) != (os.getuid(), os.getgid()):
+                        sys.exit(125)
+                    require_window(deadline)
+                    os.link(f'/proc/self/fd/{fd}', create_path, dst_dir_fd=parent, follow_symlinks=True)
+                except TimeoutError:
+                    raise
+                except OSError:
+                    # EEXIST, unsupported filesystems, and all other link failures
+                    # leave the checkout alone. Closing the unnamed inode drops it.
+                    sys.exit(125)
+        else:
+            tools['validate'](tool, args, 'read-only' if access == 'ro' else 'developer')
+            tools['file_action'](tool, args, deadline=deadline)
     except TimeoutError:
         sys.exit(124)
     print(json.dumps({'operation': tool}), flush=True)
@@ -347,7 +380,7 @@ def worker_argv(pinned, binding, readonly, invocation):
         protected_parents(tools)
         protected_control(tools, directory=False)
         source = file_data(tools.read_text(), pinned)
-        fixture = [QWEN_PATH, QWEN_EDIT]
+        fixture = [QWEN_PATH, QWEN_EDIT, QWEN_CREATE_PATH, QWEN_CREATE]
     else:
         probe = protected_bytes(PROBE, 16384)
         if hashlib.sha256(probe).hexdigest() != PROBE_SHA256:
@@ -378,8 +411,8 @@ def operation(output_fd, identity, profile, mode, deadline):
     if mode == 'qwen':
         if result == {'operation': 'project_read'}:
             return 'project_read'
-        if profile == 'developer' and result == {'operation': 'project_write'}:
-            return 'project_write'
+        if profile == 'developer' and result in ({'operation': 'project_write'}, {'operation': 'project_create'}):
+            return result['operation']
         return None
     base = {'schema': 'devstack-pc01-probe-v1', 'marker': 'devstack-pc01:project-a'}
     if mode == 'late-write':
@@ -689,7 +722,7 @@ def release_qwen(conn, api, binding, lease, result, marker):
     try:
         batch = propose(transport, binding=expected, model='fixture-text-model',
                         prompt='Use a single tool on the disposable Qwen marker.', is_current=live,
-                        allowed_tools=QWEN_OPERATIONS)
+                        allowed_tools=QWEN_TOOLS)
     except TransportError:
         result['outcome'] = lease.reason or ('timed-out' if seconds_left(marker['deadline']) == 0 else 'probe-failed')
         return False
@@ -700,6 +733,9 @@ def release_qwen(conn, api, binding, lease, result, marker):
         opcode = b'R'
     elif expected.profile == 'developer' and batch == [('project_write', {'path': QWEN_PATH, 'content': QWEN_EDIT})]:
         opcode = b'W'
+    elif expected.profile == 'developer' and batch == [
+            ('project_write', {'path': QWEN_CREATE_PATH, 'content': QWEN_CREATE})]:
+        opcode = b'C'
     else:
         result['outcome'] = 'denied'
         return False
