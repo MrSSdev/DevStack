@@ -6,17 +6,20 @@ import { access, mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import type { InstalledCall, InstalledChannel } from './installed-channel.mts';
 
 const pluginKey = 'devstack.pc100-fixture';
+const read = { path: 'fixture.txt' };
 const write = { path: 'fixture.txt', content: 'after' };
 const heldTest = { filter: 'Smoke' };
+const installedHeldTest = { filter: 'HeldSmoke' };
 const brokerFile = fileURLToPath(new URL('fixture-broker.py', import.meta.url));
 type Call = { callId: string; operationId: string; input: unknown; sourceEventId: string;
   correlation: { runId: string; turnId: string; normalizedSessionId: string } };
-type Receipt = { key: string; state: string; worker?: number; terminal?: { terminal: string; worker: number } };
+type Receipt = { key: string; state: string; worker?: number; cgroup?: string; terminal?: { terminal: string; worker: number } };
 
 export async function callbackFixture(load: (path: string) => Promise<any>, db: any, binding: Record<string, string>, root: string,
-  gateway: any, createAssignedMcpTools: any) {
+  gateway: any, createAssignedMcpTools: any, installed?: InstalledChannel, revalidate?: () => Promise<void>) {
   const [{ plugins, companyMemberships }, { pluginAppSlug, pluginManifestV1Schema }, { toolAccessService },
     { setPluginConnectorWorkers }, { buildPaperclipRuntimeMcpServers }, { assignedToolName }] = await Promise.all([
     load('packages/db/src/index.ts'), load('packages/shared/src/index.ts'), load('server/src/services/tool-access.ts'),
@@ -34,12 +37,16 @@ export async function callbackFixture(load: (path: string) => Promise<any>, db: 
       urlPatterns: [], methods: [{ key: 'none', transport: 'plugin', ownershipModes: ['customer'],
         whenToUse: 'In the fixture.', guidanceMd: 'Fixture only.', riskTier: 'S1', auth: 'none', grantKinds: ['agent'],
         tools: { kind: 'static', list: [
+          ...(installed ? [{ name: 'project_read', description: 'Read the fixed marker.', risk: 'read',
+            parametersSchema: { type: 'object', additionalProperties: false, required: ['path'],
+              properties: { path: { type: 'string', const: 'fixture.txt' } } } }] : []),
           { name: 'project_write', description: 'Write the marker.', risk: 'write',
             parametersSchema: { type: 'object', additionalProperties: false, required: ['path', 'content'],
               properties: { path: { type: 'string', const: 'fixture.txt' }, content: { type: 'string', const: 'after' } } } },
           { name: 'project_test', description: 'Run the held fixture test.', risk: 'write',
             parametersSchema: { type: 'object', additionalProperties: false, required: ['filter'],
-              properties: { filter: { type: 'string', const: 'Smoke' } } } },
+              properties: { filter: installed ? { type: 'string', enum: ['Smoke', 'HeldSmoke'] }
+                : { type: 'string', const: 'Smoke' } } } },
         ] },
       }],
     }],
@@ -50,7 +57,7 @@ export async function callbackFixture(load: (path: string) => Promise<any>, db: 
   const accessTools = toolAccessService(db);
   const connected = await accessTools.connectGalleryApp(companyId, { galleryKey: pluginAppSlug(pluginKey, 'project'),
     connectionMethodKey: 'none', grantKind: 'agent', subjectAgentId: agentId }, actor);
-  assert.equal(connected.catalog.length, 2);
+  assert.equal(connected.catalog.length, installed ? 3 : 2);
   await accessTools.finishGalleryAppConnection(companyId, connected.connectionId, {
     enabledCatalogEntryIds: connected.catalog.map((entry: { id: string }) => entry.id),
     askFirstCatalogEntryIds: [], access: { agentIds: [agentId] },
@@ -63,7 +70,7 @@ export async function callbackFixture(load: (path: string) => Promise<any>, db: 
   const names = Object.fromEntries(catalog.map((entry: { name: string; upstreamToolName: string }) =>
     [entry.upstreamToolName, assignedToolName(entry.name)]));
   const tools = assigned.definitions();
-  assert.ok(tools.length === 2 && names.project_write && names.project_test, 'Expected the two fixed fixture tools');
+  assert.ok(tools.length === (installed ? 3 : 2) && names.project_write && names.project_test);
 
   const ledger = join(root, 'ledger');
   const checkout = join(root, 'checkout');
@@ -98,13 +105,15 @@ export async function callbackFixture(load: (path: string) => Promise<any>, db: 
   const waiting = Promise.withResolvers<{ turnId: string; stop: () => Promise<Receipt> }>();
   let calls = 0;
   let writtenKey = '';
-  let current: ReturnType<typeof deliver> | undefined;
+  let current: ReturnType<typeof deliver> | ReturnType<InstalledChannel['deliver']> | undefined;
+  let installedWrite: InstalledCall | undefined;
   Reflect.set(globalThis, gatewayKey, async (received: Record<string, unknown>) => {
     const semantic = store.getStore();
     assert.ok(semantic && semantic.sourceEventId && semantic.correlation.runId === runId);
-    const first = ++calls === 1;
-    const operation = first ? write : heldTest;
-    const action = first ? 'project_write' : 'project_test';
+    const work = (installed ? ['read', 'write', 'test', 'hold'] : ['write', 'hold'])[calls++];
+    assert.ok(work);
+    const operation = work === 'read' ? read : work === 'write' ? write : work === 'hold' && installed ? installedHeldTest : heldTest;
+    const action = work === 'read' ? 'project_read' : work === 'write' ? 'project_write' : 'project_test';
     assert.ok(semantic.correlation.turnId && semantic.callId && semantic.operationId === names[action]);
     for (const [key, value] of Object.entries(binding)) assert.equal(received[key], value);
     assert.equal(received.connectionId, connected.connectionId);
@@ -113,31 +122,48 @@ export async function callbackFixture(load: (path: string) => Promise<any>, db: 
     assert.deepEqual(received.parameters, operation);
     assert.deepEqual(semantic.input, operation);
     const key = createHash('sha256').update(JSON.stringify([runId, semantic.correlation.turnId, semantic.callId])).digest('hex');
-    const broker = deliver(key, first ? 'write' : 'hold');
+    const liveCall = { key, turn: semantic.correlation.turnId, call: semantic.callId, action: work };
+    if (installed) assert.equal(semantic.correlation.normalizedSessionId, 'pc100-session');
+    const broker = installed ? installed.deliver(liveCall, revalidate!) : deliver(key, work);
     current = broker;
-    if (first) writtenKey = key;
-    else {
+    if (work === 'write') {
+      writtenKey = key;
+      installedWrite = liveCall;
+    }
+    if (work === 'hold') {
       assert.notEqual(key, writtenKey);
-      const live = await broker.ready;
-      await access(`/proc/${live.worker}`);
+      const live = await broker.ready as Receipt;
+      if (!installed) await access(`/proc/${live.worker}`);
       waiting.resolve({ turnId: semantic.correlation.turnId, stop: async () => {
         broker.cancel();
-        const settled = await broker.done;
-        assert.equal(settled.worker, live.worker);
+        const settled = await broker.done as Receipt;
         assert.equal(settled.state, 'cancelled-drained');
-        await assert.rejects(access(`/proc/${live.worker}`), { code: 'ENOENT' });
-        console.log(`Exact fixture worker ${live.worker} drained for ${key.slice(0, 12)} before acknowledgement`);
+        if (installed) {
+          assert.equal(settled.cgroup, live.cgroup);
+          console.log(`Exact installed cgroup ${settled.cgroup} drained before acknowledgement`);
+        } else {
+          assert.equal(settled.worker, live.worker);
+          await assert.rejects(access(`/proc/${live.worker}`), { code: 'ENOENT' });
+          console.log(`Exact fixture worker ${live.worker} drained for ${key.slice(0, 12)} before acknowledgement`);
+        }
         return settled;
       } });
     }
     const outcome = await broker.done;
-    assert.equal(outcome.state, first ? 'written-drained' : 'cancelled-drained');
+    assert.equal(outcome.state, { read: 'read-drained', write: 'written-drained', test: 'tested-drained', hold: 'cancelled-drained' }[work]);
     console.log(`Temporary server callback ${action} recorded ${outcome.state} for ${key.slice(0, 12)}`);
     return { content: [{ type: 'text', text: outcome.state }] };
   });
 
   return { assigned, nameFor: (name: string) => names[name], waiting: waiting.promise, privateMarker: server.token,
     async verifyReplay() {
+      if (installed) {
+        assert.ok(installedWrite && calls === 4);
+        const replay = await installed.deliver(installedWrite, () => { throw new Error('Replay started a new worker'); }).done;
+        assert.equal(replay.state, 'replayed');
+        assert.equal(replay.terminal?.terminal, 'written-drained');
+        return;
+      }
       assert.ok(writtenKey && calls === 2);
       const attempt = await deliver(writtenKey, 'write').done;
       assert.equal(attempt.state, 'replayed');
@@ -150,7 +176,7 @@ export async function callbackFixture(load: (path: string) => Promise<any>, db: 
       console.log('Fresh broker processes replayed the completed receipt and fenced an uncertain write without repeating either');
     },
     close() {
-      current?.cancel();
+      if (!installed) current?.cancel();
       Reflect.deleteProperty(globalThis, gatewayKey);
       Reflect.deleteProperty(globalThis, semanticKey);
       setPluginConnectorWorkers(null);
