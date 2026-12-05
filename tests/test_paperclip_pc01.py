@@ -357,6 +357,18 @@ class PaperclipSettlementRecovery(unittest.TestCase):
                          ('finished', 'revoked', 'confirmed'))
         self.assertFalse(self.marker.exists())
 
+    def test_pending_success_cannot_publish_after_grant_restoration_fails(self):
+        journal, session = self.reopen()
+        with patch.object(journal, 'save', side_effect=OSError('journal unavailable')):
+            with self.assertRaisesRegex(OSError, 'journal unavailable'):
+                sessions.settle_paperclip(journal, session, RUN, outcome='passed', proof='write denied (EROFS)')
+        self.assertEqual(pilot.settlement_entry(RUN, SID)['outcome'], 'passed')
+        journal, session = self.reopen()
+        with patch.object(sessions, 'verified_binding', side_effect=sessions.SessionError('binding lost')):
+            receipt = sessions.settle_paperclip(journal, session, RUN)
+        self.assertEqual((receipt['state'], receipt['outcome'], receipt['settlement']), ('failed', 'stopped', 'confirmed'))
+        self.assertNotIn('operation', receipt)
+
     def test_replay_bookkeeping_keeps_one_reusable_scratch_slot(self):
         path = pilot.ledger_path(RUN)
         scratch = path.with_name('.settlement.tmp')

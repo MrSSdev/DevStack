@@ -421,8 +421,8 @@ def record_settlement(run_id, ended):
         sync_directory(path.parent)
         return prepared
     receipt = {**prepared, **ended, 'settlement': 'confirmed'}
-    if ended['reason'] == 'revoked' and prepared['state'] != ended['state']:
-        receipt['outcome'] = 'revoked'
+    if prepared['state'] == 'authorized' and ended['state'] != 'authorized':
+        receipt['outcome'] = 'revoked' if ended['reason'] == 'revoked' else 'stopped'
         receipt.pop('operation', None)
     replace_private(path, encoded(receipt), scratch=LEDGER_SCRATCH)
     return receipt
