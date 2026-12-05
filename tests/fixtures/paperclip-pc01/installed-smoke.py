@@ -6,7 +6,9 @@ from pathlib import Path
 import re
 import runpy
 import secrets
+import shutil
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -117,7 +119,6 @@ def provision_project(slug, marker_dir):
     path = PROJECTS / slug
     (path / 'pc01-marker.txt').write_bytes((HERE / marker_dir / 'pc01-marker.txt').read_bytes())
     path.chmod(0o700)
-    assert SUPPORT['pilot']('activate', slug)['project_id'] == project
     return project
 
 
@@ -253,7 +254,7 @@ server {{
 """, '0644')
     admin('nginx', '-t')
     admin('systemctl', 'reload', 'nginx')
-    return cmd('openssl', 'x509', '-in', cert, '-noout', '-fingerprint', '-sha256').stdout.strip().split('=', 1)[1].replace(':', '').lower()
+    return admin('openssl', 'x509', '-in', cert, '-noout', '-fingerprint', '-sha256').stdout.strip().split('=', 1)[1].replace(':', '').lower()
 
 
 def install_policy(port, pin, company, agent, projects, late_issues):
@@ -664,13 +665,17 @@ class Cases:
 
 def main(work, node):
     local = {}
+    checkouts = {}
     created = []
     managed_proxy = False
     try:
         for slug, marker in [(A, 'project-a'), (B, 'project-b')]:
             assert slug not in SUPPORT['registry']()
+            assert not os.path.lexists(PROJECTS / slug)
             created.append(slug)
             local[slug] = provision_project(slug, marker)
+            checkouts[slug] = (PROJECTS / slug).lstat()
+            assert SUPPORT['pilot']('activate', slug)['project_id'] == local[slug]
         verify_service_boundary()
         api_port = claim_port()
         origin = launch_paperclip(work, node, api_port)
@@ -707,7 +712,16 @@ def main(work, node):
         for slug in reversed(created):
             if slug in SUPPORT['registry']():
                 SUPPORT['delete'](slug)
-            assert slug not in SUPPORT['registry']() and not (PROJECTS / slug).exists()
+            assert slug not in SUPPORT['registry']()
+            # Project deletion deliberately preserves checkout files. Remove
+            # only the synthetic directory whose identity this job recorded.
+            path = PROJECTS / slug
+            if os.path.lexists(path):
+                current = path.lstat()
+                assert slug in checkouts and stat.S_ISDIR(current.st_mode) and os.path.samestat(checkouts[slug], current)
+                assert shutil.rmtree.avoids_symlink_attacks
+                shutil.rmtree(path)
+            assert not os.path.lexists(path)
         admin('rm', '-f', POLICY, '/etc/devstack/paperclip-pc01-probe.py')
     print('PASS installed PC-01 project, broker socket and session cleanup', flush=True)
 
