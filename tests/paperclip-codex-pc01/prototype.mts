@@ -85,8 +85,8 @@ async function main() {
         raw += chunk;
         assert.ok(raw.length < 262_144);
       }
-      for (const privateValue of [checkout, environment.CODEX_HOME, credentialsCanary, authority?.gatewayMarker]) {
-        if (privateValue) assert.ok(!raw.includes(privateValue));
+      for (const privateValue of [checkout, environment.CODEX_HOME, credentialsCanary, ...(authority?.privateMarkers ?? [])]) {
+        assert.ok(!raw.includes(privateValue));
       }
       const body = JSON.parse(raw);
       const index = requests++;
@@ -203,7 +203,7 @@ stream_max_retries = 0
     assert.equal(await readFile(projectFile, 'utf8'), 'before');
     if (authority) {
       assert.equal(authority.gatewayCalls.length, 5);
-      console.log('Stock gateway kept accepting assigned calls after an in-company project move, with no run/project tuple.');
+      console.log('Stock assigned-tool projection carried no run/project tuple to the recording gateway after the issue moved.');
       console.log('Model-supplied identity fields and stale run reached no synthetic gateway handler.');
     }
     console.log('All real Codex fixture calls settled before project dispatch.');

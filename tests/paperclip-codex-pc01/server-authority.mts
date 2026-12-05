@@ -11,16 +11,18 @@ export async function serverAuthority(paperclip: string, root: string, runId: st
   const controllerHome = join(root, 'controller-home');
   await mkdir(controllerHome, { mode: 0o700 });
   Object.assign(process.env, { HOME: controllerHome, PAPERCLIP_HOME: controllerHome,
-    PAPERCLIP_TEST_HOST_HOME: controllerHome, CODEX_HOME: controllerHome });
+    PAPERCLIP_TEST_HOST_HOME: controllerHome, CODEX_HOME: controllerHome,
+    PAPERCLIP_SECRETS_MASTER_KEY_FILE: join(controllerHome, 'secrets-key') });
   const load = (path: string) => import(pathToFileURL(join(paperclip, path)).href);
-  const [{ agents, companies, createDb, heartbeatRuns, issues, projects }, { eq }, { startRecoveryPostgres },
+  const [{ agents, companies, createDb, heartbeatRuns, issues, projects, toolProfiles }, { eq }, { startRecoveryPostgres },
     { createAssignedMcpTools, assignedToolName }, { PaperclipRunnerToolAuthority },
-    { setupRunnerPrpWebSocketServer, registerRunnerPrpAuthority }] = await Promise.all([
+    { setupRunnerPrpWebSocketServer, registerRunnerPrpAuthority }, { createToolGatewayService }] = await Promise.all([
     load('packages/db/src/index.ts'), load('server/node_modules/drizzle-orm/index.js'),
     load('server/src/__tests__/helpers/recovery-postgres-fixture.ts'),
     load('server/src/services/native-runtime/assigned-mcp-tools.ts'),
     load('server/src/services/native-runtime/paperclip-runner-tool-authority.ts'),
     load('server/src/realtime/runner-prp-ws.ts'),
+    load('server/src/services/tool-gateway.ts'),
   ]);
   const database = await startRecoveryPostgres('pc100-native-authority-');
   const server = createServer((_, response) => response.writeHead(404).end());
@@ -47,6 +49,24 @@ export async function serverAuthority(paperclip: string, root: string, runId: st
       nativeIssueId: issueId, invocationSource: 'assignment', triggerDetail: 'system', contextSnapshot: { issueId, projectId } });
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
 
+    const tokenGateway = createToolGatewayService(db, { toolActionSigningSecret: 'pc100-fixture-signing' });
+    const assignmentDigest = 'f'.repeat(64);
+    const [profile] = await db.insert(toolProfiles).values({ companyId, name: 'Authority fixture',
+      profileKey: `native:${agentId}:${assignmentDigest}`, metadata: { source: 'paperclip_runner', agentId, assignmentDigest } }).returning();
+    const named = await tokenGateway.createNamedGateway({ companyId, body: { name: 'Authority fixture', profileId: profile.id,
+      defaultProfileMode: 'gateway_only', agentId, contextScopeType: 'agent', contextScopeId: agentId,
+      metadata: { nativeRuntimeAssignmentDigest: assignmentDigest, agentId } } });
+    const bearer = await tokenGateway.createNamedGatewayToken({ companyId, gatewayId: named.id,
+      body: { name: 'Fixture run', subjectType: 'heartbeat_run', subjectId: runId, clientLabel: 'Fixture',
+        ownerNote: 'Disposable synthetic CI credential', allowedActions: ['tools/list', 'tools/call'],
+        expiresAt: new Date(Date.now() + 120_000) } });
+    const initializeGateway = (bearerToken: string) => tokenGateway.initializeNamedGatewayProtocol({ gatewayId: named.id, bearerToken });
+    const authenticated = await initializeGateway(bearer.token);
+    assert.deepEqual([authenticated.companyId, authenticated.agentId, authenticated.issueId, authenticated.runId, authenticated.projectId],
+      [companyId, agentId, issueId, runId, projectId]);
+    await assert.rejects(initializeGateway(''), error => (error as { code?: string }).code === 'gateway_token_invalid');
+    console.log('Real named gateway required its bearer and independently recovered the trusted run and project from stored state');
+
     const nameFor = (name: string) => assignedToolName(`fixture:${name}`);
     const gatewayPublicId = 'fixture';
     const gatewayMarker = 'pc100-inert-gateway-marker';
@@ -65,16 +85,16 @@ export async function serverAuthority(paperclip: string, root: string, runId: st
     };
     assigned = await createAssignedMcpTools({ gateway, gatewayPublicId, bearerToken: gatewayMarker, companyId });
     const authority = new PaperclipRunnerToolAuthority(db, { ...binding, apiToolsEnabled: false, assignedMcpTools: assigned });
-    const getProject = async () => {
+    const getContext = async () => {
       // This read shows what the native authorized server context knows. It is
       // diagnostic evidence. A real dispatch must revalidate with the private lease.
       const context = await authority.execute({ tool: 'get_task_context', arguments: {}, callId: randomUUID() });
       assert.deepEqual([context.company.id, context.actor.id, context.activeTask.id,
         context.activeTask.assigneeAgentId, context.activeTask.executionRunId, context.run.id, context.run.status],
       [companyId, agentId, issueId, agentId, runId, runId, 'running']);
-      return context.activeTask.projectId;
+      return { ...binding, projectId: context.activeTask.projectId as string };
     };
-    assert.equal(await getProject(), projectId);
+    assert.equal((await getContext()).projectId, projectId);
     console.log('Authorized native server context returned current company, agent, issue, run and project');
 
     await new Promise<void>((resolve, reject) => {
@@ -87,16 +107,25 @@ export async function serverAuthority(paperclip: string, root: string, runId: st
     const prpUrl = `ws://127.0.0.1:${address.port}/api/runner/v1/connect/${runId}`;
 
     return {
-      tools: assigned.definitions(), nameFor, gatewayCalls, gatewayMarker,
+      tools: assigned.definitions(), nameFor, gatewayCalls, privateMarkers: [gatewayMarker, bearer.token],
       registration: (authority: unknown) => registerRunnerPrpAuthority({ ...binding, authority }),
       async proveDirectRejection() {
         await new Promise<void>((resolve, reject) => {
           const peer = new WebSocket(prpUrl);
+          let upgraded = false;
           const timer = setTimeout(() => { peer.close(); reject(new Error('Uncredentialed PRP peer did not disconnect')); }, 3000);
-          peer.addEventListener('open', () => peer.send(JSON.stringify({ protocol: 'paperclip.runner', version: 3, kind: 'event', payload: {} })));
+          peer.addEventListener('open', () => {
+            upgraded = true;
+            peer.send(JSON.stringify({ protocol: 'paperclip.runner', version: 3, kind: 'event', payload: {} }));
+          });
           peer.addEventListener('message', () => { peer.close(); reject(new Error('Unauthenticated event received a PRP response')); });
-          peer.addEventListener('error', () => { clearTimeout(timer); reject(new Error('Uncredentialed fixture failed to test an open WebSocket')); });
-          peer.addEventListener('close', () => { clearTimeout(timer); resolve(); });
+          // Undici also emits an error when the authenticated-frame gate closes
+          // an already upgraded peer without a WebSocket close handshake.
+          peer.addEventListener('close', () => {
+            clearTimeout(timer);
+            if (upgraded) resolve();
+            else reject(new Error('Uncredentialed fixture did not reach the PRP frame gate'));
+          });
         });
         assert.deepEqual(gatewayCalls, []);
         console.log('Direct caller with the exact run URL was disconnected before semantic dispatch');
@@ -111,7 +140,9 @@ export async function serverAuthority(paperclip: string, root: string, runId: st
       },
       async moveProject() {
         await db.update(issues).set({ projectId: otherProjectId }).where(eq(issues.id, issueId));
-        assert.equal(await getProject(), otherProjectId);
+        assert.equal((await getContext()).projectId, otherProjectId);
+        await assert.rejects(initializeGateway(bearer.token), error => (error as { code?: string }).code === 'gateway_token_run_context_invalid');
+        console.log('Real named gateway refused a moved issue against the original project in its run snapshot');
       },
       async revokeRun() {
         await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
