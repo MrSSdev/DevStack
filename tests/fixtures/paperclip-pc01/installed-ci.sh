@@ -138,7 +138,8 @@ sudo test ! -e "$state"
 sudo useradd --system --user-group --no-create-home --home-dir "$state" --shell /usr/sbin/nologin "$account"
 account_created=true
 sudo install -d -m 0700 -o "$account" -g "$account" "$state"
-sudo install -m 0644 /opt/devstack/scripts/{devstack-paperclip.socket,devstack-paperclip@.service} /etc/systemd/system/
+sudo install -m 0644 /opt/devstack/scripts/devstack-paperclip.socket /etc/systemd/system/devstack-paperclip.socket
+sudo install -m 0644 /opt/devstack/scripts/devstack-paperclip-instance.service /etc/systemd/system/devstack-paperclip@.service
 units_installed=true
 sudo systemctl daemon-reload
 sudo install -o root -g root -m 0600 tests/fixtures/paperclip-pc01/probe.py /etc/devstack/paperclip-pc01-probe.py
