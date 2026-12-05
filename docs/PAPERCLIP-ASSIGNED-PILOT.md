@@ -77,8 +77,10 @@ The API fields take the same values as the pinned PC-01 policy. `agent_id`
 is the separate Paperclip Qwen agent UUID and `projects` maps Paperclip UUIDs
 to the disposable DevStack registration IDs. `fixture_port` selects the
 synthetic provider on `127.0.0.1` with the fixed model `fixture-text-model`.
-An absent policy disables Qwen. A verified run with no matching grant can
-post a denial, with no worker, inference request or replay claim.
+An absent policy disables Qwen. For a verified run with no matching grant,
+the broker records one denial in the protected replay ledger before trying
+to post the comment. This requires zero workers and inference requests. A
+duplicate delivery cannot post again. A later grant needs a fresh run UUID.
 
 Grant the local agent `paperclip-qwen-pilot` read-only or Developer access to
 the mapped fixture. Use `--services ''` for Developer. The broker verifies
@@ -89,6 +91,13 @@ opcode for reading `qwen-fixture-note.txt` or writing the fixture's fixed
 edit text under a Developer grant. The provider receives a fixed prompt and
 allowed tool definitions. The sandbox receives no provider credential, URL,
 task prompt or candidate-supplied command or filename.
+
+The broker rechecks the boot-time deadline after the final permit read and
+before sending the opcode. The sandbox checks the same deadline before file
+I/O and again immediately before atomic replacement. The deadline governs
+when operations can start. A kernel operation already started within the
+window can finish after expiry, and a late completion cannot yield a passing
+receipt.
 
 The task comment starts with `DevStack synthetic Qwen | <outcome> | run <UUID>`.
 When a session was reserved, it appends
