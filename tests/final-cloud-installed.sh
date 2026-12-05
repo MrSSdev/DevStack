@@ -148,3 +148,19 @@ cmp "$evidence/state-before.json" "$evidence/state-restored.json"
 cmp "$evidence/state-before.json" "$evidence/state-upgraded.json"
 echo "PASS: SHA mismatch left $CORE_PREVIOUS installed, rollback restored it, and pinned retry installed $CORE_TARGET with preserved state" |
   tee "$evidence/upgrade-result.txt"
+
+# Exercise the ordinary updater with PC-01 already installed. The later
+# source commit and upstream ref exist only in this disposable runner.
+if [[ -f /opt/devstack/scripts/devstack-paperclip-instance.service ]]; then
+  later="$(git -C "$GITHUB_WORKSPACE" -c user.name='Core acceptance' -c user.email='fixture@example.invalid' \
+    commit-tree "$CORE_TARGET^{tree}" -p "$CORE_TARGET" -m 'Fixture later Core revision')"
+  git -C "$GITHUB_WORKSPACE" update-ref refs/heads/final-acceptance-upstream "$later" "$CORE_TARGET"
+  (cd "$checkout" && bash scripts/update.sh --expected-sha "$later" && check_pin_cleanup) |
+    tee "$evidence/pc01-later-update.log"
+  previous_backup="$(sed -nE 's|^Previous-code backup kept at: /var/backups/devstack/(update-[A-Za-z0-9]{8})/installed$|\1|p' \
+    "$evidence/pc01-later-update.log")"
+  CORE_TARGET="$later" "$py" "$fixture" installed later "$later"
+  "$py" "$fixture" state later
+  cmp "$evidence/state-upgraded.json" "$evidence/state-later.json"
+  "$py" "$fixture" pc01-backup "$previous_backup"
+fi
