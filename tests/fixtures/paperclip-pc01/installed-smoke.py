@@ -1,0 +1,1046 @@
+"""Installed, model-free Paperclip PC-01 acceptance on disposable Ubuntu CI."""
+from http.cookiejar import CookieJar
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import secrets
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import time
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from uuid import uuid4
+
+HERE = Path(__file__).resolve().parent
+SUPPORT = runpy.run_path(str(HERE.parents[1] / 'project-activation-smoke.py'))
+PROJECTS = SUPPORT['PROJECTS']
+A, B = 'executor-accept-paperclip-a', 'executor-accept-paperclip-b'
+AGENT = 'paperclip-pc01'
+ACCOUNT = 'devstack-paperclip'
+STATE = '/var/lib/devstack-paperclip'
+CONTROLLER_STATE = '/var/lib/devstack/executor-sessions'
+LEDGER = Path('/var/lib/devstack/paperclip-pc01-runs')
+UNIT = 'devstack-pc01-paperclip-ci.service'
+SOCKET = 'devstack-paperclip.socket'
+POLICY = Path('/etc/devstack/paperclip-pc01.json')
+PROXY = Path('/etc/nginx/conf.d/devstack-paperclip-pc01-ci.conf')
+TLS_DIR = Path('/etc/devstack/certs/paperclip-pc01-ci')
+PIN = '1ffe1fecb0d2dab06987d89069fe502842f75d9b'
+WORKER_BUDGET_NS = 25_000_000_000
+DRAIN_GRACE_NS = 7_000_000_000
+READY = b'devstack-pc01:ready\n'
+RELEASE = b'devstack-pc01:release\n'
+LATE = b'devstack-pc01:late-write\n'
+CONTROL_FILES = ['pc01-late-ready.txt', 'pc01-late-release.txt', 'pc01-late-write.txt']
+WITHDRAWAL_CASES = ('revoke', 'downgrade')
+RUN_UUID = re.compile(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}')
+BOARD_LABEL = re.compile(r'[a-z][a-z0-9_.-]{0,95}')
+BOARD_TIME = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z')
+
+
+def board_metadata(value, *, ids=(), labels=(), times=(), flags=()):
+    if not isinstance(value, dict):
+        return None
+    facts = {}
+    for fields, pattern in ((ids, RUN_UUID), (labels, BOARD_LABEL), (times, BOARD_TIME)):
+        for field in fields:
+            item = value.get(field)
+            if field in value and (item is None or isinstance(item, str) and pattern.fullmatch(item)):
+                facts[field] = item
+    for field in flags:
+        if isinstance(value.get(field), bool):
+            facts[field] = value[field]
+    return facts
+
+
+def board_recovery(action):
+    facts = board_metadata(action, ids=('id', 'sourceIssueId'), labels=('status', 'kind', 'cause', 'ownerType'),
+                           times=('createdAt', 'updatedAt', 'resolvedAt'))
+    if facts is not None:
+        facts['source'] = board_metadata(action.get('evidence'), ids=('runId', 'sourceRunId'),
+                                         labels=('ownerLossReason', 'workspaceRestoreFailure', 'reason'))
+    return facts
+
+
+def board_run(run):
+    facts = board_metadata(run, ids=('id', 'issueId', 'agentId', 'wakeupRequestId', 'retryOfRunId'),
+                           labels=('status', 'runtimeMode', 'errorCode', 'invocationSource'),
+                           times=('createdAt', 'startedAt', 'finishedAt'))
+    result = run.get('resultJson') or {}
+    facts['result'] = board_metadata(result, labels=('stopReason', 'timeoutSource', 'failureCause'),
+                                     flags=('timeoutFired',))
+    facts['execution_wait'] = board_metadata(result.get('executionWait'), ids=('issueId', 'recoveryActionId', 'runId'))
+    facts['execution'] = board_metadata(run.get('execution'), ids=('predecessorRunId', 'successorRunId'),
+                                        labels=('phase', 'cause'))
+    facts['context'] = board_metadata(run.get('contextSnapshot'), ids=('issueId', 'previousRunId', 'taskRetryRequestId'),
+                                      labels=('source', 'wakeReason'))
+    return facts
+
+BOOT = """
+import { randomBytes } from "node:crypto";
+process.env.PAPERCLIP_AGENT_JWT_SECRET = randomBytes(32).toString("hex");
+const { startServer } = await import("@paperclipai/server");
+const instance = await startServer();
+const address = instance.server.address();
+if (address.address !== "127.0.0.1" || address.port !== Number(process.env.PORT)) {
+  await instance.shutdown();
+  throw new Error("Unexpected Paperclip listener");
+}
+"""
+
+WATCH_OUTPUT = r"""
+import json, re, sys, time
+from pathlib import Path
+
+output = Path(sys.argv[1])
+limit = time.monotonic() + 9
+last = []
+while time.monotonic() < limit:
+    try:
+        with output.open('r', errors='replace') as stream:
+            lines = stream.read(4096).splitlines()
+    except FileNotFoundError:
+        time.sleep(0.02)
+        continue
+    facts = []
+    for line in lines:
+        if re.fullmatch(r'(ready [0-9]+ [0-9]+|complete [0-9]+)', line):
+            facts.append(line.split()[0])
+        elif line.startswith('bwrap:'):
+            facts.append('bubblewrap-diagnostic')
+        elif match := re.fullmatch(r'([A-Za-z]+Error)(?:: .*)?', line):
+            facts.append(match[1])
+        elif match := re.search(r'line ([0-9]+), in ', line):
+            facts.append('trace-line-' + match[1])
+        elif line.startswith('{'):
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if row.get('schema') == 'devstack-pc01-probe-v1':
+                facts.append('fixture-result')
+    if facts and facts != last:
+        print(json.dumps(facts), flush=True)
+        last = facts
+    time.sleep(0.02)
+"""
+
+
+def cmd(*args, **kwargs):
+    return SUPPORT['run'](*map(str, args), **kwargs)
+
+
+def admin(*args, **kwargs):
+    return cmd('sudo', *args, **kwargs)
+
+
+def claim_port():
+    with socket.socket() as peer:
+        peer.bind(('127.0.0.1', 0))
+        return peer.getsockname()[1]
+
+
+def until(call, label, timeout=30):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        result = call()
+        if result:
+            return result
+        time.sleep(0.15)
+    raise AssertionError('Timed out waiting for ' + label)
+
+
+def write_config(path, contents, mode='0600'):
+    admin('/usr/bin/install', '-o', 'root', '-g', 'root', '-m', mode, '/dev/stdin', path, input=contents)
+
+
+def provision_project(slug, marker_dir):
+    SUPPORT['create'](slug, laravel=True, starter_kit='none', local_mail=False)
+    project = SUPPORT['wait_installer'](slug)
+    path = PROJECTS / slug
+    (path / 'pc01-marker.txt').write_bytes((HERE / marker_dir / 'pc01-marker.txt').read_bytes())
+    path.chmod(0o700)
+    return project
+
+
+def launch_paperclip(work, node, port):
+    origin = 'http://127.0.0.1:' + str(port)
+    admin('systemd-run', '--quiet', '--collect', '--unit=' + UNIT, '--working-directory=' + str(work / 'paperclip'),
+          '--property=User=' + ACCOUNT, '--property=Group=' + ACCOUNT,
+          '--property=NoNewPrivileges=yes', '--property=CapabilityBoundingSet=',
+          '--property=ProtectHome=yes', '--property=IPAddressDeny=any', '--property=IPAddressAllow=localhost',
+          '--property=KillMode=control-group', '--property=RuntimeMaxSec=1200s',
+          '--property=StandardOutput=null', '--property=StandardError=null',
+          '--', '/usr/bin/env', '-i', 'PATH=' + str(Path(node).parent) + ':/usr/bin:/bin',
+          'HOME=' + STATE, 'NODE_ENV=production', 'PORT=' + str(port), 'PAPERCLIP_HOME=' + STATE,
+          'PAPERCLIP_DEPLOYMENT_MODE=authenticated', 'PAPERCLIP_DEPLOYMENT_EXPOSURE=private',
+          'PAPERCLIP_BIND=loopback', 'PAPERCLIP_AUTH_PUBLIC_BASE_URL=' + origin,
+          'PAPERCLIP_AGENT_JWT_DISABLE_LEGACY_FALLBACK=true', 'PAPERCLIP_MIGRATION_AUTO_APPLY=true',
+          'PAPERCLIP_TELEMETRY_DISABLED=1', 'PAPERCLIP_DB_BACKUP_ENABLED=false', 'SERVE_UI=false',
+          node, '--input-type=module', '--eval', BOOT)
+    return origin
+
+
+class Paperclip:
+    def __init__(self, origin, authenticated=True):
+        self.origin = origin
+        handlers = [ProxyHandler({}), NoRedirects()]
+        if authenticated:
+            handlers.append(HTTPCookieProcessor(CookieJar()))
+        self.reader = build_opener(*handlers)
+
+    def request(self, path, body=None, *, method=None, status=200):
+        data = None if body is None else json.dumps(body).encode()
+        request = Request(self.origin + '/api/' + path, data,
+                          {'Content-Type': 'application/json', 'Origin': self.origin}, method=method)
+        try:
+            with self.reader.open(request, timeout=8) as response:
+                assert response.status == status, (method, path, response.status, status)
+                return json.load(response)
+        except HTTPError as error:
+            if error.code == status:
+                return None
+            raise AssertionError(f'Paperclip {method or "GET"} {path} returned HTTP {error.code}; expected {status}') from None
+
+    def wait_ready(self):
+        def ready():
+            try:
+                reply = self.request('health')
+            except (URLError, AssertionError, TimeoutError):
+                return None
+            if reply['status'] == 'ok':
+                return reply
+        reply = until(ready, 'the authentic loopback Paperclip instance', 120)
+        assert (reply['commit'], reply['deploymentMode'], reply['deploymentExposure']) == (PIN, 'authenticated', 'private')
+
+    def login(self):
+        account = self.request('auth/sign-up/email', {
+            'name': 'Installed PC-01 receipt reader',
+            'email': 'pc01-' + secrets.token_hex(8) + '@example.invalid',
+            'password': secrets.token_urlsafe(32),
+        })
+        claimed = self.request('bootstrap/claim', {}, method='POST')
+        assert claimed['claimed'] and claimed['userId'] == account['user']['id']
+        health = self.request('health')
+        assert health['authReady'] and health['serverVersion'] == '2026.1202.0' and health['commit'] == PIN
+
+    def company(self):
+        return self.request('companies', {'name': 'Installed synthetic PC-01'}, status=201)['id']
+
+    def project(self, company, label):
+        return self.request(f'companies/{company}/projects', {'name': label}, status=201)['id']
+
+    def agent(self, company):
+        return self.request(f'companies/{company}/agents', {
+            'name': 'Synthetic DevStack bridge', 'role': 'ceo', 'adapterType': 'process', 'runner': 'legacy',
+            'adapterConfig': {'command': '/usr/bin/python3', 'args': ['-I', '-S', '/opt/devstack/daemon/paperclip_pc01.py'],
+                              'cwd': STATE, 'timeoutSec': 65, 'graceSec': 3},
+            'runtimeConfig': {'heartbeat': {'enabled': False}},
+        }, status=201)['id']
+
+    def issue(self, company, project, agent, name, *, status='backlog'):
+        return self.request(f'companies/{company}/issues', {
+            'projectId': project, 'assigneeAgentId': agent, 'title': name, 'status': status,
+        }, status=201)['id']
+
+    def wake(self, agent, issue):
+        reply = self.request(f'agents/{agent}/wakeup', {
+            'payload': {'issueId': issue}, 'idempotencyKey': secrets.token_hex(16),
+        }, status=202)
+        run = reply.get('id')
+        assert isinstance(run, str) and RUN_UUID.fullmatch(run), (
+            'Paperclip skipped wakeup' if reply.get('status') == 'skipped' else 'Paperclip returned no run UUID')
+        return run
+
+    def start_unassigned_task(self, agent, issue):
+        path = 'issues/' + issue
+        task = self.request(path)
+        assert (task['id'], task['status'], task['assigneeAgentId']) == (issue, 'todo', None)
+        assert self.request(path + '/runs') == [], 'withdrawal task ran before its board start'
+        assigned = self.request(path, {'assigneeAgentId': agent}, method='PATCH')
+        assert (assigned['id'], assigned['status'], assigned['assigneeAgentId']) == (issue, 'todo', agent)
+        run, _ = self.wait_task_attempt(agent, issue)
+        return run
+
+    def close_test_issue(self, issue, expected_runs):
+        path = 'issues/' + issue
+        runs = self.request(path + '/runs')
+        assert {row['runId'] for row in runs} == set(expected_runs), 'test issue has an unexpected run before closure'
+        closed = self.request(path, {'status': 'cancelled', 'assigneeAgentId': None}, method='PATCH')
+        assert (closed['id'], closed['status'], closed['assigneeAgentId']) == (issue, 'cancelled', None)
+        assert {row['runId'] for row in self.request(path + '/runs')} == set(expected_runs), 'test issue ran during closure'
+
+    def retry_task(self, agent, issue, previous_run):
+        path = 'issues/' + issue
+        task = self.request(path)
+        self.record_resume('before-task-retry', issue, previous_run, task=task)
+        assert (task['id'], task['assigneeAgentId']) == (issue, agent)
+        assert task['status'] in ('todo', 'in_progress', 'in_review', 'blocked'), 'task is ineligible for board Retry'
+        runs = self.request(path + '/runs')
+        assert [row['runId'] for row in runs] == [previous_run], 'unexpected task runs before Retry'
+        try:
+            receipt = self.request(path + '/retry', {'observedRunId': previous_run, 'idempotencyKey': str(uuid4())}, status=202)
+            assert (receipt['accepted'], receipt['stale'], receipt['observedRunId']) == (True, False, previous_run)
+            retry_id = receipt['requestId']
+            assert isinstance(retry_id, str) and RUN_UUID.fullmatch(retry_id)
+            run, _ = self.wait_task_attempt(agent, issue, previous_run=previous_run, retry_id=retry_id)
+        except (AssertionError, URLError, TimeoutError):
+            self.record_resume('awaiting-task-retry', issue, previous_run, inspect=True)
+            raise
+        return run, retry_id
+
+    def wait_task_attempt(self, agent, issue, *, previous_run=None, retry_id=None):
+        path = 'issues/' + issue
+
+        def successor():
+            rows = self.request(path + '/runs')
+            fresh = [row for row in rows if row['runId'] != previous_run]
+            assert len(fresh) <= 1, 'board action produced multiple runs'
+            if not fresh:
+                return None
+            row = fresh[0]
+            for identifier in (row['runId'], row['wakeupRequestId']):
+                assert isinstance(identifier, str) and RUN_UUID.fullmatch(identifier)
+            detail = self.request('heartbeat-runs/' + row['runId'])
+            context = detail['contextSnapshot']
+            assert (detail['wakeupRequestId'], detail['issueId'], detail['agentId']) == (row['wakeupRequestId'], issue, agent)
+            if retry_id is None:
+                assert (detail['invocationSource'], context['source'], context['wakeReason']) == (
+                    'assignment', 'issue.update', 'issue_assigned'), board_run(detail)
+            else:
+                assert (detail['invocationSource'], context['wakeReason'], context['previousRunId'],
+                        context['taskRetryRequestId']) == ('on_demand', 'task_retry', previous_run, retry_id), board_run(detail)
+            return row['runId'], row['wakeupRequestId']
+
+        return until(successor, 'Paperclip to start the exact board-requested run', 35)
+
+    def record_resume(self, stage, issue, previous_run, *, task=None, successor=None, inspect=False):
+        unavailable = []
+
+        def snapshot(label, path):
+            try:
+                return self.request(path)
+            except (AssertionError, URLError, TimeoutError):
+                unavailable.append(label)
+                return None
+
+        path = 'issues/' + issue
+        if task is None:
+            task = snapshot('task', path) or {}
+        facts = {'stage': stage, 'issue': issue, 'previous_run': previous_run,
+                 'task': board_metadata(task, ids=('id', 'assigneeAgentId', 'executionRunId', 'checkoutRunId'),
+                                        labels=('status',)),
+                 'blocker': board_metadata(task.get('executionBlocker'), ids=('recoveryActionId', 'runId', 'agentId'),
+                                           labels=('cause', 'runStatus'), flags=('canRetry', 'canContinue', 'workspaceRepairRequired')),
+                 'active_action': board_recovery(task.get('activeRecoveryAction'))}
+        if successor is not None:
+            facts['successor'] = board_run(successor)
+        if inspect:
+            blocker = facts['blocker'] or {}
+            source_ids = dict.fromkeys(filter(None, (previous_run, blocker.get('runId'))))
+            facts['sources'] = []
+            for source in source_ids:
+                run = snapshot('source-run', 'heartbeat-runs/' + source)
+                recovery = snapshot('source-recovery', path + '/recovery-actions?inspectSourceRunId=' + source)
+                facts['sources'].append({'id': source, 'run': board_run(run) if run else None,
+                                         'recovery_actions': [board_recovery(row) for row in (recovery or {}).get('actions', [])]})
+        if unavailable:
+            facts['unavailable'] = unavailable
+        line = json.dumps({'paperclip_lifecycle': facts}, sort_keys=True)
+        print(line, flush=True)
+        with (Path(os.environ['PC01_EVIDENCE_DIR']) / 'paperclip-lifecycle.jsonl').open('a') as stream:
+            stream.write(line + '\n')
+
+    def settled(self, issue, run):
+        def terminal():
+            row = self.request('heartbeat-runs/' + run)
+            if row['status'] in ('succeeded', 'failed', 'cancelled', 'timed_out'):
+                return row
+        row = until(terminal, 'terminal Paperclip run', 80)
+        assert (row['id'], row['issueId'], row['scopeKind'], row['runtimeMode']) == (run, issue, 'issue', 'legacy')
+        return row
+
+    def receipts(self, issue, run, agent):
+        comments = self.request(f'issues/{issue}/comments')
+        rows = [row for row in comments if row.get('createdByRunId') == run]
+        assert all(row['authorAgentId'] == agent for row in rows)
+        return rows
+
+    def cancel(self, run):
+        self.request('heartbeat-runs/' + run + '/cancel', {}, method='POST')
+
+
+class NoRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def proxy(api_port, tls_port):
+    # The installed controller invokes Nginx from its private /tmp namespace.
+    admin('install', '-m', '0700', '-d', TLS_DIR)
+    cert, key = TLS_DIR / 'proxy.pem', TLS_DIR / 'proxy-key.pem'
+    admin('openssl', 'req', '-new', '-x509', '-newkey', 'rsa:2048', '-noenc', '-days', '1',
+          '-subj', '/CN=DevStack-PC01-CI', '-out', cert, '-keyout', key)
+    admin('chmod', '0600', key)
+    write_config(PROXY, f"""
+server {{
+    listen 127.0.0.1:{tls_port} ssl;
+    ssl_certificate {cert};
+    ssl_certificate_key {key};
+    access_log off;
+    location /api/ {{
+        proxy_pass http://127.0.0.1:{api_port};
+        proxy_set_header Host 127.0.0.1:{api_port};
+        proxy_set_header Authorization $http_authorization;
+        proxy_set_header X-Paperclip-Run-Id $http_x_paperclip_run_id;
+    }}
+}}
+""", '0644')
+    admin('nginx', '-t')
+    admin('systemctl', 'reload', 'nginx')
+    return admin('openssl', 'x509', '-in', cert, '-noout', '-fingerprint', '-sha256').stdout.strip().split('=', 1)[1].replace(':', '').lower()
+
+
+def install_policy(port, pin, company, agent, projects, late_issues):
+    write_config(POLICY, json.dumps({
+        'api_port': port, 'api_cert_sha256': pin, 'company_id': company, 'agent_id': agent,
+        'projects': projects, 'late_write_issue_ids': late_issues,
+    }))
+
+
+def verify_service_boundary():
+    ids = admin('-u', ACCOUNT, '/usr/bin/id', '-nG').stdout.split()
+    assert ids == [ACCOUNT], ids
+    probe = """
+from pathlib import Path
+import errno, socket, sys
+for raw in sys.argv[1:]:
+    root = Path(raw)
+    for path, mode in ((root / 'pc01-marker.txt', 'rb'), (root / 'pc01-direct.txt', 'xb')):
+        try:
+            with path.open(mode):
+                raise AssertionError('unexpected direct project access')
+        except OSError as error:
+            assert error.errno in (errno.EACCES, errno.EPERM)
+with socket.socket(socket.AF_UNIX) as client:
+    assert client.connect_ex('/run/devstack/control.sock') in (errno.EACCES, errno.EPERM)
+"""
+    admin('-u', ACCOUNT, '/usr/bin/python3', '-I', '-S', '-c', probe, PROJECTS / A, PROJECTS / B)
+
+
+def inventory():
+    if admin('test', '-d', CONTROLLER_STATE, check=False).returncode:
+        return []
+    return admin('find', CONTROLLER_STATE, '-maxdepth', '1', '-type', 'd', '-name', 'session-*').stdout.splitlines()
+
+
+def controller_checkpoint():
+    return admin('sha256sum', Path(CONTROLLER_STATE) / 'journal.json').stdout.split()[0]
+
+
+def worker_journal_cursor():
+    lines = admin('journalctl', '--quiet', '--no-pager', '-n', '1', '-o', 'json', '--output-fields=__CURSOR').stdout.splitlines()
+    assert len(lines) == 1
+    return json.loads(lines[0])['__CURSOR']
+
+
+def worker_starts_since(cursor):
+    events = admin('journalctl', '--quiet', '--no-pager', '--after-cursor=' + cursor, '-o', 'json', '--output-fields=UNIT',
+                   'MESSAGE_ID=7d4958e842da4a758f6c1cdc7b36dcc5', 'MESSAGE_ID=39f53479d3a045ac8e11786248231fbf')
+    return [unit for line in events.stdout.splitlines()
+            if isinstance(unit := json.loads(line).get('UNIT'), str)
+            and re.fullmatch(r'devstack-executor-session-[a-f0-9]{32}\.service', unit)]
+
+
+def claim_without_dispatch(run):
+    assert RUN_UUID.fullmatch(run)
+    assert admin('stat', '-c', '%s %u %a', '--', LEDGER / run).stdout.split() == ['0', '0', '600'], (
+        'expected an exact claim without a durable dispatch settlement')
+
+
+def writer_audit():
+    path = Path(CONTROLLER_STATE) / 'paperclip-writer-conflicts.json'
+    if admin('test', '-e', path, check=False).returncode:
+        return []
+    assert admin('stat', '-c', '%u %g %a', '--', path).stdout.split() == ['0', '0', '600']
+    return json.loads(admin('cat', path).stdout)
+
+
+def writer_evidence(before, holder, requester, *, holder_run=None, request_run=None, generation=None):
+    after = writer_audit()
+    assert len(after) == len(before) + 1 and after[:-1] == before, 'expected one new live writer-denial decision'
+    event = after[-1]
+    assert (event['reason'], event['holder_session'], event['holder_run'],
+            event['request_session'], event['request_run']) == ('writer-conflict', holder, holder_run, requester, request_run)
+    if generation is not None:
+        assert event['request_generation'] == generation
+    return event
+
+
+def verify_namespace(sid):
+    unit = SUPPORT['executor_unit'](sid)
+    cgroup = cmd('systemctl', 'show', '--property=ControlGroup', '--value', unit).stdout.strip()
+    assert cgroup == '/system.slice/' + unit, cgroup
+    check = """
+from pathlib import Path
+import os, sys
+group = Path('/sys/fs/cgroup' + sys.argv[1])
+for entry in group.rglob('cgroup.procs'):
+    for pid in entry.read_text().split():
+        root = Path('/proc') / pid / 'root'
+        marker = root / 'workspace/pc01-marker.txt'
+        try:
+            if marker.read_bytes() != b'devstack-pc01:project-a\\n':
+                continue
+            assert not os.path.lexists(root / sys.argv[2].lstrip('/'))
+            assert not os.path.lexists(root / 'run/devstack/control.sock')
+            assert not os.path.lexists(root / 'run/devstack-paperclip.sock')
+            flags = os.statvfs(marker.parent).f_flag
+            mask = os.ST_NOSUID | os.ST_NODEV | os.ST_NOEXEC
+            assert flags & mask == mask and not flags & os.ST_RDONLY
+            print(pid)
+            raise SystemExit(0)
+        except (FileNotFoundError, PermissionError):
+            continue
+raise SystemExit(1)
+"""
+    observed = admin('/usr/bin/python3', '-I', '-S', '-c', check, cgroup, PROJECTS / B)
+    assert observed.stdout.strip().isdigit()
+    return cgroup
+
+
+def verify_drain(sid, cgroup=None):
+    SUPPORT['session_cleanup'](sid)
+    if cgroup:
+        directory = Path('/sys/fs/cgroup' + cgroup)
+        until(lambda: not directory.exists(), 'the exact worker cgroup to disappear', 8)
+
+
+class Cases:
+    def __init__(self, paperclip, company, agent, projects, local, late):
+        self.paperclip, self.company, self.agent = paperclip, company, agent
+        self.projects, self.local, self.late = projects, local, late
+        self.session = None
+        self.root = PROJECTS / A
+        self.receipts = Path(os.environ['PC01_EVIDENCE_DIR']) / 'cases.jsonl'
+
+    def record(self, case, *, keep_issue=False, **facts):
+        if 'issue' in facts and not keep_issue:
+            self.paperclip.close_test_issue(facts['issue'], (facts['run'],))
+        proof = {'case': case, 'outcome': 'passed', **facts}
+        row = json.dumps(proof, sort_keys=True)
+        print(row, flush=True)
+        with self.receipts.open('a') as stream:
+            stream.write(row + '\n')
+
+    def issue(self, name, project=A):
+        return self.paperclip.issue(self.company, self.projects[project], self.agent, name)
+
+    def grant(self, profile):
+        suffix = ('--services', '') if profile == 'developer' else ()
+        grant = SUPPORT['session_command']('grant', profile, self.local[A], secrets.token_hex(16), AGENT, *suffix)
+        assert grant['state'] == 'authorized', grant
+        self.session = grant['session_id']
+        return grant
+
+    def status(self):
+        return SUPPORT['session_command']('status', self.session, success=None)
+
+    def wake(self, issue):
+        return self.paperclip.wake(self.agent, issue)
+
+    def invocation(self, session):
+        marker = Path(CONTROLLER_STATE) / ('session-' + session) / 'paperclip-pc01.json'
+        result = admin('cat', marker, check=False)
+        return json.loads(result.stdout) if result.returncode == 0 else None
+
+    def result(self, case, issue, run, outcome, *, operation=None, session=None, previous_run=None):
+        settled = self.paperclip.settled(issue, run)
+        receipts = self.paperclip.receipts(issue, run, self.agent)
+        if settled['status'] != ('succeeded' if outcome == 'passed' else 'failed') or len(receipts) != 1:
+            if previous_run is not None:
+                self.paperclip.record_resume('successor-failed-assertion', issue, previous_run,
+                                             successor=settled, inspect=True)
+            self.failure_receipt(case, 'result', issue, run, outcome, settled, receipts, session)
+            raise AssertionError('Paperclip task did not produce the expected installed result')
+        body = receipts[0]['body']
+        assert body.startswith(f'DevStack synthetic PC-01 | {outcome} | run {run}'), body
+        if operation is not None:
+            assert body.endswith(' | A marker verified | ' + operation), body
+        if session is not None:
+            assert (' | session ' + session + ' | ') in body, body
+        return receipts[0]['id']
+
+    def failure_receipt(self, case, stage, issue, run, expected, settled, receipts, session, *, observations=None):
+        def numeric_id(value):
+            return value if re.fullmatch(r'[0-9a-f]{32}', value or '') else None
+
+        adapter = settled.get('resultJson') or {}
+        results = []
+        for stream in (adapter.get('stdout'), adapter.get('stderr')):
+            if isinstance(stream, str):
+                results.extend(re.findall(r'^DevStack synthetic PC-01: ([a-z-]+|refused or unconfirmed)$', stream, re.M))
+        comments = []
+        for row in receipts:
+            match = re.fullmatch(r'DevStack synthetic PC-01 \| ([a-z-]+) \| run ' + re.escape(run) + r'(?: \|.*)?', row['body'])
+            if match:
+                comments.append({'id': row['id'], 'outcome': match[1]})
+        facts = {'case': case, 'stage': stage, 'issue': issue, 'run': run,
+                 'expected': expected, 'paperclip_status': settled['status'],
+                 'adapter_code': settled.get('errorCode'), 'adapter_result': results, 'receipts': comments,
+                 'session': numeric_id(session)}
+        if observations is not None:
+            facts['readiness'] = observations
+        ledger = admin('cat', LEDGER / run, check=False)
+        facts['run_claimed'] = ledger.returncode == 0
+        if ledger.returncode == 0 and ledger.stdout.strip():
+            row = json.loads(ledger.stdout)
+            facts['controller_settlement'] = {key: row.get(key) for key in ('session_id', 'run_id', 'state', 'reason', 'settlement', 'outcome')}
+        if session:
+            unit = SUPPORT['executor_unit'](session)
+            props = admin('systemctl', 'show', '--property=ActiveState,SubState,Result', unit, check=False)
+            facts['worker_unit'] = dict(re.findall(r'^(ActiveState|SubState|Result)=([a-z-]+)$', props.stdout, re.M))
+            invocation = self.invocation(session)
+            if isinstance(invocation, dict):
+                owned = invocation.get('run_id')
+                mode = invocation.get('mode')
+                if isinstance(owned, str) and RUN_UUID.fullmatch(owned) and mode in ('probe', 'late-write'):
+                    facts['active_invocation'] = {'run': owned, 'mode': mode}
+            status = self.status()
+            facts['controller_status'] = {key: status.get(key) for key in ('state', 'reason')}
+        message = json.dumps(facts, sort_keys=True)
+        print(message, flush=True)
+        (self.receipts.with_name('failure.json')).write_text(message + '\n')
+
+    def denied(self, name, project=A, issue=None, previous_run=None):
+        issue = issue or self.issue(name, project)
+        before = sorted(inventory())
+        facts = {}
+        if previous_run is None:
+            run = self.wake(issue)
+        else:
+            checkpoint = controller_checkpoint()
+            cursor = worker_journal_cursor()
+            run, request = self.paperclip.retry_task(self.agent, issue, previous_run)
+            facts = {'previous_run': previous_run, 'task_retry_request': request}
+        comment = self.result(name, issue, run, 'denied', previous_run=previous_run)
+        assert sorted(inventory()) == before, 'denial created a session'
+        if previous_run is not None:
+            claim_without_dispatch(run)
+            assert controller_checkpoint() == checkpoint, 'denial changed the durable reservation journal'
+            assert not worker_starts_since(cursor), 'a DevStack executor started during the denied attempt'
+            assert self.invocation(self.session) is None, 'denial left a worker invocation'
+            facts.update(claim_only=True, durable_journal_unchanged=True, worker_unit_starts=0)
+        self.record(name, issue=issue, run=run, comment=comment, keep_issue=previous_run is not None, **facts)
+        return run
+
+    def allowed(self, name, operation):
+        issue = self.issue(name)
+        output = Path(CONTROLLER_STATE) / ('session-' + self.session) / 'output'
+        with subprocess.Popen(['sudo', '/usr/bin/python3', '-I', '-S', '-c', WATCH_OUTPUT, str(output)],
+                              stdout=subprocess.PIPE, text=True) as watcher:
+            try:
+                run = self.wake(issue)
+                comment = self.result(name, issue, run, 'passed', operation=operation, session=self.session)
+            except Exception:
+                trace, _ = watcher.communicate(timeout=12)
+                print('Sanitized worker observations: ' + trace.strip(), flush=True)
+                (self.receipts.with_name('failed-worker.jsonl')).write_text(trace)
+                raise
+            finally:
+                if watcher.poll() is None:
+                    watcher.terminate()
+        assert self.status()['state'] == 'authorized'
+        assert not (self.root / 'pc01-write-probe.txt').exists()
+        verify_drain(self.session)
+        self.record(name, issue=issue, run=run, session=self.session, comment=comment, operation=operation)
+
+    def arm(self, name):
+        issue = self.late[name]
+        for file in CONTROL_FILES:
+            (self.root / file).unlink(missing_ok=True)
+        run = self.paperclip.start_unassigned_task(self.agent, issue) if name in WITHDRAWAL_CASES else self.wake(issue)
+        observed_runs = set()
+        ready_file_seen = False
+
+        def ready():
+            nonlocal ready_file_seen
+            try:
+                if (self.root / CONTROL_FILES[0]).read_bytes() != READY:
+                    return False
+            except FileNotFoundError:
+                return False
+            ready_file_seen = True
+            invocation = self.invocation(self.session)
+            if not isinstance(invocation, dict):
+                return False
+            observed = invocation.get('run_id')
+            if isinstance(observed, str) and RUN_UUID.fullmatch(observed):
+                observed_runs.add(observed)
+            return (observed, invocation.get('mode')) == (run, 'late-write')
+        try:
+            until(ready, 'the synthetic late-write fixture to arm', 16)
+        except AssertionError:
+            run_status = self.paperclip.request('heartbeat-runs/' + run)
+            receipts = self.paperclip.receipts(issue, run, self.agent)
+            unexpected = []
+            for other in sorted(observed_runs - {run}):
+                try:
+                    unexpected.append(board_run(self.paperclip.request('heartbeat-runs/' + other)))
+                except (AssertionError, URLError, TimeoutError):
+                    unexpected.append({'id': other, 'board_read_available': False})
+            self.failure_receipt(name, 'arm', issue, run, 'worker-ready', run_status, receipts, self.session,
+                                 observations={'ready_file_seen': ready_file_seen, 'observed_runs': sorted(observed_runs),
+                                               'unexpected_attempts': unexpected})
+            raise
+        assert not (self.root / CONTROL_FILES[2]).exists()
+        assert self.status()['state'] == 'running', self.status()
+        cgroup = verify_namespace(self.session)
+        line = json.dumps({'stage': 'ready', 'case': name, 'expected_run': run,
+                           'controller_runs_seen_with_ready_file': sorted(observed_runs), 'session': self.session}, sort_keys=True)
+        print(line, flush=True)
+        with self.receipts.with_name('readiness.jsonl').open('a') as stream:
+            stream.write(line + '\n')
+        return issue, run, cgroup
+
+    def release(self):
+        temporary = self.root / 'pc01-late-release.next'
+        temporary.write_bytes(RELEASE)
+        temporary.replace(self.root / CONTROL_FILES[1])
+
+    def settlement(self, sid, run, state, outcome):
+        receipt = SUPPORT['session_command']('stop-paperclip', sid, run)
+        assert (receipt['settlement'], receipt['session_id'], receipt['run_id'],
+                receipt['state'], receipt['outcome']) == ('confirmed', sid, run, state, outcome), receipt
+        return receipt
+
+    def blocked_paperclip_writer(self, name, holder):
+        issue = self.issue(name)
+        before = sorted(inventory())
+        audit = writer_audit()
+        run = self.wake(issue)
+        assert self.paperclip.settled(issue, run)['status'] == 'failed'
+        assert not self.paperclip.receipts(issue, run, self.agent)
+        claim_without_dispatch(run)
+        conflict = writer_evidence(audit, holder, self.session, request_run=run)
+        assert sorted(inventory()) == before and self.status()['state'] == 'authorized'
+        verify_drain(self.session)
+        self.paperclip.close_test_issue(issue, (run,))
+        return {'issue': issue, 'run': run, 'session': self.session, 'conflict': conflict}
+
+    def released_paperclip_writer(self, name):
+        issue = self.issue(name)
+        audit = writer_audit()
+        run = self.wake(issue)
+        comment = self.result(name, issue, run, 'passed', operation='create, edit and delete verified', session=self.session)
+        verify_drain(self.session)
+        assert writer_audit() == audit, 'released writer unexpectedly hit the guard'
+        self.paperclip.close_test_issue(issue, (run,))
+        return {'issue': issue, 'run': run, 'comment': comment, 'session': self.session}
+
+    def control(self):
+        issue, run, cgroup = self.arm('positive-late-write')
+        verify_service_boundary()
+        self.release()
+        comment = self.result('positive-late-write', issue, run, 'passed', operation='late write verified', session=self.session)
+        assert (self.root / CONTROL_FILES[2]).read_bytes() == LATE
+        assert self.status()['state'] == 'authorized'
+        verify_drain(self.session, cgroup)
+        self.record('positive-late-write', issue=issue, run=run, session=self.session, comment=comment,
+                    sibling_hidden=True, service_denied=True)
+
+    def stop(self):
+        issue, run, cgroup = self.arm('stop')
+        stopped = self.settlement(self.session, run, 'authorized', 'stopped')
+        self.release()
+        comment = self.result('stop', issue, run, 'stopped', session=self.session)
+        assert not (self.root / CONTROL_FILES[2]).exists()
+        verify_drain(self.session, cgroup)
+        self.record('stop-preserves-grant', issue=issue, run=run, session=self.session, comment=comment,
+                    settlement=stopped['settlement'])
+        self.allowed('fresh-run-after-stop', 'create, edit and delete verified')
+        next_issue, next_run, next_group = self.arm('stop-successor')
+        assert self.settlement(self.session, run, 'authorized', 'stopped') == stopped
+        assert self.status()['state'] == 'running'
+        self.release()
+        comment = self.result('stop-successor', next_issue, next_run, 'passed', operation='late write verified', session=self.session)
+        verify_drain(self.session, next_group)
+        self.record('historical-stop-preserves-successor', issue=next_issue, run=next_run, session=self.session,
+                    earlier_run=run, comment=comment)
+
+    def cancel(self):
+        issue, run, cgroup = self.arm('cancel')
+        requested = time.monotonic()
+        self.paperclip.cancel(run)
+        observed = {}
+
+        def independently_settled():
+            now = time.monotonic()
+            if 'worker_drained_ms' not in observed and not Path('/sys/fs/cgroup' + cgroup).exists():
+                observed['worker_drained_ms'] = round((now - requested) * 1000)
+            if 'paperclip_cancelled_ms' not in observed:
+                row = self.paperclip.request('heartbeat-runs/' + run)
+                if row['status'] == 'cancelled':
+                    observed['paperclip_cancelled_ms'] = round((time.monotonic() - requested) * 1000)
+            return len(observed) == 2
+
+        until(independently_settled, 'Paperclip cancellation and independent worker drain', 12)
+        assert self.status()['state'] == 'authorized'
+        self.settlement(self.session, run, 'authorized', 'stopped')
+        self.release()
+        assert not (self.root / CONTROL_FILES[2]).exists()
+        verify_drain(self.session, cgroup)
+        assert not self.paperclip.receipts(issue, run, self.agent)
+        self.record('paperclip-cancel-drains-worker', issue=issue, run=run, session=self.session, **observed)
+
+    def deadline(self):
+        started = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        issue, run, cgroup = self.arm('unreleased-deadline')
+        armed = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        invocation = self.invocation(self.session)
+        assert invocation is not None, 'exact worker reservation disappeared before deadline observation'
+        assert (invocation['run_id'], invocation['mode']) == (run, 'late-write'), invocation
+        deadline = invocation['deadline']
+        assert started <= deadline - WORKER_BUDGET_NS <= armed < deadline, invocation
+        remaining = (deadline + DRAIN_GRACE_NS - time.clock_gettime_ns(time.CLOCK_BOOTTIME)) / 1_000_000_000
+        until(lambda: not Path('/sys/fs/cgroup' + cgroup).exists(), 'unreleased worker to drain', remaining)
+        drained = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        assert drained <= deadline + DRAIN_GRACE_NS, (deadline, drained)
+        comment = self.result('unreleased-deadline', issue, run, 'timed-out', session=self.session)
+        self.settlement(self.session, run, 'authorized', 'timed-out')
+        self.release()
+        assert not (self.root / CONTROL_FILES[2]).exists()
+        assert self.status()['state'] == 'authorized'
+        verify_drain(self.session, cgroup)
+        self.record('unreleased-deadline', issue=issue, run=run, session=self.session,
+                    comment=comment, arm_ms=round((armed - started) / 1_000_000),
+                    worker_drained_ms=round((drained - (deadline - WORKER_BUDGET_NS)) / 1_000_000),
+                    after_deadline_ms=round((drained - deadline) / 1_000_000))
+
+    def writers_exclude_each_other(self):
+        agent = 'pc01-independent-writer'
+        generation = secrets.token_hex(16)
+        writer = SUPPORT['session_command']('grant', 'developer', self.local[A], generation, agent, '--services', '')
+        sid = writer['session_id']
+        assert writer['state'] == 'authorized'
+        command = ('start', '--agent', 'developer', self.local[A], generation, agent, sid)
+        writable_marker = self.root / ('.devstack-agent-' + generation)
+        try:
+            issue, run, cgroup = self.arm('paperclip-writer-first')
+            audit = writer_audit()
+            blocked = SUPPORT['session_command'](*command, success=False)
+            assert isinstance(blocked, str) and blocked.strip() == (
+                'DevStack executor: A developer worker already occupies the pilot checkout'), blocked
+            conflict = writer_evidence(audit, self.session, sid, holder_run=run, generation=generation)
+            assert not writable_marker.exists()
+            assert self.status()['state'] == 'running'
+            self.release()
+            comment = self.result('paperclip-writer-first', issue, run, 'passed', operation='late write verified', session=self.session)
+            assert (self.root / CONTROL_FILES[2]).read_bytes() == LATE
+            verify_drain(self.session, cgroup)
+            self.paperclip.close_test_issue(issue, (run,))
+
+            audit = writer_audit()
+            started = SUPPORT['session_command'](*command)
+            assert started['state'] in ('starting', 'running'), started
+            until(writable_marker.exists, 'independent Developer writer', 12)
+            assert SUPPORT['session_running'](sid)
+            assert writer_audit() == audit
+            self.record('paperclip-writer-excludes-developer', issue=issue, run=run, session=self.session,
+                        blocked_session=sid, comment=comment, conflict=conflict, controller_reason='writer-conflict',
+                        released_control={'session': sid, 'generation': generation}, keep_issue=True)
+            denied = self.blocked_paperclip_writer('developer-writer-excludes-paperclip', sid)
+            assert SUPPORT['session_running'](sid), 'independent writer ended before the denial'
+            assert self.status()['state'] == 'authorized'
+            verify_drain(self.session)
+        finally:
+            SUPPORT['session_command']('grant', 'none', self.local[A], agent)
+            verify_drain(sid)
+            writable_marker.unlink(missing_ok=True)
+        self.record('developer-writer-excludes-paperclip', keep_issue=True, **denied,
+                    released_control=self.released_paperclip_writer('paperclip-after-developer-release'))
+
+    def disposable_writer_exclusion(self):
+        def prepare():
+            generation = secrets.token_hex(16)
+            stem = '.devstack-checkout-' + generation
+            paths = tuple(self.root / (stem + ext) for ext in ('.edit', '.delete', '.new'))
+            proof = (self.local[A] + ' ' + generation + '\n').encode()
+            for path in paths[:2]:
+                with path.open('xb') as stream:
+                    stream.write(proof)
+            command = ('start', '--disposable-checkout', 'rw', self.local[A], generation, 'pc01-disposable-writer')
+            return command, paths, proof
+
+        direct, first_paths, proof = prepare()
+        edit, delete, new = first_paths
+        clean_paths = list(first_paths)
+        sid = None
+        stopped = None
+        # The installed checkout probe binds this file to the registered project.
+        marker = self.root / '.devstack-checkout-fixture'
+        with marker.open('x', encoding='ascii') as stream:
+            stream.write(self.local[A] + '\n')
+        clean_paths.append(marker)
+        try:
+            issue, run, cgroup = self.arm('paperclip-before-disposable')
+            audit = writer_audit()
+            blocked = SUPPORT['session_command'](*direct, success=False)
+            assert (blocked['state'], blocked['reason']) == ('failed', 'start-failed'), blocked
+            conflict = writer_evidence(audit, self.session, blocked['session_id'], holder_run=run, generation=direct[4])
+            verify_drain(blocked['session_id'])
+            assert not new.exists() and edit.read_bytes() == delete.read_bytes() == proof
+            self.release()
+            comment = self.result('paperclip-before-disposable', issue, run, 'passed', operation='late write verified', session=self.session)
+            verify_drain(self.session, cgroup)
+            self.paperclip.close_test_issue(issue, (run,))
+
+            direct, second_paths, proof = prepare()
+            clean_paths.extend(second_paths)
+            edit, delete, new = second_paths
+            audit = writer_audit()
+            started = SUPPORT['session_command'](*direct)
+            sid = started['session_id']
+            assert started['state'] in ('starting', 'running'), started
+            until(lambda: SUPPORT['session_running'](sid), 'the registered disposable writer', 12)
+            assert new.read_bytes() == proof and edit.read_bytes() == proof + b'edited\n'
+            assert not delete.exists()
+            assert writer_audit() == audit
+            self.record('paperclip-writer-excludes-disposable-writer', issue=issue, run=run,
+                        session=self.session, comment=comment, conflict=conflict, controller_reason=blocked['reason'],
+                        released_control={'session': sid, 'generation': direct[4]}, keep_issue=True)
+            denied = self.blocked_paperclip_writer('disposable-writer-excludes-paperclip', sid)
+            assert SUPPORT['session_running'](sid), 'registered disposable writer ended before the denial'
+            assert self.status()['state'] == 'authorized'
+            verify_drain(self.session)
+        finally:
+            if sid:
+                stopped = SUPPORT['session_command']('stop', sid, success=None)
+                verify_drain(sid)
+            for path in clean_paths:
+                path.unlink(missing_ok=True)
+        assert (stopped['state'], stopped['reason']) == ('finished', 'stopped'), stopped
+        self.record('disposable-writer-excludes-paperclip', keep_issue=True, **denied,
+                    released_control=self.released_paperclip_writer('paperclip-after-disposable-release'))
+
+    def withdraw(self, profile):
+        name = 'revoke' if profile == 'none' else 'downgrade'
+        cursor = worker_journal_cursor()
+        issue, run, cgroup = self.arm(name)
+        old = self.session
+        if profile == 'none':
+            revoked = SUPPORT['session_command']('grant', 'none', self.local[A], AGENT)
+            assert revoked['state'] == 'revoked', revoked
+        else:
+            self.grant(profile)
+        self.release()
+        settled = self.paperclip.settled(issue, run)
+        assert settled['status'] == 'failed'
+        assert all(' | passed | ' not in row['body'] for row in self.paperclip.receipts(issue, run, self.agent))
+        assert not (self.root / CONTROL_FILES[2]).exists()
+        verify_drain(old, cgroup)
+        assert SUPPORT['executor_unit'](old) in worker_starts_since(cursor), 'journal did not observe the positive worker start'
+        assert SUPPORT['session_command']('status', old)['state'] == 'finished'
+        admin('/usr/bin/test', '-f', LEDGER / run)
+        receipt = self.settlement(old, run, 'finished', 'revoked')
+        self.record(name, issue=issue, run=run, session=old, new_profile=profile, settlement=receipt['settlement'], keep_issue=True)
+        successor = self.denied('retry-after-' + name, issue=issue, previous_run=run)
+        assert self.settlement(old, run, 'finished', 'revoked') == receipt
+        assert not (self.root / CONTROL_FILES[2]).exists()
+        self.paperclip.close_test_issue(issue, (run, successor))
+
+    def run(self):
+        initial_b = (PROJECTS / B / 'pc01-marker.txt').read_bytes()
+        self.denied('no-grant')
+        self.denied('unmapped-project', project='unmapped')
+        self.grant('read-only')
+        self.allowed('read-only', 'write denied (EROFS)')
+        self.grant('developer')
+        self.allowed('read-write', 'create, edit and delete verified')
+        self.denied('sibling-no-grant', project=B)
+        self.control()
+        self.stop()
+        self.cancel()
+        self.deadline()
+        self.writers_exclude_each_other()
+        self.disposable_writer_exclusion()
+        self.withdraw('none')
+        self.grant('developer')
+        self.withdraw('read-only')
+        self.allowed('read-only-after-downgrade', 'write denied (EROFS)')
+        assert (PROJECTS / B / 'pc01-marker.txt').read_bytes() == initial_b
+        assert not any((PROJECTS / B / name).exists() for name in [*CONTROL_FILES, 'pc01-write-probe.txt', 'pc01-direct.txt'])
+        self.record('sibling-unchanged')
+
+
+def main(work, node):
+    local = {}
+    checkouts = {}
+    created = []
+    managed_proxy = False
+    try:
+        for slug, marker in [(A, 'project-a'), (B, 'project-b')]:
+            assert slug not in SUPPORT['registry']()
+            assert not os.path.lexists(PROJECTS / slug)
+            created.append(slug)
+            local[slug] = provision_project(slug, marker)
+            checkouts[slug] = (PROJECTS / slug).lstat()
+            assert SUPPORT['pilot']('activate', slug)['project_id'] == local[slug]
+        verify_service_boundary()
+        api_port = claim_port()
+        origin = launch_paperclip(work, node, api_port)
+        paperclip = Paperclip(origin)
+        paperclip.wait_ready()
+        paperclip.login()
+        company = paperclip.company()
+        projects = {slug: paperclip.project(company, slug) for slug in [A, B, 'unmapped']}
+        agent = paperclip.agent(company)
+        late = {name: paperclip.issue(company, projects[A], None if name in WITHDRAWAL_CASES else agent, name,
+                                      status='todo' if name in WITHDRAWAL_CASES else 'backlog')
+                for name in ('positive-late-write', 'stop', 'stop-successor', 'cancel', 'unreleased-deadline', 'paperclip-writer-first',
+                             'paperclip-before-disposable', 'revoke', 'downgrade')}
+        Paperclip(origin, authenticated=False).request('issues/' + late['stop'] + '/comments', status=404)
+        tls_port = claim_port()
+        managed_proxy = True
+        cert_pin = proxy(api_port, tls_port)
+        install_policy(tls_port, cert_pin, company, agent, {projects[slug]: key for slug, key in local.items()}, list(late.values()))
+        admin('systemctl', 'start', SOCKET)
+        Cases(paperclip, company, agent, projects, local, late).run()
+    finally:
+        for project in local.values():
+            SUPPORT['session_command']('grant', 'none', project, AGENT)
+        admin('systemctl', 'stop', SOCKET)
+        admin('systemctl', 'stop', 'devstack-paperclip@*.service')
+        assert not Path('/run/devstack-paperclip.sock').exists()
+        sudo_list = admin('systemctl', 'list-units', '--state=active,activating,deactivating',
+                          '--no-legend', 'devstack-executor-session-*').stdout
+        assert not sudo_list.strip(), sudo_list
+        if managed_proxy:
+            admin('rm', '-f', PROXY)
+            admin('systemctl', 'reload', 'nginx')
+            admin('rm', '-f', TLS_DIR / 'proxy.pem', TLS_DIR / 'proxy-key.pem')
+            admin('rmdir', TLS_DIR)
+        for slug in reversed(created):
+            if slug in SUPPORT['registry']():
+                SUPPORT['delete'](slug)
+            assert slug not in SUPPORT['registry']()
+            # Project deletion deliberately preserves checkout files. Remove
+            # only the synthetic directory whose identity this job recorded.
+            path = PROJECTS / slug
+            if os.path.lexists(path):
+                current = path.lstat()
+                assert slug in checkouts and stat.S_ISDIR(current.st_mode) and os.path.samestat(checkouts[slug], current)
+                assert shutil.rmtree.avoids_symlink_attacks
+                shutil.rmtree(path)
+            assert not os.path.lexists(path)
+        admin('rm', '-f', POLICY, '/etc/devstack/paperclip-pc01-probe.py')
+    print('PASS installed PC-01 project, broker socket and session cleanup', flush=True)
+
+
+if __name__ == '__main__':
+    main(Path(sys.argv[1]), sys.argv[2])

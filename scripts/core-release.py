@@ -25,13 +25,14 @@ DAEMON = ('devstackd.py', 'llama_cpp_protocol.py', 'llama_cpp_transport.py', 'lo
           'wsl_ca.py', 'project_frameworks.py', 'extension_manifest.py',
           'extension_instructions.py', 'extension_instruction_worker.py', 'project_isolation_preflight.py',
           'project_pilot.py', 'project_executor.py', 'project_registered_executor.py',
-          'project_executor_sessions.py', 'project_workspace.py', 'project_browser.py',
+          'project_executor_sessions.py', 'paperclip_pc01.py', 'project_workspace.py', 'project_browser.py',
           'programmer_browser.cjs', 'programmer_browser_client.cjs', 'project_runtime_identity.py', 'project_idmap.py',
           'project_mounts.py', 'project_access.py', 'project_data_views.py', 'project_runtime.py',
           'project_http.py', 'project_lifecycle.py', 'managed_services.py', 'service-catalog.json',
           'windows_widgets_version.py')
 SCRIPTS = ('notifications-worker.php', 'devstack-notifications.service', 'devstack-notifications.timer',
-           'devstackd.service', 'apply-update.sh', 'devstack-baseline.py', 'list-domains.py',
+           'devstackd.service', 'devstack-paperclip.socket', 'devstack-paperclip-instance.service',
+           'apply-update.sh', 'devstack-baseline.py', 'list-domains.py',
            'watch-domains.py', 'set-password.php', 'configure-auth.php', 'core-release.py',
            'read-windows-widgets.ps1')
 INSTALLERS = ('README.md', 'catalog.json', 'common.py', 'registry.py', 'runner.py',
