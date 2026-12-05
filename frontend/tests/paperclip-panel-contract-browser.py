@@ -24,6 +24,15 @@ def active_run(run_id, *, can_stop):
             "state": "running", "can_stop": can_stop}
 
 
+def app_responses():
+    return {
+        "/api/session": {"authenticated": True, "csrf": "panel-fixture", "password_required": True},
+        "/api/state": {"services": {}, "projects": [], "preferences": {"theme": "light"}},
+        "/api/extensions": [{"id": "local-ai", "menu": {"label": "AI", "icon": "package", "order": 90}}],
+        "/api/notifications/poll": {"items": [], "unread": 0, "categories": []},
+    }
+
+
 def check_panel(browser, origin, width):
     with browser.new_context(viewport={"width": width, "height": 640}, is_mobile=True, has_touch=True,
                              service_workers="block") as context:
@@ -35,12 +44,7 @@ def check_panel(browser, origin, width):
                     "active": {"state": "confirmed", "runs": []}, "default_project_access": "none",
                     "executors": {"model_free": {"state": "unknown"}, "qwen": {"state": "unknown"},
                                   "codex": {"state": "unknown"}}}
-        shell = {
-            "/api/session": {"authenticated": True, "csrf": "panel-fixture", "password_required": True},
-            "/api/state": {"services": {}, "projects": [], "preferences": {"theme": "light"}},
-            "/api/extensions": [{"id": "local-ai", "menu": {"label": "AI", "icon": "package", "order": 90}}],
-            "/api/notifications/poll": {"items": [], "unread": 0, "categories": []},
-        }
+        shell = app_responses()
         stops, grant_changes, unexpected, errors = [], [], [], []
         read_mode = "missing"
         page.on("pageerror", lambda error: errors.append(str(error)))
@@ -52,6 +56,10 @@ def check_panel(browser, origin, width):
                 if read_mode == "missing":
                     route.fulfill(status=404, json={"ok": False})
                     return
+                if read_mode == "fake_envelope":
+                    route.fulfill(json={**snapshot, "ok": True, "integration": {"state": "verified"},
+                                        "active": {"state": "confirmed", "runs": [active_run(RUNS[0], can_stop=True)]}})
+                    return
                 result = {"integration": {"state": "verified"}, "projects": []} if read_mode == "invalid" else snapshot
             elif (request.method, path) == ("POST", STOP):
                 stops.append((request.post_data_json, request.header_value("x-csrf-token")))
@@ -60,7 +68,10 @@ def check_panel(browser, origin, width):
                 if len(stops) == 1:
                     # The controller has already admitted a successor by the next read.
                     snapshot["active"]["runs"] = [active_run(RUNS[2], can_stop=True)]
-                # A later Stop receives the previous run's receipt. It proves nothing about the new target.
+                elif len(stops) == 3:
+                    # The exact current receipt is invalid without an object result in the envelope.
+                    route.fulfill(json={**result, "run_id": RUNS[2], "ok": True})
+                    return
             elif (request.method, path) == ("POST", ACCESS):
                 grant_changes.append((request.post_data_json, request.header_value("x-csrf-token")))
                 if len(grant_changes) == 1:
@@ -96,6 +107,14 @@ def check_panel(browser, origin, width):
             read_mode = "invalid"
         expect(integration.get_by_text("Stan nieznany", exact=True)).to_be_visible()
         expect(integration.get_by_text("Zweryfikowana", exact=True)).to_have_count(0)
+        with page.expect_response(lambda response: urlparse(response.url).path == STATE and response.status == 200):
+            read_mode = "fake_envelope"
+        # This poll is scheduled only after the prior response has been parsed.
+        with page.expect_request(lambda request: urlparse(request.url).path == STATE):
+            pass
+        expect(integration.get_by_text("Stan nieznany", exact=True)).to_be_visible()
+        expect(integration.get_by_text("Zweryfikowana", exact=True)).to_have_count(0)
+        expect(stop).to_have_count(0)
         read_mode = "snapshot"
         expect(integration.get_by_text("Zablokowana", exact=True)).to_be_visible()
         access.get_by_label("Projekt", exact=True).select_option(PROJECT)
@@ -161,6 +180,7 @@ def check_panel(browser, origin, width):
         dialog.get_by_role("button", name="Potwierdź zatrzymanie", exact=True).click()
         expect(sessions.get_by_text(RUNS[2], exact=True)).to_be_visible()
         expect(sessions.get_by_text(RUNS[1], exact=True)).to_have_count(0)
+        expect(sessions.get_by_role("heading", name="Sesje agentów", exact=True)).to_be_focused()
         expect(confirmed).to_contain_text("Tylko odczyt")
         assert stops == [({"project_id": PROJECT, "session_id": SESSION, "run_id": RUNS[1]}, "panel-fixture")]
 
@@ -170,6 +190,12 @@ def check_panel(browser, origin, width):
         expect(integration.get_by_role("alert")).to_contain_text(f"Nie potwierdzono zatrzymania uruchomienia {RUNS[2]}")
         expect(sessions.get_by_text(RUNS[2], exact=True)).to_be_visible()
         assert stops[-1] == ({"project_id": PROJECT, "session_id": SESSION, "run_id": RUNS[2]}, "panel-fixture")
+
+        stop.click()
+        dialog.get_by_role("button", name="Potwierdź zatrzymanie", exact=True).click()
+        expect(integration.get_by_role("alert")).to_contain_text(f"Nie potwierdzono zatrzymania uruchomienia {RUNS[2]}")
+        expect(sessions.get_by_text(RUNS[2], exact=True)).to_be_visible()
+        assert len(stops) == 3 and stops[2] == stops[1]
 
         no_access = access.get_by_role("radio", name="Brak dostępu", exact=True)
         no_access.check()
@@ -194,6 +220,62 @@ def check_panel(browser, origin, width):
         assert not errors, errors
 
 
+def check_stalled_refresh(browser, origin):
+    with browser.new_context(viewport={"width": 320, "height": 640}, service_workers="block") as context:
+        page = context.new_page()
+        page.clock.install()
+        shell = app_responses()
+        snapshot = {"integration": {"state": "verified"}, "projects": [],
+                    "active": {"state": "confirmed", "runs": [active_run(RUNS[0], can_stop=True)]}}
+        reads, stops, held = [], [], []
+        stall = False
+
+        def respond(route):
+            request = route.request
+            path = urlparse(request.url).path
+            if path == STATE:
+                reads.append(request)
+                if stall:
+                    held.append(route)
+                    return
+                result = snapshot
+            elif path == STOP:
+                stops.append(request)
+                result = {}
+            else:
+                result = shell.get(path, {})
+            route.fulfill(json={"ok": True, "result": result})
+
+        page.route("**/api/**", respond)
+        page.goto(origin.rstrip("/") + "/#/extensions/local-ai")
+        integration = page.get_by_role("region", name="Integracja Paperclip", exact=True)
+        stop = page.get_by_role("button", name="Zatrzymaj sesję", exact=True)
+        dialog = page.get_by_role("alertdialog", name="Zatrzymać tę sesję?", exact=True)
+        stop.focus()
+        page.keyboard.press("Enter")
+        expect(dialog.get_by_text(RUNS[0], exact=True)).to_be_visible()
+
+        initial_reads = len(reads)
+        stall = True
+        page.clock.run_for(5500)
+        assert len(reads) == initial_reads + 1 and len(held) == 1 and held[0].request.failure is None
+        expect(integration.get_by_text("Stan nieznany", exact=True)).to_be_visible()
+        expect(dialog).to_have_count(0)
+        expect(stop).to_have_count(0)
+        page.keyboard.press("Enter")
+        assert not stops
+
+        stall = False
+        with page.expect_event("requestfailed", predicate=lambda request: urlparse(request.url).path == STATE):
+            page.clock.run_for(10000)
+        assert held[0].request.failure and len(reads) >= initial_reads + 2
+        held[0].abort()
+        expect(integration.get_by_text("Zweryfikowana", exact=True)).to_be_visible()
+        expect(stop).to_be_visible()
+        expect(dialog).to_have_count(0)
+        assert not stops
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--origin", required=True, help="Origin serving the implemented Paperclip panel")
@@ -203,6 +285,8 @@ def main():
         for width in (320, 360):
             check_panel(browser, args.origin, width)
             print(f"PASS Paperclip panel contract at {width}px, including replacement, exact Stop and revoke")
+        check_stalled_refresh(browser, args.origin)
+        print("PASS stalled refresh expires the open Stop dialog, aborts the hung read and recovers without a mutation")
 
 
 if __name__ == "__main__":
