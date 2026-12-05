@@ -474,12 +474,12 @@ def launch_registered(session):
         launch_registered_locked(session)
 
 
-def launch_registered_locked(session, *, binding=None, hold_seconds=6):
+def launch_registered_locked(session, *, binding=None, hold_seconds=6, paperclip=None):
     work = private_work_directory(session)
     if session.request()['profile'] in DIRECT_PROFILES:
         if binding is None:
             raise ValueError('Missing enrolled checkout binding')
-        launch_checkout(session, work, binding, hold_seconds)
+        launch_checkout(session, work, binding, hold_seconds, paperclip=paperclip)
         return
     options = {'identity_slot': session.identity_slot, 'expected_binding': binding}
     binding, mapping, approved = verified_binding(session, **options)
@@ -509,7 +509,7 @@ def launch_registered_locked(session, *, binding=None, hold_seconds=6):
         exec_pinned(args, pinned)
 
 
-def launch_checkout(session, work, binding, hold_seconds):
+def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None):
     request = session.request()
     profile = request['profile']
     if profile not in DIRECT_PROFILES:
@@ -519,6 +519,8 @@ def launch_checkout(session, work, binding, hold_seconds):
         validate_shared_tree(root, mapping, mount_id(root), checkout=True)
         channel = profile in AGENT_PROFILES and os.path.lexists(session.record / 'terminal.sock')
         terminal = profile == 'developer' and channel
+        if paperclip is not None and (channel or profile not in AGENT_PROFILES):
+            raise ValueError('Invalid Paperclip checkout mode')
         pinned.fds.append(mapped_view(root, work / 'workspace', mapping, readonly=readonly,
                                       executable=terminal))
         if channel:
@@ -551,6 +553,9 @@ def launch_checkout(session, work, binding, hold_seconds):
             args = sandbox_argv(pinned.fds[0], None, source, pinned.fds[-1], {
                 'profile': 'read', 'argv': ['/usr/bin/python3', '-I', '-S', '/run/devstack-proof.py', 'read'],
             })
+        elif paperclip is not None:
+            from paperclip_pc01 import worker_argv
+            args = worker_argv(pinned, binding, readonly, paperclip)
         else:
             args = checkout_probe_argv(pinned, request, profile, readonly, binding, hold_seconds)
 
@@ -561,6 +566,10 @@ def launch_checkout(session, work, binding, hold_seconds):
                 raise ValueError('Registered checkout changed before launch')
         if channel:
             workspace_output(mapping, readonly=readonly)
+        if paperclip is not None:
+            from paperclip_pc01 import connect_worker_lease, require_worker_window
+            require_worker_window(paperclip)
+            connect_worker_lease(session.record)
         drop_credentials(mapping)
         if channel:
             connect_terminal(terminal_fd)

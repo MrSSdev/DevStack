@@ -153,6 +153,9 @@ def protected_trees(args):
     if args[0] == 'fingerprint':
         print(fingerprint(LIVE))
         return
+    if args[0] == 'fingerprint-backup':
+        print(fingerprint(baseline['backup_path'](args[1]) / 'installed'))
+        return
     backups = sorted(Path('/var/backups/devstack').glob('update-*'))
     count = int(args[1])
     assert len(backups) == count, [p.name for p in backups]
@@ -173,7 +176,7 @@ if __name__ == '__main__':
     if os.geteuid() == 0:
         if action == 'seed-account':
             seed_account(*args)
-        elif action in ('fingerprint', 'verify-backups'):
+        elif action in ('fingerprint', 'fingerprint-backup', 'verify-backups'):
             protected_trees([action, *args])
         else:
             sys.exit('Unexpected privileged fixture operation')
