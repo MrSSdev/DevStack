@@ -2,8 +2,9 @@ import { useId, useState } from 'react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import { browserConsentControl, type PaperclipCap, type PaperclipProject, type ProjectCapChange } from '@/lib/paperclip-panel'
-import { PanelMessage, ReadNotice, type PanelList } from './panel-state'
+import { browserConsentControl, type PaperclipCap, type PaperclipProject, type PaperclipSnapshot,
+  type ProjectCapChange } from '@/lib/paperclip-panel'
+import { PanelMessage, ReadNotice, type PanelRead } from './panel-state'
 import { ProfileRadios, ProjectPicker } from './project-access'
 
 const profiles = {
@@ -62,21 +63,21 @@ function CapOptions({ project, cap, browser, pending, onRequest }: {
   </div>
 }
 
-export function PaperclipAccess({ projects, pending, onRequest }: {
-  projects: PanelList<PaperclipProject>
+export function PaperclipAccess({ state, pending, onRequest }: {
+  state: PanelRead<PaperclipSnapshot>
   pending: boolean
   onRequest: (change: ProjectCapChange) => void
 }) {
   const title = useId()
   const [selectedId, setSelectedId] = useState('')
-  const items = projects.state === 'ready' ? projects.value : []
+  const items = state.state === 'ready' ? state.value.projects : []
   const project = items.find(item => item.project_id === selectedId) ?? items[0]
-  const browser = project && browserConsentControl(project)
+  const browser = state.state === 'ready' && project ? browserConsentControl(project, state.value.integration) : undefined
   return <section aria-labelledby={title} className="min-w-0">
     <Card>
       <CardHeader><CardTitle id={title} aria-level={2}>Dostęp do projektu</CardTitle></CardHeader>
       <CardContent className="space-y-3">
-        {projects.state !== 'ready' ? <ReadNotice read={projects} /> : !project ? <PanelMessage>Brak projektów.</PanelMessage> : <>
+        {state.state !== 'ready' ? <ReadNotice read={state} /> : !project ? <PanelMessage>Brak projektów.</PanelMessage> : <>
           <ProjectPicker projects={items.map(item => ({ id: item.project_id, name: item.name }))}
             selected={project.project_id} onChange={setSelectedId} />
           <div role="status" className="flex flex-wrap items-center gap-2 text-sm">

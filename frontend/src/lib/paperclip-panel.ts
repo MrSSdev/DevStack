@@ -28,7 +28,7 @@ export type ProjectCapChange = Readonly<{ project_id: string; previous_revision:
   { profile: AccessProfile; services?: never } | { profile: 'developer'; services: BrowserSelection }
 )>
 export type PaperclipSnapshot = {
-  integration: { state: 'blocked' | 'unknown' | 'verified' }
+  integration: { state: 'blocked' | 'unknown' | 'verified'; reason?: unknown }
   projects: PaperclipProject[]
   active: { state: 'confirmed'; runs: PaperclipRun[] } | { state: 'unknown' }
 }
@@ -85,11 +85,14 @@ export function capChangeNeedsDrain(previous: AccessProfile, next: AccessProfile
   return next === 'none' || profileRank[next] < profileRank[previous]
 }
 
-export function browserConsentControl(project: PaperclipProject) {
+export function browserConsentControl(project: PaperclipProject, integration: PaperclipSnapshot['integration']) {
   const { cap, browser } = project
   if (cap?.profile !== 'developer' || !localId(cap.revision) || !browserState(browser) || browser.consent === 'unknown') return
+  const blocked = integration.state === 'blocked' || integration.reason === 'disabled'
+  if (browser.effective === 'active' && (browser.consent !== 'on' || blocked)) return
   const [action] = browser.set_consent
-  if (!action || (action === browser.consent && project.access.state !== 'recovery_required')) return
+  if (!action || (blocked && action === 'on') ||
+      (action === browser.consent && project.access.state !== 'recovery_required')) return
   return { action, consent: browser.consent, effective: browser.effective }
 }
 

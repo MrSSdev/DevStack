@@ -273,8 +273,7 @@ def check_browser_consent(browser, origin, width):
                 target["services"] = services
             assert mutations[-1] == (target, "panel-fixture")
 
-        # Even a server-advertised action cannot make a read-only cap eligible.
-        observe("read-only", 0, action=("on",))
+        observe("developer", 0, action=("on",))
         page.route("**/api/**", respond)
         page.goto(origin.rstrip("/") + "/#/extensions/local-ai")
         integration = page.get_by_role("region", name="Integracja Paperclip", exact=True)
@@ -288,6 +287,30 @@ def check_browser_consent(browser, origin, width):
         rw = access.get_by_role("radio", name="Odczyt i zapis", exact=True)
         ro = access.get_by_role("radio", name="Tylko odczyt", exact=True)
         saved_cap = access.get_by_role("status").filter(has_text="Zapisany limit")
+
+        # Unknown integration status permits first consent when the project is eligible.
+        expect(checkbox).to_be_visible()
+        checkbox.press("Space")
+        expect(enable).to_be_enabled()
+
+        def assert_browser_refused():
+            expect(checkbox).to_have_count(0)
+            expect(effective).to_have_count(0)
+            expect(enable).to_have_count(0)
+            expect(disable).to_have_count(0)
+            page.keyboard.press("Enter")
+            assert not mutations
+
+        observe("developer", 0, effective="active", action=("on",))
+        assert_browser_refused()
+        snapshot["integration"] = {"state": "blocked", "reason": "disabled"}
+        observe("developer", 0, action=("on",))
+        expect(integration.get_by_text("Zablokowana", exact=True)).to_be_visible()
+        assert_browser_refused()
+
+        # Even a server-advertised action cannot make a read-only cap eligible.
+        snapshot["integration"] = {"state": "unknown"}
+        observe("read-only", 0, action=("on",))
         expect(saved_cap).to_contain_text("Tylko odczyt")
         rw.press("Space")
         expect(checkbox).to_have_count(0)
