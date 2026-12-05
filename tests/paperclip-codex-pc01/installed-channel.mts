@@ -7,7 +7,7 @@ export type NativeBinding = {
 };
 export type InstalledCall = { key: string; turn: string; call: string; action: string };
 
-export function installedChannel(fd: number) {
+export function installedChannel(fd: number, scenario: string) {
   assert.ok(Number.isInteger(fd) && fd > 2);
   const socket = new Socket({ fd, readable: true, writable: true });
   const lines = createInterface({ input: socket });
@@ -37,6 +37,7 @@ export function installedChannel(fd: number) {
   socket.on('close', () => fail(new Error('Installed broker channel closed')));
   const send = (frame: Record<string, unknown>) => socket.write(JSON.stringify(frame) + '\n');
   return {
+    scenario,
     binding: initial.promise,
     deliver(call: InstalledCall, revalidate: () => Promise<void>) {
       assert.ok(binding && !current, 'Expected one live native call');

@@ -2,7 +2,7 @@ name: Codex Runner and pinned PC-01 admission
 
 on:
   pull_request:
-    branches: [main-dot, codex/100-codex-assigned-tool-wire, codex/100-codex-pc01-admission]
+    branches: [main-dot, codex/100-codex-assigned-tool-wire, codex/100-codex-pc01-admission, codex/100-native-installed-worker]
     paths:
       - '.github/workflows/paperclip-codex-pc01-admission.yml'
       - 'tests/paperclip-codex-pc01/**'
@@ -105,13 +105,13 @@ jobs:
               2>&1 | tee "$RUNNER_TEMP/pc100-pc01-evidence/callback-$trigger.log"
           done
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        if: github.event.pull_request.head.ref == 'codex/100-native-installed-worker'
+        if: github.event.pull_request.head.ref == 'codex/100-native-installed-worker' || github.event.pull_request.head.ref == 'codex/100-native-installed-negatives'
         with:
           ref: ${{ env.INSTALLED_SHA }}
           path: .pc100-installed-core
           persist-credentials: false
       - name: Exercise the native callback with an installed DevStack worker
-        if: github.event.pull_request.head.ref == 'codex/100-native-installed-worker'
+        if: github.event.pull_request.head.ref == 'codex/100-native-installed-worker' || github.event.pull_request.head.ref == 'codex/100-native-installed-negatives'
         run: |
           set -euo pipefail
           fixture="$GITHUB_WORKSPACE/tests/paperclip-codex-pc01"

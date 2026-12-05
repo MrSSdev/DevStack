@@ -27,6 +27,12 @@ The separate callback step copies the pinned source into a disposable checkout. 
 
 This experiment gives the callback a disposable process broker and a fixed marker worker. It fences a held worker by closing its private lease, checks that the exact child has exited, and then allows the real Runner stop acknowledgement. A second scenario severs the authenticated PRP connection and closes the lease without waiting for a Runner acknowledgement. Fresh broker processes demonstrate a durable completed receipt and an ambiguous write that is fenced after restart. The PRP disconnection scenario tests connection loss, rather than waiting for the stock lease expiry timer. The broker does not stand in for an installed DevStack project worker, protected grant, or cgroup cleanup. Production native project dispatch remains disabled.
 
+## Installed read-only, revoke and lifecycle follow-up
+
+The follow-up starts at exact #114 `11992063b193e809a7c19e610edd9a0516acae9b`. It exercises the existing read-only tool worker with a real read and an attempted edit. Its revocation scenario records the populated cgroup for an attached write worker, invokes the installed `grant none` command before delivery, and checks that the original grant, output and cgroup are gone and that the marker remains unchanged. Its lifecycle scenario uses Paperclip's real `turn/interrupt` entry with a test-only exact-run/turn fence to drain the already-running cgroup before the Runner acknowledges Stop.
+
+The lifecycle test installs one generated PHPUnit test in the disposable checkout, uses the existing `project_test` operation with a fixed filter, and checks the output marker written by that test. #114's original smoke test was a fixed marker assertion. A fresh isolated root broker process can reconstruct the terminal receipt from the private ledger in this follow-up. Paperclip controller restart, ambiguous installed writes and automatic production cancellation remain outside this fixture.
+
 ## Installed DevStack fixture draft
 
 The separate `codex/100-native-installed-worker` job installs DevStack at
