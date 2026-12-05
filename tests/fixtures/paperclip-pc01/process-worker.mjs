@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, unlinkSync } from "node:fs";
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const [expectedIssue, expectedProject] = process.argv.slice(2);
@@ -48,6 +48,12 @@ async function main() {
   const comment = await request("/api/issues/" + expectedIssue + "/comments", "POST", { body: marker });
   requireCheck(uuid.test(comment.id) && comment.authorAgentId === agentId, "receipt was not attributed to the fixture process");
   console.log(JSON.stringify({ marker, uid: process.getuid() }));
+  try {
+    unlinkSync("pc01-fail-first");
+    process.exitCode = 1;
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
 }
 
 try {

@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { closeSync, existsSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
@@ -169,14 +169,49 @@ async function smoke() {
       name: "Fixed synthetic Process worker",
       role: "ceo",
       adapterType: "process",
+      runner: "legacy",
       adapterConfig: { command: process.execPath, args: [worker, issueId, projectId], cwd: checkout, timeoutSec: 25 },
       runtimeConfig: { heartbeat: { enabled: false } },
     });
     const agentId = requireUuid(agent.id);
     requireCheck(agent.adapterType === "process" && agent.companyId === company.id, "Paperclip did not create the requested Process agent");
+    writeFileSync(join(checkout, "pc01-fail-first"), "synthetic first failure\n", { flag: "wx" });
     await api("assign issue", issuePath, "PATCH", { assigneeAgentId: agentId });
     const wake = await api("wake exact assigned issue", "/api/agents/" + agentId + "/wakeup", "POST", { payload: { issueId } });
-    const runId = requireUuid(wake.id);
+    const firstRunId = requireUuid(wake.id);
+    await poll(async () => {
+      const current = await api("read original Process run", "/api/heartbeat-runs/" + firstRunId);
+      if (["queued", "running"].includes(current.status)) return null;
+      requireCheck(current.status === "failed" && current.errorCode === "adapter_failed" && current.issueId === issueId &&
+        current.agentId === agentId && current.runtimeMode === "legacy", "first Process run did not produce the planned failure");
+      return current;
+    }, 45_000);
+    const firstComments = await api("read original Process receipt", commentsPath);
+    const firstReceipt = firstComments.filter(({ body }) => body === "devstack-paperclip-process:" + firstRunId);
+    requireCheck(firstReceipt.length === 1 && firstReceipt[0].authorAgentId === agentId, "planned failure never reached the assigned Process worker");
+
+    stage = "retry the exact failed task through the board API";
+    const beforeRetry = await api("read failed task", issuePath);
+    const statuses = ["backlog", "todo", "in_progress", "in_review", "blocked", "done", "cancelled"];
+    requireCheck(statuses.includes(beforeRetry.status), "unknown task status after Process failure");
+    console.log(JSON.stringify({ case: "process-task-retry-start", issueId, observedRunId: firstRunId, issueStatus: beforeRetry.status }));
+    const runsBeforeRetry = await api("list original task runs", issuePath + "/runs");
+    requireCheck(runsBeforeRetry.length === 1 && runsBeforeRetry[0].runId === firstRunId, "task has an unexpected run before retry");
+    const retry = await api("request board task Retry", issuePath + "/retry", "POST", {
+      idempotencyKey: randomUUID(), observedRunId: firstRunId,
+    });
+    requireCheck(retry.accepted === true && retry.stale === false && retry.observedRunId === firstRunId,
+      "board task retry was not accepted for the exact failed run");
+    const retryRequestId = requireUuid(retry.requestId);
+    const runId = await poll(async () => {
+      const runs = await api("list task runs after Retry", issuePath + "/runs");
+      const successors = runs.filter(({ runId }) => runId !== firstRunId);
+      requireCheck(successors.length <= 1, "task Retry produced multiple successor runs");
+      if (successors.length === 0) return null;
+      requireCheck(successors[0].wakeupRequestId === retryRequestId && successors[0].agentId === agentId,
+        "successor did not come from the accepted board Retry");
+      return requireUuid(successors[0].runId);
+    }, 35_000);
     const marker = "devstack-paperclip-process:" + runId;
 
     stage = "verify Process run and independently read task receipt";
@@ -204,6 +239,10 @@ async function smoke() {
       projectId,
       issueId,
       runId,
+      firstRunId,
+      firstRunStatus: "failed",
+      retryRequestId,
+      issueStatusBeforeRetry: beforeRetry.status,
       agentId,
       commentId: requireUuid(receipts[0].id),
       marker,
