@@ -125,12 +125,7 @@ try {
         ];
         $respond(200, ['ok' => true, 'result' => $state]);
     }
-    if ($method === 'GET' && preg_match('~^/api/ai/response/([0-9a-f]{32})/([0-9a-f]{32})$~D', $path, $ids)) {
-        if (!devstack_ai_admin()) $respond(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem.']);
-        session_write_close();
-        $respond(200, ['ok' => true, 'result' => devstack_rpc('ai_response', ['project' => $ids[1], 'session' => $ids[2]])]);
-    }
-    if ($method === 'POST' && in_array($path, ['/api/ai/profile', '/api/ai/stop', '/api/ai/chat', '/api/ai/cancel'], true)) {
+    if ($method === 'POST' && in_array($path, ['/api/ai/profile', '/api/ai/stop'], true)) {
         if (!devstack_ai_admin() || $origin !== 'https://devstack.test') {
             $respond(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem i żądanie z panelu DevStack.']);
         }

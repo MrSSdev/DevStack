@@ -7,6 +7,13 @@ const { chromium } = require(process.env.AI_FIXTURE_PLAYWRIGHT ?? '/opt/devstack
 const [mode, project] = process.argv.slice(2);
 const origin = 'https://devstack.test';
 
+async function assertChatAbsent(page) {
+  assert.equal(await page.getByRole('heading', { name: 'Zadanie dla modelu' }).count(), 0);
+  assert.equal(await page.getByLabel('Model', { exact: true }).count(), 0);
+  assert.equal(await page.getByRole('textbox', { name: 'Polecenie' }).count(), 0);
+  assert.equal(await page.getByRole('button', { name: /Wyślij do modelu|Anuluj odpowiedź/ }).count(), 0);
+}
+
 async function exercise(browser, mobile) {
   const context = await browser.newContext({ viewport: mobile ? { width: 360, height: 800 } : { width: 1366, height: 900 },
     isMobile: mobile, hasTouch: mobile, serviceWorkers: 'allow' });
@@ -15,6 +22,10 @@ async function exercise(browser, mobile) {
     page.setDefaultTimeout(45000);
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
+    const chatRequests = [];
+    page.on('request', req => {
+      if (/^\/api\/ai\/(chat|cancel|response)(\/|$)/.test(new URL(req.url()).pathname)) chatRequests.push(req.url());
+    });
     await page.goto(origin);
     if (mode !== 'passwordless') {
       await page.locator('input[type=password]').fill(process.env.AI_FIXTURE_PASSWORD);
@@ -25,16 +36,17 @@ async function exercise(browser, mobile) {
     await page.getByRole('heading', { name: 'Panel AI' }).waitFor();
     assert.equal(new URL(page.url()).hash, '#/extensions/local-ai');
     if (mode === 'passwordless') {
-      await page.getByText(/sesje i rozmowy wymagają/).waitFor();
+      await page.getByText(/Przydziały i sesje wymagają/).waitFor();
       assert.equal(await page.getByRole('button', { name: 'Zleć zmianę profilu' }).count(), 0);
+      await assertChatAbsent(page);
       console.log('PASS E2.5 historical passwordless operator sees the refusal on the installed route');
       return;
     }
     if (mode === 'offline') {
       await page.getByText('Poza siecią', { exact: true }).waitFor();
       assert.equal(await page.getByLabel('Agent', { exact: true }).inputValue(), 'local-llama-cpp');
-      assert.ok(await page.getByRole('button', { name: 'Wyślij do modelu' }).isDisabled());
-      console.log('PASS E2.5 installed offline provider and disabled send');
+      await assertChatAbsent(page);
+      console.log('PASS E2.5 installed offline provider status and no direct chat');
       return;
     }
     await page.getByLabel('Agent', { exact: true }).selectOption('local-llama-cpp');
@@ -45,7 +57,6 @@ async function exercise(browser, mobile) {
       return response.json();
     }, url);
     const snapshot = async () => (await browserJson('/api/ai/state')).result;
-    const responseFor = async row => (await browserJson('/api/ai/response/' + project + '/' + row.session_id)).result;
     async function adminRequest(op, data) {
       return page.evaluate(async ({ op, data }) => {
         const { csrf } = await (await fetch('/api/session')).json();
@@ -91,6 +102,7 @@ async function exercise(browser, mobile) {
     }
     let row = await change('Tylko odczyt');
     assert.equal((await assigned()).session_id, row.session_id);
+    await assertChatAbsent(page);
     await page.getByRole('radio', { name: 'Deweloper', exact: true }).check();
     assert.ok(await page.getByRole('checkbox', { name: 'Zarządzana przeglądarka', exact: true }).isChecked());
     const prior = row.session_id;
@@ -102,41 +114,6 @@ async function exercise(browser, mobile) {
     await page.getByText(row.session_id, { exact: true }).waitFor();
     assert.ok(await page.getByRole('radio', { name: 'Tylko odczyt' }).isChecked());
     assert.ok(await page.getByRole('button', { name: 'Zleć zmianę profilu' }).isDisabled());
-    async function startResponse() {
-      await page.getByLabel('Polecenie').fill('Show stream progress for my assigned project.');
-      const send = page.getByRole('button', { name: 'Wyślij do modelu' });
-      await send.and(page.locator(':enabled')).waitFor();
-      for (let attempt = 0; ; attempt++) {
-        try {
-          await send.click({ timeout: 5000 });
-          break;
-        } catch (error) {
-          // On a narrow viewport, a real notification can cover Send.
-          const message = String(error);
-          if (attempt === 2 || !message.includes('toast-host') || !message.includes('intercepts pointer events')) throw error;
-          const close = page.locator('[data-slot="toast"]:not([data-ending-style])')
-            .getByRole('button', { name: 'Zamknij powiadomienie', exact: true });
-          for (let remaining = await close.count(); remaining > 0 && await close.count(); remaining--) {
-            await close.first().click();
-          }
-        }
-      }
-      await page.getByText('Hello', { exact: true }).waitFor();
-      await page.getByRole('status').filter({ hasText: 'Odbieranie odpowiedzi' }).waitFor();
-    }
-    await startResponse();
-    const first = (await responseFor(row)).response_id;
-    const cancelled = page.waitForResponse(r => r.url() === origin + '/api/ai/cancel');
-    await page.getByRole('button', { name: 'Anuluj odpowiedź' }).click();
-    const receipt = await cancelled;
-    assert.equal(receipt.status(), 200);
-    assert.equal(receipt.request().postDataJSON().response, first);
-    await page.getByRole('status').filter({ hasText: 'Anulowano odbiór odpowiedzi' }).waitFor();
-    await startResponse();
-    const next = await responseFor(row);
-    assert.notEqual(next.response_id, first);
-    assert.equal((await adminRequest('cancel', { project, session: row.session_id, response: first })).status, 422);
-    assert.equal((await responseFor(row)).state, 'streaming');
     await page.getByRole('button', { name: 'Zatrzymaj sesję' }).click();
     const dialog = page.getByRole('alertdialog');
     await dialog.getByText(row.session_id, { exact: true }).waitFor();
@@ -144,7 +121,6 @@ async function exercise(browser, mobile) {
     assert.equal((await assigned()).state, 'authorized');
     await page.getByRole('button', { name: 'Zatrzymaj sesję' }).click();
     const stopped = page.waitForResponse(r => r.url() === origin + '/api/ai/stop');
-    assert.equal((await responseFor(row)).state, 'streaming');
     await dialog.getByRole('button', { name: 'Potwierdź zatrzymanie' }).click();
     assert.equal((await (await stopped).json()).result.session_id, row.session_id);
     await page.getByRole('status').filter({ hasText: 'Potwierdzony profil' }).getByText('Brak dostępu', { exact: true }).waitFor();
@@ -162,8 +138,7 @@ async function exercise(browser, mobile) {
     const restricted = (await editedReply.json()).result;
     await page.getByText(restricted.session_id, { exact: true }).waitFor();
     assert.deepEqual((await assigned()).services, ['dependencies', 'private_mail']);
-    await startResponse();
-    assert.equal((await responseFor(restricted)).state, 'streaming');
+    await assertChatAbsent(page);
     await change('Brak dostępu');
     assert.equal(await assigned(), undefined);
     assert.equal((await snapshot()).sessions.find(s => s.session_id === restricted.session_id).reason, 'revoked');
@@ -172,15 +147,17 @@ async function exercise(browser, mobile) {
     await page.reload();
     await page.getByRole('heading', { name: 'Panel AI' }).waitFor();
     await page.waitForFunction(() => !!navigator.serviceWorker.controller);
+    await assertChatAbsent(page);
     const manifest = await browserJson('/manifest.webmanifest');
     assert.equal(manifest.display, 'standalone');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     const results = path.join(process.env.RUNNER_TEMP, 'ai-panel-evidence');
     fs.mkdirSync(results, { recursive: true });
     await page.screenshot({ path: path.join(results, mobile ? 'mobile.png' : 'desktop.png') });
+    assert.deepEqual(chatRequests, []);
     assert.deepEqual(errors, []);
     console.log('PASS E2.5 installed Chromium', mobile ? '360x800' : '1366x900',
-      'real login, same-profile successor resets draft, exact response cancel and stale refusal, session stop/revoke, PWA worker and reflow');
+      'real login, same-profile replacement, scoped session stop/revoke, no direct chat, PWA worker and reflow');
   } finally {
     await context.close();
   }
