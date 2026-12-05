@@ -190,6 +190,7 @@ class QwenCases:
         issue, run, before = self.start(case, 'qwen-late-write')
         deadline = time.monotonic() + 10
         marker = STATE / ('session-' + sid) / 'paperclip-pc01.json'
+        successor = None
 
         def exact_run():
             receipt = run_command('sudo', 'cat', str(marker), check=False)
@@ -202,6 +203,7 @@ class QwenCases:
             live = unit_processes(run_command, 'devstack-paperclip@*.service', self.support['executor_unit'](sid))
             exact = {unit: group for unit, group in live.items() if unit not in baseline}
             assert len([name for name in exact if name.startswith('devstack-paperclip@')]) == 1
+            assert self.support['executor_unit'](sid) in exact
             assert self.a.read_bytes() == before_bytes
             assert not self.fixture.late_finish.is_set()
             started = time.monotonic()
@@ -209,6 +211,9 @@ class QwenCases:
             if case == 'stop':
                 settled = self.session('stop-paperclip', sid, run)
                 assert (settled['session_id'], settled['run_id'], settled['settlement']) == (sid, run, 'confirmed')
+            elif case == 'stale':
+                successor = self.grant('developer')
+                assert successor != grant and successor[0] != sid
             else:
                 revoked = self.session('grant', 'none', self.local[PRIMARY], self.contract.grant_agent)
                 assert revoked['state'] == 'revoked'
@@ -229,7 +234,10 @@ class QwenCases:
                 settled['outcome']) == ('confirmed', sid, run, expected_state, outcome)
         comment = self.result(issue, run, status='failed', expected=Result(run, outcome, sid, generation),
                               optional_comment=(case == 'revoke'))
-        self.report(case, issue, run, session=sid, comment=comment, drained_units=sorted(exact), elapsed_ms=elapsed_ms)
+        self.report(case, issue, run, session=sid, comment=comment,
+                    drained_units=sorted(exact), elapsed_ms=elapsed_ms,
+                    replacement_session=successor[0] if successor else None)
+        return successor
 
     def run(self):
         initial = b'Authorized Qwen fixture.\n'
@@ -249,6 +257,9 @@ class QwenCases:
             self.a.write_bytes(initial)
             self.interrupt('stop', rw, initial)
             self.tool('rw-after-exact-stop', 'qwen-write', rw, 'project_write', initial, QWEN_EDIT.encode())
+            self.a.write_bytes(initial)
+            rw = self.interrupt('stale', rw, initial)
+            self.tool('rw-replacement', 'qwen-write', rw, 'project_write', initial, QWEN_EDIT.encode())
             self.a.write_bytes(initial)
             self.interrupt('revoke', rw, initial)
             self.denied('fresh-run-after-revoke')
