@@ -546,15 +546,14 @@ def reserve_probe(conn, api, binding, listener):
         if project is None:
             return {'outcome': 'denied'}, None
         journal = sessions.Journal()
-        permit = sessions.read_permit(sessions.permit_path(project, AGENT))
-        if permit is None:
+        session = sessions.authorized_agent_session(journal, project_id=project, agent_id=AGENT)
+        if session is None:
             return {'outcome': 'denied'}, None
-        grant = permit['request']
-        session = sessions.lookup(journal, grant['session_id'])
+        grant = session.request()
+        checkout = session.entry['binding']
         mode = 'late-write' if issue_id in api.policy['late_write_issue_ids'] else 'probe'
-        if (session.request() != grant or session.entry['state'] != 'authorized'
-                or Path(permit['binding']['path']).name not in CHECKOUTS
-                or grant['profile'] == 'developer' and permit['binding'].get('services') != []
+        if (Path(checkout['path']).name not in CHECKOUTS
+                or grant['profile'] == 'developer' and checkout.get('services') != []
                 or mode == 'late-write' and grant['profile'] != 'developer'):
             return {'outcome': 'denied'}, None
         marker = {'run_id': api.run, 'mode': mode,

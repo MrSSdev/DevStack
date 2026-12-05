@@ -269,8 +269,9 @@ class PaperclipDispatch(unittest.TestCase):
         clock = Mock(return_value=100.0)
         api = SimpleNamespace(policy=POLICY, run=RUN)
         grant = {'project_id': LOCAL, 'session_id': SID, 'generation': GENERATION, 'profile': 'read-only'}
-        permit = {'request': grant, 'binding': {'path': '/tmp/executor-accept-paperclip-a'}}
-        session = SimpleNamespace(request=lambda: grant, entry={'state': 'authorized'})
+        permit = {'request': grant, 'binding': {'path': '/tmp/executor-accept-paperclip-a'},
+                  'identity': [802, 803], 'nonce': 'a' * 32}
+        session = SimpleNamespace(request=lambda: grant, entry={**permit, 'state': 'authorized'})
         list_directory = Path.iterdir
 
         def scan(directory):
@@ -311,9 +312,10 @@ class PaperclipDispatch(unittest.TestCase):
         conn, wrapper = socket.socketpair()
         api = SimpleNamespace(policy=POLICY, run=RUN)
         grant = {'project_id': LOCAL, 'session_id': SID, 'generation': GENERATION, 'profile': 'developer'}
-        permit = {'request': grant, 'binding': {'path': '/home/test/projects/executor-accept-paperclip-a', 'services': []}}
+        permit = {'request': grant, 'binding': {'path': '/home/test/projects/executor-accept-paperclip-a', 'services': []},
+                  'identity': [802, 803], 'nonce': 'a' * 32}
         with conn, wrapper, tempfile.NamedTemporaryFile() as output:
-            session = Mock(output=Path(output.name), entry={'state': 'authorized'})
+            session = Mock(output=Path(output.name), entry={**permit, 'state': 'authorized'})
             session.request.return_value = grant
             session.observe.return_value = ('active', '1' * 32)
             dispatch = Mock(return_value={'state': 'starting'})

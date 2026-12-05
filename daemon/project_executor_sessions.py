@@ -863,11 +863,14 @@ def publish_permit(entry):
     replace_private(path, encoded(entry))
 
 
-def permitted(session):
-    req = session.request()
-    permit = read_permit(permit_path(req['project_id'], req['agent_id']))
+def permit_matches(session, permit):
     return permit is not None and all(permit[k] == session.entry[k]
                                       for k in ('request', 'nonce', 'identity', 'binding'))
+
+
+def permitted(session):
+    req = session.request()
+    return permit_matches(session, read_permit(permit_path(req['project_id'], req['agent_id'])))
 
 
 def withdraw(path, entry, *, revoked=False):
@@ -1418,6 +1421,17 @@ def lookup(journal, value):
     if entry is None:
         raise SessionError('Unknown executor session')
     return DurableSession(journal.base, sid, entry)
+
+
+def authorized_agent_session(journal: Journal, *, project_id: str, agent_id: str) -> DurableSession | None:
+    """Find a protected grant for a trusted mapping under the registry lock."""
+    permit = read_permit(permit_path(project_id, agent_id))
+    if permit is None:
+        return None
+    session = lookup(journal, permit['request']['session_id'])
+    if session.entry['state'] != 'authorized' or not permit_matches(session, permit):
+        return None
+    return session
 
 
 def revoke_agent(journal, project_id, agent_id):

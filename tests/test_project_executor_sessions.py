@@ -85,6 +85,33 @@ class JournalTests(unittest.TestCase):
         with self.assertRaises(sessions.SessionError):
             sessions.Journal(self.base)
 
+    def test_agent_session_uses_exact_protected_grant_and_refuses_after_withdrawal(self):
+        agent = 'paperclip-codex-fixture'
+        entry = authorized(agent=agent)
+        self.journal.save(SID, entry)
+        resolve = sessions.authorized_agent_session
+        self.assertIsNone(resolve(self.journal, project_id=PROJECT, agent_id=agent))
+
+        sessions.publish_permit(entry)
+        current = resolve(self.journal, project_id=PROJECT, agent_id=agent)
+        self.assertEqual(current.request(), entry['request'])
+        self.assertEqual(current.entry['binding'], entry['binding'])
+        self.assertIsNone(resolve(self.journal, project_id=NONCE, agent_id=agent))
+        self.assertIsNone(resolve(self.journal, project_id=PROJECT, agent_id='paperclip-pc01'))
+        self.assertIsNone(resolve(self.journal, project_id=PROJECT, agent_id='paperclip-qwen-fixture'))
+
+        path = sessions.permit_path(PROJECT, agent)
+        stale = authorized(agent=agent, generation=NONCE)
+        sessions.replace_private(path, sessions.encoded(stale))
+        self.assertIsNone(resolve(self.journal, project_id=PROJECT, agent_id=agent))
+
+        sessions.replace_private(path, sessions.encoded(entry))
+        sessions.withdraw(path, entry)
+        self.assertIsNone(resolve(self.journal, project_id=PROJECT, agent_id=agent))
+        with patch.object(sessions, 'enqueue') as launch, self.assertRaisesRegex(sessions.SessionError, 'no longer available'):
+            sessions.dispatch(self.journal, SID, PROJECT, GENERATION, agent, 'read-only')
+        launch.assert_not_called()
+
     def test_missing_journal_fences_scoped_then_global_boot_receipts(self):
         original = sessions.Journal
         entries = [authorized(), authorized(NONCE, agent='second'), authorized(PROJECT, project=NONCE)]

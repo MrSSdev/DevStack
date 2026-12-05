@@ -1,0 +1,95 @@
+# Paperclip controller binding for the disposable pilot
+
+DevStack's internal `authorized_agent_session(journal, *, project_id: str,
+agent_id: str) -> DurableSession | None` returns an authorized grant whose
+protected permit agrees with the controller journal. Use `session.request()`
+for `session_id`, `generation` and `profile`. The caller supplies the local
+registration and logical agent from its own approved mapping. It holds the
+registry lock across lookup and `dispatch`, with the existing maintenance
+lock ordering. At dispatch, supply the exact session, project, generation,
+logical agent and profile. Dispatch verifies the protected permit and
+registration again and applies the existing worker admission checks. If
+authorization changed during earlier work, discard the staged operation.
+
+## Native Codex adapter contract
+
+The model sends one of these typed calls. The initial pilot uses one
+disposable fixture, one editable marker and one fixed test.
+
+```ts
+type FixtureTool =
+  | { name: 'project_read'; args: { path: 'fixture.txt' } }
+  | { name: 'project_write'; args: { path: 'fixture.txt'; content: 'after' } }
+  | { name: 'project_test'; args: { filter: 'Smoke' } };
+
+type NativeCodexCallContext = {
+  companyId: string;
+  agentId: string;
+  runId: string;
+  issueId: string;
+  projectId: string;
+  callId: string;
+};
+```
+
+The trusted Paperclip server supplies `NativeCodexCallContext` separately
+from tool arguments, after proving the run is active, native, uses Codex and
+owns the issue. `callId` comes from the accepted Runner call and stays stable
+for delivery of that call. DevStack uses a distinct operator-approved Codex
+identity and connection, and keys invocations by run and call. It resolves
+the current local grant from the mapping. The adapter must allow rechecking
+live ownership before worker release and result delivery. Losing the call
+must fence its exact worker. A result requires confirmed DevStack drain.
+The sandbox receives only the validated operation, with its existing clean
+environment and isolated network, checkout and session credentials.
+
+## What the Paperclip pin exposes
+
+At `1ffe1fecb0d2dab06987d89069fe502842f75d9b`, Paperclip's native tool
+authority joins the running native run to the issue's current owner. It
+passes the tool to the assigned gateway, which reauthorizes with the named
+gateway's heartbeat-run bearer and resolves the stored project and issue.
+[Native call and ownership check](https://github.com/paperclipai/paperclip/blob/1ffe1fecb0d2dab06987d89069fe502842f75d9b/server/src/services/native-runtime/paperclip-runner-tool-authority.ts#L783-L789),
+[run token creation](https://github.com/paperclipai/paperclip/blob/1ffe1fecb0d2dab06987d89069fe502842f75d9b/server/src/services/heartbeat/run-preparation.ts#L1200-L1230),
+[assigned gateway call](https://github.com/paperclipai/paperclip/blob/1ffe1fecb0d2dab06987d89069fe502842f75d9b/server/src/services/native-runtime/assigned-mcp-tools.ts#L447-L456).
+
+The plugin connector receives company, agent, run and project from this
+gateway. Its context omits issue, native provider, Runner call ID and
+call cancellation. The remote MCP transport can add authenticated issue
+metadata with a per-connection managed credential, but does not include the
+native provider or Runner call ID. Its generated correlation ID identifies
+that outbound request. The connector callback and HTTP metadata therefore
+cannot prove all parts of the native contract. The narrow handoff belongs
+inside the server's authenticated assigned-tool path, before those fields
+are lost. The controller branch has no native endpoint until that handoff
+can be exercised with the pinned server.
+[Plugin callback context](https://github.com/paperclipai/paperclip/blob/1ffe1fecb0d2dab06987d89069fe502842f75d9b/server/src/services/tool-gateway.ts#L5093-L5156),
+[remote metadata](https://github.com/paperclipai/paperclip/blob/1ffe1fecb0d2dab06987d89069fe502842f75d9b/server/src/services/tool-gateway.ts#L4118-L4139).
+
+## Separate Qwen Process contract
+
+The Qwen wrapper supplies a Process token for its own configured agent. Its
+broker proves the active legacy Process run through the pinned instance and
+uses a separate operator-approved mapping. Keep the exact verified run and
+local grant tuple with the staged proposal. Under the registry lock,
+recheck that tuple and dispatch only the broker's fixed allowlisted workload
+through the controller. Use the existing exact cleanup receipt. The native
+Codex context never stands in for a Process token. Neither adapter supplies
+an executable, absolute checkout path, service grants or provider credentials
+to project tools.
+
+## Acceptance evidence
+
+- Native Codex on disposable installed Ubuntu must read `fixture.txt`, save
+  `after`, and pass the fixed test on a Developer grant. Check the actual
+  receipt and filesystem. Negative cases cover absent, wrong and stale
+  authority, duplicate call IDs, RO edit, out-of-project arguments, revoke
+  before delivery, cancellation of a running test, and confirmed worker and
+  cgroup drain. Check provider-home and environment canaries from the tool.
+- Qwen's separate installed test uses the pinned Process adapter and a
+  deterministic loopback provider. Check that a grant change between
+  proposal and dispatch prevents execution, that a native identity is
+  refused, and that the exact Process run settles after verified cleanup.
+- The current [#107 CI run](https://github.com/MrSSdev/DevStack/actions/runs/47560720988)
+  reached the stock PC-01 boundary and observed refusals. It ran no
+  installed project worker.
