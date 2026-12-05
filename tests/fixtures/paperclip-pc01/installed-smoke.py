@@ -1123,6 +1123,10 @@ with registry_lock():
                 'project_id': self.local[A], 'profile': 'read-only', 'previous_revision': prior['revision'],
             })
             assert stale['result'] == {'state': 'stale', 'project_id': self.local[A]}
+            self.browser.mapping_unknown()
+            # Policy verification loss is distinct from drain confirmation.
+            # Settle the exact old invocation while the replacement is active.
+            self.panel.settled_stop(target, 'revoked')
             verify_drain(sid, cgroup)
             self.release()
             assert self.paperclip.settled(issue, run)['status'] == 'failed'

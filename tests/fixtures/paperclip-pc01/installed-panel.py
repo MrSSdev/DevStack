@@ -168,11 +168,20 @@ class InstalledPanel:
                      'cap': result['cap'], 'drain': result['drain'], 'csrf_verified': True, 'origin_verified': True})
         return result
 
+    def mapping_unknown(self):
+        saved = self.access.get_by_role('status').filter(has_text='Zapisany limit')
+        expect(saved).to_contain_text(PROFILE_LABELS['none'])
+        expect(self.integration.get_by_text('Stan nieznany', exact=True)).to_be_visible()
+        expect(self.integration.get_by_text('Zweryfikowana', exact=True)).to_have_count(0)
+        expect(self.access.get_by_role('status').filter(has_text='Potwierdzony profil')).to_have_count(0)
+        self.record({'case': 'replacement-policy', 'verification': 'unknown'})
+
     def finish(self, destination):
         assert not self.errors, self.errors
         assert sum(event['case'] == 'stale-dialog' for event in self.events) == 1
         assert [event['width'] for event in self.events if event['case'] == 'keyboard-stop'] == [320, 360]
         assert [(event['target']['profile'], event['width']) for event in self.events
                 if event['case'] == 'keyboard-cap'] == [('read-only', 320), ('developer', 360), ('read-only', 320), ('none', 360)]
+        assert self.events[-1] == {'case': 'replacement-policy', 'verification': 'unknown'}
         Path(destination).write_text(json.dumps(self.events, indent=2) + '\n')
         print('PASS installed Chromium project limits, exact Stop at 320 and 360, and stale successor', flush=True)
