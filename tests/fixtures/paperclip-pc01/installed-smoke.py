@@ -1,0 +1,491 @@
+"""Installed, model-free Paperclip PC-01 acceptance on disposable Ubuntu CI."""
+from http.cookiejar import CookieJar
+import json
+import os
+from pathlib import Path
+import runpy
+import secrets
+import socket
+import subprocess
+import sys
+import time
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPCookieProcessor, ProxyHandler, Request, build_opener
+
+HERE = Path(__file__).resolve().parent
+SUPPORT = runpy.run_path(str(HERE.parents[1] / 'project-activation-smoke.py'))
+PROJECTS = SUPPORT['PROJECTS']
+A, B = 'executor-accept-paperclip-a', 'executor-accept-paperclip-b'
+AGENT = 'paperclip-pc01'
+ACCOUNT = 'devstack-paperclip'
+STATE = '/var/lib/devstack-paperclip'
+CONTROLLER_STATE = '/var/lib/devstack/executor-sessions'
+LEDGER = Path('/var/lib/devstack/paperclip-pc01-runs')
+UNIT = 'devstack-pc01-paperclip-ci.service'
+SOCKET = 'devstack-paperclip.socket'
+POLICY = Path('/etc/devstack/paperclip-pc01.json')
+PROXY = Path('/etc/nginx/conf.d/devstack-paperclip-pc01-ci.conf')
+PIN = '1ffe1fecb0d2dab06987d89069fe502842f75d9b'
+READY = b'devstack-pc01:ready\n'
+RELEASE = b'devstack-pc01:release\n'
+LATE = b'devstack-pc01:late-write\n'
+CONTROL_FILES = ['pc01-late-ready.txt', 'pc01-late-release.txt', 'pc01-late-write.txt']
+
+BOOT = """
+import { randomBytes } from "node:crypto";
+process.env.PAPERCLIP_AGENT_JWT_SECRET = randomBytes(32).toString("hex");
+const { startServer } = await import("@paperclipai/server");
+const instance = await startServer();
+const address = instance.server.address();
+if (address.address !== "127.0.0.1" || address.port !== Number(process.env.PORT)) {
+  await instance.shutdown();
+  throw new Error("Unexpected Paperclip listener");
+}
+"""
+
+
+def cmd(*args, **kwargs):
+    return SUPPORT['run'](*map(str, args), **kwargs)
+
+
+def admin(*args, **kwargs):
+    return cmd('sudo', *args, **kwargs)
+
+
+def claim_port():
+    with socket.socket() as peer:
+        peer.bind(('127.0.0.1', 0))
+        return peer.getsockname()[1]
+
+
+def until(call, label, timeout=30):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        result = call()
+        if result:
+            return result
+        time.sleep(0.15)
+    raise AssertionError('Timed out waiting for ' + label)
+
+
+def write_config(path, contents, mode='0600'):
+    admin('/usr/bin/install', '-o', 'root', '-g', 'root', '-m', mode, '/dev/stdin', path, input=contents)
+
+
+def provision_project(slug, marker_dir):
+    SUPPORT['create'](slug, laravel=True, starter_kit='none', local_mail=False)
+    project = SUPPORT['wait_installer'](slug)
+    path = PROJECTS / slug
+    (path / 'pc01-marker.txt').write_bytes((HERE / marker_dir / 'pc01-marker.txt').read_bytes())
+    path.chmod(0o700)
+    return project
+
+
+def launch_paperclip(work, node, port):
+    origin = 'http://127.0.0.1:' + str(port)
+    admin('systemd-run', '--quiet', '--collect', '--unit=' + UNIT, '--working-directory=' + str(work / 'paperclip'),
+          '--property=User=' + ACCOUNT, '--property=Group=' + ACCOUNT,
+          '--property=NoNewPrivileges=yes', '--property=CapabilityBoundingSet=',
+          '--property=ProtectHome=yes', '--property=IPAddressDeny=any', '--property=IPAddressAllow=localhost',
+          '--property=KillMode=control-group', '--property=RuntimeMaxSec=1200s',
+          '--property=StandardOutput=null', '--property=StandardError=null',
+          '--', '/usr/bin/env', '-i', 'PATH=' + str(Path(node).parent) + ':/usr/bin:/bin',
+          'HOME=' + STATE, 'NODE_ENV=production', 'PORT=' + str(port), 'PAPERCLIP_HOME=' + STATE,
+          'PAPERCLIP_DEPLOYMENT_MODE=authenticated', 'PAPERCLIP_DEPLOYMENT_EXPOSURE=private',
+          'PAPERCLIP_BIND=loopback', 'PAPERCLIP_AUTH_PUBLIC_BASE_URL=' + origin,
+          'PAPERCLIP_AGENT_JWT_DISABLE_LEGACY_FALLBACK=true', 'PAPERCLIP_MIGRATION_AUTO_APPLY=true',
+          'PAPERCLIP_TELEMETRY_DISABLED=1', 'PAPERCLIP_DB_BACKUP_ENABLED=false', 'SERVE_UI=false',
+          node, '--input-type=module', '--eval', BOOT)
+    return origin
+
+
+class Paperclip:
+    def __init__(self, origin, authenticated=True):
+        self.origin = origin
+        handlers = [ProxyHandler({})]
+        if authenticated:
+            handlers.append(HTTPCookieProcessor(CookieJar()))
+        self.reader = build_opener(*handlers)
+
+    def request(self, path, body=None, *, method=None, status=200):
+        data = None if body is None else json.dumps(body).encode()
+        request = Request(self.origin + '/api/' + path, data,
+                          {'Content-Type': 'application/json', 'Origin': self.origin}, method=method)
+        try:
+            with self.reader.open(request, timeout=8) as response:
+                assert response.status == status, (method, path, response.status, status)
+                return json.load(response)
+        except HTTPError as error:
+            if error.code == status:
+                return None
+            raise AssertionError(f'Paperclip {method or "GET"} {path} returned HTTP {error.code}; expected {status}') from None
+
+    def wait_ready(self):
+        def ready():
+            try:
+                reply = self.request('health')
+            except (URLError, AssertionError, TimeoutError):
+                return None
+            if reply['status'] == 'ok':
+                return reply
+        reply = until(ready, 'the authentic loopback Paperclip instance', 120)
+        assert (reply['commit'], reply['deploymentMode'], reply['deploymentExposure']) == (PIN, 'authenticated', 'private')
+
+    def login(self):
+        account = self.request('auth/sign-up/email', {
+            'name': 'Installed PC-01 receipt reader',
+            'email': 'pc01-' + secrets.token_hex(8) + '@example.invalid',
+            'password': secrets.token_urlsafe(32),
+        })
+        claimed = self.request('bootstrap/claim', {}, method='POST')
+        assert claimed['claimed'] and claimed['userId'] == account['user']['id']
+        health = self.request('health')
+        assert health['authReady'] and health['serverVersion'] == '2026.1202.0' and health['commit'] == PIN
+
+    def company(self):
+        return self.request('companies', {'name': 'Installed synthetic PC-01'}, status=201)['id']
+
+    def project(self, company, label):
+        return self.request(f'companies/{company}/projects', {'name': label}, status=201)['id']
+
+    def agent(self, company):
+        return self.request(f'companies/{company}/agents', {
+            'name': 'Synthetic DevStack bridge', 'role': 'ceo', 'adapterType': 'process', 'runner': 'legacy',
+            'adapterConfig': {'command': '/usr/bin/python3', 'args': ['-I', '-S', '/opt/devstack/daemon/paperclip_pc01.py'],
+                              'cwd': STATE, 'timeoutSec': 65, 'graceSec': 3},
+            'runtimeConfig': {'heartbeat': {'enabled': False}},
+        }, status=201)['id']
+
+    def issue(self, company, project, agent, name):
+        return self.request(f'companies/{company}/issues', {
+            'projectId': project, 'assigneeAgentId': agent, 'title': name, 'status': 'backlog',
+        }, status=201)['id']
+
+    def wake(self, agent, issue):
+        return self.request(f'agents/{agent}/wakeup', {
+            'payload': {'issueId': issue}, 'idempotencyKey': secrets.token_hex(16),
+        }, status=202)['id']
+
+    def settled(self, issue, run):
+        def terminal():
+            row = self.request('heartbeat-runs/' + run)
+            if row['status'] in ('succeeded', 'failed', 'cancelled', 'timed_out'):
+                return row
+        row = until(terminal, 'terminal Paperclip run', 80)
+        assert (row['id'], row['issueId'], row['scopeKind'], row['runtimeMode']) == (run, issue, 'issue', 'legacy')
+        return row
+
+    def receipts(self, issue, run, agent):
+        comments = self.request(f'issues/{issue}/comments')
+        rows = [row for row in comments if row.get('createdByRunId') == run]
+        assert all(row['authorAgentId'] == agent for row in rows)
+        return rows
+
+    def cancel(self, run):
+        self.request('heartbeat-runs/' + run + '/cancel', {}, method='POST')
+
+
+def proxy(work, api_port, tls_port):
+    cert, key = work / 'tls' / 'proxy.pem', work / 'tls' / 'proxy-key.pem'
+    admin('openssl', 'req', '-new', '-x509', '-newkey', 'rsa:2048', '-noenc', '-days', '1',
+          '-subj', '/CN=DevStack-PC01-CI', '-out', cert, '-keyout', key)
+    admin('chmod', '0600', key)
+    write_config(PROXY, f"""
+server {{
+    listen 127.0.0.1:{tls_port} ssl;
+    ssl_certificate {cert};
+    ssl_certificate_key {key};
+    access_log off;
+    location /api/ {{
+        proxy_pass http://127.0.0.1:{api_port};
+        proxy_set_header Host 127.0.0.1:{api_port};
+        proxy_set_header Authorization $http_authorization;
+        proxy_set_header X-Paperclip-Run-Id $http_x_paperclip_run_id;
+    }}
+}}
+""", '0644')
+    admin('nginx', '-t')
+    admin('systemctl', 'reload', 'nginx')
+    return cmd('openssl', 'x509', '-in', cert, '-noout', '-fingerprint', '-sha256').stdout.strip().split('=', 1)[1].replace(':', '').lower()
+
+
+def install_policy(port, pin, company, agent, projects, late_issues):
+    write_config(POLICY, json.dumps({
+        'api_port': port, 'api_cert_sha256': pin, 'company_id': company, 'agent_id': agent,
+        'projects': projects, 'late_write_issue_ids': late_issues,
+    }))
+
+
+def verify_service_boundary():
+    ids = admin('-u', ACCOUNT, '/usr/bin/id', '-nG').stdout.split()
+    assert ids == [ACCOUNT], ids
+    probe = """
+from pathlib import Path
+import errno, socket, sys
+for raw in sys.argv[1:]:
+    root = Path(raw)
+    for path, mode in ((root / 'pc01-marker.txt', 'rb'), (root / 'pc01-direct.txt', 'xb')):
+        try:
+            with path.open(mode):
+                raise AssertionError('unexpected direct project access')
+        except OSError as error:
+            assert error.errno in (errno.EACCES, errno.EPERM)
+with socket.socket(socket.AF_UNIX) as client:
+    assert client.connect_ex('/run/devstack/control.sock') in (errno.EACCES, errno.EPERM)
+"""
+    admin('-u', ACCOUNT, '/usr/bin/python3', '-I', '-S', '-c', probe, PROJECTS / A, PROJECTS / B)
+
+
+def inventory():
+    if admin('test', '-d', CONTROLLER_STATE, check=False).returncode:
+        return []
+    return admin('find', CONTROLLER_STATE, '-maxdepth', '1', '-type', 'd', '-name', 'session-*').stdout.splitlines()
+
+
+def verify_namespace(sid):
+    unit = SUPPORT['executor_unit'](sid)
+    cgroup = cmd('systemctl', 'show', '--property=ControlGroup', '--value', unit).stdout.strip()
+    assert cgroup == '/system.slice/' + unit, cgroup
+    check = """
+from pathlib import Path
+import os, sys
+group = Path('/sys/fs/cgroup' + sys.argv[1])
+for entry in group.rglob('cgroup.procs'):
+    for pid in entry.read_text().split():
+        root = Path('/proc') / pid / 'root'
+        marker = root / 'workspace/pc01-marker.txt'
+        try:
+            if marker.read_bytes() != b'devstack-pc01:project-a\\n':
+                continue
+            assert not os.path.lexists(root / sys.argv[2].lstrip('/'))
+            assert not os.path.lexists(root / 'run/devstack/control.sock')
+            assert not os.path.lexists(root / 'run/devstack-paperclip.sock')
+            flags = os.statvfs(marker.parent).f_flag
+            mask = os.ST_NOSUID | os.ST_NODEV | os.ST_NOEXEC
+            assert flags & mask == mask and not flags & os.ST_RDONLY
+            print(pid)
+            raise SystemExit(0)
+        except FileNotFoundError:
+            continue
+raise SystemExit(1)
+"""
+    observed = admin('/usr/bin/python3', '-I', '-S', '-c', check, cgroup, PROJECTS / B)
+    assert observed.stdout.strip().isdigit()
+    return cgroup
+
+
+def verify_drain(sid, cgroup=None):
+    SUPPORT['session_cleanup'](sid)
+    if cgroup:
+        directory = Path('/sys/fs/cgroup' + cgroup)
+        until(lambda: not directory.exists(), 'the exact worker cgroup to disappear', 8)
+
+
+class Cases:
+    def __init__(self, paperclip, company, agent, projects, local, late):
+        self.paperclip, self.company, self.agent = paperclip, company, agent
+        self.projects, self.local, self.late = projects, local, late
+        self.session = None
+        self.root = PROJECTS / A
+        self.receipts = Path(os.environ['PC01_EVIDENCE_DIR']) / 'cases.jsonl'
+
+    def record(self, case, **facts):
+        proof = {'case': case, 'outcome': 'passed', **facts}
+        row = json.dumps(proof, sort_keys=True)
+        print(row, flush=True)
+        with self.receipts.open('a') as stream:
+            stream.write(row + '\n')
+
+    def issue(self, name, project=A):
+        return self.paperclip.issue(self.company, self.projects[project], self.agent, name)
+
+    def grant(self, profile):
+        suffix = ('--services', '') if profile == 'developer' else ()
+        grant = SUPPORT['session_command']('grant', profile, self.local[A], secrets.token_hex(16), AGENT, *suffix)
+        assert grant['state'] == 'authorized', grant
+        self.session = grant['session_id']
+        return grant
+
+    def status(self):
+        return SUPPORT['session_command']('status', self.session, success=None)
+
+    def wake(self, issue):
+        return self.paperclip.wake(self.agent, issue)
+
+    def result(self, issue, run, outcome, *, operation=None, session=None):
+        settled = self.paperclip.settled(issue, run)
+        assert settled['status'] == ('succeeded' if outcome == 'passed' else 'failed'), (
+            outcome, settled['status'], settled.get('errorCode'))
+        receipts = self.paperclip.receipts(issue, run, self.agent)
+        assert len(receipts) == 1, (outcome, len(receipts))
+        body = receipts[0]['body']
+        assert body.startswith(f'DevStack synthetic PC-01 | {outcome} | run {run}'), body
+        if operation is not None:
+            assert body.endswith(' | A marker verified | ' + operation), body
+        if session is not None:
+            assert (' | session ' + session + ' | ') in body, body
+        return receipts[0]['id']
+
+    def denied(self, name, project=A, issue=None):
+        issue = issue or self.issue(name, project)
+        before = sorted(inventory())
+        run = self.wake(issue)
+        comment = self.result(issue, run, 'denied')
+        assert sorted(inventory()) == before, 'denial created a session'
+        self.record(name, issue=issue, run=run, comment=comment)
+
+    def allowed(self, name, operation):
+        issue = self.issue(name)
+        run = self.wake(issue)
+        comment = self.result(issue, run, 'passed', operation=operation, session=self.session)
+        assert self.status()['state'] == 'authorized'
+        assert not (self.root / 'pc01-write-probe.txt').exists()
+        verify_drain(self.session)
+        self.record(name, issue=issue, run=run, session=self.session, comment=comment, operation=operation)
+
+    def arm(self, name):
+        issue = self.late[name]
+        for file in CONTROL_FILES:
+            (self.root / file).unlink(missing_ok=True)
+        run = self.wake(issue)
+
+        def ready():
+            try:
+                return (self.root / CONTROL_FILES[0]).read_bytes() == READY
+            except FileNotFoundError:
+                return False
+        until(ready, 'the synthetic late-write fixture to arm', 16)
+        assert not (self.root / CONTROL_FILES[2]).exists()
+        assert self.status()['state'] == 'running', self.status()
+        return issue, run, verify_namespace(self.session)
+
+    def release(self):
+        temporary = self.root / 'pc01-late-release.next'
+        temporary.write_bytes(RELEASE)
+        temporary.replace(self.root / CONTROL_FILES[1])
+
+    def control(self):
+        issue, run, cgroup = self.arm('positive-late-write')
+        verify_service_boundary()
+        self.release()
+        comment = self.result(issue, run, 'passed', operation='late write verified', session=self.session)
+        assert (self.root / CONTROL_FILES[2]).read_bytes() == LATE
+        assert self.status()['state'] == 'authorized'
+        verify_drain(self.session, cgroup)
+        self.record('positive-late-write', issue=issue, run=run, session=self.session, comment=comment,
+                    sibling_hidden=True, service_denied=True)
+
+    def stop(self):
+        issue, run, cgroup = self.arm('stop')
+        stopped = SUPPORT['session_command']('stop-paperclip', self.session, run)
+        assert stopped['state'] == 'authorized', stopped
+        self.release()
+        comment = self.result(issue, run, 'stopped', session=self.session)
+        assert not (self.root / CONTROL_FILES[2]).exists()
+        verify_drain(self.session, cgroup)
+        self.record('stop-preserves-grant', issue=issue, run=run, session=self.session, comment=comment)
+        self.allowed('fresh-run-after-stop', 'create, edit and delete verified')
+
+    def cancel(self):
+        issue, run, cgroup = self.arm('cancel')
+        self.paperclip.cancel(run)
+        assert self.paperclip.settled(issue, run)['status'] == 'cancelled'
+        until(lambda: self.status()['state'] == 'authorized', 'grant after Paperclip cancellation', 12)
+        self.release()
+        assert not (self.root / CONTROL_FILES[2]).exists()
+        verify_drain(self.session, cgroup)
+        assert not self.paperclip.receipts(issue, run, self.agent)
+        self.record('paperclip-cancel-drains-worker', issue=issue, run=run, session=self.session)
+
+    def withdraw(self, profile):
+        name = 'revoke' if profile == 'none' else 'downgrade'
+        issue, run, cgroup = self.arm(name)
+        old = self.session
+        if profile == 'none':
+            revoked = SUPPORT['session_command']('grant', 'none', self.local[A], AGENT)
+            assert revoked['state'] == 'revoked', revoked
+        else:
+            self.grant(profile)
+        self.release()
+        settled = self.paperclip.settled(issue, run)
+        assert settled['status'] == 'failed'
+        assert all(' | passed | ' not in row['body'] for row in self.paperclip.receipts(issue, run, self.agent))
+        assert not (self.root / CONTROL_FILES[2]).exists()
+        verify_drain(old, cgroup)
+        assert SUPPORT['session_command']('status', old)['state'] == 'finished'
+        admin('/usr/bin/test', '-f', LEDGER / run)
+        stale = SUPPORT['session_command']('stop-paperclip', old, run, success=False)
+        assert 'no longer active' in stale or 'cannot be settled' in stale, stale
+        self.record(name, issue=issue, run=run, session=old, new_profile=profile)
+        self.denied('retry-after-' + name, issue=issue)
+
+    def run(self):
+        initial_b = (PROJECTS / B / 'pc01-marker.txt').read_bytes()
+        self.denied('no-grant')
+        self.denied('unmapped-project', project='unmapped')
+        self.grant('read-only')
+        self.allowed('read-only', 'write denied (EROFS)')
+        self.grant('developer')
+        self.allowed('read-write', 'create, edit and delete verified')
+        self.denied('sibling-no-grant', project=B)
+        self.control()
+        self.stop()
+        self.cancel()
+        self.withdraw('none')
+        self.grant('developer')
+        self.withdraw('read-only')
+        self.allowed('read-only-after-downgrade', 'write denied (EROFS)')
+        assert (PROJECTS / B / 'pc01-marker.txt').read_bytes() == initial_b
+        assert not any((PROJECTS / B / name).exists() for name in [*CONTROL_FILES, 'pc01-write-probe.txt', 'pc01-direct.txt'])
+        self.record('sibling-unchanged')
+
+
+def main(work, node):
+    local = {}
+    created = []
+    managed_proxy = False
+    try:
+        for slug, marker in [(A, 'project-a'), (B, 'project-b')]:
+            assert slug not in SUPPORT['registry']()
+            created.append(slug)
+            local[slug] = provision_project(slug, marker)
+        verify_service_boundary()
+        api_port = claim_port()
+        origin = launch_paperclip(work, node, api_port)
+        paperclip = Paperclip(origin)
+        paperclip.wait_ready()
+        paperclip.login()
+        company = paperclip.company()
+        projects = {slug: paperclip.project(company, slug) for slug in [A, B, 'unmapped']}
+        agent = paperclip.agent(company)
+        late = {name: paperclip.issue(company, projects[A], agent, name)
+                for name in ('positive-late-write', 'stop', 'cancel', 'revoke', 'downgrade')}
+        Paperclip(origin, authenticated=False).request('issues/' + late['stop'] + '/comments', status=404)
+        tls_port = claim_port()
+        managed_proxy = True
+        cert_pin = proxy(work, api_port, tls_port)
+        install_policy(tls_port, cert_pin, company, agent, {projects[slug]: key for slug, key in local.items()}, list(late.values()))
+        admin('systemctl', 'start', SOCKET)
+        Cases(paperclip, company, agent, projects, local, late).run()
+    finally:
+        for project in local.values():
+            SUPPORT['session_command']('grant', 'none', project, AGENT)
+        admin('systemctl', 'stop', SOCKET)
+        admin('systemctl', 'stop', 'devstack-paperclip@*.service')
+        assert not Path('/run/devstack-paperclip.sock').exists()
+        sudo_list = admin('systemctl', 'list-units', '--state=active,activating,deactivating',
+                          '--no-legend', 'devstack-executor-session-*').stdout
+        assert not sudo_list.strip(), sudo_list
+        for slug in reversed(created):
+            if slug in SUPPORT['registry']():
+                SUPPORT['delete'](slug)
+            assert slug not in SUPPORT['registry']() and not (PROJECTS / slug).exists()
+        admin('rm', '-f', POLICY, '/etc/devstack/paperclip-pc01-probe.py')
+        if managed_proxy:
+            admin('rm', '-f', PROXY)
+            admin('systemctl', 'reload', 'nginx')
+    print('PASS installed PC-01 project, broker socket and session cleanup', flush=True)
+
+
+if __name__ == '__main__':
+    main(Path(sys.argv[1]), sys.argv[2])
