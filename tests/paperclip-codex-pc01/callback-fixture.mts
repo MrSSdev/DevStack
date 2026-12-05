@@ -12,6 +12,7 @@ const pluginKey = 'devstack.pc100-fixture';
 const read = { path: 'fixture.txt' };
 const write = { path: 'fixture.txt', content: 'after' };
 const heldTest = { filter: 'Smoke' };
+const installedHeldTest = { filter: 'HeldSmoke' };
 const brokerFile = fileURLToPath(new URL('fixture-broker.py', import.meta.url));
 type Call = { callId: string; operationId: string; input: unknown; sourceEventId: string;
   correlation: { runId: string; turnId: string; normalizedSessionId: string } };
@@ -44,7 +45,8 @@ export async function callbackFixture(load: (path: string) => Promise<any>, db: 
               properties: { path: { type: 'string', const: 'fixture.txt' }, content: { type: 'string', const: 'after' } } } },
           { name: 'project_test', description: 'Run the held fixture test.', risk: 'write',
             parametersSchema: { type: 'object', additionalProperties: false, required: ['filter'],
-              properties: { filter: { type: 'string', const: 'Smoke' } } } },
+              properties: { filter: installed ? { type: 'string', enum: ['Smoke', 'HeldSmoke'] }
+                : { type: 'string', const: 'Smoke' } } } },
         ] },
       }],
     }],
@@ -110,7 +112,7 @@ export async function callbackFixture(load: (path: string) => Promise<any>, db: 
     assert.ok(semantic && semantic.sourceEventId && semantic.correlation.runId === runId);
     const work = (installed ? ['read', 'write', 'test', 'hold'] : ['write', 'hold'])[calls++];
     assert.ok(work);
-    const operation = work === 'read' ? read : work === 'write' ? write : heldTest;
+    const operation = work === 'read' ? read : work === 'write' ? write : work === 'hold' && installed ? installedHeldTest : heldTest;
     const action = work === 'read' ? 'project_read' : work === 'write' ? 'project_write' : 'project_test';
     assert.ok(semantic.correlation.turnId && semantic.callId && semantic.operationId === names[action]);
     for (const [key, value] of Object.entries(binding)) assert.equal(received[key], value);

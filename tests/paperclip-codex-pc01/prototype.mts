@@ -65,7 +65,10 @@ async function main() {
   if (mode === '--authority' || callbackMode) authority = await serverAuthority(paperclip, root, runId, operations, callbackMode, installed);
   if (installed) sequence.splice(0, sequence.length,
     { ...operations[0], outcome: 'read-drained' }, { ...operations[1], outcome: 'written-drained' },
-    { ...operations[2], outcome: 'tested-drained' }, { ...operations[2], outcome: 'cancelled-drained' });
+    { ...operations[2], outcome: 'tested-drained' },
+    // The stock gateway replays an identical side-effecting tool request.
+    // The held test uses a different fixed argument to get its own call.
+    { ...operations[2], args: { filter: 'HeldSmoke' }, outcome: 'cancelled-drained' });
   else if (callbackMode) sequence.splice(0, sequence.length,
     { ...operations[1], outcome: 'written-drained' }, { ...operations[2], outcome: 'cancelled-drained' });
   else if (authority) sequence.push(
