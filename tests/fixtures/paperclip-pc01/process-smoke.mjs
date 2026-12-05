@@ -169,14 +169,54 @@ async function smoke() {
       name: "Fixed synthetic Process worker",
       role: "ceo",
       adapterType: "process",
+      runner: "legacy",
       adapterConfig: { command: process.execPath, args: [worker, issueId, projectId], cwd: checkout, timeoutSec: 25 },
       runtimeConfig: { heartbeat: { enabled: false } },
     });
     const agentId = requireUuid(agent.id);
     requireCheck(agent.adapterType === "process" && agent.companyId === company.id, "Paperclip did not create the requested Process agent");
+    writeFileSync(join(checkout, "pc01-fail-first"), "synthetic first failure\n", { flag: "wx" });
     await api("assign issue", issuePath, "PATCH", { assigneeAgentId: agentId });
     const wake = await api("wake exact assigned issue", "/api/agents/" + agentId + "/wakeup", "POST", { payload: { issueId } });
-    const runId = requireUuid(wake.id);
+    const firstRunId = requireUuid(wake.id);
+    await poll(async () => {
+      const current = await api("read original Process run", "/api/heartbeat-runs/" + firstRunId);
+      if (["queued", "running"].includes(current.status)) return null;
+      requireCheck(current.status === "failed" && current.errorCode === "adapter_failed" && current.issueId === issueId &&
+        current.agentId === agentId && current.runtimeMode === "legacy", "first Process run did not produce the planned failure");
+      return current;
+    }, 45_000);
+    const firstComments = await api("read original Process receipt", commentsPath);
+    const firstReceipt = firstComments.filter(({ body }) => body === "devstack-paperclip-process:" + firstRunId);
+    requireCheck(firstReceipt.length === 1 && firstReceipt[0].authorAgentId === agentId, "planned failure never reached the assigned Process worker");
+
+    stage = "resume the same failed backlog task through the board API";
+    const beforeResume = await api("read failed task", issuePath);
+    requireCheck(beforeResume.status === "backlog" && Number.isInteger(beforeResume.statusVersion),
+      "failed synthetic task is not in the expected backlog state");
+    console.log(JSON.stringify({ case: "process-task-resume-start", issueId, observedRunId: firstRunId, issueStatus: beforeResume.status }));
+    const runsBeforeResume = await api("list original task runs", issuePath + "/runs");
+    requireCheck(runsBeforeResume.length === 1 && runsBeforeResume[0].runId === firstRunId, "task has an unexpected run before resume");
+    const promoted = await api("resume backlog task to Todo", issuePath, "PATCH", {
+      status: "todo", expectedStatusVersion: beforeResume.statusVersion,
+    });
+    requireCheck(promoted.id === issueId && promoted.status === "todo" && promoted.assigneeAgentId === agentId,
+      "board did not resume the same task with its original assignee");
+    const resumed = await poll(async () => {
+      const runs = await api("list task runs after resume", issuePath + "/runs");
+      const successors = runs.filter(({ runId }) => runId !== firstRunId);
+      requireCheck(successors.length <= 1, "resuming the task produced multiple successor runs");
+      if (successors.length === 0) return null;
+      const [successor] = successors;
+      const detail = await api("read resumed run provenance", "/api/heartbeat-runs/" + requireUuid(successor.runId));
+      requireCheck(successor.wakeupRequestId === detail.wakeupRequestId && detail.agentId === agentId &&
+        detail.issueId === issueId && detail.invocationSource === "automation" &&
+        detail.contextSnapshot?.source === "issue.status_change" &&
+        detail.contextSnapshot?.wakeReason === "issue_status_changed", "successor did not come from board task resume");
+      return successor;
+    }, 35_000);
+    const runId = requireUuid(resumed.runId);
+    const resumeRequestId = requireUuid(resumed.wakeupRequestId);
     const marker = "devstack-paperclip-process:" + runId;
 
     stage = "verify Process run and independently read task receipt";
@@ -204,6 +244,10 @@ async function smoke() {
       projectId,
       issueId,
       runId,
+      firstRunId,
+      firstRunStatus: "failed",
+      resumeRequestId,
+      issueStatusBeforeResume: beforeResume.status,
       agentId,
       commentId: requireUuid(receipts[0].id),
       marker,
