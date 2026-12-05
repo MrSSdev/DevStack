@@ -1,0 +1,52 @@
+name: Paperclip Qwen prototype
+
+on:
+  push:
+    branches: [codex/106-qwen-process-prototype]
+
+permissions:
+  contents: read
+
+jobs:
+  qwen-fixture:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.22.3'
+      - name: Check out the exact shared binding candidate
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 5ae95f1dc1f7bcb905fa897dbf6872fc8dbfd709
+          path: qwen-shared-reference
+          persist-credentials: false
+      - name: Check proposal authority, PC-01, and the retained local adapter
+        run: |
+          python3 -m unittest discover -s tests -p 'test_paperclip*.py'
+          python3 -m unittest discover -s tests -p 'test_local_ai.py'
+          python3 -m unittest discover -s tests -p 'test_llama_cpp*.py'
+          python3 -m unittest discover -s tests/fixtures/llama_cpp -p 'test_server.py'
+          python3 tests/fixtures/llama_cpp/paperclip_qwen_lookup.py qwen-shared-reference
+          python3 -m py_compile tests/fixtures/llama_cpp/paperclip_qwen_installed.py
+      - name: Verify pinned Paperclip Process and the synthetic task receipt
+        run: |
+          set -euo pipefail
+          stage=$(mktemp -d "$RUNNER_TEMP/devstack-qwen-paperclip.XXXXXX")
+          trap 'rm -rf -- "$stage"' EXIT
+          curl --fail --silent --show-error --max-time 90 --proto '=https' \
+            --output "$stage/server.tgz" https://registry.npmjs.org/@paperclipai/server/-/server-2026.1202.0.tgz
+          actual=$(openssl dgst -sha512 -binary "$stage/server.tgz" | openssl base64 -A)
+          test "$actual" = 'evjgTTc5wP+mFv+yTuGIBS0J0aeNMefJCkjZec0xvEUxLkdn5UbYqRBpAz2UqG5fW3d4ju/f51QZ5v8v36pdIA=='
+          (
+            cd "$stage"
+            npm --cache "$stage/npm-cache" --userconfig /dev/null --loglevel error install \
+              --ignore-scripts --omit=dev --no-audit --no-fund --registry https://registry.npmjs.org ./server.tgz
+            cd node_modules/@embedded-postgres/linux-x64
+            node scripts/hydrate-symlinks.js
+          )
+          printf 'DevStack SHA %s\n' "$(git rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 tests/fixtures/llama_cpp/paperclip_qwen_smoke.py "$stage" | tee -a "$GITHUB_STEP_SUMMARY"
