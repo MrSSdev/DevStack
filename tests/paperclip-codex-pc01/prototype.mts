@@ -60,7 +60,7 @@ async function main() {
   const operations = sequence.slice(0, 3);
   if (mode === '--authority' || callbackMode) authority = await serverAuthority(paperclip, root, runId, operations, callbackMode);
   if (callbackMode) sequence.splice(0, sequence.length,
-    { ...operations[1], outcome: 'written-drained' }, { ...operations[1], outcome: 'cancelled-drained' });
+    { ...operations[1], outcome: 'written-drained' }, { ...operations[2], outcome: 'cancelled-drained' });
   else if (authority) sequence.push(
     { name: 'project_read', args: { path: 'fixture.txt', projectId: 'model-proposed-project', runId: 'model-proposed-run' },
       outcome: 'Invalid tool arguments' },
@@ -109,7 +109,7 @@ async function main() {
       if (authority && index === 5) await authority.moveProject();
       if (authority && index === 6) await authority.revokeRun();
       const item = step ? { type: 'function_call', call_id: `fixture-${index}`,
-        name: authority?.callback?.tool.name ?? authority?.nameFor(step.name) ?? step.name, arguments: JSON.stringify(step.args) }
+        name: authority?.callback?.nameFor(step.name) ?? authority?.nameFor(step.name) ?? step.name, arguments: JSON.stringify(step.args) }
         : { type: 'message', role: 'assistant', id: 'fixture-done', content: [{ type: 'output_text', text: 'Deferred at PC-01 admission.' }] };
       const events = [
         { type: 'response.created', response: { id } },

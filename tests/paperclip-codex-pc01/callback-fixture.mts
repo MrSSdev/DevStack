@@ -8,7 +8,8 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
 const pluginKey = 'devstack.pc100-fixture';
-const operation = { path: 'fixture.txt', content: 'after' };
+const write = { path: 'fixture.txt', content: 'after' };
+const heldTest = { filter: 'Smoke' };
 const brokerFile = fileURLToPath(new URL('fixture-broker.py', import.meta.url));
 type Call = { callId: string; operationId: string; input: unknown; sourceEventId: string;
   correlation: { runId: string; turnId: string; normalizedSessionId: string } };
@@ -17,9 +18,10 @@ type Receipt = { key: string; state: string; worker?: number; terminal?: { termi
 export async function callbackFixture(load: (path: string) => Promise<any>, db: any, binding: Record<string, string>, root: string,
   gateway: any, createAssignedMcpTools: any) {
   const [{ plugins, companyMemberships }, { pluginAppSlug, pluginManifestV1Schema }, { toolAccessService },
-    { setPluginConnectorWorkers }, { buildPaperclipRuntimeMcpServers }] = await Promise.all([
+    { setPluginConnectorWorkers }, { buildPaperclipRuntimeMcpServers }, { assignedToolName }] = await Promise.all([
     load('packages/db/src/index.ts'), load('packages/shared/src/index.ts'), load('server/src/services/tool-access.ts'),
     load('server/src/services/plugin-connector-runtime.ts'), load('server/src/services/heartbeat/run-preparation.ts'),
+    load('server/src/services/native-runtime/assigned-mcp-tools.ts'),
   ]);
   const actor = { userId: 'fixture-board' };
   const { companyId, agentId, runId } = binding;
@@ -31,10 +33,14 @@ export async function callbackFixture(load: (path: string) => Promise<any>, db: 
       description: 'Synthetic marker', categories: ['developer'], branding: { logoUrl: '/brands/apps/api-key-generic.svg' },
       urlPatterns: [], methods: [{ key: 'none', transport: 'plugin', ownershipModes: ['customer'],
         whenToUse: 'In the fixture.', guidanceMd: 'Fixture only.', riskTier: 'S1', auth: 'none', grantKinds: ['agent'],
-        tools: { kind: 'static', list: [{ name: 'project_write', description: 'Write the marker.', risk: 'write',
-          parametersSchema: { type: 'object', additionalProperties: false, required: ['path', 'content'],
-            properties: { path: { type: 'string', const: 'fixture.txt' }, content: { type: 'string', const: 'after' } } },
-        }] },
+        tools: { kind: 'static', list: [
+          { name: 'project_write', description: 'Write the marker.', risk: 'write',
+            parametersSchema: { type: 'object', additionalProperties: false, required: ['path', 'content'],
+              properties: { path: { type: 'string', const: 'fixture.txt' }, content: { type: 'string', const: 'after' } } } },
+          { name: 'project_test', description: 'Run the held fixture test.', risk: 'write',
+            parametersSchema: { type: 'object', additionalProperties: false, required: ['filter'],
+              properties: { filter: { type: 'string', const: 'Smoke' } } } },
+        ] },
       }],
     }],
   });
@@ -44,16 +50,20 @@ export async function callbackFixture(load: (path: string) => Promise<any>, db: 
   const accessTools = toolAccessService(db);
   const connected = await accessTools.connectGalleryApp(companyId, { galleryKey: pluginAppSlug(pluginKey, 'project'),
     connectionMethodKey: 'none', grantKind: 'agent', subjectAgentId: agentId }, actor);
-  assert.equal(connected.catalog.length, 1);
+  assert.equal(connected.catalog.length, 2);
   await accessTools.finishGalleryAppConnection(companyId, connected.connectionId, {
-    enabledCatalogEntryIds: [connected.catalog[0].id], askFirstCatalogEntryIds: [], access: { agentIds: [agentId] },
+    enabledCatalogEntryIds: connected.catalog.map((entry: { id: string }) => entry.id),
+    askFirstCatalogEntryIds: [], access: { agentIds: [agentId] },
   }, actor);
   const [server] = await buildPaperclipRuntimeMcpServers({ db, agent: { companyId, id: agentId, name: 'Fixture native agent' }, runId });
   assert.ok(server, 'Stock Paperclip did not assign the fixture connection');
   const gatewayPublicId = new URL(server.url).pathname.split('/').at(-1);
   const assigned = await createAssignedMcpTools({ gateway, gatewayPublicId, bearerToken: server.token, companyId });
-  const [tool] = assigned.definitions();
-  assert.ok(tool && assigned.definitions().length === 1, 'Expected exactly one assigned fixture tool');
+  const catalog = await gateway.listToolsForNamedGateway({ gatewayPublicId, bearerToken: server.token });
+  const names = Object.fromEntries(catalog.map((entry: { name: string; upstreamToolName: string }) =>
+    [entry.upstreamToolName, assignedToolName(entry.name)]));
+  const tools = assigned.definitions();
+  assert.ok(tools.length === 2 && names.project_write && names.project_test, 'Expected the two fixed fixture tools');
 
   const ledger = join(root, 'ledger');
   const checkout = join(root, 'checkout');
@@ -92,20 +102,22 @@ export async function callbackFixture(load: (path: string) => Promise<any>, db: 
   Reflect.set(globalThis, gatewayKey, async (received: Record<string, unknown>) => {
     const semantic = store.getStore();
     assert.ok(semantic && semantic.sourceEventId && semantic.correlation.runId === runId);
-    assert.ok(semantic.correlation.turnId && semantic.callId && semantic.operationId === tool.name);
+    const first = ++calls === 1;
+    const operation = first ? write : heldTest;
+    const action = first ? 'project_write' : 'project_test';
+    assert.ok(semantic.correlation.turnId && semantic.callId && semantic.operationId === names[action]);
     for (const [key, value] of Object.entries(binding)) assert.equal(received[key], value);
     assert.equal(received.connectionId, connected.connectionId);
     assert.ok(received.grantId);
-    assert.equal(received.toolName, 'project_write');
+    assert.equal(received.toolName, action);
     assert.deepEqual(received.parameters, operation);
     assert.deepEqual(semantic.input, operation);
     const key = createHash('sha256').update(JSON.stringify([runId, semantic.correlation.turnId, semantic.callId])).digest('hex');
-    const first = ++calls === 1;
-    current = deliver(key, first ? 'write' : 'hold');
+    const broker = deliver(key, first ? 'write' : 'hold');
+    current = broker;
     if (first) writtenKey = key;
     else {
       assert.notEqual(key, writtenKey);
-      const broker = current;
       const live = await broker.ready;
       await access(`/proc/${live.worker}`);
       waiting.resolve({ turnId: semantic.correlation.turnId, stop: async () => {
@@ -118,12 +130,13 @@ export async function callbackFixture(load: (path: string) => Promise<any>, db: 
         return settled;
       } });
     }
-    const outcome = await current.done;
+    const outcome = await broker.done;
     assert.equal(outcome.state, first ? 'written-drained' : 'cancelled-drained');
+    console.log(`Temporary server callback ${action} recorded ${outcome.state} for ${key.slice(0, 12)}`);
     return { content: [{ type: 'text', text: outcome.state }] };
   });
 
-  return { assigned, tool, waiting: waiting.promise, privateMarker: server.token,
+  return { assigned, nameFor: (name: string) => names[name], waiting: waiting.promise, privateMarker: server.token,
     async verifyReplay() {
       assert.ok(writtenKey && calls === 2);
       const attempt = await deliver(writtenKey, 'write').done;
