@@ -140,7 +140,8 @@ def observe_projects(view, policy, caps):
             else:
                 row['access'] = {'state': 'recovery_required'}
                 after = intent['after']
-                row['set_cap_profiles'] = [after['profile'] if after['binding'] == binding else 'none']
+                if not caps.needs_service_selection(intent, binding):
+                    row['set_cap_profiles'] = [after['profile'] if after['binding'] == binding else 'none']
     view['projects'] = rows
     view['capabilities']['project_profile_write'] = any(row['set_cap_profiles'] for row in rows)
     view['capabilities']['revoke_and_drain'] = any('none' in row['set_cap_profiles'] for row in rows)

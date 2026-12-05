@@ -49,7 +49,8 @@ GATED_CASES = {'project-cap-release-control', 'project-cap-before-release', 'pro
 WORKLOAD_BROWSER = os.environ.get('PC01_WORKLOAD_BROWSER') == '1'
 BROWSER_HELD = {'workload-browser-stop', 'workload-browser-withdraw'}
 BROWSER_CASES = BROWSER_HELD | {'workload-browser-no-consent', 'workload-browser-no-service',
-                               'workload-browser-read-only', 'workload-browser-homepage', 'workload-browser-withdrawn'}
+                               'workload-browser-read-only', 'workload-browser-homepage', 'workload-browser-withdrawn',
+                               'workload-browser-cancel-after-navigation'}
 BOARD_LABEL = re.compile(r'[a-z][a-z0-9_.-]{0,95}')
 BOARD_TIME = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z')
 
@@ -800,9 +801,38 @@ with registry_lock():
         self.record(name, issue=issue, run=run, session=sid, worker_drained=True, companion_drained=True,
                     developer_ceiling=self.project_cap()['profile'] == 'developer')
 
+    def cancel_browser_workload(self):
+        name = 'workload-browser-cancel-after-navigation'
+        issue, sid = self.late[name], self.session
+        worker_unit, browser_unit = SUPPORT['executor_unit'](sid), f'devstack-browser-{sid}.service'
+        cursor = worker_journal_cursor()
+        run = self.wake(issue)
+
+        def chromium_arrived():
+            log = admin('journalctl', '--quiet', '--no-pager', '--after-cursor=' + cursor, '-u', browser_unit,
+                        'MESSAGE=Paperclip fixed homepage awaiting readiness', '-o', 'cat')
+            return log.stdout.splitlines() == ['Paperclip fixed homepage awaiting readiness']
+
+        until(chromium_arrived, 'Chromium to open the fixed local page', 15)
+        marker = self.invocation(sid)
+        assert (marker['run_id'], marker['mode']) == (run, 'browser-homepage')
+        groups = [Path('/sys/fs/cgroup/system.slice') / unit for unit in (worker_unit, browser_unit)]
+        assert all('populated 1' in (group / 'cgroup.events').read_text().splitlines() for group in groups)
+        assert not self.paperclip.receipts(issue, run, self.agent)
+        self.paperclip.cancel(run)
+        until(lambda: all(not group.exists() for group in groups), 'independent worker and companion drain', 12)
+        assert self.paperclip.settled(issue, run)['status'] == 'cancelled'
+        assert self.status()['state'] == 'authorized'
+        self.settlement(sid, run, 'authorized', 'stopped')
+        verify_drain(sid, f'/system.slice/{worker_unit}')
+        assert not self.paperclip.receipts(issue, run, self.agent)
+        self.record(name, issue=issue, run=run, session=sid, chromium_opened=True, paperclip_cancelled=True,
+                    worker_drained=True, companion_drained=True, devstack_outcome='stopped')
+
     def browser_workload(self):
         (self.root / 'public/paperclip-browser.html').write_text(
-            '<!doctype html><title>DevStack Paperclip browser fixture</title><p>Private fixture</p>\n')
+            '<!doctype html><title>DevStack Paperclip browser fixture</title><p>Private fixture</p>'
+            '<script>setTimeout(() => { document.documentElement.dataset.ready = "yes"; }, 6000);</script>\n')
         self.grant('developer', service='browser')
         self.browser_workload_denied('workload-browser-no-consent')
         assert self.browser_consent(True)['drain'] == 'not_required'
@@ -820,6 +850,7 @@ with registry_lock():
         assert proof['operation'] == 'fixture homepage title verified'
         verify_drain(self.session)
         self.record(name, issue=issue, run=run, session=self.session, comment=comment, title_verified=True)
+        self.cancel_browser_workload()
         self.hold_browser_workload('workload-browser-stop', withdraw=False)
         self.hold_browser_workload('workload-browser-withdraw', withdraw=True)
         assert self.project_cap()['profile'] == 'developer'

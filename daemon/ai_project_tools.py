@@ -98,7 +98,10 @@ def file_action(name, args):
         return 'saved'
 
 
-FIXTURE_HOMEPAGE = '<!doctype html><title>DevStack Paperclip browser fixture</title><p>Private fixture</p>\n'
+FIXTURE_HOMEPAGE = (
+    '<!doctype html><title>DevStack Paperclip browser fixture</title><p>Private fixture</p>'
+    '<script>setTimeout(() => { document.documentElement.dataset.ready = "yes"; }, 6000);</script>\n'
+)
 
 
 def open_project(*, fixture_homepage=False):

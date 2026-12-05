@@ -79,6 +79,8 @@ class ProjectCap(unittest.TestCase):
 
         with patch.object(caps, 'drain', side_effect=interrupt), self.assertRaises(OSError):
             caps.set_cap(PROJECT, revision, 'developer', services=[])
+        with self.assertRaisesRegex(caps.StaleRevision, 'explicit service recovery'):
+            caps.set_cap(PROJECT, revision, 'developer')
         with patch.object(caps, 'drain') as drain:
             receipt = caps.set_cap(PROJECT, revision, 'developer', services=[])
         drain.assert_called_once_with(PROJECT, 'developer', BINDING, browser_removed=True)

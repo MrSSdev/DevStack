@@ -59,6 +59,14 @@ def browser_services(profile, services):
     return services
 
 
+def needs_service_selection(intent, binding):
+    if intent is None:
+        return False
+    before, after = intent['before'], intent['after']
+    return (before['binding'] == after['binding'] == binding and before['profile'] == after['profile']
+            and before.get('services', []) != after.get('services', []))
+
+
 def records(project):
     current = read_record(state_path(project, '.json'))
     current = INITIAL.copy() if current is None else valid_cap(current)
@@ -196,6 +204,8 @@ def set_cap(project, expected_revision, profile, *, services=None):
     # A profile-only request may preserve existing explicit consent for the
     # same Developer binding. Legacy and replaced bindings start empty.
     if services is None:
+        if needs_service_selection(intent, binding):
+            raise StaleRevision('Paperclip project cap requires explicit service recovery')
         services = view.get('services', []) if profile == 'developer' else []
     services = browser_services(profile, services)
     require_project(project, binding, allow_previous=profile == 'none' and (current != INITIAL or intent is not None))

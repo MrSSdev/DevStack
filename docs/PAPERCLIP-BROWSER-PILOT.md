@@ -9,7 +9,9 @@ revision, durable intent, and authenticated integration binding. Switching
 browser consent off revokes affected browser-only grants and confirms both
 worker and companion cleanup while keeping the Developer ceiling. Other
 grants can continue under the same checkout policy. The panel has no new
-service control.
+service control. During recovery of an interrupted service-only change,
+the panel shows recovery required and offers no profile retry. Repeat the
+exact root controller command with its explicit `--services` selection.
 
 The protected stock Process configuration can list exact fixture issue IDs
 in `browser_issue_ids`. Omission selects no browser workload. That list only
@@ -34,4 +36,7 @@ The hosted topic-fresh PC-01 gate installs the supported browser and tools.
 It requires the exact title proof, separately verified worker and companion
 drain on Stop and browser withdrawal, rejection of missing consent, missing
 grant service and Read-only authority, and no browser work after withdrawal.
-The other installed legs retain the no-services reference.
+It also cancels a run after Chromium opens the harmless fixture and before
+its delayed readiness marker. The test records Paperclip cancellation and
+independently verifies both cgroups drained and DevStack settled the exact
+run as stopped. The other installed legs retain the no-services reference.

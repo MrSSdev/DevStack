@@ -102,7 +102,12 @@ async function action(tab, req, browser) {
       const response = await page.goto(url.href, { waitUntil: 'domcontentloaded' });
       if (!response?.ok() || new URL(page.url()).origin !== origin) throw Error('Project navigation failed');
       tab.tls = (await response.securityDetails())?.protocol;
-      if (fixture) return page.url() === url.href && (await page.title()) === 'DevStack Paperclip browser fixture';
+      if (fixture) {
+        if (page.url() !== url.href || (await page.title()) !== 'DevStack Paperclip browser fixture') return false;
+        process.stderr.write('Paperclip fixed homepage awaiting readiness\n');
+        await page.waitForFunction(() => document.documentElement.dataset.ready === 'yes', undefined, { timeout: 8000 });
+        return true;
+      }
       return tab.tls;
     }
     case 'fill':

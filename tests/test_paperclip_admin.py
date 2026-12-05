@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
 import paperclip_admin as panel
+import paperclip_project_cap as project_caps
 
 PROJECT = 'a' * 32
 SIBLING = 'b' * 32
@@ -172,6 +173,28 @@ class PaperclipAdminTest(unittest.TestCase):
         self.marker.return_value = {**self.marker.return_value, 'cap_revision': REVISION}
         self.hot.return_value = {SESSION: {**LIVE, 'paperclip_binding': '2' * 64}}
         self.assertEqual(panel.snapshot({})['projects'][0]['access'], {'state': 'unknown'})
+
+    def test_cap_projection_omits_profile_recovery_for_pending_service_change(self):
+        caps = self.caps.return_value = Mock()
+        caps.project_binding.return_value = BINDING
+        caps.snapshot.side_effect = project_caps.snapshot
+        caps.needs_service_selection.side_effect = project_caps.needs_service_selection
+        before = {'profile': 'developer', 'revision': REVISION, 'binding': BINDING, 'services': ['browser']}
+        after = {**before, 'revision': NEXT_REVISION, 'services': []}
+        for saved in (before, after):
+            caps.records.return_value = (saved, {'before': before, 'after': after})
+            view = panel.snapshot({})
+            self.assertEqual(view['projects'][0]['access'], {'state': 'recovery_required'})
+            self.assertEqual(view['projects'][0]['set_cap_profiles'], [])
+            self.assertFalse(view['capabilities']['project_profile_write'])
+            self.assertFalse(view['capabilities']['revoke_and_drain'])
+        caps.records.return_value = (before, {'before': before, 'after': {**after, 'profile': 'read-only'}})
+        view = panel.snapshot({})
+        self.assertEqual(view['projects'][0]['set_cap_profiles'], ['read-only'])
+        self.assertTrue(view['capabilities']['project_profile_write'])
+        caps.records.return_value = (before, {'before': before, 'after': after})
+        caps.project_binding.return_value = '2' * 64
+        self.assertEqual(panel.snapshot({})['projects'][0]['set_cap_profiles'], ['none'])
 
     def test_checkout_and_worker_must_both_survive_final_probe(self):
         worker = Mock(session_id=SESSION, entry={'invocation': '9' * 32})
