@@ -1,0 +1,111 @@
+name: Stock Codex offline auth preflight
+
+on:
+  pull_request:
+    branches: [main-dot]
+    paths:
+      - '.github/workflows/codex-offline-auth-preflight.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  signed-out:
+    if: >-
+      github.repository == 'MrSSdev/DevStack' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'codex/97-codex-offline-auth-preflight'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 8
+    env:
+      EVENT_REF: refs/heads/${{ github.base_ref }}
+      EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+      EVENT_TOPIC: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact topic and fetch the pinned stock binary
+        run: |
+          set -Eeuo pipefail
+          bash tests/verify-ci-revision.sh candidate
+          git switch --detach "$EVENT_TOPIC"
+          bash tests/verify-ci-revision.sh topic
+          pin=29eb79e9866b3262a777fdf8195c1b9e63684c91
+          integrity='6cCZJaZL17tiTAvhd1Pirt8vsV1dP8CfG94+IHygUO4m24oYLQrIInJJLyKzcMv/uUonbu1dF2JmcXhA/s5bsg=='
+          test "$(git ls-remote https://github.com/openai/codex.git 'refs/tags/rust-v0.170.0^{}' | cut -f1)" = "$pin"
+          work=$(mktemp -d "$RUNNER_TEMP/codex-offline.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          curl --fail --silent --show-error --location --proto '=https' --retry 2 \
+            --output "$work/codex.tgz" 'https://registry.npmjs.org/@openai/codex/-/codex-0.170.0-linux-x64.tgz'
+          test "$(openssl dgst -sha512 -binary "$work/codex.tgz" | openssl base64 -A)" = "$integrity"
+          tar -xOzf "$work/codex.tgz" package/vendor/x86_64-unknown-linux-musl/bin/codex > "$work/codex"
+          printf '%s  %s\n' 880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971 "$work/codex" | sha256sum --check
+          sudo mkdir -m 0755 /opt/devstack-pc01-codex
+          sudo install -o root -g root -m 0755 "$work/codex" /opt/devstack-pc01-codex/codex
+          printf 'codex_source=%s archive_integrity=sha512-%s\n' "$pin" "$integrity"
+      - name: Run stock login status in a private offline App Server identity
+        run: |
+          set -Eeuo pipefail
+          trap 'sudo rm -rf -- /opt/devstack-pc01-codex' EXIT
+          sudo install -o root -g root -m 0644 /dev/stdin /opt/devstack-pc01-codex/preflight.toml <<'TOML'
+          model_provider = "openai"
+          forced_login_method = "chatgpt"
+          cli_auth_credentials_store = "file"
+          [analytics]
+          enabled = false
+          TOML
+          sudo install -o root -g root -m 0644 /dev/stdin /opt/devstack-pc01-codex/preflight.py <<'PY'
+          import errno
+          import os
+          from pathlib import Path
+          import socket
+          import stat
+          import subprocess
+          import sys
+          import tomllib
+
+          home = Path(os.environ['CODEX_HOME'])
+          config_file = home / 'config.toml'
+          assert os.geteuid() != 0 and os.environ['HOME'] == str(home)
+          assert home.stat().st_uid == os.geteuid() and stat.S_IMODE(home.stat().st_mode) == 0o700
+          assert set(home.iterdir()) == {config_file}, 'Disposable auth home was not empty'
+          assert config_file.stat().st_uid == 0 and not os.access(config_file, os.W_OK)
+          assert os.statvfs(config_file).f_flag & os.ST_RDONLY
+          config = tomllib.loads(config_file.read_text())
+          assert config == {'model_provider': 'openai', 'forced_login_method': 'chatgpt',
+                            'cli_auth_credentials_store': 'file', 'analytics': {'enabled': False}}
+          assert set(os.environ) == {'HOME', 'CODEX_HOME', 'PATH', 'LANG'}
+          assert os.stat('/proc/self/ns/net').st_ino != int(sys.argv[1])
+          interfaces = Path('/proc/net/dev').read_text().splitlines()[2:]
+          assert {row.split(':')[0].strip() for row in interfaces} == {'lo'}
+          for family in (socket.AF_INET, socket.AF_INET6):
+              try:
+                  with socket.socket(family, socket.SOCK_STREAM):
+                      raise AssertionError('Offline process opened an IP socket')
+              except OSError as error:
+                  assert error.errno in (errno.EAFNOSUPPORT, errno.EPERM)
+
+          binary = '/opt/devstack-pc01-codex/codex'
+          version = subprocess.run([binary, '--version'], capture_output=True, text=True, timeout=10)
+          assert version.returncode == 0 and version.stdout.strip() == 'codex-cli 0.170.0'
+          result = subprocess.run([binary, 'login', 'status'], capture_output=True, text=True, timeout=10)
+          assert result.returncode == 1 and not result.stdout.strip() and result.stderr.strip() == 'Not logged in', (
+              f'Expected stock signed-out status, exit={result.returncode}, '
+              f'exact_signed_out_line={"Not logged in" in result.stderr.splitlines()}')
+          assert not (home / 'auth.json').exists(), 'CLI wrote an auth record'
+          print('PASS codex-cli 0.170.0 login status: Not logged in (exit 1)')
+          print('PASS private UID and home, read-only ChatGPT config, IPv4 and IPv6 sockets blocked')
+          print('PASS no auth record and no App Server, Paperclip admission or model dispatch invoked')
+          PY
+          home=/run/devstack-pc01-codex-auth-preflight
+          sudo systemd-run --unit=devstack-pc01-codex-auth-preflight --wait --pipe --collect --quiet \
+            --property=DynamicUser=yes --property=PrivateNetwork=yes --property=RestrictAddressFamilies=AF_UNIX \
+            --property=NoNewPrivileges=yes --property=ProtectHome=yes --property=ProtectSystem=strict \
+            --property=PrivateTmp=yes --property=RuntimeDirectory=devstack-pc01-codex-auth-preflight \
+            --property=RuntimeDirectoryMode=0700 --property=WorkingDirectory="$home" \
+            --property="BindReadOnlyPaths=/opt/devstack-pc01-codex/preflight.toml:$home/config.toml" \
+            /usr/bin/env -i HOME="$home" CODEX_HOME="$home" PATH=/usr/bin:/bin LANG=C.UTF-8 \
+            /usr/bin/python3 -IB /opt/devstack-pc01-codex/preflight.py "$(stat -Lc %i /proc/self/ns/net)"
+          sudo test ! -e "$home"
