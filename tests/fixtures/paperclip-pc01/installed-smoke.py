@@ -2066,7 +2066,8 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
         case = 'codex-' + action
         data_path.unlink(missing_ok=True)
         task_input.write_text('before\n')
-        issue = cases.issue(case)
+        issue = (paperclip.issue(company, project, None, case, status='todo')
+                 if action == 'revoked' else cases.issue(case))
         install_policy(tls_port, cert_pin, company, agent, {project: local[A]}, [], codex_issue=issue)
         cap = cases.project_cap()
         assert cap['profile'] == 'none', cap
@@ -2074,7 +2075,7 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
         # grant initializes the journal while the cap still fences dispatch.
         sid = cases.grant('developer')['session_id']
         cases.set_project_cap(cap['revision'], 'developer', controller=True)
-        run = cases.wake(issue)
+        run = paperclip.start_unassigned_task(agent, issue) if action == 'revoked' else cases.wake(issue)
 
         def live():
             marker = cases.invocation(sid)
@@ -2130,6 +2131,20 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
             paperclip.close_test_issue(issue, (run,))
             positive_failed = True
             continue
+        # Close the already-settled assignment through the board before the
+        # post-drain observation window. Preserve the exact-run assertion.
+        try:
+            paperclip.close_test_issue(issue, (run,))
+        except AssertionError:
+            unexpected = []
+            for row in paperclip.request('issues/' + issue + '/runs'):
+                other = row.get('runId')
+                if isinstance(other, str) and other != run and RUN_UUID.fullmatch(other):
+                    unexpected.append(board_run(paperclip.request('heartbeat-runs/' + other)))
+            print(json.dumps({'codex_case_failed': case, 'stage': 'close', 'issue': issue,
+                              'run': run, 'session': sid, 'comment': comment,
+                              'unexpected_runs': unexpected}, sort_keys=True), flush=True)
+            raise
         large_fixture = {}
         if action == 'passed':
             row, = paperclip.receipts(issue, run, agent)
@@ -2160,7 +2175,7 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
         if action != 'revoked':
             SUPPORT['session_command']('grant', 'none', local[A], AGENT)
         cases.record(case, issue=issue, run=run, session=sid, comment=comment,
-                     confirmed_drain=True, settlement=receipt['settlement'],
+                     keep_issue=True, confirmed_drain=True, settlement=receipt['settlement'],
                      max_sampled_state_bytes=max_sampled_state_bytes, **observation, **large_fixture)
     if positive_failed:
         raise AssertionError('The Codex application and output fixture did not complete successfully')
