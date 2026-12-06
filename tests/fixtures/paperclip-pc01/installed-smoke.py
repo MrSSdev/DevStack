@@ -57,6 +57,7 @@ BROWSER_CASES = BROWSER_HELD | {'workload-browser-no-consent', 'workload-browser
                                'workload-browser-cancel-after-navigation'}
 WORKLOAD_MAIL = os.environ.get('PC01_WORKLOAD_MAIL') == '1'
 WORKLOAD_CODEX = os.environ.get('PC01_WORKLOAD_CODEX') == '1'
+CODEX_ROUTED_EGRESS = os.environ.get('PC01_CODEX_ROUTED_EGRESS') == '1'
 CODEX_PRIVATE_STATE = os.environ.get('PC01_CODEX_PRIVATE_STATE') == '1'
 CODEX_PRIVATE_ROOT = '/run/devstack-pc01-codex-private-ci'
 MAIL_CASES = {'workload-mail-no-consent', 'workload-mail-no-service', 'workload-mail-read-only',
@@ -2179,9 +2180,11 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin, fixtur
             previous_private_state = private
         if owned_transport is not None:
             processes = observation['processes']
+            options = {'transitions': action == 'passed'} if CODEX_ROUTED_EGRESS else {}
             try:
                 transport, confirm_transport = fixtures.enter_context(owned_transport(
-                    SUPPORT['executor_unit'](sid), run, processes['app']['pid'], processes['executor']['pid']))
+                    SUPPORT['executor_unit'](sid), run, processes['app']['pid'], processes['executor']['pid'],
+                    **options))
             except AssertionError:
                 settled = paperclip.request('heartbeat-runs/' + run)
                 cases.failure_receipt(case, 'tls-witness', issue, run, action, settled,
@@ -2278,7 +2281,7 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin, fixtur
         verify_drain(sid, group)
         if owned_transport is not None:
             confirm_transport()
-            large_fixture['controller_owned_tls'] = transport
+            large_fixture['routed_egress' if CODEX_ROUTED_EGRESS else 'controller_owned_tls'] = transport
         for process in observation['processes'].values():
             admin('test', '!', '-e', f"/proc/{process['pid']}")
         if CODEX_PRIVATE_STATE:
@@ -2342,7 +2345,11 @@ def main(work, node):
                 tls_port = claim_port()
                 cert_pin = proxy(api_port, tls_port, gate, [])
                 owned_transport = None
-                if os.environ.get('PC01_WORKLOAD_CODEX_OWNED_TLS') == '1':
+                if CODEX_ROUTED_EGRESS:
+                    routed = runpy.run_path(str(HERE / 'codex-routed-egress.py'))
+                    fixtures.enter_context(routed['fixture']())
+                    owned_transport = routed['observe']
+                elif os.environ.get('PC01_WORKLOAD_CODEX_OWNED_TLS') == '1':
                     owned_transport = runpy.run_path(str(HERE / 'codex-transport.py'))['observe_owned']
                 run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin, fixtures, owned_transport)
             return

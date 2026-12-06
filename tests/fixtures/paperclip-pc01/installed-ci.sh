@@ -46,6 +46,7 @@ cleanup() {
   fi
   if [[ $codex_fixture_created == true ]]; then
     sudo userdel devstack-pc01-codex || result=1
+    sudo rm -f /opt/devstack-pc01-codex/routed-fixture.py || result=1
     if [[ $codex_tls_created == true ]]; then
       sudo rm -f /opt/devstack-pc01-codex/tls-fixture/{ca.pem,origin.pem,origin-key.pem} || result=1
       sudo rmdir /opt/devstack-pc01-codex/tls-fixture || result=1
@@ -200,8 +201,12 @@ if [[ ${PC01_WORKLOAD_CODEX_OWNED_TLS:-} == 1 ]]; then
       -addext 'keyUsage=critical,keyCertSign' -keyout ca-key.pem -out ca.pem
     openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
       -subj '/CN=PC-01 synthetic origin' -keyout origin-key.pem -out origin.csr
+    alternatives=IP:127.0.0.1
+    if [[ ${PC01_CODEX_ROUTED_EGRESS:-} == 1 ]]; then
+      alternatives+=,IP:198.18.10.2,IP:2001:db8:71::2
+    fi
     printf '%s\n' 'basicConstraints=critical,CA:FALSE' 'keyUsage=critical,digitalSignature' \
-      'extendedKeyUsage=serverAuth' 'subjectAltName=IP:127.0.0.1' > origin.ext
+      'extendedKeyUsage=serverAuth' "subjectAltName=$alternatives" > origin.ext
     openssl x509 -req -in origin.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial \
       -days 1 -extfile origin.ext -out origin.pem
     openssl verify -CAfile ca.pem -verify_ip 127.0.0.1 origin.pem
@@ -210,6 +215,12 @@ if [[ ${PC01_WORKLOAD_CODEX_OWNED_TLS:-} == 1 ]]; then
   )
   rm -r -- "$work/tls-material"
   dpkg-query -W systemd | tee "$PC01_EVIDENCE_DIR/owned-tls-packages.txt"
+fi
+if [[ ${PC01_CODEX_ROUTED_EGRESS:-} == 1 ]]; then
+  [[ $codex_tls_created == true && ${PC01_CODEX_PRIVATE_STATE:-} == 1 ]]
+  sudo apt-get install -y --no-install-recommends python3-websockets nftables iproute2
+  sudo install -o root -g root -m 0444 tests/fixtures/paperclip-pc01/codex-routed-egress.py \
+    /opt/devstack-pc01-codex/routed-fixture.py
 fi
 if [[ ${PC01_WORKLOAD_CODEX_TRANSPORT:-} == 1 ]]; then
   [[ ${PC01_WORKLOAD_CODEX:-} == 1 && $INSTALL_MODE == fresh ]]

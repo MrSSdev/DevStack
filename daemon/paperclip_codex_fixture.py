@@ -9,6 +9,7 @@ from pathlib import Path
 import pwd
 import re
 import resource
+import runpy
 import select
 import socket
 import socketserver
@@ -28,6 +29,8 @@ TLS_FIXTURE = CODEX.with_name('tls-fixture')
 TLS_RELAY = '/usr/lib/systemd/systemd-socket-proxyd'
 RELAY_ACCOUNT = 'nobody'
 TLS_PORT = 43143
+ROUTED_HELPER = CODEX.with_name('routed-fixture.py')
+ROUTED_ORIGIN = '198.18.10.2'
 EXEC_CODEX = '/opt/pc01-codex'
 APP_FILE_BYTES = 4 * 1024 * 1024
 APP_STATE_BYTES = 16 * 1024 * 1024
@@ -435,20 +438,21 @@ class AppWire:
                 return
 
 
-def app_config(home, executor, port, proof, *, tls=False, private_state=False):
+def app_config(home, executor, port, proof, *, tls=False, private_state=False, routed=False):
     descriptors = (executor.stdout.fileno(), executor.stdin.fileno(), proof)
     arguments = ['-I', '-S', APP_RELAY, *map(str, descriptors)]
     (home / 'environments.toml').write_text(
         'default = "fixture"\ninclude_local = false\n[[environments]]\nid = "fixture"\n'
         f'program = "/usr/bin/python3"\nargs = {json.dumps(arguments)}\n', encoding='utf-8')
     scheme = 'https' if tls else 'http'
+    host = ROUTED_ORIGIN if routed else '127.0.0.1'
     storage_config = (
         'cli_auth_credentials_store = "file"\nsqlite_home = "/state/tmp"\nlog_dir = "/state/tmp"\n'
         '[history]\npersistence = "none"\n' if private_state else '')
     (home / 'config.toml').write_text(
         'model_provider = "offline-fixture"\nmodel = "gpt-5.4"\nweb_search = "disabled"\n' + storage_config +
         '[model_providers.offline-fixture]\nname = "Offline fixture"\n'
-        f'base_url = "{scheme}://127.0.0.1:{port}/v1"\nwire_api = "responses"\n'
+        f'base_url = "{scheme}://{host}:{port}/v1"\nwire_api = "responses"\n'
         'requires_openai_auth = false\n[analytics]\nenabled = false\n'
         '[features]\nhooks = false\napps = false\nplugins = false\nshell_snapshot = false\n', encoding='utf-8')
     return descriptors
@@ -601,6 +605,7 @@ def stop_children(*children):
 
 def run(work, mapping, account, command, checkout_fds, deadline):
     from project_executor import DEVELOPER_FILE_BYTES, EXECUTOR_FILE_BYTES
+    from project_isolation_preflight import protected_control, protected_parents
 
     task = read_released_task(deadline)
     if os.path.samestat(os.stat('/proc/self/ns/net'), os.stat('/proc/1/ns/net')):
@@ -612,6 +617,13 @@ def run(work, mapping, account, command, checkout_fds, deadline):
     app_identity = identity(account.pw_uid, account.pw_gid)
     private_home = private_fixture_home(account) if os.path.lexists(PRIVATE_ROOT) else None
     tls = os.path.lexists(TLS_FIXTURE)
+    route = None
+    if os.path.lexists(ROUTED_HELPER):
+        if not tls or private_home is None:
+            raise ValueError('Routed fixture requires synthetic TLS and private state')
+        protected_parents(ROUTED_HELPER)
+        protected_control(ROUTED_HELPER, directory=False)
+        route = runpy.run_path(str(ROUTED_HELPER))
     model = worker = app = wire = forwarder = None
     bound_origin = None
     proof_reader, proof_writer = os.pipe()
@@ -622,8 +634,15 @@ def run(work, mapping, account, command, checkout_fds, deadline):
         # from the fixture's HTTP endpoint.
         model_command = ['/usr/bin/python3', '-I', '-S', __file__]
         fds = ()
-        with socket.socket(socket.AF_UNIX) if tls else nullcontext() as origin_listener:
-            if tls:
+        with socket.socket(socket.AF_UNIX) if tls and route is None else nullcontext() as origin_listener:
+            if route is not None:
+                stage = 'route-setup'
+                tls_controls(account, mapping)
+                route['attach'](account.pw_uid, deadline)
+                model_command = ['/usr/sbin/ip', 'netns', 'exec', route['UPSTREAM'], '/usr/bin/setpriv',
+                                 '--reuid', str(account.pw_uid), '--regid', str(account.pw_gid), '--clear-groups',
+                                 *model_command, '--fixture-routed-model', str(deadline)]
+            elif tls:
                 relay_account = tls_controls(account, mapping)
                 transport = work / 'tls'
                 transport.mkdir(mode=0o700)
@@ -644,12 +663,16 @@ def run(work, mapping, account, command, checkout_fds, deadline):
             require_live_lease(deadline)
             model = subprocess.Popen(file_limit(EXECUTOR_FILE_BYTES, model_command),
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                     pass_fds=fds, cwd='/', env=env, **app_identity)
+                                     pass_fds=fds, cwd='/', env=env, **(app_identity if route is None else {}))
         ports, _, _ = select.select([model.stdout, 0], [], [], remaining(deadline))
         if not ports or 0 in ports:
             raise ValueError('The fixture model did not start before lease end')
         announcement = os.read(model.stdout.fileno(), 8)
-        if tls:
+        if route is not None:
+            if announcement != b'ready\n':
+                raise ValueError('Routed synthetic HTTPS origin did not become ready')
+            port = TLS_PORT
+        elif tls:
             if announcement != b'ready\n':
                 raise ValueError('Synthetic TLS origin did not become ready')
             # The fixed listener is created in the attested session's private
@@ -682,7 +705,7 @@ def run(work, mapping, account, command, checkout_fds, deadline):
                                   stderr=subprocess.DEVNULL, pass_fds=checkout_fds, cwd='/', env=env,
                                   **identity(mapping.runtime_uid, mapping.runtime_gid))
         descriptors = app_config(config, worker, port, proof_writer,
-                                 tls=tls, private_state=private_home is not None)
+                                 tls=tls, private_state=private_home is not None, routed=route is not None)
         for entry in config.iterdir():
             entry.chmod(0o444)
         config.chmod(0o755)
@@ -724,11 +747,15 @@ def run(work, mapping, account, command, checkout_fds, deadline):
         try:
             stop_children(app, worker, model, forwarder)
         finally:
-            if bound_origin is not None:
-                bound_origin.unlink(missing_ok=True)
-            os.close(proof_reader)
-            if proof_writer is not None:
-                os.close(proof_writer)
+            try:
+                if bound_origin is not None:
+                    bound_origin.unlink(missing_ok=True)
+                if route is not None:
+                    route['detach']()
+            finally:
+                os.close(proof_reader)
+                if proof_writer is not None:
+                    os.close(proof_writer)
     complete = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
     if complete >= deadline:
         raise ValueError('Codex fixture completed after its lease')
@@ -758,6 +785,16 @@ if __name__ == '__main__':
             raise ValueError('Unexpected TLS origin descriptors')
     elif len(sys.argv) == 3 and sys.argv[1] == '--fixture-tls-relay':
         exec_tls_relay(int(sys.argv[2]))
+    elif len(sys.argv) == 3 and sys.argv[1] == '--fixture-routed-model':
+        if os.getuid() != pwd.getpwnam(APP_ACCOUNT).pw_uid:
+            raise ValueError('Unexpected routed synthetic model caller')
+        deadline = int(sys.argv[2])
+        with socket.socket(socket.AF_INET) as listener:
+            require_live_lease(deadline)
+            listener.bind((ROUTED_ORIGIN, TLS_PORT))
+            require_live_lease(deadline)
+            listener.listen(4)
+            model_main(FixtureTlsModel(listener.detach()), 'ready')
     else:
         # The isolated App Server has no host account database. The relay
         # can only copy the anonymous pipes its caller already holds.
