@@ -54,6 +54,7 @@ from project_pilot import make_mounts_private, mapped_view, require_backend
 from project_runtime_identity import PROJECT_ID, verify_binding
 
 WORKSPACE = '/workspace'
+EXECUTOR_FILE_BYTES = 64 * 1024
 PHP_MODULES = ('pdo', 'pdo_sqlite', 'sqlite3', 'ctype', 'dom', 'fileinfo',
                'iconv', 'intl', 'mbstring', 'phar', 'posix', 'simplexml', 'tokenizer',
                'xml', 'xmlreader', 'xmlwriter')

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import resource
 import select
 import subprocess
 import sys
@@ -16,6 +17,10 @@ APP_ACCOUNT = 'devstack-pc01-codex'
 CODEX = Path('/opt/devstack-pc01-codex/codex')
 CODEX_DIGEST = '880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971'
 EXEC_CODEX = '/opt/pc01-codex'
+APP_FILE_BYTES = 4 * 1024 * 1024
+APP_STATE_BYTES = 16 * 1024 * 1024
+APP_HOME = '/state/home'
+APP_RELAY = '/opt/pc01-codex-relay.py'
 ENVIRONMENT = [{'environmentId': 'fixture', 'cwd': '/workspace'}]
 STEPS = (
     ('read', 'cat pc01-codex.txt', 'before'),
@@ -231,7 +236,7 @@ class AppWire:
 
 def app_config(home, executor, port):
     descriptors = (executor.stdout.fileno(), executor.stdin.fileno())
-    arguments = ['-I', '-S', __file__, *map(str, descriptors)]
+    arguments = ['-I', '-S', APP_RELAY, *map(str, descriptors)]
     (home / 'environments.toml').write_text(
         'default = "fixture"\ninclude_local = false\n[[environments]]\nid = "fixture"\n'
         f'program = "/usr/bin/python3"\nargs = {json.dumps(arguments)}\n', encoding='utf-8')
@@ -242,6 +247,38 @@ def app_config(home, executor, port):
         'requires_openai_auth = false\n[analytics]\nenabled = false\n'
         '[features]\nhooks = false\napps = false\nplugins = false\nshell_snapshot = false\n', encoding='utf-8')
     return descriptors
+
+
+def file_limit(size, command):
+    return ['/usr/bin/prlimit', f'--fsize={size}:{size}', '--', *command]
+
+
+def app_sandbox(config):
+    # No host home, checkout, /run, system bus, or writable host mount. The
+    # entire local state budget, including SQLite and temporary files, is one
+    # tmpfs charged against the existing session memory limit.
+    argv = ['/usr/bin/bwrap', '--unshare-user', '--disable-userns', '--unshare-pid',
+            '--unshare-ipc', '--unshare-uts', '--cap-drop', 'ALL', '--die-with-parent',
+            '--new-session', '--clearenv']
+    for directory in ('/usr/bin', '/usr/lib', '/usr/lib64'):
+        if Path(directory).exists():
+            argv.extend(('--ro-bind', directory, directory))
+    argv.extend(('--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib',
+                 '--symlink', 'usr/lib64', '/lib64', '--proc', '/proc',
+                 '--remount-ro', '/proc', '--dev-bind', '/dev/null', '/dev/null',
+                 '--size', str(APP_STATE_BYTES), '--tmpfs', '/state',
+                 '--perms', '0700', '--dir', APP_HOME,
+                 '--perms', '0700', '--dir', '/state/tmp',
+                 '--symlink', '/state/tmp', '/tmp',
+                 '--ro-bind', str(CODEX), EXEC_CODEX, '--ro-bind', __file__, APP_RELAY))
+    for name in ('config.toml', 'environments.toml'):
+        argv.extend(('--ro-bind', str(config / name), APP_HOME + '/' + name))
+    argv.extend(('--remount-ro', '/', '--chdir', APP_HOME,
+                 '--setenv', 'PATH', '/usr/bin:/bin', '--setenv', 'LANG', 'C.UTF-8',
+                 '--setenv', 'HOME', APP_HOME, '--setenv', 'CODEX_HOME', APP_HOME,
+                 '--setenv', 'TMPDIR', '/state/tmp',
+                 '--', EXEC_CODEX, 'app-server', '--listen', 'stdio://'))
+    return file_limit(APP_FILE_BYTES, argv)
 
 
 def stop_children(*children):
@@ -258,13 +295,15 @@ def stop_children(*children):
 
 
 def run(work, mapping, account, command, checkout_fds, deadline):
+    from project_executor import EXECUTOR_FILE_BYTES
+
     ready, _, _ = select.select([0], [], [], remaining(deadline))
     if not ready or os.read(0, 1) != b'+' or not remaining(deadline):
         raise ValueError('Exact Paperclip release was not granted')
     if os.path.samestat(os.stat('/proc/self/ns/net'), os.stat('/proc/1/ns/net')):
         raise ValueError('The fixture requires the executor private network')
-    home = work / 'codex-home'
-    home.mkdir(mode=0o700)
+    config = work / 'codex-config'
+    config.mkdir(mode=0o700)
     env = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
     app_identity = identity(account.pw_uid, account.pw_gid)
     model = worker = app = wire = None
@@ -273,7 +312,8 @@ def run(work, mapping, account, command, checkout_fds, deadline):
         # Even fixture responses are served without root privileges. The
         # supervisor gets a port announcement on a private pipe, never JSON
         # from the fixture's HTTP endpoint.
-        model = subprocess.Popen(['/usr/bin/python3', '-I', '-S', __file__, '--fixture-model'],
+        model_command = ['/usr/bin/python3', '-I', '-S', __file__, '--fixture-model']
+        model = subprocess.Popen(file_limit(EXECUTOR_FILE_BYTES, model_command),
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                  cwd='/', env=env, **app_identity)
         ports, _, _ = select.select([model.stdout, 0], [], [], remaining(deadline))
@@ -286,20 +326,19 @@ def run(work, mapping, account, command, checkout_fds, deadline):
         if not 1024 <= port <= 65535:
             raise ValueError('Invalid fixture model port')
         stage = 'executor-start'
-        worker = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        worker = subprocess.Popen(file_limit(EXECUTOR_FILE_BYTES, command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, pass_fds=checkout_fds, cwd='/', env=env,
                                   **identity(mapping.runtime_uid, mapping.runtime_gid))
-        descriptors = app_config(home, worker, port)
-        # The generated config is root-owned. Only App Server's isolated
-        # home, never the checkout worker, can see the selected environment.
-        for entry in home.iterdir():
+        descriptors = app_config(config, worker, port)
+        for entry in config.iterdir():
             entry.chmod(0o444)
-        os.chown(home, account.pw_uid, account.pw_gid)
+        config.chmod(0o755)
         stage = 'app-start'
-        app = subprocess.Popen([str(CODEX), 'app-server', '--listen', 'stdio://'],
+        app = subprocess.Popen(app_sandbox(config),
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                               pass_fds=descriptors, cwd=home, env={**env, 'HOME': str(home), 'CODEX_HOME': str(home)},
+                               pass_fds=descriptors, cwd='/', env=env,
                                **app_identity)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (EXECUTOR_FILE_BYTES, EXECUTOR_FILE_BYTES))
         worker.stdin.close()
         worker.stdout.close()
         stage = 'turn'
@@ -329,9 +368,13 @@ def run(work, mapping, account, command, checkout_fds, deadline):
 
 
 if __name__ == '__main__':
-    if os.getuid() != pwd.getpwnam(APP_ACCOUNT).pw_uid:
-        raise ValueError('Unexpected Codex fixture caller')
     if sys.argv[1:] == ['--fixture-model']:
+        if os.getuid() != pwd.getpwnam(APP_ACCOUNT).pw_uid:
+            raise ValueError('Unexpected Codex model caller')
         model_main()
     else:
+        # The isolated App Server has no host account database. The relay
+        # can only copy the anonymous pipes its caller already holds.
+        if os.getuid() == 0:
+            raise ValueError('Codex stdio relay requires an unprivileged caller')
         relay()

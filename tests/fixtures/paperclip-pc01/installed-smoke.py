@@ -1954,6 +1954,7 @@ paths = Path('/sys/fs/cgroup' + sys.argv[1])
 found = {}
 networks = {}
 app_uid = pwd.getpwnam('devstack-pc01-codex').pw_uid
+app_mounts = None
 for entry in paths.rglob('cgroup.procs'):
     try:
         pids = entry.read_text().split()
@@ -1966,32 +1967,60 @@ for entry in paths.rglob('cgroup.procs'):
             identity = dict(line.split(':', 1) for line in (proc / 'status').read_text().splitlines() if ':' in line)
             uid = int(identity['Uid'].split()[0])
             if (uid == app_uid and
-                args == [b'/opt/devstack-pc01-codex/codex', b'app-server', b'--listen', b'stdio://']):
+                args == [b'/opt/pc01-codex', b'app-server', b'--listen', b'stdio://']):
                 role = 'app'
+                size_limit = 4 * 1024 * 1024
+                root = proc / 'root'
+                assert not os.path.lexists(root / 'workspace')
+                assert not os.path.lexists(root / sys.argv[3].lstrip('/'))
+                assert not os.path.lexists(root / 'run/devstack-paperclip.sock')
+                assert not os.path.lexists(root / 'run/systemd/private')
+                mounts = [line.split() for line in (proc / 'mountinfo').read_text().splitlines()]
+                writable = {row[4] for row in mounts if 'rw' in row[5].split(',')}
+                # /dev/null is a character device and has no backing state.
+                assert writable - {'/dev/null'} == {'/state'}, writable
+                state, = (row for row in mounts if row[4] == '/state')
+                assert state[state.index('-') + 1] == 'tmpfs'
+                statvfs = os.statvfs(root / 'state')
+                state_bytes = statvfs.f_frsize * statvfs.f_blocks
+                assert state_bytes == 16 * 1024 * 1024
+                assert all(os.statvfs(root / 'state/home' / name).f_flag & os.ST_RDONLY
+                           for name in ('config.toml', 'environments.toml'))
+                app_mounts = {'state_bytes': state_bytes, 'writable_storage': '/state',
+                              'checkout_visible': False, 'configuration_readonly': True}
             elif args == [b'/opt/pc01-codex', b'exec-server', b'--listen', b'stdio']:
+                size_limit = 64 * 1024
                 root = proc / 'root'
                 if (root / 'workspace/pc01-marker.txt').read_bytes() != b'devstack-pc01:project-a\\n':
                     continue
                 flags = os.statvfs(root / 'workspace').f_flag
                 mask = os.ST_NOSUID | os.ST_NODEV | os.ST_NOEXEC
                 assert flags & mask == mask and not flags & os.ST_RDONLY
-                assert not os.path.lexists(root / ('run/' + sys.argv[2] + '/codex-home'))
+                assert not os.path.lexists(root / 'state/home')
+                assert not os.path.lexists(root / ('run/' + sys.argv[2] + '/codex-config'))
                 role = 'executor'
             else:
                 continue
             assert identity['NoNewPrivs'].strip() == '1'
             assert all(int(identity[key], 16) == 0 for key in ('CapEff', 'CapPrm', 'CapAmb'))
-            found[role] = [int(pid), uid]
+            limit = next(line for line in (proc / 'limits').read_text().splitlines()
+                         if line.startswith('Max file size ')).split()
+            assert tuple(limit[-3:]) == (str(size_limit), str(size_limit), 'bytes'), limit
+            found[role] = {'pid': int(pid), 'uid': uid, 'file_limit_bytes': size_limit}
             networks[role] = (proc / 'ns/net').stat().st_ino
         except FileNotFoundError:
             continue
 if len(found) != 2:
     raise SystemExit(1)
-assert found['app'][1] != found['executor'][1] and all(row[1] for row in found.values())
+assert found['app']['uid'] != found['executor']['uid'] and all(row['uid'] for row in found.values())
 assert len({*networks.values(), Path('/proc/1/ns/net').stat().st_ino}) == 3
-print(json.dumps(found))
+assert app_mounts is not None
+print(json.dumps({'processes': found, 'app_storage': app_mounts}))
 '''
-    result = admin('/usr/bin/python3', '-I', '-S', '-c', script, group, unit.removesuffix('.service'), check=False)
+    result = admin('/usr/bin/python3', '-I', '-S', '-c', script, group, unit.removesuffix('.service'), PROJECTS / A,
+                   check=False)
+    if result.returncode != 0 and result.stderr:
+        raise AssertionError(result.stderr)
     return (group, json.loads(result.stdout)) if result.returncode == 0 else None
 
 
@@ -2025,7 +2054,7 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
                 return live_codex_pair(sid)
 
         try:
-            group, pair = until(live, 'the exact App Server and Exec Server pair', 16)
+            group, observation = until(live, 'the exact App Server and Exec Server pair', 16)
         except AssertionError:
             settled = paperclip.request('heartbeat-runs/' + run)
             cases.failure_receipt(case, 'live-pair', issue, run, action, settled,
@@ -2048,12 +2077,12 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
         else:
             assert task_input.read_text() == 'before\n'
         verify_drain(sid, group)
-        for pid, _ in pair.values():
-            admin('test', '!', '-e', f'/proc/{pid}')
+        for process in observation['processes'].values():
+            admin('test', '!', '-e', f"/proc/{process['pid']}")
         if action != 'revoked':
             SUPPORT['session_command']('grant', 'none', local[A], AGENT)
-        cases.record(case, issue=issue, run=run, session=sid, comment=comment, processes=pair,
-                     confirmed_drain=True, settlement=receipt['settlement'])
+        cases.record(case, issue=issue, run=run, session=sid, comment=comment,
+                     confirmed_drain=True, settlement=receipt['settlement'], **observation)
 
 
 def main(work, node):

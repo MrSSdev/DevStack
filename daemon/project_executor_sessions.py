@@ -65,7 +65,7 @@ if __name__ == '__main__':
     sys.pycache_prefix = '/dev/null'
     sys.path.append(str(Path(__file__).absolute().parent))
 
-from project_executor import EXECUTOR_PROPERTIES, close_inherited_fds, identifier
+from project_executor import EXECUTOR_FILE_BYTES, EXECUTOR_PROPERTIES, close_inherited_fds, identifier
 from project_isolation_preflight import SLUG, USER, mount_id, protected_parents, read_control_json
 from project_lifecycle import LIVE, STOPPED, SYSTEMCTL, SYSTEMD_RUN, run
 from project_pilot import registry_lock, require_backend
@@ -594,15 +594,22 @@ class DurableSession(RegisteredSession):
     def enqueue(self):
         terminal = self.request()['profile'] == 'developer' and os.path.lexists(self.record / 'terminal.sock')
         seconds = RUNTIME_SECONDS
+        file_limit = str(EXECUTOR_FILE_BYTES)
         paperclip = paperclip_run(self)
         if paperclip is not None:
             from paperclip_pc01 import CODEX_MODE, WORKER_SECONDS
 
             seconds = WORKER_SECONDS
+            if paperclip['mode'] == CODEX_MODE:
+                from paperclip_codex_fixture import APP_FILE_BYTES
+
+                # The trusted launcher retains the baseline soft limit. It
+                # gives only the sandboxed App Server the larger hard limit.
+                file_limit += ':' + str(APP_FILE_BYTES)
         limits = (['--property=RuntimeMaxSec=1800s', '--property=MemoryMax=3G',
                    '--property=LimitFSIZE=1G', '--property=TasksMax=512', '--property=CPUQuota=200%']
                   if terminal else [f'--property=RuntimeMaxSec={seconds}s',
-                                    '--property=MemoryMax=256M', '--property=LimitFSIZE=64K',
+                                    '--property=MemoryMax=256M', '--property=LimitFSIZE=' + file_limit,
                                     '--property=CPUQuota=100%'])
         if terminal:
             project = identifier(self.request()['project_id'])
