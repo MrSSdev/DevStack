@@ -1,7 +1,8 @@
 import { useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
-  AiPanel, type AiPanelProps, type AiProject, type AiSession, type PanelRead, type ProfileChangeRequest,
+  AiPanel, ProjectAccess, ProviderModelStatus, type AiProvider, type AiProject, type AiSession, type PanelList,
+  type PanelRead, type ProfileChangeRequest,
 } from '@/components/ai-panel'
 import '@/index.css'
 
@@ -9,18 +10,20 @@ const query = new URLSearchParams(location.search)
 document.documentElement.classList.toggle('dark', query.get('theme') === 'dark')
 const ready = <T,>(value: T): PanelRead<T> => ({ state: 'ready', value })
 
-const providers: AiPanelProps['providers'] = ready([
+const providers: PanelList<AiProvider> = ready([
   { id: 'local', name: 'Dostawca lokalny', state: 'ready', models: ready([
     { id: 'small', name: 'Model do pracy z kodem', state: 'ready' },
     { id: 'long', name: 'Model-' + 'bardzodługiidentyfikator'.repeat(4), state: 'unknown' },
   ]) },
   { id: 'remote', name: 'Dostawca zdalny', state: 'offline' },
 ])
-const projects: AiProject[] = [
+const projects: AiProject[] = ([
   { id: 'alpha', name: 'Katalog usług', access: ready('read-only'), sessionId: 'first-assignment' },
   { id: 'beta', name: 'Dokumentacja', access: ready('none') },
   { id: 'gamma', name: 'Projekt o nieznanym dostępie', access: { state: 'unknown' } },
-]
+] satisfies Omit<AiProject, 'developerAvailable' | 'availableServices'>[]).map(project => ({
+  ...project, developerAvailable: true, availableServices: [],
+}))
 const sessions: AiSession[] = [
   { id: 'session-alpha', agentName: 'Agent A', projectName: 'Katalog usług', state: 'running', stop: { state: 'available' } },
   { id: 'session-beta', agentName: 'Agent B', projectName: 'Dokumentacja', state: 'running', stop: { state: 'available' } },
@@ -56,7 +59,7 @@ function Fixture() {
       : item))
   }
 
-  function requestStop(id: string) {
+  function requestStop({ id }: AiSession) {
     stopRequests.push(id)
     setSessions(items => items.map(item => item.id === id ? { ...item, stop: { state: 'pending' } } : item))
   }
@@ -92,9 +95,10 @@ function Fixture() {
     },
   }
 
-  return <AiPanel providers={providers}
-    projectAccess={{ agent, projects: ready(projectData), selectedProjectId,
-      onProjectChange: setProject, onRequestProfileChange: requestProfile }}
+  return <AiPanel status={<ProviderModelStatus providers={providers} />}
+    projectAccess={<ProjectAccess agents={[agent]} selectedAgentId={agent.id} onAgentChange={() => {}}
+      projects={ready(projectData)} selectedProjectId={selectedProjectId} onProjectChange={setProject}
+      onRequestProfileChange={requestProfile} />}
     agentSessions={{ sessions: ready(sessionData), onRequestStop: requestStop }} />
 }
 
