@@ -26,7 +26,7 @@ class PaperclipMaintenance(unittest.TestCase):
         self.enterContext(patch.object(sessions, 'private_file', side_effect=lambda path, _: os.open(path, os.O_RDONLY)))
         self.enterContext(patch.object(sessions, 'registry_lock', side_effect=lambda **_: nullcontext()))
         self.enterContext(patch.object(sessions, 'update_read_lock', side_effect=nullcontext))
-        self.enterContext(patch.object(sessions, 'require_current_installation'))
+        self.verify_installation = Mock()
         self.enterContext(patch.object(pilot, 'load_policy', return_value={}))
         self.enterContext(patch.object(sessions, 'Journal'))
 
@@ -45,17 +45,17 @@ class PaperclipMaintenance(unittest.TestCase):
         with patch.object(maintenance, 'inventory', side_effect=lambda _: remaining.copy()), \
                 patch.object(maintenance, 'settle_target', side_effect=settle) as settle_exact:
             with self.assertRaisesRegex(sessions.SessionError, 'in progress'):
-                maintenance.change('disable', initial)
+                maintenance.change('disable', initial, verified_installation=self.verify_installation)
             pending = maintenance.read()
             self.assertEqual(pending['targets'], TARGETS)
             with self.assertRaises(pilot.Refused):
                 maintenance.require_open()
             interrupted = False
-            off = maintenance.change('disable', pending['revision'])
+            off = maintenance.change('disable', pending['revision'], verified_installation=self.verify_installation)
             self.assertEqual(off, {'state': 'confirmed', 'mode': 'off', 'revision': pending['revision']})
             self.assertEqual(maintenance.read()['targets'], TARGETS)
             self.assertEqual([call.args[0] for call in settle_exact.call_args_list], TARGETS + TARGETS)
-            opened = maintenance.change('enable', off['revision'])
+            opened = maintenance.change('enable', off['revision'], verified_installation=self.verify_installation)
             self.assertEqual(maintenance.require_open(), opened['revision'])
             self.assertNotEqual(opened['revision'], initial)
 

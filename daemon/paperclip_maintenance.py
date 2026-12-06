@@ -117,14 +117,14 @@ def operation_lock(deadline):
     raise sessions.SessionError('Paperclip maintenance timed out')
 
 
-def change(action, previous_revision):
+def change(action, previous_revision, *, verified_installation):
     if action not in ACTIONS:
         raise ValueError('Invalid Paperclip admission action')
     sessions.identifier(previous_revision)
     deadline = time.monotonic() + 18
     with sessions.update_read_lock():
         with operation_lock(deadline):
-            sessions.require_current_installation()
+            verified_installation()
             state = read()
             if state['revision'] != previous_revision:
                 raise StaleRevision('Paperclip admission revision changed')
@@ -159,13 +159,13 @@ def change(action, previous_revision):
         # durable fence prevents newly admitted runs, including on retry.
         for target in state['targets']:
             with operation_lock(deadline):
-                sessions.require_current_installation()
+                verified_installation()
                 if state != read():
                     raise StaleRevision('Paperclip admission revision changed')
                 settle_target(target)
 
         with operation_lock(deadline):
-            sessions.require_current_installation()
+            verified_installation()
             if state != read():
                 raise StaleRevision('Paperclip admission revision changed')
             if inventory(sessions.Journal()):

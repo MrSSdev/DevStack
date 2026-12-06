@@ -2002,7 +2002,7 @@ def main(argv):
             from paperclip_maintenance import StaleRevision, change
 
             try:
-                return change(action, revision)
+                return change(action, revision, verified_installation=require_current_installation)
             except StaleRevision as exc:
                 print('DevStack executor: ' + str(exc), file=sys.stderr)
                 raise SystemExit(PAPERCLIP_CAP_STALE_EXIT) from None

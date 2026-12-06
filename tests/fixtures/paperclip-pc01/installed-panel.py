@@ -302,7 +302,7 @@ class InstalledPanel:
                     ('read-only', 320), ('developer', 360), ('read-only', 320), ('none', 360), ('none', 360)]
         assert self.events[-1] == {'case': 'replacement-policy', 'verification': 'unknown'}
         assert [(event['target']['action'], event['width']) for event in self.events
-                if event['case'] == 'keyboard-paperclip-maintenance'] == [('disable', 320), ('enable', 360)]
+                if event['case'] == 'keyboard-paperclip-maintenance'] == [('disable', 320), ('enable', 360)] * 2
         mail = os.environ.get('PC01_WORKLOAD_MAIL') == '1'
         browser_changes = [(['browser'], 320), ([], 360)]
         if mail:
