@@ -70,6 +70,23 @@ class CodexFixtureOutput(unittest.TestCase):
 
 
 class CodexAssignedTask(unittest.TestCase):
+    def test_private_canary_uses_atomic_replacement_and_bounded_generations(self):
+        with TemporaryDirectory() as work:
+            home = Path(work)
+            canary = home / fixture.PRIVATE_CANARY
+            fixture.advance_private_canary(home)
+            with canary.open('rb') as previous:
+                fixture.advance_private_canary(home)
+                self.assertEqual(previous.read(), fixture.CANARY_PREFIX + b'1\n')
+                self.assertEqual(canary.read_bytes(), fixture.CANARY_PREFIX + b'2\n')
+                self.assertNotEqual(os.fstat(previous.fileno()).st_ino, canary.stat().st_ino)
+                self.assertEqual(canary.stat().st_mode & 0o777, 0o600)
+            fixture.advance_private_canary(home)
+            with self.assertRaisesRegex(ValueError, 'Unexpected private state generation'):
+                fixture.advance_private_canary(home)
+            self.assertEqual(canary.read_bytes(), fixture.CANARY_PREFIX + b'3\n')
+            self.assertEqual(sorted(home.iterdir()), [canary])
+
     def test_complete_frame_is_refused_if_lease_expires_during_validation(self):
         payload = task_payload({'title': 'Fixture', 'description': 'Read, edit, and test.'})
         deadline = 1_000_000_000

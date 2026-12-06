@@ -1,5 +1,6 @@
 """One enrolled synthetic App Server task in the existing executor cgroup."""
 import base64
+from contextlib import nullcontext
 import hashlib
 import http.server
 import json
@@ -8,8 +9,10 @@ from pathlib import Path
 import pwd
 import resource
 import select
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -22,6 +25,10 @@ APP_FILE_BYTES = 4 * 1024 * 1024
 APP_STATE_BYTES = 16 * 1024 * 1024
 APP_HOME = '/state/home'
 APP_RELAY = '/opt/pc01-codex-relay.py'
+PRIVATE_ROOT = Path('/run/devstack-pc01-codex-private-ci')
+PRIVATE_BYTES = 8 * 1024 * 1024
+PRIVATE_CANARY = 'private-state.canary'
+CANARY_PREFIX = b'devstack-pc01 private state generation '
 ENVIRONMENT = [{'environmentId': 'fixture', 'cwd': '/workspace'}]
 TASK_BYTES = 8192
 TASK_PREFIX = 'Assigned Paperclip task\n'
@@ -358,10 +365,15 @@ class AppWire:
                     raise ValueError('App Server rejected ' + method)
                 return message['result']
 
-    def task(self, task):
+    def task(self, task, *, private_state=False):
         self.request(1, 'initialize', {'clientInfo': {'name': 'devstack-pc01-fixture', 'version': '1'},
                                       'capabilities': {'experimentalApi': True}})
         self.send({'method': 'initialized'})
+        if private_state:
+            self.stage = 'account-read'
+            account = self.request(4, 'account/read', {'refreshToken': False})
+            if 'account' not in account or account['account'] is not None:
+                raise ValueError('The private state fixture must remain signed out')
         self.stage = 'thread-start'
         thread = self.request(2, 'thread/start', {
             'model': 'gpt-5.4', 'approvalPolicy': 'never', 'sandbox': 'read-only',
@@ -395,14 +407,17 @@ class AppWire:
                 return
 
 
-def app_config(home, executor, port, proof):
+def app_config(home, executor, port, proof, *, private_state=False):
     descriptors = (executor.stdout.fileno(), executor.stdin.fileno(), proof)
     arguments = ['-I', '-S', APP_RELAY, *map(str, descriptors)]
     (home / 'environments.toml').write_text(
         'default = "fixture"\ninclude_local = false\n[[environments]]\nid = "fixture"\n'
         f'program = "/usr/bin/python3"\nargs = {json.dumps(arguments)}\n', encoding='utf-8')
+    storage_config = (
+        'cli_auth_credentials_store = "file"\nsqlite_home = "/state/tmp"\nlog_dir = "/state/tmp"\n'
+        '[history]\npersistence = "none"\n' if private_state else '')
     (home / 'config.toml').write_text(
-        'model_provider = "offline-fixture"\nmodel = "gpt-5.4"\nweb_search = "disabled"\n'
+        'model_provider = "offline-fixture"\nmodel = "gpt-5.4"\nweb_search = "disabled"\n' + storage_config +
         '[model_providers.offline-fixture]\nname = "Offline fixture"\n'
         f'base_url = "http://127.0.0.1:{port}/v1"\nwire_api = "responses"\n'
         'requires_openai_auth = false\n[analytics]\nenabled = false\n'
@@ -414,10 +429,66 @@ def file_limit(size, command):
     return ['/usr/bin/prlimit', f'--fsize={size}:{size}', '--', *command]
 
 
-def app_sandbox(config):
-    # No host home, checkout, /run, system bus, or writable host mount. The
-    # entire local state budget, including SQLite and temporary files, is one
-    # tmpfs charged against the existing session memory limit.
+def private_fixture_home(account):
+    from project_isolation_preflight import protected_parents
+
+    home = PRIVATE_ROOT / 'home'
+    protected_parents(home)
+    directory = home.lstat()
+    fs = os.statvfs(home)
+    flags = os.ST_NOSUID | os.ST_NODEV | os.ST_NOEXEC
+    mounts = [line.split() for line in Path('/proc/self/mountinfo').read_text().splitlines()]
+    private_mount = [row[row.index('-') + 1] for row in mounts if row[4] == str(PRIVATE_ROOT)]
+    # The disposable runner explicitly mounts one bounded filesystem. A plain
+    # directory, symlink or any default install leaves this fixture unavailable.
+    if (private_mount != ['tmpfs'] or fs.f_flag & flags != flags or fs.f_flag & os.ST_RDONLY
+            or fs.f_blocks * fs.f_frsize != PRIVATE_BYTES or fs.f_files != 128
+            or not stat.S_ISDIR(directory.st_mode) or stat.S_IMODE(directory.st_mode) != 0o700
+            or (directory.st_uid, directory.st_gid) != (account.pw_uid, account.pw_gid)
+            or directory.st_dev != PRIVATE_ROOT.stat().st_dev):
+        raise ValueError('Unexpected synthetic private home')
+    return home
+
+
+def advance_private_canary(home):
+    path = home / PRIVATE_CANARY
+    choices = [CANARY_PREFIX + str(number).encode() + b'\n' for number in (1, 2, 3)]
+    next_generation = dict(zip([None, *choices[:-1]], choices))
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        old = nullcontext()
+    else:
+        old = os.fdopen(fd, 'rb')
+    with old as previous:
+        current = previous.read(128) if previous is not None else None
+        if current not in next_generation:
+            raise ValueError('Unexpected private state generation')
+        replacement = next_generation[current]
+        with tempfile.NamedTemporaryFile(dir=home, prefix='.canary-', delete=False) as pending:
+            try:
+                pending.write(replacement)
+                pending.flush()
+                os.fsync(pending.fileno())
+                os.replace(pending.name, path)
+            finally:
+                Path(pending.name).unlink(missing_ok=True)
+        directory_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+        if previous is not None:
+            previous.seek(0)
+            if previous.read(128) != current or os.fstat(previous.fileno()).st_ino == path.stat().st_ino:
+                raise ValueError('Private state was modified in place')
+        if path.read_bytes() != replacement:
+            raise ValueError('Private state replacement was incomplete')
+
+
+def app_sandbox(config, *, private_home=None):
+    # No checkout, host home, /run or system bus. Only the disposable storage
+    # fixture can add its pre-validated mount; scratch remains a per-run tmpfs.
     argv = ['/usr/bin/bwrap', '--unshare-user', '--disable-userns', '--unshare-pid',
             '--unshare-ipc', '--unshare-uts', '--cap-drop', 'ALL', '--die-with-parent',
             '--new-session', '--clearenv']
@@ -432,13 +503,18 @@ def app_sandbox(config):
                  '--perms', '0700', '--dir', '/state/tmp',
                  '--symlink', '/state/tmp', '/tmp',
                  '--ro-bind', str(CODEX), EXEC_CODEX, '--ro-bind', __file__, APP_RELAY))
+    if private_home is not None:
+        argv.extend(('--bind', str(private_home), APP_HOME))
     for name in ('config.toml', 'environments.toml'):
         argv.extend(('--ro-bind', str(config / name), APP_HOME + '/' + name))
     argv.extend(('--remount-ro', '/', '--chdir', APP_HOME,
                  '--setenv', 'PATH', '/usr/bin:/bin', '--setenv', 'LANG', 'C.UTF-8',
                  '--setenv', 'HOME', APP_HOME, '--setenv', 'CODEX_HOME', APP_HOME,
-                 '--setenv', 'TMPDIR', '/state/tmp',
-                 '--', EXEC_CODEX, 'app-server', '--listen', 'stdio://'))
+                 '--setenv', 'TMPDIR', '/state/tmp', '--'))
+    if private_home is None:
+        argv.extend((EXEC_CODEX, 'app-server', '--listen', 'stdio://'))
+    else:
+        argv.extend(('/usr/bin/python3', '-I', '-S', APP_RELAY, '--fixture-private-state'))
     return file_limit(APP_FILE_BYTES, argv)
 
 
@@ -466,6 +542,7 @@ def run(work, mapping, account, command, checkout_fds, deadline):
     config.mkdir(mode=0o700)
     env = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
     app_identity = identity(account.pw_uid, account.pw_gid)
+    private_home = private_fixture_home(account) if os.path.lexists(PRIVATE_ROOT) else None
     model = worker = app = wire = None
     proof_reader, proof_writer = os.pipe()
     stage = 'model-start'
@@ -492,12 +569,12 @@ def run(work, mapping, account, command, checkout_fds, deadline):
         worker = subprocess.Popen(file_limit(DEVELOPER_FILE_BYTES, command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, pass_fds=checkout_fds, cwd='/', env=env,
                                   **identity(mapping.runtime_uid, mapping.runtime_gid))
-        descriptors = app_config(config, worker, port, proof_writer)
+        descriptors = app_config(config, worker, port, proof_writer, private_state=private_home is not None)
         for entry in config.iterdir():
             entry.chmod(0o444)
         config.chmod(0o755)
         stage = 'app-start'
-        app_command = app_sandbox(config)
+        app_command = app_sandbox(config, private_home=private_home)
         require_live_lease(deadline)
         app = subprocess.Popen(app_command,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -510,7 +587,7 @@ def run(work, mapping, account, command, checkout_fds, deadline):
         proof_writer = None
         stage = 'turn'
         wire = AppWire(app, deadline)
-        wire.task(task)
+        wire.task(task, private_state=private_home is not None)
         stage = 'stdout-check'
         proofs, _, _ = select.select([proof_reader, 0], [], [], remaining(deadline))
         if proof_reader not in proofs or 0 in proofs or os.read(proof_reader, 1) != b'+':
@@ -542,7 +619,15 @@ def run(work, mapping, account, command, checkout_fds, deadline):
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] == ['--fixture-model']:
+    if sys.argv[1:] == ['--fixture-private-state']:
+        home = Path(APP_HOME)
+        if not os.getuid() or Path.cwd() != home or os.path.lexists(home / 'auth.json'):
+            raise ValueError('Unexpected private fixture caller')
+        with Path('/state/tmp/fixture-scratch').open('xb') as scratch:
+            scratch.write(b'new disposable App Server scratch\n')
+        advance_private_canary(home)
+        os.execv(EXEC_CODEX, [EXEC_CODEX, 'app-server', '--listen', 'stdio://'])
+    elif sys.argv[1:] == ['--fixture-model']:
         if os.getuid() != pwd.getpwnam(APP_ACCOUNT).pw_uid:
             raise ValueError('Unexpected Codex model caller')
         model_main()

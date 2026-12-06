@@ -57,6 +57,8 @@ BROWSER_CASES = BROWSER_HELD | {'workload-browser-no-consent', 'workload-browser
                                'workload-browser-cancel-after-navigation'}
 WORKLOAD_MAIL = os.environ.get('PC01_WORKLOAD_MAIL') == '1'
 WORKLOAD_CODEX = os.environ.get('PC01_WORKLOAD_CODEX') == '1'
+CODEX_PRIVATE_STATE = os.environ.get('PC01_CODEX_PRIVATE_STATE') == '1'
+CODEX_PRIVATE_ROOT = '/run/devstack-pc01-codex-private-ci'
 MAIL_CASES = {'workload-mail-no-consent', 'workload-mail-no-service', 'workload-mail-read-only',
               'workload-mail-capture', 'workload-mail-withdraw', 'workload-mail-withdrawn'}
 MAIL_BROWSER_CASE = 'workload-mail-retains-browser'
@@ -1959,13 +1961,17 @@ def live_codex_pair(session):
     if cmd('systemctl', 'show', '--property=ControlGroup', '--value', unit).stdout.strip() != group:
         return None
     script = '''
-import json, os, pwd, sys
+import hashlib, json, os, pwd, stat, sys, tomllib
 from pathlib import Path
 paths = Path('/sys/fs/cgroup' + sys.argv[1])
 found = {}
 networks = {}
 app_uid = pwd.getpwnam('devstack-pc01-codex').pw_uid
 app_mounts = None
+private = Path(sys.argv[4]) if sys.argv[4] else None
+if private:
+    backing = (private / 'home').stat()
+    private_device = f'{os.major(backing.st_dev)}:{os.minor(backing.st_dev)}'
 for entry in paths.rglob('cgroup.procs'):
     try:
         pids = entry.read_text().split()
@@ -1989,7 +1995,8 @@ for entry in paths.rglob('cgroup.procs'):
                 mounts = [line.split() for line in (proc / 'mountinfo').read_text().splitlines()]
                 writable = {row[4] for row in mounts if 'rw' in row[5].split(',')}
                 # /dev/null is a character device and has no backing state.
-                assert writable - {'/dev/null'} == {'/state'}, writable
+                expected = {'/state', '/state/home'} if private else {'/state'}
+                assert writable - {'/dev/null'} == expected, writable
                 state, = (row for row in mounts if row[4] == '/state')
                 assert state[state.index('-') + 1] == 'tmpfs'
                 statvfs = os.statvfs(root / 'state')
@@ -2001,6 +2008,36 @@ for entry in paths.rglob('cgroup.procs'):
                 app_mounts = {'state_bytes': state_bytes, 'writable_storage': '/state',
                               'sampled_used_bytes': used_bytes, 'checkout_visible': False,
                               'configuration_readonly': True}
+                if private:
+                    home = root / 'state/home'
+                    assert os.path.samestat(home.stat(), backing)
+                    assert not os.path.lexists(root / str(private).lstrip('/'))
+                    private_mount, = [row for row in mounts if row[2] == private_device]
+                    assert private_mount[4] == '/state/home'
+                    private_fs = os.statvfs(home)
+                    flags = os.ST_NOSUID | os.ST_NODEV | os.ST_NOEXEC
+                    assert private_fs.f_flag & flags == flags and not private_fs.f_flag & os.ST_RDONLY
+                    assert private_fs.f_frsize * private_fs.f_blocks == 8 * 1024 * 1024
+                    assert private_fs.f_files == 128
+                    assert stat.S_IMODE(backing.st_mode) == 0o700 and backing.st_uid == app_uid
+                    assert (root / 'state/tmp/fixture-scratch').is_file()
+                    assert (root / 'state/tmp').stat().st_dev != backing.st_dev
+                    assert not (home / 'auth.json').exists()
+                    config = tomllib.loads((home / 'config.toml').read_text())
+                    assert config['cli_auth_credentials_store'] == 'file'
+                    canary = home / 'private-state.canary'
+                    canary_stat = canary.lstat()
+                    assert stat.S_IMODE(canary_stat.st_mode) == 0o600 and canary_stat.st_uid == app_uid
+                    assert stat.S_ISREG(canary_stat.st_mode) and canary_stat.st_nlink == 1
+                    assert 0 < canary_stat.st_size <= 64
+                    app_mounts['private_state'] = {
+                        'device': private_device, 'backing_inode': backing.st_ino,
+                        'canary_inode': canary_stat.st_ino,
+                        'canary_digest': hashlib.sha256(canary.read_bytes()).hexdigest(),
+                        'aggregate_bytes': private_fs.f_frsize * private_fs.f_blocks,
+                        'inode_limit': private_fs.f_files, 'configured_store': 'file',
+                        'mount_namespace': (proc / 'ns/mnt').stat().st_ino,
+                    }
             elif args == [b'/opt/pc01-codex', b'exec-server', b'--listen', b'stdio']:
                 size_limit = 1024 ** 3
                 root = proc / 'root'
@@ -2011,6 +2048,10 @@ for entry in paths.rglob('cgroup.procs'):
                 assert flags & mask == mask and not flags & os.ST_RDONLY
                 assert not os.path.lexists(root / 'state/home')
                 assert not os.path.lexists(root / ('run/' + sys.argv[2] + '/codex-config'))
+                if private:
+                    assert not os.path.lexists(root / str(private).lstrip('/'))
+                    assert not any(line.split()[2] == private_device
+                                   for line in (proc / 'mountinfo').read_text().splitlines())
                 role = 'executor'
             else:
                 continue
@@ -2031,10 +2072,29 @@ assert app_mounts is not None
 print(json.dumps({'processes': found, 'app_storage': app_mounts}))
 '''
     result = admin('/usr/bin/python3', '-I', '-S', '-c', script, group, unit.removesuffix('.service'), PROJECTS / A,
+                   CODEX_PRIVATE_ROOT if CODEX_PRIVATE_STATE else '',
                    check=False)
     if result.returncode != 0 and result.stderr:
         raise AssertionError(result.stderr)
     return (group, json.loads(result.stdout)) if result.returncode == 0 else None
+
+
+def verify_private_mount_cleanup(proof):
+    script = '''
+import sys
+from pathlib import Path
+namespace, device, root = sys.argv[1:]
+matches = [row[4] for line in Path('/proc/self/mountinfo').read_text().splitlines()
+           if (row := line.split())[2] == device]
+assert matches == [root], matches
+for needle in Path('/proc').glob('[0-9]*/ns/mnt'):
+    try:
+        assert str(needle.stat().st_ino) != namespace, 'App sandbox mount namespace survived settlement'
+    except (FileNotFoundError, ProcessLookupError, PermissionError):
+        continue
+'''
+    admin('/usr/bin/python3', '-I', '-S', '-c', script,
+          str(proof['mount_namespace']), proof['device'], CODEX_PRIVATE_ROOT)
 
 
 def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
@@ -2068,7 +2128,9 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
 
     admin('systemctl', 'start', SOCKET)
     positive_failed = False
-    for action in ('passed', 'stopped', 'revoked'):
+    previous_private_state = None
+    state_runs, state_sessions = set(), set()
+    for generation, action in enumerate(('passed', 'stopped', 'revoked'), start=1):
         case = 'codex-' + action
         data_path.unlink(missing_ok=True)
         task_input.write_text('before\n')
@@ -2103,6 +2165,18 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
                                   paperclip.receipts(issue, run, agent), sid)
             raise
         max_sampled_state_bytes = observation['app_storage']['sampled_used_bytes']
+        if CODEX_PRIVATE_STATE:
+            assert run not in state_runs and sid not in state_sessions
+            state_runs.add(run)
+            state_sessions.add(sid)
+            private = observation['app_storage']['private_state']
+            expected_canary = f'devstack-pc01 private state generation {generation}\n'.encode()
+            assert private['canary_digest'] == hashlib.sha256(expected_canary).hexdigest()
+            if previous_private_state is not None:
+                for key in ('device', 'backing_inode'):
+                    assert private[key] == previous_private_state[key]
+                assert private['canary_inode'] != previous_private_state['canary_inode']
+            previous_private_state = private
         if action == 'stopped':
             receipt = cases.settlement(sid, run, 'authorized', 'stopped')
         elif action == 'revoked':
@@ -2192,6 +2266,12 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
         verify_drain(sid, group)
         for process in observation['processes'].values():
             admin('test', '!', '-e', f"/proc/{process['pid']}")
+        if CODEX_PRIVATE_STATE:
+            verify_private_mount_cleanup(private)
+            large_fixture['private_state_verified'] = {
+                'canary_generation': generation, 'fresh_scratch': True,
+                'executor_has_no_state_mount': True, 'app_mount_removed': True,
+            }
         if action != 'revoked':
             SUPPORT['session_command']('grant', 'none', local[A], AGENT)
         cases.record(case, issue=issue, run=run, session=sid, comment=comment,

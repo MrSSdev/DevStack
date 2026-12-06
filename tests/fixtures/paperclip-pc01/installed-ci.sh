@@ -11,6 +11,9 @@ unit=devstack-pc01-paperclip-ci
 work=$(mktemp -d /tmp/devstack-pc01-installed.XXXXXX)
 account_created=false
 codex_fixture_created=false
+private_state=/run/devstack-pc01-codex-private-ci
+private_state_created=false
+private_state_mounted=false
 units_installed=false
 old_bwrap=
 backport_installed=false
@@ -29,6 +32,16 @@ cleanup() {
     sudo systemctl stop "$unit" || result=1
     sudo userdel "$account" || result=1
     sudo rm -rf -- "$state"
+  fi
+  if [[ $private_state_mounted == true ]]; then
+    if sudo umount -- "$private_state" && ! mountpoint -q "$private_state"; then
+      printf 'PASS disposable private state backing unmounted\n'
+    else
+      result=1
+    fi
+  fi
+  if [[ $private_state_created == true ]]; then
+    sudo rmdir -- "$private_state" || result=1
   fi
   if [[ $codex_fixture_created == true ]]; then
     sudo userdel devstack-pc01-codex || result=1
@@ -167,6 +180,16 @@ if [[ ${PC01_WORKLOAD_CODEX:-} == 1 ]]; then
   sudo install -d -o root -g root -m 0755 /opt/devstack-pc01-codex
   sudo install -o root -g root -m 0755 "$work/codex" /opt/devstack-pc01-codex/codex
   printf 'codex_source=%s archive_integrity=sha512-%s\n' "$codex_pin" "$codex_integrity" >> "$PC01_EVIDENCE_DIR/upstream.txt"
+fi
+if [[ ${PC01_CODEX_PRIVATE_STATE:-} == 1 ]]; then
+  [[ $codex_fixture_created == true && $INSTALL_MODE == fresh ]]
+  sudo mkdir -m 0711 -- "$private_state"
+  private_state_created=true
+  sudo mount -t tmpfs -o size=8m,nr_inodes=128,mode=0711,nosuid,nodev,noexec tmpfs "$private_state"
+  private_state_mounted=true
+  sudo install -d -m 0700 -o devstack-pc01-codex -g devstack-pc01-codex "$private_state/home"
+  sudo install -m 0600 -o devstack-pc01-codex -g devstack-pc01-codex /dev/null "$private_state/home/config.toml"
+  sudo install -m 0600 -o devstack-pc01-codex -g devstack-pc01-codex /dev/null "$private_state/home/environments.toml"
 fi
 if [[ ${PC01_WORKLOAD_BROWSER:-} == 1 ]]; then
   bash tests/programmer-installed-ci.sh chrome-only
