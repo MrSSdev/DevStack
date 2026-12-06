@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'daemon'))
 sys.path.insert(0, str(ROOT / 'tests/fixtures/llama_cpp'))
 import ai_project_tools as tools
+import devstackd
 import local_ai as ai
 from server import serve_fixture
 
@@ -23,6 +24,21 @@ def configured_transport(fixture, **timeouts):
 
 
 class LocalModel(unittest.TestCase):
+    def test_panel_rpc_rejects_chat_operations_before_entering_adapter(self):
+        scope = {'project': 'a' * 32, 'session': 'b' * 32}
+        with patch.object(ai, 'admin_enabled', return_value=True), \
+             patch.object(devstackd, '_local_ai', None), \
+             patch.object(ai, 'LocalAI') as adapter:
+            for operation, data in (
+                ('ai_chat', {**scope, 'model': 'fixture-text-model', 'prompt': 'Read the fixture.'}),
+                ('ai_response', scope),
+                ('ai_cancel', {**scope, 'response': 'c' * 32}),
+            ):
+                with self.subTest(operation=operation):
+                    result = json.loads(devstackd.handle(json.dumps({'op': operation, 'data': data}).encode()))
+                    self.assertEqual(result, {'ok': False, 'error': 'Nieobslugiwana operacja.'})
+            adapter.assert_not_called()
+
     def test_chat_timeout_config_defaults_bounds_and_scope(self):
         endpoint = {'host': '127.0.0.1', 'port': 8123}
         adapter = ai.LocalAI(lambda: {'llama_cpp': endpoint})

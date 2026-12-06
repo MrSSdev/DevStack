@@ -61,7 +61,6 @@ function ProfileOptions({ confirmed, services, developerAvailable, availableServ
   pending: boolean
   onRequest?: (profile: AccessProfile, services?: DeveloperService[]) => void
 }) {
-  const group = useId()
   const [draft, setDraft] = useState(confirmed)
   const [selection, setSelection] = useState<DeveloperService[]>(confirmed === 'developer' ? services ?? [] : [...serviceIds])
   const selectedServices = availableServices.filter(service => selection.includes(service))
@@ -75,24 +74,8 @@ function ProfileOptions({ confirmed, services, developerAvailable, availableServ
   </ul>
 
   return <div className="space-y-3">
-    <fieldset disabled={pending} className="min-w-0 space-y-1.5">
-      <legend className="mb-1 text-sm font-medium">Wybierz profil dostępu</legend>
-      {profileIds.map(profile => {
-        const id = group + profile
-        const { name, description } = profiles[profile]
-        return <label key={profile} className="flex gap-2 rounded-md border px-2.5 py-2 has-checked:bg-secondary/30">
-          <input type="radio" name={group} value={profile} checked={draft === profile}
-            disabled={profile === 'developer' && !developerAvailable}
-            aria-labelledby={id} aria-describedby={id + '-description'}
-            className="mt-0.5 size-4 shrink-0 accent-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-            onChange={() => setDraft(profile)} />
-          <span className="min-w-0">
-            <span id={id} className="block text-sm font-medium">{name}</span>
-            <span id={id + '-description'} className="block text-xs text-muted-foreground">{description}</span>
-          </span>
-        </label>
-      })}
-    </fieldset>
+    <ProfileRadios labels={profiles} selected={draft} onChange={setDraft} disabled={pending}
+      available={developerAvailable ? profileIds : ['none', 'read-only']} />
     {!developerAvailable && <p role="status" className="text-sm text-muted-foreground">
       Uruchamianie sesji Deweloper jest niedostępne. Sprawdź publikację DevStack Tools.
     </p>}
@@ -117,10 +100,52 @@ function ProfileOptions({ confirmed, services, developerAvailable, availableServ
   </div>
 }
 
+export function ProfileRadios({ labels, selected, available, disabled, onChange }: {
+  labels: typeof profiles
+  selected: AccessProfile
+  available: readonly AccessProfile[]
+  disabled: boolean
+  onChange: (profile: AccessProfile) => void
+}) {
+  const group = useId()
+  return <fieldset disabled={disabled} className="min-w-0 space-y-1.5">
+    <legend className="mb-1 text-sm font-medium">Wybierz profil dostępu</legend>
+    {profileIds.map(profile => {
+      const id = group + profile
+      const { name, description } = labels[profile]
+      return <label key={profile} className="flex gap-2 rounded-md border px-2.5 py-2 has-checked:bg-secondary/30">
+        <input type="radio" name={group} value={profile} checked={selected === profile}
+          disabled={!available.includes(profile)} aria-labelledby={id} aria-describedby={id + '-description'}
+          className="mt-0.5 size-4 shrink-0 accent-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+          onChange={() => onChange(profile)} />
+        <span className="min-w-0">
+          <span id={id} className="block text-sm font-medium">{name}</span>
+          <span id={id + '-description'} className="block text-xs text-muted-foreground">{description}</span>
+        </span>
+      </label>
+    })}
+  </fieldset>
+}
+
+export function ProjectPicker({ projects, selected, onChange }: {
+  projects: readonly { id: string; name: string }[]
+  selected: string
+  onChange: (id: string) => void
+}) {
+  const id = useId()
+  return <div className="space-y-1">
+    <label htmlFor={id} className="block text-sm font-medium">Projekt</label>
+    <select id={id} value={selected} onChange={event => onChange(event.currentTarget.value)}
+      className="h-9 w-full min-w-0 rounded-md border border-button-border bg-background px-3 text-sm text-foreground shadow-xs outline-none focus-visible:ring-2 focus-visible:ring-ring">
+      <option value="" disabled>Wybierz projekt</option>
+      {projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
+    </select>
+  </div>
+}
+
 export function ProjectAccess({ agents, selectedAgentId, onAgentChange, projects, selectedProjectId,
   onProjectChange, onRequestProfileChange }: ProjectAccessProps) {
   const titleId = useId()
-  const selectId = useId()
   const agentId = useId()
   const agent = agents.find(item => item.id === selectedAgentId)
   const items = projects.state === 'ready' ? projects.value : []
@@ -142,14 +167,7 @@ export function ProjectAccess({ agents, selectedAgentId, onAgentChange, projects
                 {agents.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
               </select>
             </div>
-            <div className="space-y-1">
-              <label htmlFor={selectId} className="block text-sm font-medium">Projekt</label>
-              <select id={selectId} value={project?.id ?? ''} onChange={event => onProjectChange(event.currentTarget.value)}
-                className="h-9 w-full min-w-0 rounded-md border border-button-border bg-background px-3 text-sm text-foreground shadow-xs outline-none focus-visible:ring-2 focus-visible:ring-ring">
-                <option value="" disabled>Wybierz projekt</option>
-                {items.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-              </select>
-            </div>
+            <ProjectPicker projects={items} selected={project?.id ?? ''} onChange={onProjectChange} />
             {project && agent && <>
               {project.access.state === 'ready' ? <>
                 <div role="status" className="flex flex-wrap items-center gap-2 text-sm">

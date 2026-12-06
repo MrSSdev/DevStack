@@ -1,0 +1,172 @@
+import type { AccessProfile } from '@/components/ai-panel/project-access'
+
+export const paperclipRoutes = {
+  state: '/api/paperclip/admin/state',
+  access: '/api/paperclip/admin/access',
+  stop: '/api/paperclip/admin/stop',
+  maintenance: '/api/paperclip/admin/maintenance',
+} as const
+
+export const paperclipServices = ['browser', 'private_mail'] as const
+export type PaperclipService = typeof paperclipServices[number]
+export type PaperclipCap = { profile: AccessProfile; revision: string; services?: readonly PaperclipService[] }
+type Consent = 'on' | 'off'
+type PaperclipServiceState = {
+  consent: Consent | 'unknown'
+  supported: boolean | null
+  effective: 'active' | 'inactive' | 'unknown'
+  set_consent: [] | [Consent]
+}
+export type PaperclipProject = {
+  project_id: string
+  name: string
+  cap: PaperclipCap | null
+  access: { state: 'confirmed'; profile: AccessProfile } | { state: 'unknown' | 'recovery_required' }
+  set_cap_profiles: AccessProfile[]
+  browser?: unknown
+  private_mail?: unknown
+}
+export type RunTarget = Readonly<{ project_id: string; session_id: string; run_id: string }>
+export type PaperclipRun = RunTarget & { state: 'starting' | 'running' | 'stopping' | 'recovery_required'; can_stop: boolean }
+export type ProjectCapChange = Readonly<{ project_id: string; previous_revision: string } & (
+  { profile: AccessProfile; services?: never } | { profile: 'developer'; services: readonly PaperclipService[] }
+)>
+export type AdmissionChange = Readonly<{ action: 'enable' | 'disable'; previous_revision: string }>
+export type PaperclipSnapshot = {
+  admission?: unknown
+  integration: { state: 'blocked' | 'unknown' | 'verified'; reason?: unknown }
+  projects: PaperclipProject[]
+  active: { state: 'confirmed'; runs: PaperclipRun[] } | { state: 'unknown' }
+}
+
+const record = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+const nonempty = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0
+const localId = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{32}$/.test(value)
+const runId = (value: unknown): value is string =>
+  typeof value === 'string' && value !== '00000000-0000-0000-0000-000000000000' &&
+  /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value)
+const profile = (value: unknown): value is AccessProfile =>
+  value === 'none' || value === 'read-only' || value === 'developer'
+const cap = (value: unknown): value is PaperclipCap => record(value) && profile(value.profile) && nonempty(value.revision)
+const distinct = (values: readonly unknown[]) => new Set(values).size === values.length
+
+function sameSelection(value: unknown, selection: readonly PaperclipService[]) {
+  return Array.isArray(value) && value.length === selection.length && selection.every((item, index) => value[index] === item)
+}
+
+function serviceSelection(value: unknown): value is readonly PaperclipService[] {
+  return Array.isArray(value) && sameSelection(value, paperclipServices.filter(service => value.includes(service)))
+}
+
+function serviceState(value: unknown): value is PaperclipServiceState {
+  return record(value) && (value.consent === 'on' || value.consent === 'off' || value.consent === 'unknown') &&
+    (value.supported === null || typeof value.supported === 'boolean') &&
+    (value.effective === 'active' || value.effective === 'inactive' || value.effective === 'unknown') &&
+    Array.isArray(value.set_consent) && (value.set_consent.length === 0 || (value.set_consent.length === 1 &&
+      (value.set_consent[0] === 'on' || value.set_consent[0] === 'off')))
+}
+
+function project(value: unknown): value is PaperclipProject {
+  if (!record(value) || !localId(value.project_id) || !nonempty(value.name) ||
+      (value.cap !== null && !cap(value.cap)) || !record(value.access) ||
+      !Array.isArray(value.set_cap_profiles) || !value.set_cap_profiles.every(profile) || !distinct(value.set_cap_profiles)) return false
+  const access = value.access
+  return access.state === 'unknown' || access.state === 'recovery_required' || (access.state === 'confirmed' && profile(access.profile))
+}
+
+function run(value: unknown): value is PaperclipRun {
+  return record(value) && localId(value.project_id) && localId(value.session_id) && runId(value.run_id) &&
+    typeof value.can_stop === 'boolean' &&
+    (value.state === 'starting' || value.state === 'running' || value.state === 'stopping' || value.state === 'recovery_required')
+}
+
+export function isPaperclipSnapshot(value: unknown): value is PaperclipSnapshot {
+  if (!record(value) || !record(value.integration) || !record(value.active) || !Array.isArray(value.projects) ||
+      !value.projects.every(project) || !distinct(value.projects.map(item => item.project_id))) return false
+  const { integration, active } = value
+  if (integration.state !== 'blocked' && integration.state !== 'unknown' && integration.state !== 'verified') return false
+  return active.state === 'unknown' || (active.state === 'confirmed' && Array.isArray(active.runs) &&
+    active.runs.every(run) && distinct(active.runs.map(item => item.session_id)) && distinct(active.runs.map(item => item.run_id)))
+}
+
+export function paperclipAdmission(snapshot: PaperclipSnapshot | undefined):
+  { mode: 'open' | 'draining' | 'off'; change?: AdmissionChange } | undefined {
+  const state = snapshot?.admission
+  if (!record(state) || !localId(state.revision) ||
+      (state.mode !== 'open' && state.mode !== 'draining' && state.mode !== 'off')) return
+  const { action, mode } = state
+  if (action === null) return { mode }
+  if ((action === 'enable' && mode === 'off') || (action === 'disable' && mode !== 'off')) {
+    return { mode, change: { action, previous_revision: state.revision } }
+  }
+}
+
+export function confirmsAdmission(value: unknown, change: AdmissionChange) {
+  return record(value) && value.state === 'confirmed' && localId(value.revision) &&
+    (change.action === 'enable' ? value.mode === 'open' && value.revision !== change.previous_revision : value.mode === 'off')
+}
+
+export function samePaperclipRun(left: RunTarget, right: RunTarget) {
+  return left.project_id === right.project_id && left.session_id === right.session_id && left.run_id === right.run_id
+}
+
+const profileRank: Record<AccessProfile, number> = { none: 0, 'read-only': 1, developer: 2 }
+
+export function capChangeNeedsDrain(previous: AccessProfile, next: AccessProfile) {
+  return next === 'none' || profileRank[next] < profileRank[previous]
+}
+
+export function paperclipServiceState(project: PaperclipProject, integration: PaperclipSnapshot['integration'],
+  service: PaperclipService) {
+  const { cap } = project
+  const observation = project[service]
+  if (cap?.profile !== 'developer' || !localId(cap.revision) || !serviceSelection(cap.services) ||
+      !serviceState(observation) || observation.consent !== (cap.services.includes(service) ? 'on' : 'off')) return
+  const blocked = integration.state === 'blocked' || integration.reason === 'disabled'
+  if (observation.effective === 'active' && (observation.consent !== 'on' || blocked)) return
+  const [action] = observation.set_consent
+  if ((action === 'on' && (blocked || observation.supported !== true)) ||
+      (action === observation.consent && project.access.state !== 'recovery_required')) return
+  const selection = action && paperclipServices.filter(item =>
+    item === service ? action === 'on' : cap.services?.includes(item))
+  return { action, selection, consent: observation.consent, supported: observation.supported, effective: observation.effective }
+}
+
+export function selectedServiceChange(project: PaperclipProject, integration: PaperclipSnapshot['integration'],
+  change: ProjectCapChange) {
+  if (!serviceSelection(change.services)) return
+  const matches = paperclipServices.flatMap(service => {
+    const current = paperclipServiceState(project, integration, service)
+    return current?.action && current.selection && sameSelection(change.services, current.selection)
+      ? [{ service, action: current.action, consent: current.consent }] : []
+  })
+  if (matches.length === 1) return matches[0]
+}
+
+export function confirmsCapChange(value: unknown, change: ProjectCapChange, previous: AccessProfile,
+  service?: { action: Consent; consent: Consent }) {
+  if (!record(value) || value.state !== 'confirmed' || value.project_id !== change.project_id || !cap(value.cap) ||
+      value.cap.profile !== change.profile) return false
+  if (change.services) {
+    return service !== undefined && localId(value.cap.revision) &&
+      (service.action === service.consent || value.cap.revision !== change.previous_revision) &&
+      sameSelection(value.cap.services, change.services) &&
+      (value.drain === 'confirmed' || (service.action === 'on' && value.drain === 'not_required'))
+  }
+  return (change.profile === previous || value.cap.revision !== change.previous_revision) &&
+    (value.drain === 'confirmed' || (!capChangeNeedsDrain(previous, change.profile) && value.drain === 'not_required'))
+}
+
+const outcomeLabels = {
+  stopped: 'Zatrzymano uruchomienie', passed: 'Uruchomienie zakończone pomyślnie',
+  revoked: 'Cofnięto dostęp w trakcie uruchomienia', 'timed-out': 'Upłynął limit czasu uruchomienia',
+  'probe-failed': 'Uruchomienie zakończone niepowodzeniem',
+}
+
+export function confirmedStopOutcome(value: unknown, target: RunTarget) {
+  if (!record(value) || value.settlement !== 'confirmed' || value.project_id !== target.project_id ||
+      value.session_id !== target.session_id || value.run_id !== target.run_id || typeof value.outcome !== 'string' ||
+      !Object.hasOwn(outcomeLabels, value.outcome)) return undefined
+  return { stopped: value.outcome === 'stopped', label: outcomeLabels[value.outcome as keyof typeof outcomeLabels] }
+}
