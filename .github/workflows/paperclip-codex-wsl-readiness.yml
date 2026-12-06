@@ -42,11 +42,18 @@ jobs:
           set -euo pipefail
           [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted ]]
           work=$(mktemp -d "$RUNNER_TEMP/pc01-connect.XXXXXX")
+          if systemctl is-active --quiet squid.service; then
+            echo 'The runner already has an active Squid service' >&2
+            exit 1
+          fi
           sudo systemctl mask --runtime squid.service
           trap 'sudo systemctl unmask --runtime squid.service; rm -rf -- "$work"' EXIT
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends squid python3-websockets iproute2
-          ! systemctl is-active --quiet squid.service
+          if systemctl is-active --quiet squid.service; then
+            echo 'Squid must stay stopped in the host namespace' >&2
+            exit 1
+          fi
           dpkg-query -W squid python3-websockets
           pin=29eb79e9866b3262a777fdf8195c1b9e63684c91
           integrity='6cCZJaZL17tiTAvhd1Pirt8vsV1dP8CfG94+IHygUO4m24oYLQrIInJJLyKzcMv/uUonbu1dF2JmcXhA/s5bsg=='
@@ -59,4 +66,7 @@ jobs:
           chmod 0755 "$work/codex"
           sudo /usr/bin/unshare --net -- /usr/bin/python3 -I tests/fixtures/paperclip-pc01/codex-connect-readiness.py \
             "$work/codex" "$(id -u)" "$(id -g)"
-          ! systemctl is-active --quiet squid.service
+          if systemctl is-active --quiet squid.service; then
+            echo 'Unexpected Squid service in the host namespace' >&2
+            exit 1
+          fi
