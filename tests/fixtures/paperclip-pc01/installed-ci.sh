@@ -168,6 +168,12 @@ if [[ ${PC01_WORKLOAD_CODEX:-} == 1 ]]; then
   sudo install -o root -g root -m 0755 "$work/codex" /opt/devstack-pc01-codex/codex
   printf 'codex_source=%s archive_integrity=sha512-%s\n' "$codex_pin" "$codex_integrity" >> "$PC01_EVIDENCE_DIR/upstream.txt"
 fi
+if [[ ${PC01_WORKLOAD_CODEX_TRANSPORT:-} == 1 ]]; then
+  [[ ${PC01_WORKLOAD_CODEX:-} == 1 && $INSTALL_MODE == fresh ]]
+  sudo apt-get install -y --no-install-recommends python3-websockets
+  [[ -x /usr/lib/systemd/systemd-socket-proxyd ]]
+  dpkg-query -W systemd python3-websockets | tee "$PC01_EVIDENCE_DIR/transport-packages.txt"
+fi
 if [[ ${PC01_WORKLOAD_BROWSER:-} == 1 ]]; then
   bash tests/programmer-installed-ci.sh chrome-only
 fi
