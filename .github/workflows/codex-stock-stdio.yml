@@ -20,13 +20,14 @@ jobs:
     timeout-minutes: 10
     env:
       TOPIC_SHA: ${{ github.event.pull_request.head.sha }}
-      EVIDENCE: ${{ runner.temp }}/codex-stock-stdio-evidence
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - name: Verify the pinned release and run the isolated stock task
+        env:
+          EVIDENCE: ${{ runner.temp }}/codex-stock-stdio-evidence
         run: |
           set -Eeuo pipefail
           mkdir "$EVIDENCE"
