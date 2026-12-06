@@ -7,6 +7,7 @@ from pathlib import Path
 import pwd
 import re
 import select
+import socket
 import ssl
 import subprocess
 import sys
@@ -153,6 +154,8 @@ def serve_wss():
     from websockets.sync.server import serve
     from threading import Thread
 
+    if not os.path.samestat(os.stat('/proc/self/ns/net'), namespace_identity(UPSTREAM)):
+        raise ValueError('Synthetic WSS must use only its isolated upstream namespace')
     ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ssl_context.load_cert_chain(TLS_DIR / 'origin.pem', TLS_DIR / 'origin-key.pem')
 
@@ -161,7 +164,7 @@ def serve_wss():
             ws.send(MARKER)
 
     with serve(session, ORIGIN4, WSS, ssl=ssl_context, ping_interval=None) as ipv4, \
-            serve(session, ORIGIN6, WSS, ssl=ssl_context, ping_interval=None) as ipv6:
+            serve(session, ORIGIN6, WSS, family=socket.AF_INET6, ssl=ssl_context, ping_interval=None) as ipv6:
         threads = [Thread(target=server.serve_forever, daemon=True) for server in (ipv4, ipv6)]
         for thread in threads:
             thread.start()
@@ -179,7 +182,7 @@ def client(target, permitted):
     address = f'[{target}]' if ':' in target else target
     context = ssl.create_default_context(cafile=str(TLS_DIR / 'ca.pem'))
     try:
-        with connect(f'wss://{address}:{WSS}/', ssl=context, proxy=None, open_timeout=0.3,
+        with connect(f'wss://{address}:{WSS}/', ssl=context, proxy=None, open_timeout=1 if permitted else 0.3,
                      close_timeout=0.2, ping_interval=None) as ws:
             ws.send(MARKER)
             assert ws.recv(timeout=0.5) == MARKER
