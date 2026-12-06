@@ -1,4 +1,5 @@
 """One enrolled synthetic App Server task in the existing executor cgroup."""
+import base64
 import hashlib
 import http.server
 import json
@@ -24,6 +25,8 @@ APP_RELAY = '/opt/pc01-codex-relay.py'
 ENVIRONMENT = [{'environmentId': 'fixture', 'cwd': '/workspace'}]
 APP_OUTPUT = b'pc01 application output row\n' * 4096 + b'pc01-codex-application-pass\n'
 APP_OUTPUT_DIGEST = hashlib.sha256(APP_OUTPUT).digest()
+# Codex 0.170.0's own serialized Exec Server stdio message ceiling.
+STOCK_STDIO_MESSAGE_BYTES = 64 * 1024 * 1024
 STEPS = (
     ('read', 'cat pc01-codex.txt', 'before'),
     ('edit', "printf '%s\\n' after > pc01-codex.txt && cat pc01-codex.txt", 'after'),
@@ -64,28 +67,88 @@ def prepare(resources, work, view_fd, mapping, deadline):
     return lambda: run(work, mapping, account, command, (checkout, seccomp), deadline)
 
 
-def relay_bytes(source, destination):
+def relay_bytes(source, destination, observe=None):
     try:
         while block := os.read(source, 65536):
             pending = memoryview(block)
             while pending:
                 pending = pending[os.write(destination, pending):]
+            if observe is not None:
+                observe(block)
     except BrokenPipeError:
         pass
     finally:
         os.close(destination)
 
 
+class FixtureOutput:
+    """Passive proof of the stock Exec Server stdout stream in the fixture relay."""
+
+    def __init__(self, proof):
+        self.proof = proof
+        self.pending = bytearray()
+        self.outputs = {}
+        self.exits = set()
+        self.finished = False
+
+    def __call__(self, block):
+        if self.finished:
+            return
+        try:
+            self.observe(block)
+        except (OSError, TypeError, ValueError, KeyError):
+            # A witness failure leaves the ordinary relay unaffected. The
+            # supervisor will refuse a success receipt without the proof.
+            self.finished = True
+            self.pending.clear()
+
+    def observe(self, block):
+        # The relay has already copied this block verbatim. The fixture
+        # witnesses notifications without framing, filtering or proxying RPCs.
+        self.pending.extend(block)
+        while (separator := self.pending.find(b'\n')) >= 0:
+            line = bytes(self.pending[:separator])
+            del self.pending[:separator + 1]
+            if len(line) > STOCK_STDIO_MESSAGE_BYTES:
+                raise ValueError('The stock fixture message exceeds its stdio bound')
+            self.record(json.loads(line))
+        if len(self.pending) > STOCK_STDIO_MESSAGE_BYTES:
+            raise ValueError('The stock fixture message exceeds its stdio bound')
+
+    def record(self, message):
+        method = message.get('method')
+        if method not in ('process/output', 'process/exited'):
+            return
+        params = message['params']
+        process = params['processId']
+        if method == 'process/exited':
+            if params['exitCode'] == 0:
+                self.exits.add(process)
+        elif params['stream'] == 'stdout':
+            digest, size, last = self.outputs.get(process, (None, 0, -1))
+            if digest is None:
+                digest = hashlib.sha256()
+            chunk = base64.b64decode(params['chunk'], validate=True)
+            if params['seq'] <= last:
+                raise ValueError('The stock fixture stdout arrived out of sequence')
+            digest.update(chunk)
+            self.outputs[process] = (digest, size + len(chunk), params['seq'])
+        output = self.outputs.get(process)
+        if process in self.exits and output and output[1] == len(APP_OUTPUT) and output[0].digest() == APP_OUTPUT_DIGEST:
+            os.write(self.proof, b'+')
+            self.finished = True
+
+
 def relay():
     # App Server invokes the fixed, unprivileged stdio helper with precisely
     # the anonymous pipes allocated by the session owner. No reconnect path.
-    if len(sys.argv) != 3:
+    if len(sys.argv) != 4:
         raise ValueError('Unexpected Codex stdio relay caller')
-    reader, writer = map(int, sys.argv[1:])
-    if min(reader, writer) < 3 or reader == writer:
+    reader, writer, proof = map(int, sys.argv[1:])
+    if min(reader, writer, proof) < 3 or len({reader, writer, proof}) != 3:
         raise ValueError('Unexpected Codex stdio descriptors')
     threading.Thread(target=relay_bytes, args=(0, writer), daemon=True).start()
-    relay_bytes(reader, 1)
+    relay_bytes(reader, 1, FixtureOutput(proof))
 
 
 class FixtureModel(http.server.BaseHTTPRequestHandler):
@@ -186,9 +249,6 @@ class AppWire:
         self.deadline = deadline
         self.buffer = b''
         self.stage = 'initialize'
-        self.deltas_seen = 0
-        self.output_bytes = 0
-        self.stream_bytes = 0
 
     def send(self, message):
         self.process.stdin.write(json.dumps(message).encode('utf-8') + b'\n')
@@ -237,30 +297,18 @@ class AppWire:
                        'text_elements': []}],
         })['turn']['id']
         self.stage = 'turn-complete'
-        output = hashlib.sha256()
         while True:
             message = self.receive()
-            if message.get('method') == 'item/commandExecution/outputDelta':
-                delta = message['params']
-                chunk = delta['delta'].encode('utf-8')
-                self.deltas_seen += 1
-                self.stream_bytes += len(chunk)
-                if (delta['threadId'], delta['turnId'], delta['itemId']) == (thread, turn, 'pc01-test'):
-                    self.output_bytes += len(chunk)
-                    output.update(chunk)
             if message.get('method') == 'turn/completed':
                 result = message['params']
                 if (result['threadId'], result['turn']['id'], result['turn']['status']) != (thread, turn, 'completed'):
                     self.stage = 'turn-status'
                     raise ValueError('Exact fixture turn did not complete')
-                if self.output_bytes != len(APP_OUTPUT) or output.digest() != APP_OUTPUT_DIGEST:
-                    self.stage = 'stdout-check'
-                    raise ValueError('The stock application output stream did not match the fixture')
                 return
 
 
-def app_config(home, executor, port):
-    descriptors = (executor.stdout.fileno(), executor.stdin.fileno())
+def app_config(home, executor, port, proof):
+    descriptors = (executor.stdout.fileno(), executor.stdin.fileno(), proof)
     arguments = ['-I', '-S', APP_RELAY, *map(str, descriptors)]
     (home / 'environments.toml').write_text(
         'default = "fixture"\ninclude_local = false\n[[environments]]\nid = "fixture"\n'
@@ -332,6 +380,7 @@ def run(work, mapping, account, command, checkout_fds, deadline):
     env = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
     app_identity = identity(account.pw_uid, account.pw_gid)
     model = worker = app = wire = None
+    proof_reader, proof_writer = os.pipe()
     stage = 'model-start'
     try:
         # Even fixture responses are served without root privileges. The
@@ -354,7 +403,7 @@ def run(work, mapping, account, command, checkout_fds, deadline):
         worker = subprocess.Popen(file_limit(DEVELOPER_FILE_BYTES, command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, pass_fds=checkout_fds, cwd='/', env=env,
                                   **identity(mapping.runtime_uid, mapping.runtime_gid))
-        descriptors = app_config(config, worker, port)
+        descriptors = app_config(config, worker, port, proof_writer)
         for entry in config.iterdir():
             entry.chmod(0o444)
         config.chmod(0o755)
@@ -366,9 +415,15 @@ def run(work, mapping, account, command, checkout_fds, deadline):
         resource.setrlimit(resource.RLIMIT_FSIZE, (EXECUTOR_FILE_BYTES, EXECUTOR_FILE_BYTES))
         worker.stdin.close()
         worker.stdout.close()
+        os.close(proof_writer)
+        proof_writer = None
         stage = 'turn'
         wire = AppWire(app, deadline)
         wire.task()
+        stage = 'stdout-check'
+        proofs, _, _ = select.select([proof_reader, 0], [], [], remaining(deadline))
+        if proof_reader not in proofs or 0 in proofs or os.read(proof_reader, 1) != b'+':
+            raise ValueError('The stock Exec Server output stream did not match the fixture')
         stage = 'disconnect'
         app.stdin.close()
         model.stdin.close()
@@ -379,12 +434,14 @@ def run(work, mapping, account, command, checkout_fds, deadline):
             stage = wire.stage
         statuses = [child.poll() if child is not None else None for child in (app, worker, model)]
         exits = ' '.join(str(status) if status is not None else 'pending' for status in statuses)
-        stream = f' stream {wire.deltas_seen} {wire.stream_bytes} {wire.output_bytes}' if wire is not None else ''
-        print(f'Paperclip codex fixture failure: {stage} {type(error).__name__} exits {exits}{stream}',
+        print(f'Paperclip codex fixture failure: {stage} {type(error).__name__} exits {exits}',
               file=sys.stderr, flush=True)
         raise
     finally:
         stop_children(app, worker, model)
+        os.close(proof_reader)
+        if proof_writer is not None:
+            os.close(proof_writer)
     complete = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
     if complete >= deadline:
         raise ValueError('Codex fixture completed after its lease')

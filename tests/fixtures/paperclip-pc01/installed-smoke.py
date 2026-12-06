@@ -2061,6 +2061,7 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
         return snapshot
 
     admin('systemctl', 'start', SOCKET)
+    positive_failed = False
     for action in ('passed', 'stopped', 'revoked'):
         case = 'codex-' + action
         data_path.unlink(missing_ok=True)
@@ -2118,7 +2119,17 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
             print(json.dumps({'codex_case_failed': case, 'issue': issue, 'run': run, 'session': sid,
                               'max_sampled_state_bytes': max_sampled_state_bytes,
                               'observed_checkout': checkout_snapshot(), **observation}, sort_keys=True), flush=True)
-            raise
+            if action != 'passed':
+                raise
+            # The Stop and revoke cases are independent. Run them only after
+            # an ordinary failed turn has confirmed its exact drain. Keep the
+            # original failed result and fail the suite after those cases.
+            cases.settlement(sid, run, 'authorized', 'probe-failed')
+            verify_drain(sid, group)
+            SUPPORT['session_command']('grant', 'none', local[A], AGENT)
+            paperclip.close_test_issue(issue, (run,))
+            positive_failed = True
+            continue
         large_fixture = {}
         if action == 'passed':
             row, = paperclip.receipts(issue, run, agent)
@@ -2151,6 +2162,8 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
         cases.record(case, issue=issue, run=run, session=sid, comment=comment,
                      confirmed_drain=True, settlement=receipt['settlement'],
                      max_sampled_state_bytes=max_sampled_state_bytes, **observation, **large_fixture)
+    if positive_failed:
+        raise AssertionError('The Codex application and output fixture did not complete successfully')
 
 
 def main(work, node):
