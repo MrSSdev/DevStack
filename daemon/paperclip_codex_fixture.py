@@ -1,5 +1,6 @@
 """One enrolled synthetic App Server task in the existing executor cgroup."""
 import base64
+from contextlib import nullcontext
 import hashlib
 import http.server
 import json
@@ -8,6 +9,10 @@ from pathlib import Path
 import pwd
 import resource
 import select
+import socket
+import socketserver
+import ssl
+import stat
 import subprocess
 import sys
 import threading
@@ -17,6 +22,10 @@ import time
 APP_ACCOUNT = 'devstack-pc01-codex'
 CODEX = Path('/opt/devstack-pc01-codex/codex')
 CODEX_DIGEST = '880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971'
+TLS_FIXTURE = CODEX.with_name('tls-fixture')
+TLS_RELAY = '/usr/lib/systemd/systemd-socket-proxyd'
+RELAY_ACCOUNT = 'nobody'
+TLS_PORT = 43143
 EXEC_CODEX = '/opt/pc01-codex'
 APP_FILE_BYTES = 4 * 1024 * 1024
 APP_STATE_BYTES = 16 * 1024 * 1024
@@ -301,15 +310,35 @@ class FixtureModel(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
 
 
-def model_main():
-    with http.server.ThreadingHTTPServer(('127.0.0.1', 0), FixtureModel) as model:
+class FixtureTlsModel(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+    def __init__(self, listener):
+        self.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.tls.load_cert_chain(TLS_FIXTURE / 'origin.pem', TLS_FIXTURE / 'origin-key.pem')
+        super().__init__('', FixtureModel, bind_and_activate=False)
+        self.socket.close()
+        self.socket = socket.socket(fileno=listener)
+
+    def get_request(self):
+        peer, address = self.socket.accept()
+        try:
+            peer.settimeout(8)
+            return self.tls.wrap_socket(peer, server_side=True), address
+        except OSError:
+            peer.close()
+            raise
+
+
+def model_main(model, announcement):
+    with model:
         model.step = 0
         model.failed = False
         model.step_lock = threading.Lock()
         model.shutdown_delay = threading.Event()
         listener = threading.Thread(target=model.serve_forever, kwargs={'poll_interval': 0.1}, daemon=True)
         listener.start()
-        print(model.server_port, flush=True)
+        print(announcement, flush=True)
         try:
             if os.read(0, 1):
                 raise ValueError('Unexpected fixture model control input')
@@ -395,16 +424,17 @@ class AppWire:
                 return
 
 
-def app_config(home, executor, port, proof):
+def app_config(home, executor, port, proof, *, tls=False):
     descriptors = (executor.stdout.fileno(), executor.stdin.fileno(), proof)
     arguments = ['-I', '-S', APP_RELAY, *map(str, descriptors)]
     (home / 'environments.toml').write_text(
         'default = "fixture"\ninclude_local = false\n[[environments]]\nid = "fixture"\n'
         f'program = "/usr/bin/python3"\nargs = {json.dumps(arguments)}\n', encoding='utf-8')
+    scheme = 'https' if tls else 'http'
     (home / 'config.toml').write_text(
         'model_provider = "offline-fixture"\nmodel = "gpt-5.4"\nweb_search = "disabled"\n'
         '[model_providers.offline-fixture]\nname = "Offline fixture"\n'
-        f'base_url = "http://127.0.0.1:{port}/v1"\nwire_api = "responses"\n'
+        f'base_url = "{scheme}://127.0.0.1:{port}/v1"\nwire_api = "responses"\n'
         'requires_openai_auth = false\n[analytics]\nenabled = false\n'
         '[features]\nhooks = false\napps = false\nplugins = false\nshell_snapshot = false\n', encoding='utf-8')
     return descriptors
@@ -414,7 +444,7 @@ def file_limit(size, command):
     return ['/usr/bin/prlimit', f'--fsize={size}:{size}', '--', *command]
 
 
-def app_sandbox(config):
+def app_sandbox(config, *, tls=False):
     # No host home, checkout, /run, system bus, or writable host mount. The
     # entire local state budget, including SQLite and temporary files, is one
     # tmpfs charged against the existing session memory limit.
@@ -434,12 +464,46 @@ def app_sandbox(config):
                  '--ro-bind', str(CODEX), EXEC_CODEX, '--ro-bind', __file__, APP_RELAY))
     for name in ('config.toml', 'environments.toml'):
         argv.extend(('--ro-bind', str(config / name), APP_HOME + '/' + name))
+    if tls:
+        argv.extend(('--ro-bind', str(TLS_FIXTURE / 'ca.pem'), '/opt/pc01-fixture-ca.pem',
+                     '--setenv', 'CODEX_CA_CERTIFICATE', '/opt/pc01-fixture-ca.pem'))
     argv.extend(('--remount-ro', '/', '--chdir', APP_HOME,
                  '--setenv', 'PATH', '/usr/bin:/bin', '--setenv', 'LANG', 'C.UTF-8',
                  '--setenv', 'HOME', APP_HOME, '--setenv', 'CODEX_HOME', APP_HOME,
                  '--setenv', 'TMPDIR', '/state/tmp',
                  '--', EXEC_CODEX, 'app-server', '--listen', 'stdio://'))
     return file_limit(APP_FILE_BYTES, argv)
+
+
+def tls_controls(account, mapping):
+    from project_isolation_preflight import protected_control, protected_parents
+
+    protected_control(TLS_FIXTURE, directory=True)
+    for name in ('ca.pem', 'origin.pem', 'origin-key.pem'):
+        protected_control(TLS_FIXTURE / name, directory=False)
+    key = (TLS_FIXTURE / 'origin-key.pem').stat()
+    if key.st_gid != account.pw_gid or stat.S_IMODE(key.st_mode) != 0o440:
+        raise ValueError('Unexpected synthetic TLS key permissions')
+    protected_parents(Path(TLS_RELAY))
+    protected_control(Path(TLS_RELAY), directory=False)
+    relay = pwd.getpwnam(RELAY_ACCOUNT)
+    if not relay.pw_uid or relay.pw_uid in (account.pw_uid, mapping.runtime_uid, mapping.developer[0]):
+        raise ValueError('Expected a separate synthetic relay identity')
+    return relay
+
+
+def exec_tls_relay(listener):
+    account = pwd.getpwnam(RELAY_ACCOUNT)
+    origin = Path.cwd() / 'origin.sock'
+    info = origin.lstat()
+    if (not account.pw_uid or os.getuid() != account.pw_uid or not stat.S_ISSOCK(info.st_mode)
+            or info.st_uid or info.st_gid != account.pw_gid or stat.S_IMODE(info.st_mode) != 0o660):
+        raise ValueError('Unexpected synthetic TLS relay target')
+    os.dup2(listener, 3, inheritable=True)
+    if listener != 3:
+        os.close(listener)
+    os.execve(TLS_RELAY, [TLS_RELAY, '--connections-max=4', str(origin)],
+              {'LISTEN_PID': str(os.getpid()), 'LISTEN_FDS': '1'})
 
 
 def stop_children(*children):
@@ -466,38 +530,76 @@ def run(work, mapping, account, command, checkout_fds, deadline):
     config.mkdir(mode=0o700)
     env = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
     app_identity = identity(account.pw_uid, account.pw_gid)
-    model = worker = app = wire = None
+    tls = os.path.lexists(TLS_FIXTURE)
+    model = worker = app = wire = forwarder = None
     proof_reader, proof_writer = os.pipe()
     stage = 'model-start'
     try:
         # Even fixture responses are served without root privileges. The
         # supervisor gets a port announcement on a private pipe, never JSON
         # from the fixture's HTTP endpoint.
-        model_command = file_limit(EXECUTOR_FILE_BYTES, ['/usr/bin/python3', '-I', '-S', __file__, '--fixture-model'])
-        require_live_lease(deadline)
-        model = subprocess.Popen(model_command,
-                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                 cwd='/', env=env, **app_identity)
+        model_command = ['/usr/bin/python3', '-I', '-S', __file__]
+        fds = ()
+        with socket.socket(socket.AF_UNIX) if tls else nullcontext() as origin_listener:
+            if tls:
+                relay_account = tls_controls(account, mapping)
+                transport = work / 'tls'
+                transport.mkdir(mode=0o700)
+                os.chown(transport, 0, relay_account.pw_gid)
+                transport.chmod(0o710)
+                target = transport / 'origin.sock'
+                origin_listener.bind(str(target))
+                os.chown(target, 0, relay_account.pw_gid)
+                target.chmod(0o660)
+                origin_listener.listen(4)
+                fds = (origin_listener.fileno(),)
+                model_command += ['--fixture-tls-model', str(fds[0])]
+            else:
+                model_command.append('--fixture-model')
+            require_live_lease(deadline)
+            model = subprocess.Popen(file_limit(EXECUTOR_FILE_BYTES, model_command),
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     pass_fds=fds, cwd='/', env=env, **app_identity)
         ports, _, _ = select.select([model.stdout, 0], [], [], remaining(deadline))
         if not ports or 0 in ports:
             raise ValueError('The fixture model did not start before lease end')
         announcement = os.read(model.stdout.fileno(), 8)
-        if not announcement.endswith(b'\n') or not announcement[:-1].isdigit():
-            raise ValueError('Invalid fixture model port')
-        port = int(announcement)
-        if not 1024 <= port <= 65535:
-            raise ValueError('Invalid fixture model port')
+        if tls:
+            if announcement != b'ready\n':
+                raise ValueError('Synthetic TLS origin did not become ready')
+            # The fixed listener is created in the attested session's private
+            # network namespace. The separate relay UID gets that descriptor
+            # and one Unix target in this session's private runtime directory.
+            stage = 'relay-start'
+            with socket.socket(socket.AF_INET) as listener:
+                listener.bind(('127.0.0.1', TLS_PORT))
+                listener.listen(4)
+                descriptor = listener.fileno()
+                args = ['/usr/bin/python3', '-I', '-S', __file__, '--fixture-tls-relay', str(descriptor)]
+                require_live_lease(deadline)
+                forwarder = subprocess.Popen(file_limit(EXECUTOR_FILE_BYTES, args),
+                                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                             stderr=subprocess.DEVNULL, pass_fds=(descriptor,),
+                                             cwd=transport, env=env,
+                                             **identity(relay_account.pw_uid, relay_account.pw_gid))
+            port = TLS_PORT
+        else:
+            if not announcement.endswith(b'\n') or not announcement[:-1].isdigit():
+                raise ValueError('Invalid fixture model port')
+            port = int(announcement)
+            if not 1024 <= port <= 65535:
+                raise ValueError('Invalid fixture model port')
         stage = 'executor-start'
         require_live_lease(deadline)
         worker = subprocess.Popen(file_limit(DEVELOPER_FILE_BYTES, command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, pass_fds=checkout_fds, cwd='/', env=env,
                                   **identity(mapping.runtime_uid, mapping.runtime_gid))
-        descriptors = app_config(config, worker, port, proof_writer)
+        descriptors = app_config(config, worker, port, proof_writer, tls=tls)
         for entry in config.iterdir():
             entry.chmod(0o444)
         config.chmod(0o755)
         stage = 'app-start'
-        app_command = app_sandbox(config)
+        app_command = app_sandbox(config, tls=tls)
         require_live_lease(deadline)
         app = subprocess.Popen(app_command,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -520,6 +622,8 @@ def run(work, mapping, account, command, checkout_fds, deadline):
         model.stdin.close()
         if any(child.wait(timeout=min(5, remaining(deadline))) for child in (app, worker, model)):
             raise ValueError('Codex fixture children did not exit cleanly')
+        if forwarder is not None and forwarder.poll() is not None:
+            raise ValueError('Synthetic TLS relay exited before completion')
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         if stage == 'turn' and wire is not None:
             stage = wire.stage
@@ -529,7 +633,7 @@ def run(work, mapping, account, command, checkout_fds, deadline):
               file=sys.stderr, flush=True)
         raise
     finally:
-        stop_children(app, worker, model)
+        stop_children(app, worker, model, forwarder)
         os.close(proof_reader)
         if proof_writer is not None:
             os.close(proof_writer)
@@ -542,10 +646,18 @@ def run(work, mapping, account, command, checkout_fds, deadline):
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] == ['--fixture-model']:
+    if sys.argv[1:2] in (['--fixture-model'], ['--fixture-tls-model']):
         if os.getuid() != pwd.getpwnam(APP_ACCOUNT).pw_uid:
             raise ValueError('Unexpected Codex model caller')
-        model_main()
+        if sys.argv[1:] == ['--fixture-model']:
+            model = http.server.ThreadingHTTPServer(('127.0.0.1', 0), FixtureModel)
+            model_main(model, model.server_port)
+        elif len(sys.argv) == 3:
+            model_main(FixtureTlsModel(int(sys.argv[2])), 'ready')
+        else:
+            raise ValueError('Unexpected TLS origin descriptors')
+    elif len(sys.argv) == 3 and sys.argv[1] == '--fixture-tls-relay':
+        exec_tls_relay(int(sys.argv[2]))
     else:
         # The isolated App Server has no host account database. The relay
         # can only copy the anonymous pipes its caller already holds.

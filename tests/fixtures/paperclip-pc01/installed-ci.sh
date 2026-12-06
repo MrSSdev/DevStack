@@ -11,6 +11,7 @@ unit=devstack-pc01-paperclip-ci
 work=$(mktemp -d /tmp/devstack-pc01-installed.XXXXXX)
 account_created=false
 codex_fixture_created=false
+codex_tls_created=false
 units_installed=false
 old_bwrap=
 backport_installed=false
@@ -32,6 +33,10 @@ cleanup() {
   fi
   if [[ $codex_fixture_created == true ]]; then
     sudo userdel devstack-pc01-codex || result=1
+    if [[ $codex_tls_created == true ]]; then
+      sudo rm -f /opt/devstack-pc01-codex/tls-fixture/{ca.pem,origin.pem,origin-key.pem} || result=1
+      sudo rmdir /opt/devstack-pc01-codex/tls-fixture || result=1
+    fi
     sudo rm -f /opt/devstack-pc01-codex/codex || result=1
     sudo rmdir /opt/devstack-pc01-codex || result=1
   fi
@@ -167,6 +172,31 @@ if [[ ${PC01_WORKLOAD_CODEX:-} == 1 ]]; then
   sudo install -d -o root -g root -m 0755 /opt/devstack-pc01-codex
   sudo install -o root -g root -m 0755 "$work/codex" /opt/devstack-pc01-codex/codex
   printf 'codex_source=%s archive_integrity=sha512-%s\n' "$codex_pin" "$codex_integrity" >> "$PC01_EVIDENCE_DIR/upstream.txt"
+fi
+if [[ ${PC01_WORKLOAD_CODEX_OWNED_TLS:-} == 1 ]]; then
+  [[ $codex_fixture_created == true && $INSTALL_MODE == fresh ]]
+  [[ -x /usr/lib/systemd/systemd-socket-proxyd ]]
+  install -d -m 0700 "$work/tls-material"
+  (
+    cd "$work/tls-material"
+    umask 077
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 1 \
+      -subj '/CN=PC-01 synthetic CA' -addext 'basicConstraints=critical,CA:TRUE' \
+      -addext 'keyUsage=critical,keyCertSign' -keyout ca-key.pem -out ca.pem
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
+      -subj '/CN=PC-01 synthetic origin' -keyout origin-key.pem -out origin.csr
+    printf '%s\n' 'basicConstraints=critical,CA:FALSE' 'keyUsage=critical,digitalSignature' \
+      'extendedKeyUsage=serverAuth' 'subjectAltName=IP:127.0.0.1' > origin.ext
+    openssl x509 -req -in origin.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial \
+      -days 1 -extfile origin.ext -out origin.pem
+    openssl verify -CAfile ca.pem -verify_ip 127.0.0.1 origin.pem
+    sudo install -d -o root -g root -m 0755 /opt/devstack-pc01-codex/tls-fixture
+    sudo install -o root -g root -m 0444 ca.pem origin.pem /opt/devstack-pc01-codex/tls-fixture/
+    sudo install -o root -g devstack-pc01-codex -m 0440 origin-key.pem /opt/devstack-pc01-codex/tls-fixture/
+  )
+  codex_tls_created=true
+  rm -r -- "$work/tls-material"
+  dpkg-query -W systemd | tee "$PC01_EVIDENCE_DIR/owned-tls-packages.txt"
 fi
 if [[ ${PC01_WORKLOAD_CODEX_TRANSPORT:-} == 1 ]]; then
   [[ ${PC01_WORKLOAD_CODEX:-} == 1 && $INSTALL_MODE == fresh ]]

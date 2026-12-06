@@ -2037,7 +2037,7 @@ print(json.dumps({'processes': found, 'app_storage': app_mounts}))
     return (group, json.loads(result.stdout)) if result.returncode == 0 else None
 
 
-def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
+def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin, fixtures, owned_transport=None):
     project = paperclip.project(company, A)
     agent = paperclip.agent(company)
     cases = Cases(paperclip, company, agent, {A: project}, local, {}, None, panel, None)
@@ -2103,6 +2103,10 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
                                   paperclip.receipts(issue, run, agent), sid)
             raise
         max_sampled_state_bytes = observation['app_storage']['sampled_used_bytes']
+        if owned_transport is not None:
+            processes = observation['processes']
+            transport, confirm_transport = fixtures.enter_context(owned_transport(
+                SUPPORT['executor_unit'](sid), run, processes['app']['pid'], processes['executor']['pid']))
         if action == 'stopped':
             receipt = cases.settlement(sid, run, 'authorized', 'stopped')
         elif action == 'revoked':
@@ -2140,6 +2144,8 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
             # original failed result and fail the suite after those cases.
             cases.settlement(sid, run, 'authorized', 'probe-failed')
             verify_drain(sid, group)
+            if owned_transport is not None:
+                confirm_transport()
             SUPPORT['session_command']('grant', 'none', local[A], AGENT)
             paperclip.close_test_issue(issue, (run,))
             positive_failed = True
@@ -2190,6 +2196,9 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
             assert expected_task not in row['body']
             large_fixture = {'no_writes_after_confirmed_drain': True}
         verify_drain(sid, group)
+        if owned_transport is not None:
+            confirm_transport()
+            large_fixture['controller_owned_tls'] = transport
         for process in observation['processes'].values():
             admin('test', '!', '-e', f"/proc/{process['pid']}")
         if action != 'revoked':
@@ -2243,10 +2252,13 @@ def main(work, node):
                 print(proof, flush=True)
                 (Path(os.environ['PC01_EVIDENCE_DIR']) / 'transport.json').write_text(proof + '\n')
             managed_proxy = True
-            with ReleaseGate() as gate:
+            with ReleaseGate() as gate, ExitStack() as fixtures:
                 tls_port = claim_port()
                 cert_pin = proxy(api_port, tls_port, gate, [])
-                run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin)
+                owned_transport = None
+                if os.environ.get('PC01_WORKLOAD_CODEX_OWNED_TLS') == '1':
+                    owned_transport = runpy.run_path(str(HERE / 'codex-transport.py'))['observe_owned']
+                run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin, fixtures, owned_transport)
             return
         projects = {slug: paperclip.project(company, slug) for slug in [A, B, 'unmapped']}
         agent = paperclip.agent(company)

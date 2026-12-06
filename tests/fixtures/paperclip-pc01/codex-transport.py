@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import select
 import socket
 import ssl
@@ -31,6 +32,7 @@ HOST = 'pc01-transport.invalid'
 CANARY = 'pc01 synthetic transport canary'
 TRANSPORT_UNIT = 'devstack-pc01-transport-probe.service'
 REFERENCE_UNIT = 'devstack-pc01-transport-reference.service'
+MANAGED_UNIT = re.compile(r'devstack-executor-session-([a-f0-9]{32})\.service')
 
 
 def start():
@@ -96,6 +98,22 @@ def line(process, timeout):
     return result.rstrip(b'\n')
 
 
+def in_namespace(namespace, *argv):
+    return subprocess.check_output(['/usr/bin/nsenter', '--net=' + namespace, '--', *argv], text=True, timeout=4)
+
+
+def listeners(namespace):
+    return in_namespace(namespace, '/usr/bin/ss', '-H', '-ltn', 'sport = :' + str(ADDRESS[1])).splitlines()
+
+
+def private_loopback(namespace):
+    links = json.loads(in_namespace(namespace, '/usr/sbin/ip', '-j', 'link', 'show'))
+    assert [interface['ifname'] for interface in links] == ['lo']
+    for family in ('-4', '-6'):
+        routes = in_namespace(namespace, '/usr/sbin/ip', family, 'route', 'show', 'default')
+        assert not routes.strip()
+
+
 def witness(app_pid, reference_pid):
     group = Path('/sys/fs/cgroup/system.slice') / TRANSPORT_UNIT
     relay = pwd.getpwnam(RELAY_IDENTITY)
@@ -114,19 +132,6 @@ def witness(app_pid, reference_pid):
     reference_net = Path('/proc', reference_pid, 'ns/net')
     assert os.path.samestat(app_net.stat(), Path('/proc', relay_pid, 'ns/net').stat())
     assert len({app_net.stat().st_ino, reference_net.stat().st_ino, Path('/proc/self/ns/net').stat().st_ino}) == 3
-
-    def in_namespace(namespace, *argv):
-        return subprocess.check_output(['/usr/bin/nsenter', '--net=' + namespace, '--', *argv], text=True, timeout=4)
-
-    def listeners(namespace):
-        return in_namespace(namespace, '/usr/bin/ss', '-H', '-ltn', 'sport = :' + str(ADDRESS[1])).splitlines()
-
-    def private_loopback(namespace):
-        links = json.loads(in_namespace(namespace, '/usr/sbin/ip', '-j', 'link', 'show'))
-        assert [interface['ifname'] for interface in links] == ['lo']
-        for family in ('-4', '-6'):
-            routes = in_namespace(namespace, '/usr/sbin/ip', family, 'route', 'show', 'default')
-            assert not routes.strip()
 
     # Hold the test application namespace across systemd stop so disappearance of
     # the listener can be checked even after its owning process has exited.
@@ -157,6 +162,58 @@ def witness(app_pid, reference_pid):
             finally:
                 if probe.poll() is None:
                     probe.kill()
+
+
+def owned_witness(unit, run, app_pid, executor_pid):
+    match = MANAGED_UNIT.fullmatch(unit)
+    assert match and app_pid.isdecimal() and executor_pid.isdecimal()
+    record = Path('/var/lib/devstack/executor-sessions') / ('session-' + match[1])
+    marker = json.loads((record / 'paperclip-pc01.json').read_text())
+    assert (marker['run_id'], marker['mode']) == (run, 'codex-fixture')
+    group = Path('/sys/fs/cgroup/system.slice') / unit
+    members = (group / 'cgroup.procs').read_text().split()
+    assert {app_pid, executor_pid} <= set(members)
+    relay_pid, = [pid for pid in members if Path('/proc', pid, 'exe').resolve() == Path(PROXYD).resolve()]
+    assert Path('/proc', relay_pid).stat().st_uid == pwd.getpwnam(RELAY_IDENTITY).pw_uid != 0
+    app_net = Path('/proc', app_pid, 'ns/net')
+    executor_net = Path('/proc', executor_pid, 'ns/net')
+    assert os.path.samestat(app_net.stat(), Path('/proc', relay_pid, 'ns/net').stat())
+    assert len({app_net.stat().st_ino, executor_net.stat().st_ino, Path('/proc/self/ns/net').stat().st_ino}) == 3
+    assert Path('/proc', app_pid, 'root/opt/pc01-fixture-ca.pem').is_file()
+    assert not Path('/proc', app_pid, 'root/opt/devstack-pc01-codex/tls-fixture').exists()
+    assert not Path('/proc', executor_pid, 'root/opt/pc01-fixture-ca.pem').exists()
+    endpoint = f'{ADDRESS[0]}:{ADDRESS[1]}'
+    # Keep the namespace alive across settlement, independently of the
+    # managed processes. The observer has no command or release channel.
+    with app_net.open('rb') as pinned:
+        namespace = f'/proc/{os.getpid()}/fd/{pinned.fileno()}'
+        private_loopback(namespace)
+        private_loopback(str(executor_net))
+        listener, = listeners(namespace)
+        assert listener.split()[3] == endpoint
+        assert not listeners(str(executor_net)) and not listeners('/proc/self/ns/net')
+
+        def connections():
+            lines = in_namespace(namespace, '/usr/bin/ss', '-H', '-tnp', 'state', 'established').splitlines()
+            return [row for row in lines if endpoint in row.split()]
+
+        deadline = time.monotonic() + 5
+        while True:
+            rows = connections()
+            if all(any(f'pid={pid},' in row for row in rows) for pid in (app_pid, relay_pid)):
+                break
+            assert time.monotonic() < deadline, 'No live stock App Server connection through the fixed relay'
+            time.sleep(0.03)
+        print(json.dumps({'relay_pid': int(relay_pid), 'stock_app_connection_observed': True,
+                          'listener_only_in_app_namespace': True,
+                          'app_and_executor_loopback_only': True, 'private_key_outside_checkout_and_app': True}),
+              flush=True)
+        assert sys.stdin.readline() == 'confirmed\n'
+        assert not connections() and not listeners(namespace)
+        assert all(not Path('/proc', pid).exists() for pid in (app_pid, executor_pid, relay_pid))
+        assert not (Path('/run') / unit.removesuffix('.service') / 'tls/origin.sock').exists()
+        print(json.dumps({'connection_removed': True, 'listener_removed': True, 'origin_socket_removed': True}),
+              flush=True)
 
 
 def admin(*argv):
@@ -213,10 +270,17 @@ def origin():
         admin('rmdir', ORIGIN_DIR, ROOT)
 
 
-@contextmanager
 def observe(app_pid, reference_pid):
-    with subprocess.Popen(['sudo', '/usr/bin/python3', '-I', str(HELPER), 'witness',
-                           str(app_pid), str(reference_pid)],
+    return observe_process(HELPER, 'witness', app_pid, reference_pid)
+
+
+def observe_owned(unit, run, app_pid, executor_pid):
+    return observe_process(__file__, 'owned-witness', unit, run, app_pid, executor_pid)
+
+
+@contextmanager
+def observe_process(helper, *arguments):
+    with subprocess.Popen(['sudo', '/usr/bin/python3', '-I', str(helper), *map(str, arguments)],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as worker:
         try:
             before = json.loads(line(worker, 8))
@@ -266,6 +330,8 @@ if __name__ == '__main__':
             exec_relay(fd)
         case ['witness', app_pid, reference_pid]:
             witness(app_pid, reference_pid)
+        case ['owned-witness', unit, run, app_pid, executor_pid]:
+            owned_witness(unit, run, app_pid, executor_pid)
         case ['client']:
             client()
         case _:
