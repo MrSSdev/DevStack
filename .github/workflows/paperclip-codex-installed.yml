@@ -18,7 +18,8 @@ jobs:
     if: >-
       github.repository == 'MrSSdev/DevStack' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      github.head_ref == 'codex/97-pc01-codex-installed'
+      (github.head_ref == 'codex/97-pc01-codex-installed' ||
+       github.head_ref == 'codex/97-pc01-codex-task-contract')
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     env:

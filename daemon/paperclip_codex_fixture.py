@@ -23,6 +23,8 @@ APP_STATE_BYTES = 16 * 1024 * 1024
 APP_HOME = '/state/home'
 APP_RELAY = '/opt/pc01-codex-relay.py'
 ENVIRONMENT = [{'environmentId': 'fixture', 'cwd': '/workspace'}]
+TASK_BYTES = 8192
+TASK_PREFIX = 'Assigned Paperclip task\n'
 APP_OUTPUT = b'pc01 application output row\n' * 4096 + b'pc01-codex-application-pass\n'
 APP_OUTPUT_DIGEST = hashlib.sha256(APP_OUTPUT).digest()
 # Codex 0.170.0's own serialized Exec Server stdio message ceiling.
@@ -40,6 +42,45 @@ def remaining(deadline):
 
 def identity(uid, gid):
     return {'user': uid, 'group': gid, 'extra_groups': []}
+
+
+def task_payload(issue):
+    if not isinstance(issue, dict):
+        raise ValueError('Invalid assigned Codex fixture task')
+    task = {}
+    for field, limit in (('title', 256), ('description', 4096)):
+        value = issue.get(field)
+        if not isinstance(value, str) or not value.strip() or len(value.encode('utf-8')) > limit:
+            raise ValueError('Invalid assigned Codex fixture task text')
+        task[field] = value
+    payload = json.dumps(task, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    if len(payload) > TASK_BYTES:
+        raise ValueError('Oversized Codex fixture task payload')
+    return payload
+
+
+def read_released_task(deadline):
+    payload = bytearray()
+    while not payload.endswith(b'\n'):
+        ready, _, _ = select.select([0], [], [], remaining(deadline))
+        if not ready or not remaining(deadline):
+            raise ValueError('Exact Paperclip release expired')
+        block = os.read(0, TASK_BYTES + 2 - len(payload))
+        if not block:
+            raise ValueError('Incomplete Paperclip task release')
+        payload.extend(block)
+        if len(payload) == TASK_BYTES + 2 and not payload.endswith(b'\n'):
+            raise ValueError('Oversized Paperclip task release')
+    if not payload.startswith(b'+') or payload.count(b'\n') != 1:
+        raise ValueError('Invalid Paperclip task release')
+    task = bytes(payload[1:-1])
+    if task_payload(json.loads(task)) != task:
+        raise ValueError('Invalid released Codex fixture task')
+    return task
+
+
+def task_result(task):
+    return 'PC-01 application test passed for task ' + hashlib.sha256(task).hexdigest()
 
 
 def prepare(resources, work, view_fd, mapping, deadline):
@@ -200,7 +241,15 @@ class FixtureModel(http.server.BaseHTTPRequestHandler):
                 step = self.server.step
                 if self.server.failed or step > len(STEPS):
                     raise ValueError('Unexpected extra fixture turn')
-                if step:
+                if step == 0:
+                    text, = (span['text'] for item in request['input'] if item.get('role') == 'user'
+                             for span in item['content'] if span.get('type') == 'input_text'
+                             and span['text'].startswith(TASK_PREFIX))
+                    task = text.removeprefix(TASK_PREFIX).encode('utf-8')
+                    if task_payload(json.loads(task)) != task:
+                        raise ValueError('Expected one bounded assigned task')
+                    self.server.result = task_result(task)
+                else:
                     name, _, expected = STEPS[step - 1]
                     result = next(item['output'] for item in request['input']
                                   if item.get('call_id') == 'pc01-' + name
@@ -220,7 +269,7 @@ class FixtureModel(http.server.BaseHTTPRequestHandler):
                             'arguments': json.dumps(arguments)}
                 else:
                     item = {'type': 'message', 'role': 'assistant', 'id': 'pc01-final',
-                            'content': [{'type': 'output_text', 'text': 'Synthetic application test passed.'}]}
+                            'content': [{'type': 'output_text', 'text': self.server.result}]}
                 self.server.step += 1
             if step == 1:
                 # Give the installed test time to use the normal lifecycle
@@ -302,7 +351,7 @@ class AppWire:
                     raise ValueError('App Server rejected ' + method)
                 return message['result']
 
-    def task(self):
+    def task(self, task):
         self.request(1, 'initialize', {'clientInfo': {'name': 'devstack-pc01-fixture', 'version': '1'},
                                       'capabilities': {'experimentalApi': True}})
         self.send({'method': 'initialized'})
@@ -317,15 +366,23 @@ class AppWire:
             # Stock 0.170.0 delegates containment to the already active
             # DevStack namespace without starting a second user namespace.
             'sandboxPolicy': {'type': 'externalSandbox', 'networkAccess': 'restricted'},
-            'input': [{'type': 'text', 'text': 'Read pc01-codex.txt, change before to after, and run the application test.',
-                       'text_elements': []}],
+            'input': [{'type': 'text', 'text': TASK_PREFIX + task.decode('utf-8'), 'text_elements': []}],
         })['turn']['id']
         self.stage = 'turn-complete'
+        result_seen = False
         while True:
             message = self.receive()
+            if message.get('method') == 'item/completed':
+                result = message['params']
+                item = result['item']
+                if (result['threadId'], result['turnId'], item['type']) == (thread, turn, 'agentMessage'):
+                    if result_seen or item.get('text') != task_result(task):
+                        raise ValueError('Unexpected Codex fixture task result')
+                    result_seen = True
             if message.get('method') == 'turn/completed':
                 result = message['params']
-                if (result['threadId'], result['turn']['id'], result['turn']['status']) != (thread, turn, 'completed'):
+                if (result['threadId'], result['turn']['id'], result['turn']['status']) != (
+                        thread, turn, 'completed') or not result_seen:
                     self.stage = 'turn-status'
                     raise ValueError('Exact fixture turn did not complete')
                 return
@@ -394,9 +451,7 @@ def stop_children(*children):
 def run(work, mapping, account, command, checkout_fds, deadline):
     from project_executor import DEVELOPER_FILE_BYTES, EXECUTOR_FILE_BYTES
 
-    ready, _, _ = select.select([0], [], [], remaining(deadline))
-    if not ready or os.read(0, 1) != b'+' or not remaining(deadline):
-        raise ValueError('Exact Paperclip release was not granted')
+    task = read_released_task(deadline)
     if os.path.samestat(os.stat('/proc/self/ns/net'), os.stat('/proc/1/ns/net')):
         raise ValueError('The fixture requires the executor private network')
     config = work / 'codex-config'
@@ -443,7 +498,7 @@ def run(work, mapping, account, command, checkout_fds, deadline):
         proof_writer = None
         stage = 'turn'
         wire = AppWire(app, deadline)
-        wire.task()
+        wire.task(task)
         stage = 'stdout-check'
         proofs, _, _ = select.select([proof_reader, 0], [], [], remaining(deadline))
         if proof_reader not in proofs or 0 in proofs or os.read(proof_reader, 1) != b'+':

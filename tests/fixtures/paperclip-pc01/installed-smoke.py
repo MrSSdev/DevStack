@@ -353,9 +353,10 @@ class Paperclip:
             'runtimeConfig': {'heartbeat': {'enabled': False}},
         }, status=201)['id']
 
-    def issue(self, company, project, agent, name, *, status='backlog'):
+    def issue(self, company, project, agent, name, *, status='backlog', description=None):
+        extra = {} if description is None else {'description': description}
         return self.request(f'companies/{company}/issues', {
-            'projectId': project, 'assigneeAgentId': agent, 'title': name, 'status': status,
+            'projectId': project, 'assigneeAgentId': agent, 'title': name, 'status': status, **extra,
         }, status=201)['id']
 
     def wake(self, agent, issue):
@@ -2071,8 +2072,14 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
         case = 'codex-' + action
         data_path.unlink(missing_ok=True)
         task_input.write_text('before\n')
-        issue = (paperclip.issue(company, project, None, case, status='todo')
-                 if action == 'revoked' else cases.issue(case))
+        assigned_task = {'title': f'{case} fixture', 'description': (
+            'Read pc01-codex.txt, change before to after, and run the application test.\n'
+            f'Synthetic assignment canary for {action}: café.')}
+        expected_task = hashlib.sha256(json.dumps(
+            assigned_task, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+        issue = paperclip.issue(company, project, None if action == 'revoked' else agent,
+                                assigned_task['title'], status='todo' if action == 'revoked' else 'backlog',
+                                description=assigned_task['description'])
         install_policy(tls_port, cert_pin, company, agent, {project: local[A]}, [], codex_issue=issue)
         cap = cases.project_cap()
         assert cap['profile'] == 'none', cap
@@ -2154,7 +2161,10 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
         large_fixture = {}
         if action == 'passed':
             row, = paperclip.receipts(issue, run, agent)
-            assert row['body'].endswith(' | codex-fixture | Codex read, edit, application test and stock output stream verified')
+            assert row['body'].endswith(
+                ' | codex-fixture | Codex read, edit, application test and stock output stream verified'
+                f' | task sha256 {expected_task}')
+            assert all(value not in row['body'] for value in assigned_task.values())
             assert task_input.read_text() == 'after\n'
             with data_path.open('rb') as stream:
                 size = os.fstat(stream.fileno()).st_size
@@ -2166,6 +2176,8 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
                 'verified_stdout_bytes': len(command_output),
                 'verified_stdout_sha256': hashlib.sha256(command_output).hexdigest(),
                 'model_view_max_output_tokens': 256,
+                'assigned_task_sha256': expected_task,
+                'bounded_task_result_verified': True,
             }
             receipt = cases.settlement(sid, run, 'authorized', 'passed')
         else:
@@ -2174,6 +2186,8 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
             # exact controller confirms the drain.
             time.sleep(max(0, drained_at + 5.1 - time.monotonic()))
             assert checkout_snapshot() == drained_checkout
+            row, = paperclip.receipts(issue, run, agent)
+            assert expected_task not in row['body']
             large_fixture = {'no_writes_after_confirmed_drain': True}
         verify_drain(sid, group)
         for process in observation['processes'].values():

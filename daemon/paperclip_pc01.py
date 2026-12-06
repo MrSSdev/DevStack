@@ -205,6 +205,10 @@ class PaperclipAPI:
                 return json_object(data)
 
     def active_context(self, *, deadline=None):
+        issue = self.active_issue(deadline=deadline)
+        return issue['id'], issue['projectId']
+
+    def active_issue(self, *, deadline=None):
         health = self.call('health', deadline=deadline)
         if tuple(health.get(k) for k in ('status', 'commit', 'deploymentMode', 'deploymentExposure')) != (
                 'ok', PAPERCLIP_SHA, 'authenticated', 'private'):
@@ -234,7 +238,7 @@ class PaperclipAPI:
                 or issue.get('checkoutRunId') not in (None, self.run)
                 or issue.get('conversationAgentId') is not None):
             raise Refused('Paperclip issue no longer belongs to the active run')
-        return issue_id, project_id
+        return issue
 
     def report(self, binding, receipt, disconnected):
         if self.active_context() != binding:
@@ -248,6 +252,11 @@ class PaperclipAPI:
             if receipt['mode'] not in (*SERVICE_WORKLOADS, CODEX_MODE):
                 text += ' | A marker verified'
             text += ' | ' + receipt['operation']
+            if receipt['mode'] == CODEX_MODE:
+                task_sha256 = receipt.get('task_sha256')
+                if not isinstance(task_sha256, str) or not re.fullmatch(r'[a-f0-9]{64}', task_sha256):
+                    raise Refused('Assigned Codex task result is unconfirmed')
+                text += ' | task sha256 ' + task_sha256
         if disconnected():
             raise Refused('Paperclip wrapper disconnected')
         # Paperclip only honors clientRequestId for board-authored comments.
@@ -730,7 +739,7 @@ def reserve_probe(conn, api, binding, listener, admission_revision):
              'profile': profile, 'mode': mode}, (marker, output_fd))
 
 
-def release_probe(conn, api, binding, worker, result, marker, admission_revision):
+def release_probe(conn, api, binding, worker, result, marker, admission_revision, *, task=None):
     import paperclip_project_cap as caps
     import project_executor_sessions as sessions
 
@@ -768,8 +777,10 @@ def release_probe(conn, api, binding, worker, result, marker, admission_revision
             print(f'DevStack PC-01 release refused: cap-revision-changed run {uuid(api.run)} session {sid}',
                   file=sys.stderr, flush=True)
             raise Refused('Paperclip project cap revision changed before release')
+        if (marker['mode'] == CODEX_MODE) != (task is not None):
+            raise Refused('Missing or unexpected assigned Codex task')
         worker.settimeout(min(remaining, 1))
-        worker.sendall(b'+')
+        worker.sendall(b'+' if task is None else b'+' + task + b'\n')
 
 
 def watch_worker(lease, result, marker, output_fd):
@@ -808,7 +819,9 @@ def run_probe(conn, api, binding, admission_revision=None):
             return result
         marker, output_fd = reserved
         sid = result['session_id']
+        codex = marker.get('mode') == CODEX_MODE
         attached = False
+        task = None
         try:
             ready, _, _ = select.select([conn, listener], [], [], seconds_left(marker['deadline']))
             if not ready:
@@ -821,10 +834,19 @@ def run_probe(conn, api, binding, admission_revision=None):
                         raise Refused('Unexpected local Paperclip worker')
                     # The sandbox cannot touch project data until this second
                     # proof of current issue ownership, after actual launch.
-                    if api.active_context() != binding:
+                    if codex:
+                        assigned = api.active_issue()
+                        current = assigned['id'], assigned['projectId']
+                    else:
+                        current = api.active_context()
+                    if current != binding:
                         raise Refused('Paperclip task changed before worker release')
+                    if codex:
+                        from paperclip_codex_fixture import task_payload
+
+                        task = task_payload(assigned)
                     if lease.reason is None and not peer_gone(conn) and seconds_left(marker['deadline']) > 0:
-                        release_probe(conn, api, binding, worker, result, marker, admission_revision)
+                        release_probe(conn, api, binding, worker, result, marker, admission_revision, task=task)
                         watch_worker(lease, result, marker, output_fd)
                     elif seconds_left(marker['deadline']) == 0:
                         result['outcome'] = 'timed-out'
@@ -875,6 +897,8 @@ def run_probe(conn, api, binding, admission_revision=None):
                     raise Refused('Paperclip worker cleanup is unconfirmed')
                 if ended['outcome'] == 'passed':
                     result['operation'] = ended['operation']
+                    if task is not None:
+                        result['task_sha256'] = hashlib.sha256(task).hexdigest()
                 else:
                     result.pop('operation', None)
                 result['outcome'] = ended['outcome']

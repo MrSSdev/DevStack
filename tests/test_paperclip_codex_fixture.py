@@ -4,10 +4,11 @@ import os
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import Mock
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
-from paperclip_codex_fixture import APP_OUTPUT, FixtureOutput
+from paperclip_codex_fixture import APP_OUTPUT, TASK_PREFIX, AppWire, FixtureOutput, task_payload, task_result
 
 
 class CodexFixtureOutput(unittest.TestCase):
@@ -63,3 +64,37 @@ class CodexFixtureOutput(unittest.TestCase):
         self.notify('exited', 2, exitCode=0)
         self.notify('closed', 3)
         self.assert_no_proof()
+
+
+class CodexAssignedTask(unittest.TestCase):
+    def test_task_only_projects_bounded_utf8_title_and_description(self):
+        title = 'é' * 128
+        task = {'title': title, 'description': 'Read, edit, and test.\n', 'documents': ['excluded']}
+        self.assertEqual(json.loads(task_payload(task)), {'title': title, 'description': task['description']})
+        for changed in ({'title': title + 'é'}, {'description': 'x' * 4097}, {'description': ''},
+                        {'description': ['unexpected']}):
+            with self.subTest(changed=tuple(changed)), self.assertRaises(ValueError):
+                task_payload({**task, **changed})
+
+    def test_one_matching_turn_must_complete_with_the_expected_result(self):
+        payload = task_payload({'title': 'Fixture', 'description': 'Read, edit, and test.'})
+        completed = {'method': 'turn/completed', 'params': {
+            'threadId': 'thread', 'turn': {'id': 'turn', 'status': 'completed'}}}
+        for observed in (task_result(payload), 'Different task result', None):
+            with self.subTest(observed=observed):
+                wire = AppWire(None, 0)
+                wire.request = Mock(side_effect=[{}, {'thread': {'id': 'thread'}}, {'turn': {'id': 'turn'}}])
+                wire.send = Mock()
+                messages = [{'method': 'item/completed', 'params': {'threadId': 'thread',
+                            'turnId': 'other-turn', 'item': {'type': 'agentMessage', 'text': task_result(payload)}}}]
+                if observed is not None:
+                    messages.append({'method': 'item/completed', 'params': {'threadId': 'thread',
+                                     'turnId': 'turn', 'item': {'type': 'agentMessage', 'text': observed}}})
+                wire.receive = Mock(side_effect=[*messages, completed])
+                if observed == task_result(payload):
+                    wire.task(payload)
+                    self.assertEqual(wire.request.call_args.args[2]['input'][0]['text'],
+                                     TASK_PREFIX + payload.decode('utf-8'))
+                else:
+                    with self.assertRaises(ValueError):
+                        wire.task(payload)
