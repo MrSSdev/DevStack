@@ -186,6 +186,9 @@ class AppWire:
         self.deadline = deadline
         self.buffer = b''
         self.stage = 'initialize'
+        self.deltas_seen = 0
+        self.output_bytes = 0
+        self.stream_bytes = 0
 
     def send(self, message):
         self.process.stdin.write(json.dumps(message).encode('utf-8') + b'\n')
@@ -235,20 +238,23 @@ class AppWire:
         })['turn']['id']
         self.stage = 'turn-complete'
         output = hashlib.sha256()
-        output_bytes = 0
         while True:
             message = self.receive()
             if message.get('method') == 'item/commandExecution/outputDelta':
                 delta = message['params']
+                chunk = delta['delta'].encode('utf-8')
+                self.deltas_seen += 1
+                self.stream_bytes += len(chunk)
                 if (delta['threadId'], delta['turnId'], delta['itemId']) == (thread, turn, 'pc01-test'):
-                    chunk = delta['delta'].encode('utf-8')
-                    output_bytes += len(chunk)
+                    self.output_bytes += len(chunk)
                     output.update(chunk)
             if message.get('method') == 'turn/completed':
                 result = message['params']
                 if (result['threadId'], result['turn']['id'], result['turn']['status']) != (thread, turn, 'completed'):
+                    self.stage = 'turn-status'
                     raise ValueError('Exact fixture turn did not complete')
-                if output_bytes != len(APP_OUTPUT) or output.digest() != APP_OUTPUT_DIGEST:
+                if self.output_bytes != len(APP_OUTPUT) or output.digest() != APP_OUTPUT_DIGEST:
+                    self.stage = 'stdout-check'
                     raise ValueError('The stock application output stream did not match the fixture')
                 return
 
@@ -373,7 +379,8 @@ def run(work, mapping, account, command, checkout_fds, deadline):
             stage = wire.stage
         statuses = [child.poll() if child is not None else None for child in (app, worker, model)]
         exits = ' '.join(str(status) if status is not None else 'pending' for status in statuses)
-        print(f'Paperclip codex fixture failure: {stage} {type(error).__name__} exits {exits}',
+        stream = f' stream {wire.deltas_seen} {wire.stream_bytes} {wire.output_bytes}' if wire is not None else ''
+        print(f'Paperclip codex fixture failure: {stage} {type(error).__name__} exits {exits}{stream}',
               file=sys.stderr, flush=True)
         raise
     finally:

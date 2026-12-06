@@ -837,7 +837,8 @@ def run_probe(conn, api, binding, admission_revision=None):
                 try:
                     raw = os.pread(output_fd, 4096, 0)
                     detail = re.search(
-                        rb'^Paperclip codex fixture failure: ([a-z-]+ [A-Za-z_]+ exits(?: (?:-?[0-9]+|pending)){3})$',
+                        rb'^Paperclip codex fixture failure: ([a-z-]+ [A-Za-z_]+ exits'
+                        rb'(?: (?:-?[0-9]+|pending)){3}(?: stream(?: [0-9]+){3})?)$',
                         raw, re.M)
                     if detail:
                         print(f'DevStack PC-01 codex diagnostic: run {uuid(api.run)} session {sid} '

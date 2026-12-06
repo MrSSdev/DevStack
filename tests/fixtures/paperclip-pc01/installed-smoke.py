@@ -2112,7 +2112,13 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
         if action != 'passed':
             drained_at = time.monotonic()
             drained_checkout = checkout_snapshot()
-        comment = cases.result(case, issue, run, action, session=sid)
+        try:
+            comment = cases.result(case, issue, run, action, session=sid)
+        except AssertionError:
+            print(json.dumps({'codex_case_failed': case, 'issue': issue, 'run': run, 'session': sid,
+                              'max_sampled_state_bytes': max_sampled_state_bytes,
+                              'observed_checkout': checkout_snapshot(), **observation}, sort_keys=True), flush=True)
+            raise
         large_fixture = {}
         if action == 'passed':
             row, = paperclip.receipts(issue, run, agent)
