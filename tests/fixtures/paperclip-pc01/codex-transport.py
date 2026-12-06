@@ -171,9 +171,17 @@ def owned_witness(unit, run, app_pid, executor_pid):
     marker = json.loads((record / 'paperclip-pc01.json').read_text())
     assert (marker['run_id'], marker['mode']) == (run, 'codex-fixture')
     group = Path('/sys/fs/cgroup/system.slice') / unit
-    members = (group / 'cgroup.procs').read_text().split()
-    assert {app_pid, executor_pid} <= set(members)
-    relay_pid, = [pid for pid in members if Path('/proc', pid, 'exe').resolve() == Path(PROXYD).resolve()]
+    proxy = Path(PROXYD).resolve()
+    startup_deadline = time.monotonic() + 3
+    while True:
+        members = (group / 'cgroup.procs').read_text().split()
+        assert {app_pid, executor_pid} <= set(members), 'The observed App Server or executor left the exact cgroup'
+        forwarders = [pid for pid in members if Path('/proc', pid, 'exe').resolve() == proxy]
+        if forwarders:
+            relay_pid, = forwarders
+            break
+        assert time.monotonic() < startup_deadline, 'The stock relay did not become ready in the exact cgroup'
+        time.sleep(0.02)
     assert Path('/proc', relay_pid).stat().st_uid == pwd.getpwnam(RELAY_IDENTITY).pw_uid != 0
     app_net = Path('/proc', app_pid, 'ns/net')
     executor_net = Path('/proc', executor_pid, 'ns/net')

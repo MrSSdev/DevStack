@@ -2105,8 +2105,14 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin, fixtur
         max_sampled_state_bytes = observation['app_storage']['sampled_used_bytes']
         if owned_transport is not None:
             processes = observation['processes']
-            transport, confirm_transport = fixtures.enter_context(owned_transport(
-                SUPPORT['executor_unit'](sid), run, processes['app']['pid'], processes['executor']['pid']))
+            try:
+                transport, confirm_transport = fixtures.enter_context(owned_transport(
+                    SUPPORT['executor_unit'](sid), run, processes['app']['pid'], processes['executor']['pid']))
+            except AssertionError:
+                settled = paperclip.request('heartbeat-runs/' + run)
+                cases.failure_receipt(case, 'tls-witness', issue, run, action, settled,
+                                      paperclip.receipts(issue, run, agent), sid)
+                raise
         if action == 'stopped':
             receipt = cases.settlement(sid, run, 'authorized', 'stopped')
         elif action == 'revoked':
