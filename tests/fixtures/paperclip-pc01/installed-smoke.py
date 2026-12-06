@@ -1988,7 +1988,9 @@ def main(work, node):
             gated = (GATED_CASES | (BROWSER_HELD if WORKLOAD_BROWSER else set())
                      | ({'maintenance-held'} if browser else set()))
             cert_pin = proxy(api_port, tls_port, gate, [late[name] for name in sorted(gated)])
-            late_write = [issue for name, issue in late.items() if name not in GATED_CASES | browser_workloads | mail_workloads]
+            # A worker held before release does not need the late-write task.
+            late_write = [issue for name, issue in late.items() if name not in gated | browser_workloads | mail_workloads]
+            assert len(late_write) <= 16, 'The installed policy bounds the late-write issue list'
             workloads = [late[name] for name in sorted(browser_workloads)]
             mail = [late[name] for name in sorted(mail_workloads)]
             install_policy(tls_port, cert_pin, company, agent, {projects[slug]: key for slug, key in local.items()},
