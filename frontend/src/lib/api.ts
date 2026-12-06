@@ -20,6 +20,8 @@ export const localPostPaths = [
   '/api/notifications/subscribe',
 ] as const
 const localPosts=new Set<string>(localPostPaths)
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
 
 async function send<T>(method: 'GET'|'POST', path: string, csrf?: string, data?: unknown, operationToastId?:string, signal?:AbortSignal): Promise<T> {
   const client=notificationClient
@@ -31,6 +33,11 @@ async function send<T>(method: 'GET'|'POST', path: string, csrf?: string, data?:
   let body: Envelope<T>
   try { body = await response.json() as Envelope<T> }
   catch { throw new Error(`Nieprawidłowa odpowiedź serwera (HTTP ${response.status}).`) }
+  const paperclipAdmin = path.startsWith('/api/paperclip/admin/')
+  if (paperclipAdmin && (!isObject(body) || (response.ok &&
+      (!Object.hasOwn(body, 'ok') || body.ok !== true || !Object.hasOwn(body, 'result') || !isObject(body.result))))) {
+    throw new Error('Nieprawidłowa odpowiedź administratora Paperclip.')
+  }
   if(method==='POST'&&csrf&&operationToastId){
     const result=body.result as {notification_id?:string}|undefined
     const id=result?.notification_id??body.notification_id
@@ -39,6 +46,7 @@ async function send<T>(method: 'GET'|'POST', path: string, csrf?: string, data?:
     if(typeof id==='string'&&id.startsWith('job-'))window.dispatchEvent(new Event(notificationChange))
   }
   if (!response.ok || !body.ok) throw new Error(body.error || `Błąd HTTP ${response.status}.`)
+  if (paperclipAdmin) return body.result as T
   return (body.result ?? body) as T
 }
 

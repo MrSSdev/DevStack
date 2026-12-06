@@ -54,6 +54,8 @@ from project_pilot import make_mounts_private, mapped_view, require_backend
 from project_runtime_identity import PROJECT_ID, verify_binding
 
 WORKSPACE = '/workspace'
+EXECUTOR_FILE_BYTES = 64 * 1024
+DEVELOPER_FILE_BYTES = 1024 ** 3
 PHP_MODULES = ('pdo', 'pdo_sqlite', 'sqlite3', 'ctype', 'dom', 'fileinfo',
                'iconv', 'intl', 'mbstring', 'phar', 'posix', 'simplexml', 'tokenizer',
                'xml', 'xmlreader', 'xmlwriter')
@@ -257,7 +259,8 @@ def socket_filter(*, developer=False):
 
 def sandbox_argv(view_fd, git_fd, proof_fd, filter_fd, request, *, extra_mounts=()):
     developer = request['profile'] == 'developer'
-    bind = '--bind-fd' if developer or request['profile'] == 'write-cli' else '--ro-bind-fd'
+    writable = (developer or request['profile'] == 'write-cli') and not request.get('readonly_workspace', False)
+    bind = '--bind-fd' if writable else '--ro-bind-fd'
     args = ['/usr/bin/bwrap', '--unshare-user', '--unshare-pid', '--unshare-net',
             '--unshare-ipc', '--unshare-uts', '--disable-userns', '--cap-drop', 'ALL',
             '--die-with-parent', '--new-session', '--clearenv']
