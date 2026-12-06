@@ -83,7 +83,9 @@ def verify_context():
             == (entry.pw_uid, entry.pw_uid, entry.pw_gid, entry.pw_gid)
             and set(os.getgroups()) <= {entry.pw_gid}, 'Run only under the dedicated App Server identity')
     root_control(POLICY_FILE)
-    require(not POLICY_FILE.stat().st_mode & 0o007, 'The manifest must be private to root and the pilot group')
+    policy_info = POLICY_FILE.stat()
+    require(stat.S_IMODE(policy_info.st_mode) == 0o640 and policy_info.st_gid == entry.pw_gid,
+            'The manifest must be private to root and the pilot group')
     with POLICY_FILE.open('rb') as source:
         proxy, limit = policy_fields(tomllib.load(source))
     allowed = {'HOME', 'CODEX_HOME', 'PATH', 'LANG', 'LC_ALL', 'TERM', 'TMPDIR', 'HTTPS_PROXY'}

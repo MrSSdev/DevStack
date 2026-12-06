@@ -31,7 +31,7 @@ account and approved egress before an authorized turn.
    operator forwarder. The origin traffic inside CONNECT stays encrypted.
    This draft supplies neither a WSL relay nor a transport installation.
 4. From the fixed operator launcher in that context, clear inherited environment
-   variables. Set `PATH=/usr/bin:/bin`, `HOME=CODEX_HOME=/state/home`,
+   variables. Set `PATH=/usr/bin:/bin`, `HOME=/state/home`, `CODEX_HOME=/state/home`,
    `TMPDIR=/state/tmp`, and `HTTPS_PROXY` to the manifest value. Run the trusted
    copy of `scripts/paperclip-codex-wsl-preflight.py` with `/usr/bin/python3 -I`
    under the dedicated UID/GID. A pass only establishes local preconditions.

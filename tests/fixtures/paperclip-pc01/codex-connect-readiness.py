@@ -69,7 +69,7 @@ class Wire:
     def __init__(self, process):
         self.process = process
         self.pending = b''
-        self.deadline = time.monotonic() + 24
+        self.deadline = time.monotonic() + 32
         self.request_id = 0
 
     def send(self, message):
@@ -105,6 +105,12 @@ class Wire:
         observed = False
         while True:
             message = self.receive()
+            if message.get('method') == 'error':
+                params = message.get('params', {})
+                info = params.get('error', {}).get('codexErrorInfo')
+                error_type = info if isinstance(info, str) and info.isalnum() else 'structured'
+                print(f'Synthetic App Server error category={error_type} retry={params.get("willRetry") is True}',
+                      flush=True)
             if message.get('method') == 'item/completed':
                 params = message['params']
                 if params['item']['type'] == 'agentMessage':
@@ -136,6 +142,7 @@ def app(codex, directory, certificate, identity, *, websocket=False):
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                           bufsize=0, user=identity[0], group=identity[1], extra_groups=[]) as process:
         try:
+            print(f'Start stock App Server fixture for {"WSS" if websocket else "HTTPS"}', flush=True)
             Wire(process).canary(home)
             process.stdin.close()
             assert process.wait(timeout=4) == 0
@@ -156,12 +163,35 @@ def start_proxy(directory):
         f'http_port {PROXY[0]}:{PROXY[1]}\nvisible_hostname {HOST}\n'
         f'hosts_file {hosts}\ndns_nameservers 127.0.0.1\n'
         f'pid_filename {state}/squid.pid\ncache_log {state}/cache.log\n'
-        f'access_log stdio:{state}/access.log\ncache deny all\nlogfile_rotate 0\n'
+        f'access_log stdio:{state}/access.log\ncache deny all\nlogfile_rotate 0\nshutdown_lifetime 1 seconds\n'
         f'acl fixture_name dstdomain -n {HOST}\nacl fixture_ports port {HTTPS_PORT} {WSS_PORT}\n'
         'http_access allow CONNECT fixture_name fixture_ports\nhttp_access deny all\n', encoding='ascii')
     return subprocess.Popen(['/usr/sbin/squid', '-N', '-f', config], cwd=state,
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             env={'PATH': '/usr/bin:/bin'}, user=proxy.pw_uid, group=proxy.pw_gid, extra_groups=[])
+
+
+def control_request(cert):
+    control = subprocess.run(['/usr/bin/curl', '-q', '--fail', '--silent', '--show-error', '--max-time', '6',
+                              '--proxy', f'http://{PROXY[0]}:{PROXY[1]}', '--noproxy', '', '--cacert', str(cert),
+                              f'https://{HOST}:{HTTPS_PORT}/v1/models'], env={'PATH': '/usr/bin:/bin'},
+                             capture_output=True, timeout=8)
+    print(f'Synthetic HTTPS control status={control.returncode}', flush=True)
+    assert control.returncode == 0 and json.loads(control.stdout) == {'models': []}, (
+        'Synthetic TLS control through Squid did not reach the origin')
+
+
+def access_records(directory):
+    log = directory / 'squid/access.log'
+    if not log.exists():
+        return []
+    records = []
+    for row in log.read_text().splitlines():
+        fields = row.split()
+        if len(fields) >= 9 and fields[5] == 'CONNECT' and fields[6] in {
+                f'{HOST}:{HTTPS_PORT}', f'{HOST}:{WSS_PORT}', f'blocked.invalid:{HTTPS_PORT}'}:
+            records.append((fields[3], fields[6]))
+    return records
 
 
 def main(codex, uid, gid):
@@ -205,6 +235,7 @@ def main(codex, uid, gid):
                     except ConnectionRefusedError:
                         assert proxy.poll() is None and time.monotonic() < startup, 'Stock Squid did not start'
                         time.sleep(0.05)
+                control_request(cert)
                 app(codex, directory, cert, (uid, gid))
                 assert HttpsOrigin.received.is_set(), 'No synthetic HTTPS request reached the origin'
                 app(codex, directory, cert, (uid, gid), websocket=True)
@@ -216,16 +247,25 @@ def main(codex, uid, gid):
                 finally:
                     client.close()
             finally:
-                proxy.terminate()
-                proxy.wait(timeout=8)
-                https.shutdown()
-                websocket.shutdown()
-                for thread in threads:
-                    thread.join(timeout=3)
-        access = (directory / 'squid/access.log').read_text()
-        for port in (HTTPS_PORT, WSS_PORT):
-            assert any('TCP_TUNNEL/200' in row and f'CONNECT {HOST}:{port}' in row
-                       for row in access.splitlines()), 'No exact CONNECT tunnel in Squid evidence'
+                try:
+                    proxy.terminate()
+                    try:
+                        proxy.wait(timeout=8)
+                    except subprocess.TimeoutExpired:
+                        proxy.kill()
+                        proxy.wait(timeout=3)
+                        raise
+                finally:
+                    https.shutdown()
+                    websocket.shutdown()
+                    for thread in threads:
+                        thread.join(timeout=3)
+                    print(json.dumps({'synthetic_connect_records': access_records(directory),
+                                      'stock_https_reached_origin': HttpsOrigin.received.is_set(),
+                                      'stock_wss_reached_origin': wss_received.is_set()}), flush=True)
+        access = access_records(directory)
+        assert access.count(('TCP_TUNNEL/200', f'{HOST}:{HTTPS_PORT}')) >= 2, 'No stock HTTPS tunnel evidence'
+        assert ('TCP_TUNNEL/200', f'{HOST}:{WSS_PORT}') in access, 'No stock WSS tunnel evidence'
         print('PASS stock Codex HTTPS and WSS through Squid, with denied unlisted synthetic destination', flush=True)
 
 
