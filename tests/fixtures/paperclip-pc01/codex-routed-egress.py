@@ -21,6 +21,16 @@ UPSTREAM = 'pc01-eg-up'
 APP4, GATE4, ORIGIN4 = '192.0.2.2', '192.0.2.1', '198.18.10.2'
 APP6, GATE6, ORIGIN6 = 'fd00:71::2', 'fd00:71::1', '2001:db8:71::2'
 HTTPS, WSS = 43143, 43144
+DENIAL_PROBES = {
+    'gateway4': ('input', APP4, GATE4, 21900),
+    'gateway6': ('input', APP6, GATE6, 21901),
+    'route4': ('forward', APP4, ORIGIN4, 21902),
+    'route6': ('forward', APP6, ORIGIN6, 21903),
+    'address4': ('input', APP4, ORIGIN4, 21904),
+    'address6': ('input', APP6, ORIGIN6, 21905),
+    'empty4': ('forward', APP4, ORIGIN4, 21906),
+    'empty6': ('forward', APP6, ORIGIN6, 21907),
+}
 MARKER = 'PC-01 isolated routed WSS'
 IP, NFT = '/usr/sbin/ip', '/usr/sbin/nft'
 SAFE_ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
@@ -60,12 +70,24 @@ def verify_gateway():
         if links != expected or any(ip(namespace, family, 'route', 'show', 'default').strip() for family in ('-4', '-6')):
             raise ValueError('Unexpected isolated fixture topology')
     state = json.loads(nft(GATEWAY, '-j', 'list', 'table', 'inet', 'pc01_guard'))['nftables']
-    hooks = {(chain['name'], chain.get('type'), chain.get('hook'), chain.get('policy'))
-             for row in state if (chain := row.get('chain'))}
+    hooks = {(chain['name'], chain['type'], chain['hook'], chain['policy'])
+             for row in state if (chain := row.get('chain')) and 'hook' in chain}
     active = [item['set'].get('elem', []) for item in state if item.get('set', {}).get('name') == 'active']
     if hooks != {('input', 'filter', 'input', 'drop'), ('forward', 'filter', 'forward', 'drop')} \
             or active != [['pc01gw']]:
         raise ValueError('Routed fixture policy is not active')
+
+
+def denial_rules(hook):
+    # Match only the bound probe in the existing terminal drop path. A counter
+    # has no verdict and cannot change the gateway's decision for any packet.
+    rules = []
+    for label, (expected_hook, source, target, port) in DENIAL_PROBES.items():
+        if expected_hook == hook:
+            family = 'ip6' if ':' in target else 'ip'
+            rules.append(f'{family} saddr {source} {family} daddr {target} '
+                         f'tcp sport {port} tcp dport {WSS} counter name "{label}"')
+    return '\n        '.join(rules)
 
 
 def provision():
@@ -93,21 +115,30 @@ def provision():
             print('PASS routed attachment preflight rejects absent gateway policy', flush=True)
         else:
             raise AssertionError('Unconfigured gateway was accepted')
+        counters = '\n    '.join(f'counter {label} {{ }}' for label in DENIAL_PROBES)
         nft(GATEWAY, '-f', '-', rules=f'''
 table inet pc01_guard {{
     set active {{ type ifname; elements = {{ "pc01gw" }}; }}
-    counter denied {{ }}
+    {counters}
+    chain input_denied {{
+        {denial_rules('input')}
+        drop
+    }}
+    chain forward_denied {{
+        {denial_rules('forward')}
+        drop
+    }}
     chain input {{
         type filter hook input priority filter; policy drop;
         icmpv6 type {{ nd-neighbor-solicit, nd-neighbor-advert }} accept
-        iifname "pc01gw" counter name "denied" drop
+        iifname "pc01gw" jump input_denied
     }}
     chain forward {{
         type filter hook forward priority filter; policy drop;
         iifname @active oifname "pc01out" ip saddr {APP4} ip daddr {ORIGIN4} tcp dport {{ {HTTPS}, {WSS} }} accept
         iifname @active oifname "pc01out" ip6 saddr {APP6} ip6 daddr {ORIGIN6} tcp dport {{ {HTTPS}, {WSS} }} accept
         iifname "pc01out" oifname @active ct state established accept
-        iifname "pc01gw" counter name "denied" drop
+        iifname "pc01gw" jump forward_denied
     }}
 }}
 ''')
@@ -177,27 +208,35 @@ def serve_wss():
         ipv6.shutdown()
 
 
-def client(target, permitted):
+def client(target):
     from websockets.sync.client import connect
 
-    assert target in (ORIGIN4, ORIGIN6, GATE4, GATE6) and os.geteuid() != 0
+    assert target in (ORIGIN4, ORIGIN6) and os.geteuid() != 0
     assert not any(name.lower().endswith('_proxy') for name in os.environ)
     address = f'[{target}]' if ':' in target else target
     context = ssl.create_default_context(cafile=str(TLS_DIR / 'ca.pem'))
-    try:
-        with connect(f'wss://{address}:{WSS}/', ssl=context, proxy=None, open_timeout=1 if permitted else 0.3,
-                     close_timeout=0.2, ping_interval=None) as ws:
-            ws.send(MARKER)
-            assert ws.recv(timeout=0.5) == MARKER
-    except (OSError, TimeoutError):
-        if permitted:
-            raise
-    else:
-        assert permitted, 'Kernel allowed a request that should have been denied'
+    with connect(f'wss://{address}:{WSS}/', ssl=context, proxy=None, open_timeout=1,
+                 close_timeout=0.2, ping_interval=None) as ws:
+        ws.send(MARKER)
+        assert ws.recv(timeout=0.5) == MARKER
 
 
-def deny_count():
-    data = json.loads(nft(GATEWAY, '-j', 'list', 'counter', 'inet', 'pc01_guard', 'denied'))
+def deny_probe(label):
+    assert os.geteuid() != 0
+    _, source, target, port = DENIAL_PROBES[label]
+    family = socket.AF_INET6 if ':' in target else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as probe:
+        probe.bind((source, port))
+        probe.settimeout(0.3)
+        try:
+            probe.connect((target, WSS))
+        except TimeoutError:
+            return
+    raise AssertionError(f'Expected a failed TCP connect for {label}')
+
+
+def deny_count(label):
+    data = json.loads(nft(GATEWAY, '-j', 'list', 'counter', 'inet', 'pc01_guard', label))
     counter, = [row['counter'] for row in data['nftables'] if 'counter' in row]
     return counter['packets']
 
@@ -233,50 +272,59 @@ def verify_live(unit, run, app_pid, executor_pid, transitions):
         assert time.monotonic() < deadline, 'Stock App Server never opened the routed HTTPS connection'
         time.sleep(0.02)
 
-    def request(target, permitted):
+    def request(operation, argument):
         checked('/usr/bin/nsenter', netns, '--', '/usr/bin/setpriv',
                 '--reuid', str(account.pw_uid), '--regid', str(account.pw_gid), '--clear-groups', '--no-new-privs',
-                '/usr/bin/python3', '-I', HELPER, 'client', target, str(int(permitted)))
+                '/usr/bin/python3', '-I', HELPER, operation, argument)
+
+    denials = {}
+
+    def check_denial(label):
+        hook, source, target, port = DENIAL_PROBES[label]
+        before = deny_count(label)
+        request('deny', label)
+        packets = deny_count(label) - before
+        assert packets > 0, f'Exact {label} TCP connect missed the {hook} drop path'
+        denials[label] = {'hook': hook, 'family': 6 if ':' in target else 4,
+                          'source': source, 'source_port': port, 'destination': target,
+                          'destination_port': WSS, 'dropped_packets': packets, 'connect_timed_out': True}
 
     for target in (ORIGIN4, ORIGIN6):
-        request(target, True)
+        request('client', target)
     if transitions:
-        for gateway in (GATE4, GATE6):
-            before = deny_count()
-            request(gateway, False)
-            assert deny_count() > before, 'Gateway input policy did not observe denial'
+        # Reserve a separate source port for each witness, outside the automatic
+        # range so normal App Server connections cannot increment these counters.
+        low, high = map(int, checked('/usr/bin/nsenter', netns, '--', '/usr/sbin/sysctl',
+                                     '-n', 'net.ipv4.ip_local_port_range').split())
+        assert all(not low <= port <= high for _, _, _, port in DENIAL_PROBES.values())
+        for label in ('gateway4', 'gateway6'):
+            check_denial(label)
         for family, target, prefix in (('-4', ORIGIN4, '/32'), ('-6', ORIGIN6, '/128')):
             network = target + prefix
             ip(GATEWAY, family, 'route', 'replace', network, 'dev', 'pc01deny')
             try:
-                before = deny_count()
-                request(target, False)
-                assert deny_count() > before, 'Changed route did not hit output-interface denial'
+                check_denial('route' + family[1:])
             finally:
                 ip(GATEWAY, family, 'route', 'del', network, 'dev', 'pc01deny')
-            request(target, True)
+            request('client', target)
             # A newly owned address takes the input hook, even though the
             # same numeric destination was previously on the synthetic WAN.
             ip(GATEWAY, family, 'address', 'add', network, 'dev', 'lo', *(['nodad'] if family == '-6' else []))
             try:
-                before = deny_count()
-                request(target, False)
-                assert deny_count() > before, 'New local address did not hit gateway input denial'
+                check_denial('address' + family[1:])
             finally:
                 ip(GATEWAY, family, 'address', 'del', network, 'dev', 'lo')
-            request(target, True)
+            request('client', target)
         nft(GATEWAY, 'flush', 'set', 'inet', 'pc01_guard', 'active')
         try:
-            for target in (ORIGIN4, ORIGIN6):
-                before = deny_count()
-                request(target, False)
-                assert deny_count() > before, 'Missing active policy did not fail closed'
+            for label in ('empty4', 'empty6'):
+                check_denial(label)
         finally:
             nft(GATEWAY, 'add', 'element', 'inet', 'pc01_guard', 'active', '{', '"pc01gw"', '}')
         for target in (ORIGIN4, ORIGIN6):
-            request(target, True)
+            request('client', target)
     print(json.dumps({'stock_routed_https': True, 'wss_ipv4_ipv6': True, 'executor_loopback_only': True,
-                      'no_proxy_or_dns': True,
+                      'no_proxy_or_dns': True, 'denials': denials,
                       'route_transition_denied': transitions, 'gateway_denied': transitions,
                       'address_transition_denied': transitions, 'empty_policy_denied': transitions}), flush=True)
 
@@ -329,7 +377,9 @@ if __name__ == '__main__':
     elif operation == 'wss':
         serve_wss()
     elif operation == 'client':
-        client(sys.argv[2], sys.argv[3] == '1')
+        client(sys.argv[2])
+    elif operation == 'deny':
+        deny_probe(sys.argv[2])
     elif operation == 'observe':
         verify_live(*sys.argv[2:6], sys.argv[6] == '1')
     elif operation == 'drained':

@@ -67,6 +67,15 @@ jobs:
           assert rows[0]['bounded_task_result_verified']
           assert all(rows[0]['routed_egress'][key] for key in ('route_transition_denied', 'gateway_denied',
                                                                'address_transition_denied', 'empty_policy_denied'))
+          denials = rows[0]['routed_egress']['denials']
+          expected_hooks = {'gateway': 'input', 'route': 'forward', 'address': 'input', 'empty': 'forward'}
+          assert set(denials) == {f'{case}{family}' for case in expected_hooks for family in (4, 6)}
+          assert len({event['source_port'] for event in denials.values()}) == len(denials)
+          for label, event in denials.items():
+              assert (event['family'], event['hook'], event['destination_port']) == (
+                  int(label[-1]), expected_hooks[label[:-1]], 43144)
+              assert event['connect_timed_out'] and event['dropped_packets'] > 0
+          assert all(not row['routed_egress']['denials'] for row in rows[1:])
           assert all(row['no_writes_after_confirmed_drain'] for row in rows[1:])
           print('PASS isolated routed HTTPS, WSS, and exact settlement')
           PY
