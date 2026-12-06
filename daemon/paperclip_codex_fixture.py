@@ -88,7 +88,8 @@ class FixtureOutput:
         self.proof = proof
         self.pending = bytearray()
         self.outputs = {}
-        self.exits = set()
+        self.exits = {}
+        self.matching_closes = {}
         self.finished = False
 
     def __call__(self, block):
@@ -117,24 +118,47 @@ class FixtureOutput:
 
     def record(self, message):
         method = message.get('method')
-        if method not in ('process/output', 'process/exited'):
+        if method not in ('process/output', 'process/exited', 'process/closed'):
             return
         params = message['params']
         process = params['processId']
-        if method == 'process/exited':
-            if params['exitCode'] == 0:
-                self.exits.add(process)
-        elif params['stream'] == 'stdout':
+        sequence = params['seq']
+        if method == 'process/output':
+            if params['stream'] != 'stdout':
+                return
             digest, size, last = self.outputs.get(process, (None, 0, -1))
+            if sequence <= last:
+                raise ValueError('The stock fixture stdout arrived out of sequence')
             if digest is None:
                 digest = hashlib.sha256()
             chunk = base64.b64decode(params['chunk'], validate=True)
-            if params['seq'] <= last:
-                raise ValueError('The stock fixture stdout arrived out of sequence')
             digest.update(chunk)
-            self.outputs[process] = (digest, size + len(chunk), params['seq'])
-        output = self.outputs.get(process)
-        if process in self.exits and output and output[1] == len(APP_OUTPUT) and output[0].digest() == APP_OUTPUT_DIGEST:
+            self.outputs[process] = (digest, size + len(chunk), sequence)
+            return
+
+        if method == 'process/exited':
+            self.exits[process] = (params['exitCode'], sequence)
+        else:
+            # Stock Exec Server emits close after all output streams finish.
+            output = self.outputs.pop(process, None)
+            if output is None:
+                self.exits.pop(process, None)
+                return
+            digest, size, last = output
+            if sequence <= last or size != len(APP_OUTPUT) or digest.digest() != APP_OUTPUT_DIGEST:
+                self.exits.pop(process, None)
+                return
+            self.matching_closes[process] = sequence
+
+        # Separate stock tasks send close and exit. Pair their sequence
+        # numbers for this process even if the exit notification arrives last.
+        closed = self.matching_closes.get(process)
+        exited = self.exits.get(process)
+        if closed is None or exited is None:
+            return
+        del self.exits[process], self.matching_closes[process]
+        exit_code, exit_sequence = exited
+        if exit_code == 0 and exit_sequence < closed:
             os.write(self.proof, b'+')
             self.finished = True
 
