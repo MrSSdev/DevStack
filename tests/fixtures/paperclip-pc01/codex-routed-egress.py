@@ -59,9 +59,12 @@ def verify_gateway():
         links = {row['ifname'] for row in json.loads(ip(namespace, '-j', 'link', 'show'))}
         if links != expected or any(ip(namespace, family, 'route', 'show', 'default').strip() for family in ('-4', '-6')):
             raise ValueError('Unexpected isolated fixture topology')
-    state = json.loads(nft(GATEWAY, '-j', 'list', 'set', 'inet', 'pc01_guard', 'active'))
-    active, = [item['set'] for item in state['nftables'] if 'set' in item]
-    if active.get('elem') != ['pc01gw']:
+    state = json.loads(nft(GATEWAY, '-j', 'list', 'table', 'inet', 'pc01_guard'))['nftables']
+    hooks = {(chain['name'], chain.get('type'), chain.get('hook'), chain.get('policy'))
+             for row in state if (chain := row.get('chain'))}
+    active = [item['set'].get('elem', []) for item in state if item.get('set', {}).get('name') == 'active']
+    if hooks != {('input', 'filter', 'input', 'drop'), ('forward', 'filter', 'forward', 'drop')} \
+            or active != [['pc01gw']]:
         raise ValueError('Routed fixture policy is not active')
 
 

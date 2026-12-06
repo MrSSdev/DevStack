@@ -639,6 +639,7 @@ def run(work, mapping, account, command, checkout_fds, deadline):
                 stage = 'route-setup'
                 tls_controls(account, mapping)
                 route['attach'](account.pw_uid, deadline)
+                stage = 'routed-model-start'
                 model_command = ['/usr/sbin/ip', 'netns', 'exec', route['UPSTREAM'], '/usr/bin/setpriv',
                                  '--reuid', str(account.pw_uid), '--regid', str(account.pw_gid), '--clear-groups',
                                  *model_command, '--fixture-routed-model', str(deadline)]
@@ -662,7 +663,8 @@ def run(work, mapping, account, command, checkout_fds, deadline):
                 model_command.append('--fixture-model')
             require_live_lease(deadline)
             model = subprocess.Popen(file_limit(EXECUTOR_FILE_BYTES, model_command),
-                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=None if route is not None else subprocess.DEVNULL,
                                      pass_fds=fds, cwd='/', env=env, **(app_identity if route is None else {}))
         ports, _, _ = select.select([model.stdout, 0], [], [], remaining(deadline))
         if not ports or 0 in ports:
@@ -790,8 +792,15 @@ if __name__ == '__main__':
             raise ValueError('Unexpected routed synthetic model caller')
         deadline = int(sys.argv[2])
         with socket.socket(socket.AF_INET) as listener:
+            # The isolated upstream persists across sequential leases. Permit
+            # rebinding after closed TCP connections, without sharing a live listener.
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             require_live_lease(deadline)
-            listener.bind((ROUTED_ORIGIN, TLS_PORT))
+            try:
+                listener.bind((ROUTED_ORIGIN, TLS_PORT))
+            except OSError as error:
+                print(f'Routed synthetic origin bind failed with errno {error.errno}', file=sys.stderr, flush=True)
+                raise SystemExit(1) from None
             require_live_lease(deadline)
             listener.listen(4)
             model_main(FixtureTlsModel(listener.detach()), 'ready')
