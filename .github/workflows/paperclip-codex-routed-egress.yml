@@ -36,6 +36,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify exact topic checkout
+        shell: bash
         run: |
           evidence="$RUNNER_TEMP/pc01-codex-routed-egress"
           mkdir "$evidence"
