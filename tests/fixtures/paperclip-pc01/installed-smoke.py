@@ -1686,7 +1686,10 @@ with registry_lock():
             sid = self.session
             held_issue = self.late[held_name]
             self.gate.check = check = ReleaseCheck(held_issue, held_session, timeout=8)
-            try:
+            held_run = None
+
+            def hold_second_run():
+                nonlocal held_run
                 held_run = self.wake(held_issue)
                 assert check.arrived.wait(12), 'Paperclip worker did not reach held release'
                 assert self.invocation(held_session)['run_id'] == held_run
@@ -1694,13 +1697,22 @@ with registry_lock():
                 output = Path(CONTROLLER_STATE) / ('session-' + held_session) / 'output'
                 admin('test', '-f', output)
                 admin('test', '!', '-s', output)
+
+            try:
                 off = self.browser.change_admission({'action': 'disable',
-                                                      'previous_revision': before['admission']['revision']}, 320)
+                                                      'previous_revision': before['admission']['revision']}, 320,
+                                                     before_confirm=hold_second_run)
                 assert SUPPORT['session_running'](unrelated), 'Emergency Stop interrupted unrelated work'
                 assert worker.poll() is None
             finally:
                 check.released.set()
                 self.gate.check = None
+            stored = json.loads(admin('cat', '/var/lib/devstack/paperclip-admission.json').stdout)
+            assert (stored['mode'], stored['revision']) == ('off', off['revision'])
+            assert {tuple(target[key] for key in ('project_id', 'session_id', 'run_id'))
+                    for target in stored['targets']} == {
+                        (self.local[A], sid, run), (self.local[B], held_session, held_run),
+                    }, 'Both exact Paperclip invocations must belong to the fenced drain'
             assert not check.timed_out.is_set()
             verify_drain(sid, cgroup)
             verify_drain(held_session, '/system.slice/' + SUPPORT['executor_unit'](held_session))

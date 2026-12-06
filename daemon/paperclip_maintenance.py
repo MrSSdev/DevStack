@@ -32,8 +32,9 @@ def read():
     if set(state) != set(INITIAL) or state['mode'] not in ('open', 'draining', 'off'):
         raise sessions.SessionError('Invalid Paperclip admission state')
     revision, targets = sessions.identifier(state['revision']), state['targets']
-    if (revision == INITIAL['revision'] or (state['mode'] != 'draining' and targets != [])
-            or (targets is not None and (not isinstance(targets, list) or len(targets) > sessions.MAX_RESERVATIONS))):
+    if (revision == INITIAL['revision'] or state['mode'] == 'open' and targets != []
+            or targets is None and state['mode'] != 'draining'
+            or targets is not None and (not isinstance(targets, list) or len(targets) > sessions.MAX_RESERVATIONS)):
         raise sessions.SessionError('Invalid Paperclip admission revision or drain targets')
     seen = set()
     for target in targets or ():
@@ -169,6 +170,6 @@ def change(action, previous_revision):
                 raise StaleRevision('Paperclip admission revision changed')
             if inventory(sessions.Journal()):
                 raise sessions.SessionError('Paperclip drain is unconfirmed')
-            stopped = {**state, 'mode': 'off', 'targets': []}
+            stopped = {**state, 'mode': 'off'}
             save(stopped)
             return confirmed(stopped)

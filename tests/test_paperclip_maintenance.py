@@ -53,6 +53,7 @@ class PaperclipMaintenance(unittest.TestCase):
             interrupted = False
             off = maintenance.change('disable', pending['revision'])
             self.assertEqual(off, {'state': 'confirmed', 'mode': 'off', 'revision': pending['revision']})
+            self.assertEqual(maintenance.read()['targets'], TARGETS)
             self.assertEqual([call.args[0] for call in settle_exact.call_args_list], TARGETS + TARGETS)
             opened = maintenance.change('enable', off['revision'])
             self.assertEqual(maintenance.require_open(), opened['revision'])

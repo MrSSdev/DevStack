@@ -255,7 +255,7 @@ class InstalledPanel:
                      'csrf_verified': True, 'origin_verified': True})
         return result
 
-    def change_admission(self, target, width):
+    def change_admission(self, target, width, *, before_confirm=None):
         enable = target['action'] == 'enable'
         self.page.set_viewport_size({'width': width, 'height': 640})
         choice = self.integration.get_by_role('button', name='Zdejmij blokadę Paperclip' if enable else
@@ -264,6 +264,8 @@ class InstalledPanel:
         dialog = self.page.get_by_role('alertdialog', name='Zdjąć blokadę Paperclip?' if enable else
                                        'Zatrzymać wszystkie uruchomienia Paperclip?', exact=True)
         expect(dialog.get_by_role('button', name='Anuluj', exact=True)).to_be_focused()
+        if before_confirm:
+            before_confirm()
         start = len(self.mutations)
         button = dialog.get_by_role('button', name='Potwierdź zdjęcie blokady' if enable else
                                     'Potwierdź zatrzymanie', exact=True)
