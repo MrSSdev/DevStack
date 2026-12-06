@@ -201,7 +201,7 @@ def origin():
             except ConnectionClosed:
                 pass
 
-        server = unix_serve(ws, ORIGIN, ssl=tls, process_request=request, ping_interval=None)
+        server = unix_serve(ws, str(ORIGIN), ssl=tls, process_request=request, ping_interval=None)
         admin('chgrp', str(pwd.getpwnam(RELAY_IDENTITY).pw_gid), ORIGIN)
         ORIGIN.chmod(0o660)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
