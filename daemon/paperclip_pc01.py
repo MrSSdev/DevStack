@@ -44,7 +44,10 @@ BROWSER_PROOF = 'fixture homepage title verified'
 MAIL_MODE = 'private-mail'
 MAIL_PROOF = 'private test message verified'
 SERVICE_WORKLOADS = {BROWSER_MODE: 'browser', MAIL_MODE: 'private_mail'}
-OPERATIONS = {'late write verified', 'write denied (EROFS)', 'create, edit and delete verified', BROWSER_PROOF, MAIL_PROOF}
+CODEX_MODE = 'codex-fixture'
+CODEX_PROOF = 'Codex read, edit and application test verified'
+OPERATIONS = {'late write verified', 'write denied (EROFS)', 'create, edit and delete verified',
+              BROWSER_PROOF, MAIL_PROOF, CODEX_PROOF}
 
 
 class Refused(ValueError):
@@ -107,7 +110,7 @@ def load_policy():
         policy = json_object(stream.read(4097))
         if source != stamp(os.fstat(stream.fileno())):
             raise Refused('Paperclip policy changed while being read')
-    if (set(policy) - {'browser_issue_ids', 'mail_issue_ids'} != {
+    if (set(policy) - {'browser_issue_ids', 'mail_issue_ids', 'codex_issue_id'} != {
             'api_port', 'api_cert_sha256', 'company_id', 'agent_id', 'projects', 'late_write_issue_ids'}
             or type(policy['api_port']) is not int or not 1024 <= policy['api_port'] <= 65535
             or not isinstance(policy['api_cert_sha256'], str)
@@ -128,6 +131,8 @@ def load_policy():
         uuid(value)
     if not set(late).isdisjoint(browser) or not set(mail).isdisjoint([*late, *browser]):
         raise Refused('Ambiguous Paperclip fixture workload')
+    if 'codex_issue_id' in policy and uuid(policy['codex_issue_id']) in [*late, *browser, *mail]:
+        raise Refused('Ambiguous Codex fixture assignment')
     policy['config_stamp'] = source
     return policy
 
@@ -240,7 +245,7 @@ class PaperclipAPI:
             text += (f" | session {receipt['session_id']} | generation {receipt['generation']}"
                      f" | {receipt['profile']} | {receipt['mode']}")
         if receipt['outcome'] == 'passed':
-            if receipt['mode'] not in SERVICE_WORKLOADS:
+            if receipt['mode'] not in (*SERVICE_WORKLOADS, CODEX_MODE):
                 text += ' | A marker verified'
             text += ' | ' + receipt['operation']
         if disconnected():
@@ -444,6 +449,9 @@ def operation(output_fd, identity, profile, mode, deadline):
     if mode == MAIL_MODE:
         return MAIL_PROOF if profile == 'developer' and result.get('message') is True and result == {
             'schema': 'devstack-paperclip-mail-v1', 'message': True} else None
+    if mode == CODEX_MODE:
+        return CODEX_PROOF if profile == 'developer' and result == {
+            'schema': 'devstack-paperclip-codex-fixture-v1', 'task': 'completed'} else None
     base = {'schema': 'devstack-pc01-probe-v1', 'marker': 'devstack-pc01:project-a'}
     if mode == 'late-write':
         return 'late write verified' if result == {**base, 'late_write': 'completed'} else None
@@ -684,7 +692,9 @@ def reserve_probe(conn, api, binding, listener, admission_revision):
             return {'outcome': 'denied'}, None
         grant = permit['request']
         session = sessions.lookup(journal, grant['session_id'])
-        if issue_id in api.policy.get('mail_issue_ids', []):
+        if issue_id == api.policy.get('codex_issue_id'):
+            mode = CODEX_MODE
+        elif issue_id in api.policy.get('mail_issue_ids', []):
             mode = MAIL_MODE
         elif issue_id in api.policy.get('browser_issue_ids', []):
             mode = BROWSER_MODE
@@ -697,6 +707,8 @@ def reserve_probe(conn, api, binding, listener, admission_revision):
                 or Path(permit['binding']['path']).name not in CHECKOUTS
                 or grant['profile'] == 'developer'
                 and permit['binding'].get('services') != ([service] if service is not None else [])
+                or mode == CODEX_MODE and (grant['profile'] != 'developer'
+                                           or Path(permit['binding']['path']).name != 'executor-accept-paperclip-a')
                 or service == 'private_mail' and permit['binding']['routing'][1] is not True
                 or mode == 'late-write' and grant['profile'] != 'developer'):
             return {'outcome': 'denied'}, None

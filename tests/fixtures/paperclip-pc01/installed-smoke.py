@@ -55,6 +55,7 @@ BROWSER_CASES = BROWSER_HELD | {'workload-browser-no-consent', 'workload-browser
                                'workload-browser-read-only', 'workload-browser-homepage', 'workload-browser-withdrawn',
                                'workload-browser-cancel-after-navigation'}
 WORKLOAD_MAIL = os.environ.get('PC01_WORKLOAD_MAIL') == '1'
+WORKLOAD_CODEX = os.environ.get('PC01_WORKLOAD_CODEX') == '1'
 MAIL_CASES = {'workload-mail-no-consent', 'workload-mail-no-service', 'workload-mail-read-only',
               'workload-mail-capture', 'workload-mail-withdraw', 'workload-mail-withdrawn'}
 MAIL_BROWSER_CASE = 'workload-mail-retains-browser'
@@ -586,7 +587,7 @@ server {{
     return admin('openssl', 'x509', '-in', cert, '-noout', '-fingerprint', '-sha256').stdout.strip().split('=', 1)[1].replace(':', '').lower()
 
 
-def install_policy(port, pin, company, agent, projects, late_issues, browser_issues=(), mail_issues=()):
+def install_policy(port, pin, company, agent, projects, late_issues, browser_issues=(), mail_issues=(), *, codex_issue=None):
     policy = {
         'api_port': port, 'api_cert_sha256': pin, 'company_id': company, 'agent_id': agent,
         'projects': projects, 'late_write_issue_ids': late_issues,
@@ -595,6 +596,8 @@ def install_policy(port, pin, company, agent, projects, late_issues, browser_iss
         policy['browser_issue_ids'] = list(browser_issues)
     if mail_issues:
         policy['mail_issue_ids'] = list(mail_issues)
+    if codex_issue:
+        policy['codex_issue_id'] = codex_issue
     write_config(POLICY, json.dumps(policy))
 
 
@@ -1934,6 +1937,109 @@ with registry_lock():
         self.record('sibling-unchanged')
 
 
+def live_codex_pair(session):
+    unit = SUPPORT['executor_unit'](session)
+    group = '/system.slice/' + unit
+    if cmd('systemctl', 'show', '--property=ControlGroup', '--value', unit).stdout.strip() != group:
+        return None
+    script = '''
+import json, os, pwd, sys
+from pathlib import Path
+paths = Path('/sys/fs/cgroup' + sys.argv[1])
+found = {}
+for entry in paths.rglob('cgroup.procs'):
+    try:
+        pids = entry.read_text().split()
+    except FileNotFoundError:
+        continue
+    for pid in pids:
+        proc = Path('/proc') / pid
+        try:
+            args = (proc / 'cmdline').read_bytes().rstrip(b'\\0').split(b'\\0')
+            identity = (proc / 'status').read_text().splitlines()
+            uid = int(next(line for line in identity if line.startswith('Uid:')).split()[1])
+            if (uid == pwd.getpwnam('devstack-pc01-codex').pw_uid and
+                args == [b'/opt/devstack-pc01-codex/codex', b'app-server', b'--listen', b'stdio://']):
+                found['app'] = [int(pid), uid]
+            elif args == [b'/opt/pc01-codex', b'exec-server', b'--listen', b'stdio']:
+                root = proc / 'root'
+                if (root / 'workspace/pc01-marker.txt').read_bytes() != b'devstack-pc01:project-a\\n':
+                    continue
+                flags = os.statvfs(root / 'workspace').f_flag
+                mask = os.ST_NOSUID | os.ST_NODEV | os.ST_NOEXEC
+                assert flags & mask == mask and not flags & os.ST_RDONLY
+                assert not os.path.lexists(root / ('run/' + sys.argv[2] + '/codex-home'))
+                found['executor'] = [int(pid), uid]
+        except FileNotFoundError:
+            continue
+if len(found) != 2:
+    raise SystemExit(1)
+assert found['app'][1] != found['executor'][1] and all(row[1] for row in found.values())
+print(json.dumps(found))
+'''
+    result = admin('/usr/bin/python3', '-I', '-S', '-c', script, group, unit.removesuffix('.service'), check=False)
+    return (group, json.loads(result.stdout)) if result.returncode == 0 else None
+
+
+def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
+    project = paperclip.project(company, A)
+    agent = paperclip.agent(company)
+    cases = Cases(paperclip, company, agent, {A: project}, local, {}, None, panel, None)
+    task_input = cases.root / 'pc01-codex.txt'
+    application = cases.root / 'pc01-codex-test.php'
+    application.write_text(
+        '<?php\n'
+        'if (trim(file_get_contents(__DIR__ . "/pc01-codex.txt")) !== "after") { exit(1); }\n'
+        'echo "pc01-codex-application-pass\\n";\n')
+    admin('systemctl', 'start', SOCKET)
+    for action in ('passed', 'stopped', 'revoked'):
+        case = 'codex-' + action
+        task_input.write_text('before\n')
+        issue = cases.issue(case)
+        install_policy(tls_port, cert_pin, company, agent, {project: local[A]}, [], codex_issue=issue)
+        cap = cases.project_cap()
+        assert cap['profile'] == 'none', cap
+        cases.set_project_cap(cap['revision'], 'developer', controller=True)
+        sid = cases.grant('developer')['session_id']
+        run = cases.wake(issue)
+
+        def live():
+            marker = cases.invocation(sid)
+            if marker and (marker.get('run_id'), marker.get('mode')) == (run, 'codex-fixture'):
+                return live_codex_pair(sid)
+
+        try:
+            group, pair = until(live, 'the exact App Server and Exec Server pair', 16)
+        except AssertionError:
+            settled = paperclip.request('heartbeat-runs/' + run)
+            cases.failure_receipt(case, 'live-pair', issue, run, action, settled,
+                                  paperclip.receipts(issue, run, agent), sid)
+            raise
+        if action == 'stopped':
+            receipt = cases.settlement(sid, run, 'authorized', 'stopped')
+        elif action == 'revoked':
+            revoked = SUPPORT['session_command']('grant', 'none', local[A], AGENT)
+            assert revoked['state'] == 'revoked', revoked
+            receipt = cases.settlement(sid, run, 'finished', 'revoked')
+        else:
+            receipt = None
+        comment = cases.result(case, issue, run, action, session=sid)
+        if action == 'passed':
+            row, = paperclip.receipts(issue, run, agent)
+            assert row['body'].endswith(' | codex-fixture | Codex read, edit and application test verified')
+            assert task_input.read_text() == 'after\n'
+            receipt = cases.settlement(sid, run, 'authorized', 'passed')
+        else:
+            assert task_input.read_text() == 'before\n'
+        verify_drain(sid, group)
+        for pid, _ in pair.values():
+            admin('test', '!', '-e', f'/proc/{pid}')
+        if action != 'revoked':
+            SUPPORT['session_command']('grant', 'none', local[A], AGENT)
+        cases.record(case, issue=issue, run=run, session=sid, comment=comment, processes=pair,
+                     confirmed_drain=True, settlement=receipt['settlement'])
+
+
 def main(work, node):
     assert (os.environ.get('GITHUB_ACTIONS'), os.environ.get('RUNNER_ENVIRONMENT')) == ('true', 'github-hosted')
     local = {}
@@ -1952,20 +2058,29 @@ def main(work, node):
         if os.environ.get('PC01_PANEL_BROWSER') == '1':
             browser = runpy.run_path(str(HERE / 'installed-panel.py'))['InstalledPanel'](browsers, password)
         del password
-        for slug, marker in [(A, 'project-a'), (B, 'project-b')]:
+        fixtures = [(A, 'project-a')] if WORKLOAD_CODEX else [(A, 'project-a'), (B, 'project-b')]
+        for slug, marker in fixtures:
             assert slug not in SUPPORT['registry']()
             assert not os.path.lexists(PROJECTS / slug)
             created.append(slug)
             local[slug] = provision_project(slug, marker)
             checkouts[slug] = (PROJECTS / slug).lstat()
             assert SUPPORT['pilot']('activate', slug)['project_id'] == local[slug]
-        verify_service_boundary()
+        if not WORKLOAD_CODEX:
+            verify_service_boundary()
         api_port = claim_port()
         origin = launch_paperclip(work, node, api_port)
         paperclip = Paperclip(origin)
         paperclip.wait_ready()
         paperclip.login()
         company = paperclip.company()
+        if WORKLOAD_CODEX:
+            managed_proxy = True
+            with ReleaseGate() as gate:
+                tls_port = claim_port()
+                cert_pin = proxy(api_port, tls_port, gate, [])
+                run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin)
+            return
         projects = {slug: paperclip.project(company, slug) for slug in [A, B, 'unmapped']}
         agent = paperclip.agent(company)
         browser_cases = ('browser-stop-320', 'browser-stop-360', 'browser-cap-revoke', 'browser-mapping-replacement', 'maintenance-active', 'maintenance-held') if browser else ()

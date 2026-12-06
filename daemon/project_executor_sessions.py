@@ -27,6 +27,7 @@ MODULES = (
     'project_idmap.py', 'project_mounts.py', 'project_access.py', 'project_data_views.py',
     'project_runtime.py', 'project_http.py', 'project_lifecycle.py', 'devstackd.py',
     'managed_services.py', 'ai_project_tools.py', 'paperclip_pc01.py', 'paperclip_project_cap.py', 'paperclip_maintenance.py',
+    'paperclip_codex_fixture.py',
 )
 
 
@@ -593,8 +594,9 @@ class DurableSession(RegisteredSession):
     def enqueue(self):
         terminal = self.request()['profile'] == 'developer' and os.path.lexists(self.record / 'terminal.sock')
         seconds = RUNTIME_SECONDS
-        if paperclip_run(self) is not None:
-            from paperclip_pc01 import WORKER_SECONDS
+        paperclip = paperclip_run(self)
+        if paperclip is not None:
+            from paperclip_pc01 import CODEX_MODE, WORKER_SECONDS
 
             seconds = WORKER_SECONDS
         limits = (['--property=RuntimeMaxSec=1800s', '--property=MemoryMax=3G',
@@ -608,6 +610,9 @@ class DurableSession(RegisteredSession):
                                  *(f'devstack-pilot-{project}-{kind}.service' for kind in ('php', 'http'))])
             limits += ['--property=BindsTo=' + services, '--property=After=' + services]
         properties = [p for p in EXECUTOR_PROPERTIES if not terminal or not p.startswith('--property=TasksMax=')]
+        if paperclip is not None and paperclip['mode'] == CODEX_MODE:
+            # The only provider in this fixture shares the session's private loopback.
+            properties.append('--property=PrivateNetwork=yes')
         return run([SYSTEMD_RUN, '--quiet', '--collect', '--service-type=exec',
                     '--unit=' + self.unit, '--description=' + self.description,
                     '--slice=system.slice', *properties,
@@ -1039,13 +1044,13 @@ def read_paperclip_marker(record):
         fd = private_file(marker, 1024)
     except FileNotFoundError:
         return None
-    from paperclip_pc01 import SERVICE_WORKLOADS, SCOPE, uuid
+    from paperclip_pc01 import CODEX_MODE, SERVICE_WORKLOADS, SCOPE, uuid
 
     with os.fdopen(fd, 'rb') as stream:
         invocation = json.load(stream)
     if (not isinstance(invocation, dict)
             or set(invocation) - {'cap_revision', 'paperclip_binding'} != {'run_id', 'mode', 'deadline'}
-            or invocation['mode'] not in ('probe', 'late-write', *SERVICE_WORKLOADS)
+            or invocation['mode'] not in ('probe', 'late-write', CODEX_MODE, *SERVICE_WORKLOADS)
             or type(invocation['deadline']) is not int or invocation['deadline'] <= 0):
         raise SessionError('Invalid Paperclip invocation')
     uuid(invocation['run_id'])
@@ -1055,7 +1060,7 @@ def read_paperclip_marker(record):
         binding = invocation['paperclip_binding']
         if 'cap_revision' not in invocation or not isinstance(binding, str) or not SCOPE.fullmatch(binding):
             raise SessionError('Invalid Paperclip invocation binding')
-    if invocation['mode'] in SERVICE_WORKLOADS and 'paperclip_binding' not in invocation:
+    if invocation['mode'] in (*SERVICE_WORKLOADS, CODEX_MODE) and 'paperclip_binding' not in invocation:
         raise SessionError('Service workload requires a bound Paperclip revision')
     return invocation
 
@@ -1704,7 +1709,7 @@ def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listene
                    listener=listener, paperclip=paperclip)
 
 
-def launch(journal, session, nonce):
+def launch(journal, session, nonce, resources):
     require_backend()
     entry = session.entry
     if (entry['state'] != 'starting' or entry['invocation'] is not None
@@ -1737,8 +1742,8 @@ def launch(journal, session, nonce):
                 raise SessionError('Agent permission was withdrawn')
             publish_permit(session.entry)
     try:
-        launch_registered_locked(session, binding=entry['binding'], hold_seconds=20,
-                                 paperclip=invocation_marker)
+        return launch_registered_locked(session, binding=entry['binding'], hold_seconds=20,
+                                        paperclip=invocation_marker, resources=resources)
     except ERRORS as exc:
         from paperclip_pc01 import SERVICE_WORKLOADS
 
@@ -2026,10 +2031,15 @@ def main(argv):
                     raise SystemExit(PAPERCLIP_CAP_STALE_EXIT) from None
         case ['launch', sid, nonce]:
             close_inherited_fds()
-            with registry_lock():
-                require_current_installation()
-                journal = Journal()
-                launch(journal, lookup(journal, sid), nonce)
+            with ExitStack() as resources:
+                with registry_lock():
+                    require_current_installation()
+                    journal = Journal()
+                    prepared = launch(journal, lookup(journal, sid), nonce, resources)
+                # The grant recheck needs this same registry lock before it
+                # sends the lease release byte. The new workload must wait here.
+                if prepared is not None:
+                    prepared()
         case _:
             raise SessionError('Expected a supported controller command with exact arguments')
 

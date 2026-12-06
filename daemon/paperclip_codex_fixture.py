@@ -1,0 +1,277 @@
+"""One enrolled synthetic App Server task in the existing executor cgroup."""
+import hashlib
+import http.server
+import json
+import os
+from pathlib import Path
+import pwd
+import select
+import subprocess
+import sys
+import threading
+import time
+
+
+APP_ACCOUNT = 'devstack-pc01-codex'
+CODEX = Path('/opt/devstack-pc01-codex/codex')
+CODEX_DIGEST = '880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971'
+EXEC_CODEX = '/opt/pc01-codex'
+ENVIRONMENT = [{'environmentId': 'fixture', 'cwd': '/workspace'}]
+STEPS = (
+    ('read', 'cat pc01-codex.txt', 'before'),
+    ('edit', "printf '%s\\n' after > pc01-codex.txt && cat pc01-codex.txt", 'after'),
+    ('test', '/usr/bin/php8.5 pc01-codex-test.php', 'pc01-codex-application-pass'),
+)
+
+
+def remaining(deadline):
+    return max(0, (deadline - time.clock_gettime_ns(time.CLOCK_BOOTTIME)) / 1_000_000_000)
+
+
+def identity(uid, gid):
+    return {'user': uid, 'group': gid, 'extra_groups': []}
+
+
+def prepare(resources, work, view_fd, mapping, deadline):
+    from project_executor import sandbox_argv, socket_filter
+    from project_isolation_preflight import protected_control, protected_parents
+
+    protected_parents(CODEX)
+    protected_control(CODEX, directory=False)
+    with CODEX.open('rb') as binary:
+        if hashlib.file_digest(binary, 'sha256').hexdigest() != CODEX_DIGEST:
+            raise ValueError('The stock Codex fixture binary is unverified')
+    account = pwd.getpwnam(APP_ACCOUNT)
+    if not account.pw_uid or not account.pw_gid or account.pw_uid in (mapping.runtime_uid, mapping.developer[0]) \
+            or account.pw_gid in (mapping.runtime_gid, mapping.developer[1]):
+        raise ValueError('Expected a separate Codex fixture identity')
+    # Duplicate only the already-pinned mount selected by the existing
+    # checkout validator. The root traversal descriptor stays in its context.
+    checkout = os.dup(view_fd)
+    resources.callback(os.close, checkout)
+    seccomp = socket_filter()
+    resources.callback(os.close, seccomp)
+    command = sandbox_argv(checkout, None, None, seccomp, {
+        'profile': 'write-cli', 'argv': [EXEC_CODEX, 'exec-server', '--listen', 'stdio'],
+    }, extra_mounts=('--ro-bind', str(CODEX), EXEC_CODEX))
+    return lambda: run(work, mapping, account, command, (checkout, seccomp), deadline)
+
+
+def relay_bytes(source, destination):
+    try:
+        while block := os.read(source, 65536):
+            pending = memoryview(block)
+            while pending:
+                pending = pending[os.write(destination, pending):]
+    except BrokenPipeError:
+        pass
+    finally:
+        os.close(destination)
+
+
+def relay():
+    # App Server invokes the fixed, unprivileged stdio helper with precisely
+    # the anonymous pipes allocated by the session owner. No reconnect path.
+    if os.getuid() != pwd.getpwnam(APP_ACCOUNT).pw_uid or len(sys.argv) != 3:
+        raise ValueError('Unexpected Codex stdio relay caller')
+    reader, writer = map(int, sys.argv[1:])
+    if min(reader, writer) < 3 or reader == writer:
+        raise ValueError('Unexpected Codex stdio descriptors')
+    threading.Thread(target=relay_bytes, args=(0, writer), daemon=True).start()
+    relay_bytes(reader, 1)
+
+
+class FixtureModel(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        pass
+
+    def do_POST(self):
+        try:
+            size = int(self.headers['Content-Length'])
+            if self.path != '/v1/responses' or self.headers.get('Authorization') or not 0 < size <= 256000:
+                raise ValueError('Unexpected fixture provider request')
+            request = json.loads(self.rfile.read(size))
+            with self.server.step_lock:
+                step = self.server.step
+                if self.server.failed or step > len(STEPS):
+                    raise ValueError('Unexpected extra fixture turn')
+                if step:
+                    name, _, expected = STEPS[step - 1]
+                    result = next(item['output'] for item in request['input']
+                                  if item.get('call_id') == 'pc01-' + name
+                                  and item.get('type') == 'function_call_output')
+                    if expected not in result or 'Process exited with code 0\n' not in result:
+                        raise ValueError('The fixed application operation failed')
+                if step < len(STEPS):
+                    name, command, _ = STEPS[step]
+                    item = {'type': 'function_call', 'name': 'exec_command', 'call_id': 'pc01-' + name,
+                            'arguments': json.dumps({'cmd': command, 'workdir': '/workspace'})}
+                else:
+                    item = {'type': 'message', 'role': 'assistant', 'id': 'pc01-final',
+                            'content': [{'type': 'output_text', 'text': 'Synthetic application test passed.'}]}
+                self.server.step += 1
+            if step == 1:
+                # Give the installed test time to use the normal lifecycle
+                # commands while both children serve this exact live task.
+                self.server.shutdown_delay.wait(5)
+            response = {'id': f'pc01-response-{step}'}
+            events = (
+                {'type': 'response.created', 'response': response},
+                {'type': 'response.output_item.done', 'item': item},
+                {'type': 'response.completed', 'response': {**response, 'usage': {
+                    'input_tokens': 0, 'input_tokens_details': None, 'output_tokens': 0,
+                    'output_tokens_details': None, 'total_tokens': 0}}},
+            )
+            payload = ''.join(f'data: {json.dumps(event)}\n\n' for event in events).encode('ascii')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        except (ConnectionError, KeyError, TypeError, ValueError, StopIteration):
+            self.server.failed = True
+            self.close_connection = True
+
+
+class AppWire:
+    """Private stock App Server pipes, bounded by the existing exact-run lease."""
+
+    def __init__(self, process, deadline):
+        self.process = process
+        self.deadline = deadline
+        self.buffer = b''
+
+    def send(self, message):
+        self.process.stdin.write(json.dumps(message).encode('utf-8') + b'\n')
+        self.process.stdin.flush()
+
+    def receive(self):
+        while b'\n' not in self.buffer:
+            streams, _, _ = select.select([0, self.process.stdout], [], [], remaining(self.deadline))
+            if not streams or 0 in streams:
+                raise ValueError('Codex fixture lease ended')
+            block = os.read(self.process.stdout.fileno(), 65536)
+            if not block or len(self.buffer) + len(block) > 262144:
+                raise ValueError('Invalid App Server frame')
+            self.buffer += block
+        line, self.buffer = self.buffer.split(b'\n', 1)
+        message = json.loads(line)
+        if 'id' in message and 'method' in message:
+            raise ValueError('Unexpected App Server callback')
+        return message
+
+    def request(self, request_id, method, params):
+        self.send({'id': request_id, 'method': method, 'params': params})
+        while True:
+            message = self.receive()
+            if message.get('id') == request_id:
+                if 'error' in message:
+                    raise ValueError('App Server rejected ' + method)
+                return message['result']
+
+    def task(self):
+        self.request(1, 'initialize', {'clientInfo': {'name': 'devstack-pc01-fixture', 'version': '1'},
+                                      'capabilities': {'experimentalApi': True}})
+        self.send({'method': 'initialized'})
+        thread = self.request(2, 'thread/start', {
+            'model': 'gpt-5.4', 'approvalPolicy': 'never', 'sandbox': 'read-only', 'environments': ENVIRONMENT,
+        })['thread']['id']
+        turn = self.request(3, 'turn/start', {
+            'threadId': thread, 'environments': ENVIRONMENT, 'approvalPolicy': 'never',
+            # Stock 0.170.0 delegates containment to the already active
+            # DevStack namespace without starting a second user namespace.
+            'sandboxPolicy': {'type': 'externalSandbox', 'networkAccess': 'restricted'},
+            'input': [{'type': 'text', 'text': 'Read pc01-codex.txt, change before to after, and run the application test.',
+                       'text_elements': []}],
+        })['turn']['id']
+        while True:
+            message = self.receive()
+            if message.get('method') == 'turn/completed':
+                result = message['params']
+                if (result['threadId'], result['turn']['id'], result['turn']['status']) != (thread, turn, 'completed'):
+                    raise ValueError('Exact fixture turn did not complete')
+                return
+
+
+def app_config(home, executor, port):
+    descriptors = (executor.stdout.fileno(), executor.stdin.fileno())
+    arguments = ['-I', '-S', __file__, *map(str, descriptors)]
+    (home / 'environments.toml').write_text(
+        'default = "fixture"\ninclude_local = false\n[[environments]]\nid = "fixture"\n'
+        f'program = "/usr/bin/python3"\nargs = {json.dumps(arguments)}\n', encoding='utf-8')
+    (home / 'config.toml').write_text(
+        'model_provider = "offline-fixture"\nmodel = "gpt-5.4"\nweb_search = "disabled"\n'
+        '[model_providers.offline-fixture]\nname = "Offline fixture"\n'
+        f'base_url = "http://127.0.0.1:{port}/v1"\nwire_api = "responses"\n'
+        'requires_openai_auth = false\n[analytics]\nenabled = false\n'
+        '[features]\nhooks = false\napps = false\nplugins = false\nshell_snapshot = false\n', encoding='utf-8')
+    return descriptors
+
+
+def stop_children(*children):
+    for child in children:
+        if child and child.poll() is None:
+            child.terminate()
+    for child in children:
+        if child and child.poll() is None:
+            try:
+                child.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=1)
+
+
+def run(work, mapping, account, command, checkout_fds, deadline):
+    ready, _, _ = select.select([0], [], [], remaining(deadline))
+    if not ready or os.read(0, 1) != b'+' or not remaining(deadline):
+        raise ValueError('Exact Paperclip release was not granted')
+    if os.path.samestat(os.stat('/proc/self/ns/net'), os.stat('/proc/1/ns/net')):
+        raise ValueError('The fixture requires the executor private network')
+    home = work / 'codex-home'
+    home.mkdir(mode=0o700)
+    env = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
+    worker = app = None
+    with http.server.ThreadingHTTPServer(('127.0.0.1', 0), FixtureModel) as model:
+        model.step = 0
+        model.failed = False
+        model.step_lock = threading.Lock()
+        model.shutdown_delay = threading.Event()
+        listener = threading.Thread(target=model.serve_forever, kwargs={'poll_interval': 0.1}, daemon=True)
+        listener.start()
+        try:
+            worker = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL, pass_fds=checkout_fds, cwd='/', env=env,
+                                      **identity(mapping.runtime_uid, mapping.runtime_gid))
+            descriptors = app_config(home, worker, model.server_port)
+            # The generated config is root-owned. Only App Server's isolated
+            # home, never the checkout worker, can see the selected environment.
+            for entry in home.iterdir():
+                entry.chmod(0o444)
+            os.chown(home, account.pw_uid, account.pw_gid)
+            app = subprocess.Popen([str(CODEX), 'app-server', '--listen', 'stdio://'],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   pass_fds=descriptors, cwd=home, env={**env, 'HOME': str(home), 'CODEX_HOME': str(home)},
+                                   **identity(account.pw_uid, account.pw_gid))
+            worker.stdin.close()
+            worker.stdout.close()
+            AppWire(app, deadline).task()
+            app.stdin.close()
+            if app.wait(timeout=min(5, remaining(deadline))) or worker.wait(timeout=min(5, remaining(deadline))):
+                raise ValueError('Codex fixture children did not exit cleanly')
+            if model.failed or model.step != len(STEPS) + 1:
+                raise ValueError('Application test result is unconfirmed')
+        finally:
+            model.shutdown_delay.set()
+            stop_children(app, worker)
+            model.shutdown()
+            listener.join(timeout=1)
+    complete = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    if complete >= deadline:
+        raise ValueError('Codex fixture completed after its lease')
+    print(f'ready {mapping.runtime_uid} {mapping.runtime_gid}', flush=True)
+    print('{"schema":"devstack-paperclip-codex-fixture-v1","task":"completed"}', flush=True)
+    print(f'complete {complete}', flush=True)
+
+
+if __name__ == '__main__':
+    relay()

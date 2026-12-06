@@ -10,6 +10,7 @@ state=/var/lib/devstack-paperclip
 unit=devstack-pc01-paperclip-ci
 work=$(mktemp -d /tmp/devstack-pc01-installed.XXXXXX)
 account_created=false
+codex_fixture_created=false
 units_installed=false
 old_bwrap=
 backport_installed=false
@@ -28,6 +29,11 @@ cleanup() {
     sudo systemctl stop "$unit" || result=1
     sudo userdel "$account" || result=1
     sudo rm -rf -- "$state"
+  fi
+  if [[ $codex_fixture_created == true ]]; then
+    sudo userdel devstack-pc01-codex || result=1
+    sudo rm -f /opt/devstack-pc01-codex/codex || result=1
+    sudo rmdir /opt/devstack-pc01-codex || result=1
   fi
   if [[ $backport_installed == true ]]; then
     sudo apt-get -y --allow-downgrades --no-remove install "$old_bwrap" || result=1
@@ -145,6 +151,23 @@ sudo install -m 0644 /opt/devstack/scripts/devstack-paperclip-instance.service /
 units_installed=true
 sudo systemctl daemon-reload
 sudo install -o root -g root -m 0600 tests/fixtures/paperclip-pc01/probe.py /etc/devstack/paperclip-pc01-probe.py
+if [[ ${PC01_WORKLOAD_CODEX:-} == 1 ]]; then
+  codex_pin=29eb79e9866b3262a777fdf8195c1b9e63684c91
+  codex_integrity='6cCZJaZL17tiTAvhd1Pirt8vsV1dP8CfG94+IHygUO4m24oYLQrIInJJLyKzcMv/uUonbu1dF2JmcXhA/s5bsg=='
+  [[ $(git ls-remote https://github.com/openai/codex.git 'refs/tags/rust-v0.170.0^{}' | cut -f1) == "$codex_pin" ]]
+  curl --fail --silent --show-error --location --proto '=https' --retry 2 \
+    --output "$work/codex.tgz" 'https://registry.npmjs.org/@openai/codex/-/codex-0.170.0-linux-x64.tgz'
+  [[ $(openssl dgst -sha512 -binary "$work/codex.tgz" | openssl base64 -A) == "$codex_integrity" ]]
+  tar -xOzf "$work/codex.tgz" package/vendor/x86_64-unknown-linux-musl/bin/codex > "$work/codex"
+  printf '%s  %s\n' 880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971 "$work/codex" | sha256sum --check
+  ! getent passwd devstack-pc01-codex >/dev/null
+  sudo test ! -e /opt/devstack-pc01-codex
+  sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin devstack-pc01-codex
+  codex_fixture_created=true
+  sudo install -d -o root -g root -m 0755 /opt/devstack-pc01-codex
+  sudo install -o root -g root -m 0755 "$work/codex" /opt/devstack-pc01-codex/codex
+  printf 'codex_source=%s archive_integrity=sha512-%s\n' "$codex_pin" "$codex_integrity" >> "$PC01_EVIDENCE_DIR/upstream.txt"
+fi
 if [[ ${PC01_WORKLOAD_BROWSER:-} == 1 ]]; then
   bash tests/programmer-installed-ci.sh chrome-only
 fi
