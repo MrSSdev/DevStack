@@ -47,10 +47,28 @@ a private fake-state canary. The runner uses a tmpfs across worker launches.
    `codex login --device-auth` only if the account or workspace allows it. [Official authentication guide](https://learn.chatgpt.com/docs/auth#login-on-headless-devices)
    · [Pinned loopback binding](https://github.com/openai/codex/blob/29eb79e9866b3262a777fdf8195c1b9e63684c91/codex-rs/login/src/server.rs#L637-L655).
 2. In the same dedicated context, run `codex login status` and require the
-   explicit ChatGPT result. Repeat after a fresh launcher start, verify App
-   Server agrees before dispatch, and record only mode and lifecycle outcomes.
+   explicit ChatGPT result. Repeat after a fresh launcher start. This checks the
+   login method. Before dispatch, initialize the App Server client with
+   `capabilities.experimentalApi: true` and read the current `account/read`
+   response with `refreshToken: false`. Confirm `account.type` is `chatgpt` and
+   compare the returned `userId` or email, when available, with the intended
+   account in the owner's local context. Keep admission closed if the account
+   cannot be confirmed. Record only verification outcomes. Keep account
+   identifiers and the raw response out of logs and artifacts.
+
+   If a workspace is selected, require `workspaceRouting` and confirm its
+   `chatgptAccountId` matches the intended workspace and its HTTPS
+   `backendOrigin` matches the approved origin by scheme, host, and effective
+   port. Compare `accountRoutingOverride` with any applicable workspace routing
+   requirement. If routing is pending, wait for `account/updated` and reread the
+   current account and requirements. Keep admission closed if verification
+   fails. If no workspace is selected, `workspaceRouting: null` is expected and
+   the existing destination policy still applies.
+
    Limit any later authorized acceptance to one ordinary task and exact
-   Stop/revoke. Use normal Codex refresh to test retention. [Pinned status behavior](https://github.com/openai/codex/blob/29eb79e9866b3262a777fdf8195c1b9e63684c91/codex-rs/cli/src/login.rs#L488-L550).
+   Stop/revoke. Use normal Codex refresh to test retention. [Pinned status behavior](https://github.com/openai/codex/blob/29eb79e9866b3262a777fdf8195c1b9e63684c91/codex-rs/cli/src/login.rs#L488-L550)
+   · [App Server account identity and routing](https://github.com/openai/codex/blob/29eb79e9866b3262a777fdf8195c1b9e63684c91/codex-rs/app-server/README.md#account-identity)
+   · [Pinned account protocol](https://github.com/openai/codex/blob/29eb79e9866b3262a777fdf8195c1b9e63684c91/codex-rs/app-server-protocol/src/protocol/v2/account.rs#L571-L604).
 3. For logout, close admission and confirm the exact active session has drained.
    Run `codex logout` in the same dedicated context, then verify explicit signed
    out status on a fresh start. Codex can clear local state when remote revoke
