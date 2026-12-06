@@ -4,6 +4,7 @@ export const paperclipRoutes = {
   state: '/api/paperclip/admin/state',
   access: '/api/paperclip/admin/access',
   stop: '/api/paperclip/admin/stop',
+  maintenance: '/api/paperclip/admin/maintenance',
 } as const
 
 export const paperclipServices = ['browser', 'private_mail'] as const
@@ -30,7 +31,9 @@ export type PaperclipRun = RunTarget & { state: 'starting' | 'running' | 'stoppi
 export type ProjectCapChange = Readonly<{ project_id: string; previous_revision: string } & (
   { profile: AccessProfile; services?: never } | { profile: 'developer'; services: readonly PaperclipService[] }
 )>
+export type AdmissionChange = Readonly<{ action: 'enable' | 'disable'; previous_revision: string }>
 export type PaperclipSnapshot = {
+  admission?: unknown
   integration: { state: 'blocked' | 'unknown' | 'verified'; reason?: unknown }
   projects: PaperclipProject[]
   active: { state: 'confirmed'; runs: PaperclipRun[] } | { state: 'unknown' }
@@ -85,6 +88,23 @@ export function isPaperclipSnapshot(value: unknown): value is PaperclipSnapshot 
   if (integration.state !== 'blocked' && integration.state !== 'unknown' && integration.state !== 'verified') return false
   return active.state === 'unknown' || (active.state === 'confirmed' && Array.isArray(active.runs) &&
     active.runs.every(run) && distinct(active.runs.map(item => item.session_id)) && distinct(active.runs.map(item => item.run_id)))
+}
+
+export function paperclipAdmission(snapshot: PaperclipSnapshot | undefined):
+  { mode: 'open' | 'draining' | 'off'; change?: AdmissionChange } | undefined {
+  const state = snapshot?.admission
+  if (!record(state) || !localId(state.revision) ||
+      (state.mode !== 'open' && state.mode !== 'draining' && state.mode !== 'off')) return
+  const { action, mode } = state
+  if (action === null) return { mode }
+  if ((action === 'enable' && mode === 'off') || (action === 'disable' && mode !== 'off')) {
+    return { mode, change: { action, previous_revision: state.revision } }
+  }
+}
+
+export function confirmsAdmission(value: unknown, change: AdmissionChange) {
+  return record(value) && value.state === 'confirmed' && localId(value.revision) &&
+    (change.action === 'enable' ? value.mode === 'open' && value.revision !== change.previous_revision : value.mode === 'off')
 }
 
 export function samePaperclipRun(left: RunTarget, right: RunTarget) {

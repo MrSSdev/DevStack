@@ -2148,8 +2148,14 @@ def paperclip_admin_access(data):
     return access(data)
 
 
+def paperclip_admin_maintenance(data):
+    from paperclip_admin import maintenance
+
+    return maintenance(data)
+
+
 OPS = {'paperclip_admin_state': paperclip_admin_state, 'paperclip_admin_stop': paperclip_admin_stop,
-       'paperclip_admin_access': paperclip_admin_access,
+       'paperclip_admin_access': paperclip_admin_access, 'paperclip_admin_maintenance': paperclip_admin_maintenance,
        'ai_availability': ai_operation('availability', privileged=False), 'ai_state': ai_operation('snapshot'),
        'ai_profile': ai_operation('profile'), 'ai_stop': ai_operation('stop'),
        'extension_navigation': extension_navigation, 'extension_detail': extension_detail,

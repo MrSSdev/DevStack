@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
+import paperclip_maintenance as maintenance
 import paperclip_admin as panel
 import paperclip_project_cap as project_caps
 
@@ -29,6 +30,7 @@ RECHECK_BOUND_WORKER = panel.recheck_bound_worker
 
 class PaperclipAdminTest(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(maintenance, 'read', return_value=maintenance.INITIAL))
         scope = ExitStack()
         self.addCleanup(scope.close)
         self.admin = scope.enter_context(patch.object(panel, 'require_admin_mode'))

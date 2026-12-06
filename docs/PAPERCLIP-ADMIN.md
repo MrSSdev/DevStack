@@ -1,6 +1,6 @@
 # Paperclip administrator API
 
-The loopback DevStack panel uses its existing password-bound administrator session for both operations. Stop also requires the exact panel origin and a valid session CSRF token. The private worker socket and Process authentication remain independent of the panel.
+The loopback DevStack panel uses its existing password-bound administrator session for these operations. Stop also requires the exact panel origin and a valid session CSRF token. The private worker socket and Process authentication remain independent of the panel.
 
 ## Read and exact Stop
 
@@ -18,4 +18,28 @@ Confirming an existing `none` cap rechecks withdrawal even if a managed grant wa
 
 The same access POST accepts an optional `services` field for Developer. The only accepted selections are `[]` and `["browser"]`. An explicit successful request returns the stored selection under `cap.services`. The controller checks the configured fixed workload, registered fixed fixture, and supported installed browser and tools again after validating the cap revision and before storing an increase. The Tools release stays pinned through commit. Withdrawal can proceed after browser eligibility is lost. The controller enforces the same revision and drains affected browser grants and companions on withdrawal while preserving the Developer checkout ceiling.
 
-The read reports saved `browser.consent`, observed `browser.effective`, and the exact available `browser.set_consent` actions per project. Live observation requires the exact protected browser grant, current cap and revision, registered checkout, ready workload and populated companion. During an incomplete observation it remains unknown. Changes to other services and emergency Stop remain unavailable. The [controller contract](PAPERCLIP-PROJECT-CAP.md) describes the protected binding, revision, and drain rules.
+The read reports saved `browser.consent`, observed `browser.effective`, and the exact available `browser.set_consent` actions per project. Live observation requires the exact protected browser grant, current cap and revision, registered checkout, ready workload and populated companion. During an incomplete observation it remains unknown. The fixed private Mailpit pilot uses the same revisioned project cap. Changes to other services remain unavailable. The [controller contract](PAPERCLIP-PROJECT-CAP.md) describes the protected binding, revision, and drain rules.
+
+## Maintenance and emergency Stop
+
+The admission field describes a local DevStack controller fence separately from
+integration activity. `open` means there is no administrative fence. Paperclip
+still needs the protected policy, a current grant, and permission for the
+project and workload. `draining` means new reservations and releases are
+fenced and cleanup is unconfirmed. `off` means the controller confirmed the
+drain and retained the fence. `unknown` leaves the panel without an action.
+
+The password-bound `POST /api/paperclip/admin/maintenance` accepts `action`
+(`disable` or `enable`) and `previous_revision` through the existing panel
+origin and CSRF boundary. Disable durably closes admissions and records the
+exact controller-owned Paperclip runs. The controller uses existing exact
+settlement and resource checks, preserves unrelated project work, and returns
+`state: confirmed, mode: off` only after the drain. A partial or timed-out drain
+returns HTTP 503. The fence remains and the panel can retry using the newly
+observed revision. HTTP 409 indicates that the observed revision changed.
+
+Enable is a separate confirmation after a completed drain. It opens a new
+admission revision with the protected integration policy present. Accepted
+connections from a prior revision cannot reserve or release work under the new
+revision. Project caps and optional service consents remain in their own stores.
+The controller does not change the Paperclip board or the listening socket.

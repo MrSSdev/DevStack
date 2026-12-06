@@ -405,14 +405,14 @@ class ProjectCap(unittest.TestCase):
                 patch.object(sessions, 'permitted', return_value=True):
             diagnostic = StringIO()
             with redirect_stderr(diagnostic), self.assertRaisesRegex(pilot.Refused, 'cap revision changed'):
-                pilot.release_probe(wrapper, api, (ISSUE, REMOTE), broker, REQUEST, marker)
+                pilot.release_probe(wrapper, api, (ISSUE, REMOTE), broker, REQUEST, marker, '0' * 32)
             self.assertEqual(diagnostic.getvalue(),
                              f'DevStack PC-01 release refused: cap-revision-changed run {RUN} session {SESSION}\n')
             worker.setblocking(False)
             with self.assertRaises(BlockingIOError):
                 worker.recv(1)
             marker['cap_revision'] = live_revision
-            pilot.release_probe(wrapper, api, (ISSUE, REMOTE), broker, REQUEST, marker)
+            pilot.release_probe(wrapper, api, (ISSUE, REMOTE), broker, REQUEST, marker, '0' * 32)
             self.assertEqual(worker.recv(1), b'+')
 
     def test_common_dispatch_refuses_a_missing_or_stale_cap_before_unit_lookup(self):

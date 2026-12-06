@@ -11,6 +11,7 @@ ORIGIN = 'https://devstack.test'
 STATE = '/api/paperclip/admin/state'
 STOP = '/api/paperclip/admin/stop'
 ACCESS = '/api/paperclip/admin/access'
+MAINTENANCE = '/api/paperclip/admin/maintenance'
 PROFILE_LABELS = {'none': 'Brak dostępu', 'read-only': 'Tylko odczyt', 'developer': 'Odczyt i zapis'}
 
 
@@ -46,7 +47,7 @@ class InstalledPanel:
 
     def observe_request(self, request):
         path = urlsplit(request.url).path
-        if request.method == 'POST' and path in (STOP, ACCESS):
+        if request.method == 'POST' and path in (STOP, ACCESS, MAINTENANCE):
             self.mutations.append((path, request.post_data_json,
                                    request.header_value('origin') == ORIGIN,
                                    request.header_value('x-csrf-token') == self.csrf))
@@ -254,6 +255,34 @@ class InstalledPanel:
                      'csrf_verified': True, 'origin_verified': True})
         return result
 
+    def change_admission(self, target, width):
+        enable = target['action'] == 'enable'
+        self.page.set_viewport_size({'width': width, 'height': 640})
+        choice = self.integration.get_by_role('button', name='Zdejmij blokadę Paperclip' if enable else
+                                              'Wstrzymaj i zatrzymaj uruchomienia Paperclip', exact=True)
+        choice.press('Enter')
+        dialog = self.page.get_by_role('alertdialog', name='Zdjąć blokadę Paperclip?' if enable else
+                                       'Zatrzymać wszystkie uruchomienia Paperclip?', exact=True)
+        expect(dialog.get_by_role('button', name='Anuluj', exact=True)).to_be_focused()
+        start = len(self.mutations)
+        button = dialog.get_by_role('button', name='Potwierdź zdjęcie blokady' if enable else
+                                    'Potwierdź zatrzymanie', exact=True)
+        with self.page.expect_response(lambda response: urlsplit(response.url).path == MAINTENANCE
+                                       and response.request.method == 'POST') as received:
+            button.press('Enter')
+        response = received.value
+        assert response.status == 200, ('Paperclip admission transition', response.status, response.json())
+        assert self.mutations[start:] == [(MAINTENANCE, target, True, True)]
+        result = response.json()['result']
+        assert result['state'] == 'confirmed' and result['mode'] == ('open' if enable else 'off')
+        assert result['revision'] != target['previous_revision']
+        label = 'Bez blokady administracyjnej' if enable else 'Wstrzymane, zatrzymanie potwierdzone'
+        expect(self.integration.get_by_text(label, exact=True)).to_be_visible()
+        assert self.page.evaluate('document.documentElement.scrollWidth') <= width
+        self.record({'case': 'keyboard-paperclip-maintenance', 'width': width, 'target': target,
+                     'receipt': result, 'csrf_verified': True, 'origin_verified': True})
+        return result
+
     def mapping_unknown(self):
         saved = self.access.get_by_role('status').filter(has_text='Zapisany limit')
         expect(saved).to_contain_text(PROFILE_LABELS['none'])
@@ -270,6 +299,8 @@ class InstalledPanel:
                 if event['case'] == 'keyboard-cap'] == [
                     ('read-only', 320), ('developer', 360), ('read-only', 320), ('none', 360), ('none', 360)]
         assert self.events[-1] == {'case': 'replacement-policy', 'verification': 'unknown'}
+        assert [(event['target']['action'], event['width']) for event in self.events
+                if event['case'] == 'keyboard-paperclip-maintenance'] == [('disable', 320), ('enable', 360)]
         mail = os.environ.get('PC01_WORKLOAD_MAIL') == '1'
         browser_changes = [(['browser'], 320), ([], 360)]
         if mail:

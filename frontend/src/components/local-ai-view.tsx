@@ -1,13 +1,17 @@
 import { useEffect, useId, useRef, useState } from 'react'
+import { AlertDialog } from '@base-ui/react/alert-dialog'
+import { Button } from '@/components/ui/button'
 import { AiPanel, type AiSession, type PanelList, type PanelRead } from './ai-panel'
 import { PanelMessage, ReadNotice, StateBadge, type UnavailableRead } from './ai-panel/panel-state'
 import { PaperclipAccess } from './ai-panel/paperclip-access'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { request, runOperation } from '@/lib/api'
-import { selectedServiceChange, capChangeNeedsDrain, confirmsCapChange, confirmedStopOutcome, isPaperclipSnapshot, paperclipRoutes, samePaperclipRun,
-  type PaperclipSnapshot, type ProjectCapChange, type RunTarget } from '@/lib/paperclip-panel'
+import { paperclipAdmission, confirmsAdmission, selectedServiceChange, capChangeNeedsDrain, confirmsCapChange, confirmedStopOutcome, isPaperclipSnapshot, paperclipRoutes, samePaperclipRun,
+  type AdmissionChange, type PaperclipSnapshot, type ProjectCapChange, type RunTarget } from '@/lib/paperclip-panel'
 
 const integrationLabels = { blocked: 'Zablokowana', unknown: 'Stan nieznany', verified: 'Zweryfikowana' }
+const admissionLabels = { open: 'Bez blokady administracyjnej', draining: 'Wstrzymane, zatrzymanie niepotwierdzone',
+  off: 'Wstrzymane, zatrzymanie potwierdzone' }
 const readTimeoutMs = 10000
 const snapshotMaxAgeMs = 5000
 type Observation = UnavailableRead | { state: 'ready'; value: PaperclipSnapshot; expiresAt: number }
@@ -18,6 +22,8 @@ export function LocalAiView({ csrf }: { csrf: string }) {
   const [pending, setPending] = useState(false)
   const [refresh, setRefresh] = useState(0)
   const [error, setError] = useState<string>()
+  const [admissionSelection, setAdmissionSelection] = useState<AdmissionChange | null>(null)
+  const cancelAdmission = useRef<HTMLButtonElement>(null)
   const mutation = useRef(false)
   const readGeneration = useRef(0)
 
@@ -124,6 +130,29 @@ export function LocalAiView({ csrf }: { csrf: string }) {
     }), failure)
   }
 
+  const admission = paperclipAdmission(freshSnapshot())
+  const admissionChange = admission?.change
+  const currentSelection = admissionSelection && admissionChange?.action === admissionSelection.action &&
+    admissionChange.previous_revision === admissionSelection.previous_revision ? admissionSelection : null
+  const enabling = currentSelection?.action === 'enable'
+
+  function changeAdmission() {
+    if (!currentSelection) return
+    const change = currentSelection
+    setAdmissionSelection(null)
+    const failure = change.action === 'enable' ? 'Nie potwierdzono zdjęcia blokady Paperclip.' :
+      'Nie potwierdzono zatrzymania wszystkich uruchomień Paperclip. Sprawdź stan blokady po odświeżeniu.'
+    const title = change.action === 'enable' ? 'Zdejmowanie blokady Paperclip' : 'Wstrzymywanie uruchomień Paperclip'
+    void operate(() => runOperation(paperclipRoutes.maintenance, csrf, change, {
+      title,
+      onResult: reply => {
+        if (!confirmsAdmission(reply, change)) throw new Error(failure)
+        return change.action === 'enable' ? 'Zdjęto blokadę Paperclip' : 'Potwierdzono zatrzymanie uruchomień Paperclip'
+      },
+      formatError: () => new Error(failure),
+    }), failure)
+  }
+
   const sessions: PanelList<AiSession> = state.state !== 'ready' ? state : state.value.active.state === 'unknown' ?
     { state: 'unknown' } : { state: 'ready', value: state.value.active.runs.map(run => ({
       id: run.session_id,
@@ -141,6 +170,36 @@ export function LocalAiView({ csrf }: { csrf: string }) {
         {state.state === 'ready' ? <div role="status"><StateBadge ready={state.value.integration.state === 'verified'}>
           {integrationLabels[state.value.integration.state]}
         </StateBadge></div> : <ReadNotice read={state} />}
+        {state.state === 'ready' && <div role="status" className="flex flex-wrap items-center gap-2 text-sm">
+          <span>Blokada uruchomień</span><StateBadge ready={admission?.mode === 'off'}>
+            {admission ? admissionLabels[admission.mode] : 'Stan nieznany'}
+          </StateBadge>
+        </div>}
+        {admissionChange && <Button type="button" variant="outline" size="sm" disabled={pending}
+          className="h-auto min-h-8 max-w-full whitespace-normal py-1" onClick={() => setAdmissionSelection(admissionChange)}>
+          {admissionChange.action === 'enable' ? 'Zdejmij blokadę Paperclip' : admission?.mode === 'draining' ?
+            'Ponów zatrzymanie Paperclip' : 'Wstrzymaj i zatrzymaj uruchomienia Paperclip'}
+        </Button>}
+        <AlertDialog.Root open={!!currentSelection} onOpenChange={open => { if (!open) setAdmissionSelection(null) }}>
+          <AlertDialog.Portal>
+            <AlertDialog.Backdrop className="fixed inset-0 z-50 bg-black/50" />
+            <AlertDialog.Popup initialFocus={cancelAdmission}
+              className="fixed left-1/2 top-1/2 z-50 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 space-y-3 rounded-xl border bg-card p-4 shadow-xl">
+              <AlertDialog.Title className="font-semibold">
+                {enabling ? 'Zdjąć blokadę Paperclip?' : 'Zatrzymać wszystkie uruchomienia Paperclip?'}
+              </AlertDialog.Title>
+              <AlertDialog.Description className="text-sm text-muted-foreground">
+                {enabling ? 'Nowe uruchomienia nadal wymagają zgody dla projektu i ważnego uprawnienia.' :
+                  'Panel wstrzyma nowe uruchomienia Paperclip i zweryfikuje zakończenie bieżących.'}
+              </AlertDialog.Description>
+              <div className="flex flex-wrap justify-end gap-2">
+                <AlertDialog.Close render={<Button ref={cancelAdmission} type="button" variant="outline" />}>Anuluj</AlertDialog.Close>
+                <Button type="button" variant={enabling ? 'default' : 'destructive'} disabled={pending}
+                  onClick={changeAdmission}>{enabling ? 'Potwierdź zdjęcie blokady' : 'Potwierdź zatrzymanie'}</Button>
+              </div>
+            </AlertDialog.Popup>
+          </AlertDialog.Portal>
+        </AlertDialog.Root>
         {error && <PanelMessage error>{error}</PanelMessage>}
       </CardContent>
     </Card>

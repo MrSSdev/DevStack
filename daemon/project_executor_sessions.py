@@ -26,7 +26,7 @@ MODULES = (
     'project_pilot.py', 'project_isolation_preflight.py', 'project_runtime_identity.py',
     'project_idmap.py', 'project_mounts.py', 'project_access.py', 'project_data_views.py',
     'project_runtime.py', 'project_http.py', 'project_lifecycle.py', 'devstackd.py',
-    'managed_services.py', 'ai_project_tools.py', 'paperclip_pc01.py', 'paperclip_project_cap.py',
+    'managed_services.py', 'ai_project_tools.py', 'paperclip_pc01.py', 'paperclip_project_cap.py', 'paperclip_maintenance.py',
 )
 
 
@@ -1998,6 +1998,14 @@ def main(argv):
                 return stop(journal, session) if action == 'stop' else refresh(journal, session)
         case ['stop-paperclip', sid, run_id]:
             return stop_paperclip_run(sid, run_id)
+        case ['paperclip-maintenance', action, revision]:
+            from paperclip_maintenance import StaleRevision, change
+
+            try:
+                return change(action, revision)
+            except StaleRevision as exc:
+                print('DevStack executor: ' + str(exc), file=sys.stderr)
+                raise SystemExit(PAPERCLIP_CAP_STALE_EXIT) from None
         case ['set-paperclip-project-cap', project, revision, profile, *selection]:
             from paperclip_project_cap import StaleRevision, set_cap
 

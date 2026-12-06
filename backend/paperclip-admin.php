@@ -100,3 +100,35 @@ function devstack_paperclip_access(array $body, ?string $origin, callable $respo
     $respond(503, ['ok' => false, 'error' => 'Nie potwierdzono zmiany limitu dostępu Paperclip.',
                    'result' => ['state' => 'unconfirmed', 'project_id' => $project]], true);
 }
+
+
+function devstack_paperclip_maintenance(array $body, ?string $origin, callable $respond): never
+{
+    if (!devstack_ai_admin() || $origin !== 'https://devstack.test') {
+        $respond(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem i żądanie z panelu DevStack.']);
+    }
+    $action = $body['action'] ?? null;
+    $revision = $body['previous_revision'] ?? null;
+    if (count($body) !== 2 || !in_array($action, ['enable', 'disable'], true) ||
+        !is_string($revision) || !preg_match('/\A[0-9a-f]{32}\z/', $revision)) {
+        $respond(422, ['ok' => false, 'error' => 'Wymagana akcja i poprzednia rewizja blokady Paperclip.']);
+    }
+    session_write_close();
+    try {
+        $result = devstack_rpc('paperclip_admin_maintenance', ['action' => $action, 'previous_revision' => $revision]);
+    } catch (Throwable) {
+        $result = [];
+    }
+    $mode = $action === 'enable' ? 'open' : 'off';
+    $next = $result['revision'] ?? null;
+    if (($result['state'] ?? null) === 'confirmed' && ($result['mode'] ?? null) === $mode &&
+        is_string($next) && preg_match('/\A[0-9a-f]{32}\z/', $next) && ($action !== 'enable' || $next !== $revision)) {
+        $respond(200, ['ok' => true, 'result' => ['state' => 'confirmed', 'mode' => $mode, 'revision' => $next]]);
+    }
+    if (($result['state'] ?? null) === 'stale') {
+        $respond(409, ['ok' => false, 'error' => 'Stan blokady Paperclip zmienił się. Odśwież panel.',
+                       'result' => ['state' => 'stale']]);
+    }
+    $respond(503, ['ok' => false, 'error' => 'Nie potwierdzono zmiany blokady Paperclip.',
+                   'result' => ['state' => 'unconfirmed']], true);
+}

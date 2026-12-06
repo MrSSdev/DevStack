@@ -632,7 +632,8 @@ class WorkerLease:
 
 
 @contextmanager
-def admission_locks(conn, api, binding):
+def admission_locks(conn, api, binding, admission_revision):
+    from paperclip_maintenance import require_open
     import project_executor_sessions as sessions
 
     deadline = time.monotonic() + REGISTRY_WAIT_SECONDS
@@ -649,6 +650,7 @@ def admission_locks(conn, api, binding):
                 if peer_gone(conn):
                     raise Refused('Paperclip wrapper disconnected')
                 admission_time_left(deadline)
+                require_open(admission_revision)
                 yield deadline
                 return
         # Reconciliation may briefly hold the registry lock. Drop the
@@ -660,13 +662,13 @@ def admission_locks(conn, api, binding):
             raise Refused('Paperclip task changed while waiting for admission')
 
 
-def reserve_probe(conn, api, binding, listener):
+def reserve_probe(conn, api, binding, listener, admission_revision):
     import paperclip_project_cap as caps
     import project_executor_sessions as sessions
 
     issue_id, paperclip_project = binding
     project = api.policy['projects'].get(paperclip_project)
-    with admission_locks(conn, api, binding) as deadline:
+    with admission_locks(conn, api, binding, admission_revision) as deadline:
         if api.policy != load_policy():
             raise Refused('Paperclip mapping changed while waiting for admission')
         claim_run(api.run, deadline=deadline)
@@ -716,12 +718,12 @@ def reserve_probe(conn, api, binding, listener):
              'profile': profile, 'mode': mode}, (marker, output_fd))
 
 
-def release_probe(conn, api, binding, worker, result, marker):
+def release_probe(conn, api, binding, worker, result, marker, admission_revision):
     import paperclip_project_cap as caps
     import project_executor_sessions as sessions
 
     project = api.policy['projects'][binding[1]]
-    with admission_locks(conn, api, binding):
+    with admission_locks(conn, api, binding, admission_revision):
         approval = caps.project_binding(project, api.policy)
         cap = caps.read(project)
         service = SERVICE_WORKLOADS.get(marker['mode'])
@@ -783,11 +785,13 @@ def watch_worker(lease, result, marker, output_fd):
         time.sleep(0.15)
 
 
-def run_probe(conn, api, binding):
+def run_probe(conn, api, binding, admission_revision=None):
+    from paperclip_maintenance import require_open
     import project_executor_sessions as sessions
 
+    admission_revision = require_open(admission_revision)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-        result, reserved = reserve_probe(conn, api, binding, listener)
+        result, reserved = reserve_probe(conn, api, binding, listener, admission_revision)
         if reserved is None:
             return result
         marker, output_fd = reserved
@@ -808,7 +812,7 @@ def run_probe(conn, api, binding):
                     if api.active_context() != binding:
                         raise Refused('Paperclip task changed before worker release')
                     if lease.reason is None and not peer_gone(conn) and seconds_left(marker['deadline']) > 0:
-                        release_probe(conn, api, binding, worker, result, marker)
+                        release_probe(conn, api, binding, worker, result, marker, admission_revision)
                         watch_worker(lease, result, marker, output_fd)
                     elif seconds_left(marker['deadline']) == 0:
                         result['outcome'] = 'timed-out'
@@ -872,10 +876,13 @@ def serve(conn, expected_uid):
         line.extend(data)
     if not line.endswith(b'\n') or line.count(b'\n') != 1 or len(line) > MAX_REQUEST:
         raise Refused('Invalid local request')
+    from paperclip_maintenance import require_open
+
     request = json_object(line)
+    admission_revision = require_open()
     api = PaperclipAPI(load_policy(), request)
     binding = api.active_context()
-    receipt = run_probe(conn, api, binding)
+    receipt = run_probe(conn, api, binding, admission_revision)
     if not peer_gone(conn):
         receipt['comment_id'] = api.report(binding, receipt, lambda: peer_gone(conn))
         conn.sendall(json.dumps(receipt, ensure_ascii=True).encode('ascii') + b'\n')

@@ -123,6 +123,9 @@ try {
     if ($method === 'POST' && $path === '/api/paperclip/admin/stop') {
         devstack_paperclip_stop($body, $origin, $respond);
     }
+    if ($method === 'POST' && $path === '/api/paperclip/admin/maintenance') {
+        devstack_paperclip_maintenance($body, $origin, $respond);
+    }
     if ($method === 'POST' && $path === '/api/paperclip/admin/access') {
         devstack_paperclip_access($body, $origin, $respond);
     }

@@ -183,6 +183,7 @@ def write_config(path, contents, mode='0600'):
 class AdminPanel:
     state_path = '/api/paperclip/admin/state'
     stop_path = '/api/paperclip/admin/stop'
+    maintenance_path = '/api/paperclip/admin/maintenance'
     origin = 'https://devstack.test'
 
     def __init__(self):
@@ -223,14 +224,14 @@ class AdminPanel:
         response = self.request(self.state_path, 200)
         assert response['ok'] is True
         result = response['result']
-        assert set(result) == {'integration', 'projects', 'active', 'default_project_access', 'executors', 'capabilities'}
+        assert set(result) == {'integration', 'admission', 'projects', 'active', 'default_project_access', 'executors', 'capabilities'}
         assert result['default_project_access'] == 'none'
         assert result['executors']['qwen'] == result['executors']['codex'] == 'unknown'
         assert result['capabilities'] == {
             'stop_exact_run': bool(result['active'].get('runs')),
             'project_profile_write': any(row['set_cap_profiles'] for row in result['projects']),
             'revoke_and_drain': any('none' in row['set_cap_profiles'] for row in result['projects']),
-            'emergency_stop': False, 'services_write': False,
+            'emergency_stop': result['admission'].get('action') == 'disable', 'services_write': False,
         }
         return result
 
@@ -485,7 +486,8 @@ class NoRedirects(HTTPRedirectHandler):
 
 
 class ReleaseCheck:
-    def __init__(self, issue, session):
+    def __init__(self, issue, session, *, timeout=3.5):
+        self.timeout = timeout
         self.issue_path = f'/api/issues/{issue}?view=core'
         self.session = session
         self.arrived = Event()
@@ -513,7 +515,7 @@ class ReleaseGate:
                     marker = Path(CONTROLLER_STATE) / ('session-' + check.session) / 'paperclip-pc01.json'
                     if admin('test', '-f', marker, check=False).returncode == 0:
                         check.arrived.set()
-                        if not check.released.wait(3.5):
+                        if not check.released.wait(check.timeout):
                             check.timed_out.set()
                             self.send_error(503)
                             return
@@ -1659,6 +1661,80 @@ with registry_lock():
         assert not (self.root / CONTROL_FILES[2]).exists()
         self.paperclip.close_test_issue(issue, (run, successor))
 
+    def emergency_stop(self):
+        name, held_name = 'maintenance-active', 'maintenance-held'
+        before = self.panel.state()
+        assert before['admission']['mode'] == 'open'
+        sibling_cap = next(row['cap'] for row in before['projects'] if row['project_id'] == self.local[B])
+        changed = self.panel.request('/api/paperclip/admin/access', 200, {
+            'project_id': self.local[B], 'profile': 'read-only', 'previous_revision': sibling_cap['revision'],
+        })['result']['cap']
+        held_session = SUPPORT['session_command']('grant', 'read-only', self.local[B],
+                                                  secrets.token_hex(16), AGENT)['session_id']
+        unrelated_agent = 'pc01-maintenance-unrelated'
+        generation = secrets.token_hex(16)
+        unrelated = SUPPORT['session_command']('grant', 'developer', self.local[B],
+                                               generation, unrelated_agent, '--services', '')['session_id']
+        unrelated_command = "import sys; sys.stdin.readline(); print('unrelated fixture completed', flush=True)"
+        worker = subprocess.Popen(['sudo', '/usr/bin/python3', '-I', '-S', SUPPORT['SESSION_CLI'], 'start', '--agent',
+                                   'developer', self.local[B], generation, unrelated_agent, unrelated, '--',
+                                   '/usr/bin/python3', '-I', '-S', '-c', unrelated_command],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            until(lambda: SUPPORT['session_running'](unrelated), 'unrelated Developer worker', 12)
+            issue, run, cgroup = self.arm(name)
+            sid = self.session
+            held_issue = self.late[held_name]
+            self.gate.check = check = ReleaseCheck(held_issue, held_session, timeout=8)
+            try:
+                held_run = self.wake(held_issue)
+                assert check.arrived.wait(12), 'Paperclip worker did not reach held release'
+                assert self.invocation(held_session)['run_id'] == held_run
+                assert self.invocation(sid)['run_id'] == run
+                output = Path(CONTROLLER_STATE) / ('session-' + held_session) / 'output'
+                admin('test', '-f', output)
+                admin('test', '!', '-s', output)
+                off = self.browser.change_admission({'action': 'disable',
+                                                      'previous_revision': before['admission']['revision']}, 320)
+                assert SUPPORT['session_running'](unrelated), 'Emergency Stop interrupted unrelated work'
+                assert worker.poll() is None
+            finally:
+                check.released.set()
+                self.gate.check = None
+            assert not check.timed_out.is_set()
+            verify_drain(sid, cgroup)
+            verify_drain(held_session, '/system.slice/' + SUPPORT['executor_unit'](held_session))
+            self.settlement(sid, run, 'authorized', 'stopped')
+            self.settlement(held_session, held_run, 'authorized', 'stopped')
+            self.release()
+            assert not (self.root / CONTROL_FILES[2]).exists()
+            assert self.paperclip.settled(held_issue, held_run)['status'] == 'failed'
+            self.paperclip.close_test_issue(held_issue, (held_run,))
+            comment = self.result(name, issue, run, 'stopped', session=sid)
+            disabled = self.panel.state()
+            assert disabled['integration'] == {'state': 'blocked', 'reason': 'disabled'}
+            assert disabled['active'] == {'state': 'confirmed', 'runs': []}
+            assert disabled['admission'] == {'mode': 'off', 'revision': off['revision'], 'action': 'enable'}
+            assert next(row['cap'] for row in disabled['projects'] if row['project_id'] == self.local[B])['revision'] == changed['revision']
+            self.browser.change_admission({'action': 'enable', 'previous_revision': off['revision']}, 360)
+            assert SUPPORT['session_running'](unrelated), 'Enabling Paperclip interrupted unrelated work'
+            worker.stdin.write(b'finish\n')
+            worker.stdin.flush()
+            assert select.select([worker.stdout], [], [], 12)[0]
+            assert worker.stdout.readline() == b'unrelated fixture completed\n'
+            assert worker.wait(timeout=12) == 0
+            self.record(name, issue=issue, run=run, session=sid, comment=comment,
+                        held_run=held_run, held_session=held_session, unrelated_session=unrelated,
+                        drain='confirmed', held_worker_unreleased=True, unrelated_work_preserved=True)
+            self.allowed('maintenance-fresh-run-after-enable', 'create, edit and delete verified')
+        finally:
+            SUPPORT['session_command']('grant', 'none', self.local[B], unrelated_agent)
+            SUPPORT['session_command']('grant', 'none', self.local[B], AGENT)
+            verify_drain(unrelated)
+            worker.stdin.close()
+            worker.wait(timeout=12)
+            worker.stdout.close()
+
     def run(self):
         initial_b = (PROJECTS / B / 'pc01-marker.txt').read_bytes()
         self.denied('no-grant')
@@ -1695,6 +1771,7 @@ with registry_lock():
             self.legacy_chat_disabled()
             for width in (320, 360):
                 self.browser_stop(width)
+            self.emergency_stop()
         self.cancel()
         self.deadline()
         self.writers_exclude_each_other()
@@ -1772,7 +1849,7 @@ def main(work, node):
         company = paperclip.company()
         projects = {slug: paperclip.project(company, slug) for slug in [A, B, 'unmapped']}
         agent = paperclip.agent(company)
-        browser_cases = ('browser-stop-320', 'browser-stop-360', 'browser-cap-revoke', 'browser-mapping-replacement') if browser else ()
+        browser_cases = ('browser-stop-320', 'browser-stop-360', 'browser-cap-revoke', 'browser-mapping-replacement', 'maintenance-active') if browser else ()
         browser_workloads = BROWSER_CASES | ({MAIL_BROWSER_CASE} if WORKLOAD_MAIL else set()) if WORKLOAD_BROWSER else set()
         mail_workloads = MAIL_CASES | ({BROWSER_MAIL_CASE} if WORKLOAD_BROWSER else set()) if WORKLOAD_MAIL else set()
         late = {name: paperclip.issue(company, projects[A], None if name in WITHDRAWAL_CASES else agent, name,
@@ -1781,11 +1858,14 @@ def main(work, node):
                              'paperclip-before-disposable', 'revoke', 'downgrade', 'project-cap-downgrade',
                              *sorted(GATED_CASES), *browser_cases, *sorted(browser_workloads),
                              *sorted(mail_workloads))}
+        if browser:
+            late['maintenance-held'] = paperclip.issue(company, projects[B], agent, 'maintenance-held', status='backlog')
         Paperclip(origin, authenticated=False).request('issues/' + late['stop'] + '/comments', status=404)
         tls_port = claim_port()
         managed_proxy = True
         with ReleaseGate() as gate:
-            gated = GATED_CASES | (BROWSER_HELD if WORKLOAD_BROWSER else set())
+            gated = (GATED_CASES | (BROWSER_HELD if WORKLOAD_BROWSER else set())
+                     | ({'maintenance-held'} if browser else set()))
             cert_pin = proxy(api_port, tls_port, gate, [late[name] for name in sorted(gated)])
             late_write = [issue for name, issue in late.items() if name not in GATED_CASES | browser_workloads | mail_workloads]
             workloads = [late[name] for name in sorted(browser_workloads)]

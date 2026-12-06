@@ -7,6 +7,7 @@ from pathlib import Path
 import time
 
 import paperclip_pc01 as pc01
+import paperclip_maintenance as admission
 import project_executor_sessions as sessions
 from project_isolation_preflight import protected_control, protected_parents
 from project_pilot import registered
@@ -261,6 +262,7 @@ def snapshot(data):
         raise ValueError('Paperclip state does not accept parameters')
     view = {
         'integration': {'state': 'unknown'},
+        'admission': {'mode': 'unknown'},
         'projects': [],
         'active': {'state': 'unknown'},
         'default_project_access': 'none',
@@ -275,7 +277,13 @@ def snapshot(data):
         with sessions.registry_lock(blocking=False):
             if policy != pilot_policy():
                 return view
+            fence = admission.read()
             records, markers = pilot_records()
+            mode = fence['mode']
+            action = ('enable' if mode == 'off' and policy else
+                      'disable' if mode == 'draining' or mode == 'open' and (policy or markers) else None)
+            view['admission'] = {'mode': mode, 'revision': fence['revision'], 'action': action}
+            view['capabilities']['emergency_stop'] = action == 'disable'
             observe_projects(view, policy, caps, browser_available)
 
         # Do not hold the admission lock while querying systemd. Recheck the
@@ -309,6 +317,10 @@ def snapshot(data):
 
         with sessions.registry_lock(blocking=False):
             current_policy = pilot_policy()
+            if fence != admission.read():
+                view['admission'] = {'mode': 'unknown'}
+                view['capabilities']['emergency_stop'] = False
+                return view
             current_caps = observe_projects(view, current_policy, caps, browser_available and policy == current_policy)
             if (policy != current_policy or (records, markers) != pilot_records()
                     or any(time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= marker['deadline']
@@ -342,12 +354,37 @@ def snapshot(data):
                 view['executors']['model_free'] = 'verified'
         view['active'] = {'state': 'confirmed', 'runs': active}
         view['capabilities']['stop_exact_run'] = bool(active)
-        if not active and policy is None:
+        if not active and (policy is None or mode == 'off'):
             view['integration'] = {'state': 'blocked', 'reason': 'disabled'}
             view['executors']['model_free'] = 'disabled'
     except sessions.ERRORS:
         pass
     return view
+
+
+def maintenance(data):
+    require_admin_mode()
+    if set(data) != {'action', 'previous_revision'} or data['action'] not in ('enable', 'disable'):
+        raise ValueError('Paperclip maintenance requires an action and the observed revision')
+    action = data['action']
+    revision = sessions.identifier(data['previous_revision'])
+    unavailable = {'state': 'unconfirmed'}
+    try:
+        response = sessions.run(['/usr/bin/python3', '-I', '-S', str(sessions.INSTALLED),
+                                 'paperclip-maintenance', action, revision], timeout=24)
+        if response.returncode == sessions.PAPERCLIP_CAP_STALE_EXIT:
+            return {'state': 'stale'}
+        if response.returncode or len(response.stdout) > 512:
+            return unavailable
+        receipt = pc01.json_object(response.stdout)
+        if (set(receipt) != {'state', 'mode', 'revision'} or receipt['state'] != 'confirmed'
+                or receipt['mode'] != admission.ACTIONS[action]
+                or action == 'enable' and receipt['revision'] == revision):
+            return unavailable
+        sessions.identifier(receipt['revision'])
+        return receipt
+    except sessions.ERRORS:
+        return unavailable
 
 
 def access(data):

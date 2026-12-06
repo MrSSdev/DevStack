@@ -11,6 +11,7 @@ on:
       - 'frontend/src/lib/paperclip-panel.ts'
       - 'backend/paperclip-admin.php'
       - 'daemon/paperclip_admin.py'
+      - 'daemon/paperclip_maintenance.py'
       - 'daemon/paperclip_project_cap.py'
 
 permissions:
@@ -21,7 +22,8 @@ jobs:
     if: >-
       github.repository == 'MrSSdev/DevStack' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      github.head_ref == 'codex/97-paperclip-inbox-admin-installed'
+      (github.head_ref == 'codex/97-paperclip-inbox-admin-installed' ||
+       github.head_ref == 'codex/97-paperclip-maintenance')
     name: Installed consent and isolated browser and inbox (candidate)
     runs-on: ubuntu-26.04
     timeout-minutes: 45
@@ -51,8 +53,16 @@ jobs:
           git fetch --no-tags origin "$private_mail" "$regression"
           git merge-base --is-ancestor "$browser_panel" "$EVENT_TOPIC"
           git diff --exit-code "$regression" HEAD -- tests/ai-installed-browser.cjs
-          git diff --exit-code "$private_mail" HEAD -- daemon/paperclip_pc01.py daemon/programmer_browser.cjs \
+          git diff --exit-code "$private_mail" HEAD -- daemon/programmer_browser.cjs \
             daemon/project_registered_executor.py daemon/project_workspace.py
+          if [[ "${GITHUB_HEAD_REF}" == codex/97-paperclip-maintenance ]]; then
+            reviewed=75b6a2c17b17b4e5d6b072ed006b7da7d514e4b0
+            git merge-base --is-ancestor "$reviewed" "$EVENT_TOPIC"
+            git diff "$reviewed" HEAD -- daemon/paperclip_pc01.py daemon/project_executor_sessions.py \
+              daemon/paperclip_maintenance.py > "$evidence/maintenance-controller.patch"
+          else
+            git diff --exit-code "$private_mail" HEAD -- daemon/paperclip_pc01.py
+          fi
           git diff "$browser_panel" HEAD -- frontend backend/paperclip-admin.php daemon/paperclip_admin.py \
             > "$evidence/panel-adapter.patch"
           git diff "$private_mail" HEAD -- daemon/paperclip_project_cap.py daemon/project_executor_sessions.py \

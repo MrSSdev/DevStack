@@ -18,6 +18,7 @@ from unittest.mock import ANY, Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'daemon'))
+import paperclip_maintenance as maintenance
 import paperclip_pc01 as pilot
 import paperclip_project_cap as caps
 import project_executor_sessions as sessions
@@ -150,6 +151,7 @@ class PaperclipAuthority(unittest.TestCase):
 
 class PaperclipDispatch(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(maintenance, 'read', return_value=maintenance.INITIAL))
         self.enterContext(patch.object(pilot, 'load_policy', return_value=POLICY))
         self.enterContext(patch.object(caps, 'read', return_value={
             'profile': 'developer', 'revision': 'd' * 32, 'draining': False,
@@ -428,6 +430,7 @@ class PaperclipDispatch(unittest.TestCase):
 
 class PaperclipSettlementRecovery(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(maintenance, 'read', return_value=maintenance.INITIAL))
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.base = work / 'sessions'
         self.registry_lock = work / 'project-operations.lock'
@@ -690,6 +693,9 @@ class PaperclipSettlementRecovery(unittest.TestCase):
 
 
 class PaperclipWorkerLease(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(maintenance, 'read', return_value=maintenance.INITIAL))
+
     @staticmethod
     def deadline(seconds):
         return time.clock_gettime_ns(time.CLOCK_BOOTTIME) + int(seconds * 1_000_000_000)
@@ -741,7 +747,7 @@ class PaperclipWorkerLease(unittest.TestCase):
         marker = {'run_id': RUN, 'deadline': self.deadline(4)}
         worker = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         with tempfile.TemporaryDirectory(dir='/tmp') as work, tempfile.TemporaryFile() as output, conn, wrapper, worker:
-            def reserve(_, __, ___, listener):
+            def reserve(_, __, ___, listener, _revision):
                 endpoint = work + '/lease'
                 listener.bind(endpoint)
                 listener.listen(1)
@@ -758,6 +764,9 @@ class PaperclipWorkerLease(unittest.TestCase):
 
 
 class PaperclipWrapper(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(maintenance, 'read', return_value=maintenance.INITIAL))
+
     def test_wrapper_entry_refuses_missing_run_environment(self):
         result = subprocess.run([sys.executable, '-I', '-S', str(ROOT / 'daemon/paperclip_pc01.py')],
                                 env={}, capture_output=True, text=True, timeout=5)
