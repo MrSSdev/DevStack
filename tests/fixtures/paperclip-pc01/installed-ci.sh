@@ -177,6 +177,8 @@ if [[ ${PC01_WORKLOAD_CODEX_OWNED_TLS:-} == 1 ]]; then
   [[ $codex_fixture_created == true && $INSTALL_MODE == fresh ]]
   [[ -x /usr/lib/systemd/systemd-socket-proxyd ]]
   install -d -m 0700 "$work/tls-material"
+  sudo install -d -o root -g root -m 0755 /opt/devstack-pc01-codex/tls-fixture
+  codex_tls_created=true
   (
     cd "$work/tls-material"
     umask 077
@@ -190,11 +192,9 @@ if [[ ${PC01_WORKLOAD_CODEX_OWNED_TLS:-} == 1 ]]; then
     openssl x509 -req -in origin.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial \
       -days 1 -extfile origin.ext -out origin.pem
     openssl verify -CAfile ca.pem -verify_ip 127.0.0.1 origin.pem
-    sudo install -d -o root -g root -m 0755 /opt/devstack-pc01-codex/tls-fixture
     sudo install -o root -g root -m 0444 ca.pem origin.pem /opt/devstack-pc01-codex/tls-fixture/
     sudo install -o root -g devstack-pc01-codex -m 0440 origin-key.pem /opt/devstack-pc01-codex/tls-fixture/
   )
-  codex_tls_created=true
   rm -r -- "$work/tls-material"
   dpkg-query -W systemd | tee "$PC01_EVIDENCE_DIR/owned-tls-packages.txt"
 fi

@@ -5,6 +5,7 @@ on:
     branches: [main-dot]
     paths:
       - '.github/workflows/paperclip-codex-owned-tls.yml'
+      - 'daemon/paperclip_codex_fixture.py'
       - 'tests/fixtures/paperclip-pc01/**'
 
 permissions:

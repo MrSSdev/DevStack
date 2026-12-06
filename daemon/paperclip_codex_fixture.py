@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import resource
 import select
 import socket
@@ -487,14 +488,19 @@ def tls_controls(account, mapping):
     protected_parents(Path(TLS_RELAY))
     protected_control(Path(TLS_RELAY), directory=False)
     relay = pwd.getpwnam(RELAY_ACCOUNT)
-    if not relay.pw_uid or relay.pw_uid in (account.pw_uid, mapping.runtime_uid, mapping.developer[0]):
+    if (not relay.pw_uid or relay.pw_uid in (account.pw_uid, mapping.runtime_uid, mapping.developer[0])
+            or not relay.pw_gid or relay.pw_gid in (account.pw_gid, mapping.runtime_gid, mapping.developer[1])):
         raise ValueError('Expected a separate synthetic relay identity')
     return relay
 
 
 def exec_tls_relay(listener):
     account = pwd.getpwnam(RELAY_ACCOUNT)
-    origin = Path.cwd() / 'origin.sock'
+    directory = Path.cwd()
+    if (directory.name != 'tls' or directory.parent.parent != Path('/run')
+            or not re.fullmatch(r'devstack-executor-session-[a-f0-9]{32}', directory.parent.name)):
+        raise ValueError('Unexpected synthetic TLS relay directory')
+    origin = directory / 'origin.sock'
     info = origin.lstat()
     if (not account.pw_uid or os.getuid() != account.pw_uid or not stat.S_ISSOCK(info.st_mode)
             or info.st_uid or info.st_gid != account.pw_gid or stat.S_IMODE(info.st_mode) != 0o660):
