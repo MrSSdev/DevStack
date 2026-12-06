@@ -23,7 +23,8 @@ jobs:
       github.repository == 'MrSSdev/DevStack' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       (github.head_ref == 'codex/97-paperclip-inbox-admin-installed' ||
-       github.head_ref == 'codex/97-paperclip-maintenance')
+       github.head_ref == 'codex/97-paperclip-maintenance' ||
+       github.head_ref == 'codex/97-paperclip-integrated-acceptance')
     name: Installed consent and isolated browser and inbox (candidate)
     runs-on: ubuntu-26.04
     timeout-minutes: 45
@@ -53,9 +54,19 @@ jobs:
           git fetch --no-tags origin "$private_mail" "$regression"
           git merge-base --is-ancestor "$browser_panel" "$EVENT_TOPIC"
           git diff --exit-code "$regression" HEAD -- tests/ai-installed-browser.cjs
-          git diff --exit-code "$private_mail" HEAD -- daemon/programmer_browser.cjs \
-            daemon/project_registered_executor.py daemon/project_workspace.py
-          if [[ "${GITHUB_HEAD_REF}" == codex/97-paperclip-maintenance ]]; then
+          if [[ "${GITHUB_HEAD_REF}" == codex/97-paperclip-integrated-acceptance ]]; then
+            integrated=8e0cae3128e90cc8f630cbc2d2a7896c3e46700f
+            git merge-base --is-ancestor "$integrated" "$EVENT_TOPIC"
+            git diff --exit-code "$integrated" HEAD -- daemon/project_registered_executor.py
+            git diff --exit-code "$private_mail" HEAD -- daemon/programmer_browser.cjs daemon/project_workspace.py
+            git diff "$private_mail" HEAD -- daemon/project_registered_executor.py > "$evidence/integrated-executor.patch"
+            printf 'integrated=%s\n' "$integrated" >> "$evidence/revisions.txt"
+          else
+            git diff --exit-code "$private_mail" HEAD -- daemon/programmer_browser.cjs \
+              daemon/project_registered_executor.py daemon/project_workspace.py
+          fi
+          if [[ "${GITHUB_HEAD_REF}" == codex/97-paperclip-maintenance ||
+                "${GITHUB_HEAD_REF}" == codex/97-paperclip-integrated-acceptance ]]; then
             reviewed=75b6a2c17b17b4e5d6b072ed006b7da7d514e4b0
             git merge-base --is-ancestor "$reviewed" "$EVENT_TOPIC"
             git diff "$reviewed" HEAD -- daemon/paperclip_pc01.py daemon/project_executor_sessions.py \
