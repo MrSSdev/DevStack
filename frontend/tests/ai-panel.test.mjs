@@ -25,8 +25,8 @@ const session = { id: 'session-a', agentName: 'Agent A', projectName: 'Projekt A
 
 test('renders labeled sections and distinguishes unavailable reads from confirmed empty lists', () => {
   const panel = render(AiPanel, {
-    providers: { state: 'offline' },
-    projectAccess: { ...projectAccess, projects: { state: 'loading' } },
+    status: createElement(ProviderModelStatus, { providers: { state: 'offline' } }),
+    projectAccess: createElement(ProjectAccess, { ...projectAccess, projects: { state: 'loading' } }),
     agentSessions: { sessions: ready([]) },
   })
   for (const label of ['Panel AI', 'Dostawcy i modele', 'Dostęp do projektu', 'Sesje agentów']) {

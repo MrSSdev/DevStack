@@ -1,11 +1,33 @@
 'use strict';
 const assert = require('node:assert/strict');
+const { randomBytes, randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const { chromium } = require(process.env.AI_FIXTURE_PLAYWRIGHT ?? '/opt/devstack-tools/current/playwright/node_modules/playwright');
 
 const [mode, project] = process.argv.slice(2);
 const origin = 'https://devstack.test';
+const paperclipState = '/api/paperclip/admin/state';
+const localAgent = 'local-llama-cpp';
+const allServices = ['dependencies', 'browser', 'private_mail'];
+const remainingServices = ['dependencies', 'private_mail'];
+const fixtureHeader = 'x-devstack-ai-fixture';
+
+async function assertPanelHasNoControls(page) {
+  const access = page.getByRole('region', { name: 'Dostęp do projektu', exact: true });
+  const sessions = page.getByRole('region', { name: 'Sesje agentów', exact: true });
+  assert.equal(await access.getByLabel('Projekt', { exact: true }).count(), 0);
+  assert.equal(await access.getByRole('radio').count(), 0);
+  assert.equal(await access.getByRole('checkbox').count(), 0);
+  assert.equal(await access.getByRole('button').count(), 0);
+  assert.equal(await sessions.getByRole('button').count(), 0);
+  assert.equal(await page.getByRole('region', { name: 'Dostawcy i modele', exact: true }).count(), 0);
+  assert.equal(await page.getByLabel('Agent', { exact: true }).count(), 0);
+  assert.equal(await page.getByRole('heading', { name: 'Zadanie dla modelu' }).count(), 0);
+  assert.equal(await page.getByLabel('Model', { exact: true }).count(), 0);
+  assert.equal(await page.getByRole('textbox', { name: 'Polecenie' }).count(), 0);
+  assert.equal(await page.getByRole('button', { name: /Wyślij do modelu|Anuluj odpowiedź/ }).count(), 0);
+}
 
 async function exercise(browser, mobile) {
   const context = await browser.newContext({ viewport: mobile ? { width: 360, height: 800 } : { width: 1366, height: 900 },
@@ -13,174 +35,177 @@ async function exercise(browser, mobile) {
   try {
     const page = await context.newPage();
     page.setDefaultTimeout(45000);
-    const errors = [];
-    page.on('pageerror', e => errors.push(e.message));
+    const errors = [], unexpected = [];
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('request', request => {
+      if (request.headers()[fixtureHeader] === '1') return;
+      const pathname = new URL(request.url()).pathname;
+      if (pathname.startsWith('/api/ai/') ||
+          (pathname.startsWith('/api/paperclip/admin/') && (pathname !== paperclipState || request.method() !== 'GET'))) {
+        unexpected.push([request.method(), pathname]);
+      }
+    });
+
+    const passwordless = mode === 'passwordless';
+    // Chromium trusts the installed fixture CA through NSS. Use the page's
+    // network stack and session, and distinguish deliberate fixture probes.
+    async function probe(endpoint, data, csrf) {
+      return page.evaluate(async ({ endpoint, data, csrf, fixtureHeader }) => {
+        const headers = { [fixtureHeader]: '1' };
+        if (data !== undefined) Object.assign(headers, { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf });
+        const response = await fetch(endpoint, { method: data === undefined ? 'GET' : 'POST',
+          headers, body: data === undefined ? undefined : JSON.stringify(data) });
+        return { status: response.status, body: await response.json() };
+      }, { endpoint, data, csrf, fixtureHeader });
+    }
+    async function result(endpoint) {
+      const { status, body } = await probe(endpoint);
+      assert.equal(status, 200, endpoint);
+      assert.equal(body.ok, true, endpoint);
+      return body.result;
+    }
+    async function post(endpoint, data, csrf) {
+      const { status, body } = await probe(endpoint, data, csrf);
+      assert.equal(status, 200, [endpoint, body.error]);
+      assert.equal(body.ok, true, endpoint);
+      return body.result;
+    }
+    async function checkPanel() {
+      const integration = page.getByRole('region', { name: 'Integracja Paperclip', exact: true });
+      const access = page.getByRole('region', { name: 'Dostęp do projektu', exact: true });
+      const sessions = page.getByRole('region', { name: 'Sesje agentów', exact: true });
+      await integration.getByRole('status').getByText(passwordless ? 'Stan nieznany' : 'Zablokowana', { exact: true }).waitFor();
+      await access.getByText(passwordless ? 'Stan nieznany' : 'Brak projektów.', { exact: true }).waitFor();
+      await sessions.getByText(passwordless ? 'Stan nieznany' : 'Brak sesji agentów.', { exact: true }).waitFor();
+      await assertPanelHasNoControls(page);
+    }
     await page.goto(origin);
-    if (mode !== 'passwordless') {
+    if (!passwordless) {
       await page.locator('input[type=password]').fill(process.env.AI_FIXTURE_PASSWORD);
       await page.getByRole('button', { name: 'Zaloguj się' }).click();
     }
     if (mobile) await page.getByRole('button', { name: 'Otwórz menu' }).click();
+    const observed = page.waitForResponse(async response => {
+      if (new URL(response.url()).pathname !== paperclipState || response.request().method() !== 'GET') return false;
+      if (passwordless) return response.status() === 403;
+      if (response.status() !== 200) return false;
+      return (await response.json()).result?.integration?.state === 'blocked';
+    });
     await page.getByRole('navigation', { name: 'Rozszerzenia' }).getByRole('button', { name: 'AI', exact: true }).click();
     await page.getByRole('heading', { name: 'Panel AI' }).waitFor();
     assert.equal(new URL(page.url()).hash, '#/extensions/local-ai');
-    if (mode === 'passwordless') {
-      await page.getByText(/sesje i rozmowy wymagają/).waitFor();
-      assert.equal(await page.getByRole('button', { name: 'Zleć zmianę profilu' }).count(), 0);
-      console.log('PASS E2.5 historical passwordless operator sees the refusal on the installed route');
-      return;
-    }
-    if (mode === 'offline') {
-      await page.getByText('Poza siecią', { exact: true }).waitFor();
-      assert.equal(await page.getByLabel('Agent', { exact: true }).inputValue(), 'local-llama-cpp');
-      assert.ok(await page.getByRole('button', { name: 'Wyślij do modelu' }).isDisabled());
-      console.log('PASS E2.5 installed offline provider and disabled send');
-      return;
-    }
-    await page.getByLabel('Agent', { exact: true }).selectOption('local-llama-cpp');
-    await page.getByLabel('Projekt', { exact: true }).selectOption(project);
-    const browserJson = url => page.evaluate(async path => {
-      const response = await fetch(path);
-      if (!response.ok) throw new Error('Installed endpoint returned ' + response.status);
-      return response.json();
-    }, url);
-    const snapshot = async () => (await browserJson('/api/ai/state')).result;
-    const responseFor = async row => (await browserJson('/api/ai/response/' + project + '/' + row.session_id)).result;
-    async function adminRequest(op, data) {
-      return page.evaluate(async ({ op, data }) => {
-        const { csrf } = await (await fetch('/api/session')).json();
-        const response = await fetch('/api/ai/' + op, { method: 'POST', headers: {
-          'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, body: JSON.stringify(data) });
-        return { status: response.status, result: (await response.json()).result };
-      }, { op, data });
-    }
-    const assigned = async () => (await snapshot()).sessions.find(s => s.project_id === project &&
-      !['finished', 'failed'].includes(s.state));
-    async function change(label, services) {
-      await page.getByRole('radio', { name: label, exact: true }).check();
-      const receipt = page.waitForResponse(r => r.url() === origin + '/api/ai/profile' && r.request().method() === 'POST');
-      await page.getByRole('button', { name: 'Zleć zmianę profilu' }).click();
-      const res = await receipt;
-      assert.equal(res.status(), 200);
-      if (services) assert.deepEqual(res.request().postDataJSON().services, services);
-      await page.getByRole('status').filter({ hasText: 'Potwierdzony profil' }).getByText(label, { exact: true }).waitFor();
-      return (await res.json()).result;
-    }
-    if (mode === 'unavailable-workspace') {
-      await page.getByText(/Sprawdź publikację DevStack Tools/).waitFor();
-      const developer = page.getByRole('radio', { name: 'Deweloper', exact: true });
-      assert.ok(await developer.isChecked() && await developer.isDisabled());
-      assert.ok(await page.getByRole('button', { name: 'Zleć zmianę profilu' }).isDisabled());
-      await page.getByRole('radio', { name: 'Tylko odczyt', exact: true }).check();
-      assert.ok(await page.getByRole('button', { name: 'Zleć zmianę profilu' }).isEnabled());
-      console.log('PASS E2.5 broken Tools publication disables Developer selection and keeps Read-only available');
-      return;
-    }
-    if (mode === 'unavailable-browser') {
-      const granted = page.getByRole('checkbox', { name: /Zarządzana przeglądarka.*przyznana, obecnie niedostępna/ });
-      await granted.waitFor();
-      assert.ok(await granted.isChecked() && await granted.isDisabled());
-      await change('Brak dostępu');
-      await page.getByRole('radio', { name: 'Deweloper', exact: true }).check();
-      const unavailable = page.getByRole('checkbox', { name: 'Zarządzana przeglądarka (niedostępna)' });
-      assert.ok(await unavailable.isDisabled() && !await unavailable.isChecked());
-      await change('Deweloper', ['dependencies', 'private_mail']);
-      assert.deepEqual((await assigned()).services, ['dependencies', 'private_mail']);
-      console.log('PASS E2.5 fresh Developer form omitted unavailable Chromium and retained selectable defaults');
-      return;
-    }
-    let row = await change('Tylko odczyt');
-    assert.equal((await assigned()).session_id, row.session_id);
-    await page.getByRole('radio', { name: 'Deweloper', exact: true }).check();
-    assert.ok(await page.getByRole('checkbox', { name: 'Zarządzana przeglądarka', exact: true }).isChecked());
-    const prior = row.session_id;
-    const replaced = await adminRequest('profile', { project, profile: 'read-only', previous: prior,
-      generation: require('node:crypto').randomBytes(16).toString('hex') });
-    assert.equal(replaced.status, 200);
-    row = replaced.result;
-    assert.notEqual(row.session_id, prior);
-    await page.getByText(row.session_id, { exact: true }).waitFor();
-    assert.ok(await page.getByRole('radio', { name: 'Tylko odczyt' }).isChecked());
-    assert.ok(await page.getByRole('button', { name: 'Zleć zmianę profilu' }).isDisabled());
-    async function startResponse() {
-      await page.getByLabel('Polecenie').fill('Show stream progress for my assigned project.');
-      const send = page.getByRole('button', { name: 'Wyślij do modelu' });
-      await send.and(page.locator(':enabled')).waitFor();
-      for (let attempt = 0; ; attempt++) {
-        try {
-          await send.click({ timeout: 5000 });
-          break;
-        } catch (error) {
-          // On a narrow viewport, a real notification can cover Send.
-          const message = String(error);
-          if (attempt === 2 || !message.includes('toast-host') || !message.includes('intercepts pointer events')) throw error;
-          const close = page.locator('[data-slot="toast"]:not([data-ending-style])')
-            .getByRole('button', { name: 'Zamknij powiadomienie', exact: true });
-          for (let remaining = await close.count(); remaining > 0 && await close.count(); remaining--) {
-            await close.first().click();
-          }
-        }
+    const { status: sessionStatus, body: session } = await probe('/api/session');
+    assert.equal(sessionStatus, 200);
+    const { authenticated, password_required: passwordRequired, csrf } = session;
+    assert.equal(authenticated, true);
+    assert.equal(passwordRequired, !passwordless);
+    assert.match(csrf, /^[0-9a-f]{64}$/);
+    const paperclip = await (await observed).json();
+    await checkPanel();
+
+    if (passwordless) {
+      assert.equal(paperclip.ok, false);
+      assert.equal(paperclip.error, 'Wymagane logowanie hasłem administratora.');
+      assert.equal(paperclip.result, undefined);
+      for (const [endpoint, data] of [
+        ['/api/paperclip/admin/access', { project_id: project, profile: 'developer',
+          previous_revision: randomBytes(16).toString('hex') }],
+        ['/api/paperclip/admin/stop', { project_id: project, session_id: randomBytes(16).toString('hex'),
+          run_id: randomUUID() }],
+      ]) {
+        const { status, body } = await probe(endpoint, data, csrf);
+        assert.equal(status, 403, endpoint);
+        assert.equal(body.ok, false, endpoint);
+        assert.equal(body.error, 'Wymagane logowanie hasłem i żądanie z panelu DevStack.', endpoint);
+        assert.equal(body.result, undefined, endpoint);
       }
-      await page.getByText('Hello', { exact: true }).waitFor();
-      await page.getByRole('status').filter({ hasText: 'Odbieranie odpowiedzi' }).waitFor();
+      console.log('PASS E2.5 passwordless Paperclip state, access and Stop refused while the real panel has no controls');
+    } else {
+      assert.equal(paperclip.ok, true);
+      assert.deepEqual(paperclip.result.integration, { state: 'blocked', reason: 'disabled' });
+      assert.equal(paperclip.result.default_project_access, 'none');
+      assert.deepEqual(paperclip.result.projects, []);
+      assert.deepEqual(paperclip.result.active, { state: 'confirmed', runs: [] });
+      assert.equal(paperclip.result.capabilities.project_profile_write, false);
+      assert.equal(paperclip.result.capabilities.stop_exact_run, false);
+
+      // These fixture requests share the real browser login. The Paperclip page
+      // has its own admin boundary and does not present local adapter grants.
+      const snapshot = () => result('/api/ai/state');
+      const assigned = async () => (await snapshot()).sessions.find(row => row.agent_id === localAgent &&
+        row.project_id === project && !['finished', 'failed'].includes(row.state));
+      async function change(profile, previous, services) {
+        return post('/api/ai/profile', { agent: localAgent, project, profile, previous,
+          generation: randomBytes(16).toString('hex'), ...(services ? { services } : {}) }, csrf);
+      }
+      const local = await snapshot();
+      assert.equal(local.admin, true);
+      const localProject = local.projects.find(row => row.id === project);
+      assert.ok(localProject);
+      if (mode === 'offline') {
+        assert.equal(local.availability.state, 'offline');
+        assert.deepEqual(local.availability.models, []);
+        console.log('PASS E2.5 offline local provider stays diagnostic; the Paperclip page requires its own integration');
+      } else if (mode === 'unavailable-workspace') {
+        assert.equal(localProject.developer_available, false);
+        assert.deepEqual(localProject.available_services, []);
+        const prior = await assigned();
+        assert.equal(prior.profile, 'developer');
+        assert.deepEqual(prior.services, allServices);
+        assert.equal((await assigned()).session_id, prior.session_id);
+        console.log('PASS E2.5 broken local Tools detected without presenting its legacy grant in the Paperclip panel');
+      } else if (mode === 'unavailable-browser') {
+        assert.equal(localProject.developer_available, true);
+        assert.deepEqual(localProject.available_services, remainingServices);
+        const prior = await assigned();
+        assert.deepEqual(prior.services, allServices);
+        assert.equal((await change('none', prior.session_id)).state, 'revoked');
+        assert.equal((await change('developer', null, remainingServices)).state, 'authorized');
+        assert.deepEqual((await assigned()).services, remainingServices);
+        await checkPanel();
+        console.log('PASS E2.5 fresh installed local grant omits unavailable Chromium and exposes no Paperclip service controls');
+      } else {
+        assert.equal(mode, 'authenticated');
+        assert.equal(local.availability.state, 'ready');
+        assert.ok(local.availability.models.includes('fixture-text-model'));
+        let row = await change('read-only', null);
+        assert.equal((await assigned()).session_id, row.session_id);
+        const prior = row.session_id;
+        row = await change('read-only', prior);
+        assert.notEqual(row.session_id, prior);
+        assert.equal((await assigned()).session_id, row.session_id);
+        await checkPanel();
+        assert.equal((await assigned()).state, 'authorized');
+        const stopped = await post('/api/ai/stop', { project, agent: localAgent, session: row.session_id }, csrf);
+        assert.equal(stopped.session_id, row.session_id);
+        assert.equal(stopped.state, 'finished');
+        assert.equal(await assigned(), undefined);
+        row = await change('developer', null, allServices);
+        assert.deepEqual((await assigned()).services, allServices);
+        const restricted = await change('developer', row.session_id, remainingServices);
+        assert.equal((await assigned()).session_id, restricted.session_id);
+        assert.deepEqual((await assigned()).services, remainingServices);
+        assert.equal((await change('none', restricted.session_id)).state, 'revoked');
+        assert.equal(await assigned(), undefined);
+        assert.equal((await snapshot()).sessions.find(row => row.session_id === restricted.session_id).reason, 'revoked');
+        await page.evaluate(() => navigator.serviceWorker.ready);
+        await page.reload();
+        await page.getByRole('heading', { name: 'Panel AI' }).waitFor();
+        await page.waitForFunction(() => !!navigator.serviceWorker.controller);
+        await checkPanel();
+        const { status: manifestStatus, body: manifest } = await probe('/manifest.webmanifest');
+        assert.equal(manifestStatus, 200);
+        assert.equal(manifest.display, 'standalone');
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+        const results = path.join(process.env.RUNNER_TEMP, 'ai-panel-evidence');
+        fs.mkdirSync(results, { recursive: true });
+        await page.screenshot({ path: path.join(results, mobile ? 'mobile.png' : 'desktop.png') });
+        console.log('PASS E2.5 installed Chromium', mobile ? '360x800' : '1366x900',
+          'password-bound Paperclip panel, scoped local API replacement/stop/revoke, chat absence, PWA worker and reflow');
+      }
     }
-    await startResponse();
-    const first = (await responseFor(row)).response_id;
-    const cancelled = page.waitForResponse(r => r.url() === origin + '/api/ai/cancel');
-    await page.getByRole('button', { name: 'Anuluj odpowiedź' }).click();
-    const receipt = await cancelled;
-    assert.equal(receipt.status(), 200);
-    assert.equal(receipt.request().postDataJSON().response, first);
-    await page.getByRole('status').filter({ hasText: 'Anulowano odbiór odpowiedzi' }).waitFor();
-    await startResponse();
-    const next = await responseFor(row);
-    assert.notEqual(next.response_id, first);
-    assert.equal((await adminRequest('cancel', { project, session: row.session_id, response: first })).status, 422);
-    assert.equal((await responseFor(row)).state, 'streaming');
-    await page.getByRole('button', { name: 'Zatrzymaj sesję' }).click();
-    const dialog = page.getByRole('alertdialog');
-    await dialog.getByText(row.session_id, { exact: true }).waitFor();
-    await dialog.getByRole('button', { name: 'Anuluj' }).click();
-    assert.equal((await assigned()).state, 'authorized');
-    await page.getByRole('button', { name: 'Zatrzymaj sesję' }).click();
-    const stopped = page.waitForResponse(r => r.url() === origin + '/api/ai/stop');
-    assert.equal((await responseFor(row)).state, 'streaming');
-    await dialog.getByRole('button', { name: 'Potwierdź zatrzymanie' }).click();
-    assert.equal((await (await stopped).json()).result.session_id, row.session_id);
-    await page.getByRole('status').filter({ hasText: 'Potwierdzony profil' }).getByText('Brak dostępu', { exact: true }).waitFor();
-    assert.equal(await assigned(), undefined);
-    await change('Deweloper', ['dependencies', 'browser', 'private_mail']);
-    assert.equal((await assigned()).profile, 'developer');
-    const browserPermission = page.getByRole('checkbox', { name: 'Zarządzana przeglądarka' });
-    assert.ok(await browserPermission.isChecked());
-    await browserPermission.uncheck();
-    const edited = page.waitForResponse(r => r.url() === origin + '/api/ai/profile' && r.request().method() === 'POST');
-    await page.getByRole('button', { name: 'Zleć zmianę profilu' }).click();
-    const editedReply = await edited;
-    assert.equal(editedReply.status(), 200);
-    assert.deepEqual(editedReply.request().postDataJSON().services, ['dependencies', 'private_mail']);
-    const restricted = (await editedReply.json()).result;
-    await page.getByText(restricted.session_id, { exact: true }).waitFor();
-    assert.deepEqual((await assigned()).services, ['dependencies', 'private_mail']);
-    await startResponse();
-    assert.equal((await responseFor(restricted)).state, 'streaming');
-    await change('Brak dostępu');
-    assert.equal(await assigned(), undefined);
-    assert.equal((await snapshot()).sessions.find(s => s.session_id === restricted.session_id).reason, 'revoked');
-    await page.getByText('fixture-text-model', { exact: true }).first().waitFor();
-    await page.evaluate(() => navigator.serviceWorker.ready);
-    await page.reload();
-    await page.getByRole('heading', { name: 'Panel AI' }).waitFor();
-    await page.waitForFunction(() => !!navigator.serviceWorker.controller);
-    const manifest = await browserJson('/manifest.webmanifest');
-    assert.equal(manifest.display, 'standalone');
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-    const results = path.join(process.env.RUNNER_TEMP, 'ai-panel-evidence');
-    fs.mkdirSync(results, { recursive: true });
-    await page.screenshot({ path: path.join(results, mobile ? 'mobile.png' : 'desktop.png') });
+    assert.deepEqual(unexpected, []);
     assert.deepEqual(errors, []);
-    console.log('PASS E2.5 installed Chromium', mobile ? '360x800' : '1366x900',
-      'real login, same-profile successor resets draft, exact response cancel and stale refusal, session stop/revoke, PWA worker and reflow');
   } finally {
     await context.close();
   }

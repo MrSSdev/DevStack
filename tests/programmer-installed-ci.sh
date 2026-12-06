@@ -38,6 +38,7 @@ fi
 stat -c 'installed %U:%G %a %n' /opt /opt/google /opt/google/chrome "$chrome"
 dpkg-query -W google-chrome-stable
 echo "Hosted AppArmor user namespace restriction: $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)"
+if [[ ${1:-} == chrome-only ]]; then exit 0; fi
 mkdir -p "$HOME/projects" "$HOME/.local/bin"
 ln -sf "$(command -v node)" "$HOME/.local/bin/node"
 ln -sf "$(command -v npm)" "$HOME/.local/bin/npm"
