@@ -17,9 +17,9 @@ PROFILE_LABELS = {'none': 'Brak dostępu', 'read-only': 'Tylko odczyt', 'develop
 class InstalledPanel:
     def __init__(self, stack, password):
         pw = stack.enter_context(sync_playwright())
-        self.executable = shutil.which('google-chrome')
-        assert self.executable, 'Hosted Chromium executable missing'
-        browser = pw.chromium.launch(executable_path=self.executable, chromium_sandbox=True)
+        executable = shutil.which('google-chrome')
+        assert executable, 'Hosted Chromium executable missing'
+        browser = pw.chromium.launch(executable_path=executable, chromium_sandbox=True)
         stack.callback(browser.close)
         self.context = browser.new_context(viewport={'width': 320, 'height': 640}, is_mobile=True,
                                            has_touch=True, service_workers='block')
@@ -203,7 +203,9 @@ class InstalledPanel:
         expect(group.get_by_role('status').filter(has_text='Zapisana zgoda')).to_contain_text(
             'Włączona' if consent else 'Wyłączona')
         expect(group.get_by_role('status').filter(has_text='Zaobserwowane użycie')).to_contain_text(usage)
-        assert self.page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        if service == 'private_mail':
+            expect(group.get_by_role('status').filter(has_text='Dostępność')).to_contain_text('Obsługiwana')
+        assert self.page.evaluate('document.documentElement.scrollWidth') <= width
 
     def browser_state(self, project, consent, usage, width):
         self.service_state(project, 'browser', consent, usage, width)
@@ -227,6 +229,9 @@ class InstalledPanel:
         action = ('Zapisz zgodę na ' if enabled else 'Cofnij zgodę na ') + subject
         apply = group.get_by_role('button', name=action, exact=True)
         expect(apply).to_be_enabled()
+        assert apply.evaluate("button => button.getBoundingClientRect().width <= "
+                              "button.closest('fieldset').getBoundingClientRect().width")
+        assert self.page.evaluate('document.documentElement.scrollWidth') <= width
         start = len(self.mutations)
         with self.page.expect_response(lambda response: urlsplit(response.url).path == ACCESS
                                        and response.request.method == 'POST') as received:

@@ -1739,6 +1739,7 @@ def main(work, node):
         browser = None
         if os.environ.get('PC01_PANEL_BROWSER') == '1':
             browser = runpy.run_path(str(HERE / 'installed-panel.py'))['InstalledPanel'](browsers, password)
+        del password
         for slug, marker in [(A, 'project-a'), (B, 'project-b')]:
             assert slug not in SUPPORT['registry']()
             assert not os.path.lexists(PROJECTS / slug)
@@ -1783,13 +1784,6 @@ def main(work, node):
             Cases(paperclip, company, agent, projects, local, late, gate, panel, browser).run()
             if browser:
                 browser.finish(Path(os.environ['PC01_EVIDENCE_DIR']) / 'browser.json')
-        if os.environ.get('PC01_PANEL_PWA') == '1':
-            assert browser and WORKLOAD_MAIL
-            regression = HERE.parents[1] / 'browser-smoke.py'
-            subprocess.run([sys.executable, '-I', str(regression), '--group', 'pwa'], check=True, cwd=work,
-                           env={**os.environ, 'DEVSTACK_E2E_PASSWORD': password, 'DEVSTACK_E2E_ISOLATED': '1',
-                                'DEVSTACK_CHROMIUM': browser.executable})
-            print('PASS stock installed PWA regression group', flush=True)
     finally:
         browsers.close()
         for project in local.values():

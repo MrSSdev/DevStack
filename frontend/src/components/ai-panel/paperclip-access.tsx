@@ -58,7 +58,8 @@ function ServiceConsent({ service, state, pending, onSave }: {
       {labels.allow}
     </label>}
     <p id={help} className="text-xs text-muted-foreground">{labels.description}</p>
-    {action && selection && <Button type="button" variant="outline" size="sm" disabled={!canSubmit} onClick={() => {
+    {action && selection && <Button type="button" variant="outline" size="sm"
+      className="h-auto min-h-8 max-w-full whitespace-normal py-1" disabled={!canSubmit} onClick={() => {
       if (canSubmit) onSave(selection)
     }}>{checked ? labels.save : labels.withdraw}</Button>}
   </fieldset>
