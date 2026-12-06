@@ -12,6 +12,9 @@ work=$(mktemp -d /tmp/devstack-pc01-installed.XXXXXX)
 account_created=false
 codex_fixture_created=false
 codex_tls_created=false
+private_state=/run/devstack-pc01-codex-private-ci
+private_state_created=false
+private_state_mounted=false
 units_installed=false
 old_bwrap=
 backport_installed=false
@@ -30,6 +33,16 @@ cleanup() {
     sudo systemctl stop "$unit" || result=1
     sudo userdel "$account" || result=1
     sudo rm -rf -- "$state"
+  fi
+  if [[ $private_state_mounted == true ]]; then
+    if sudo umount -- "$private_state" && ! mountpoint -q "$private_state"; then
+      printf 'PASS disposable private state backing unmounted\n'
+    else
+      result=1
+    fi
+  fi
+  if [[ $private_state_created == true ]]; then
+    sudo rmdir -- "$private_state" || result=1
   fi
   if [[ $codex_fixture_created == true ]]; then
     sudo userdel devstack-pc01-codex || result=1
@@ -203,6 +216,16 @@ if [[ ${PC01_WORKLOAD_CODEX_TRANSPORT:-} == 1 ]]; then
   sudo apt-get install -y --no-install-recommends python3-websockets
   [[ -x /usr/lib/systemd/systemd-socket-proxyd ]]
   dpkg-query -W systemd python3-websockets | tee "$PC01_EVIDENCE_DIR/transport-packages.txt"
+fi
+if [[ ${PC01_CODEX_PRIVATE_STATE:-} == 1 ]]; then
+  [[ $codex_fixture_created == true && $INSTALL_MODE == fresh ]]
+  sudo mkdir -m 0711 -- "$private_state"
+  private_state_created=true
+  sudo mount -t tmpfs -o size=8m,nr_inodes=128,mode=0711,nosuid,nodev,noexec tmpfs "$private_state"
+  private_state_mounted=true
+  sudo install -d -m 0700 -o devstack-pc01-codex -g devstack-pc01-codex "$private_state/home"
+  sudo install -m 0600 -o devstack-pc01-codex -g devstack-pc01-codex /dev/null "$private_state/home/config.toml"
+  sudo install -m 0600 -o devstack-pc01-codex -g devstack-pc01-codex /dev/null "$private_state/home/environments.toml"
 fi
 if [[ ${PC01_WORKLOAD_BROWSER:-} == 1 ]]; then
   bash tests/programmer-installed-ci.sh chrome-only
