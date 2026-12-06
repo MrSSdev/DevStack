@@ -1,0 +1,13 @@
+[Unit]
+Description=DevStack private Paperclip PC-01 pilot socket
+BindsTo=devstackd.service
+After=devstackd.service
+
+[Socket]
+ListenStream=/run/devstack-paperclip.sock
+SocketUser=root
+SocketGroup=devstack-paperclip
+SocketMode=0660
+Accept=yes
+MaxConnections=4
+RemoveOnStop=yes

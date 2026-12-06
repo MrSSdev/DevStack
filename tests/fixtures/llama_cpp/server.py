@@ -138,9 +138,12 @@ class _Handler(BaseHTTPRequestHandler):
         return request
 
     def do_POST(self):
+        chat_path = self.path.partition("?")[0] == "/v1/chat/completions"
+        if chat_path:
+            self.server.chat_requested.set()
         if self._loading():
             return
-        if self.path.partition("?")[0] != "/v1/chat/completions":
+        if not chat_path:
             self._error(404, "not_found_error", "Unknown fixture route")
             return
         request = self._read_chat()
@@ -194,8 +197,8 @@ class _Handler(BaseHTTPRequestHandler):
             self.server.stream_started.set()
             if scenario == "paced-text":
                 self._delta({"content": TEXT[0]})
-                # Keep the stream live while Chromium exercises the confirmation
-                # dialog. The independent timeout scenario intentionally stays idle.
+                # Keep the stream live until the test releases it. The independent
+                # timeout scenario intentionally stays idle.
                 for _ in range(22):
                     if self.server.release_finish.wait(1):
                         break
@@ -267,6 +270,7 @@ class _FixtureServer(ThreadingTCPServer):
         self.stopping = Event()
         self.disconnected = Event()
         self.tool_deltas = Event()
+        self.chat_requested = Event()
         self.stream_started = Event()
         self.release_finish = Event()
         self.late_finish = Event()

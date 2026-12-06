@@ -374,10 +374,9 @@ class LocalAI:
                     if row['state'] in ('authorized', 'starting', 'running'):
                         row['services'] = grant_services(row['profile'], entry['binding'].get('services'))
                     receipts.append(row)
-        last_response = {response.req['project_id']: sid for sid, response in self.responses.items()}
         return {'agent': AGENT, 'agents': [{'id': agent, 'name': name} for agent, name in MANAGED_AGENTS.items()],
                 'availability': self.availability(), 'projects': projects,
-                'sessions': receipts, 'last_response': last_response, 'admin': admin_enabled()}
+                'sessions': receipts, 'admin': admin_enabled()}
 
     def profile(self, data):
         fields({key: value for key, value in data.items() if key not in ('agent', 'services')},
