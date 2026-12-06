@@ -30,6 +30,7 @@ class InstalledPanel:
         self.page.set_default_timeout(6500)
         self.errors = []
         self.mutations = []
+        self.maintenance_posts = []
         self.page.on('pageerror', lambda error: self.errors.append(type(error).__name__))
         self.page.on('request', self.observe_request)
         response = self.page.goto(ORIGIN + '/#/extensions/local-ai')
@@ -47,7 +48,9 @@ class InstalledPanel:
 
     def observe_request(self, request):
         path = urlsplit(request.url).path
-        if request.method == 'POST' and path in (STOP, ACCESS, MAINTENANCE):
+        if request.method == 'POST' and path == MAINTENANCE:
+            self.maintenance_posts.append(request)
+        elif request.method == 'POST' and path in (STOP, ACCESS):
             self.mutations.append((path, request.post_data_json,
                                    request.header_value('origin') == ORIGIN,
                                    request.header_value('x-csrf-token') == self.csrf))
@@ -266,7 +269,7 @@ class InstalledPanel:
         expect(dialog.get_by_role('button', name='Anuluj', exact=True)).to_be_focused()
         if before_confirm:
             before_confirm()
-        start = len(self.mutations)
+        start = len(self.maintenance_posts)
         button = dialog.get_by_role('button', name='Potwierdź zdjęcie blokady' if enable else
                                     'Potwierdź zatrzymanie', exact=True)
         with self.page.expect_response(lambda response: urlsplit(response.url).path == MAINTENANCE
@@ -274,8 +277,15 @@ class InstalledPanel:
             button.press('Enter')
         response = received.value
         assert response.status == 200, ('Paperclip admission transition', response.status, response.json())
-        assert self.mutations[start:] == [(MAINTENANCE, target, True, True)]
         result = response.json()['result']
+        request = response.request
+        sent = self.maintenance_posts[start:]
+        origin_ok = request.header_value('origin') == ORIGIN
+        csrf_ok = request.header_value('x-csrf-token') == self.csrf
+        assert len(sent) == 1 and request.post_data_json == target and origin_ok and csrf_ok, {
+            'post_count': len(sent), 'expected_request': target, 'observed_request': request.post_data_json,
+            'origin_verified': origin_ok, 'csrf_verified': csrf_ok,
+        }
         assert result['state'] == 'confirmed' and result['mode'] == ('open' if enable else 'off')
         assert result['revision'] != target['previous_revision']
         label = 'Bez blokady administracyjnej' if enable else 'Wstrzymane, zatrzymanie potwierdzone'
