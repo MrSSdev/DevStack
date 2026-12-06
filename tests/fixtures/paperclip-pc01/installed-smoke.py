@@ -367,14 +367,14 @@ class Paperclip:
             'Paperclip skipped wakeup' if reply.get('status') == 'skipped' else 'Paperclip returned no run UUID')
         return run
 
-    def start_unassigned_task(self, agent, issue):
+    def start_unassigned_task(self, agent, issue, *, allow_initial_liveness=False):
         path = 'issues/' + issue
         task = self.request(path)
         assert (task['id'], task['status'], task['assigneeAgentId']) == (issue, 'todo', None)
         assert self.request(path + '/runs') == [], 'withdrawal task ran before its board start'
         assigned = self.request(path, {'assigneeAgentId': agent}, method='PATCH')
         assert (assigned['id'], assigned['status'], assigned['assigneeAgentId']) == (issue, 'todo', agent)
-        run, _ = self.wait_task_attempt(agent, issue)
+        run, _ = self.wait_task_attempt(agent, issue, allow_initial_liveness=allow_initial_liveness)
         return run
 
     def close_test_issue(self, issue, expected_runs):
@@ -404,7 +404,7 @@ class Paperclip:
             raise
         return run, retry_id
 
-    def wait_task_attempt(self, agent, issue, *, previous_run=None, retry_id=None):
+    def wait_task_attempt(self, agent, issue, *, previous_run=None, retry_id=None, allow_initial_liveness=False):
         path = 'issues/' + issue
 
         def successor():
@@ -420,8 +420,13 @@ class Paperclip:
             context = detail['contextSnapshot']
             assert (detail['wakeupRequestId'], detail['issueId'], detail['agentId']) == (row['wakeupRequestId'], issue, agent)
             if retry_id is None:
-                assert (detail['invocationSource'], context['source'], context['wakeReason']) == (
-                    'assignment', 'issue.update', 'issue_assigned'), board_run(detail)
+                sources = {'issue.update'}
+                if allow_initial_liveness:
+                    # Paperclip 1ffe1fec's initial assigned-todo dispatcher can
+                    # deliver the same assignment before the issue update hook.
+                    sources.add('issue.assigned_todo_liveness_dispatch')
+                assert (detail['invocationSource'], context['wakeReason'], detail.get('retryOfRunId')) == (
+                    'assignment', 'issue_assigned', None) and context['source'] in sources, board_run(detail)
             else:
                 assert (detail['invocationSource'], context['wakeReason'], context['previousRunId'],
                         context['taskRetryRequestId']) == ('on_demand', 'task_retry', previous_run, retry_id), board_run(detail)
@@ -2075,7 +2080,8 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
         # grant initializes the journal while the cap still fences dispatch.
         sid = cases.grant('developer')['session_id']
         cases.set_project_cap(cap['revision'], 'developer', controller=True)
-        run = paperclip.start_unassigned_task(agent, issue) if action == 'revoked' else cases.wake(issue)
+        run = (paperclip.start_unassigned_task(agent, issue, allow_initial_liveness=True)
+               if action == 'revoked' else cases.wake(issue))
 
         def live():
             marker = cases.invocation(sid)
