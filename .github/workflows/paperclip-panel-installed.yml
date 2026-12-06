@@ -43,6 +43,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify the composition and exact source revisions
+        shell: bash
         run: |
           evidence="$RUNNER_TEMP/pc01-panel-evidence"
           mkdir "$evidence"
