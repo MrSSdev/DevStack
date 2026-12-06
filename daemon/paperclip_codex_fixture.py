@@ -171,6 +171,7 @@ class AppWire:
         self.process = process
         self.deadline = deadline
         self.buffer = b''
+        self.stage = 'initialize'
 
     def send(self, message):
         self.process.stdin.write(json.dumps(message).encode('utf-8') + b'\n')
@@ -204,10 +205,12 @@ class AppWire:
         self.request(1, 'initialize', {'clientInfo': {'name': 'devstack-pc01-fixture', 'version': '1'},
                                       'capabilities': {'experimentalApi': True}})
         self.send({'method': 'initialized'})
+        self.stage = 'thread-start'
         thread = self.request(2, 'thread/start', {
             'model': 'gpt-5.4', 'approvalPolicy': 'never', 'sandbox': 'read-only',
             'environments': ENVIRONMENT, 'ephemeral': True,
         })['thread']['id']
+        self.stage = 'turn-start'
         turn = self.request(3, 'turn/start', {
             'threadId': thread, 'environments': ENVIRONMENT, 'approvalPolicy': 'never',
             # Stock 0.170.0 delegates containment to the already active
@@ -216,6 +219,7 @@ class AppWire:
             'input': [{'type': 'text', 'text': 'Read pc01-codex.txt, change before to after, and run the application test.',
                        'text_elements': []}],
         })['turn']['id']
+        self.stage = 'turn-complete'
         while True:
             message = self.receive()
             if message.get('method') == 'turn/completed':
@@ -263,7 +267,7 @@ def run(work, mapping, account, command, checkout_fds, deadline):
     home.mkdir(mode=0o700)
     env = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
     app_identity = identity(account.pw_uid, account.pw_gid)
-    model = worker = app = None
+    model = worker = app = wire = None
     stage = 'model-start'
     try:
         # Even fixture responses are served without root privileges. The
@@ -299,14 +303,20 @@ def run(work, mapping, account, command, checkout_fds, deadline):
         worker.stdin.close()
         worker.stdout.close()
         stage = 'turn'
-        AppWire(app, deadline).task()
+        wire = AppWire(app, deadline)
+        wire.task()
         stage = 'disconnect'
         app.stdin.close()
         model.stdin.close()
         if any(child.wait(timeout=min(5, remaining(deadline))) for child in (app, worker, model)):
             raise ValueError('Codex fixture children did not exit cleanly')
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
-        print(f'Paperclip codex fixture failure: {stage} {type(error).__name__}', file=sys.stderr, flush=True)
+        if stage == 'turn' and wire is not None:
+            stage = wire.stage
+        statuses = [child.poll() if child is not None else None for child in (app, worker, model)]
+        exits = ' '.join(str(status) if status is not None else 'pending' for status in statuses)
+        print(f'Paperclip codex fixture failure: {stage} {type(error).__name__} exits {exits}',
+              file=sys.stderr, flush=True)
         raise
     finally:
         stop_children(app, worker, model)
