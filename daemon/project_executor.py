@@ -55,6 +55,7 @@ from project_runtime_identity import PROJECT_ID, verify_binding
 
 WORKSPACE = '/workspace'
 EXECUTOR_FILE_BYTES = 64 * 1024
+DEVELOPER_FILE_BYTES = 1024 ** 3
 PHP_MODULES = ('pdo', 'pdo_sqlite', 'sqlite3', 'ctype', 'dom', 'fileinfo',
                'iconv', 'intl', 'mbstring', 'phar', 'posix', 'simplexml', 'tokenizer',
                'xml', 'xmlreader', 'xmlwriter')

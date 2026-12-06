@@ -45,7 +45,7 @@ MAIL_MODE = 'private-mail'
 MAIL_PROOF = 'private test message verified'
 SERVICE_WORKLOADS = {BROWSER_MODE: 'browser', MAIL_MODE: 'private_mail'}
 CODEX_MODE = 'codex-fixture'
-CODEX_PROOF = 'Codex read, edit and application test verified'
+CODEX_PROOF = 'Codex read, edit, application test and stock output stream verified'
 OPERATIONS = {'late write verified', 'write denied (EROFS)', 'create, edit and delete verified',
               BROWSER_PROOF, MAIL_PROOF, CODEX_PROOF}
 

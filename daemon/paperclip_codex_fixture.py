@@ -22,6 +22,8 @@ APP_STATE_BYTES = 16 * 1024 * 1024
 APP_HOME = '/state/home'
 APP_RELAY = '/opt/pc01-codex-relay.py'
 ENVIRONMENT = [{'environmentId': 'fixture', 'cwd': '/workspace'}]
+APP_OUTPUT = b'pc01 application output row\n' * 4096 + b'pc01-codex-application-pass\n'
+APP_OUTPUT_DIGEST = hashlib.sha256(APP_OUTPUT).digest()
 STEPS = (
     ('read', 'cat pc01-codex.txt', 'before'),
     ('edit', "printf '%s\\n' after > pc01-codex.txt && cat pc01-codex.txt", 'after'),
@@ -116,12 +118,19 @@ class FixtureModel(http.server.BaseHTTPRequestHandler):
                     result = next(item['output'] for item in request['input']
                                   if item.get('call_id') == 'pc01-' + name
                                   and item.get('type') == 'function_call_output')
-                    if expected not in result or 'Process exited with code 0\n' not in result:
+                    if ('Process exited with code 0\n' not in result
+                            or name != 'test' and expected not in result
+                            or name == 'test' and len(result.encode('utf-8')) >= len(APP_OUTPUT)):
                         raise ValueError('The fixed application operation failed')
                 if step < len(STEPS):
                     name, command, _ = STEPS[step]
+                    arguments = {'cmd': command, 'workdir': '/workspace'}
+                    if name == 'test':
+                        # Exercise the stock model view separately from the
+                        # full command stream observed on App Server's stdio.
+                        arguments['max_output_tokens'] = 256
                     item = {'type': 'function_call', 'name': 'exec_command', 'call_id': 'pc01-' + name,
-                            'arguments': json.dumps({'cmd': command, 'workdir': '/workspace'})}
+                            'arguments': json.dumps(arguments)}
                 else:
                     item = {'type': 'message', 'role': 'assistant', 'id': 'pc01-final',
                             'content': [{'type': 'output_text', 'text': 'Synthetic application test passed.'}]}
@@ -225,12 +234,22 @@ class AppWire:
                        'text_elements': []}],
         })['turn']['id']
         self.stage = 'turn-complete'
+        output = hashlib.sha256()
+        output_bytes = 0
         while True:
             message = self.receive()
+            if message.get('method') == 'item/commandExecution/outputDelta':
+                delta = message['params']
+                if (delta['threadId'], delta['turnId'], delta['itemId']) == (thread, turn, 'pc01-test'):
+                    chunk = delta['delta'].encode('utf-8')
+                    output_bytes += len(chunk)
+                    output.update(chunk)
             if message.get('method') == 'turn/completed':
                 result = message['params']
                 if (result['threadId'], result['turn']['id'], result['turn']['status']) != (thread, turn, 'completed'):
                     raise ValueError('Exact fixture turn did not complete')
+                if output_bytes != len(APP_OUTPUT) or output.digest() != APP_OUTPUT_DIGEST:
+                    raise ValueError('The stock application output stream did not match the fixture')
                 return
 
 
@@ -295,7 +314,7 @@ def stop_children(*children):
 
 
 def run(work, mapping, account, command, checkout_fds, deadline):
-    from project_executor import EXECUTOR_FILE_BYTES
+    from project_executor import DEVELOPER_FILE_BYTES, EXECUTOR_FILE_BYTES
 
     ready, _, _ = select.select([0], [], [], remaining(deadline))
     if not ready or os.read(0, 1) != b'+' or not remaining(deadline):
@@ -326,7 +345,7 @@ def run(work, mapping, account, command, checkout_fds, deadline):
         if not 1024 <= port <= 65535:
             raise ValueError('Invalid fixture model port')
         stage = 'executor-start'
-        worker = subprocess.Popen(file_limit(EXECUTOR_FILE_BYTES, command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        worker = subprocess.Popen(file_limit(DEVELOPER_FILE_BYTES, command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, pass_fds=checkout_fds, cwd='/', env=env,
                                   **identity(mapping.runtime_uid, mapping.runtime_gid))
         descriptors = app_config(config, worker, port)

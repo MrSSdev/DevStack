@@ -1,6 +1,7 @@
 """Installed, model-free Paperclip PC-01 acceptance on disposable Ubuntu CI."""
 from contextlib import ExitStack, closing, contextmanager
 from email.message import EmailMessage
+import hashlib
 from http.cookiejar import CookieJar
 from http.client import HTTPConnection, HTTPSConnection
 from http.cookies import SimpleCookie
@@ -598,7 +599,11 @@ def install_policy(port, pin, company, agent, projects, late_issues, browser_iss
         policy['mail_issue_ids'] = list(mail_issues)
     if codex_issue:
         policy['codex_issue_id'] = codex_issue
-    write_config(POLICY, json.dumps(policy))
+        temporary = POLICY.with_suffix('.ci-next')
+        write_config(temporary, json.dumps(policy))
+        admin('/usr/bin/mv', '-T', temporary, POLICY)
+    else:
+        write_config(POLICY, json.dumps(policy))
 
 
 def verify_service_boundary():
@@ -1984,12 +1989,14 @@ for entry in paths.rglob('cgroup.procs'):
                 statvfs = os.statvfs(root / 'state')
                 state_bytes = statvfs.f_frsize * statvfs.f_blocks
                 assert state_bytes == 16 * 1024 * 1024
+                used_bytes = (statvfs.f_blocks - statvfs.f_bfree) * statvfs.f_frsize
                 assert all(os.statvfs(root / 'state/home' / name).f_flag & os.ST_RDONLY
                            for name in ('config.toml', 'environments.toml'))
                 app_mounts = {'state_bytes': state_bytes, 'writable_storage': '/state',
-                              'checkout_visible': False, 'configuration_readonly': True}
+                              'sampled_used_bytes': used_bytes, 'checkout_visible': False,
+                              'configuration_readonly': True}
             elif args == [b'/opt/pc01-codex', b'exec-server', b'--listen', b'stdio']:
-                size_limit = 64 * 1024
+                size_limit = 1024 ** 3
                 root = proc / 'root'
                 if (root / 'workspace/pc01-marker.txt').read_bytes() != b'devstack-pc01:project-a\\n':
                     continue
@@ -2030,13 +2037,33 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
     cases = Cases(paperclip, company, agent, {A: project}, local, {}, None, panel, None)
     task_input = cases.root / 'pc01-codex.txt'
     application = cases.root / 'pc01-codex-test.php'
+    data_path = cases.root / 'pc01-codex-data.txt'
+    data = b'pc01 synthetic application record\n' * 65536
+    command_output = b'pc01 application output row\n' * 4096 + b'pc01-codex-application-pass\n'
     application.write_text(
         '<?php\n'
         'if (trim(file_get_contents(__DIR__ . "/pc01-codex.txt")) !== "after") { exit(1); }\n'
+        '$record = "pc01 synthetic application record\\n";\n'
+        '$data = str_repeat($record, 65536);\n'
+        'if (file_put_contents(__DIR__ . "/pc01-codex-data.txt", $data) !== strlen($data)) { exit(1); }\n'
+        'echo str_repeat("pc01 application output row\\n", 4096);\n'
         'echo "pc01-codex-application-pass\\n";\n')
+
+    def checkout_snapshot():
+        snapshot = {}
+        for path in (task_input, data_path):
+            try:
+                with path.open('rb') as stream:
+                    snapshot[path.name] = (os.fstat(stream.fileno()).st_size,
+                                            hashlib.file_digest(stream, 'sha256').hexdigest())
+            except FileNotFoundError:
+                snapshot[path.name] = None
+        return snapshot
+
     admin('systemctl', 'start', SOCKET)
     for action in ('passed', 'stopped', 'revoked'):
         case = 'codex-' + action
+        data_path.unlink(missing_ok=True)
         task_input.write_text('before\n')
         issue = cases.issue(case)
         install_policy(tls_port, cert_pin, company, agent, {project: local[A]}, [], codex_issue=issue)
@@ -2060,6 +2087,7 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
             cases.failure_receipt(case, 'live-pair', issue, run, action, settled,
                                   paperclip.receipts(issue, run, agent), sid)
             raise
+        max_sampled_state_bytes = observation['app_storage']['sampled_used_bytes']
         if action == 'stopped':
             receipt = cases.settlement(sid, run, 'authorized', 'stopped')
         elif action == 'revoked':
@@ -2068,21 +2096,55 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
             receipt = cases.settlement(sid, run, 'finished', 'revoked')
         else:
             receipt = None
+
+            def sample_until_terminal():
+                nonlocal max_sampled_state_bytes
+                row = paperclip.request('heartbeat-runs/' + run)
+                if row['status'] in ('succeeded', 'failed', 'cancelled', 'timed_out'):
+                    return True
+                sample = live()
+                if sample is not None:
+                    assert sample[1]['processes'] == observation['processes']
+                    used_bytes = sample[1]['app_storage']['sampled_used_bytes']
+                    max_sampled_state_bytes = max(max_sampled_state_bytes, used_bytes)
+
+            until(sample_until_terminal, 'terminal Codex fixture with live state samples', 80)
+        if action != 'passed':
+            drained_at = time.monotonic()
+            drained_checkout = checkout_snapshot()
         comment = cases.result(case, issue, run, action, session=sid)
+        large_fixture = {}
         if action == 'passed':
             row, = paperclip.receipts(issue, run, agent)
-            assert row['body'].endswith(' | codex-fixture | Codex read, edit and application test verified')
+            assert row['body'].endswith(' | codex-fixture | Codex read, edit, application test and stock output stream verified')
             assert task_input.read_text() == 'after\n'
+            with data_path.open('rb') as stream:
+                size = os.fstat(stream.fileno()).st_size
+                digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+            assert size == len(data) and size > 2 * 1024 * 1024
+            assert digest == hashlib.sha256(data).hexdigest()
+            large_fixture = {
+                'project_file_bytes': size, 'project_file_sha256': digest,
+                'verified_stdout_bytes': len(command_output),
+                'verified_stdout_sha256': hashlib.sha256(command_output).hexdigest(),
+                'model_view_max_output_tokens': 256,
+            }
             receipt = cases.settlement(sid, run, 'authorized', 'passed')
         else:
-            assert task_input.read_text() == 'before\n'
+            # Observe beyond the fixture's five-second pause. A write that
+            # finished before Stop is permitted; nothing may change after the
+            # exact controller confirms the drain.
+            time.sleep(max(0, drained_at + 5.1 - time.monotonic()))
+            assert checkout_snapshot() == drained_checkout
+            large_fixture = {'no_writes_after_confirmed_drain': True}
         verify_drain(sid, group)
         for process in observation['processes'].values():
             admin('test', '!', '-e', f"/proc/{process['pid']}")
         if action != 'revoked':
             SUPPORT['session_command']('grant', 'none', local[A], AGENT)
         cases.record(case, issue=issue, run=run, session=sid, comment=comment,
-                     confirmed_drain=True, settlement=receipt['settlement'], **observation)
+                     confirmed_drain=True, settlement=receipt['settlement'],
+                     max_sampled_state_bytes=max_sampled_state_bytes, **observation, **large_fixture)
 
 
 def main(work, node):
