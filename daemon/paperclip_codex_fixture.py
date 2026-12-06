@@ -538,6 +538,7 @@ def run(work, mapping, account, command, checkout_fds, deadline):
     app_identity = identity(account.pw_uid, account.pw_gid)
     tls = os.path.lexists(TLS_FIXTURE)
     model = worker = app = wire = forwarder = None
+    bound_origin = None
     proof_reader, proof_writer = os.pipe()
     stage = 'model-start'
     try:
@@ -554,9 +555,12 @@ def run(work, mapping, account, command, checkout_fds, deadline):
                 os.chown(transport, 0, relay_account.pw_gid)
                 transport.chmod(0o710)
                 target = transport / 'origin.sock'
+                require_live_lease(deadline)
                 origin_listener.bind(str(target))
+                bound_origin = target
                 os.chown(target, 0, relay_account.pw_gid)
                 target.chmod(0o660)
+                require_live_lease(deadline)
                 origin_listener.listen(4)
                 fds = (origin_listener.fileno(),)
                 model_command += ['--fixture-tls-model', str(fds[0])]
@@ -578,7 +582,9 @@ def run(work, mapping, account, command, checkout_fds, deadline):
             # and one Unix target in this session's private runtime directory.
             stage = 'relay-start'
             with socket.socket(socket.AF_INET) as listener:
+                require_live_lease(deadline)
                 listener.bind(('127.0.0.1', TLS_PORT))
+                require_live_lease(deadline)
                 listener.listen(4)
                 descriptor = listener.fileno()
                 args = ['/usr/bin/python3', '-I', '-S', __file__, '--fixture-tls-relay', str(descriptor)]
@@ -639,10 +645,14 @@ def run(work, mapping, account, command, checkout_fds, deadline):
               file=sys.stderr, flush=True)
         raise
     finally:
-        stop_children(app, worker, model, forwarder)
-        os.close(proof_reader)
-        if proof_writer is not None:
-            os.close(proof_writer)
+        try:
+            stop_children(app, worker, model, forwarder)
+        finally:
+            if bound_origin is not None:
+                bound_origin.unlink(missing_ok=True)
+            os.close(proof_reader)
+            if proof_writer is not None:
+                os.close(proof_writer)
     complete = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
     if complete >= deadline:
         raise ValueError('Codex fixture completed after its lease')

@@ -6,7 +6,7 @@ import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
@@ -95,6 +95,63 @@ class CodexAssignedTask(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, 'Paperclip release expired'):
             fixture.run(Path(work), None, account, [], (), deadline)
         start.assert_not_called()
+
+    def test_expired_lease_never_publishes_the_next_tls_listener(self):
+        for phase, unix_bind, unix_listen, tcp_bind in (
+                ('unix-prepare', False, False, False),
+                ('unix-permissions', True, False, False),
+                ('tcp-prepare', True, True, False),
+                ('tcp-bind', True, True, True)):
+            with self.subTest(phase=phase), TemporaryDirectory() as work:
+                deadline = 1_000_000_000
+                clock = Mock(return_value=0)
+                account = SimpleNamespace(pw_uid=123, pw_gid=123)
+                unix = MagicMock()
+                tcp = MagicMock()
+                namespace_os = Mock(wraps=os)
+                namespace_os.stat.return_value = object()
+                namespace_os.path.samestat.return_value = False
+                namespace_os.path.lexists.return_value = True
+                namespace_os.read.return_value = b'ready\n'
+                model = Mock()
+                model.poll.return_value = 0
+
+                def expire_at(step):
+                    if step == phase:
+                        clock.return_value = deadline
+
+                def controls(*_):
+                    expire_at('unix-prepare')
+                    return account
+
+                def change_owner(path, *_):
+                    if path.name == 'origin.sock':
+                        expire_at('unix-permissions')
+
+                def socket_for_family(family):
+                    if family == fixture.socket.AF_UNIX:
+                        return unix
+                    expire_at('tcp-prepare')
+                    return tcp
+
+                namespace_os.chown.side_effect = change_owner
+                unix.__enter__.return_value.bind.side_effect = lambda path: Path(path).touch()
+                tcp.__enter__.return_value.bind.side_effect = lambda *_: expire_at('tcp-bind')
+                with patch.object(fixture, 'read_released_task', return_value=b'task'), \
+                        patch.object(fixture, 'os', namespace_os), \
+                        patch.object(fixture, 'tls_controls', side_effect=controls), \
+                        patch.object(fixture.time, 'clock_gettime_ns', clock), \
+                        patch.object(fixture.socket, 'socket', side_effect=socket_for_family), \
+                        patch.object(fixture.subprocess, 'Popen', return_value=model) as start, \
+                        patch.object(fixture.select, 'select', return_value=([model.stdout], [], [])), \
+                        self.assertRaisesRegex(ValueError, 'Paperclip release expired'):
+                    fixture.run(Path(work), None, account, [], (), deadline)
+                self.assertEqual(unix.__enter__.return_value.bind.called, unix_bind)
+                self.assertEqual(unix.__enter__.return_value.listen.called, unix_listen)
+                self.assertEqual(tcp.__enter__.return_value.bind.called, tcp_bind)
+                tcp.__enter__.return_value.listen.assert_not_called()
+                self.assertEqual(start.call_count, int(unix_listen))
+                self.assertFalse((Path(work) / 'tls/origin.sock').exists())
 
     def test_task_only_projects_bounded_utf8_title_and_description(self):
         title = 'é' * 128
