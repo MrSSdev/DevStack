@@ -16,6 +16,7 @@ from urllib.error import HTTPError
 from urllib.request import HTTPCookieProcessor, HTTPSHandler, ProxyHandler, Request, build_opener
 
 ROOT = Path(__file__).resolve().parent
+CHAT_ENABLED_BASE = '893c7e8c7cf60934bec74e9a7b09ff659f3259bc'
 sys.path.insert(0, str(ROOT / 'fixtures/llama_cpp'))
 from server import MODEL, serve_fixture
 
@@ -25,6 +26,7 @@ base = 'https://devstack.test'
 config_file = '/etc/devstack/server.json'
 project_path = Path.home() / 'projects/programmer-livewire'
 marker = project_path / 'resources/css/ai-local.css'
+helper = ROOT / 'ai-installed-recovery.py'
 
 
 def sudo(*args, **kwargs):
@@ -64,16 +66,41 @@ class Panel:
     def stop(self, row):
         return self.request('/api/ai/stop', {'project': row['project_id'], 'session': row['session_id']})
 
+    def available(self, state):
+        return until(lambda: self.snapshot()['availability']['state'] == state, timeout=20)
+
+
+def session_data(row):
+    return {'project': row['project_id'], 'session': row['session_id']}
+
+
+def chat_data(row):
+    return {**session_data(row), 'prompt': 'Exercise the assigned synthetic Laravel project.', 'model': MODEL}
+
+
+class InstalledAdapter:
+    def __init__(self, process):
+        self.process = process
+
+    def request(self, method, data, *, rejected=False):
+        self.process.stdin.write(json.dumps({'method': method, 'data': data}) + '\n')
+        self.process.stdin.flush()
+        assert select.select([self.process.stdout], [], [], 45)[0], ('Installed adapter timed out', method)
+        reply = json.loads(self.process.stdout.readline())
+        if rejected:
+            assert reply.get('error'), (method, reply)
+            return reply['error']
+        assert 'result' in reply, (method, reply)
+        return reply['result']
+
     def chat(self, row, **kwargs):
-        return self.request('/api/ai/chat', {'project': row['project_id'], 'session': row['session_id'],
-                                          'prompt': 'Exercise the assigned synthetic Laravel project.', 'model': MODEL}, **kwargs)
+        return self.request('chat', chat_data(row), **kwargs)
 
     def cancel(self, row, response, **kwargs):
-        return self.request('/api/ai/cancel', {'project': row['project_id'], 'session': row['session_id'],
-                                               'response': response}, **kwargs)
+        return self.request('cancel', {**session_data(row), 'response': response}, **kwargs)
 
     def response(self, row):
-        return self.request('/api/ai/response/' + row['project_id'] + '/' + row['session_id'])
+        return self.request('response', session_data(row))
 
     def finished(self, row, expected):
         def done():
@@ -83,8 +110,20 @@ class Panel:
         assert response['state'] == expected, response
         return response
 
-    def available(self, state):
-        return until(lambda: self.snapshot()['availability']['state'] == state, timeout=20)
+
+@contextmanager
+def installed_adapter():
+    with subprocess.Popen(['sudo', 'env', 'DEVSTACK_E2E_ISOLATED=1', '/usr/bin/python3', '-I', '-S', str(helper),
+                           'adapter'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as process:
+        try:
+            yield InstalledAdapter(process)
+        finally:
+            process.stdin.close()
+            try:
+                assert process.wait(timeout=10) == 0
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise
 
 
 @contextmanager
@@ -189,8 +228,9 @@ def workspace_availability(panel, fixture, project, other, password):
         try:
             fixture.scenario = 'project-read'
             panel.available('ready')
-            panel.chat(readonly)
-            assert json.loads(panel.finished(readonly, 'complete')['tools'][0]['result'])['name']
+            with installed_adapter() as adapter:
+                adapter.chat(readonly)
+                assert json.loads(adapter.finished(readonly, 'complete')['tools'][0]['result'])['name']
         finally:
             panel.stop(readonly)
     print('PASS E2.2 broken Tools publication refused Developer replacement, preserved its grant and allowed a real Read-only read', flush=True)
@@ -241,18 +281,139 @@ def runtime(panel, fixture, project, other):
     fixture.scenario = 'text'
     panel.available('ready')
     row = panel.profile(project, 'developer')
-    panel.chat({**row, 'project_id': other}, status=422)
+    direct_chat_denied(panel, fixture, row)
+    with installed_adapter() as adapter:
+        exercise_adapter(panel, adapter, fixture, row, project, other)
+
+
+def direct_chat_denied(panel, fixture, row):
+    fixture.scenario = 'project'
+    assert not marker.exists()
+    calls = [
+        ('ai_chat', '/api/ai/chat', chat_data(row)),
+        ('ai_cancel', '/api/ai/cancel', {**session_data(row), 'response': secrets.token_hex(16)}),
+        ('ai_response', f"/api/ai/response/{row['project_id']}/{row['session_id']}", None),
+    ]
+    for op, path, body in calls:
+        assert panel.request(path, body, status=404) == {'ok': False, 'error': 'Nieznana operacja API.'}
+        # Exercise the same authorized Unix peer used by the installed PHP panel.
+        wire = json.dumps({'op': op, 'data': body if body is not None else session_data(row)}) + '\n'
+        reply = sudo('-u', 'devstackweb', '/usr/bin/python3', '-I', '-S', '-c',
+                     'import socket,sys; s=socket.socket(socket.AF_UNIX); s.settimeout(5); '
+                     's.connect("/run/devstack/control.sock"); s.sendall(sys.stdin.buffer.read()); '
+                     'sys.stdout.buffer.write(s.makefile("rb").readline())',
+                     input=wire.encode(), capture_output=True, timeout=10).stdout
+        assert json.loads(reply) == {'ok': False, 'error': 'Nieobslugiwana operacja.'}, (op, reply)
+    assert not fixture.chat_requested.is_set() and not marker.exists()
+    assert support['session_command']('status', row['session_id'])['state'] == 'authorized'
+    print('PASS direct chat, response and cancel refused at HTTP and Unix RPC; no inference or tool run', flush=True)
+
+
+def exact_chat_upgrade(panel, project, password):
+    assert os.environ.get('GITHUB_ACTIONS') == 'true'
+    source = ROOT.parent
+    target = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=source, text=True).strip()
+    assert target != CHAT_ENABLED_BASE
+    subprocess.run(['git', 'merge-base', '--is-ancestor', CHAT_ENABLED_BASE, target], cwd=source, check=True)
+    checkout = support['DEV_SOURCE']
+    assert not checkout.exists() and not checkout.is_symlink()
+
+    def installed_revision(expected):
+        record = json.loads(sudo('cat', '/opt/devstack/core-release.json', capture_output=True).stdout)
+        assert (record['source'], record['revision']) == ('git', expected), record
+
+    def build(revision):
+        subprocess.run(['git', 'switch', '--detach', revision], cwd=checkout, check=True)
+        subprocess.run(['bash', 'scripts/build-frontend.sh'], cwd=checkout, check=True, timeout=180)
+        subprocess.run(['python3', 'scripts/core-release.py', 'verify-revision', revision], cwd=checkout, check=True)
+
+    def apply(revision):
+        result = subprocess.run(['sudo', 'bash', 'scripts/apply-update.sh', '--expected-sha', revision],
+                                cwd=checkout, capture_output=True, text=True, timeout=120)
+        print(result.stdout + result.stderr, end='', flush=True)
+        return result
+
+    installed_revision(target)
+    print(f'Checking exact direct-chat upgrade {CHAT_ENABLED_BASE} -> {target}', flush=True)
+    subprocess.run(['git', 'worktree', 'add', '--detach', str(checkout), CHAT_ENABLED_BASE], cwd=source, check=True)
+    try:
+        build(CHAT_ENABLED_BASE)
+        apply(CHAT_ENABLED_BASE).check_returncode()
+        installed_revision(CHAT_ENABLED_BASE)
+        build(target)
+
+        with serve_fixture(scenario='paced-text') as fixture, endpoint(fixture.server_address[1]):
+            panel.available('ready')
+            assert panel.snapshot()['admin'] and not marker.exists()
+            prior = panel.profile(project, 'developer')
+            stale_body = chat_data(prior)
+            response_path = f"/api/ai/response/{project}/{prior['session_id']}"
+            accepted = panel.request('/api/ai/chat', stale_body)
+            assert accepted['state'] == 'accepted' and fixture.stream_started.wait(5)
+            assert panel.request(response_path)['state'] == 'streaming'
+
+            blocked = apply(target)
+            assert blocked.returncode and 'could not be confirmed idle' in blocked.stderr, blocked
+            installed_revision(CHAT_ENABLED_BASE)
+            assert panel.request(response_path)['state'] == 'streaming'
+            cancel_body = {**session_data(prior), 'response': accepted['response_id']}
+            assert panel.request('/api/ai/cancel', cancel_body)['state'] == 'cancelled'
+            assert fixture.disconnected.wait(5)
+            assert support['session_command']('status', prior['session_id'])['state'] == 'authorized'
+            closed = panel.stop(prior)
+            assert closed['state'] == 'finished' and closed['reason'] == 'stopped'
+            support['session_cleanup'](prior['session_id'])
+            before_swap = support['session_command']('status', prior['session_id'])
+            assert (before_swap['session_id'], before_swap['state'], before_swap['reason']) == (
+                prior['session_id'], 'finished', 'stopped')
+
+            fixture.chat_requested.clear()
+            fixture.scenario = 'project'
+            apply(target).check_returncode()
+            installed_revision(target)
+            assert panel.snapshot()['admin'], 'The stale client should still have its authenticated session'
+            for path, body in [('/api/ai/chat', stale_body), ('/api/ai/cancel', cancel_body), (response_path, None)]:
+                assert panel.request(path, body, status=404) == {'ok': False, 'error': 'Nieznana operacja API.'}
+            after_swap = support['session_command']('status', prior['session_id'])
+            assert after_swap == before_swap, (before_swap, after_swap)
+
+            fresh = Panel()
+            fresh.login(password)
+            assert fresh.snapshot()['admin']
+            fresh.available('ready')
+            row = fresh.profile(project, 'developer')
+            assert row['state'] == 'authorized'
+            # Bind the same legacy payload to a live grant. Refusal must not
+            # depend on the old session having ended before the swap.
+            assert panel.request('/api/ai/chat', {**stale_body, 'session': row['session_id']}, status=404) == {
+                'ok': False, 'error': 'Nieznana operacja API.'}
+            assert not fixture.chat_requested.is_set() and not marker.exists()
+            stopped = fresh.stop(row)
+            assert (stopped['session_id'], stopped['state'], stopped['reason']) == (row['session_id'], 'finished', 'stopped')
+            support['session_cleanup'](row['session_id'])
+            row = fresh.profile(project, 'read-only')
+            assert fresh.profile(project, 'none', row['session_id'])['state'] == 'revoked'
+            assert support['session_command']('status', row['session_id'])['reason'] == 'revoked'
+            support['session_cleanup'](row['session_id'])
+    finally:
+        subprocess.run(['git', 'worktree', 'remove', '--force', str(checkout)], cwd=source, check=True)
+    print(f'PASS installed AI upgrade {CHAT_ENABLED_BASE} -> {target}: idle guard, terminal receipt, '
+          'stale requests refused before inference or tools, and fresh grant, stop and revoke', flush=True)
+
+
+def exercise_adapter(panel, adapter, fixture, row, project, other):
+    assert adapter.chat({**row, 'project_id': other}, rejected=True) == 'No matching local agent session'
     fixture.scenario = 'paced-text'
-    panel.chat(row)
-    until(lambda: panel.response(row)['text'] == 'Hello')
-    assert panel.response(row)['state'] == 'streaming'
+    adapter.chat(row)
+    until(lambda: adapter.response(row)['text'] == 'Hello')
+    assert adapter.response(row)['state'] == 'streaming'
     fixture.release_finish.set()
-    assert panel.finished(row, 'complete')['text'] == 'Hello from the fixture.'
+    assert adapter.finished(row, 'complete')['text'] == 'Hello from the fixture.'
     for scenario, expected in [('text', 'complete'), ('model-error', 'failed'), ('malformed', 'failed'),
                                ('aborted', 'failed'), ('timeout', 'failed'), ('tool', 'failed')]:
         fixture.scenario = scenario
-        panel.chat(row)
-        reply = panel.finished(row, expected)
+        adapter.chat(row)
+        reply = adapter.finished(row, expected)
         if scenario == 'text':
             assert reply['text'] == 'Hello from the fixture.' and not reply['tools']
         if scenario == 'timeout':
@@ -260,19 +421,19 @@ def runtime(panel, fixture, project, other):
     fixture.scenario = 'slow'
     fixture.disconnected.clear()
     fixture.stream_started.clear()
-    first = panel.chat(row)['response_id']
-    assert fixture.stream_started.wait(5) and panel.response(row)['state'] == 'streaming'
-    assert panel.cancel(row, first)['response_id'] == first
-    assert panel.finished(row, 'cancelled') and fixture.disconnected.wait(4)
+    first = adapter.chat(row)['response_id']
+    assert fixture.stream_started.wait(5) and adapter.response(row)['state'] == 'streaming'
+    assert adapter.cancel(row, first)['response_id'] == first
+    assert adapter.finished(row, 'cancelled') and fixture.disconnected.wait(4)
     assert support['session_command']('status', row['session_id'])['state'] == 'authorized'
     fixture.scenario = 'paced-text'
     fixture.release_finish.clear()
-    successor = panel.chat(row)['response_id']
+    successor = adapter.chat(row)['response_id']
     assert first != successor
-    panel.cancel(row, first, status=422)
-    assert panel.response(row)['state'] == 'streaming'
+    assert adapter.cancel(row, first, rejected=True) == 'Selected response is no longer active'
+    assert adapter.response(row)['state'] == 'streaming'
     fixture.release_finish.set()
-    assert panel.finished(row, 'complete')['response_id'] == successor
+    assert adapter.finished(row, 'complete')['response_id'] == successor
     print('PASS E2.4a delayed cancel refused while successor response completed on the same grant', flush=True)
     print('PASS E2.4a installed discovery, streamed text, model/protocol errors, timeout and transport cancellation', flush=True)
 
@@ -287,7 +448,6 @@ def runtime(panel, fixture, project, other):
         assert not marker.exists()
         fixture.scenario = 'paced-text'
         fixture.release_finish.clear()
-        helper = ROOT / 'ai-installed-recovery.py'
         sudo('env', 'DEVSTACK_E2E_ISOLATED=1', '/usr/bin/python3', '-I', '-S', helper,
              'cancel', row['session_id'], sibling['session_id'], timeout=30)
         assert sibling_running()
@@ -320,13 +480,13 @@ def runtime(panel, fixture, project, other):
             fixture.scenario = 'late-project'
             for event in (fixture.tool_deltas, fixture.release_finish, fixture.late_finish):
                 event.clear()
-            panel.chat(row)
+            adapter.chat(row)
             assert fixture.tool_deltas.wait(5)
             if action == 'stop':
                 assert panel.stop(row)['state'] == 'finished'
             else:
                 assert panel.profile(project, 'none', row['session_id'])['state'] == 'revoked'
-            panel.chat(row, status=422)
+            adapter.chat(row, rejected=True)
             row = panel.profile(project, 'developer')
             fixture.release_finish.set()
             assert fixture.late_finish.wait(5)
@@ -335,29 +495,29 @@ def runtime(panel, fixture, project, other):
 
         row = panel.profile(project, 'read-only', row['session_id'])
         fixture.scenario = 'project'
-        panel.chat(row)
-        panel.finished(row, 'failed')
+        adapter.chat(row)
+        adapter.finished(row, 'failed')
         assert not marker.exists()
         fixture.scenario = 'project-read'
         for _ in range(2):
-            panel.chat(row)
-            read = panel.finished(row, 'complete')
+            adapter.chat(row)
+            read = adapter.finished(row, 'complete')
             assert json.loads(read['tools'][0]['result'])['name']
             assert support['session_command']('status', row['session_id'])['state'] == 'authorized'
         print('PASS E2.4a repeated managed RO source reads and refused write batch', flush=True)
 
         row = panel.profile(project, 'developer', row['session_id'])
         fixture.scenario = 'project'
-        panel.chat(row)
-        work = panel.finished(row, 'complete')
+        adapter.chat(row)
+        work = adapter.finished(row, 'complete')
         assert [item['tool'] for item in work['tools']] == ['project_write', 'project_read', 'project_build',
                                                              'project_test', 'project_browser']
         assert marker.read_text() == work['tools'][1]['result'] and (project_path / 'public/build/manifest.json').is_file()
         print('PASS E2.4a installed Developer model tools edited and read Laravel source, built assets, ran PHP tests and opened managed Chromium', flush=True)
         support['session_cleanup'](row['session_id'])
         fixture.scenario = 'project-read'
-        panel.chat(row)
-        assert json.loads(panel.finished(row, 'complete')['tools'][0]['result'])['name']
+        adapter.chat(row)
+        assert json.loads(adapter.finished(row, 'complete')['tools'][0]['result'])['name']
         assert support['session_command']('status', row['session_id'])['state'] == 'authorized'
         print('PASS E2.2 second model tool response used the same Developer grant', flush=True)
 
@@ -374,9 +534,9 @@ def runtime(panel, fixture, project, other):
                               "setTimeout(()=>fs.writeFileSync('.programmer/ai-after-build','1'),15000)")
             fixture.scenario = 'project'
             for action in ('stop', 'revoke'):
-                panel.chat(row)
+                adapter.chat(row)
                 def in_build():
-                    work = panel.response(row)
+                    work = adapter.response(row)
                     assert work['state'] in ('streaming', 'executing'), (action, work['state'], work['error'])
                     return started.exists() and work['state'] == 'executing'
                 until(in_build, timeout=90)
@@ -385,7 +545,7 @@ def runtime(panel, fixture, project, other):
                 else:
                     assert panel.profile(project, 'none', row['session_id'])['state'] == 'revoked'
                 support['session_cleanup'](row['session_id'])
-                panel.finished(row, 'failed')
+                adapter.finished(row, 'failed')
                 assert sibling_running()
                 started.unlink()
                 if action == 'stop':
@@ -428,10 +588,10 @@ def main():
             for headers in ({'Origin': 'https://wrong.invalid'}, {'X-CSRF-Token': 'invalid'}):
                 panel.request('/api/ai/profile', payload, status=403, headers=headers)
             if gate == 'runtime':
+                exact_chat_upgrade(panel, project, password)
                 runtime(panel, fixture, project, other)
             else:
                 workspace_availability(panel, fixture, project, other, password)
-                fixture.scenario = 'paced-text'
                 subprocess.run(['node', str(ROOT / 'ai-installed-browser.cjs'), 'authenticated', project],
                                check=True, timeout=300, env={**os.environ, 'AI_FIXTURE_PASSWORD': password})
             fixture.stop()
