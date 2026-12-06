@@ -833,7 +833,7 @@ def run_probe(conn, api, binding, admission_revision=None):
             # connect. The connected lease is closed before taking the lock.
             listener.close()
             service = SERVICE_WORKLOADS.get(marker.get('mode'))
-            if marker['mode'] == CODEX_MODE and result['outcome'] in {'timed-out', 'probe-failed'}:
+            if marker.get('mode') == CODEX_MODE and result['outcome'] in {'timed-out', 'probe-failed'}:
                 try:
                     raw = os.pread(output_fd, 4096, 0)
                     detail = re.search(rb'^Paperclip codex fixture failure: ([a-z-]+ [A-Za-z_]+)$', raw, re.M)
