@@ -57,7 +57,6 @@ BROWSER_CASES = BROWSER_HELD | {'workload-browser-no-consent', 'workload-browser
                                'workload-browser-cancel-after-navigation'}
 WORKLOAD_MAIL = os.environ.get('PC01_WORKLOAD_MAIL') == '1'
 WORKLOAD_CODEX = os.environ.get('PC01_WORKLOAD_CODEX') == '1'
-WORKLOAD_CODEX_TRANSPORT = os.environ.get('PC01_WORKLOAD_CODEX_TRANSPORT') == '1'
 MAIL_CASES = {'workload-mail-no-consent', 'workload-mail-no-service', 'workload-mail-read-only',
               'workload-mail-capture', 'workload-mail-withdraw', 'workload-mail-withdrawn'}
 MAIL_BROWSER_CASE = 'workload-mail-retains-browser'
@@ -2038,7 +2037,7 @@ print(json.dumps({'processes': found, 'app_storage': app_mounts}))
     return (group, json.loads(result.stdout)) if result.returncode == 0 else None
 
 
-def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin, work, fixtures, transport=None):
+def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
     project = paperclip.project(company, A)
     agent = paperclip.agent(company)
     cases = Cases(paperclip, company, agent, {A: project}, local, {}, None, panel, None)
@@ -2088,9 +2087,6 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin, work, 
         # grant initializes the journal while the cap still fences dispatch.
         sid = cases.grant('developer')['session_id']
         cases.set_project_cap(cap['revision'], 'developer', controller=True)
-        unit = SUPPORT['executor_unit'](sid)
-        if transport is not None:
-            fixtures.enter_context(transport['arm'](unit, work))
         run = (paperclip.start_unassigned_task(agent, issue, allow_initial_liveness=True)
                if action == 'revoked' else cases.wake(issue))
 
@@ -2107,10 +2103,6 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin, work, 
                                   paperclip.receipts(issue, run, agent), sid)
             raise
         max_sampled_state_bytes = observation['app_storage']['sampled_used_bytes']
-        if transport is not None:
-            processes = observation['processes']
-            transport_evidence, confirm_transport = fixtures.enter_context(transport['observe'](
-                unit, processes['app']['pid'], processes['executor']['pid']))
         if action == 'stopped':
             receipt = cases.settlement(sid, run, 'authorized', 'stopped')
         elif action == 'revoked':
@@ -2148,8 +2140,6 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin, work, 
             # original failed result and fail the suite after those cases.
             cases.settlement(sid, run, 'authorized', 'probe-failed')
             verify_drain(sid, group)
-            if transport is not None:
-                confirm_transport()
             SUPPORT['session_command']('grant', 'none', local[A], AGENT)
             paperclip.close_test_issue(issue, (run,))
             positive_failed = True
@@ -2200,9 +2190,6 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin, work, 
             assert expected_task not in row['body']
             large_fixture = {'no_writes_after_confirmed_drain': True}
         verify_drain(sid, group)
-        if transport is not None:
-            confirm_transport()
-            large_fixture['transport'] = transport_evidence
         for process in observation['processes'].values():
             admin('test', '!', '-e', f"/proc/{process['pid']}")
         if action != 'revoked':
@@ -2249,15 +2236,17 @@ def main(work, node):
         paperclip.login()
         company = paperclip.company()
         if WORKLOAD_CODEX:
+            if os.environ.get('PC01_WORKLOAD_CODEX_TRANSPORT') == '1':
+                transport = runpy.run_path(str(HERE / 'codex-transport.py'))
+                evidence = transport['exercise']()
+                proof = json.dumps({'case': 'fixed-tls-transport-component', **evidence}, sort_keys=True)
+                print(proof, flush=True)
+                (Path(os.environ['PC01_EVIDENCE_DIR']) / 'transport.json').write_text(proof + '\n')
             managed_proxy = True
-            with ReleaseGate() as gate, ExitStack() as fixtures:
+            with ReleaseGate() as gate:
                 tls_port = claim_port()
                 cert_pin = proxy(api_port, tls_port, gate, [])
-                transport = None
-                if WORKLOAD_CODEX_TRANSPORT:
-                    transport = runpy.run_path(str(HERE / 'codex-transport.py'))
-                    fixtures.enter_context(transport['origin']())
-                run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin, work, fixtures, transport)
+                run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin)
             return
         projects = {slug: paperclip.project(company, slug) for slug in [A, B, 'unmapped']}
         agent = paperclip.agent(company)

@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import pwd
-import re
 import select
 import socket
 import ssl
@@ -30,20 +29,14 @@ RELAY_IDENTITY = 'nobody'
 ADDRESS = ('127.0.0.1', 43143)
 HOST = 'pc01-transport.invalid'
 CANARY = 'pc01 synthetic transport canary'
-SESSION_UNIT = re.compile(r'devstack-executor-session-([a-f0-9]{32})\.service')
+TRANSPORT_UNIT = 'devstack-pc01-transport-probe.service'
+REFERENCE_UNIT = 'devstack-pc01-transport-reference.service'
 
 
-def start(unit):
-    """Systemd ExecStartPost. Only the disposable runner installs this hook."""
-    match = SESSION_UNIT.fullmatch(unit)
-    assert os.geteuid() == 0 and match
+def start():
+    """Launch the fixed relay in a standalone disposable systemd unit."""
+    assert os.geteuid() == 0
     assert not os.path.samestat(os.stat('/proc/self/ns/net'), os.stat('/proc/1/ns/net'))
-    record = Path('/var/lib/devstack/executor-sessions') / ('session-' + match[1])
-    marker_path = record / 'paperclip-pc01.json'
-    marker_status = marker_path.lstat()
-    assert marker_status.st_uid == 0 and stat.S_ISREG(marker_status.st_mode)
-    assert stat.S_IMODE(marker_status.st_mode) == 0o600
-    marker = json.loads(marker_path.read_text())
     relay = pwd.getpwnam(RELAY_IDENTITY)
     origin = ORIGIN.lstat()
     assert stat.S_ISSOCK(origin.st_mode) and origin.st_gid == relay.pw_gid
@@ -51,13 +44,12 @@ def start(unit):
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(ADDRESS)
         listener.listen(4)
-        assert marker['mode'] == 'codex-fixture'
-        assert time.clock_gettime_ns(time.CLOCK_BOOTTIME) < marker['deadline']
-        subprocess.Popen(
+        forwarder = subprocess.Popen(
             ['/usr/bin/python3', '-I', '-S', __file__, 'relay', str(listener.fileno())],
             pass_fds=(listener.fileno(),), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, user=relay.pw_uid, group=relay.pw_gid, extra_groups=[],
             cwd='/', env={'PATH': '/usr/bin:/bin'})
+    assert forwarder.wait() == 0
 
 
 def exec_relay(descriptor):
@@ -104,20 +96,24 @@ def line(process, timeout):
     return result.rstrip(b'\n')
 
 
-def witness(unit, app_pid, executor_pid):
-    assert SESSION_UNIT.fullmatch(unit)
-    group = Path('/sys/fs/cgroup/system.slice') / unit
-    members = (group / 'cgroup.procs').read_text().split()
-    assert {app_pid, executor_pid} <= set(members)
+def witness(app_pid, reference_pid):
+    group = Path('/sys/fs/cgroup/system.slice') / TRANSPORT_UNIT
     relay = pwd.getpwnam(RELAY_IDENTITY)
     proxy = Path(PROXYD).resolve()
-    forwarders = [pid for pid in members if Path('/proc', pid, 'exe').resolve() == proxy]
+    deadline = time.monotonic() + 4
+    forwarders = []
+    while not forwarders and time.monotonic() < deadline:
+        members = (group / 'cgroup.procs').read_text().split()
+        assert app_pid in members and reference_pid not in members
+        forwarders = [pid for pid in members if Path('/proc', pid, 'exe').resolve() == proxy]
+        if not forwarders:
+            time.sleep(0.02)
     relay_pid, = forwarders
     assert Path('/proc', relay_pid).stat().st_uid == relay.pw_uid != 0
     app_net = Path('/proc', app_pid, 'ns/net')
-    executor_net = Path('/proc', executor_pid, 'ns/net')
+    reference_net = Path('/proc', reference_pid, 'ns/net')
     assert os.path.samestat(app_net.stat(), Path('/proc', relay_pid, 'ns/net').stat())
-    assert len({app_net.stat().st_ino, executor_net.stat().st_ino, Path('/proc/self/ns/net').stat().st_ino}) == 3
+    assert len({app_net.stat().st_ino, reference_net.stat().st_ino, Path('/proc/self/ns/net').stat().st_ino}) == 3
 
     def in_namespace(namespace, *argv):
         return subprocess.check_output(['/usr/bin/nsenter', '--net=' + namespace, '--', *argv], text=True, timeout=4)
@@ -132,15 +128,15 @@ def witness(unit, app_pid, executor_pid):
             routes = in_namespace(namespace, '/usr/sbin/ip', family, 'route', 'show', 'default')
             assert not routes.strip()
 
-    # Hold the App Server namespace across settlement so disappearance of
+    # Hold the test application namespace across systemd stop so disappearance of
     # the listener can be checked even after its owning process has exited.
     with app_net.open('rb') as pinned:
         namespace = f'/proc/{os.getpid()}/fd/{pinned.fileno()}'
         private_loopback(namespace)
-        private_loopback(str(executor_net))
+        private_loopback(str(reference_net))
         listener, = listeners(namespace)
         assert listener.split()[3] == f'{ADDRESS[0]}:{ADDRESS[1]}'
-        assert not listeners(str(executor_net))
+        assert not listeners(str(reference_net))
         assert not listeners('/proc/self/ns/net')
         app = pwd.getpwnam(APP_IDENTITY)
         with subprocess.Popen([
@@ -151,8 +147,8 @@ def witness(unit, app_pid, executor_pid):
             try:
                 assert line(probe, 6) == b'synthetic TLS ready'
                 print(json.dumps({'https_verified': True, 'wss_verified': True, 'relay_pid': int(relay_pid),
-                                  'listener_only_in_app_namespace': True,
-                                  'app_and_executor_loopback_only': True}), flush=True)
+                                  'listener_only_in_probe_namespace': True,
+                                  'probe_and_reference_loopback_only': True}), flush=True)
                 assert sys.stdin.readline() == 'confirmed\n'
                 assert line(probe, 5) == b'synthetic TLS closed'
                 assert probe.wait(timeout=5) == 0
@@ -218,28 +214,9 @@ def origin():
 
 
 @contextmanager
-def arm(unit, work):
-    assert SESSION_UNIT.fullmatch(unit)
-    directory = Path('/run/systemd/system') / (unit + '.d')
-    assert not directory.exists()
-    config = directory / '90-pc01-transport-ci.conf'
-    source = work / 'pc01-transport-ci.conf'
-    source.write_text('[Service]\nExecStartPost=/usr/bin/python3 -I -S ' + str(HELPER) + ' start %n\n')
-    admin('install', '-d', '-m', '0755', directory)
-    try:
-        admin('install', '-m', '0644', source, config)
-        admin('systemctl', 'daemon-reload')
-        yield
-    finally:
-        admin('rm', '-f', config)
-        admin('rmdir', directory)
-        admin('systemctl', 'daemon-reload')
-
-
-@contextmanager
-def observe(unit, app_pid, executor_pid):
+def observe(app_pid, reference_pid):
     with subprocess.Popen(['sudo', '/usr/bin/python3', '-I', str(HELPER), 'witness',
-                           unit, str(app_pid), str(executor_pid)],
+                           str(app_pid), str(reference_pid)],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as worker:
         try:
             before = json.loads(line(worker, 8))
@@ -256,14 +233,39 @@ def observe(unit, app_pid, executor_pid):
                 worker.wait(timeout=10)
 
 
+def exercise():
+    """Component evidence only. Never alter the managed executor's unit."""
+    def run(unit, *arguments):
+        admin('systemd-run', '--quiet', '--collect', '--service-type=exec', f'--unit={unit}',
+              '--property=PrivateNetwork=yes', '--property=NoNewPrivileges=yes',
+              '--property=KillMode=control-group', '--property=RuntimeMaxSec=45s', *arguments)
+        pid = subprocess.check_output(
+            ['systemctl', 'show', '--property=MainPID', '--value', unit], text=True, timeout=4).strip()
+        assert pid.isdecimal() and int(pid) > 0
+        return pid
+
+    with origin():
+        try:
+            reference = run(REFERENCE_UNIT, '/usr/bin/sleep', '45')
+            app = run(TRANSPORT_UNIT, '/usr/bin/python3', '-I', '-S', HELPER, 'start')
+            with observe(app, reference) as (evidence, confirm):
+                admin('systemctl', 'stop', TRANSPORT_UNIT)
+                confirm()
+            return evidence
+        finally:
+            for unit in (TRANSPORT_UNIT, REFERENCE_UNIT):
+                if subprocess.run(['systemctl', 'is-active', '--quiet', unit], timeout=4).returncode == 0:
+                    admin('systemctl', 'stop', unit)
+
+
 if __name__ == '__main__':
     match sys.argv[1:]:
-        case ['start', unit]:
-            start(unit)
+        case ['start']:
+            start()
         case ['relay', fd]:
             exec_relay(fd)
-        case ['witness', unit, app_pid, executor_pid]:
-            witness(unit, app_pid, executor_pid)
+        case ['witness', app_pid, reference_pid]:
+            witness(app_pid, reference_pid)
         case ['client']:
             client()
         case _:
