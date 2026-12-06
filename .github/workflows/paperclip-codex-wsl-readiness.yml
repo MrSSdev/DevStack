@@ -1,0 +1,62 @@
+name: Paperclip Codex WSL preflight and synthetic CONNECT
+
+on:
+  pull_request:
+    branches: [main-dot]
+    paths:
+      - '.github/workflows/paperclip-codex-wsl-readiness.yml'
+      - 'scripts/paperclip-codex-wsl-preflight.py'
+      - 'tests/test_paperclip_codex_wsl_preflight.py'
+      - 'tests/fixtures/paperclip-pc01/codex-connect-readiness.py'
+      - 'docs/examples/paperclip-codex-wsl/**'
+
+permissions:
+  contents: read
+
+jobs:
+  connect:
+    if: >-
+      github.repository == 'MrSSdev/DevStack' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'codex/97-pc01-codex-wsl-readiness'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    env:
+      EVENT_REF: refs/heads/${{ github.base_ref }}
+      EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+      EVENT_TOPIC: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify exact topic checkout
+        run: |
+          bash tests/verify-ci-revision.sh candidate
+          git switch --detach "$EVENT_TOPIC"
+          bash tests/verify-ci-revision.sh topic
+      - name: Verify offline preflight and examples
+        run: python3 -m unittest discover -s tests -p test_paperclip_codex_wsl_preflight.py
+      - name: Verify stock Codex HTTPS and WSS with synthetic CONNECT only
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted ]]
+          work=$(mktemp -d "$RUNNER_TEMP/pc01-connect.XXXXXX")
+          sudo systemctl mask --runtime squid.service
+          trap 'sudo systemctl unmask --runtime squid.service; rm -rf -- "$work"' EXIT
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends squid python3-websockets iproute2
+          ! systemctl is-active --quiet squid.service
+          dpkg-query -W squid python3-websockets
+          pin=29eb79e9866b3262a777fdf8195c1b9e63684c91
+          integrity='6cCZJaZL17tiTAvhd1Pirt8vsV1dP8CfG94+IHygUO4m24oYLQrIInJJLyKzcMv/uUonbu1dF2JmcXhA/s5bsg=='
+          [[ $(git ls-remote https://github.com/openai/codex.git 'refs/tags/rust-v0.170.0^{}' | cut -f1) == "$pin" ]]
+          curl --fail --silent --show-error --location --proto '=https' --retry 2 \
+            --output "$work/codex.tgz" 'https://registry.npmjs.org/@openai/codex/-/codex-0.170.0-linux-x64.tgz'
+          [[ $(openssl dgst -sha512 -binary "$work/codex.tgz" | openssl base64 -A) == "$integrity" ]]
+          tar -xOzf "$work/codex.tgz" package/vendor/x86_64-unknown-linux-musl/bin/codex > "$work/codex"
+          printf '%s  %s\n' 880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971 "$work/codex" | sha256sum --check
+          chmod 0755 "$work/codex"
+          sudo /usr/bin/unshare --net -- /usr/bin/python3 -I tests/fixtures/paperclip-pc01/codex-connect-readiness.py \
+            "$work/codex" "$(id -u)" "$(id -g)"
+          ! systemctl is-active --quiet squid.service

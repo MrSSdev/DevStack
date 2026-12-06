@@ -1,0 +1,14 @@
+# Owner fills the private root-managed copy. Blank values fail preflight.
+proxy = ""
+expected_user_id = ""
+private_store_bytes = 0
+
+# An owner can use expected_email instead when the user ID is unavailable.
+# Set both only if both values are known and must match.
+# expected_email = ""
+
+# Add this table only for a selected workspace in the initial pilot scope.
+# [workspace]
+# id = ""
+# backend_origin = "https://chatgpt.com"
+# routing_override = "NO_CONSTRAINT"

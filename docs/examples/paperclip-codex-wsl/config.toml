@@ -1,0 +1,18 @@
+model_provider = "openai"
+forced_login_method = "chatgpt"
+cli_auth_credentials_store = "file"
+sqlite_home = "/state/tmp"
+log_dir = "/state/tmp"
+web_search = "disabled"
+
+[analytics]
+enabled = false
+
+[history]
+persistence = "none"
+
+[features]
+hooks = false
+apps = false
+plugins = false
+shell_snapshot = false
