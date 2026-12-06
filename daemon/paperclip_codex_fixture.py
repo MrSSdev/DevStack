@@ -72,7 +72,7 @@ def relay_bytes(source, destination):
 def relay():
     # App Server invokes the fixed, unprivileged stdio helper with precisely
     # the anonymous pipes allocated by the session owner. No reconnect path.
-    if os.getuid() != pwd.getpwnam(APP_ACCOUNT).pw_uid or len(sys.argv) != 3:
+    if len(sys.argv) != 3:
         raise ValueError('Unexpected Codex stdio relay caller')
     reader, writer = map(int, sys.argv[1:])
     if min(reader, writer) < 3 or reader == writer:
@@ -84,6 +84,17 @@ def relay():
 class FixtureModel(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_args):
         pass
+
+    def do_GET(self):
+        if self.path.split('?', 1)[0] != '/v1/models':
+            self.send_error(404)
+            return
+        body = b'{"models":[]}'
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_POST(self):
         try:
@@ -133,6 +144,26 @@ class FixtureModel(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
 
 
+def model_main():
+    with http.server.ThreadingHTTPServer(('127.0.0.1', 0), FixtureModel) as model:
+        model.step = 0
+        model.failed = False
+        model.step_lock = threading.Lock()
+        model.shutdown_delay = threading.Event()
+        listener = threading.Thread(target=model.serve_forever, kwargs={'poll_interval': 0.1}, daemon=True)
+        listener.start()
+        print(model.server_port, flush=True)
+        try:
+            if os.read(0, 1):
+                raise ValueError('Unexpected fixture model control input')
+        finally:
+            model.shutdown_delay.set()
+            model.shutdown()
+            listener.join(timeout=1)
+        if model.failed or model.step != len(STEPS) + 1:
+            raise ValueError('Application test result is unconfirmed')
+
+
 class AppWire:
     """Private stock App Server pipes, bounded by the existing exact-run lease."""
 
@@ -174,7 +205,8 @@ class AppWire:
                                       'capabilities': {'experimentalApi': True}})
         self.send({'method': 'initialized'})
         thread = self.request(2, 'thread/start', {
-            'model': 'gpt-5.4', 'approvalPolicy': 'never', 'sandbox': 'read-only', 'environments': ENVIRONMENT,
+            'model': 'gpt-5.4', 'approvalPolicy': 'never', 'sandbox': 'read-only',
+            'environments': ENVIRONMENT, 'ephemeral': True,
         })['thread']['id']
         turn = self.request(3, 'turn/start', {
             'threadId': thread, 'environments': ENVIRONMENT, 'approvalPolicy': 'never',
@@ -230,41 +262,46 @@ def run(work, mapping, account, command, checkout_fds, deadline):
     home = work / 'codex-home'
     home.mkdir(mode=0o700)
     env = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
-    worker = app = None
-    with http.server.ThreadingHTTPServer(('127.0.0.1', 0), FixtureModel) as model:
-        model.step = 0
-        model.failed = False
-        model.step_lock = threading.Lock()
-        model.shutdown_delay = threading.Event()
-        listener = threading.Thread(target=model.serve_forever, kwargs={'poll_interval': 0.1}, daemon=True)
-        listener.start()
-        try:
-            worker = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      stderr=subprocess.DEVNULL, pass_fds=checkout_fds, cwd='/', env=env,
-                                      **identity(mapping.runtime_uid, mapping.runtime_gid))
-            descriptors = app_config(home, worker, model.server_port)
-            # The generated config is root-owned. Only App Server's isolated
-            # home, never the checkout worker, can see the selected environment.
-            for entry in home.iterdir():
-                entry.chmod(0o444)
-            os.chown(home, account.pw_uid, account.pw_gid)
-            app = subprocess.Popen([str(CODEX), 'app-server', '--listen', 'stdio://'],
-                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                   pass_fds=descriptors, cwd=home, env={**env, 'HOME': str(home), 'CODEX_HOME': str(home)},
-                                   **identity(account.pw_uid, account.pw_gid))
-            worker.stdin.close()
-            worker.stdout.close()
-            AppWire(app, deadline).task()
-            app.stdin.close()
-            if app.wait(timeout=min(5, remaining(deadline))) or worker.wait(timeout=min(5, remaining(deadline))):
-                raise ValueError('Codex fixture children did not exit cleanly')
-            if model.failed or model.step != len(STEPS) + 1:
-                raise ValueError('Application test result is unconfirmed')
-        finally:
-            model.shutdown_delay.set()
-            stop_children(app, worker)
-            model.shutdown()
-            listener.join(timeout=1)
+    app_identity = identity(account.pw_uid, account.pw_gid)
+    model = worker = app = None
+    try:
+        # Even fixture responses are served without root privileges. The
+        # supervisor gets a port announcement on a private pipe, never JSON
+        # from the fixture's HTTP endpoint.
+        model = subprocess.Popen(['/usr/bin/python3', '-I', '-S', __file__, '--fixture-model'],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 cwd='/', env=env, **app_identity)
+        ports, _, _ = select.select([model.stdout, 0], [], [], remaining(deadline))
+        if not ports or 0 in ports:
+            raise ValueError('The fixture model did not start before lease end')
+        announcement = os.read(model.stdout.fileno(), 8)
+        if not announcement.endswith(b'\n') or not announcement[:-1].isdigit():
+            raise ValueError('Invalid fixture model port')
+        port = int(announcement)
+        if not 1024 <= port <= 65535:
+            raise ValueError('Invalid fixture model port')
+        worker = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, pass_fds=checkout_fds, cwd='/', env=env,
+                                  **identity(mapping.runtime_uid, mapping.runtime_gid))
+        descriptors = app_config(home, worker, port)
+        # The generated config is root-owned. Only App Server's isolated
+        # home, never the checkout worker, can see the selected environment.
+        for entry in home.iterdir():
+            entry.chmod(0o444)
+        os.chown(home, account.pw_uid, account.pw_gid)
+        app = subprocess.Popen([str(CODEX), 'app-server', '--listen', 'stdio://'],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               pass_fds=descriptors, cwd=home, env={**env, 'HOME': str(home), 'CODEX_HOME': str(home)},
+                               **app_identity)
+        worker.stdin.close()
+        worker.stdout.close()
+        AppWire(app, deadline).task()
+        app.stdin.close()
+        model.stdin.close()
+        if any(child.wait(timeout=min(5, remaining(deadline))) for child in (app, worker, model)):
+            raise ValueError('Codex fixture children did not exit cleanly')
+    finally:
+        stop_children(app, worker, model)
     complete = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
     if complete >= deadline:
         raise ValueError('Codex fixture completed after its lease')
@@ -274,4 +311,9 @@ def run(work, mapping, account, command, checkout_fds, deadline):
 
 
 if __name__ == '__main__':
-    relay()
+    if os.getuid() != pwd.getpwnam(APP_ACCOUNT).pw_uid:
+        raise ValueError('Unexpected Codex fixture caller')
+    if sys.argv[1:] == ['--fixture-model']:
+        model_main()
+    else:
+        relay()

@@ -1947,6 +1947,8 @@ import json, os, pwd, sys
 from pathlib import Path
 paths = Path('/sys/fs/cgroup' + sys.argv[1])
 found = {}
+networks = {}
+app_uid = pwd.getpwnam('devstack-pc01-codex').pw_uid
 for entry in paths.rglob('cgroup.procs'):
     try:
         pids = entry.read_text().split()
@@ -1956,11 +1958,11 @@ for entry in paths.rglob('cgroup.procs'):
         proc = Path('/proc') / pid
         try:
             args = (proc / 'cmdline').read_bytes().rstrip(b'\\0').split(b'\\0')
-            identity = (proc / 'status').read_text().splitlines()
-            uid = int(next(line for line in identity if line.startswith('Uid:')).split()[1])
-            if (uid == pwd.getpwnam('devstack-pc01-codex').pw_uid and
+            identity = dict(line.split(':', 1) for line in (proc / 'status').read_text().splitlines() if ':' in line)
+            uid = int(identity['Uid'].split()[0])
+            if (uid == app_uid and
                 args == [b'/opt/devstack-pc01-codex/codex', b'app-server', b'--listen', b'stdio://']):
-                found['app'] = [int(pid), uid]
+                role = 'app'
             elif args == [b'/opt/pc01-codex', b'exec-server', b'--listen', b'stdio']:
                 root = proc / 'root'
                 if (root / 'workspace/pc01-marker.txt').read_bytes() != b'devstack-pc01:project-a\\n':
@@ -1969,12 +1971,19 @@ for entry in paths.rglob('cgroup.procs'):
                 mask = os.ST_NOSUID | os.ST_NODEV | os.ST_NOEXEC
                 assert flags & mask == mask and not flags & os.ST_RDONLY
                 assert not os.path.lexists(root / ('run/' + sys.argv[2] + '/codex-home'))
-                found['executor'] = [int(pid), uid]
+                role = 'executor'
+            else:
+                continue
+            assert identity['NoNewPrivs'].strip() == '1'
+            assert all(int(identity[key], 16) == 0 for key in ('CapEff', 'CapPrm', 'CapAmb'))
+            found[role] = [int(pid), uid]
+            networks[role] = (proc / 'ns/net').stat().st_ino
         except FileNotFoundError:
             continue
 if len(found) != 2:
     raise SystemExit(1)
 assert found['app'][1] != found['executor'][1] and all(row[1] for row in found.values())
+assert len({*networks.values(), Path('/proc/1/ns/net').stat().st_ino}) == 3
 print(json.dumps(found))
 '''
     result = admin('/usr/bin/python3', '-I', '-S', '-c', script, group, unit.removesuffix('.service'), check=False)
