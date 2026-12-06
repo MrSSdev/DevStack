@@ -295,6 +295,9 @@ class InstalledPanel:
                      'receipt': result, 'csrf_verified': True, 'origin_verified': True})
         return result
 
+    def no_active_paperclip_sessions(self):
+        expect(self.sessions.get_by_text('Brak sesji agentów.', exact=True)).to_be_visible()
+
     def mapping_unknown(self):
         saved = self.access.get_by_role('status').filter(has_text='Zapisany limit')
         expect(saved).to_contain_text(PROFILE_LABELS['none'])
@@ -311,9 +314,10 @@ class InstalledPanel:
                 if event['case'] == 'keyboard-cap'] == [
                     ('read-only', 320), ('developer', 360), ('read-only', 320), ('none', 360), ('none', 360)]
         assert self.events[-1] == {'case': 'replacement-policy', 'verification': 'unknown'}
-        assert [(event['target']['action'], event['width']) for event in self.events
-                if event['case'] == 'keyboard-paperclip-maintenance'] == [('disable', 320), ('enable', 360)] * 2
         mail = os.environ.get('PC01_WORKLOAD_MAIL') == '1'
+        maintenance_cycles = 3 if mail and os.environ.get('PC01_WORKLOAD_BROWSER') == '1' else 2
+        assert [(event['target']['action'], event['width']) for event in self.events
+                if event['case'] == 'keyboard-paperclip-maintenance'] == [('disable', 320), ('enable', 360)] * maintenance_cycles
         browser_changes = [(['browser'], 320), ([], 360)]
         if mail:
             browser_changes.extend([

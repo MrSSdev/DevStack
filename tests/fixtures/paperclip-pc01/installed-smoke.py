@@ -59,6 +59,9 @@ MAIL_CASES = {'workload-mail-no-consent', 'workload-mail-no-service', 'workload-
               'workload-mail-capture', 'workload-mail-withdraw', 'workload-mail-withdrawn'}
 MAIL_BROWSER_CASE = 'workload-mail-retains-browser'
 BROWSER_MAIL_CASE = 'workload-browser-withdraw-retains-mail'
+MAINTENANCE_MULTI_CASE = 'maintenance-concurrent-jobs'
+MAINTENANCE_MAIL_CASE = 'maintenance-concurrent-private-mail'
+MAINTENANCE_MULTI = WORKLOAD_BROWSER and WORKLOAD_MAIL
 SIBLING_MAIL_AGENT = 'pc01-sibling-mail-fixture'
 BOARD_LABEL = re.compile(r'[a-z][a-z0-9_.-]{0,95}')
 BOARD_TIME = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z')
@@ -1745,6 +1748,109 @@ with registry_lock():
             worker.wait(timeout=12)
             worker.stdout.close()
 
+    def paused_task(self, revision):
+        name = 'maintenance-task-submitted-while-paused'
+        issue = self.issue(name)
+        checkpoint, cursor = controller_checkpoint(), worker_journal_cursor()
+        run = self.wake(issue)
+        state = self.panel.state()
+        assert state['admission'] == {'mode': 'off', 'revision': revision, 'action': 'enable'}
+        assert state['active'] == {'state': 'confirmed', 'runs': []}
+        self.browser.no_active_paperclip_sessions()
+        settled = self.paperclip.settled(issue, run)
+        assert settled['status'] == 'failed', board_run(settled)
+        assert not self.paperclip.receipts(issue, run, self.agent)
+        admin('test', '!', '-e', LEDGER / run)
+        assert controller_checkpoint() == checkpoint and not worker_starts_since(cursor)
+        final = self.panel.state()
+        assert final['admission'] == state['admission'] and final['active'] == state['active']
+        self.browser.no_active_paperclip_sessions()
+        self.record(name, issue=issue, run=run, stock_run_status=settled['status'],
+                    devstack_run_state='absent', run_claimed=False, worker_unit_starts=0,
+                    admission_still_paused=True)
+
+    def concurrent_maintenance(self):
+        def saved_caps(state):
+            return {row['project_id']: row['cap'] for row in state['projects']}
+
+        def change(project, profile, revision, **fields):
+            receipt = self.panel.request('/api/paperclip/admin/access', 200, {
+                'project_id': project, 'profile': profile, 'previous_revision': revision, **fields,
+            })['result']
+            assert receipt['state'] == 'confirmed'
+            return receipt['cap']
+
+        project_a, project_b = self.local[A], self.local[B]
+        prior = saved_caps(self.panel.state())
+        assert prior[project_a]['services'] == ['browser'] and prior[project_b]['profile'] == 'none'
+        both = ['browser', 'private_mail']
+        change(project_a, 'developer', prior[project_a]['revision'], services=both)
+        sibling = change(project_b, 'developer', prior[project_b]['revision'])
+        change(project_b, 'developer', sibling['revision'], services=['private_mail'])
+        before = self.panel.state()
+        scopes = saved_caps(before)
+        assert scopes[project_a]['services'] == both and scopes[project_b]['services'] == ['private_mail']
+        grant_b = SUPPORT['session_command']('grant', 'developer', project_b, secrets.token_hex(16),
+                                            AGENT, '--services', 'private_mail')
+        assert grant_b['state'] == 'authorized'
+        sid_b = grant_b['session_id']
+        sid_a = self.session
+        try:
+            issue_a, run_a, group_a = self.arm(MAINTENANCE_MULTI_CASE)
+            issue_b = self.late[MAINTENANCE_MAIL_CASE]
+            group_b = '/system.slice/' + SUPPORT['executor_unit'](sid_b)
+            run_b = None
+
+            def start_mail():
+                nonlocal run_b
+                run_b = self.wake(issue_b)
+                output = Path(CONTROLLER_STATE) / ('session-' + sid_b) / 'output'
+                try:
+                    until(lambda: '{"schema":"devstack-paperclip-mail-v1","message":true}' in
+                          admin('cat', output, check=False).stdout.splitlines(), 'live sibling Paperclip Mailpit', 12)
+                except AssertionError:
+                    board = self.paperclip.request('heartbeat-runs/' + run_b)
+                    print(json.dumps({'case': MAINTENANCE_MAIL_CASE, 'board': board_run(board),
+                                      'marker_seen': self.invocation(sid_b) is not None}), flush=True)
+                    raise
+                assert self.invocation(sid_a)['run_id'] == run_a
+                assert (self.invocation(sid_b)['run_id'], self.invocation(sid_b)['mode']) == (run_b, 'private-mail')
+                # Both exact worker cgroups are populated in the same interval.
+                for group in (group_a, group_b):
+                    assert 'populated 1' in (Path('/sys/fs/cgroup' + group) / 'cgroup.events').read_text().splitlines()
+
+            off = self.browser.change_admission({'action': 'disable',
+                                                  'previous_revision': before['admission']['revision']}, 320,
+                                                 before_confirm=start_mail)
+            stored = json.loads(admin('cat', '/var/lib/devstack/paperclip-admission.json').stdout)
+            assert (stored['mode'], stored['revision']) == ('off', off['revision'])
+            assert {(row['project_id'], row['session_id'], row['run_id']) for row in stored['targets']} == {
+                (project_a, sid_a, run_a), (project_b, sid_b, run_b),
+            }
+            assert len(stored['targets']) == 2
+            for sid, run, group in ((sid_a, run_a, group_a), (sid_b, run_b, group_b)):
+                verify_drain(sid, group)
+                self.settlement(sid, run, 'authorized', 'stopped')
+            assert not (self.root / CONTROL_FILES[2]).exists()
+            comment_a = self.result(MAINTENANCE_MULTI_CASE, issue_a, run_a, 'stopped', session=sid_a)
+            comment_b = self.result(MAINTENANCE_MAIL_CASE, issue_b, run_b, 'stopped', session=sid_b)
+            self.paperclip.close_test_issue(issue_b, (run_b,))
+            assert saved_caps(self.panel.state()) == scopes
+            self.paused_task(off['revision'])
+            self.browser.change_admission({'action': 'enable', 'previous_revision': off['revision']}, 360)
+            opened = self.panel.state()
+            assert opened['admission']['mode'] == 'open' and saved_caps(opened) == scopes
+            self.record(MAINTENANCE_MULTI_CASE, issue=issue_a, run=run_a, session=sid_a, comment=comment_a,
+                        sibling_issue=issue_b, sibling_run=run_b, sibling_session=sid_b, sibling_comment=comment_b,
+                        concurrent_workers=True, exact_target_count=2, drain='confirmed',
+                        saved_services=both, service_revisions_preserved=True)
+            self.allowed('maintenance-concurrent-fresh-run-after-enable', 'create, edit and delete verified')
+        finally:
+            SUPPORT['session_command']('grant', 'none', project_b, AGENT)
+            verify_drain(sid_b)
+        change(project_a, 'developer', scopes[project_a]['revision'], services=prior[project_a]['services'])
+        change(project_b, 'none', scopes[project_b]['revision'])
+
     def run(self):
         initial_b = (PROJECTS / B / 'pc01-marker.txt').read_bytes()
         self.denied('no-grant')
@@ -1782,6 +1888,9 @@ with registry_lock():
             for width in (320, 360):
                 self.browser_stop(width)
             self.emergency_stop()
+            if MAINTENANCE_MULTI:
+                self.concurrent_maintenance()
+                cap = self.project_cap()
         self.cancel()
         self.deadline()
         self.writers_exclude_each_other()
@@ -1868,6 +1977,10 @@ def main(work, node):
                              'paperclip-before-disposable', 'revoke', 'downgrade', 'project-cap-downgrade',
                              *sorted(GATED_CASES), *browser_cases, *sorted(browser_workloads),
                              *sorted(mail_workloads))}
+        if browser and MAINTENANCE_MULTI:
+            late[MAINTENANCE_MULTI_CASE] = paperclip.issue(company, projects[A], agent, MAINTENANCE_MULTI_CASE)
+            late[MAINTENANCE_MAIL_CASE] = paperclip.issue(company, projects[B], agent, MAINTENANCE_MAIL_CASE)
+            mail_workloads.add(MAINTENANCE_MAIL_CASE)
         Paperclip(origin, authenticated=False).request('issues/' + late['stop'] + '/comments', status=404)
         tls_port = claim_port()
         managed_proxy = True
