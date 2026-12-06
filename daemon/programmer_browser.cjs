@@ -11,6 +11,7 @@ const { chromium } = require('/opt/playwright/node_modules/playwright');
 const origin = 'https://' + process.argv[2];
 const vite = origin + ':5174';
 const control = '/run/browser/control.sock';
+const fixtureOnly = process.argv[3] === 'paperclip-fixture';
 
 function string(value, limit = 2048) {
   if (typeof value !== 'string' || value.length > limit) throw Error('Invalid argument');
@@ -52,7 +53,12 @@ async function openBrowser() {
 async function projectPage(browser) {
   const context = await browser.newContext({ serviceWorkers: 'block', acceptDownloads: false });
   await context.route('**/*', route => {
-    const url = new URL(route.request().url());
+    const request = route.request();
+    const url = new URL(request.url());
+    if (fixtureOnly) {
+      return request.method() === 'GET' && url.href === origin + '/'
+        ? route.continue() : route.abort('blockedbyclient');
+    }
     return url.protocol === 'https:' && (url.origin === origin || url.origin === vite) && !url.username && !url.password
       ? route.continue() : route.abort('blockedbyclient');
   });
@@ -87,12 +93,21 @@ async function action(tab, req, browser) {
     throw Error('Page outside grant');
   }
   switch (req.op) {
+    case 'open_fixture_home':
     case 'open': {
-      const url = new URL(string(req.path), origin);
+      const fixture = req.op === 'open_fixture_home';
+      if (fixture && Object.keys(req).length !== 1) throw Error('Expected fixed fixture homepage');
+      const url = new URL(fixture ? '/' : string(req.path), origin);
       if (url.protocol !== 'https:' || url.origin !== origin || url.username || url.password) throw Error('Origin outside grant');
       const response = await page.goto(url.href, { waitUntil: 'domcontentloaded' });
       if (!response?.ok() || new URL(page.url()).origin !== origin) throw Error('Project navigation failed');
       tab.tls = (await response.securityDetails())?.protocol;
+      if (fixture) {
+        if (page.url() !== url.href || (await page.title()) !== 'DevStack Paperclip browser fixture') return false;
+        process.stderr.write('Paperclip fixed homepage awaiting readiness\n');
+        await page.waitForFunction(() => document.documentElement.dataset.ready === 'yes', undefined, { timeout: 8000 });
+        return true;
+      }
       return tab.tls;
     }
     case 'fill':
@@ -142,6 +157,9 @@ async function handle(channel) {
         pending = pending.subarray(end + 1);
         try {
           let value;
+          if (fixtureOnly ? req.op !== 'open_fixture_home' : req.op === 'open_fixture_home') {
+            throw Error('Unsupported browser operation for this session');
+          }
           if (req.op === 'fresh') {
             await tab.context.close();
             tab = await projectPage(browser);
