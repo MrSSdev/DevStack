@@ -273,7 +273,9 @@ class InstalledPanel:
         mail = os.environ.get('PC01_WORKLOAD_MAIL') == '1'
         browser_changes = [(['browser'], 320), ([], 360)]
         if mail:
-            browser_changes.append((['browser', 'private_mail'], 320))
+            browser_changes.extend([
+                (['browser', 'private_mail'], 320), (['private_mail'], 360), (['browser', 'private_mail'], 320),
+            ])
         assert [(event['target']['services'], event['width']) for event in self.events
                 if event['case'] == 'keyboard-browser-consent'] == browser_changes
         assert [(event['target']['services'], event['width'], event['observed_live']) for event in self.events
