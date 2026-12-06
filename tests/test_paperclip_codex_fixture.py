@@ -3,12 +3,15 @@ import json
 import os
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
 from paperclip_codex_fixture import APP_OUTPUT, TASK_PREFIX, AppWire, FixtureOutput, task_payload, task_result
+import paperclip_codex_fixture as fixture
 
 
 class CodexFixtureOutput(unittest.TestCase):
@@ -67,6 +70,32 @@ class CodexFixtureOutput(unittest.TestCase):
 
 
 class CodexAssignedTask(unittest.TestCase):
+    def test_complete_frame_is_refused_if_lease_expires_during_validation(self):
+        payload = task_payload({'title': 'Fixture', 'description': 'Read, edit, and test.'})
+        deadline = 1_000_000_000
+        with patch.object(fixture.select, 'select', return_value=([0], [], [])), \
+                patch.object(fixture.os, 'read', return_value=b'+' + payload + b'\n') as read, \
+                patch.object(fixture.time, 'clock_gettime_ns', side_effect=[0, 0, deadline]), \
+                self.assertRaisesRegex(ValueError, 'Paperclip release expired'):
+            fixture.read_released_task(deadline)
+        read.assert_called_once()
+
+    def test_lease_expiry_in_preparation_prevents_synthetic_model_start(self):
+        payload = task_payload({'title': 'Fixture', 'description': 'Read, edit, and test.'})
+        deadline = 1_000_000_000
+        account = SimpleNamespace(pw_uid=123, pw_gid=123)
+        namespace_os = Mock(wraps=os)
+        namespace_os.stat.return_value = object()
+        namespace_os.path.samestat.return_value = False
+        with TemporaryDirectory() as work, patch.object(fixture, 'read_released_task', return_value=payload), \
+                patch.object(fixture, 'os', namespace_os), \
+                patch.object(fixture.time, 'clock_gettime_ns', side_effect=[0, deadline]), \
+                patch.object(fixture.subprocess, 'Popen',
+                             side_effect=AssertionError('Expired lease started a child')) as start, \
+                self.assertRaisesRegex(ValueError, 'Paperclip release expired'):
+            fixture.run(Path(work), None, account, [], (), deadline)
+        start.assert_not_called()
+
     def test_task_only_projects_bounded_utf8_title_and_description(self):
         title = 'é' * 128
         task = {'title': title, 'description': 'Read, edit, and test.\n', 'documents': ['excluded']}

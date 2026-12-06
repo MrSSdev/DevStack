@@ -40,6 +40,11 @@ def remaining(deadline):
     return max(0, (deadline - time.clock_gettime_ns(time.CLOCK_BOOTTIME)) / 1_000_000_000)
 
 
+def require_live_lease(deadline):
+    if not remaining(deadline):
+        raise ValueError('Exact Paperclip release expired')
+
+
 def identity(uid, gid):
     return {'user': uid, 'group': gid, 'extra_groups': []}
 
@@ -76,6 +81,7 @@ def read_released_task(deadline):
     task = bytes(payload[1:-1])
     if task_payload(json.loads(task)) != task:
         raise ValueError('Invalid released Codex fixture task')
+    require_live_lease(deadline)
     return task
 
 
@@ -87,6 +93,7 @@ def prepare(resources, work, view_fd, mapping, deadline):
     from project_executor import sandbox_argv, socket_filter
     from project_isolation_preflight import protected_control, protected_parents
 
+    require_live_lease(deadline)
     protected_parents(CODEX)
     protected_control(CODEX, directory=False)
     with CODEX.open('rb') as binary:
@@ -454,6 +461,7 @@ def run(work, mapping, account, command, checkout_fds, deadline):
     task = read_released_task(deadline)
     if os.path.samestat(os.stat('/proc/self/ns/net'), os.stat('/proc/1/ns/net')):
         raise ValueError('The fixture requires the executor private network')
+    require_live_lease(deadline)
     config = work / 'codex-config'
     config.mkdir(mode=0o700)
     env = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
@@ -465,8 +473,9 @@ def run(work, mapping, account, command, checkout_fds, deadline):
         # Even fixture responses are served without root privileges. The
         # supervisor gets a port announcement on a private pipe, never JSON
         # from the fixture's HTTP endpoint.
-        model_command = ['/usr/bin/python3', '-I', '-S', __file__, '--fixture-model']
-        model = subprocess.Popen(file_limit(EXECUTOR_FILE_BYTES, model_command),
+        model_command = file_limit(EXECUTOR_FILE_BYTES, ['/usr/bin/python3', '-I', '-S', __file__, '--fixture-model'])
+        require_live_lease(deadline)
+        model = subprocess.Popen(model_command,
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                  cwd='/', env=env, **app_identity)
         ports, _, _ = select.select([model.stdout, 0], [], [], remaining(deadline))
@@ -479,6 +488,7 @@ def run(work, mapping, account, command, checkout_fds, deadline):
         if not 1024 <= port <= 65535:
             raise ValueError('Invalid fixture model port')
         stage = 'executor-start'
+        require_live_lease(deadline)
         worker = subprocess.Popen(file_limit(DEVELOPER_FILE_BYTES, command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, pass_fds=checkout_fds, cwd='/', env=env,
                                   **identity(mapping.runtime_uid, mapping.runtime_gid))
@@ -487,7 +497,9 @@ def run(work, mapping, account, command, checkout_fds, deadline):
             entry.chmod(0o444)
         config.chmod(0o755)
         stage = 'app-start'
-        app = subprocess.Popen(app_sandbox(config),
+        app_command = app_sandbox(config)
+        require_live_lease(deadline)
+        app = subprocess.Popen(app_command,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                pass_fds=descriptors, cwd='/', env=env,
                                **app_identity)
