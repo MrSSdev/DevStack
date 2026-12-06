@@ -44,7 +44,19 @@ def available(release):
     return True
 
 
-def start_browser(session, work, domain, release, net):
+def companion_ready(session, *, timeout=2):
+    unit = f'devstack-browser-{session.session_id}.service'
+    socket_path = Path('/run') / session.runtime_directory / 'browser-channel/endpoint/control.sock'
+    try:
+        if not stat.S_ISSOCK(socket_path.lstat().st_mode):
+            return False
+        return subprocess.run(['/usr/bin/systemctl', 'is-active', '--quiet', unit], timeout=timeout,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def start_browser(session, work, domain, release, net, *, fixture_only=False):
     # Full UUID, encoded to fit a Linux account name. PID 1 owns the separate
     # short-lived browser identity. A static account must never be selected.
     browser_user = 'dsb-' + base64.b32encode(bytes.fromhex(session.session_id)).decode().rstrip('=').lower()
@@ -113,6 +125,8 @@ def start_browser(session, work, domain, release, net):
             *('--property=' + item for item in properties),
             '/usr/bin/env', '-i', 'HOME=/tmp/home', 'PATH=/usr/bin:/bin', 'LANG=C.UTF-8',
             '/usr/bin/node', '/opt/browser.cjs', domain]
+    if fixture_only:
+        args.append('paperclip-fixture')
     try:
         subprocess.run(args, check=True, timeout=12, close_fds=True,
                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin'})

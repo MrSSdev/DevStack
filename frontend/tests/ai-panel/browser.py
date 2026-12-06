@@ -90,7 +90,8 @@ def check_panel(browser, origin, width, height, theme, output):
     expect(apply_profile).to_be_focused()
     page.keyboard.press("Enter")
     assert page.evaluate("aiPanelFixture.profileRequests") == [
-        {"projectId": "alpha", "agentId": "agent-a", "profile": "developer", "previousSessionId": "second-assignment"},
+        {"projectId": "alpha", "agentId": "agent-a", "profile": "developer",
+         "previousSessionId": "second-assignment", "services": []},
     ]
     expect(apply_profile).to_be_disabled()
     expect(access.get_by_role("radio", name="Deweloper")).to_be_disabled()
