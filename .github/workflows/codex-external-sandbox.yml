@@ -1,0 +1,60 @@
+name: Stock Codex external sandbox prerequisite
+
+on:
+  pull_request:
+    branches: [main-dot]
+    paths:
+      - '.github/workflows/codex-external-sandbox.yml'
+      - 'tests/fixtures/codex-stock-stdio/**'
+
+permissions:
+  contents: read
+
+jobs:
+  stdio:
+    if: >-
+      github.repository == 'MrSSdev/DevStack' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'codex/97-pc01-codex-external'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    env:
+      TOPIC_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify the pinned release and run the split-identity stock task
+        env:
+          EVIDENCE: ${{ runner.temp }}/codex-stock-stdio-evidence
+        run: |
+          set -Eeuo pipefail
+          mkdir "$EVIDENCE"
+          test "$(git rev-parse HEAD)" = "$TOPIC_SHA"
+          pin=29eb79e9866b3262a777fdf8195c1b9e63684c91
+          integrity='6cCZJaZL17tiTAvhd1Pirt8vsV1dP8CfG94+IHygUO4m24oYLQrIInJJLyKzcMv/uUonbu1dF2JmcXhA/s5bsg=='
+          test "$(git ls-remote https://github.com/openai/codex.git 'refs/tags/rust-v0.170.0^{}' | cut -f1)" = "$pin"
+          work=$(mktemp -d "$RUNNER_TEMP/codex-release.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          curl --fail --silent --show-error --location --proto '=https' --retry 2 \
+            --output "$work/codex.tgz" 'https://registry.npmjs.org/@openai/codex/-/codex-0.170.0-linux-x64.tgz'
+          test "$(openssl dgst -sha512 -binary "$work/codex.tgz" | openssl base64 -A)" = "$integrity"
+          tar -xzf "$work/codex.tgz" -C "$work" --strip-components=1
+          bin="$work/vendor/x86_64-unknown-linux-musl/bin/codex"
+          printf 'topic=%s\ncodex_source=%s\narchive_integrity=sha512-%s\n' "$TOPIC_SHA" "$pin" "$integrity" > "$EVIDENCE/revision.txt"
+          test "$(command -v bwrap)" = /usr/bin/bwrap
+          sudo /usr/sbin/useradd --system --user-group --no-create-home --shell /usr/sbin/nologin pc01-codex-fixture-app
+          sudo /usr/sbin/useradd --system --user-group --no-create-home --shell /usr/sbin/nologin pc01-codex-fixture-work
+          sudo /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /usr/bin/python3 -B \
+            tests/fixtures/codex-stock-stdio/outer-sandbox.py "$bin" "$EVIDENCE"
+      - name: Save sanitized evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: codex-external-sandbox-${{ github.event.pull_request.head.sha }}
+          path: |
+            ${{ runner.temp }}/codex-stock-stdio-evidence/evidence.json
+            ${{ runner.temp }}/codex-stock-stdio-evidence/revision.txt
+          if-no-files-found: error
+          retention-days: 7

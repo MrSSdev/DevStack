@@ -255,7 +255,10 @@ php -l "$stage_dir/public/index.php"
 php -l "$stage_dir/security.php"
 php -l "$stage_dir/mail-preview.php"
 php -l "$stage_dir/notifications.php"
-if [[ -z "$baseline_id" ]]; then php -l "$stage_dir/versions.php"; fi
+if [[ -z "$baseline_id" ]]; then
+  php -l "$stage_dir/versions.php"
+  php -l "$stage_dir/paperclip-admin.php"
+fi
 php -l "$stage_dir/scripts/notifications-worker.php"
 php -r 'exit(extension_loaded("pdo_sqlite") && extension_loaded("mbstring") ? 0 : 1);'
 php -l "$stage_dir/scripts/set-password.php"
@@ -268,7 +271,9 @@ files = ('daemon/devstackd.py', 'daemon/extension_manifest.py', 'daemon/extensio
 if not sys.argv[2]:
     files += ('daemon/windows_widgets_version.py', 'scripts/core-release.py')
     files += ('daemon/project_executor.py', 'daemon/project_registered_executor.py',
-              'daemon/project_executor_sessions.py', 'scripts/devstack-baseline.py')
+              'daemon/project_executor_sessions.py', 'daemon/paperclip_pc01.py', 'daemon/paperclip_admin.py',
+              'daemon/paperclip_project_cap.py', 'daemon/paperclip_maintenance.py',
+              'scripts/devstack-baseline.py')
 for rel in files:
     path = root / rel
     compile(path.read_bytes(), str(path), 'exec')
