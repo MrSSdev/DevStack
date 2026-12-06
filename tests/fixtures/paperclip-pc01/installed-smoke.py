@@ -1188,6 +1188,11 @@ with registry_lock():
             traces = admin('journalctl', '--quiet', '--no-pager', '-u', 'devstack-paperclip@*.service',
                            '-o', 'cat', '--grep=^' + re.escape(prefix), check=False).stdout.splitlines()
             facts[service + '_diagnostic'] = [line.removeprefix(prefix) for line in traces if line.startswith(prefix)]
+        if case.startswith('codex-') and session:
+            prefix = f'DevStack PC-01 codex diagnostic: run {run} session {session} '
+            traces = admin('journalctl', '--quiet', '--no-pager', '-u', 'devstack-paperclip@*.service',
+                           '-o', 'cat', '--grep=^' + re.escape(prefix), check=False).stdout.splitlines()
+            facts['codex_diagnostic'] = [line.removeprefix(prefix) for line in traces if line.startswith(prefix)]
         ledger = admin('cat', LEDGER / run, check=False)
         facts['run_claimed'] = ledger.returncode == 0
         if ledger.returncode == 0 and ledger.stdout.strip():
@@ -2008,8 +2013,10 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin):
         install_policy(tls_port, cert_pin, company, agent, {project: local[A]}, [], codex_issue=issue)
         cap = cases.project_cap()
         assert cap['profile'] == 'none', cap
-        cases.set_project_cap(cap['revision'], 'developer', controller=True)
+        # Use the same clean-install ordering as model-free PC-01. Issuing a
+        # grant initializes the journal while the cap still fences dispatch.
         sid = cases.grant('developer')['session_id']
+        cases.set_project_cap(cap['revision'], 'developer', controller=True)
         run = cases.wake(issue)
 
         def live():

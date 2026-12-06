@@ -833,6 +833,15 @@ def run_probe(conn, api, binding, admission_revision=None):
             # connect. The connected lease is closed before taking the lock.
             listener.close()
             service = SERVICE_WORKLOADS.get(marker.get('mode'))
+            if marker['mode'] == CODEX_MODE and result['outcome'] in {'timed-out', 'probe-failed'}:
+                try:
+                    raw = os.pread(output_fd, 4096, 0)
+                    detail = re.search(rb'^Paperclip codex fixture failure: ([a-z-]+ [A-Za-z_]+)$', raw, re.M)
+                    if detail:
+                        print(f'DevStack PC-01 codex diagnostic: run {uuid(api.run)} session {sid} '
+                              + detail[1].decode('ascii'), file=sys.stderr, flush=True)
+                except OSError:
+                    pass
             if service is not None and result['outcome'] in {'timed-out', 'probe-failed'}:
                 try:
                     # Inspect only the fixed launcher diagnostic. Diagnostic

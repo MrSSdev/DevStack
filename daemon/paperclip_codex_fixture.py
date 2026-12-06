@@ -264,6 +264,7 @@ def run(work, mapping, account, command, checkout_fds, deadline):
     env = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
     app_identity = identity(account.pw_uid, account.pw_gid)
     model = worker = app = None
+    stage = 'model-start'
     try:
         # Even fixture responses are served without root privileges. The
         # supervisor gets a port announcement on a private pipe, never JSON
@@ -280,6 +281,7 @@ def run(work, mapping, account, command, checkout_fds, deadline):
         port = int(announcement)
         if not 1024 <= port <= 65535:
             raise ValueError('Invalid fixture model port')
+        stage = 'executor-start'
         worker = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, pass_fds=checkout_fds, cwd='/', env=env,
                                   **identity(mapping.runtime_uid, mapping.runtime_gid))
@@ -289,17 +291,23 @@ def run(work, mapping, account, command, checkout_fds, deadline):
         for entry in home.iterdir():
             entry.chmod(0o444)
         os.chown(home, account.pw_uid, account.pw_gid)
+        stage = 'app-start'
         app = subprocess.Popen([str(CODEX), 'app-server', '--listen', 'stdio://'],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                pass_fds=descriptors, cwd=home, env={**env, 'HOME': str(home), 'CODEX_HOME': str(home)},
                                **app_identity)
         worker.stdin.close()
         worker.stdout.close()
+        stage = 'turn'
         AppWire(app, deadline).task()
+        stage = 'disconnect'
         app.stdin.close()
         model.stdin.close()
         if any(child.wait(timeout=min(5, remaining(deadline))) for child in (app, worker, model)):
             raise ValueError('Codex fixture children did not exit cleanly')
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        print(f'Paperclip codex fixture failure: {stage} {type(error).__name__}', file=sys.stderr, flush=True)
+        raise
     finally:
         stop_children(app, worker, model)
     complete = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
