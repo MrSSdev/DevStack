@@ -26,16 +26,17 @@ a private fake-state canary. The runner uses a tmpfs across worker launches.
    `account/read` with `refreshToken: false` reports a ChatGPT account. A missing
    or different account keeps admission closed. [Auth-mode selection](https://github.com/openai/codex/blob/29eb79e9866b3262a777fdf8195c1b9e63684c91/codex-rs/login/src/auth/manager.rs#L1616-L1637)
    · [Provider destinations](https://github.com/openai/codex/blob/29eb79e9866b3262a777fdf8195c1b9e63684c91/codex-rs/model-provider-info/src/lib.rs#L475-L492).
-3. Verify a default-deny network boundary for App Server and the owner's
-   short-lived login context, with the executor's restricted network intact.
-   Pin exact approved destination names and port `443` in operator-owned policy.
-   The pinned default routes start with `auth.openai.com` for sign-in, refresh,
-   and logout, and `chatgpt.com` for subscription inference. Treat those names
-   as the initial scope and review any workspace-specific or service-selected
-   destination before allowing it. Deny `api.openai.com` for this pilot, keeping
-   API fallback unavailable even when signed out. Preserve public TLS trust and
-   hostname verification for HTTPS and secure WebSocket traffic. [Pinned login issuer](https://github.com/openai/codex/blob/29eb79e9866b3262a777fdf8195c1b9e63684c91/codex-rs/login/src/server.rs#L78-L81)
-   · [Refresh and revoke defaults](https://github.com/openai/codex/blob/29eb79e9866b3262a777fdf8195c1b9e63684c91/codex-rs/login/src/auth/manager.rs#L239-L243).
+3. Verify an independent, fail-closed network boundary for the App Server
+   and the owner's short-lived login context before handling credentials.
+   The approved target is outbound public HTTPS/WSS, without a fixed OpenAI
+   hostname allowlist, and without access to Windows, the WSL host, LAN or VPN.
+   Verify IPv4 and IPv6, including route/policy changes and DNS/proxy handling.
+   Keep the executor's network unchanged. Preserve TLS and hostname validation.
+   Provider-use restrictions come from the trusted ChatGPT-only configuration,
+   a clean credential environment and verified account admission, not from
+   treating an OpenAI hostname list as an authentication control. Do not enable
+   paid API fallback or public inbound access.
+
 
 ## Owner acceptance
 
@@ -103,28 +104,27 @@ terminal executor still require an owner-observed installed acceptance.
 
 ## Remaining transport decision
 
-The CI relay has one synthetic Unix target. It has no approved provider route
-or WSL lifecycle. The narrow local option is an existing operator-approved
-private `CONNECT` forwarder with a default-deny destination policy, reachable
-only from the dedicated contexts. The pinned source resolves HTTPS and WSS
-proxy settings. This is a candidate until end-to-end routing, hostname policy,
-and exact teardown work in the selected WSL setup. If no such forwarder exists,
-the owner must either approve provisioning that specific transport boundary or
-keep the pilot disabled. No provider egress or login runs in GitHub CI. [Pinned proxy resolution](https://github.com/openai/codex/blob/29eb79e9866b3262a777fdf8195c1b9e63684c91/codex-rs/http-client/src/outbound_proxy.rs#L379-L395).
+The CI relay is synthetic and provides no physical WSL isolation evidence.
+No live route has been approved for deployment. Prove the boundary on the
+target WSL setup with controlled no-credential probes before enabling provider
+traffic or a login callback. Otherwise leave traffic and task admission disabled.
+[Physical WSL preflight and approved scope](https://github.com/MrSSdev/AsusDevDoc/blob/paperclip-devstack-strategy/ASUS/PAPERCLIP-CODEX-WSL-PREFLIGHT-2026-12-06.md).
 
-Obtain separate owner approval for the specific forwarding boundary before
-enabling provider traffic or opening a login callback. On the actual WSL
-host, verify successful outbound HTTPS and WSS only to approved origins and
-default denial for Windows and WSL host addresses, LAN, VPN, and any
-unapproved destination, on IPv4 and IPv6. Check DNS handling, route changes,
-and removal of the forwarding lease after Stop and revoke. Keep App Server
-stdio private and verify the terminal executor keeps its existing network
-boundary. [Synthetic routed fixture and WSL limitations](PAPERCLIP-CODEX-ROUTED-EGRESS.md).
+## Native public web search
 
-Treat native web search as a separate owner acceptance case. For one
-ordinary query, require a native App Server web-search event and a source in
-the result under the verified ChatGPT account. For live search, record that
-`web_search = "live"` was accepted by the pinned client and account policy.
-Keep the terminal executor's network and environment policy unchanged.
-The signed-out preparation keeps web search disabled.
-[Pinned Codex configuration schema](https://github.com/openai/codex/blob/29eb79e9866b3262a777fdf8195c1b9e63684c91/codex-rs/core/config.schema.json#L7640-L7647).
+Use the already authorized first disposable Paperclip task for the search
+check. Before the turn, read the resolved on-disk configuration for the
+actual task cwd with `config/read` and the search-mode restrictions with
+`configRequirements/read`. Record only the relevant redacted values.
+Require a completed native `webSearch` item for the same turn and a public
+source in the result. The item does not identify the search mode; pinned
+Codex can fall back to a different mode when policy or provider capabilities
+do not allow the configured preference. To claim live freshness, compare a
+specific recently changed value from an official public page cited by Codex
+with a fresh independent read. If freshness is not demonstrated, report
+only that native search worked, or report its failure separately. Keep the
+executor's network restrictions unchanged. The signed-out probe keeps web
+search disabled.
+[Pinned configuration protocol](https://github.com/openai/codex/blob/29eb79e9866b3262a777fdf8195c1b9e63684c91/codex-rs/app-server-protocol/src/protocol/v2/config.rs#L392-L435)
+· [Pinned turn search-mode resolver](https://github.com/openai/codex/blob/29eb79e9866b3262a777fdf8195c1b9e63684c91/codex-rs/core/src/config/mod.rs#L3193-L3237).
+
