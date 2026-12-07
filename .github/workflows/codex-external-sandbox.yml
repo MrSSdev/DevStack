@@ -2,7 +2,7 @@ name: Stock Codex external sandbox prerequisite
 
 on:
   pull_request:
-    branches: [main-dot]
+    branches: [main-dot, main]
     paths:
       - '.github/workflows/codex-external-sandbox.yml'
       - 'tests/fixtures/codex-stock-stdio/**'
@@ -15,21 +15,24 @@ jobs:
     if: >-
       github.repository == 'MrSSdev/DevStack' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
-      github.head_ref == 'codex/97-pc01-codex-external'
+      ((github.base_ref == 'main-dot' && github.head_ref == 'codex/97-pc01-codex-external') ||
+       (github.base_ref == 'main' && github.head_ref == 'codex/100-offline-account-boundary'))
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     env:
       TOPIC_SHA: ${{ github.event.pull_request.head.sha }}
+      OFFLINE_PREFLIGHT: ${{ github.head_ref == 'codex/100-offline-account-boundary' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
-      - name: Verify the pinned release and run the split-identity stock task
+      - name: Verify the pinned release and run the selected split-identity fixture
         env:
           EVIDENCE: ${{ runner.temp }}/codex-stock-stdio-evidence
         run: |
           set -Eeuo pipefail
+          test "$GITHUB_ACTIONS:$RUNNER_ENVIRONMENT" = true:github-hosted
           mkdir "$EVIDENCE"
           test "$(git rev-parse HEAD)" = "$TOPIC_SHA"
           pin=29eb79e9866b3262a777fdf8195c1b9e63684c91
@@ -46,8 +49,14 @@ jobs:
           test "$(command -v bwrap)" = /usr/bin/bwrap
           sudo /usr/sbin/useradd --system --user-group --no-create-home --shell /usr/sbin/nologin pc01-codex-fixture-app
           sudo /usr/sbin/useradd --system --user-group --no-create-home --shell /usr/sbin/nologin pc01-codex-fixture-work
-          sudo /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /usr/bin/python3 -B \
-            tests/fixtures/codex-stock-stdio/outer-sandbox.py "$bin" "$EVIDENCE"
+          if [[ $OFFLINE_PREFLIGHT == true ]]; then
+            sudo /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 RUNNER_ENVIRONMENT=github-hosted \
+              /usr/bin/python3 -I -S -B tests/fixtures/codex-stock-stdio/signed-out-app-server.py --offline-ci "$bin" |
+              tee "$EVIDENCE/preflight.log"
+          else
+            sudo /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /usr/bin/python3 -B \
+              tests/fixtures/codex-stock-stdio/outer-sandbox.py "$bin" "$EVIDENCE"
+          fi
       - name: Save sanitized evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -56,5 +65,6 @@ jobs:
           path: |
             ${{ runner.temp }}/codex-stock-stdio-evidence/evidence.json
             ${{ runner.temp }}/codex-stock-stdio-evidence/revision.txt
+            ${{ runner.temp }}/codex-stock-stdio-evidence/preflight.log
           if-no-files-found: error
           retention-days: 7
