@@ -892,7 +892,7 @@ def check_new_project_isolation():
     def isolated_host(slug, original):
         project = registry()[slug]
         assert project['isolation_id'] == original['project_id'] == project['project_id']
-        assert 'isolation_publish_pending' not in project
+        assert project['engine_status'] == 'ready' and 'isolation_publish_pending' not in project
         assert not Path(f'/etc/php/8.5/fpm/pool.d/devstack-{slug}.conf').exists()
         assert not Path(f'/run/php/devstack-{slug}.sock').exists()
         assert pilot('status', slug)['status'] == 'running'
@@ -928,6 +928,7 @@ def check_new_project_isolation():
     print('PASS: unsupported HTTP creation openly retains ordinary hosting and no grant', flush=True)
 
     failed = 'isolation-failed'
+    export_domains = ('sudo', '/usr/bin/python3', '-I', '-B', '/opt/devstack/scripts/list-domains.py')
     invalid = '/etc/nginx/conf.d/devstack-ci-auto-isolation-invalid.conf'
     run('sudo', '/bin/bash', '-c', 'set -euC; umask 077; cat > "$1"', 'devstack-ci', invalid,
         input='devstack_ci_invalid_directive on;\n')
@@ -936,6 +937,9 @@ def check_new_project_isolation():
         project = registry()[failed]
         assert project['engine_status'] == 'failed' and 'Nie potwierdzono izolowanego HTTPS.' in job['message']
         assert project['isolation_id'] == project['project_id'] and project['isolation_publish_pending'] is True
+        assert failed + '.test' not in run(*export_domains).stdout.splitlines()
+        assert pilot('status', failed)['status'] == 'stopped'
+        assert 'devstack_ci_invalid_directive' in pilot('activate', failed, success=False)
         assert pilot('status', failed)['status'] == 'stopped'
         assert not Path(f'/etc/nginx/sites-enabled/devstack-{failed}.conf').is_symlink()
         assert not Path(f'/etc/php/8.5/fpm/pool.d/devstack-{failed}.conf').exists()
@@ -952,6 +956,7 @@ def check_new_project_isolation():
     run('sudo', 'systemctl', 'restart', 'devstackd')
     wait_manager()
     isolated_host(failed, project)
+    assert run(*export_domains).stdout.splitlines().count(failed + '.test') == 1
     assert rpc('notification_snapshot')['engine_job']['state'] == 'failed'
     assert run('sudo', 'sha256sum', certificate).stdout == fingerprint
     delete(failed)

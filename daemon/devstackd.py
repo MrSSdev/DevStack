@@ -36,6 +36,7 @@ from typing import Any
 
 CFG_FILE = pathlib.Path('/etc/devstack/server.json')
 STATE_FILE = pathlib.Path('/var/lib/devstack/projects.json')
+CERT_DIR = pathlib.Path('/etc/devstack/certs')
 SECRET_FILE = pathlib.Path('/var/lib/devstack/credentials.json')
 PREFERENCES_FILE = pathlib.Path('/var/lib/devstack/ui-preferences.json')
 CA_PUBLIC_FILE = pathlib.Path('/var/lib/devstack/ca/rootCA.pem')  # Public cert ONLY; never expose rootCA-key.pem.
@@ -756,7 +757,6 @@ def isolated_route_matches(slug: str, project_id: str, isolated: str) -> bool:
 
 def publish_new_isolated_route(state, slug, target, pair):
     """Keep the new host unavailable until its isolated runtime can serve it."""
-    project = state[slug]
     site, enabled = site_path(slug), site_link_path(slug)
     try:
         pair.start()
@@ -764,12 +764,13 @@ def publish_new_isolated_route(state, slug, target, pair):
         replace_host_config(enabled, link=site)
         run(['/usr/sbin/nginx', '-t'])
         run(['/usr/bin/systemctl', 'reload', 'nginx'])
-        del project['isolation_publish_pending']
-        write_json_atomic(STATE_FILE, state)
+        published = dict(state[slug], engine_status='ready')
+        del published['isolation_publish_pending']
+        write_json_atomic(STATE_FILE, {**state, slug: published})
+        state[slug] = published
     except Exception:
         # A failed reload may have reached Nginx. Withdraw the staged
         # include and stop the backend so any loaded vhost cannot serve it.
-        project['isolation_publish_pending'] = True
         try:
             if managed_site_link(slug):
                 enabled.unlink()
@@ -777,6 +778,27 @@ def publish_new_isolated_route(state, slug, target, pair):
         finally:
             pair.stop()
         raise
+
+
+def pending_isolated_target(slug, project_id, isolated):
+    """Resolve only artifacts belonging to a newly created isolated route."""
+    target = isolated_site_path(project_id)
+    site, enabled = site_path(slug), site_link_path(slug)
+    linked = site.is_symlink() and site.readlink() == target
+    if (not protected_config_matches(target, isolated)
+            or (os.path.lexists(site) and not linked)
+            or (os.path.lexists(enabled) and not (linked and managed_site_link(slug)))
+            or any(os.path.lexists(path) for path in (pool_path(slug), legacy_fpm_socket(slug)))):
+        raise InputError('Niespojna konfiguracja oczekujacego izolowanego HTTPS.')
+    return target
+
+
+def retry_pending_isolation(state, slug, spec, project_id, isolated):
+    from project_pilot import pair_for
+
+    target = pending_isolated_target(slug, project_id, isolated)
+    revoke_executor_sessions(project_id)
+    publish_new_isolated_route(state, slug, target, pair_for(spec, project_id))
 
 
 def start_new_isolated_project(cfg, state, slug):
@@ -885,6 +907,13 @@ def change_project_isolation(slug: str, *, activate: bool) -> dict[str, Any]:
     ordinary, isolated, legacy_pool = project_host_configs(slug, project, project_id)
     if project.get('agent_grants'):
         raise InputError('Najpierw cofnij wszystkie uprawnienia agentow projektu.')
+    if project.get('isolation_publish_pending') is True:
+        if not activate:
+            raise InputError('Izolowane HTTPS oczekuje na uruchomienie. Ponow aktywacje lub usun rejestracje projektu.')
+        retry_pending_isolation(state, slug, spec, project_id, isolated)
+        warning = request_windows_hosts_sync().strip()
+        return {'project': slug, 'project_id': project_id, 'status': 'running',
+                'isolated_https': True, **({'warning': warning} if warning else {})}
     active = spec['isolated']
     if active:
         if not isolated_route_matches(slug, project_id, isolated):
@@ -901,7 +930,6 @@ def change_project_isolation(slug: str, *, activate: bool) -> dict[str, Any]:
                     'status': status if status == 'running' else pair.start(),
                     'isolated_https': True}
         revoke_executor_sessions(project_id)
-        pending = project.get('isolation_publish_pending') is True
         try:
             # An explicit administrator rollback is the only path back to
             # the canonical ordinary vhost. Keep intent until it commits.
@@ -913,13 +941,10 @@ def change_project_isolation(slug: str, *, activate: bool) -> dict[str, Any]:
             run(['/usr/bin/systemctl', 'reload', 'nginx'])
             pair.stop()
             del project['isolation_id']
-            project.pop('isolation_publish_pending', None)
             write_json_atomic(STATE_FILE, state)
         except Exception:
             set_isolated_route(slug, project_id, isolated)
             project['isolation_id'] = project_id
-            if pending:
-                project['isolation_publish_pending'] = True
             write_json_atomic(STATE_FILE, state)
             test_project_host_configs()
             reload_isolated_route(slug)
@@ -971,9 +996,10 @@ def recover_isolated_projects() -> None:
         try:
             spec, project_id, _ = registered(slug, for_hosting=True)
             ordinary, isolated, legacy_pool = project_host_configs(slug, project, project_id)
-            pending = project.get('isolation_publish_pending') is True
-            if pending and any(os.path.lexists(path) for path in (pool_path(slug), legacy_fpm_socket(slug))):
-                raise InputError('Unexpected shared FPM resources for pending isolated creation')
+            if project.get('isolation_publish_pending') is True:
+                # The daemon's normal startup sync runs after all recovery.
+                retry_pending_isolation(state, slug, spec, project_id, isolated)
+                continue
             repair_route = not isolated_route_matches(slug, project_id, isolated)
             target = isolated_site_path(project_id)
             if repair_route:
@@ -982,18 +1008,12 @@ def recover_isolated_projects() -> None:
                 site, pool = site_path(slug), pool_path(slug)
                 enabled = site_link_path(slug)
                 linked = site.is_symlink() and site.readlink() == target
-                unpublished = (not os.path.lexists(enabled)
-                               and (not os.path.lexists(site) or (pending and linked))
+                unpublished = (not os.path.lexists(enabled) and not os.path.lexists(site)
                                and protected_config_matches(target, isolated))
-                if (not (unpublished or (not pending and managed_site_link(slug)
+                if (not (unpublished or (managed_site_link(slug)
                         and (linked or protected_config_matches(site, ordinary))))
                         or (os.path.lexists(pool) and not protected_config_matches(pool, legacy_pool))):
                     raise InputError('Unrecognized isolated hosting configuration')
-            if pending:
-                # The new registration never had a shared PHP-FPM pool.
-                revoke_executor_sessions(project_id)
-                publish_new_isolated_route(state, slug, target, pair_for(spec, project_id))
-                continue
             retire_pool = not repair_route and os.path.lexists(legacy_fpm_socket(slug))
             pair = pair_for(spec, project_id)
             status = pair.status()
@@ -1054,7 +1074,7 @@ def check_full_config(raw: Any, slug: str, project: dict[str, Any]) -> dict[str,
 
 
 def mkcert_for(slug: str, domain: str) -> list[pathlib.Path]:
-    cert_dir = pathlib.Path('/etc/devstack/certs')
+    cert_dir = CERT_DIR
     ca_dir = pathlib.Path('/var/lib/devstack/ca')
     cert_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     ca_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1337,14 +1357,17 @@ def delete_project(data: dict[str, Any]) -> dict[str, str]:
     site_link = site_link_path(slug)
     pool_file = pool_path(slug)
     isolated_pair = None
+    pending = project.get('isolation_publish_pending') is True
     if 'isolation_id' in project:
         from project_pilot import pair_for, registered
 
         if project.get('agent_grants'):
             raise InputError('Najpierw cofnij wszystkie uprawnienia agentow projektu.')
-        spec, project_id, _ = registered(slug)
+        spec, project_id, _ = registered(slug, for_hosting=True)
         _, isolated, _ = project_host_configs(slug, project, project_id)
-        if not isolated_route_matches(slug, project_id, isolated):
+        if pending:
+            pending_isolated_target(slug, project_id, isolated)
+        elif not isolated_route_matches(slug, project_id, isolated):
             raise InputError('Niespojna konfiguracja izolowanego projektu. Niczego nie usunieto.')
         isolated_pair = pair_for(spec, project_id)
     elif (not site_file.is_file() or site_file.is_symlink()
@@ -1353,8 +1376,7 @@ def delete_project(data: dict[str, Any]) -> dict[str, str]:
 
     cert_files = []
     if project.get('https') is True:
-        cert_dir = pathlib.Path('/etc/devstack/certs')
-        cert_files = [cert_dir / (slug + '.pem'), cert_dir / (slug + '-key.pem')]
+        cert_files = [CERT_DIR / (slug + '.pem'), CERT_DIR / (slug + '-key.pem')]
         if any(not path.is_file() or path.is_symlink() for path in cert_files):
             raise InputError('Brakuje zarzadzanego certyfikatu projektu. Niczego nie usunieto.')
 
@@ -1369,6 +1391,9 @@ def delete_project(data: dict[str, Any]) -> dict[str, str]:
 
     if project.get('project_id'):
         revoke_executor_sessions(project['project_id'])
+    # An unpublished link cannot require reloading Nginx. A stopped
+    # registration's private backend cannot serve a previously loaded vhost.
+    reload_nginx = not pending or os.path.lexists(site_link)
     with tempfile.TemporaryDirectory(prefix='.delete-' + slug + '-', dir=STATE_FILE.parent) as work:
         staged = pathlib.Path(work)
         saved_site = staged / 'nginx.conf'
@@ -1380,18 +1405,21 @@ def delete_project(data: dict[str, Any]) -> dict[str, str]:
         original_secrets = dict(secrets_state)
         try:
             if isolated_pair is not None:
-                restore_runtime = isolated_pair.status() != 'stopped'
+                restore_runtime = not pending and isolated_pair.status() != 'stopped'
                 isolated_pair.stop()
-            site_link.unlink()
-            link_removed = True
-            site_file.rename(saved_site)
+            if reload_nginx:
+                site_link.unlink()
+                link_removed = True
+            if os.path.lexists(site_file):
+                site_file.rename(saved_site)
             if isolated_pair is None:
                 pool_file.rename(saved_pool)
             else:
                 sync_parent(site_file)
                 sync_parent(site_link)
-            run(['/usr/sbin/nginx', '-t'])
-            run(['/usr/bin/systemctl', 'reload', 'nginx'])
+            if reload_nginx:
+                run(['/usr/sbin/nginx', '-t'])
+                run(['/usr/bin/systemctl', 'reload', 'nginx'])
 
             # A delayed reload avoids interrupting this live API request.
             if isolated_pair is None:
@@ -1407,7 +1435,7 @@ def delete_project(data: dict[str, Any]) -> dict[str, str]:
                 db_dropped = True
         except Exception:
             # Roll back the hosting configuration without touching user files.
-            if saved_site.is_file():
+            if os.path.lexists(saved_site):
                 saved_site.rename(site_file)
             if saved_pool.is_file():
                 saved_pool.rename(pool_file)
@@ -1418,8 +1446,9 @@ def delete_project(data: dict[str, Any]) -> dict[str, str]:
             if SECRET_FILE.exists() and read_json(SECRET_FILE) != original_secrets:
                 write_json_atomic(SECRET_FILE, original_secrets)
             try:
-                run(['/usr/sbin/nginx', '-t'])
-                run(['/usr/bin/systemctl', 'reload', 'nginx'])
+                if reload_nginx:
+                    run(['/usr/sbin/nginx', '-t'])
+                    run(['/usr/bin/systemctl', 'reload', 'nginx'])
                 if restore_runtime:
                     isolated_pair.start()
             except Exception:

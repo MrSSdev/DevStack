@@ -932,6 +932,12 @@ hosting for Laravel settings outside the supported scope. Existing projects
 keep their current hosting mode. Creating a project or starting its runtime
 does not grant Paperclip access.
 
+If publication is pending, the administrator can retry with the existing
+`activate` command after addressing the fault. The project can also be
+removed in the panel, which unregisters managed hosting and retains the
+source. Pending publication does not create an ordinary route. Windows hosts
+sync exports the original hostname once isolated publication is committed.
+
 The existing `local_mail` project opt-in enables SMTP access on activation.
 Systemd's socket activation helper and socket proxy connect the sandbox's
 loopback SMTP port to a single registration-private Unix socket and onward

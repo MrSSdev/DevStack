@@ -1,5 +1,5 @@
 """Deterministic startup recovery with the production session gate."""
-from contextlib import ExitStack, redirect_stderr
+from contextlib import ExitStack, nullcontext, redirect_stderr
 import io
 import json
 from pathlib import Path
@@ -152,6 +152,143 @@ class HostingSessionRecovery(unittest.TestCase):
             start.assert_not_called()
             write.assert_not_called()
             self.assertFalse(enabled.exists())
+
+    def test_startup_requests_windows_sync_once_after_recovery(self):
+        events = []
+        with tempfile.TemporaryDirectory() as work, ExitStack() as stack:
+            root = Path(work)
+            for name, options in {
+                'config': {'return_value': {'dev_user': 'dev'}},
+                'ensure_project_registry': {},
+                'recover_engine_job': {},
+                'recover_isolated_projects': {'side_effect': lambda: events.append('recovered')},
+                'SOCKET_FILE': {'new': root / 'socket'},
+                'request_windows_hosts_sync': {},
+            }.items():
+                stack.enter_context(patch.object(core, name, **options))
+            stack.enter_context(patch.object(sessions, 'recovery_registry_lock', return_value=nullcontext()))
+            stack.enter_context(patch.object(sessions, 'reconcile'))
+            stack.enter_context(patch.object(core.os, 'chown'))
+            stack.enter_context(patch.object(core.os, 'chmod'))
+            stack.enter_context(patch.object(core.socket, 'socket'))
+            stack.enter_context(patch.object(core.pwd, 'getpwnam', return_value=SimpleNamespace(pw_uid=1000, pw_gid=1000)))
+
+            def finish():
+                events.append('sync')
+                raise StopIteration
+
+            core.request_windows_hosts_sync.side_effect = finish
+            with self.assertRaises(StopIteration):
+                core.serve()
+            self.assertEqual(events, ['recovered', 'sync'])
+            core.request_windows_hosts_sync.assert_called_once_with()
+
+
+class PendingHostingRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        work = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = Path(work)
+        project_dir = self.root / 'projects' / 'demo'
+        project_dir.mkdir(parents=True)
+        self.source = project_dir / 'artisan'
+        self.source.write_text('fixture source')
+        self.site, self.enabled, self.target, self.pool, legacy = (
+            self.root / name for name in ('site', 'enabled', 'protected', 'pool', 'socket'))
+        self.certificate = self.root / 'demo.pem'
+        self.certificate.write_text('fixture certificate')
+        (self.root / 'demo-key.pem').touch()
+        self.target.write_text('isolated')
+        self.site.symlink_to(self.target)
+        self.key = '5' * 32
+        self.project = {'project_id': self.key, 'isolation_id': self.key, 'isolation_publish_pending': True,
+                        'engine_status': 'failed', 'name': 'Demo', 'domain': 'demo.test',
+                        'path': str(project_dir), 'webroot': 'public', 'https': True, 'database': False}
+        self.state = self.root / 'projects.json'
+        self.state.write_text(json.dumps({'demo': self.project}))
+        for name, options in {
+            'config': {'return_value': {'projects_dir': str(project_dir.parent)}},
+            'STATE_FILE': {'new': self.state},
+            'SECRET_FILE': {'new': self.root / 'credentials.json'},
+            'ENGINE_JOB_FILE': {'new': self.root / 'engine.json'},
+            'CERT_DIR': {'new': self.root},
+            'site_path': {'return_value': self.site},
+            'site_link_path': {'return_value': self.enabled},
+            'pool_path': {'return_value': self.pool},
+            'legacy_fpm_socket': {'return_value': legacy},
+            'isolated_site_path': {'return_value': self.target},
+            'nginx_backup_path': {'return_value': self.root / 'backup'},
+            'project_host_configs': {'return_value': ('ordinary', 'isolated', 'legacy')},
+            'protected_config_matches': {'side_effect': lambda path, text: path.is_file() and path.read_text() == text},
+            'revoke_executor_sessions': {},
+            'request_windows_hosts_sync': {'return_value': ''},
+            'defer_php_fpm_reload': {},
+            'run': {},
+        }.items():
+            self.enterContext(patch.object(core, name, **options))
+        self.enterContext(patch.object(core.managed_services, 'action_pending', return_value=False))
+        self.enterContext(patch.object(pilot, 'registry_lock', return_value=nullcontext()))
+        self.enterContext(patch.object(pilot, 'registered', return_value=({'isolated': True}, self.key, None)))
+        self.pair = self.enterContext(patch.object(pilot, 'pair_for')).return_value
+
+    def delete(self):
+        payload = {'op': 'delete_project', 'data': {'slug': 'demo', 'confirmation': 'demo', 'delete_database': False}}
+        return json.loads(core.handle(json.dumps(payload).encode(), serialize=True))
+
+    def test_activate_retries_and_syncs_the_original_hostname_after_commit(self):
+        def verify_export_state():
+            record = json.loads(self.state.read_text())['demo']
+            self.assertEqual(record['domain'], 'demo.test')
+            self.assertEqual(record['project_id'], self.key)
+            self.assertEqual(record['engine_status'], 'ready')
+            self.assertNotIn('isolation_publish_pending', record)
+            self.assertTrue(self.enabled.is_symlink())
+            return ''
+
+        core.request_windows_hosts_sync.side_effect = verify_export_state
+        self.assertEqual(core.change_project_isolation('demo', activate=True)['status'], 'running')
+        self.pair.start.assert_called_once_with()
+        core.revoke_executor_sessions.assert_called_once_with(self.key)
+        core.request_windows_hosts_sync.assert_called_once_with()
+        self.assertEqual(self.enabled.readlink(), self.site)
+        self.assertEqual(self.site.readlink(), self.target)
+        self.assertFalse(self.pool.exists())
+        self.assertEqual(self.certificate.read_text(), 'fixture certificate')
+
+    def test_pending_delete_cleans_only_verified_artifacts_and_preserves_source(self):
+        def verify_export_state():
+            self.assertEqual(json.loads(self.state.read_text()), {})
+            return ''
+
+        core.request_windows_hosts_sync.side_effect = verify_export_state
+        self.assertTrue(self.delete()['ok'])
+        self.pair.stop.assert_called_once_with()
+        self.pair.start.assert_not_called()
+        core.revoke_executor_sessions.assert_called_once_with(self.key)
+        core.run.assert_not_called()
+        core.defer_php_fpm_reload.assert_not_called()
+        core.request_windows_hosts_sync.assert_called_once_with()
+        self.assertFalse(self.site.is_symlink())
+        self.assertFalse(self.target.exists())
+        self.assertFalse(self.certificate.exists())
+        self.assertEqual(self.source.read_text(), 'fixture source')
+
+    def test_pending_controls_refuse_foreign_links_and_ordinary_deactivation(self):
+        foreign = self.root / 'foreign'
+        foreign.write_text('unrelated')
+        self.enabled.symlink_to(foreign)
+        with self.assertRaisesRegex(core.InputError, 'oczekujacego izolowanego HTTPS'):
+            core.change_project_isolation('demo', activate=True)
+        self.assertFalse(self.delete()['ok'])
+        self.enabled.unlink()
+        with self.assertRaisesRegex(core.InputError, 'Ponow aktywacje'):
+            core.change_project_isolation('demo', activate=False)
+        self.assertEqual(json.loads(self.state.read_text()), {'demo': self.project})
+        self.assertEqual(foreign.read_text(), 'unrelated')
+        self.assertFalse(self.pool.exists())
+        self.pair.start.assert_not_called()
+        self.pair.stop.assert_not_called()
+        core.revoke_executor_sessions.assert_not_called()
+        core.request_windows_hosts_sync.assert_not_called()
 
 
 if __name__ == '__main__':

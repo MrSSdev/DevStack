@@ -407,7 +407,7 @@ def control(action, target):
         pair = RegisteredPair(target)
         revoke_registered_sessions(target)
         return {'project_id': target, 'status': pair.stop()}
-    spec, project_id, _ = registered(target, for_hosting=True)
+    spec, project_id, _ = registered(target, for_hosting=action in ('status', 'stop'))
     base = journal(project_id)
     if action != 'start' and not os.path.lexists(base):
         return {'project': target, 'project_id': project_id, 'status': 'not-enrolled'}
