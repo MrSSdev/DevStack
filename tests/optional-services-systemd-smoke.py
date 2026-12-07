@@ -127,16 +127,17 @@ def project_payload(slug, database=False):
             'database':database,'https':True,'local_mail':False,'engine':'none'}
 
 
-def app_response(slug):
+def app_response(slug, *, https=True):
+    scheme, port = ('https', 443) if https else ('http', 80)
+    tls = ('--cacert', str(STATE/'ca/rootCA.pem')) if https else ()
     for _ in range(30):
         result = run('/usr/bin/curl','-fsS','--noproxy','*','--max-time','5',
-                     '--cacert',str(STATE/'ca/rootCA.pem'),
-                     '--resolve',slug+'.test:443:127.0.0.1','https://'+slug+'.test/',
+                     *tls, '--resolve',f'{slug}.test:{port}:127.0.0.1', f'{scheme}://{slug}.test/',
                      check=False)
         if result.returncode == 0:
             return result.stdout
         time.sleep(1)
-    raise AssertionError('HTTPS fixture did not become ready: '+slug)
+    raise AssertionError(f'{scheme.upper()} fixture did not become ready: {slug}')
 
 
 def read_widget(version):
@@ -400,21 +401,22 @@ def upgrade():
     assert all(path.read_bytes()==data for path,data in original.items())
     assert Path('/etc/nginx/sites-available/devstack-'+DB_SLUG+'.conf').is_file()
     journal()
-    # Real official Laravel installer through the production asynchronous
-    # daemon/worker, with no asset build required for this database test.
+    # Keep this core-only fixture on ordinary HTTP. The Bubblewrap backport
+    # fixture separately verifies Laravel on isolated HTTPS.
     tools=rpc('engine_tool_status',{'engine':'laravel'})
     assert tools['installed']
     assert any(kit['id']=='none' for kit in tools['starter_kits'])
     assert any(field['id']=='assets' and any(c['id']=='no' for c in field['choices'])
                for field in tools['installer_options'])
     payload=project_payload(LARAVEL)
-    payload.update(engine='laravel',starter_kit='none',installer_options={'assets':'no'})
+    payload.update(engine='laravel',https=False,starter_kit='none',installer_options={'assets':'no'})
     job=rpc('create',payload)['job_id']
     for _ in range(450):
         snapshot=rpc('notification_snapshot')
         current=snapshot.get('engine_job') or {}
         if current.get('id')==job and current.get('state') in ('succeeded','failed'):
             assert current['state']=='succeeded', current.get('message','installer failed')
+            assert 'Projekt bez izolowanego HTTPS.' in current['message']
             break
         time.sleep(2)
     else:
@@ -423,7 +425,9 @@ def upgrade():
     assert db.is_file()
     with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True) as conn:
         assert conn.execute('SELECT count(*) FROM migrations').fetchone()[0]>0
-    assert app_response(LARAVEL)
+    assert app_response(LARAVEL, https=False)
+    installed = json.loads((STATE/'projects.json').read_text())[LARAVEL]
+    assert installed['https'] is False and 'isolation_id' not in installed
     assert registration_id(LARAVEL) not in (original_sqlite_id, original_db_id)
     isolation_preflight(LARAVEL)
     widgets('stopped',3)
