@@ -110,7 +110,8 @@ def load_policy():
         policy = json_object(stream.read(4097))
         if source != stamp(os.fstat(stream.fileno())):
             raise Refused('Paperclip policy changed while being read')
-    if (set(policy) - {'browser_issue_ids', 'mail_issue_ids', 'codex_issue_id'} != {
+    if (set(policy) - {'browser_issue_ids', 'mail_issue_ids', 'codex_issue_id',
+                       'complete_read_only_issue_id'} != {
             'api_port', 'api_cert_sha256', 'company_id', 'agent_id', 'projects', 'late_write_issue_ids'}
             or type(policy['api_port']) is not int or not 1024 <= policy['api_port'] <= 65535
             or not isinstance(policy['api_cert_sha256'], str)
@@ -133,6 +134,10 @@ def load_policy():
         raise Refused('Ambiguous Paperclip fixture workload')
     if 'codex_issue_id' in policy and uuid(policy['codex_issue_id']) in [*late, *browser, *mail]:
         raise Refused('Ambiguous Codex fixture assignment')
+    if 'complete_read_only_issue_id' in policy:
+        completion = uuid(policy['complete_read_only_issue_id'])
+        if completion in [*late, *browser, *mail, policy.get('codex_issue_id')]:
+            raise Refused('Ambiguous read-only completion assignment')
     policy['config_stamp'] = source
     return policy
 
@@ -166,7 +171,8 @@ class PaperclipAPI:
         self.headers = {'Authorization': 'Bearer ' + request['token'], 'X-Paperclip-Run-Id': self.run,
                         'Accept': 'application/json'}
 
-    def call(self, path, payload=None, *, deadline=None):
+    def call(self, path, payload=None, *, deadline=None, method=None):
+        method = method or ('GET' if payload is None else 'POST')
         # A dedicated local HTTPS listener uses a root-configured leaf pin.
         # Check it before sending any credential. No proxy env or redirects.
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -192,9 +198,9 @@ class PaperclipAPI:
                 headers['Content-Type'] = 'application/json'
             if deadline is not None:
                 conn.sock.settimeout(admission_time_left(deadline))
-            conn.request('GET' if body is None else 'POST', '/api/' + path, body, headers)
+            conn.request(method, '/api/' + path, body, headers)
             with conn.getresponse() as response:
-                if (response.status != (200 if payload is None else 201)
+                if (response.status != (201 if method == 'POST' else 200)
                         or response.headers.get_content_type() != 'application/json'):
                     raise Refused('Paperclip API refused the request')
                 data = response.read(MAX_API_BODY + 1)
@@ -241,9 +247,10 @@ class PaperclipAPI:
         return issue
 
     def report(self, binding, receipt, disconnected):
-        if self.active_context() != binding:
+        issue = self.active_issue()
+        if (issue['id'], issue['projectId']) != binding:
             raise Refused('Paperclip task changed before reporting')
-        issue_id, _ = binding
+        issue_id, project_id = binding
         text = f"DevStack synthetic PC-01 | {receipt['outcome']} | run {self.run}"
         if 'session_id' in receipt:
             text += (f" | session {receipt['session_id']} | generation {receipt['generation']}"
@@ -257,11 +264,28 @@ class PaperclipAPI:
                 if not isinstance(task_sha256, str) or not re.fullmatch(r'[a-f0-9]{64}', task_sha256):
                     raise Refused('Assigned Codex task result is unconfirmed')
                 text += ' | task sha256 ' + task_sha256
+        complete = receipt.pop('_complete_read_only', False) and receipt['outcome'] == 'passed'
+        if complete and (issue_id != self.policy.get('complete_read_only_issue_id')
+                         or issue.get('status') not in ('todo', 'in_progress')
+                         or issue.get('assigneeUserId') is not None or load_policy() != self.policy
+                         or (receipt['profile'], receipt['mode'], receipt['operation'])
+                         != ('read-only', 'probe', 'write denied (EROFS)')):
+            raise Refused('Paperclip read-only completion is no longer authorized')
         if disconnected():
             raise Refused('Paperclip wrapper disconnected')
-        # Paperclip only honors clientRequestId for board-authored comments.
-        # The protected claim therefore gates a single POST, with no retry.
-        saved = self.call('issues/' + issue_id + '/comments', {'body': text})
+        # The protected claim gates a single write. Never retry or fall back
+        # to a comment after an ambiguous response.
+        if complete:
+            updated = self.call('issues/' + issue_id, {'status': 'done', 'comment': text}, method='PATCH')
+            if ((updated.get('id'), updated.get('companyId'), updated.get('projectId'),
+                 updated.get('assigneeAgentId'), updated.get('status'))
+                    != (issue_id, self.company, project_id, self.agent, 'done')):
+                raise Refused('Paperclip issue completion is unconfirmed')
+            saved = updated.get('comment')
+            if not isinstance(saved, dict):
+                raise Refused('Paperclip completion receipt is unconfirmed')
+        else:
+            saved = self.call('issues/' + issue_id + '/comments', {'body': text})
         if (saved.get('issueId'), saved.get('authorAgentId'), saved.get('createdByRunId'), saved.get('body')) != (
                 issue_id, self.agent, self.run, text):
             raise Refused('Paperclip result delivery is unconfirmed')
@@ -735,8 +759,12 @@ def reserve_probe(conn, api, binding, listener, admission_revision):
         except sessions.ERRORS:
             sessions.settle_paperclip(journal, sessions.lookup(journal, sid), api.run, outcome='probe-failed')
             raise
-    return ({'outcome': 'stopped', 'session_id': sid, 'generation': grant['generation'],
-             'profile': profile, 'mode': mode}, (marker, output_fd))
+    result = {'outcome': 'stopped', 'session_id': sid, 'generation': grant['generation'],
+              'profile': profile, 'mode': mode}
+    if (issue_id == api.policy.get('complete_read_only_issue_id') and profile == 'read-only' and mode == 'probe'
+            and Path(permit['binding']['path']).name == 'executor-accept-paperclip-a'):
+        result['_complete_read_only'] = True
+    return result, (marker, output_fd)
 
 
 def release_probe(conn, api, binding, worker, result, marker, admission_revision, *, task=None):

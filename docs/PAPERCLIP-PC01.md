@@ -145,7 +145,18 @@ fresh run UUID and a current DevStack grant. The broker posts a single
 `DevStack synthetic PC-01 | <outcome> | run <UUID>` comment on behalf of its
 connected wrapper, after confirmed settlement. It adds the session,
 generation, profile and operation when available. Confirm the result from
-the issue's comments. Deadline expiry is `timed-out`. A cancelled Paperclip
+the issue's comments. To complete one synthetic Todo assignment on checkout
+A, set the optional `complete_read_only_issue_id` to that issue's UUID in the
+protected policy before granting access. Use an ID distinct from any other
+configured workload. The assigned legacy Process run records `done` and the
+receipt together only after DevStack confirms the read-only marker and EROFS
+proof and settles the sandbox. Without this opt-in, or on denial, failure, or
+interruption, the broker retains its existing reporting and leaves task status
+to Paperclip. A rejected or ambiguous completion write fails the wrapper.
+Inspect the issue for the run UUID without retrying the write. Policy changes
+require fresh approval of the project cap and grant.
+
+Deadline expiry is `timed-out`. A cancelled Paperclip
 run or disconnected wrapper may have no comment. Use the exact DevStack
 receipt to verify its cleanup. If Paperclip's POST response is lost, inspect
 the issue for the run UUID. The broker does not retry an ambiguous POST.

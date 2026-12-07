@@ -597,7 +597,8 @@ server {{
     return admin('openssl', 'x509', '-in', cert, '-noout', '-fingerprint', '-sha256').stdout.strip().split('=', 1)[1].replace(':', '').lower()
 
 
-def install_policy(port, pin, company, agent, projects, late_issues, browser_issues=(), mail_issues=(), *, codex_issue=None):
+def install_policy(port, pin, company, agent, projects, late_issues, browser_issues=(), mail_issues=(), *,
+                   codex_issue=None, complete_read_only_issue=None):
     policy = {
         'api_port': port, 'api_cert_sha256': pin, 'company_id': company, 'agent_id': agent,
         'projects': projects, 'late_write_issue_ids': late_issues,
@@ -606,6 +607,8 @@ def install_policy(port, pin, company, agent, projects, late_issues, browser_iss
         policy['browser_issue_ids'] = list(browser_issues)
     if mail_issues:
         policy['mail_issue_ids'] = list(mail_issues)
+    if complete_read_only_issue:
+        policy['complete_read_only_issue_id'] = complete_read_only_issue
     if codex_issue:
         policy['codex_issue_id'] = codex_issue
         temporary = POLICY.with_suffix('.ci-next')
@@ -1271,6 +1274,37 @@ with registry_lock():
         verify_drain(self.session)
         self.record(name, issue=issue, run=run, session=self.session, comment=comment, operation=operation)
 
+    def complete_read_only(self, issue):
+        name = 'read-only-todo-completes-once'
+        operation = 'write denied (EROFS)'
+        marker = self.root / 'pc01-marker.txt'
+        before = marker.read_bytes()
+        run = self.paperclip.start_unassigned_task(self.agent, issue, allow_initial_liveness=True)
+        comment = self.result(name, issue, run, 'passed', operation=operation, session=self.session)
+        settled = self.settlement(self.session, run, 'authorized', 'passed')
+        assert settled['operation'] == operation
+        verify_drain(self.session)
+        path = 'issues/' + issue
+        # The pinned release schedules its first disposition repair with no
+        # delay. Observe both durable wake requests and runs after completion,
+        # without closing the issue from the board or pausing the agent.
+        until_observed = time.monotonic() + 6
+        while True:
+            task = self.paperclip.request(path)
+            assert (task['status'], task['assigneeAgentId']) == ('done', self.agent)
+            assert [row['runId'] for row in self.paperclip.request(path + '/runs')] == [run]
+            wakes = self.paperclip.request(path + '/diagnostics/wakes')
+            assert not wakes['truncatedSections']['wakeRequests']
+            assert all(event.get('source') != 'automation' for event in wakes['events']
+                       if event['kind'] == 'wake_request'), 'a corrective wake was requested'
+            if time.monotonic() >= until_observed:
+                break
+            time.sleep(0.5)
+        assert [row['id'] for row in self.paperclip.receipts(issue, run, self.agent)] == [comment]
+        assert marker.read_bytes() == before and not (self.root / 'pc01-write-probe.txt').exists()
+        self.record(name, keep_issue=True, issue=issue, run=run, comment=comment, session=self.session,
+                    operation=operation, issue_status='done', run_count=1, repair_wakeup=False)
+
     def arm(self, name):
         issue = self.late[name]
         for file in CONTROL_FILES:
@@ -1873,7 +1907,7 @@ with registry_lock():
         change(project_a, 'developer', scopes[project_a]['revision'], services=prior[project_a]['services'])
         change(project_b, 'none', scopes[project_b]['revision'])
 
-    def run(self):
+    def run(self, completion_issue):
         initial_b = (PROJECTS / B / 'pc01-marker.txt').read_bytes()
         self.denied('no-grant')
         self.denied('unmapped-project', project='unmapped')
@@ -1890,6 +1924,7 @@ with registry_lock():
         self.cap_denied('project-cap-positive-no-grant')
         self.grant('read-only')
         self.allowed('read-only', 'write denied (EROFS)')
+        self.complete_read_only(completion_issue)
         self.check_cap_release('project-cap-release-control', cap)
         cap = self.check_cap_release('project-cap-before-release', cap, 'developer')
         cap = self.check_cap_release('project-cap-downgrade-before-release', cap, 'read-only')
@@ -2368,6 +2403,7 @@ def main(work, node):
             late[MAINTENANCE_MULTI_CASE] = paperclip.issue(company, projects[A], agent, MAINTENANCE_MULTI_CASE)
             late[MAINTENANCE_MAIL_CASE] = paperclip.issue(company, projects[B], agent, MAINTENANCE_MAIL_CASE)
             mail_workloads.add(MAINTENANCE_MAIL_CASE)
+        completion_issue = paperclip.issue(company, projects[A], None, 'Read-only A completes once', status='todo')
         Paperclip(origin, authenticated=False).request('issues/' + late['stop'] + '/comments', status=404)
         tls_port = claim_port()
         managed_proxy = True
@@ -2381,14 +2417,14 @@ def main(work, node):
             workloads = [late[name] for name in sorted(browser_workloads)]
             mail = [late[name] for name in sorted(mail_workloads)]
             install_policy(tls_port, cert_pin, company, agent, {projects[slug]: key for slug, key in local.items()},
-                           late_write, workloads, mail)
+                           late_write, workloads, mail, complete_read_only_issue=completion_issue)
             admin('systemctl', 'start', SOCKET)
             state = panel.state()
             assert state['integration'] == {'state': 'unknown'} and not state['active'].get('runs')
             assert {row['name']: row['project_id'] for row in state['projects']} == local
             assert all(row['cap']['profile'] == 'none' and row['access'] == {'state': 'unknown'}
                        for row in state['projects'])
-            Cases(paperclip, company, agent, projects, local, late, gate, panel, browser).run()
+            Cases(paperclip, company, agent, projects, local, late, gate, panel, browser).run(completion_issue)
             if browser:
                 browser.finish(Path(os.environ['PC01_EVIDENCE_DIR']) / 'browser.json')
     finally:
