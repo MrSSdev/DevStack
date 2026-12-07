@@ -17,6 +17,7 @@ backend/public/index.html
 backend/public/assets/
 # Vite copies these from frontend/public during every build.
 /backend/public/manifest.webmanifest
+/backend/public/panel-local.webmanifest
 /backend/public/sw.js
 /backend/public/pwa/
 **/__pycache__/
