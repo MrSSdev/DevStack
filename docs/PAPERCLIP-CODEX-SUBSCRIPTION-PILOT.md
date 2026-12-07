@@ -64,27 +64,49 @@ the exact session cgroup.
 
 ## Owner handoff after CI and review
 
-Keep the issue unassigned. After separate approval to deploy the reviewed
-revision, prepare the pinned binary and the dedicated `devstack-pc01-codex`
-user with an empty mode-0700 Linux `CODEX_HOME` at
-`/var/lib/devstack-pc01-codex/home`. In an owner-operated terminal, run the
-[stock native sign-in flow](https://learn.chatgpt.com/docs/auth)
-as that non-root user with the dedicated home, `umask 077`, a clean
-environment, the built-in provider, ChatGPT-only login and file credential
-storage. Keep logs and SQLite in private disposable scratch. Use the private
-loopback callback or native device auth if the account allows it. Complete
-sign-in yourself and close that login process before authorizing a run.
-The application home accepts only the stock private auth files and empty
-configuration mount placeholders.
+Keep the issue unassigned. If native sign-in already succeeded, retain that
+session. For a future owner-operated sign-in, use the pinned binary as the
+dedicated non-root `devstack-pc01-codex` user in an ordinary WSL terminal.
+Start with a clean environment and `umask 077`. Keep `CODEX_HOME` at
+`/var/lib/devstack-pc01-codex/home` (0700). Under a fresh private Linux
+scratch directory created with `mktemp -d`, create a separate 0700 `HOME`
+and private `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`,
+`XDG_CACHE_HOME` and `TMPDIR`. Send the stock `sqlite_home` and `log_dir`
+to scratch as well. Use ChatGPT-only login with file credential storage
+and the exact approved `forced_chatgpt_workspace_id`.
 
-Use ordinary WSL networking in the dedicated context. For Business Pro Lite,
-apply the same stock `forced_chatgpt_workspace_id` to the owner login context.
-Confirm `codex login status`, then use stock App Server stdio with
-`account/read` and `refreshToken: false`, followed by
-`account/rateLimits/read`. Confirm the plan, enrolled identity, approved route,
-included usage and unavailable paid credits using only status summaries. Keep
-identifiers and tokens out of logs and chat. Check that purchased credits and
-automatic recharge are unavailable. These reads use no inference and cannot
-lock billing state for a later request. If the stock responses are
-inconclusive, keep the issue unassigned. Authorize the single disposable
-read-only issue only after every check passes.
+Set `BROWSER=/usr/bin/true` in that clean environment before invoking stock
+`codex login`. Codex 0.170.0 uses
+[webbrowser 1.2.4](https://docs.rs/webbrowser/1.2.4/webbrowser/), which honors
+`BROWSER` on Linux/WSL. Open the link printed by Codex in the owner's
+Windows browser and complete the native loopback flow. Use stock device
+auth only if the loopback route is unavailable and the workspace permits
+it. Keep the link and codes local. Close the login process before
+authorizing a run.
+
+The persistent home accepts stock private auth files and empty configuration
+mount placeholders only. It also accepts the exact empty mode-0600
+`auth.json.lock` with the dedicated owner and one link. Stock Codex uses
+that lock during credential commits. Preserve it together with `auth.json`
+and `auth.lock`. App Server places `HOME`, logs and SQLite in its private
+ephemeral mount, with `TMPDIR` set to the parent of its mounted `CODEX_HOME`.
+Stock 0.170.0 then skips creating optional arg0 aliases in persistent state.
+
+### Existing sign-in residue (requires separate approval)
+
+With the pilot disabled and no login, browser or App Server process running
+under the dedicated UID, verify the top-level `tmp`, `.config` and `.local`
+entries are still the exact observed directories. If approved, use a fresh
+mode-0700 directory on the same Linux filesystem, owned by the dedicated UID,
+and move only those three directories there as opaque trees, preserving their
+names and permissions. Stop if any entry is a symlink, ownership or type
+differs, or a destination exists. Keep the archive private: the browser
+profile may contain credentials. Do not inspect, copy out, or delete its
+contents. Leave the stock auth files and both locks in place.
+
+Before live assignment, confirm `codex login status` in the dedicated
+context. Use stock `account/read` with `refreshToken: false`, then
+`account/rateLimits/read`, and summarize only the approved plan, identity
+match, route and usage/credits statuses. The checks use no inference and
+cannot lock billing state for a later request. Keep the issue unassigned if
+any gate is inconclusive. Confirm auto-recharge is off separately.

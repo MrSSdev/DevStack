@@ -441,6 +441,11 @@ class SubscriptionAccount(unittest.TestCase):
                                 ('OPENAI_API_KEY', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY')))
             self.assertFalse(any('example.test' in arg for arg in cmd))
             self.assertEqual(cmd[cmd.index('CODEX_EXEC_SERVER_URL') + 1], 'none')
+            env = {cmd[i + 1]: cmd[i + 2] for i, flag in enumerate(cmd) if flag == '--setenv'}
+            self.assertEqual((env['HOME'], env['CODEX_HOME'], env['TMPDIR']),
+                             ('/state/tmp', fixture.APP_HOME, '/state'))
+            state = cmd.index('/state')
+            self.assertEqual(cmd[state - 5:state], ['--perms', '0700', '--size', str(fixture.APP_STATE_BYTES), '--tmpfs'])
             for mount in ('/etc/resolv.conf', '/etc/hosts', str(fixture.SYSTEM_CA),
                           '/etc/codex/requirements.toml', fixture.APP_HOME + '/.env'):
                 self.assertTrue(any(cmd[i:i+1] == ['--ro-bind'] and cmd[i+2] == mount for i in range(len(cmd) - 2)))
@@ -499,3 +504,39 @@ class SubscriptionAccount(unittest.TestCase):
                 (home / 'hooks.json').write_text('{}')
                 with self.assertRaisesRegex(ValueError, 'Unexpected file'):
                     fixture.validate_subscription_home(account)
+
+    def test_subscription_home_allows_only_the_exact_stock_commit_lock(self):
+        account = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
+        for kind in ('valid', 'directory', 'symlink', 'hardlink', 'owner', 'mode', 'nonempty'):
+            with self.subTest(kind=kind), TemporaryDirectory() as work:
+                home = Path(work) / 'home'
+                home.mkdir(mode=0o700)
+                lock = home / 'auth.json.lock'
+                if kind == 'directory':
+                    lock.mkdir(mode=0o700)
+                elif kind == 'symlink':
+                    lock.symlink_to('absent')
+                else:
+                    lock.write_bytes(b'not empty' if kind == 'nonempty' else b'')
+                    lock.chmod(0o640 if kind == 'mode' else 0o600)
+                    if kind == 'hardlink':
+                        os.link(lock, Path(work) / 'other-link')
+                real_lstat = Path.lstat
+
+                def lstat(path):
+                    info = real_lstat(path)
+                    if path == lock and kind == 'owner':
+                        fields = list(info)
+                        fields[4] = account.pw_uid + 1
+                        return os.stat_result(fields)
+                    return info
+
+                with patch.object(fixture, 'SUBSCRIPTION_HOME', home), \
+                        patch('project_isolation_preflight.protected_parents'), \
+                        patch.object(fixture.os, 'getgrouplist', return_value=[account.pw_gid]), \
+                        patch.object(Path, 'lstat', lstat):
+                    if kind == 'valid':
+                        fixture.validate_subscription_home(account)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'Unexpected file'):
+                            fixture.validate_subscription_home(account)

@@ -628,6 +628,7 @@ def app_sandbox(config, *, tls=False, private_home=None, subscription=False):
     argv.extend(('--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib',
                  '--symlink', 'usr/lib64', '/lib64', '--proc', '/proc',
                  '--remount-ro', '/proc', '--dev-bind', '/dev/null', '/dev/null',
+                 *(['--perms', '0700'] if subscription else []),
                  '--size', str(APP_STATE_BYTES), '--tmpfs', '/state',
                  '--perms', '0700', '--dir', APP_HOME,
                  '--perms', '0700', '--dir', '/state/tmp',
@@ -652,10 +653,13 @@ def app_sandbox(config, *, tls=False, private_home=None, subscription=False):
                      '--ro-bind', str(config / 'requirements.toml'), '/etc/codex/requirements.toml',
                      '--setenv', 'CODEX_CA_CERTIFICATE', str(SYSTEM_CA),
                      '--setenv', 'CODEX_EXEC_SERVER_URL', 'none'))
+    # Stock 0.170.0 skips optional arg0 aliases when CODEX_HOME is under
+    # TMPDIR. Keep its temporary files and HOME outside the persistent mount.
+    scratch_parent = '/state' if subscription else '/state/tmp'
     argv.extend(('--remount-ro', '/', '--chdir', APP_HOME,
                  '--setenv', 'PATH', '/usr/bin:/bin', '--setenv', 'LANG', 'C.UTF-8',
-                 '--setenv', 'HOME', APP_HOME, '--setenv', 'CODEX_HOME', APP_HOME,
-                 '--setenv', 'TMPDIR', '/state/tmp', '--'))
+                 '--setenv', 'HOME', '/state/tmp' if subscription else APP_HOME,
+                 '--setenv', 'CODEX_HOME', APP_HOME, '--setenv', 'TMPDIR', scratch_parent, '--'))
     if private_home is None or subscription:
         argv.extend((EXEC_CODEX, 'app-server', '--listen', 'stdio://'))
     else:
@@ -727,7 +731,8 @@ def validate_subscription_home(account):
         leaf = entry.lstat()
         if (not stat.S_ISREG(leaf.st_mode) or leaf.st_nlink != 1 or (leaf.st_uid, leaf.st_gid) != owner
                 or (entry.name in ('auth.json', 'auth.lock') and leaf.st_mode & 0o077)
-                or (entry.name not in ('auth.json', 'auth.lock')
+                or (entry.name == 'auth.json.lock' and (stat.S_IMODE(leaf.st_mode) != 0o600 or leaf.st_size != 0))
+                or (entry.name not in ('auth.json', 'auth.lock', 'auth.json.lock')
                     and (entry.name not in ('config.toml', 'environments.toml', '.env') or leaf.st_size != 0))):
             raise ValueError('Unexpected file in subscription CODEX_HOME')
 
