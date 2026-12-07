@@ -33,7 +33,8 @@ printf 'allow-passwordless\n' | sudo tee /etc/devstack/engine-access.mode >/dev/
 sudo bash scripts/install-mailpit.sh
 sudo install -m 0644 /var/lib/devstack/ca/rootCA.pem /usr/local/share/ca-certificates/devstack-activation.crt
 sudo update-ca-certificates
-printf '127.0.0.1 devstack.test isolation-livewire.test isolation-sibling.test\n' | sudo tee -a /etc/hosts
+printf '127.0.0.1 devstack.test isolation-livewire.test isolation-sibling.test isolation-auto.test isolation-ordinary.test isolation-failed.test\n' |
+    sudo tee -a /etc/hosts
 mkdir -p "$HOME/.pki/nssdb"
 certutil -N --empty-password -d "sql:$HOME/.pki/nssdb"
 certutil -A -d "sql:$HOME/.pki/nssdb" -n DevStack-activation -t 'C,,' -i /usr/local/share/ca-certificates/devstack-activation.crt

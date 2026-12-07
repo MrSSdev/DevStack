@@ -1,10 +1,18 @@
 """Engine coordinator tests; no root, systemd, network or Composer required."""
+from contextlib import ExitStack, nullcontext
 import importlib.util
+import json
 import pathlib
+import queue
+import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "daemon"))
+import paperclip_project_cap as caps
+import project_pilot as pilot
 
 spec = importlib.util.spec_from_file_location(
     "engine_daemon", pathlib.Path(__file__).resolve().parents[1] / "daemon" / "devstackd.py"
@@ -14,6 +22,181 @@ spec.loader.exec_module(d)
 
 
 class EngineJobTests(unittest.TestCase):
+    def create_installer_project(self, *, database=False, https=True, failure=None, backend_error=None):
+        slug = "demo"
+        neighbor = {"project_id": "a" * 32, "engine_status": "ready"}
+        tool = {"installed": "5.33.0", "starter_kits": [{"id": "none", "label": "Blade"}],
+                "installer_options": []}
+        driver = "mariadb" if database else "sqlite"
+        with tempfile.TemporaryDirectory() as work, ExitStack() as stack:
+            root = pathlib.Path(work)
+
+            def use(module, name, **options):
+                return stack.enter_context(patch.object(module, name, **options))
+
+            def start_engine_phase(job, state, action, args, message, *_):
+                job.update(state=state, unit=f"devstack-engine-{job['id']}-{action}", message=message)
+                d.write_json_atomic(d.ENGINE_JOB_FILE, job)
+
+            def registration(_cfg, state, slug):
+                record = state[slug]
+                self.assertEqual(record["project_id"], record["isolation_id"])
+                self.assertTrue(pilot.supports_isolated_https(record["webroot"], record))
+                return {"isolated": True}, record["project_id"], None
+
+            def run(args):
+                if (failure == "validation" and args == ["/usr/sbin/nginx", "-t"]
+                        or failure == "reload" and args == ["/usr/bin/systemctl", "reload", "nginx"]):
+                    raise RuntimeError("private diagnostic")
+
+            use(d, "config", return_value={"dev_user": "dev", "projects_dir": str(root / "projects")})
+            use(d, "STATE_FILE", new=root / "projects.json")
+            use(d, "SECRET_FILE", new=root / "credentials.json")
+            use(d, "ENGINE_JOB_FILE", new=root / "job.json")
+            use(d, "ENGINE_DB_FILE", new=root / "reservation.json")
+            use(d, "ENGINE_RESULTS", new=queue.SimpleQueue())
+            use(d, "require_engine_auth")
+            use(d, "engine_tool_status", return_value=tool)
+            use(d, "start_engine_phase", side_effect=start_engine_phase)
+            use(d, "require_mariadb_available")
+            db = (*d.db_identifiers(slug), "fixture")
+            use(d, "reserve_engine_database", return_value=db)
+            use(d, "prepared_engine_database", return_value=db)
+            use(d, "ensure_project_paths", return_value=root / "projects" / slug / "public")
+            public_access = use(d, "grant_public_access")
+            use(d, "mkcert_for", return_value=[])
+            use(d, "request_windows_hosts_sync", return_value="")
+            deferred_fpm = use(d, "defer_php_fpm_reload")
+            use(d, "revoke_executor_sessions")
+            for name, suffix in (("site_path", ".site"), ("site_link_path", ".enabled"),
+                                 ("pool_path", ".pool"), ("legacy_fpm_socket", ".socket")):
+                use(d, name, side_effect=lambda slug, suffix=suffix: root / (slug + suffix))
+            use(d.managed_services, "action_pending", return_value=False)
+            use(pilot, "registry_lock", return_value=nullcontext())
+            use(pilot, "registration", side_effect=registration)
+            backend_check = use(pilot, "require_backend", side_effect=backend_error)
+            pair_for = use(pilot, "pair_for")
+            pair = pair_for.return_value
+            pair.start.return_value = "running"
+            if failure == "startup":
+                pair.start.side_effect = RuntimeError("private diagnostic")
+            elif failure == "backend recheck":
+                pair_for.side_effect = pilot.UnsupportedIsolationBackend("backend changed")
+            command = use(d, "run", side_effect=run)
+            d.write_json_atomic(d.STATE_FILE, {"neighbor": neighbor})
+
+            payload = {"slug": slug, "name": "Demo", "domain": "demo.test", "webroot": "public",
+                       "database": database, "https": https, "engine": "laravel", "starter_kit": "none"}
+            reply = json.loads(d.handle(json.dumps({"op": "create", "data": payload}).encode(), serialize=True))
+            self.assertTrue(reply["ok"], reply)
+            job = d.engine_job()
+            self.assertEqual(reply["result"]["job_id"], job["id"])
+            self.assertNotIn(slug, d.read_json(d.STATE_FILE))
+            source = root / "projects" / slug / "source.txt"
+            source.parent.mkdir(parents=True)
+            source.write_text("scaffolded source")
+            d.ENGINE_RESULTS.put((job["id"], job["unit"], "scaffold", {
+                "ok": True, "result": {"scaffolded": True, "driver": driver, "webroot": "public",
+                                         "installer_options": {}},
+            }))
+            d.poll_engine_results()
+            self.assertEqual(source.read_text(), "scaffolded source")
+            registry = d.read_json(d.STATE_FILE)
+            self.assertEqual(registry["neighbor"], neighbor)
+            job = d.public_engine_job()
+            site, link, pool = (root / f"{slug}.{suffix}" for suffix in ("site", "enabled", "pool"))
+            backend_unsupported = isinstance(backend_error, pilot.UnsupportedIsolationBackend)
+            if database or not https:
+                backend_check.assert_not_called()
+            else:
+                backend_check.assert_called_once_with()
+            if (backend_error is not None and not backend_unsupported) or failure == "backend recheck":
+                self.assertEqual(registry, {"neighbor": neighbor})
+                self.assertEqual(job["state"], "failed")
+                self.assertIn("Nie potwierdzono izolowanego HTTPS", job["message"])
+                self.assertFalse(any(path.exists() or path.is_symlink() for path in (site, link, pool)))
+                self.assertEqual(pair_for.call_count, int(failure == "backend recheck"))
+                command.assert_not_called()
+                deferred_fpm.assert_not_called()
+                return
+
+            project = registry[slug]
+            project_id = project["project_id"]
+            self.assertNotIn("agent_grants", project)
+            binding = "e" * 64
+            with patch.object(caps, "state_directory", return_value=root / "caps"), \
+                 patch.object(caps.sessions, "private_directory", side_effect=pathlib.Path.lstat), \
+                 patch.object(caps, "live_binding", return_value=binding):
+                cap = caps.read(project_id)
+                self.assertEqual(cap["profile"], "none")
+                for profile in ("read-only", "developer"):
+                    self.assertFalse(caps.allows(cap, profile, binding=binding))
+
+            if database or not https or backend_unsupported:
+                pair_for.assert_not_called()
+                public_access.assert_called_once()
+                deferred_fpm.assert_called_once()
+                self.assertNotIn("isolation_id", project)
+                self.assertTrue(pool.is_file() and not site.is_symlink() and link.is_symlink())
+                self.assertEqual((job["state"], project["engine_status"]), ("succeeded", "ready"))
+                if backend_unsupported:
+                    self.assertIn("Projekt dziala przez zwykle HTTPS", job["message"])
+                    self.assertIn("Bubblewrap 0.13.1 lub nowszego", job["message"])
+                    self.assertIs(project["https"], True)
+                    self.assertIn("ssl_certificate ", site.read_text())
+                else:
+                    self.assertIn("Projekt bez izolowanego HTTPS", job["message"])
+                return
+
+            self.assertEqual(project["isolation_id"], project_id)
+            self.assertFalse(pool.exists())
+            public_access.assert_called_once()
+            deferred_fpm.assert_not_called()
+            pair_for.assert_called_once_with({"isolated": True}, project_id, provision=True)
+            pair.start.assert_called_once_with()
+            expected_commands = []
+            if failure != "startup":
+                self.assertTrue(site.is_symlink())
+                self.assertIn(f"/run/devstack-pilot-{project_id}-http/sockets/http.sock", site.read_text())
+                expected_commands.append(["/usr/sbin/nginx", "-t"])
+                if failure != "validation":
+                    expected_commands.append(["/usr/bin/systemctl", "reload", "nginx"])
+            else:
+                self.assertFalse(site.exists() or site.is_symlink())
+            self.assertEqual([call.args[0] for call in command.call_args_list], expected_commands)
+            if failure:
+                self.assertEqual((job["state"], project["engine_status"]), ("failed", "failed"))
+                self.assertIn("Nie potwierdzono izolowanego HTTPS", job["message"])
+                self.assertNotIn("private diagnostic", job["message"])
+                self.assertIs(project["isolation_publish_pending"], True)
+                self.assertFalse(link.is_symlink())
+                pair.stop.assert_called_once_with()
+            else:
+                self.assertEqual((job["state"], project["engine_status"]), ("succeeded", "ready"))
+                self.assertIn("Izolowane HTTPS aktywne", job["message"])
+                self.assertNotIn("isolation_publish_pending", project)
+                self.assertTrue(link.is_symlink())
+                pair.stop.assert_not_called()
+
+    def test_create_rpc_auto_isolates_supported_laravel_and_keeps_paperclip_denied(self):
+        self.create_installer_project()
+
+    def test_create_rpc_reports_unsupported_hosting_without_enrolling(self):
+        for options in ({"database": True}, {"https": False}):
+            with self.subTest(**options):
+                self.create_installer_project(**options)
+
+    def test_create_rpc_keeps_ordinary_https_when_backend_is_known_unsupported(self):
+        self.create_installer_project(backend_error=pilot.UnsupportedIsolationBackend("old or missing"))
+
+    def test_create_rpc_fails_closed_when_backend_check_is_inconclusive(self):
+        self.create_installer_project(backend_error=ValueError("could not verify backend"))
+
+    def test_create_rpc_reports_isolation_failure_without_ordinary_fallback(self):
+        for failure in ("backend recheck", "startup", "validation", "reload"):
+            with self.subTest(failure=failure):
+                self.create_installer_project(failure=failure)
+
     def test_unit_runs_official_adapter_as_developer_not_root(self):
         with patch.object(d, "config", return_value={"dev_user": "dev"}), \
              patch.object(d.pwd, "getpwnam", return_value=SimpleNamespace(pw_uid=1000, pw_dir="/home/dev")):
