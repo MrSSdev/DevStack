@@ -17,13 +17,24 @@ $hosts = Join-Path $env:WINDIR 'System32\drivers\etc\hosts'
 $backup = 'C:\DevStack\Hosts\hosts-before-last-sync.bak'
 
 function Invoke-DevStackHostsSync {
-    $rawDomains = @(& $wsl -d Ubuntu-26.04 -u root -- python3 /opt/devstack/scripts/list-domains.py --tool-domains)
-    if ($LASTEXITCODE -ne 0) { throw 'Cannot read WSL DevStack domains.' }
+    # Windows PowerShell can turn native stderr into a terminating error under
+    # Stop. Keep diagnostics separate from domain rows and check the exit code.
+    $previousPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $rawDomains = @(& $wsl -d Ubuntu-26.04 -u root -- python3 /opt/devstack/scripts/list-domains.py --tool-domains 2>&1)
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot read WSL DevStack domains.' }
+    } finally {
+        $ErrorActionPreference = $previousPreference
+    }
     $domains = @()
     $toolDomains = @()
     foreach ($row in $rawDomains) {
         $line = ([string]$row).Trim()
-        if ($line.StartsWith('TOOL ', [StringComparison]::Ordinal)) {
+        if ($row -is [System.Management.Automation.ErrorRecord] -or
+            $line -ceq 'DevStack tool domains skipped: cannot verify tool-domains.json.') {
+            Write-Warning $line
+        } elseif ($line.StartsWith('TOOL ', [StringComparison]::Ordinal)) {
             $toolDomains += $line.Substring(5)
         } elseif ($line) {
             $domains += $line

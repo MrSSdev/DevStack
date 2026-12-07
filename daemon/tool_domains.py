@@ -66,7 +66,3 @@ def unregister(domain, write):
     aliases = read_aliases()
     if domain in aliases:
         write(ALIASES, {'domains': sorted(aliases - {domain})})
-
-
-def available_aliases():
-    return read_aliases() - project_domains(include_pending=True)

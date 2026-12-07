@@ -39,3 +39,19 @@ class PaperclipHostsTests(unittest.TestCase):
         self.assertTrue(self.matches(local, 'paperclip.local'))
         self.assertFalse(self.matches(local))
         self.assertFalse(self.matches(local.replace('paperclip.local', 'other.local'), 'other.local'))
+
+    def test_ambiguous_vhost_or_reordered_access_rules_are_rejected(self):
+        variants = {
+            'reversed access rules': VHOST.replace('allow 127.0.0.1;\n    deny all;',
+                                                   'deny all;\n    allow 127.0.0.1;'),
+            'extra access rule': VHOST.replace('deny all;', 'allow 10.0.0.0/8;\n    deny all;'),
+            'location overrides access rules': VHOST.replace('proxy_pass ', 'allow all;\n        proxy_pass '),
+            'access rules in wrong scope': VHOST.replace('    allow 127.0.0.1;\n    deny all;\n    location / {',
+                                                         '    location / {\n        allow 127.0.0.1;\n        deny all;'),
+            'include': VHOST.replace('location /', 'include settings.conf;\n    location /'),
+            'another location': VHOST.replace('location /', 'location /extra { return 200; }\n    location /'),
+            'another server block': VHOST + 'server { listen 0.0.0.0:80; }\n',
+        }
+        for scenario, config in variants.items():
+            with self.subTest(scenario=scenario):
+                self.assertFalse(self.matches(config))
