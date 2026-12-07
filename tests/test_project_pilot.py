@@ -1,4 +1,5 @@
 from pathlib import Path
+import errno
 import os
 import subprocess
 import sys
@@ -36,6 +37,43 @@ class RegisteredPilotTests(unittest.TestCase):
         spec, key, _ = self.spec(for_hosting=True, **state)
         self.assertTrue(spec['isolated'])
         self.assertEqual(key, self.key)
+
+    def test_only_confirmed_missing_or_old_backend_is_unsupported(self):
+        installed = {'package': 'installed', 'version': '0.9.0', 'binary': 'ordinary-root-owned'}
+        missing = {'package': 'not-found', 'version': None, 'binary': 'missing'}
+        with patch.object(pilot, 'package_info', return_value=missing), \
+             patch.object(pilot.subprocess, 'run') as command, \
+             self.assertRaises(pilot.UnsupportedIsolationBackend):
+            pilot.require_backend()
+        command.assert_not_called()
+        with patch.object(pilot, 'package_info', return_value=installed), \
+             patch.object(pilot.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)), \
+             self.assertRaises(pilot.UnsupportedIsolationBackend):
+            pilot.require_backend()
+        with patch.object(pilot, 'package_info', return_value=installed), \
+             patch.object(pilot.subprocess, 'run', return_value=subprocess.CompletedProcess([], 2)), \
+             self.assertRaises(subprocess.CalledProcessError):
+            pilot.require_backend()
+        for package in ({**missing, 'package': 'unknown'}, {**installed, 'binary': 'missing'}):
+            with self.subTest(package=package), patch.object(pilot, 'package_info', return_value=package), \
+                 self.assertRaises(ValueError) as raised:
+                pilot.require_backend()
+            self.assertNotIsInstance(raised.exception, pilot.UnsupportedIsolationBackend)
+
+    def test_eligible_backend_still_requires_safe_binary_and_no_capabilities(self):
+        installed = {'package': 'installed', 'version': '0.13.1', 'binary': 'ordinary-root-owned'}
+        with patch.object(pilot, 'package_info', return_value=installed) as info, \
+             patch.object(pilot.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)), \
+             patch.object(pilot.os, 'getxattr', side_effect=OSError(errno.ENODATA, 'no capabilities')) as xattr:
+            pilot.require_backend()
+            xattr.assert_called_once_with('/usr/bin/bwrap', 'security.capability')
+            xattr.side_effect = None
+            xattr.return_value = b'capability'
+            with self.assertRaisesRegex(ValueError, 'file capabilities'):
+                pilot.require_backend()
+            info.return_value = {**installed, 'binary': 'review-required'}
+            with self.assertRaisesRegex(ValueError, 'binary requires review'):
+                pilot.require_backend()
 
     def test_existing_mail_setting_not_rewritten(self):
         spec, key, account = self.spec()

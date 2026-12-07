@@ -1996,7 +1996,8 @@ def poll_engine_results() -> None:
         try:
             result = outcome['result']
             if action == 'scaffold':
-                from project_pilot import supports_isolated_https
+                from project_pilot import (UnsupportedIsolationBackend, require_backend,
+                                           supports_isolated_https)
 
                 request = job['request']
                 driver = 'mariadb' if request['database'] else 'sqlite'
@@ -2009,7 +2010,16 @@ def poll_engine_results() -> None:
                 # and persisted .env. Publish hosting only after that success.
                 prepared = prepared_engine_database(job) if request['database'] else None
                 auto_isolate = job['engine'] == 'laravel' and supports_isolated_https(request['webroot'], request)
+                unsupported_backend = False
                 try:
+                    if auto_isolate:
+                        try:
+                            require_backend()
+                        except UnsupportedIsolationBackend:
+                            # The only backend fallback is decided before any
+                            # project hosting is created. Launch checks again.
+                            auto_isolate = False
+                            unsupported_backend = True
                     create_environment(request, prepared_db=prepared, auto_isolate=auto_isolate)
                 except Exception:
                     if not auto_isolate:
@@ -2020,6 +2030,9 @@ def poll_engine_results() -> None:
                 message = engine_definition(job['engine'])['label'] + ' zainstalowany (' + driver + '). Srodowisko gotowe.'
                 if auto_isolate:
                     message += ' Izolowane HTTPS aktywne.'
+                elif unsupported_backend:
+                    message += (' Projekt dziala przez zwykle HTTPS. Izolacja wymaga zainstalowanego '
+                                'pakietu Bubblewrap 0.13.1 lub nowszego.')
                 else:
                     message += (' Projekt bez izolowanego HTTPS. Izolacja wymaga Laravel, SQLite, HTTPS, '
                                 'katalogu public i standardowej konfiguracji Nginx.')

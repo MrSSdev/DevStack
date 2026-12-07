@@ -120,12 +120,23 @@ def registration(cfg, registry, slug):
     return spec, record['project_id'], account
 
 
+class UnsupportedIsolationBackend(ValueError):
+    """A missing or too-old packaged backend, confirmed before activation."""
+
+
 def require_backend():
     package = package_info()
-    if (package['package'] != 'installed' or package['binary'] != 'ordinary-root-owned'
-            or subprocess.run(['/usr/bin/dpkg', '--compare-versions', package['version'],
-                               'ge', '0.13.1'], env=ENV, timeout=5).returncode):
-        raise ValueError('Reviewed Bubblewrap 0.13.1 or later required')
+    if package['package'] == 'not-found' and package['binary'] == 'missing':
+        raise UnsupportedIsolationBackend('Bubblewrap is not installed')
+    if package['package'] != 'installed' or package['binary'] in ('missing', 'unknown'):
+        raise ValueError('Cannot verify installed Bubblewrap package and binary')
+    comparison = subprocess.run(['/usr/bin/dpkg', '--compare-versions', package['version'],
+                                 'ge', '0.13.1'], env=ENV, timeout=5)
+    if comparison.returncode == 1:
+        raise UnsupportedIsolationBackend('Reviewed Bubblewrap 0.13.1 or later required')
+    comparison.check_returncode()
+    if package['binary'] != 'ordinary-root-owned':
+        raise ValueError('Bubblewrap binary requires review')
     try:
         cap = os.getxattr('/usr/bin/bwrap', 'security.capability')
     except OSError as exc:

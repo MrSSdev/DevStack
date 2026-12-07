@@ -127,17 +127,16 @@ def project_payload(slug, database=False):
             'database':database,'https':True,'local_mail':False,'engine':'none'}
 
 
-def app_response(slug, *, https=True):
-    scheme, port = ('https', 443) if https else ('http', 80)
-    tls = ('--cacert', str(STATE/'ca/rootCA.pem')) if https else ()
+def app_response(slug):
     for _ in range(30):
         result = run('/usr/bin/curl','-fsS','--noproxy','*','--max-time','5',
-                     *tls, '--resolve',f'{slug}.test:{port}:127.0.0.1', f'{scheme}://{slug}.test/',
+                     '--cacert',str(STATE/'ca/rootCA.pem'),
+                     '--resolve',slug+'.test:443:127.0.0.1','https://'+slug+'.test/',
                      check=False)
         if result.returncode == 0:
             return result.stdout
         time.sleep(1)
-    raise AssertionError(f'{scheme.upper()} fixture did not become ready: {slug}')
+    raise AssertionError('HTTPS fixture did not become ready: '+slug)
 
 
 def read_widget(version):
@@ -401,22 +400,23 @@ def upgrade():
     assert all(path.read_bytes()==data for path,data in original.items())
     assert Path('/etc/nginx/sites-available/devstack-'+DB_SLUG+'.conf').is_file()
     journal()
-    # Keep this core-only fixture on ordinary HTTP. The Bubblewrap backport
-    # fixture separately verifies Laravel on isolated HTTPS.
+    # Keep the original HTTPS regression on a stock Ubuntu 24.04 runner.
+    # Bubblewrap backport CI separately verifies activation with the approved backend.
     tools=rpc('engine_tool_status',{'engine':'laravel'})
     assert tools['installed']
     assert any(kit['id']=='none' for kit in tools['starter_kits'])
     assert any(field['id']=='assets' and any(c['id']=='no' for c in field['choices'])
                for field in tools['installer_options'])
     payload=project_payload(LARAVEL)
-    payload.update(engine='laravel',https=False,starter_kit='none',installer_options={'assets':'no'})
+    payload.update(engine='laravel',starter_kit='none',installer_options={'assets':'no'})
     job=rpc('create',payload)['job_id']
     for _ in range(450):
         snapshot=rpc('notification_snapshot')
         current=snapshot.get('engine_job') or {}
         if current.get('id')==job and current.get('state') in ('succeeded','failed'):
             assert current['state']=='succeeded', current.get('message','installer failed')
-            assert 'Projekt bez izolowanego HTTPS.' in current['message']
+            assert 'Projekt dziala przez zwykle HTTPS.' in current['message']
+            assert 'Bubblewrap 0.13.1 lub nowszego.' in current['message']
             break
         time.sleep(2)
     else:
@@ -425,11 +425,37 @@ def upgrade():
     assert db.is_file()
     with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True) as conn:
         assert conn.execute('SELECT count(*) FROM migrations').fetchone()[0]>0
-    assert app_response(LARAVEL, https=False)
+    assert app_response(LARAVEL)
     installed = json.loads((STATE/'projects.json').read_text())[LARAVEL]
-    assert installed['https'] is False and 'isolation_id' not in installed
+    assert installed['https'] is True and 'isolation_id' not in installed
+    assert 'isolation_publish_pending' not in installed and not installed.get('agent_grants')
     assert registration_id(LARAVEL) not in (original_sqlite_id, original_db_id)
     isolation_preflight(LARAVEL)
+    proof = '''
+import sys
+sys.path.insert(0, '/opt/devstack/daemon')
+import paperclip_project_cap as caps
+import project_executor_sessions as sessions
+from paperclip_pc01 import AGENT
+from project_pilot import registry_lock
+from project_registered_executor import current_registration
+project = sys.argv[1]
+with registry_lock():
+    current, intent = caps.records(project)
+    assert current['profile'] == 'none' and intent is None
+    cap = caps.read(project)
+    assert cap['profile'] == 'none'
+    assert not any(caps.allows(cap, mode, binding=cap['binding']) for mode in ('read-only', 'developer'))
+    assert sessions.read_permit(sessions.permit_path(project, AGENT)) is None
+    try:
+        current_registration(project)
+    except ValueError as exc:
+        assert str(exc) == 'Registration does not have isolated HTTPS', str(exc)
+    else:
+        raise AssertionError('Executor accepted ordinary HTTPS')
+'''
+    run('/usr/bin/python3', '-I', '-S', '-B', '-c', proof, installed['project_id'])
+    print('PASS: Unsupported Bubblewrap retains the original Laravel HTTPS host and denies AI', flush=True)
     widgets('stopped',3)
     assert optional_snapshot('stopped') == before
     # Only this explicit user-equivalent action may start MariaDB/Redis.

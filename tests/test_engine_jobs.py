@@ -22,7 +22,7 @@ spec.loader.exec_module(d)
 
 
 class EngineJobTests(unittest.TestCase):
-    def create_installer_project(self, *, database=False, https=True, failure=None):
+    def create_installer_project(self, *, database=False, https=True, failure=None, backend_error=None):
         slug = "demo"
         neighbor = {"project_id": "a" * 32, "engine_status": "ready"}
         tool = {"installed": "5.33.0", "starter_kits": [{"id": "none", "label": "Blade"}],
@@ -74,11 +74,14 @@ class EngineJobTests(unittest.TestCase):
             use(d.managed_services, "action_pending", return_value=False)
             use(pilot, "registry_lock", return_value=nullcontext())
             use(pilot, "registration", side_effect=registration)
+            backend_check = use(pilot, "require_backend", side_effect=backend_error)
             pair_for = use(pilot, "pair_for")
             pair = pair_for.return_value
             pair.start.return_value = "running"
             if failure == "startup":
                 pair.start.side_effect = RuntimeError("private diagnostic")
+            elif failure == "backend recheck":
+                pair_for.side_effect = pilot.UnsupportedIsolationBackend("backend changed")
             command = use(d, "run", side_effect=run)
             d.write_json_atomic(d.STATE_FILE, {"neighbor": neighbor})
 
@@ -100,6 +103,23 @@ class EngineJobTests(unittest.TestCase):
             self.assertEqual(source.read_text(), "scaffolded source")
             registry = d.read_json(d.STATE_FILE)
             self.assertEqual(registry["neighbor"], neighbor)
+            job = d.public_engine_job()
+            site, link, pool = (root / f"{slug}.{suffix}" for suffix in ("site", "enabled", "pool"))
+            backend_unsupported = isinstance(backend_error, pilot.UnsupportedIsolationBackend)
+            if database or not https:
+                backend_check.assert_not_called()
+            else:
+                backend_check.assert_called_once_with()
+            if (backend_error is not None and not backend_unsupported) or failure == "backend recheck":
+                self.assertEqual(registry, {"neighbor": neighbor})
+                self.assertEqual(job["state"], "failed")
+                self.assertIn("Nie potwierdzono izolowanego HTTPS", job["message"])
+                self.assertFalse(any(path.exists() or path.is_symlink() for path in (site, link, pool)))
+                self.assertEqual(pair_for.call_count, int(failure == "backend recheck"))
+                command.assert_not_called()
+                deferred_fpm.assert_not_called()
+                return
+
             project = registry[slug]
             project_id = project["project_id"]
             self.assertNotIn("agent_grants", project)
@@ -112,16 +132,20 @@ class EngineJobTests(unittest.TestCase):
                 for profile in ("read-only", "developer"):
                     self.assertFalse(caps.allows(cap, profile, binding=binding))
 
-            job = d.public_engine_job()
-            site, link, pool = (root / f"{slug}.{suffix}" for suffix in ("site", "enabled", "pool"))
-            if database or not https:
+            if database or not https or backend_unsupported:
                 pair_for.assert_not_called()
                 public_access.assert_called_once()
                 deferred_fpm.assert_called_once()
                 self.assertNotIn("isolation_id", project)
                 self.assertTrue(pool.is_file() and not site.is_symlink() and link.is_symlink())
                 self.assertEqual((job["state"], project["engine_status"]), ("succeeded", "ready"))
-                self.assertIn("Projekt bez izolowanego HTTPS", job["message"])
+                if backend_unsupported:
+                    self.assertIn("Projekt dziala przez zwykle HTTPS", job["message"])
+                    self.assertIn("Bubblewrap 0.13.1 lub nowszego", job["message"])
+                    self.assertIs(project["https"], True)
+                    self.assertIn("ssl_certificate ", site.read_text())
+                else:
+                    self.assertIn("Projekt bez izolowanego HTTPS", job["message"])
                 return
 
             self.assertEqual(project["isolation_id"], project_id)
@@ -162,8 +186,14 @@ class EngineJobTests(unittest.TestCase):
             with self.subTest(**options):
                 self.create_installer_project(**options)
 
+    def test_create_rpc_keeps_ordinary_https_when_backend_is_known_unsupported(self):
+        self.create_installer_project(backend_error=pilot.UnsupportedIsolationBackend("old or missing"))
+
+    def test_create_rpc_fails_closed_when_backend_check_is_inconclusive(self):
+        self.create_installer_project(backend_error=ValueError("could not verify backend"))
+
     def test_create_rpc_reports_isolation_failure_without_ordinary_fallback(self):
-        for failure in ("startup", "validation", "reload"):
+        for failure in ("backend recheck", "startup", "validation", "reload"):
             with self.subTest(failure=failure):
                 self.create_installer_project(failure=failure)
 

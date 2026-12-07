@@ -921,13 +921,16 @@ isolation is configured. Managed deletion stops the runtime and retains the
 developer's files. Re-creation has a new registration.
 
 After the official installer finishes scaffolding a new standard Laravel
-HTTPS/public project with SQLite, DevStack starts the registered isolated
-runtime before reporting the job ready. This path publishes the isolated
-route without creating a shared FPM pool. An unconfirmed activation is an
-installer failure and the developer's source is retained. The installer
-reports ordinary hosting explicitly for Laravel settings outside the
-supported scope. Existing projects keep their current hosting mode. Creating
-a project or starting its runtime does not grant Paperclip access.
+HTTPS/public project with SQLite, DevStack checks the reviewed Bubblewrap
+prerequisite before publishing hosting. A confirmed missing package or
+installed version older than 0.13.1 keeps ordinary HTTPS. The installer
+reports the Bubblewrap requirement. On an eligible backend, DevStack starts
+the registered isolated runtime and publishes its route without creating a
+shared FPM pool. A failed backend check or activation is an installer error
+and retains the developer's source. The installer also reports ordinary
+hosting for Laravel settings outside the supported scope. Existing projects
+keep their current hosting mode. Creating a project or starting its runtime
+does not grant Paperclip access.
 
 The existing `local_mail` project opt-in enables SMTP access on activation.
 Systemd's socket activation helper and socket proxy connect the sandbox's
