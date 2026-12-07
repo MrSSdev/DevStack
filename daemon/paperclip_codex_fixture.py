@@ -1,6 +1,6 @@
 """Enrolled stock App Server tasks in the existing PC-01 executor cgroup."""
 import base64
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 import hmac
 import http.server
@@ -31,6 +31,9 @@ TLS_RELAY = '/usr/lib/systemd/systemd-socket-proxyd'
 RELAY_ACCOUNT = 'nobody'
 SUBSCRIPTION_HOME = Path('/var/lib/devstack-pc01-codex/home')
 SYSTEM_CA = Path('/etc/ssl/certs/ca-certificates.crt')
+SYSTEM_RESOLVER = Path('/etc/resolv.conf')
+WSL_RESOLVER = Path('/mnt/wsl/resolv.conf')
+RESOLVER_BYTES = 16 * 1024
 SUBSCRIPTION_OUTPUT = b'before\n'
 BUSINESS_PRO_LITE = 'self_serve_business_prolite'
 TLS_PORT = 43143
@@ -616,7 +619,58 @@ def advance_private_canary(home):
             raise ValueError('Private state replacement was incomplete')
 
 
-def app_sandbox(config, *, tls=False, private_home=None, subscription=False):
+@contextmanager
+def subscription_resolver():
+    from project_isolation_preflight import DIR_FLAGS, mount_id, protected_control, protected_parents
+
+    protected_parents(SYSTEM_RESOLVER)
+    link = SYSTEM_RESOLVER.lstat()
+    if not stat.S_ISLNK(link.st_mode) or os.readlink(SYSTEM_RESOLVER) != str(WSL_RESOLVER):
+        source = SYSTEM_RESOLVER.resolve(strict=True)
+        protected_parents(source)
+        protected_control(source, directory=False)
+        yield ('--ro-bind', str(source), str(SYSTEM_RESOLVER)), ()
+        return
+
+    # WSL init creates this link into its shared tmpfs. The sticky root-owned
+    # mount protects the root-owned file, but other names there are untrusted.
+    if (link.st_uid or link.st_gid or link.st_nlink != 1
+            or not os.uname().release.endswith('-microsoft-standard-WSL2')):
+        raise ValueError('Unexpected WSL resolver link')
+    shared = WSL_RESOLVER.parent
+    protected_parents(shared)
+    with ExitStack() as opened:
+        directory = os.open(shared, DIR_FLAGS)
+        opened.callback(os.close, directory)
+        info = os.fstat(directory)
+        shared_id = mount_id(directory)
+        mounts = (line.split() for line in Path('/proc/self/mountinfo').read_text().splitlines())
+        if (info.st_uid or info.st_gid or stat.S_IMODE(info.st_mode) != 0o1777
+                or not any(row[0] == str(shared_id) and row[3:5] == ['/', str(shared)]
+                           and row[row.index('-') + 1] == 'tmpfs' for row in mounts)):
+            raise ValueError('Unexpected WSL resolver mount')
+        leaf = os.open(WSL_RESOLVER.name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+        opened.callback(os.close, leaf)
+        info = os.fstat(leaf)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_gid or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o644 or not 0 < info.st_size <= RESOLVER_BYTES
+                or mount_id(leaf) != shared_id):
+            raise ValueError('Unexpected WSL resolver file')
+        with open(f'/proc/self/fd/{leaf}', 'rb') as stream:
+            data = stream.read(RESOLVER_BYTES + 1)
+            after = os.fstat(stream.fileno())
+        if (len(data) != info.st_size or after.st_mtime_ns != info.st_mtime_ns
+                or after.st_ctime_ns != info.st_ctime_ns):
+            raise ValueError('WSL resolver changed during snapshot')
+
+    with os.fdopen(os.memfd_create('devstack-wsl-resolver', os.MFD_CLOEXEC), 'w+b') as snapshot:
+        snapshot.write(data)
+        snapshot.seek(0)
+        fd = snapshot.fileno()
+        yield ('--perms', '0644', '--ro-bind-data', str(fd), str(SYSTEM_RESOLVER)), (fd,)
+
+
+def app_sandbox(config, *, tls=False, private_home=None, subscription=False, resolver_mount=()):
     # No checkout, developer home, /run or system bus. A dedicated account
     # home can be mounted here only; scratch remains a per-run tmpfs.
     argv = ['/usr/bin/bwrap', '--unshare-user', '--disable-userns', '--unshare-pid',
@@ -644,7 +698,10 @@ def app_sandbox(config, *, tls=False, private_home=None, subscription=False):
     if subscription:
         from project_isolation_preflight import protected_control, protected_parents
 
-        for destination in (Path('/etc/resolv.conf'), Path('/etc/hosts'), SYSTEM_CA):
+        if not resolver_mount:
+            raise ValueError('Missing subscription resolver')
+        argv.extend(resolver_mount)
+        for destination in (Path('/etc/hosts'), SYSTEM_CA):
             source = destination.resolve(strict=True)
             protected_parents(source)
             protected_control(source, directory=False)
@@ -760,10 +817,12 @@ def run_subscription(work, mapping, account, command, checkout_fds, deadline, ex
             entry.chmod(0o444)
         config.chmod(0o755)
         require_live_lease(deadline)
-        app = subprocess.Popen(app_sandbox(config, private_home=SUBSCRIPTION_HOME, subscription=True),
-                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                               pass_fds=descriptors, cwd='/', env=env, umask=0o077,
-                               **identity(account.pw_uid, account.pw_gid))
+        with subscription_resolver() as (resolver_mount, resolver_fds):
+            app = subprocess.Popen(app_sandbox(config, private_home=SUBSCRIPTION_HOME, subscription=True,
+                                               resolver_mount=resolver_mount),
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   pass_fds=(*descriptors, *resolver_fds), cwd='/', env=env, umask=0o077,
+                                   **identity(account.pw_uid, account.pw_gid))
         worker.stdin.close()
         worker.stdout.close()
         os.close(proof_writer)

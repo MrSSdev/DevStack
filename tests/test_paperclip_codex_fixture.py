@@ -5,6 +5,7 @@ from contextlib import redirect_stdout
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 import tomllib
 from tempfile import TemporaryDirectory
@@ -434,7 +435,8 @@ class SubscriptionAccount(unittest.TestCase):
             with patch.dict(os.environ, {'HTTPS_PROXY': 'http://example.test:3128', 'ALL_PROXY': 'http://example.test:80',
                                          'CODEX_EXEC_SERVER_URL': 'wss://example.test/exec', 'OPENAI_API_KEY': 'fixture'}), \
                     patch('project_isolation_preflight.protected_parents'), patch('project_isolation_preflight.protected_control'):
-                cmd = fixture.app_sandbox(config, private_home=fixture.SUBSCRIPTION_HOME, subscription=True)
+                cmd = fixture.app_sandbox(config, private_home=fixture.SUBSCRIPTION_HOME, subscription=True,
+                                          resolver_mount=('--ro-bind', '/fixture-resolver', '/etc/resolv.conf'))
             self.assertNotIn('--unshare-net', cmd)
             self.assertIn('--clearenv', cmd)
             self.assertTrue(all(variable not in cmd for variable in
@@ -467,8 +469,10 @@ class SubscriptionAccount(unittest.TestCase):
             self.assertEqual(kwargs['env'], {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
             self.assertEqual(kwargs['user'], 1003)
             self.assertEqual(kwargs['umask'], 0o077)
-            reader, writer, proof = kwargs['pass_fds']
+            reader, writer, proof, resolver_fd = kwargs['pass_fds']
             self.assertEqual((reader, writer), (82, 81))
+            mount = command.index('--ro-bind-data')
+            self.assertEqual(command[mount:mount + 3], ['--ro-bind-data', str(resolver_fd), '/etc/resolv.conf'])
             os.write(proof, b'+')
             return app
 
@@ -478,15 +482,91 @@ class SubscriptionAccount(unittest.TestCase):
         with TemporaryDirectory() as work, patch.object(fixture, 'validate_subscription_home'), \
                 patch.object(fixture, 'read_released_task', return_value=fixture.subscription_task()), \
                 patch.object(fixture, 'require_live_lease'), patch.object(fixture, 'AppWire'), \
+                patch.object(fixture, 'subscription_resolver') as resolver, \
                 patch('project_isolation_preflight.protected_parents'), patch('project_isolation_preflight.protected_control'), \
                 patch.object(fixture.subprocess, 'Popen', side_effect=spawn) as launch, \
                 patch.object(fixture.socket, 'socket') as listener, \
                 patch.object(fixture.select, 'select', side_effect=lambda reads, *_: ([reads[0]], [], [])), \
                 redirect_stdout(output):
+            resolver.return_value.__enter__.return_value = (('--ro-bind-data', '83', '/etc/resolv.conf'), (83,))
             fixture.run_subscription(Path(work), mapping, account, ['isolated-executor'], (91, 92), 100, self.digest)
         self.assertEqual(launch.call_count, 2)
         listener.assert_not_called()
         self.assertIn('ready 1001 1001', output.getvalue())
+
+    def test_subscription_resolver_keeps_protected_path_validation_outside_wsl(self):
+        with TemporaryDirectory() as work:
+            path = Path(work) / 'resolv.conf'
+            path.touch()
+            with patch.object(fixture, 'SYSTEM_RESOLVER', path), \
+                    patch('project_isolation_preflight.protected_parents') as parents, \
+                    patch('project_isolation_preflight.protected_control') as control:
+                with fixture.subscription_resolver() as (mount, fds):
+                    self.assertEqual(mount, ('--ro-bind', str(path), str(path)))
+                    self.assertEqual(fds, ())
+                parents.assert_called_with(path)
+                control.assert_called_once_with(path, directory=False)
+            with patch.object(fixture, 'SYSTEM_RESOLVER', path):
+                with self.assertRaisesRegex(ValueError, 'not root-protected'), fixture.subscription_resolver():
+                    self.fail('Accepted a resolver under a writable parent')
+
+    def test_subscription_wsl_resolver_snapshots_only_the_verified_file(self):
+        data = b'nameserver 192.0.2.1\n'
+        for kind in ('valid', 'kernel', 'link-owner', 'directory-mode', 'directory-owner', 'mount-type', 'leaf-mount',
+                     'file-owner', 'file-group', 'file-mode', 'symlink', 'fifo', 'hardlink', 'empty', 'oversized'):
+            with self.subTest(kind=kind), TemporaryDirectory() as work:
+                work = Path(work)
+                shared = work / 'wsl'
+                shared.mkdir()
+                shared.chmod(0o777 if kind == 'directory-mode' else 0o1777)
+                source = shared / 'resolv.conf'
+                resolver = work / 'resolv.conf'
+                resolver.symlink_to(source)
+                if kind == 'fifo':
+                    os.mkfifo(source, 0o644)
+                elif kind == 'symlink':
+                    source.symlink_to('absent')
+                else:
+                    contents = {'empty': b'', 'oversized': b'x' * (fixture.RESOLVER_BYTES + 1)}
+                    source.write_bytes(contents.get(kind, data))
+                    source.chmod(0o666 if kind == 'file-mode' else 0o644)
+                    if kind == 'hardlink':
+                        os.link(source, shared / 'other')
+
+                def owner(info, uid=0, gid=0):
+                    return SimpleNamespace(st_mode=info.st_mode, st_nlink=info.st_nlink, st_size=info.st_size,
+                                           st_uid=uid, st_gid=gid, st_mtime_ns=info.st_mtime_ns,
+                                           st_ctime_ns=info.st_ctime_ns)
+
+                real_fstat = os.fstat
+                mountinfo = '71 70 0:34 / %s rw - %s none rw\n' % (
+                    shared, 'ext4' if kind == 'mount-type' else 'tmpfs')
+                release = '6.18-linux' if kind == 'kernel' else '6.18-microsoft-standard-WSL2'
+                link = owner(resolver.lstat(), uid=int(kind == 'link-owner'))
+
+                def fstat(fd):
+                    info = real_fstat(fd)
+                    uid = (kind == 'directory-owner' if stat.S_ISDIR(info.st_mode) else kind == 'file-owner')
+                    return owner(info, uid=int(uid), gid=int(kind == 'file-group'))
+
+                def mount_id(fd):
+                    return 72 if kind == 'leaf-mount' and not stat.S_ISDIR(real_fstat(fd).st_mode) else 71
+
+                with patch.object(fixture, 'SYSTEM_RESOLVER', resolver), patch.object(fixture, 'WSL_RESOLVER', source), \
+                        patch.object(Path, 'lstat', return_value=link), patch.object(Path, 'read_text', return_value=mountinfo), \
+                        patch.object(os, 'fstat', side_effect=fstat), patch.object(os, 'uname', return_value=SimpleNamespace(release=release)), \
+                        patch('project_isolation_preflight.protected_parents'), \
+                        patch('project_isolation_preflight.mount_id', side_effect=mount_id):
+                    if kind == 'valid':
+                        with fixture.subscription_resolver() as (mount, (fd,)):
+                            self.assertEqual(mount, ('--perms', '0644', '--ro-bind-data', str(fd), str(resolver)))
+                            source.write_bytes(b'changed after snapshot')
+                            self.assertEqual(os.read(fd, fixture.RESOLVER_BYTES), data)
+                        with self.assertRaises(OSError):
+                            os.fstat(fd)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'Unexpected WSL resolver'), fixture.subscription_resolver():
+                            self.fail(f'Accepted WSL resolver fixture {kind}')
 
     def test_subscription_home_refuses_ambient_dotenv_and_alternate_state(self):
         with TemporaryDirectory() as work:

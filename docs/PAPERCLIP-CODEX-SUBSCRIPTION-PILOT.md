@@ -54,8 +54,13 @@ responses for the owner's subscription have yet to be verified.
 
 The trusted stock App Server uses the ordinary WSL network, including LAN
 reachability. It gets the host resolver and TLS trust read-only and listens
-only on private stdio. Its environment starts empty and its persistent
-`CODEX_HOME/.env` is shadowed by a read-only empty file. The root-generated
+only on private stdio. For WSL 2's generated `/mnt/wsl/resolv.conf`, the App
+Server takes a bounded read-only snapshot at launch after verifying the
+standard symlink, root-owned sticky tmpfs and root-owned regular file.
+Leave automatic resolver generation enabled for WSL DNS tunneling.
+
+The App Server starts with an empty environment and a read-only empty file
+over its persistent `CODEX_HOME/.env`. The root-generated
 configuration disables MCP, hooks and alternate execution, and selects one
 stdio environment with no local fallback. The Exec Server stays in the
 existing read-only checkout sandbox, with its own network namespace, socket
