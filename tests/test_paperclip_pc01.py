@@ -1,6 +1,7 @@
 import base64
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -148,6 +149,80 @@ class PaperclipAuthority(unittest.TestCase):
             api.report((ISSUE, PROJECT), {'outcome': 'denied'}, lambda: False)
         self.assertEqual(read.call_count, 5)
 
+    def test_completion_policy_is_optional_and_disjoint_from_other_workloads(self):
+        base = {key: value for key, value in POLICY.items() if key != 'config_stamp'}
+        with tempfile.TemporaryDirectory() as work:
+            config = Path(work) / 'policy.json'
+            with patch.object(pilot, 'CONFIG', config), \
+                    patch.object(sessions, 'private_file', side_effect=lambda path, _: os.open(path, os.O_RDONLY)), \
+                    patch('project_isolation_preflight.protected_parents'):
+                config.write_text(json.dumps(base))
+                self.assertNotIn('complete_read_only_issue_id', pilot.load_policy())
+                for workload in ({}, {'late_write_issue_ids': [ISSUE]}, {'browser_issue_ids': [ISSUE]},
+                                 {'mail_issue_ids': [ISSUE]}, {'codex_issue_id': ISSUE}):
+                    with self.subTest(workload=workload):
+                        config.write_text(json.dumps({**base, **workload, 'complete_read_only_issue_id': ISSUE}))
+                        if workload:
+                            with self.assertRaises(pilot.Refused):
+                                pilot.load_policy()
+                        else:
+                            self.assertEqual(pilot.load_policy()['complete_read_only_issue_id'], ISSUE)
+
+    def test_read_only_completion_uses_one_status_and_receipt_patch(self):
+        policy = {**POLICY, 'complete_read_only_issue_id': ISSUE}
+        api = pilot.PaperclipAPI(policy, request())
+        body = (f'DevStack synthetic PC-01 | passed | run {RUN} | session {SID} | generation {GENERATION}'
+                ' | read-only | probe | A marker verified | write denied (EROFS)')
+        comment = {'id': COMMENT, 'issueId': ISSUE, 'authorAgentId': AGENT, 'createdByRunId': RUN, 'body': body}
+        saved = {'id': ISSUE, 'companyId': COMPANY, 'projectId': PROJECT, 'assigneeAgentId': AGENT,
+                 'status': 'done', 'comment': comment}
+        receipt = {'outcome': 'passed', 'session_id': SID, 'generation': GENERATION, 'profile': 'read-only',
+                   'mode': 'probe', 'operation': 'write denied (EROFS)', '_complete_read_only': True}
+        rows = api_rows()
+        rows[-1]['status'] = 'in_progress'
+        for response, error in ((saved, None), ({**saved, 'status': 'todo'}, pilot.Refused),
+                                ({**saved, 'comment': {**comment, 'createdByRunId': OTHER}}, pilot.Refused),
+                                (ConnectionError('ambiguous'), ConnectionError)):
+            with self.subTest(response=response), patch.object(pilot, 'load_policy', return_value=policy), \
+                    patch.object(api, 'call', side_effect=[*rows, response]) as read:
+                if error:
+                    with self.assertRaises(error):
+                        api.report((ISSUE, PROJECT), receipt.copy(), lambda: False)
+                else:
+                    self.assertEqual(api.report((ISSUE, PROJECT), receipt.copy(), lambda: False), COMMENT)
+                self.assertEqual(read.call_count, 5)
+                read.assert_called_with('issues/' + ISSUE, {'status': 'done', 'comment': body}, method='PATCH')
+
+        for latest, status in ((POLICY, 'in_progress'), (policy, 'blocked'), (policy, 'done')):
+            rows[-1]['status'] = status
+            with self.subTest(status=status, policy=latest), patch.object(pilot, 'load_policy', return_value=latest), \
+                    patch.object(api, 'call', side_effect=rows) as read, self.assertRaises(pilot.Refused):
+                api.report((ISSUE, PROJECT), receipt.copy(), lambda: False)
+            self.assertEqual(read.call_count, 4)
+
+        stopped = (f'DevStack synthetic PC-01 | stopped | run {RUN} | session {SID} | generation {GENERATION}'
+                   ' | read-only | probe')
+        with patch.object(api, 'call', side_effect=[*rows, {**comment, 'body': stopped}]) as read:
+            self.assertEqual(api.report((ISSUE, PROJECT), {**receipt, 'outcome': 'stopped'}, lambda: False), COMMENT)
+        self.assertEqual(read.call_args.args[0], 'issues/' + ISSUE + '/comments')
+
+    def test_completion_transport_uses_pinned_peer_and_accepts_patch_200(self):
+        certificate = b'synthetic leaf certificate'
+        policy = {**POLICY, 'api_cert_sha256': hashlib.sha256(certificate).hexdigest()}
+        api = pilot.PaperclipAPI(policy, request())
+        conn = Mock()
+        conn.sock.getpeercert.return_value = certificate
+        response = conn.getresponse.return_value
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.status = 200
+        response.headers.get_content_type.return_value = 'application/json'
+        response.read.return_value = b'{"status":"done"}'
+        with patch.object(pilot.http.client, 'HTTPSConnection', return_value=conn):
+            self.assertEqual(api.call('issues/' + ISSUE, {'status': 'done'}, method='PATCH'), {'status': 'done'})
+        conn.request.assert_called_once_with('PATCH', '/api/issues/' + ISSUE, b'{"status": "done"}',
+                                             {**api.headers, 'Content-Type': 'application/json'})
+
 
 class PaperclipDispatch(unittest.TestCase):
     def setUp(self):
@@ -177,6 +252,32 @@ class PaperclipDispatch(unittest.TestCase):
             self.assertEqual(pilot.run_probe(conn, api, (ISSUE, PROJECT)), {'outcome': 'denied'})
         claim.assert_called_once_with(RUN, deadline=ANY)
         dispatch.assert_not_called()
+
+    def test_completion_authority_requires_the_named_read_only_probe_on_a(self):
+        for assigned, slug, profile, expected in (
+                (ISSUE, 'executor-accept-paperclip-a', 'read-only', True),
+                (OTHER, 'executor-accept-paperclip-a', 'read-only', False),
+                (ISSUE, 'executor-accept-paperclip-b', 'read-only', False),
+                (ISSUE, 'executor-accept-paperclip-a', 'developer', False)):
+            policy = {**POLICY, 'complete_read_only_issue_id': assigned}
+            api = SimpleNamespace(policy=policy, run=RUN)
+            approval = caps.project_binding(LOCAL, policy)
+            cap = {'profile': 'developer', 'revision': 'd' * 32, 'draining': False, 'binding': approval}
+            grant = {'session_id': SID, 'generation': GENERATION, 'profile': profile}
+            permit = {'request': grant, 'binding': {'path': '/tmp/' + slug, 'services': []},
+                      'paperclip_binding': approval}
+            session = SimpleNamespace(request=lambda: grant, output='fixture',
+                                      entry={'state': 'authorized', 'paperclip_binding': approval})
+            with self.subTest(assigned=assigned, slug=slug, profile=profile), \
+                    patch.object(pilot, 'admission_locks', return_value=nullcontext(123)), \
+                    patch.object(pilot, 'claim_run'), patch.object(pilot, 'load_policy', return_value=policy), \
+                    patch.object(caps, 'read', return_value=cap), patch.object(sessions, 'Journal'), \
+                    patch.object(sessions, 'read_permit', return_value=permit), \
+                    patch.object(sessions, 'lookup', return_value=session), \
+                    patch.object(sessions, 'dispatch', return_value={'state': 'starting'}), \
+                    patch.object(sessions, 'private_file', return_value=44):
+                result, _ = pilot.reserve_probe(None, api, (ISSUE, PROJECT), None, 'fixture')
+                self.assertIs(result.get('_complete_read_only', False), expected)
 
     def test_transient_registry_contention_rechecks_run_before_claiming(self):
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
