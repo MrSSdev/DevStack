@@ -239,6 +239,75 @@ class SubscriptionAccount(unittest.TestCase):
         ])
         return wire
 
+    def business_responses(self):
+        workspace = '123e4567-e89b-42d3-a456-426614174000'
+        account = {**self.valid, 'account': {**self.valid['account'], 'planType': 'self_serve_business_prolite',
+                                             'workspaceName': 'Example workspace'},
+                   'workspaceRouting': {**self.valid['workspaceRouting'], 'chatgptAccountId': workspace}}
+        limits = {**self.usage['rateLimits'], 'planType': 'self_serve_business_prolite',
+                  'credits': {'hasCredits': False, 'unlimited': False, 'balance': '0.00'}}
+        usage = {**self.usage, 'accountId': workspace, 'rateLimits': limits,
+                 'rateLimitsByLimitId': {'codex': limits}}
+        digest = hashlib.sha256(f'["pilot@example.test","user-fixture","{workspace}"]'.encode()).hexdigest()
+        return workspace, digest, account, usage
+
+    def test_subscription_business_pro_lite_pins_stock_workspace_plan_and_config(self):
+        workspace, digest, account, usage = self.business_responses()
+        wire = self.wire(account, usage)
+        with patch.object(fixture, 'require_live_lease'), patch.object(fixture.select, 'select', return_value=([], [], [])):
+            wire.task(fixture.subscription_task(), subscription_account=digest, business_workspace=workspace)
+        self.assertEqual([call.args[1] for call in wire.request.call_args_list],
+                         ['initialize', 'account/read', 'account/rateLimits/read', 'account/read',
+                          'thread/start', 'turn/start'])
+        self.assertNotIn(workspace, str(wire.request.call_args.args[2]))
+        with TemporaryDirectory() as work:
+            config = Path(work)
+            executor = Mock()
+            executor.stdout.fileno.return_value = 10
+            executor.stdin.fileno.return_value = 11
+            fixture.app_config(config, executor, None, 12, subscription=True, business_workspace=workspace)
+            native = tomllib.loads((config / 'config.toml').read_text())
+            self.assertEqual(native['forced_login_method'], 'chatgpt')
+            self.assertEqual(native['forced_chatgpt_workspace_id'], workspace)
+            self.assertEqual(native['web_search'], 'disabled')
+
+    def test_subscription_business_pro_lite_refuses_other_route_or_identity_before_quota(self):
+        workspace, digest, account, usage = self.business_responses()
+        route = account['workspaceRouting']
+        for fields, pin in [
+            ({}, None),
+            ({'account': {**account['account'], 'planType': 'business'}}, workspace),
+            ({'account': {**account['account'], 'planType': 'prolite'}}, workspace),
+            ({'userId': 'other-user'}, workspace),
+            ({'workspaceRouting': {**route, 'chatgptAccountId': '123e4567-e89b-42d3-a456-426614174001'}}, workspace),
+            ({'workspaceRouting': {**route, 'backendOrigin': 'https://other.invalid'}}, workspace),
+            ({'workspaceRouting': {**route, 'accountRoutingOverride': 'us'}}, workspace),
+        ]:
+            with self.subTest(fields=fields, pin=pin):
+                wire = self.wire({**account, **fields}, usage)
+                with self.assertRaises(ValueError):
+                    wire.task(fixture.subscription_task(), subscription_account=digest, business_workspace=pin)
+                self.assertEqual([call.args[1] for call in wire.request.call_args_list], ['initialize', 'account/read'])
+
+    def test_subscription_business_pro_lite_refuses_unconfirmed_inclusion_or_credit_state(self):
+        workspace, digest, account, usage = self.business_responses()
+        limits = usage['rateLimits']
+        for fields in [
+            {'ordinaryUsageAllowed': None},
+            {'accountId': 'other-workspace'},
+            {'rateLimits': {**limits, 'credits': None}},
+            {'rateLimits': {**limits, 'credits': {**limits['credits'], 'hasCredits': True}}},
+            {'rateLimits': {**limits, 'credits': {**limits['credits'], 'balance': '2.00'}}},
+            {'rateLimitsByLimitId': {'codex': {**limits, 'planType': 'business'}}},
+        ]:
+            with self.subTest(fields=fields):
+                wire = self.wire(account, {**usage, **fields})
+                with patch.object(fixture, 'require_live_lease'), \
+                        patch.object(fixture.select, 'select', return_value=([], [], [])), self.assertRaises(ValueError):
+                    wire.task(fixture.subscription_task(), subscription_account=digest, business_workspace=workspace)
+                self.assertEqual([call.args[1] for call in wire.request.call_args_list],
+                                 ['initialize', 'account/read', 'account/rateLimits/read'])
+
     def test_subscription_checks_exact_account_before_one_turn(self):
         wire = self.wire(self.valid)
         with patch.object(fixture, 'require_live_lease'), patch.object(fixture.select, 'select', return_value=([], [], [])):
@@ -255,17 +324,17 @@ class SubscriptionAccount(unittest.TestCase):
         account = self.valid['account']
         route = self.valid['workspaceRouting']
         for fields, message in [
-            ({'account': None}, 'enrolled personal ChatGPT'),
-            ({'account': {'type': 'apiKey'}}, 'enrolled personal ChatGPT'),
+            ({'account': None}, 'enrolled ChatGPT subscription plan'),
+            ({'account': {'type': 'apiKey'}}, 'enrolled ChatGPT subscription plan'),
             ({'account': {**account, 'email': 'other@example.test'}}, 'differs from enrollment'),
-            ({'account': {**account, 'planType': 'free'}}, 'enrolled personal ChatGPT'),
-            ({'account': {**account, 'planType': 'business'}}, 'enrolled personal ChatGPT'),
+            ({'account': {**account, 'planType': 'free'}}, 'enrolled ChatGPT subscription plan'),
+            ({'account': {**account, 'planType': 'business'}}, 'enrolled ChatGPT subscription plan'),
             ({'userId': 'another-user'}, 'differs from enrollment'),
             ({'userId': None}, 'complete native ChatGPT identity'),
             ({'workspaceRouting': {**route, 'chatgptAccountId': 'another-account'}}, 'differs from enrollment'),
-            ({'workspaceRouting': None}, 'default personal ChatGPT route'),
-            ({'workspaceRouting': {**route, 'backendOrigin': 'https://other.invalid'}}, 'default personal ChatGPT route'),
-            ({'workspaceRouting': {**route, 'accountRoutingOverride': 'us'}}, 'default personal ChatGPT route'),
+            ({'workspaceRouting': None}, 'approved default ChatGPT route'),
+            ({'workspaceRouting': {**route, 'backendOrigin': 'https://other.invalid'}}, 'approved default ChatGPT route'),
+            ({'workspaceRouting': {**route, 'accountRoutingOverride': 'us'}}, 'approved default ChatGPT route'),
         ]:
             with self.subTest(fields=fields):
                 wire = self.wire({**self.valid, **fields})
@@ -336,7 +405,8 @@ class SubscriptionAccount(unittest.TestCase):
                 self.assertNotIn(str(fixture.SUBSCRIPTION_HOME), cmd)
                 self.assertNotIn(fixture.APP_HOME, cmd)
                 self.assertNotIn('CODEX_HOME', cmd)
-                launch.assert_called_once_with(checkout, mapping, account, cmd, (80, 81), 100, self.digest)
+                launch.assert_called_once_with(checkout, mapping, account, cmd, (80, 81), 100, self.digest,
+                                               business_workspace=None)
 
     def test_subscription_app_uses_normal_network_without_ambient_proxy_or_executor(self):
         with TemporaryDirectory() as work:

@@ -168,6 +168,23 @@ class PaperclipAuthority(unittest.TestCase):
                         else:
                             self.assertEqual(pilot.load_policy()['complete_read_only_issue_id'], ISSUE)
 
+    def test_subscription_policy_accepts_one_native_business_pro_lite_workspace(self):
+        base = {key: value for key, value in POLICY.items() if key != 'config_stamp'}
+        enrollment = {'issue_id': ISSUE, 'account_sha256': 'a' * 64}
+        with tempfile.TemporaryDirectory() as work, \
+                patch.object(pilot, 'CONFIG', Path(work) / 'policy.json'), \
+                patch.object(sessions, 'private_file', side_effect=lambda path, _: os.open(path, os.O_RDONLY)), \
+                patch('project_isolation_preflight.protected_parents'):
+            for value, valid in ((OTHER, True), ([OTHER], False), (None, False), ('business', False)):
+                with self.subTest(value=value):
+                    config = {**enrollment, 'business_prolite_workspace_id': value}
+                    pilot.CONFIG.write_text(json.dumps({**base, 'codex_subscription': config}))
+                    if valid:
+                        self.assertEqual(pilot.load_policy()['codex_subscription'], config)
+                    else:
+                        with self.assertRaises(pilot.Refused):
+                            pilot.load_policy()
+
     def test_subscription_completion_reuses_one_confirmed_status_and_receipt_patch(self):
         policy = {**POLICY, 'projects': {PROJECT: LOCAL},
                   'codex_subscription': {'issue_id': ISSUE, 'account_sha256': 'a' * 64}}
@@ -270,8 +287,10 @@ class PaperclipDispatch(unittest.TestCase):
                 pilot.claim_run(ISSUE, subscription=True)
 
     def test_subscription_needs_exact_read_only_grant(self):
+        workspace = '123e4567-e89b-42d3-a456-426614174000'
         policy = {**POLICY, 'projects': {PROJECT: LOCAL},
-                  'codex_subscription': {'issue_id': ISSUE, 'account_sha256': 'a' * 64}}
+                  'codex_subscription': {'issue_id': ISSUE, 'account_sha256': 'a' * 64,
+                                         'business_prolite_workspace_id': workspace}}
         api = SimpleNamespace(policy=policy, run=RUN)
         approval = caps.project_binding(LOCAL, policy)
         cap = {'profile': 'read-only', 'revision': 'd' * 32, 'draining': False, 'binding': approval}
@@ -296,6 +315,7 @@ class PaperclipDispatch(unittest.TestCase):
                 if eligible:
                     self.assertEqual(dispatch.call_args.kwargs['paperclip']['mode'], pilot.CODEX_SUBSCRIPTION)
                     self.assertEqual(dispatch.call_args.kwargs['paperclip']['account_sha256'], 'a' * 64)
+                    self.assertEqual(dispatch.call_args.kwargs['paperclip']['business_prolite_workspace_id'], workspace)
                     claim.assert_any_call(ISSUE, deadline=123, subscription=True)
                 else:
                     dispatch.assert_not_called()

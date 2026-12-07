@@ -585,7 +585,8 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
         if mode in CODEX_MODES:
             from paperclip_codex_fixture import prepare
             return prepare(resources, work, pinned.fds[0], mapping, paperclip['deadline'],
-                           subscription_account=paperclip.get('account_sha256'))
+                           subscription_account=paperclip.get('account_sha256'),
+                           business_workspace=paperclip.get('business_prolite_workspace_id'))
         drop_credentials(mapping)
         if channel:
             connect_terminal(terminal_fd)

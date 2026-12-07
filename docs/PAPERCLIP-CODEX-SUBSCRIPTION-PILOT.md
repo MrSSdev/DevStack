@@ -12,7 +12,8 @@ The exact Paperclip issue selects a fixed task whose only requested operation
 is reading the synthetic `pc01-codex.txt` file with content `before` and a final
 newline. The issue's title and description are never submitted to the provider.
 The root-owned policy accepts an optional `codex_subscription` object with
-`issue_id` and `account_sha256`.
+`issue_id` and `account_sha256`. For Business Pro Lite, also set
+`business_prolite_workspace_id` to the single approved native workspace UUID.
 The hash covers the UTF-8 bytes of a compact JSON array, without a final
 newline, with the enrolled email (trimmed and lowercased), native `userId`, and
 `workspaceRouting.chatgptAccountId`, in that order. Use the exact native IDs
@@ -29,20 +30,25 @@ Use the verified stock Codex 0.170.0 binary and the dedicated
 the immutable configuration, which uses the built-in provider and ChatGPT
 login method. The app starts with a clean environment. The account gate uses
 `account/read` with disabled refresh and accepts only the enrolled personal
-Plus/Pro subscription, including Pro tier variants. Stock Codex can return a
-routing object even for a personal account. Require the exact enrolled
-identity, the HTTPS origin `https://chatgpt.com`, and `NO_CONSTRAINT`. A
-workspace display name is optional display data. Pending or absent routing
-cannot establish the exact account. Business, Team, Enterprise and other
-workspace plans are outside this pilot. They require a separate approved
-workspace-specific account, routing and billing policy.
+Plus/Pro subscription (including Pro tier variants) or the explicitly pinned
+Business Pro Lite workspace. Business Pro Lite must report exactly
+`self_serve_business_prolite`, distinct from `prolite`, `business`, and
+usage-based Business. The immutable configuration sets the stock
+`forced_chatgpt_workspace_id` to that one UUID. The runtime verifies the exact
+enrolled identity and the same workspace ID before and after the quota
+check. Both modes require the approved default native route
+`https://chatgpt.com` with `NO_CONSTRAINT`. A different backend or routing
+override, missing routing or account identity, and other workspace plans keep
+the pilot closed. The display name has no role in approval.
 
 Stock `account/rateLimits/read` must report the same `accountId`, explicitly
-allow included usage and report no available or unlimited paid credits.
-Stock Codex only exposes `ordinaryUsageAllowed` when the backend account and
-user match its active authentication. The broker then rechecks the native
-identity and route before starting a thread. Ambiguous identity, quota or
-credit responses keep the pilot closed.
+allow included usage and explicitly report no available or unlimited paid
+credits. Stock Codex only exposes `ordinaryUsageAllowed` when the backend
+account and user match its active authentication. A Business Pro Lite quota
+snapshot that reports a conflicting plan or a balance other than zero also
+blocks dispatch. Absent or null included usage or credit state blocks both
+thread and turn creation. The wire schema permits null values, and the actual
+responses for the owner's subscription have yet to be verified.
 
 ## Network and tool boundary
 
@@ -62,7 +68,7 @@ Keep the issue unassigned. After separate approval to deploy the reviewed
 revision, prepare the pinned binary and the dedicated `devstack-pc01-codex`
 user with an empty mode-0700 Linux `CODEX_HOME` at
 `/var/lib/devstack-pc01-codex/home`. In an owner-operated terminal, run the
-[stock native sign-in flow](PAPERCLIP-CODEX-WSL-PILOT.md#owner-acceptance)
+[stock native sign-in flow](https://learn.chatgpt.com/docs/auth)
 as that non-root user with the dedicated home, `umask 077`, a clean
 environment, the built-in provider, ChatGPT-only login and file credential
 storage. Keep logs and SQLite in private disposable scratch. Use the private
@@ -71,10 +77,14 @@ sign-in yourself and close that login process before authorizing a run.
 The application home accepts only the stock private auth files and empty
 configuration mount placeholders.
 
-In the same context confirm `codex login status`, then verify the native
-account fingerprint and included-usage response without logging identifiers
-or credentials. Check that purchased credits and automatic recharge are
-unavailable. The quota read cannot lock billing state for the duration of a
-request. Authorize only the single disposable read-only issue once those
-checks pass. No trusted login or live run has been verified by the synthetic
-tests.
+Use ordinary WSL networking in the dedicated context. For Business Pro Lite,
+apply the same stock `forced_chatgpt_workspace_id` to the owner login context.
+Confirm `codex login status`, then use stock App Server stdio with
+`account/read` and `refreshToken: false`, followed by
+`account/rateLimits/read`. Confirm the plan, enrolled identity, approved route,
+included usage and unavailable paid credits using only status summaries. Keep
+identifiers and tokens out of logs and chat. Check that purchased credits and
+automatic recharge are unavailable. These reads use no inference and cannot
+lock billing state for a later request. If the stock responses are
+inconclusive, keep the issue unassigned. Authorize the single disposable
+read-only issue only after every check passes.

@@ -144,13 +144,15 @@ def load_policy():
     if 'codex_subscription' in policy:
         subscription = policy['codex_subscription']
         if (not isinstance(subscription, dict)
-                or set(subscription) != {'issue_id', 'account_sha256'}
+                or set(subscription) - {'business_prolite_workspace_id'} != {'issue_id', 'account_sha256'}
                 or uuid(subscription['issue_id']) in [*late, *browser, *mail, policy.get('codex_issue_id'),
                                                         policy.get('complete_read_only_issue_id')]
                 or not isinstance(subscription['account_sha256'], str)
                 or not SCOPE.fullmatch(subscription['account_sha256'])
                 or len(policy['projects']) != 1):
             raise Refused('Invalid subscription pilot enrollment')
+        if 'business_prolite_workspace_id' in subscription:
+            uuid(subscription['business_prolite_workspace_id'])
     policy['config_stamp'] = source
     return policy
 
@@ -779,6 +781,8 @@ def reserve_probe(conn, api, binding, listener, admission_revision):
         if mode == CODEX_SUBSCRIPTION:
             claim_run(issue_id, deadline=deadline, subscription=True)
             marker['account_sha256'] = subscription['account_sha256']
+            if 'business_prolite_workspace_id' in subscription:
+                marker['business_prolite_workspace_id'] = subscription['business_prolite_workspace_id']
         sid, profile = grant['session_id'], grant['profile']
         started = sessions.dispatch(journal, sid, project, grant['generation'], AGENT, profile,
                                     listener=listener, paperclip=marker)

@@ -32,6 +32,7 @@ RELAY_ACCOUNT = 'nobody'
 SUBSCRIPTION_HOME = Path('/var/lib/devstack-pc01-codex/home')
 SYSTEM_CA = Path('/etc/ssl/certs/ca-certificates.crt')
 SUBSCRIPTION_OUTPUT = b'before\n'
+BUSINESS_PRO_LITE = 'self_serve_business_prolite'
 TLS_PORT = 43143
 ROUTED_HELPER = CODEX.with_name('routed-fixture.py')
 ROUTED_ORIGIN = '198.18.10.2'
@@ -116,7 +117,7 @@ def subscription_task():
                                         'Report only that text. Do not change files or read other data.'})
 
 
-def prepare(resources, work, view_fd, mapping, deadline, *, subscription_account=None):
+def prepare(resources, work, view_fd, mapping, deadline, *, subscription_account=None, business_workspace=None):
     from project_executor import sandbox_argv, socket_filter
     from project_isolation_preflight import protected_control, protected_parents
 
@@ -142,7 +143,7 @@ def prepare(resources, work, view_fd, mapping, deadline, *, subscription_account
     }, extra_mounts=('--ro-bind', str(CODEX), EXEC_CODEX))
     if subscription_account is not None:
         return lambda: run_subscription(work, mapping, account, command, (checkout, seccomp),
-                                        deadline, subscription_account)
+                                        deadline, subscription_account, business_workspace=business_workspace)
     return lambda: run(work, mapping, account, command, (checkout, seccomp), deadline)
 
 
@@ -412,7 +413,7 @@ class AppWire:
                     raise ValueError('App Server rejected ' + method)
                 return message['result']
 
-    def task(self, task, *, private_state=False, subscription_account=None):
+    def task(self, task, *, private_state=False, subscription_account=None, business_workspace=None):
         self.request(1, 'initialize', {'clientInfo': {'name': 'devstack-pc01-fixture', 'version': '1'},
                                       'capabilities': {'experimentalApi': True}})
         self.send({'method': 'initialized'})
@@ -420,17 +421,18 @@ class AppWire:
             self.stage = 'account-read'
             account = self.request(4, 'account/read', {'refreshToken': False})
             if subscription_account is not None:
-                account_id = require_subscription_account(account, subscription_account)
+                account_id = require_subscription_account(account, subscription_account, business_workspace=business_workspace)
                 require_live_lease(self.deadline)
                 if select.select([0], [], [], 0)[0]:
                     raise ValueError('Subscription lease ended before dispatch')
                 self.stage = 'included-usage'
-                require_included_usage(self.request(5, 'account/rateLimits/read', {}), account_id)
+                require_included_usage(self.request(5, 'account/rateLimits/read', {}), account_id,
+                                       business_pro_lite=business_workspace is not None)
                 # The quota reply identifies the account but does not expose
                 # its user ID. Recheck the enrolled identity after that call.
                 self.stage = 'account-recheck'
                 require_subscription_account(self.request(6, 'account/read', {'refreshToken': False}),
-                                             subscription_account)
+                                             subscription_account, business_workspace=business_workspace)
             elif 'account' not in account or account['account'] is not None:
                 raise ValueError('The private state fixture must remain signed out')
         self.stage = 'thread-start'
@@ -470,28 +472,30 @@ class AppWire:
                 return
 
 
-def require_subscription_account(response, expected):
+def require_subscription_account(response, expected, *, business_workspace=None):
     account = response.get('account') if isinstance(response, dict) else None
     email = account.get('email') if isinstance(account, dict) else None
+    allowed_plans = (BUSINESS_PRO_LITE,) if business_workspace is not None else ('plus', 'pro', 'prolite', 'promax')
     if (not isinstance(email, str) or not email.strip() or account.get('type') != 'chatgpt'
-            or account.get('planType') not in ('plus', 'pro', 'prolite', 'promax')
-            or response.get('requiresOpenaiAuth') is not True):
-        raise ValueError('Expected the enrolled personal ChatGPT subscription')
+            or account.get('planType') not in allowed_plans or response.get('requiresOpenaiAuth') is not True):
+        raise ValueError('Expected the enrolled ChatGPT subscription plan')
     routing = response.get('workspaceRouting')
     if (not isinstance(routing, dict) or routing.get('backendOrigin') != 'https://chatgpt.com'
             or routing.get('accountRoutingOverride') != 'NO_CONSTRAINT'):
-        raise ValueError('Expected the default personal ChatGPT route')
+        raise ValueError('Expected the approved default ChatGPT route')
     user_id = response.get('userId')
     account_id = routing.get('chatgptAccountId')
     if any(not isinstance(value, str) or not value or value.strip() != value for value in (user_id, account_id)):
         raise ValueError('Expected complete native ChatGPT identity')
+    if business_workspace is not None and account_id != business_workspace:
+        raise ValueError('ChatGPT workspace differs from enrollment')
     identity = json.dumps([email.strip().lower(), user_id, account_id], ensure_ascii=False, separators=(',', ':'))
     if not hmac.compare_digest(hashlib.sha256(identity.encode('utf-8')).hexdigest(), expected):
         raise ValueError('ChatGPT account or user differs from enrollment')
     return account_id
 
 
-def require_included_usage(response, account_id):
+def require_included_usage(response, account_id, *, business_pro_lite=False):
     if (not isinstance(response, dict) or response.get('ordinaryUsageAllowed') is not True
             or response.get('accountId') != account_id):
         raise ValueError('Included subscription usage is unconfirmed for the enrolled account')
@@ -502,9 +506,16 @@ def require_included_usage(response, account_id):
         credits = snapshot.get('credits') if isinstance(snapshot, dict) else None
         if not isinstance(credits, dict) or credits.get('hasCredits') is not False or credits.get('unlimited') is not False:
             raise ValueError('Paid credit fallback is not explicitly unavailable')
+        if business_pro_lite:
+            if snapshot.get('planType') not in (None, BUSINESS_PRO_LITE):
+                raise ValueError('Quota reports a different ChatGPT subscription plan')
+            balance = credits.get('balance')
+            if balance is not None and (not isinstance(balance, str) or not re.fullmatch(r'0+(?:\.0+)?', balance)):
+                raise ValueError('Business Pro Lite paid credit balance is not confirmed empty')
 
 
-def app_config(home, executor, port, proof, *, tls=False, private_state=False, routed=False, subscription=False):
+def app_config(home, executor, port, proof, *, tls=False, private_state=False, routed=False,
+               subscription=False, business_workspace=None):
     descriptors = (executor.stdout.fileno(), executor.stdin.fileno(), proof)
     arguments = ['-I', '-S', APP_RELAY, *map(str, descriptors)]
     if subscription:
@@ -516,8 +527,10 @@ def app_config(home, executor, port, proof, *, tls=False, private_state=False, r
         # Stock arg0 reads CODEX_HOME/.env, even with a clean inherited env.
         (home / '.env').write_text('', encoding='utf-8')
         (home / 'requirements.toml').write_text('allow_remote_control = false\nmcp_servers = {}\n', encoding='utf-8')
+        workspace_config = (f'forced_chatgpt_workspace_id = {json.dumps(business_workspace)}\n'
+                            if business_workspace is not None else '')
         (home / 'config.toml').write_text(
-            'model_provider = "openai"\nforced_login_method = "chatgpt"\n'
+            workspace_config + 'model_provider = "openai"\nforced_login_method = "chatgpt"\n'
             'cli_auth_credentials_store = "file"\nsqlite_home = "/state/tmp"\nlog_dir = "/state/tmp"\n'
             'web_search = "disabled"\ncheck_for_update_on_startup = false\n'
             'mcp_servers = {}\nproject_doc_max_bytes = 0\n'
@@ -719,7 +732,7 @@ def validate_subscription_home(account):
             raise ValueError('Unexpected file in subscription CODEX_HOME')
 
 
-def run_subscription(work, mapping, account, command, checkout_fds, deadline, expected_account):
+def run_subscription(work, mapping, account, command, checkout_fds, deadline, expected_account, *, business_workspace=None):
     from project_executor import EXECUTOR_FILE_BYTES
 
     task = read_released_task(deadline)
@@ -736,7 +749,8 @@ def run_subscription(work, mapping, account, command, checkout_fds, deadline, ex
         worker = subprocess.Popen(file_limit(EXECUTOR_FILE_BYTES, command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, pass_fds=checkout_fds, cwd='/', env=env,
                                   **identity(mapping.runtime_uid, mapping.runtime_gid))
-        descriptors = app_config(config, worker, None, proof_writer, subscription=True)
+        descriptors = app_config(config, worker, None, proof_writer, subscription=True,
+                                 business_workspace=business_workspace)
         for entry in config.iterdir():
             entry.chmod(0o444)
         config.chmod(0o755)
@@ -749,7 +763,7 @@ def run_subscription(work, mapping, account, command, checkout_fds, deadline, ex
         worker.stdout.close()
         os.close(proof_writer)
         proof_writer = None
-        AppWire(app, deadline).task(task, subscription_account=expected_account)
+        AppWire(app, deadline).task(task, subscription_account=expected_account, business_workspace=business_workspace)
         proofs, _, _ = select.select([proof_reader, 0], [], [], remaining(deadline))
         if proof_reader not in proofs or 0 in proofs or os.read(proof_reader, 1) != b'+':
             raise ValueError('Stock executor did not produce the expected synthetic stdout')

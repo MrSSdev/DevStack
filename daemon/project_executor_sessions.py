@@ -1060,7 +1060,8 @@ def read_paperclip_marker(record):
     with os.fdopen(fd, 'rb') as stream:
         invocation = json.load(stream)
     if (not isinstance(invocation, dict)
-            or set(invocation) - {'cap_revision', 'paperclip_binding', 'account_sha256'} != {'run_id', 'mode', 'deadline'}
+            or set(invocation) - {'cap_revision', 'paperclip_binding', 'account_sha256',
+                                  'business_prolite_workspace_id'} != {'run_id', 'mode', 'deadline'}
             or invocation['mode'] not in ('probe', 'late-write', *CODEX_MODES, *SERVICE_WORKLOADS)
             or type(invocation['deadline']) is not int or invocation['deadline'] <= 0):
         raise SessionError('Invalid Paperclip invocation')
@@ -1068,7 +1069,9 @@ def read_paperclip_marker(record):
     if invocation['mode'] == CODEX_SUBSCRIPTION:
         if not isinstance(account, str) or not SCOPE.fullmatch(account):
             raise SessionError('Invalid subscription account binding')
-    elif 'account_sha256' in invocation:
+        if 'business_prolite_workspace_id' in invocation:
+            uuid(invocation['business_prolite_workspace_id'])
+    elif 'account_sha256' in invocation or 'business_prolite_workspace_id' in invocation:
         raise SessionError('Unexpected subscription account binding')
     uuid(invocation['run_id'])
     if 'cap_revision' in invocation:
