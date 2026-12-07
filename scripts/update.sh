@@ -187,7 +187,7 @@ if [[ "$windows_local" -eq 1 ]]; then
   installer="$(wslpath -w "$root/windows/install-local-notifications.ps1")"
   launcher=/mnt/c/DevStack/LocalNotifications/DevStack.Notifications.exe
   [[ -f "$ps" ]] || { echo 'Windows PowerShell 5.1 not found.' >&2; exit 1; }
-  sudo -v
+  sudo -n true || sudo -v
   # Avoid swapping the launcher while the one-shot collector is using it.
   # The existing Linux updater also pauses/restarts its timer; restore the
   # prior timer on failure before it gets to that stage.
