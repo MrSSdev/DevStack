@@ -19,7 +19,7 @@ cmp "$stage/extensions/devstack-tools/mail/mailpit.py" "$old_release/mail/mailpi
 # of Git commit, npm's generated lockfile and the installed release name.
 tools_source=extensions/devstack-tools
 expected=$(cd "$tools_source" && sha256sum -- package.json manifest.json project-cards.json install.sh publish.sh \
-  update.sh uninstall.sh rollback.sh smoke.cjs bin/playwright bin/playwright-cli bin/devstack-mail \
+  update.sh uninstall.sh rollback.sh smoke.cjs bin/playwright bin/playwright-cli bin/devstack-mail paperclip-hosts.sh \
   mail/cli.py mail/contract.py mail/mailpit.py mail/message.py skills/devstack-tools/SKILL.md \
   skills/devstack-tools/references/mail.md skills/devstack-playwright/SKILL.md skills/devstack-mail/SKILL.md |
   sha256sum | cut -d' ' -f1)
