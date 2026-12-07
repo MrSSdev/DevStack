@@ -206,16 +206,26 @@ class CodexAssignedTask(unittest.TestCase):
 class SubscriptionAccount(unittest.TestCase):
     def setUp(self):
         self.address = 'pilot@example.test'
-        self.digest = hashlib.sha256(self.address.encode()).hexdigest()
-        self.valid = {'account': {'type': 'chatgpt', 'planType': 'plus', 'email': self.address,
-                                  'workspaceName': None},
-                      'workspaceRouting': None, 'requiresOpenaiAuth': True}
+        self.user_id = 'user-fixture'
+        self.account_id = 'account-fixture'
+        self.digest = hashlib.sha256(b'["pilot@example.test","user-fixture","account-fixture"]').hexdigest()
+        self.valid = {
+            'account': {'type': 'chatgpt', 'planType': 'plus', 'email': self.address, 'workspaceName': 'Personal'},
+            'userId': self.user_id,
+            'requiresOpenaiAuth': True,
+            'workspaceRouting': {'chatgptAccountId': self.account_id, 'backendOrigin': 'https://chatgpt.com',
+                                 'accountRoutingOverride': 'NO_CONSTRAINT'},
+        }
+        limits = {'limitId': 'codex', 'limitName': None, 'normalModelSlug': None, 'primary': None, 'secondary': None,
+                  'credits': {'hasCredits': False, 'unlimited': False, 'balance': None}, 'individualLimit': None,
+                  'spendControlReached': None, 'planType': 'plus', 'rateLimitReachedType': None}
+        self.usage = {'ordinaryUsageAllowed': True, 'accountId': self.account_id, 'rateLimits': limits,
+                      'rateLimitsByLimitId': {'codex': limits}, 'rateLimitResetCredits': None, 'rateLimitUpsell': None}
 
-    def wire(self, response, usage=None):
+    def wire(self, response, usage=None, *, recheck=None):
         wire = AppWire(Mock(), 100)
-        if usage is None:
-            usage = {'ordinaryUsageAllowed': True, 'rateLimits': {'credits': {'hasCredits': False, 'unlimited': False}}}
-        wire.request = Mock(side_effect=[{}, response, usage, {'thread': {'id': 'thread'}},
+        wire.request = Mock(side_effect=[{}, response, self.usage if usage is None else usage,
+                                         response if recheck is None else recheck, {'thread': {'id': 'thread'}},
                                          {'turn': {'id': 'turn'}}])
         wire.send = Mock()
         wire.receive = Mock(side_effect=[
@@ -233,26 +243,44 @@ class SubscriptionAccount(unittest.TestCase):
                 [call.args[1] for call in wire.request.call_args_list], ['initialize', 'account/read'])
             wire.task(fixture.subscription_task(), subscription_account=self.digest)
         self.assertEqual([call.args[1] for call in wire.request.call_args_list],
-                         ['initialize', 'account/read', 'account/rateLimits/read', 'thread/start', 'turn/start'])
-        self.assertEqual(wire.request.call_args_list[1].args[2], {'refreshToken': False})
+                         ['initialize', 'account/read', 'account/rateLimits/read', 'account/read',
+                          'thread/start', 'turn/start'])
+        for index in (1, 3):
+            self.assertEqual(wire.request.call_args_list[index].args[2], {'refreshToken': False})
         self.assertEqual(wire.request.call_args.args[2]['sandboxPolicy'],
                          {'type': 'externalSandbox', 'networkAccess': 'restricted'})
 
     def test_subscription_wrong_or_missing_account_refuses_before_thread(self):
-        for account, route in [
-            (None, None), ({'type': 'apiKey'}, None),
-            ({**self.valid['account'], 'email': 'other@example.test'}, None),
-            ({**self.valid['account'], 'planType': 'free'}, None),
-            ({**self.valid['account'], 'workspaceName': 'Company'}, None),
-            (self.valid['account'], {'backendOrigin': 'https://other.invalid'}),
+        account = self.valid['account']
+        route = self.valid['workspaceRouting']
+        for fields, message in [
+            ({'account': None}, 'enrolled personal ChatGPT'),
+            ({'account': {'type': 'apiKey'}}, 'enrolled personal ChatGPT'),
+            ({'account': {**account, 'email': 'other@example.test'}}, 'differs from enrollment'),
+            ({'account': {**account, 'planType': 'free'}}, 'enrolled personal ChatGPT'),
+            ({'account': {**account, 'planType': 'business'}}, 'enrolled personal ChatGPT'),
+            ({'userId': 'another-user'}, 'differs from enrollment'),
+            ({'userId': None}, 'complete native ChatGPT identity'),
+            ({'workspaceRouting': {**route, 'chatgptAccountId': 'another-account'}}, 'differs from enrollment'),
+            ({'workspaceRouting': None}, 'default personal ChatGPT route'),
+            ({'workspaceRouting': {**route, 'backendOrigin': 'https://other.invalid'}}, 'default personal ChatGPT route'),
+            ({'workspaceRouting': {**route, 'accountRoutingOverride': 'us'}}, 'default personal ChatGPT route'),
         ]:
-            with self.subTest(account=account, route=route):
-                wire = self.wire({**self.valid, 'account': account, 'workspaceRouting': route})
-                with patch.object(fixture, 'subscription_transport') as ready, \
-                        self.assertRaisesRegex(ValueError, 'enrolled personal ChatGPT'):
+            with self.subTest(fields=fields):
+                wire = self.wire({**self.valid, **fields})
+                with patch.object(fixture, 'subscription_transport') as ready, self.assertRaisesRegex(ValueError, message):
                     wire.task(fixture.subscription_task(), subscription_account=self.digest)
                 self.assertEqual([call.args[1] for call in wire.request.call_args_list], ['initialize', 'account/read'])
                 ready.assert_not_called()
+
+    def test_subscription_rechecks_the_user_after_quota_response(self):
+        wire = self.wire(self.valid, recheck={**self.valid, 'userId': 'another-user'})
+        with patch.object(fixture, 'subscription_transport'), patch.object(fixture, 'require_live_lease'), \
+                patch.object(fixture.select, 'select', return_value=([], [], [])), \
+                self.assertRaisesRegex(ValueError, 'differs from enrollment'):
+            wire.task(fixture.subscription_task(), subscription_account=self.digest)
+        self.assertEqual([call.args[1] for call in wire.request.call_args_list],
+                         ['initialize', 'account/read', 'account/rateLimits/read', 'account/read'])
 
     def test_subscription_transport_failure_or_lease_close_refuses_before_thread(self):
         for network_error, readable in [(OSError('offline'), []), (None, [0])]:
@@ -266,9 +294,12 @@ class SubscriptionAccount(unittest.TestCase):
             self.assertEqual([call.args[1] for call in wire.request.call_args_list], ['initialize', 'account/read'])
 
     def test_subscription_rejects_unconfirmed_allowance_or_available_paid_credits(self):
-        for usage in ({}, {'ordinaryUsageAllowed': False},
-                      {'ordinaryUsageAllowed': True, 'rateLimits': {'credits': None}},
-                      {'ordinaryUsageAllowed': True, 'rateLimits': {'credits': {'hasCredits': True, 'unlimited': False}}}):
+        for fields in ({'ordinaryUsageAllowed': None}, {'ordinaryUsageAllowed': False},
+                       {'accountId': None}, {'accountId': 'different-account'},
+                       {'rateLimits': {'credits': None}},
+                       {'rateLimits': {'credits': {'hasCredits': True, 'unlimited': False}}},
+                       {'rateLimitsByLimitId': {'codex': {'credits': {'hasCredits': False, 'unlimited': True}}}}):
+            usage = {**self.usage, **fields}
             with self.subTest(usage=usage):
                 wire = self.wire(self.valid, usage)
                 with patch.object(fixture, 'subscription_transport'), patch.object(fixture, 'require_live_lease'), \

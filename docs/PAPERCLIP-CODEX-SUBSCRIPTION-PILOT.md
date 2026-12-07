@@ -12,9 +12,12 @@ The exact Paperclip issue selects a fixed task whose only requested operation
 is reading the synthetic `pc01-codex.txt` file with content `before` and a final
 newline. The issue's title and description are never submitted to the provider.
 The root-owned policy accepts an optional `codex_subscription` object with
-`issue_id`, `account_sha256` (SHA-256 of the intended account email, trimmed and
-lowercased), and `egress: "owner-verified-private-connect"`. Map only that
-disposable project and set the cap and grant to read-only. The protected replay
+`issue_id`, `account_sha256`, and `egress: "owner-verified-private-connect"`.
+The hash covers the UTF-8 bytes of a compact JSON array, without a final
+newline, with the enrolled email (trimmed and lowercased), native `userId`, and
+`workspaceRouting.chatgptAccountId`, in that order. Use the exact native IDs
+and unescaped Unicode. An email-only hash cannot authorize this pilot.
+Map only the disposable project and set the cap and grant to read-only. The protected replay
 ledger consumes the issue before worker dispatch, even if the run subsequently
 fails. Do not retry an uncertain run or remove its claim. A confirmed completion
 uses the existing single done-and-receipt transaction. The synthetic expected
@@ -26,16 +29,27 @@ Use the verified stock Codex 0.170.0 binary and the dedicated
 the immutable configuration, which uses the built-in provider and ChatGPT
 login method. The app starts with a clean environment. The account gate uses
 `account/read` with disabled refresh and accepts only the enrolled personal
-Plus/Pro subscription, including Pro tier variants. Unknown plans, workspace
-routing, API-key mode, missing accounts and account mismatches fail closed.
-Stock `account/rateLimits/read` must explicitly allow included usage and
-report no available or unlimited paid credits. Ambiguous credit responses
-keep the pilot closed.
+Plus/Pro subscription, including Pro tier variants. Stock Codex can return a
+routing object even for a personal account. Require the exact enrolled
+identity, the HTTPS origin `https://chatgpt.com`, and `NO_CONSTRAINT`. A
+workspace display name is optional display data. Pending or absent routing
+cannot establish the exact account. Business, Team, Enterprise and other
+workspace plans are outside this pilot. They require a separate approved
+workspace-specific account, routing and billing policy.
+
+Stock `account/rateLimits/read` must report the same `accountId`, explicitly
+allow included usage and report no available or unlimited paid credits.
+Stock Codex only exposes `ordinaryUsageAllowed` when the backend account and
+user match its active authentication. The broker then rechecks the native
+identity and route before starting a thread. Ambiguous identity, quota or
+credit responses keep the pilot closed.
 
 ## Before owner sign-in or live assignment
 
-Reuse an existing operator-approved, default-deny CONNECT forwarder. The
-session-scoped loopback endpoint uses stock systemd socket-proxyd to reach its
+A separately verified operator-approved, default-deny CONNECT forwarder is
+required. [The routed-egress fixture](PAPERCLIP-CODEX-ROUTED-EGRESS.md) used
+only an isolated synthetic gateway and did not verify an ASUS Mirrored WSL
+boundary. The session-scoped loopback endpoint uses stock systemd socket-proxyd to reach its
 fixed Unix ingress at `/run/devstack-pc01-connect/forwarder.sock`. The ingress
 must have root-controlled parents, a root-owned listener and socket mode
 0660 for the dedicated `devstack-pc01-codex-relay` group. A root-owned systemd
@@ -59,6 +73,6 @@ Only then use the owner-operated dedicated native login described in the
 [WSL pilot boundary](PAPERCLIP-CODEX-WSL-PILOT.md). Confirm the account in that
 context before authorizing one issue. Verify the account has no purchased
 credit balance or automatic recharge. The quota read is a precondition and
-cannot lock billing state for the duration of a request. This patch's synthetic tests do not
-establish live ChatGPT auth, WSL network readiness or live latency under the
-existing PC-01 lease.
+cannot lock billing state for the duration of a request. The synthetic tests
+do not establish live ChatGPT auth, WSL network readiness or live latency
+under the existing PC-01 lease.

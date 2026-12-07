@@ -444,13 +444,18 @@ class AppWire:
             self.stage = 'account-read'
             account = self.request(4, 'account/read', {'refreshToken': False})
             if subscription_account is not None:
-                require_subscription_account(account, subscription_account)
+                account_id = require_subscription_account(account, subscription_account)
                 subscription_transport()
                 require_live_lease(self.deadline)
                 if select.select([0], [], [], 0)[0]:
                     raise ValueError('Subscription lease ended before dispatch')
                 self.stage = 'included-usage'
-                require_included_usage(self.request(5, 'account/rateLimits/read', {}))
+                require_included_usage(self.request(5, 'account/rateLimits/read', {}), account_id)
+                # The quota reply identifies the account but does not expose
+                # its user ID. Recheck the enrolled identity after that call.
+                self.stage = 'account-recheck'
+                require_subscription_account(self.request(6, 'account/read', {'refreshToken': False}),
+                                             subscription_account)
             elif 'account' not in account or account['account'] is not None:
                 raise ValueError('The private state fixture must remain signed out')
         self.stage = 'thread-start'
@@ -495,15 +500,26 @@ def require_subscription_account(response, expected):
     email = account.get('email') if isinstance(account, dict) else None
     if (not isinstance(email, str) or not email.strip() or account.get('type') != 'chatgpt'
             or account.get('planType') not in ('plus', 'pro', 'prolite', 'promax')
-            or account.get('workspaceName') is not None or response.get('workspaceRouting') is not None
-            or response.get('requiresOpenaiAuth') is not True
-            or not hmac.compare_digest(hashlib.sha256(email.strip().lower().encode()).hexdigest(), expected)):
+            or response.get('requiresOpenaiAuth') is not True):
         raise ValueError('Expected the enrolled personal ChatGPT subscription')
+    routing = response.get('workspaceRouting')
+    if (not isinstance(routing, dict) or routing.get('backendOrigin') != 'https://chatgpt.com'
+            or routing.get('accountRoutingOverride') != 'NO_CONSTRAINT'):
+        raise ValueError('Expected the default personal ChatGPT route')
+    user_id = response.get('userId')
+    account_id = routing.get('chatgptAccountId')
+    if any(not isinstance(value, str) or not value or value.strip() != value for value in (user_id, account_id)):
+        raise ValueError('Expected complete native ChatGPT identity')
+    identity = json.dumps([email.strip().lower(), user_id, account_id], ensure_ascii=False, separators=(',', ':'))
+    if not hmac.compare_digest(hashlib.sha256(identity.encode('utf-8')).hexdigest(), expected):
+        raise ValueError('ChatGPT account or user differs from enrollment')
+    return account_id
 
 
-def require_included_usage(response):
-    if not isinstance(response, dict) or response.get('ordinaryUsageAllowed') is not True:
-        raise ValueError('Included subscription usage is unconfirmed')
+def require_included_usage(response, account_id):
+    if (not isinstance(response, dict) or response.get('ordinaryUsageAllowed') is not True
+            or response.get('accountId') != account_id):
+        raise ValueError('Included subscription usage is unconfirmed for the enrolled account')
     buckets = response.get('rateLimitsByLimitId')
     if buckets is not None and not isinstance(buckets, dict):
         raise ValueError('Unexpected subscription usage response')
