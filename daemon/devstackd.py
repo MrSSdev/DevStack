@@ -416,6 +416,7 @@ def public_projects() -> list[dict[str, Any]]:
         item = dict(p)
         # Internal registration identity is not yet a public API or a grant.
         item.pop('project_id', None)
+        item.pop('isolation_publish_pending', None)
         item['isolated_https'] = item.pop('isolation_id', None) is not None
         item['slug'] = slug
         item.pop('detected_framework', None)
@@ -753,6 +754,54 @@ def isolated_route_matches(slug: str, project_id: str, isolated: str) -> bool:
             and protected_config_matches(target, isolated) and not os.path.lexists(pool_path(slug)))
 
 
+def publish_new_isolated_route(state, slug, target, pair):
+    """Keep the new host unavailable until its isolated runtime can serve it."""
+    project = state[slug]
+    site, enabled = site_path(slug), site_link_path(slug)
+    try:
+        pair.start()
+        replace_host_config(site, link=target)
+        replace_host_config(enabled, link=site)
+        run(['/usr/sbin/nginx', '-t'])
+        run(['/usr/bin/systemctl', 'reload', 'nginx'])
+        del project['isolation_publish_pending']
+        write_json_atomic(STATE_FILE, state)
+    except Exception:
+        # A failed reload may have reached Nginx. Withdraw the staged
+        # include and stop the backend so any loaded vhost cannot serve it.
+        project['isolation_publish_pending'] = True
+        try:
+            if managed_site_link(slug):
+                enabled.unlink()
+                sync_parent(enabled)
+        finally:
+            pair.stop()
+        raise
+
+
+def start_new_isolated_project(cfg, state, slug):
+    """Publish a new registration without putting its code on shared FPM."""
+    from project_pilot import pair_for, registration
+
+    if managed_services.action_pending():
+        raise InputError('Poczekaj na zakonczenie operacji uslugi.')
+    project = state[slug]
+    project['isolation_id'] = project['project_id']
+    project['isolation_publish_pending'] = True
+    spec, project_id, _ = registration(cfg, state, slug)
+    _, isolated, _ = project_host_configs(slug, project, project_id)
+    target = isolated_site_path(project_id)
+    if any(os.path.lexists(path) for path in
+           (target, site_path(slug), site_link_path(slug), pool_path(slug), legacy_fpm_socket(slug))):
+        raise InputError('Istnieja juz zasoby hostingu dla nowego projektu.')
+    revoke_executor_sessions(project_id)
+    pair = pair_for(spec, project_id, provision=True)
+    # Persist the generated route and activation intent before launch.
+    replace_host_config(target, text=isolated)
+    write_json_atomic(STATE_FILE, state)
+    publish_new_isolated_route(state, slug, target, pair)
+
+
 def legacy_fpm_socket(slug: str) -> pathlib.Path:
     return pathlib.Path('/run/php') / f'devstack-{slug}.sock'
 
@@ -830,7 +879,7 @@ def change_project_isolation(slug: str, *, activate: bool) -> dict[str, Any]:
     if managed_services.action_pending():
         raise InputError('Poczekaj na zakonczenie operacji uslugi.')
     slug = check_slug(slug)
-    spec, project_id, _ = registered(slug)
+    spec, project_id, _ = registered(slug, for_hosting=True)
     state = read_json(STATE_FILE)
     project = state[slug]
     ordinary, isolated, legacy_pool = project_host_configs(slug, project, project_id)
@@ -852,6 +901,7 @@ def change_project_isolation(slug: str, *, activate: bool) -> dict[str, Any]:
                     'status': status if status == 'running' else pair.start(),
                     'isolated_https': True}
         revoke_executor_sessions(project_id)
+        pending = project.get('isolation_publish_pending') is True
         try:
             # An explicit administrator rollback is the only path back to
             # the canonical ordinary vhost. Keep intent until it commits.
@@ -863,10 +913,13 @@ def change_project_isolation(slug: str, *, activate: bool) -> dict[str, Any]:
             run(['/usr/bin/systemctl', 'reload', 'nginx'])
             pair.stop()
             del project['isolation_id']
+            project.pop('isolation_publish_pending', None)
             write_json_atomic(STATE_FILE, state)
         except Exception:
             set_isolated_route(slug, project_id, isolated)
             project['isolation_id'] = project_id
+            if pending:
+                project['isolation_publish_pending'] = True
             write_json_atomic(STATE_FILE, state)
             test_project_host_configs()
             reload_isolated_route(slug)
@@ -911,26 +964,36 @@ def change_project_isolation(slug: str, *, activate: bool) -> dict[str, Any]:
 def recover_isolated_projects() -> None:
     from project_pilot import pair_for, registered
 
-    for slug, project in read_json(STATE_FILE).items():
+    state = read_json(STATE_FILE)
+    for slug, project in state.items():
         if not isinstance(project, dict) or 'isolation_id' not in project:
             continue
         try:
-            spec, project_id, _ = registered(slug)
+            spec, project_id, _ = registered(slug, for_hosting=True)
             ordinary, isolated, legacy_pool = project_host_configs(slug, project, project_id)
+            pending = project.get('isolation_publish_pending') is True
+            if pending and any(os.path.lexists(path) for path in (pool_path(slug), legacy_fpm_socket(slug))):
+                raise InputError('Unexpected shared FPM resources for pending isolated creation')
             repair_route = not isolated_route_matches(slug, project_id, isolated)
+            target = isolated_site_path(project_id)
             if repair_route:
                 # Recover only known transaction artifacts. A foreign vhost,
                 # enabled link or pool needs an administrator's attention.
                 site, pool = site_path(slug), pool_path(slug)
-                target = isolated_site_path(project_id)
                 enabled = site_link_path(slug)
                 linked = site.is_symlink() and site.readlink() == target
-                interrupted_delete = (not os.path.lexists(enabled) and not os.path.lexists(site)
-                                      and protected_config_matches(target, isolated))
-                if (not (interrupted_delete or (managed_site_link(slug)
+                unpublished = (not os.path.lexists(enabled)
+                               and (not os.path.lexists(site) or (pending and linked))
+                               and protected_config_matches(target, isolated))
+                if (not (unpublished or (not pending and managed_site_link(slug)
                         and (linked or protected_config_matches(site, ordinary))))
                         or (os.path.lexists(pool) and not protected_config_matches(pool, legacy_pool))):
                     raise InputError('Unrecognized isolated hosting configuration')
+            if pending:
+                # The new registration never had a shared PHP-FPM pool.
+                revoke_executor_sessions(project_id)
+                publish_new_isolated_route(state, slug, target, pair_for(spec, project_id))
+                continue
             retire_pool = not repair_route and os.path.lexists(legacy_fpm_socket(slug))
             pair = pair_for(spec, project_id)
             status = pair.status()
@@ -941,8 +1004,9 @@ def recover_isolated_projects() -> None:
             revoke_executor_sessions(project_id)
             if repair_route:
                 set_isolated_route(slug, project_id, isolated)
-                if interrupted_delete:
+                if unpublished:
                     replace_host_config(enabled, link=site)
+            if repair_route:
                 test_project_host_configs()
                 reload_isolated_route(slug)
             elif retire_pool:
@@ -1084,7 +1148,8 @@ def new_project_id(state: dict[str, Any]) -> str:
     raise RuntimeError('Nie mozna nadac unikalnej tozsamosci projektu.')
 
 
-def create_environment(data: dict[str, Any], *, prepared_db: tuple[str, str, str] | None = None) -> dict[str, str]:
+def create_environment(data: dict[str, Any], *, prepared_db: tuple[str, str, str] | None = None,
+                       auto_isolate: bool = False) -> dict[str, str]:
     cfg = config()
     slug = check_slug(data.get('slug'))
     name = check_name(data.get('name'))
@@ -1092,11 +1157,13 @@ def create_environment(data: dict[str, Any], *, prepared_db: tuple[str, str, str
     webroot = check_webroot(data.get('webroot'))
     local_mail = require_local_mail(data)
     database = data.get('database') is True
+    if auto_isolate and database:
+        raise InputError('Automatyczne izolowane HTTPS nie obsluguje MariaDB.')
     if prepared_db is not None and (not database or prepared_db[:2] != db_identifiers(slug)):
         raise RuntimeError('Niespojna rezerwacja MariaDB.')
     https = data.get('https') is True
     state = read_json(STATE_FILE)
-    secrets_state = read_json(SECRET_FILE)
+    secrets_state = read_json(SECRET_FILE) if not auto_isolate else {}
     if slug in state or any(p.get('domain') == domain for p in state.values()):
         raise InputError('Projekt lub domena juz istnieje.')
     project_id = new_project_id(state)
@@ -1118,18 +1185,19 @@ def create_environment(data: dict[str, Any], *, prepared_db: tuple[str, str, str
             db_info = prepared_db if prepared_db is not None else create_db(slug)
         if https:
             generated = mkcert_for(slug, domain)
-        pool_file.write_text(php_pool(slug, cfg['dev_user'], local_mail), encoding='utf-8')
-        pool_created = True
-        run(['/usr/sbin/php-fpm8.5', '-t'])
-        site_file.write_text(nginx_conf(slug, domain, public, https), encoding='utf-8')
-        site_created = True
-        site_link.symlink_to(site_file)
-        link_created = True
-        run(['/usr/sbin/nginx', '-t'])
-        run(['/usr/bin/systemctl', 'reload', 'nginx'])
-        # A synchronous FPM reload kills the live FastCGI request (HTTP 502).
-        # Validate now, schedule the actual reload for after the API response.
-        defer_php_fpm_reload()
+        if not auto_isolate:
+            pool_file.write_text(php_pool(slug, cfg['dev_user'], local_mail), encoding='utf-8')
+            pool_created = True
+            run(['/usr/sbin/php-fpm8.5', '-t'])
+            site_file.write_text(nginx_conf(slug, domain, public, https), encoding='utf-8')
+            site_created = True
+            site_link.symlink_to(site_file)
+            link_created = True
+            run(['/usr/sbin/nginx', '-t'])
+            run(['/usr/bin/systemctl', 'reload', 'nginx'])
+            # A synchronous FPM reload kills the live FastCGI request (HTTP 502).
+            # Validate now, schedule the actual reload for after the API response.
+            defer_php_fpm_reload()
         state[slug] = {
             'project_id': project_id,
             'name': name, 'domain': domain, 'path': str(root), 'webroot': webroot,
@@ -1144,10 +1212,11 @@ def create_environment(data: dict[str, Any], *, prepared_db: tuple[str, str, str
                                installer_options=data.get('installer_options', {}),
                                installer_option_labels=data.get('installer_option_labels', []),
                                engine_status='configuring')
-        if db_info:
-            secrets_state[slug] = {'password': db_info[2]}
-        write_json_atomic(SECRET_FILE, secrets_state)
-        write_json_atomic(STATE_FILE, state)
+        if not auto_isolate:
+            if db_info:
+                secrets_state[slug] = {'password': db_info[2]}
+            write_json_atomic(SECRET_FILE, secrets_state)
+            write_json_atomic(STATE_FILE, state)
     except Exception:
         if link_created:
             site_link.unlink(missing_ok=True)
@@ -1171,6 +1240,17 @@ def create_environment(data: dict[str, Any], *, prepared_db: tuple[str, str, str
             except Exception:
                 print('Warning: Nginx rollback reload failed', file=sys.stderr)
         raise
+    if auto_isolate:
+        try:
+            start_new_isolated_project(cfg, state, slug)
+        except Exception:
+            # Keep the certificate if durable isolated hosting may need it.
+            # Without a committed registration the scaffold is all we retain.
+            if slug not in read_json(STATE_FILE):
+                for file in generated:
+                    file.unlink(missing_ok=True)
+            raise
+        return {'message': 'Projekt zapisany. Izolowane HTTPS aktywne.' + request_windows_hosts_sync()}
     # Request the silent Windows task only after the project metadata is committed.
     hosts_warning = request_windows_hosts_sync()
     return {'message': 'Projekt zapisany. PHP-FPM uruchomi nowa pule za kilka sekund. Jezeli integracja Windows jest skonfigurowana, domena zostanie zsynchronizowana automatycznie.' + hosts_warning}
@@ -1916,6 +1996,8 @@ def poll_engine_results() -> None:
         try:
             result = outcome['result']
             if action == 'scaffold':
+                from project_pilot import supports_isolated_https
+
                 request = job['request']
                 driver = 'mariadb' if request['database'] else 'sqlite'
                 if (result.get('scaffolded') is not True or result.get('driver') != driver
@@ -1926,8 +2008,21 @@ def poll_engine_results() -> None:
                 # The official installer already completed the default migrations
                 # and persisted .env. Publish hosting only after that success.
                 prepared = prepared_engine_database(job) if request['database'] else None
-                create_environment(request, prepared_db=prepared)
+                auto_isolate = job['engine'] == 'laravel' and supports_isolated_https(request['webroot'], request)
+                try:
+                    create_environment(request, prepared_db=prepared, auto_isolate=auto_isolate)
+                except Exception:
+                    if not auto_isolate:
+                        raise
+                    finish_engine_job(job, success=False,
+                                      message='Nie potwierdzono izolowanego HTTPS. Zachowano pliki projektu.')
+                    continue
                 message = engine_definition(job['engine'])['label'] + ' zainstalowany (' + driver + '). Srodowisko gotowe.'
+                if auto_isolate:
+                    message += ' Izolowane HTTPS aktywne.'
+                else:
+                    message += (' Projekt bez izolowanego HTTPS. Izolacja wymaga Laravel, SQLite, HTTPS, '
+                                'katalogu public i standardowej konfiguracji Nginx.')
                 if request['installer_options'].get('assets') == 'no':
                     message += ' Zgodnie z wyborem pominieto budowanie zasobow; zbuduj je przed otwarciem aplikacji.'
                 finish_engine_job(job, success=True, message=message)

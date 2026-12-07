@@ -545,8 +545,8 @@ registry transaction, never supplied by a client or derived from a slug.
 It is an internal registration identifier, not a UID, credential or grant.
 Updates and restarts retain it. Deleting and re-registering a slug must
 create a fresh identity even when the previous source directory is retained.
-Existing entries without it continue working unchanged; no mass rewrite
-or automatic enrollment occurs. Preflight distinguishes registered,
+Existing entries without it continue working unchanged. Existing
+registrations are not automatically enrolled. Preflight distinguishes registered,
 legacy and invalid/duplicate identity metadata but still blocks activation.
 Future runtime identity and AI assignments must bind the registration
 identity, not reuse an old grant based only on the slug. Existing legacy
@@ -917,9 +917,17 @@ A stopped or failed isolated runtime returns a gateway error. An explicit
 reconciles that intent and can start the runtime again when WSL boots.
 Deactivation restores the canonical ordinary vhost and pool when the project
 has no agent grants. The panel displays the generated vhost read-only while
-isolation is active. Managed deletion stops the runtime and retains the
-developer's files. Re-creation has a new registration and starts in
-ordinary mode.
+isolation is configured. Managed deletion stops the runtime and retains the
+developer's files. Re-creation has a new registration.
+
+After the official installer finishes scaffolding a new standard Laravel
+HTTPS/public project with SQLite, DevStack starts the registered isolated
+runtime before reporting the job ready. This path publishes the isolated
+route without creating a shared FPM pool. An unconfirmed activation is an
+installer failure and the developer's source is retained. The installer
+reports ordinary hosting explicitly for Laravel settings outside the
+supported scope. Existing projects keep their current hosting mode. Creating
+a project or starting its runtime does not grant Paperclip access.
 
 The existing `local_mail` project opt-in enables SMTP access on activation.
 Systemd's socket activation helper and socket proxy connect the sandbox's

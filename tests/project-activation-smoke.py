@@ -307,9 +307,9 @@ $db->exec("INSERT INTO isolation_proof VALUES (3)");
 ''', cwd=PROJECT)
 
 
-def create(slug, *, laravel=False, starter_kit='livewire', local_mail=None):
+def create(slug, *, laravel=False, starter_kit='livewire', local_mail=None, https=True):
     return rpc('create', slug=slug, domain=slug + '.test', name=slug, webroot='public',
-               database=False, https=True, local_mail=laravel if local_mail is None else local_mail,
+               database=False, https=https, local_mail=laravel if local_mail is None else local_mail,
                engine='laravel' if laravel else 'none',
                starter_kit=starter_kit if laravel else 'none', installer_options={})
 
@@ -828,6 +828,134 @@ def wait_installer(slug):
             raise AssertionError(job['message'])
         return None
     return until(scaffolded, timeout=650)
+
+
+def auto_isolation_job(slug, *, https=True, expect='succeeded'):
+    job_id = create(slug, laravel=True, starter_kit='none', local_mail=False, https=https)['job_id']
+
+    def completed():
+        job = rpc('notification_snapshot')['engine_job']
+        if not job or job['id'] != job_id or job['state'] not in ('succeeded', 'failed'):
+            return None
+        assert job['state'] == expect, (slug, job['state'], job['message'])
+        return job
+
+    return until(completed, timeout=650)
+
+
+def assert_no_paperclip_grant(project, *, pending=False):
+    assert not project.get('agent_grants')
+    code = '''
+import sys
+sys.pycache_prefix = '/dev/null'
+sys.path.insert(0, '/opt/devstack/daemon')
+import paperclip_project_cap as caps
+import project_executor_sessions as sessions
+from paperclip_pc01 import AGENT
+from project_pilot import registered, registry_lock
+project = sys.argv[1]
+with registry_lock():
+    if sys.argv[2] == 'pending':
+        try:
+            registered(None, project_id=project)
+        except ValueError as exc:
+            assert str(exc) == 'Project isolation publication has not completed', str(exc)
+        else:
+            raise AssertionError('Executor accepted an unfinished isolated route')
+    current, intent = caps.records(project)
+    assert current['profile'] == 'none' and intent is None
+    cap = caps.read(project)
+    assert cap['profile'] == 'none'
+    assert not any(caps.allows(cap, mode, binding=cap['binding']) for mode in ('read-only', 'developer'))
+    assert sessions.read_permit(sessions.permit_path(project, AGENT)) is None
+'''
+    run('sudo', '/usr/bin/python3', '-I', '-S', '-B', '-c', code, project['project_id'],
+        'pending' if pending else 'settled')
+
+
+def check_new_project_isolation():
+    # This fixture makes a real host Nginx configuration check fail on the
+    # disposable Actions runner. The existing Nginx workers stay live.
+    assert os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
+    probe = '/devstack-auto-route'
+    probe_source = (
+        "\n\\Illuminate\\Support\\Facades\\Route::get('/devstack-auto-route', "
+        "static fn () => response()->json(['uid' => posix_geteuid(), 'host' => request()->getHost()]));\n"
+    )
+
+    def publish_probe(slug):
+        project = PROJECTS / slug
+        assert (project / 'artisan').is_file() and (project / 'database/database.sqlite').is_file()
+        with (project / 'routes/web.php').open('a', encoding='utf-8') as routes:
+            routes.write(probe_source)
+
+    def isolated_host(slug, original):
+        project = registry()[slug]
+        assert project['isolation_id'] == original['project_id'] == project['project_id']
+        assert 'isolation_publish_pending' not in project
+        assert not Path(f'/etc/php/8.5/fpm/pool.d/devstack-{slug}.conf').exists()
+        assert not Path(f'/run/php/devstack-{slug}.sock').exists()
+        assert pilot('status', slug)['status'] == 'running'
+        response = json.loads(wait_http(probe, slug=slug))
+        assert 0 < response['uid'] != os.getuid() and response['host'] == slug + '.test', response
+        assert_no_paperclip_grant(project)
+
+    ready = 'isolation-auto'
+    job = auto_isolation_job(ready)
+    supported = registry()[ready]
+    assert supported['engine_status'] == 'ready' and 'Izolowane HTTPS aktywne.' in job['message']
+    publish_probe(ready)
+    isolated_host(ready, supported)
+    delete(ready)
+    print('PASS: new Laravel HTTPS creation uses the same certified host and no Paperclip grant', flush=True)
+
+    ordinary = 'isolation-ordinary'
+    job = auto_isolation_job(ordinary, https=False)
+    unsupported = registry()[ordinary]
+    assert unsupported['engine_status'] == 'ready' and 'Projekt bez izolowanego HTTPS.' in job['message']
+    assert 'isolation_id' not in unsupported and 'isolation_publish_pending' not in unsupported
+    publish_probe(ordinary)
+
+    def ordinary_host():
+        response = run('curl', '-fsS', '--noproxy', '*', '--max-time', '5',
+                       f'http://{ordinary}.test{probe}', check=False)
+        expected = json.dumps({'uid': os.getuid(), 'host': ordinary + '.test'}, separators=(',', ':'))
+        return response.returncode == 0 and response.stdout == expected
+
+    until(ordinary_host)
+    assert_no_paperclip_grant(unsupported)
+    delete(ordinary)
+    print('PASS: unsupported HTTP creation openly retains ordinary hosting and no grant', flush=True)
+
+    failed = 'isolation-failed'
+    invalid = '/etc/nginx/conf.d/devstack-ci-auto-isolation-invalid.conf'
+    run('sudo', '/bin/bash', '-c', 'set -euC; umask 077; cat > "$1"', 'devstack-ci', invalid,
+        input='devstack_ci_invalid_directive on;\n')
+    try:
+        job = auto_isolation_job(failed, expect='failed')
+        project = registry()[failed]
+        assert project['engine_status'] == 'failed' and 'Nie potwierdzono izolowanego HTTPS.' in job['message']
+        assert project['isolation_id'] == project['project_id'] and project['isolation_publish_pending'] is True
+        assert pilot('status', failed)['status'] == 'stopped'
+        assert not Path(f'/etc/nginx/sites-enabled/devstack-{failed}.conf').is_symlink()
+        assert not Path(f'/etc/php/8.5/fpm/pool.d/devstack-{failed}.conf').exists()
+        assert not Path(f'/run/php/devstack-{failed}.sock').exists()
+        publish_probe(failed)
+        assert read_status(probe, slug=failed)[0] != 200
+        assert_no_paperclip_grant(project, pending=True)
+        wait_manager()
+    finally:
+        run('sudo', 'rm', '--', invalid)
+
+    certificate = f'/etc/devstack/certs/{failed}.pem'
+    fingerprint = run('sudo', 'sha256sum', certificate).stdout
+    run('sudo', 'systemctl', 'restart', 'devstackd')
+    wait_manager()
+    isolated_host(failed, project)
+    assert rpc('notification_snapshot')['engine_job']['state'] == 'failed'
+    assert run('sudo', 'sha256sum', certificate).stdout == fingerprint
+    delete(failed)
+    print('PASS: real Nginx validation failure withheld the new host and AI, then recovery kept its ID and TLS', flush=True)
 
 
 def start_timeout_fixture(project, generation):
@@ -1414,6 +1542,7 @@ def main(session_source, old_services):
 
     earlier_seal = seal_with_empty_caches(session_source)
     baseline_id = update_and_rollback(legacy=True)
+    check_new_project_isolation()
     generation = secrets.token_hex(16)
     marker = PROJECT / ('devstack-executor-proof-' + generation)
     marker.mkdir(mode=0o700)

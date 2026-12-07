@@ -23,11 +23,19 @@ class RegisteredPilotTests(unittest.TestCase):
         self.account = SimpleNamespace(pw_name='ubuntu', pw_uid=1000, pw_gid=1000,
                                        pw_dir='/home/ubuntu')
 
-    def spec(self, **changes):
+    def spec(self, *, for_hosting=False, **changes):
         with patch.object(pilot, 'read_control_json',
                           side_effect=[self.cfg, {'isolation-test': {**self.project, **changes}}]), \
              patch.object(pilot.pwd, 'getpwnam', return_value=self.account):
-            return pilot.registered('isolation-test')
+            return pilot.registered('isolation-test', for_hosting=for_hosting)
+
+    def test_pending_publication_allows_hosting_recovery_but_blocks_executor_lookup(self):
+        state = {'isolation_id': self.key, 'isolation_publish_pending': True}
+        with self.assertRaisesRegex(ValueError, 'isolation publication has not completed'):
+            self.spec(**state)
+        spec, key, _ = self.spec(for_hosting=True, **state)
+        self.assertTrue(spec['isolated'])
+        self.assertEqual(key, self.key)
 
     def test_existing_mail_setting_not_rewritten(self):
         spec, key, account = self.spec()
