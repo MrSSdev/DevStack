@@ -286,6 +286,40 @@ class PaperclipDispatch(unittest.TestCase):
             with self.assertRaisesRegex(pilot.Refused, 'assignment was already claimed'):
                 pilot.claim_run(ISSUE, subscription=True)
 
+    def test_subscription_rejects_other_issue_before_claim_or_reporting(self):
+        policy = {**POLICY, 'codex_subscription': {'issue_id': ISSUE, 'account_sha256': 'a' * 64}}
+        api = Mock(policy=policy, run=RUN)
+        api.active_context.return_value = (OTHER, PROJECT)
+        api.report.return_value = COMMENT
+        conn = Mock()
+        conn.recv.return_value = json.dumps(request()).encode() + b'\n'
+        with patch.object(pilot, 'peer_uid', return_value=1000), patch.object(pilot, 'peer_gone', return_value=False), \
+                patch.object(pilot, 'PaperclipAPI', return_value=api), \
+                patch.object(pilot, 'admission_locks', return_value=nullcontext(123)), \
+                patch.object(pilot, 'load_policy', return_value=policy), \
+                patch.object(pilot, 'claim_run') as claim, \
+                patch.object(caps, 'project_binding') as project_binding, \
+                patch.object(caps, 'read') as read_cap, \
+                patch.object(sessions, 'Journal') as journal, \
+                patch.object(sessions, 'read_permit') as read_permit, \
+                patch.object(sessions, 'dispatch') as dispatch:
+            with self.assertRaisesRegex(pilot.Refused, 'outside the subscription pilot'):
+                pilot.serve(conn, 1000)
+        for operation in (claim, project_binding, read_cap, journal, read_permit, dispatch, api.report, conn.sendall):
+            operation.assert_not_called()
+
+    def test_subscription_policy_is_revalidated_under_admission_lock(self):
+        policy = {**POLICY, 'codex_subscription': {'issue_id': ISSUE, 'account_sha256': 'a' * 64}}
+        changed = {**policy, 'codex_subscription': {**policy['codex_subscription'], 'issue_id': OTHER}}
+        api = SimpleNamespace(policy=policy, run=RUN)
+        with patch.object(pilot, 'admission_locks', return_value=nullcontext(123)), \
+                patch.object(pilot, 'load_policy', return_value=changed), \
+                patch.object(pilot, 'claim_run') as claim, patch.object(sessions, 'dispatch') as dispatch:
+            with self.assertRaisesRegex(pilot.Refused, 'mapping changed'):
+                pilot.reserve_probe(None, api, (ISSUE, PROJECT), None, 'fixture')
+        claim.assert_not_called()
+        dispatch.assert_not_called()
+
     def test_subscription_needs_exact_read_only_grant(self):
         workspace = '123e4567-e89b-42d3-a456-426614174000'
         policy = {**POLICY, 'projects': {PROJECT: LOCAL},
@@ -316,6 +350,8 @@ class PaperclipDispatch(unittest.TestCase):
                     self.assertEqual(dispatch.call_args.kwargs['paperclip']['mode'], pilot.CODEX_SUBSCRIPTION)
                     self.assertEqual(dispatch.call_args.kwargs['paperclip']['account_sha256'], 'a' * 64)
                     self.assertEqual(dispatch.call_args.kwargs['paperclip']['business_prolite_workspace_id'], workspace)
+                    self.assertEqual(claim.call_count, 2)
+                    claim.assert_any_call(RUN, deadline=123)
                     claim.assert_any_call(ISSUE, deadline=123, subscription=True)
                 else:
                     dispatch.assert_not_called()
@@ -363,7 +399,7 @@ class PaperclipDispatch(unittest.TestCase):
                                       entry={'state': 'authorized', 'paperclip_binding': approval})
             with self.subTest(assigned=assigned, slug=slug, profile=profile), \
                     patch.object(pilot, 'admission_locks', return_value=nullcontext(123)), \
-                    patch.object(pilot, 'claim_run'), patch.object(pilot, 'load_policy', return_value=policy), \
+                    patch.object(pilot, 'claim_run') as claim, patch.object(pilot, 'load_policy', return_value=policy), \
                     patch.object(caps, 'read', return_value=cap), patch.object(sessions, 'Journal'), \
                     patch.object(sessions, 'read_permit', return_value=permit), \
                     patch.object(sessions, 'lookup', return_value=session), \
@@ -371,6 +407,8 @@ class PaperclipDispatch(unittest.TestCase):
                     patch.object(sessions, 'private_file', return_value=44):
                 result, _ = pilot.reserve_probe(None, api, (ISSUE, PROJECT), None, 'fixture')
                 self.assertIs(result.get('_complete_read_only', False), expected)
+                self.assertEqual(result['mode'], 'probe')
+                claim.assert_called_once_with(RUN, deadline=123)
 
     def test_transient_registry_contention_rechecks_run_before_claiming(self):
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
