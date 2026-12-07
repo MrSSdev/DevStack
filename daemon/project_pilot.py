@@ -83,7 +83,7 @@ def journal(project_id):
     return base
 
 
-def registered(slug, *, project_id=None):
+def registered(slug, *, project_id=None, for_hosting=False):
     cfg = read_control_json(CONFIG)
     registry = read_control_json(REGISTRY)
     if project_id is not None:
@@ -93,6 +93,18 @@ def registered(slug, *, project_id=None):
         if len(matches) != 1:
             raise ValueError('Pilot registration no longer exists')
         slug = matches[0]
+    spec, registered_id, account = registration(cfg, registry, slug)
+    if not for_hosting and registry[spec['slug']].get('isolation_publish_pending') is True:
+        raise ValueError('Project isolation publication has not completed')
+    return spec, registered_id, account
+
+
+def supports_isolated_https(webroot, settings):
+    return (webroot == 'public' and settings['https'] and not settings['database']
+            and not settings.get('overrides') and not settings.get('extra_locations'))
+
+
+def registration(cfg, registry, slug):
     spec = project_spec(cfg, registry, slug)
     if spec['identity'] != 'registered':
         raise ValueError('Project requires a valid registration ID')
@@ -100,10 +112,7 @@ def registered(slug, *, project_id=None):
     spec['isolated'] = 'isolation_id' in record
     if spec['isolated'] and record['isolation_id'] != record['project_id']:
         raise ValueError('Isolated route registration mismatch')
-    settings = spec['settings']
-    if (spec['webroot'] != 'public' or settings['database']
-            or settings['overrides'] or settings['extra_locations']
-            or not settings['https']):
+    if not supports_isolated_https(spec['webroot'], spec['settings']):
         raise ValueError('Preview requires standard HTTPS/public without MariaDB or custom Nginx rules')
     account = pwd.getpwnam(spec['developer'])
     if account.pw_uid == 0 or account.pw_gid == 0 or account.pw_dir != '/home/' + account.pw_name:
@@ -111,12 +120,23 @@ def registered(slug, *, project_id=None):
     return spec, record['project_id'], account
 
 
+class UnsupportedIsolationBackend(ValueError):
+    """A missing or too-old packaged backend, confirmed before activation."""
+
+
 def require_backend():
     package = package_info()
-    if (package['package'] != 'installed' or package['binary'] != 'ordinary-root-owned'
-            or subprocess.run(['/usr/bin/dpkg', '--compare-versions', package['version'],
-                               'ge', '0.13.1'], env=ENV, timeout=5).returncode):
-        raise ValueError('Reviewed Bubblewrap 0.13.1 or later required')
+    if package['package'] == 'not-found' and package['binary'] == 'missing':
+        raise UnsupportedIsolationBackend('Bubblewrap is not installed')
+    if package['package'] != 'installed' or package['binary'] in ('missing', 'unknown'):
+        raise ValueError('Cannot verify installed Bubblewrap package and binary')
+    comparison = subprocess.run(['/usr/bin/dpkg', '--compare-versions', package['version'],
+                                 'ge', '0.13.1'], env=ENV, timeout=5)
+    if comparison.returncode == 1:
+        raise UnsupportedIsolationBackend('Reviewed Bubblewrap 0.13.1 or later required')
+    comparison.check_returncode()
+    if package['binary'] != 'ordinary-root-owned':
+        raise ValueError('Bubblewrap binary requires review')
     try:
         cap = os.getxattr('/usr/bin/bwrap', 'security.capability')
     except OSError as exc:
@@ -234,7 +254,7 @@ def prepare_runtime(project_id, kind):
     if os.geteuid() != 0:
         raise ValueError('Trusted administrator required for mount preparation')
     launch_stage('backend-and-registration')
-    spec, _, developer = registered(None, project_id=project_id)
+    spec, _, developer = registered(None, project_id=project_id, for_hosting=True)
     identity = verify_binding(journal(project_id), 'p')
     mapping = IdMapping(developer.pw_uid, developer.pw_gid, identity['uid'], identity['gid'])
     work = runtime_dir(project_id, kind)
@@ -387,7 +407,7 @@ def control(action, target):
         pair = RegisteredPair(target)
         revoke_registered_sessions(target)
         return {'project_id': target, 'status': pair.stop()}
-    spec, project_id, _ = registered(target)
+    spec, project_id, _ = registered(target, for_hosting=action in ('status', 'stop'))
     base = journal(project_id)
     if action != 'start' and not os.path.lexists(base):
         return {'project': target, 'project_id': project_id, 'status': 'not-enrolled'}
