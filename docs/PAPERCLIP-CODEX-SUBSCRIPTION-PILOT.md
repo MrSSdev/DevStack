@@ -12,7 +12,7 @@ The exact Paperclip issue selects a fixed task whose only requested operation
 is reading the synthetic `pc01-codex.txt` file with content `before` and a final
 newline. The issue's title and description are never submitted to the provider.
 The root-owned policy accepts an optional `codex_subscription` object with
-`issue_id`, `account_sha256`, and `egress: "owner-verified-private-connect"`.
+`issue_id` and `account_sha256`.
 The hash covers the UTF-8 bytes of a compact JSON array, without a final
 newline, with the enrolled email (trimmed and lowercased), native `userId`, and
 `workspaceRouting.chatgptAccountId`, in that order. Use the exact native IDs
@@ -44,35 +44,37 @@ user match its active authentication. The broker then rechecks the native
 identity and route before starting a thread. Ambiguous identity, quota or
 credit responses keep the pilot closed.
 
-## Before owner sign-in or live assignment
+## Network and tool boundary
 
-A separately verified operator-approved, default-deny CONNECT forwarder is
-required. [The routed-egress fixture](PAPERCLIP-CODEX-ROUTED-EGRESS.md) used
-only an isolated synthetic gateway and did not verify an ASUS Mirrored WSL
-boundary. The session-scoped loopback endpoint uses stock systemd socket-proxyd to reach its
-fixed Unix ingress at `/run/devstack-pc01-connect/forwarder.sock`. The ingress
-must have root-controlled parents, a root-owned listener and socket mode
-0660 for the dedicated `devstack-pc01-codex-relay` group. A root-owned systemd
-socket can activate a forwarder under its own identity. The broker and
-launcher check the ingress and peer. The session has no uplink, with its relay
-and App Server on private loopback and the project executor in a separate
-restricted namespace. The operator controls the forwarder's destination
-policy. The presence of the socket alone cannot verify that policy.
+The trusted stock App Server uses the ordinary WSL network, including LAN
+reachability. It gets the host resolver and TLS trust read-only and listens
+only on private stdio. Its environment starts empty and its persistent
+`CODEX_HOME/.env` is shadowed by a read-only empty file. The root-generated
+configuration disables MCP, hooks and alternate execution, and selects one
+stdio environment with no local fallback. The Exec Server stays in the
+existing read-only checkout sandbox, with its own network namespace, socket
+filter and no App Server home or auth mounts. Stop and revoke still drain
+the exact session cgroup.
 
-Before signing in on the actual ASUS, verify that this existing forwarding
-path permits only the reviewed `auth.openai.com:443` and `chatgpt.com:443`
-destinations, verifies ordinary TLS and supports HTTPS and WSS. Verify default
-denial of API-key endpoints, arbitrary destinations, direct IPv4/IPv6, and
-Windows/WSL/LAN/VPN addresses and resolvers, including after network changes.
-Confirm loss or withdrawal of policy fails closed, and exact Stop/revoke
-drains the relay and any active forwarding connections. If the forwarder or
-any of these guarantees is unavailable, leave the pilot disabled. No new
-network policy or forwarder is provisioned by this change.
+## Owner handoff after CI and review
 
-Only then use the owner-operated dedicated native login described in the
-[WSL pilot boundary](PAPERCLIP-CODEX-WSL-PILOT.md). Confirm the account in that
-context before authorizing one issue. Verify the account has no purchased
-credit balance or automatic recharge. The quota read is a precondition and
-cannot lock billing state for the duration of a request. The synthetic tests
-do not establish live ChatGPT auth, WSL network readiness or live latency
-under the existing PC-01 lease.
+Keep the issue unassigned. After separate approval to deploy the reviewed
+revision, prepare the pinned binary and the dedicated `devstack-pc01-codex`
+user with an empty mode-0700 Linux `CODEX_HOME` at
+`/var/lib/devstack-pc01-codex/home`. In an owner-operated terminal, run the
+[stock native sign-in flow](PAPERCLIP-CODEX-WSL-PILOT.md#owner-acceptance)
+as that non-root user with the dedicated home, `umask 077`, a clean
+environment, the built-in provider, ChatGPT-only login and file credential
+storage. Keep logs and SQLite in private disposable scratch. Use the private
+loopback callback or native device auth if the account allows it. Complete
+sign-in yourself and close that login process before authorizing a run.
+The application home accepts only the stock private auth files and empty
+configuration mount placeholders.
+
+In the same context confirm `codex login status`, then verify the native
+account fingerprint and included-usage response without logging identifiers
+or credentials. Check that purchased credits and automatic recharge are
+unavailable. The quota read cannot lock billing state for the duration of a
+request. Authorize only the single disposable read-only issue once those
+checks pass. No trusted login or live run has been verified by the synthetic
+tests.

@@ -597,7 +597,7 @@ class DurableSession(RegisteredSession):
         file_limit = str(EXECUTOR_FILE_BYTES)
         paperclip = paperclip_run(self)
         if paperclip is not None:
-            from paperclip_pc01 import CODEX_MODE, CODEX_MODES, WORKER_SECONDS
+            from paperclip_pc01 import CODEX_MODE, CODEX_SUBSCRIPTION, WORKER_SECONDS
 
             seconds = WORKER_SECONDS
             if paperclip['mode'] == CODEX_MODE:
@@ -605,6 +605,10 @@ class DurableSession(RegisteredSession):
                 # sets distinct hard limits for the App Server, fake provider,
                 # and exact Developer checkout before running their programs.
                 file_limit += ':' + str(DEVELOPER_FILE_BYTES)
+            elif paperclip['mode'] == CODEX_SUBSCRIPTION:
+                from paperclip_codex_fixture import APP_FILE_BYTES
+
+                file_limit += ':' + str(APP_FILE_BYTES)
         limits = (['--property=RuntimeMaxSec=1800s', '--property=MemoryMax=3G',
                    '--property=LimitFSIZE=' + str(DEVELOPER_FILE_BYTES), '--property=TasksMax=512',
                    '--property=CPUQuota=200%']
@@ -617,8 +621,8 @@ class DurableSession(RegisteredSession):
                                  *(f'devstack-pilot-{project}-{kind}.service' for kind in ('php', 'http'))])
             limits += ['--property=BindsTo=' + services, '--property=After=' + services]
         properties = [p for p in EXECUTOR_PROPERTIES if not terminal or not p.startswith('--property=TasksMax=')]
-        if paperclip is not None and paperclip['mode'] in CODEX_MODES:
-            # App Server reaches only the relay in its session's private loopback.
+        if paperclip is not None and paperclip['mode'] == CODEX_MODE:
+            # The synthetic provider stays on the session's private loopback.
             properties.append('--property=PrivateNetwork=yes')
         return run([SYSTEMD_RUN, '--quiet', '--collect', '--service-type=exec',
                     '--unit=' + self.unit, '--description=' + self.description,

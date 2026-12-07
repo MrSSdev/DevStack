@@ -170,8 +170,7 @@ class PaperclipAuthority(unittest.TestCase):
 
     def test_subscription_completion_reuses_one_confirmed_status_and_receipt_patch(self):
         policy = {**POLICY, 'projects': {PROJECT: LOCAL},
-                  'codex_subscription': {'issue_id': ISSUE, 'account_sha256': 'a' * 64,
-                                         'egress': 'owner-verified-private-connect'}}
+                  'codex_subscription': {'issue_id': ISSUE, 'account_sha256': 'a' * 64}}
         api = pilot.PaperclipAPI(policy, request())
         body = (f'DevStack PC-01 subscription | passed | run {RUN} | session {SID} | generation {GENERATION}'
                 f' | read-only | {pilot.CODEX_SUBSCRIPTION} | {pilot.SUBSCRIPTION_PROOF} | task sha256 ' + 'b' * 64)
@@ -270,37 +269,30 @@ class PaperclipDispatch(unittest.TestCase):
             with self.assertRaisesRegex(pilot.Refused, 'assignment was already claimed'):
                 pilot.claim_run(ISSUE, subscription=True)
 
-    def test_subscription_needs_exact_read_only_grant_and_ready_transport(self):
+    def test_subscription_needs_exact_read_only_grant(self):
         policy = {**POLICY, 'projects': {PROJECT: LOCAL},
-                  'codex_subscription': {'issue_id': ISSUE, 'account_sha256': 'a' * 64,
-                                         'egress': 'owner-verified-private-connect'}}
+                  'codex_subscription': {'issue_id': ISSUE, 'account_sha256': 'a' * 64}}
         api = SimpleNamespace(policy=policy, run=RUN)
         approval = caps.project_binding(LOCAL, policy)
         cap = {'profile': 'read-only', 'revision': 'd' * 32, 'draining': False, 'binding': approval}
-        for profile, slug, ready in (('developer', 'executor-accept-paperclip-a', True),
-                                     ('read-only', 'executor-accept-paperclip-b', True),
-                                     ('read-only', 'executor-accept-paperclip-a', False),
-                                     ('read-only', 'executor-accept-paperclip-a', True)):
+        for profile, slug in (('developer', 'executor-accept-paperclip-a'),
+                              ('read-only', 'executor-accept-paperclip-b'),
+                              ('read-only', 'executor-accept-paperclip-a')):
             grant = {'session_id': SID, 'generation': GENERATION, 'profile': profile}
             permit = {'request': grant, 'binding': {'path': '/tmp/' + slug, 'services': []},
                       'paperclip_binding': approval}
             session = SimpleNamespace(request=lambda: grant, output='fixture',
                                       entry={'state': 'authorized', 'paperclip_binding': approval})
-            with self.subTest(profile=profile, slug=slug, ready=ready), \
+            with self.subTest(profile=profile, slug=slug), \
                     patch.object(pilot, 'admission_locks', return_value=nullcontext(123)), \
                     patch.object(pilot, 'claim_run') as claim, patch.object(pilot, 'load_policy', return_value=policy), \
                     patch.object(caps, 'read', return_value=cap), patch.object(sessions, 'Journal'), \
                     patch.object(sessions, 'read_permit', return_value=permit), \
                     patch.object(sessions, 'lookup', return_value=session), \
                     patch.object(sessions, 'dispatch', return_value={'state': 'starting'}) as dispatch, \
-                    patch.object(sessions, 'private_file', return_value=44), \
-                    patch('paperclip_codex_fixture.subscription_transport', side_effect=None if ready else OSError('offline')):
-                if not ready:
-                    with self.assertRaises(OSError):
-                        pilot.reserve_probe(None, api, (ISSUE, PROJECT), None, 'fixture')
-                else:
-                    pilot.reserve_probe(None, api, (ISSUE, PROJECT), None, 'fixture')
-                eligible = profile == 'read-only' and slug.endswith('-a') and ready
+                    patch.object(sessions, 'private_file', return_value=44):
+                pilot.reserve_probe(None, api, (ISSUE, PROJECT), None, 'fixture')
+                eligible = profile == 'read-only' and slug.endswith('-a')
                 if eligible:
                     self.assertEqual(dispatch.call_args.kwargs['paperclip']['mode'], pilot.CODEX_SUBSCRIPTION)
                     self.assertEqual(dispatch.call_args.kwargs['paperclip']['account_sha256'], 'a' * 64)
@@ -308,6 +300,19 @@ class PaperclipDispatch(unittest.TestCase):
                 else:
                     dispatch.assert_not_called()
                     claim.assert_called_once_with(RUN, deadline=123)
+
+    def test_subscription_session_preserves_normal_wsl_network_and_fixture_isolated_loopback(self):
+        for mode, private in ((pilot.CODEX_SUBSCRIPTION, False), (pilot.CODEX_MODE, True)):
+            session = sessions.DurableSession(Path('/unused'), SID, {'request': {'profile': 'read-only'}, 'nonce': 'fixture'})
+            with self.subTest(mode=mode), patch.object(sessions, 'paperclip_run', return_value={'mode': mode}), \
+                    patch.object(sessions, 'run') as command:
+                session.enqueue()
+            argv = command.call_args.args[0]
+            self.assertEqual('--property=PrivateNetwork=yes' in argv, private)
+            self.assertIn('--property=KillMode=control-group', argv)
+            if not private:
+                from paperclip_codex_fixture import APP_FILE_BYTES
+                self.assertIn(f'--property=LimitFSIZE={sessions.EXECUTOR_FILE_BYTES}:{APP_FILE_BYTES}', argv)
 
     def test_no_grant_never_dispatches(self):
         conn, wrapper = socket.socketpair()

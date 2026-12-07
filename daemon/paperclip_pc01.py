@@ -144,12 +144,11 @@ def load_policy():
     if 'codex_subscription' in policy:
         subscription = policy['codex_subscription']
         if (not isinstance(subscription, dict)
-                or set(subscription) != {'issue_id', 'account_sha256', 'egress'}
+                or set(subscription) != {'issue_id', 'account_sha256'}
                 or uuid(subscription['issue_id']) in [*late, *browser, *mail, policy.get('codex_issue_id'),
                                                         policy.get('complete_read_only_issue_id')]
                 or not isinstance(subscription['account_sha256'], str)
                 or not SCOPE.fullmatch(subscription['account_sha256'])
-                or subscription['egress'] != 'owner-verified-private-connect'
                 or len(policy['projects']) != 1):
             raise Refused('Invalid subscription pilot enrollment')
     policy['config_stamp'] = source
@@ -778,9 +777,6 @@ def reserve_probe(conn, api, binding, listener, admission_revision):
         marker = {'run_id': api.run, 'mode': mode, 'cap_revision': cap['revision'], 'paperclip_binding': approval,
                   'deadline': time.clock_gettime_ns(time.CLOCK_BOOTTIME) + WORKER_SECONDS * 1_000_000_000}
         if mode == CODEX_SUBSCRIPTION:
-            from paperclip_codex_fixture import subscription_transport
-
-            subscription_transport()
             claim_run(issue_id, deadline=deadline, subscription=True)
             marker['account_sha256'] = subscription['account_sha256']
         sid, profile = grant['session_id'], grant['profile']

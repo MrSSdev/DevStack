@@ -1,9 +1,12 @@
 import base64
 import hashlib
+import io
+from contextlib import redirect_stdout
 import json
 import os
 from pathlib import Path
 import sys
+import tomllib
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -13,6 +16,7 @@ from unittest.mock import MagicMock, Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
 from paperclip_codex_fixture import APP_OUTPUT, TASK_PREFIX, AppWire, FixtureOutput, task_payload, task_result
 import paperclip_codex_fixture as fixture
+import project_executor
 
 
 class CodexFixtureOutput(unittest.TestCase):
@@ -235,12 +239,9 @@ class SubscriptionAccount(unittest.TestCase):
         ])
         return wire
 
-    def test_subscription_checks_exact_account_and_network_before_one_turn(self):
+    def test_subscription_checks_exact_account_before_one_turn(self):
         wire = self.wire(self.valid)
-        with patch.object(fixture, 'subscription_transport') as ready, \
-                patch.object(fixture, 'require_live_lease'), patch.object(fixture.select, 'select', return_value=([], [], [])):
-            ready.side_effect = lambda: self.assertEqual(
-                [call.args[1] for call in wire.request.call_args_list], ['initialize', 'account/read'])
+        with patch.object(fixture, 'require_live_lease'), patch.object(fixture.select, 'select', return_value=([], [], [])):
             wire.task(fixture.subscription_task(), subscription_account=self.digest)
         self.assertEqual([call.args[1] for call in wire.request.call_args_list],
                          ['initialize', 'account/read', 'account/rateLimits/read', 'account/read',
@@ -268,30 +269,26 @@ class SubscriptionAccount(unittest.TestCase):
         ]:
             with self.subTest(fields=fields):
                 wire = self.wire({**self.valid, **fields})
-                with patch.object(fixture, 'subscription_transport') as ready, self.assertRaisesRegex(ValueError, message):
+                with self.assertRaisesRegex(ValueError, message):
                     wire.task(fixture.subscription_task(), subscription_account=self.digest)
                 self.assertEqual([call.args[1] for call in wire.request.call_args_list], ['initialize', 'account/read'])
-                ready.assert_not_called()
 
     def test_subscription_rechecks_the_user_after_quota_response(self):
         wire = self.wire(self.valid, recheck={**self.valid, 'userId': 'another-user'})
-        with patch.object(fixture, 'subscription_transport'), patch.object(fixture, 'require_live_lease'), \
+        with patch.object(fixture, 'require_live_lease'), \
                 patch.object(fixture.select, 'select', return_value=([], [], [])), \
                 self.assertRaisesRegex(ValueError, 'differs from enrollment'):
             wire.task(fixture.subscription_task(), subscription_account=self.digest)
         self.assertEqual([call.args[1] for call in wire.request.call_args_list],
                          ['initialize', 'account/read', 'account/rateLimits/read', 'account/read'])
 
-    def test_subscription_transport_failure_or_lease_close_refuses_before_thread(self):
-        for network_error, readable in [(OSError('offline'), []), (None, [0])]:
-            wire = self.wire(self.valid)
-            with self.subTest(network_error=network_error, readable=readable), \
-                    patch.object(fixture, 'subscription_transport', side_effect=network_error), \
-                    patch.object(fixture, 'require_live_lease'), \
-                    patch.object(fixture.select, 'select', return_value=(readable, [], [])), \
-                    self.assertRaises((ValueError, OSError)):
-                wire.task(fixture.subscription_task(), subscription_account=self.digest)
-            self.assertEqual([call.args[1] for call in wire.request.call_args_list], ['initialize', 'account/read'])
+    def test_subscription_lease_close_refuses_before_thread(self):
+        wire = self.wire(self.valid)
+        with patch.object(fixture, 'require_live_lease'), \
+                patch.object(fixture.select, 'select', return_value=([0], [], [])), \
+                self.assertRaisesRegex(ValueError, 'lease ended before dispatch'):
+            wire.task(fixture.subscription_task(), subscription_account=self.digest)
+        self.assertEqual([call.args[1] for call in wire.request.call_args_list], ['initialize', 'account/read'])
 
     def test_subscription_rejects_unconfirmed_allowance_or_available_paid_credits(self):
         for fields in ({'ordinaryUsageAllowed': None}, {'ordinaryUsageAllowed': False},
@@ -302,7 +299,7 @@ class SubscriptionAccount(unittest.TestCase):
             usage = {**self.usage, **fields}
             with self.subTest(usage=usage):
                 wire = self.wire(self.valid, usage)
-                with patch.object(fixture, 'subscription_transport'), patch.object(fixture, 'require_live_lease'), \
+                with patch.object(fixture, 'require_live_lease'), \
                         patch.object(fixture.select, 'select', return_value=([], [], [])), self.assertRaises(ValueError):
                     wire.task(fixture.subscription_task(), subscription_account=self.digest)
                 self.assertEqual([call.args[1] for call in wire.request.call_args_list],
@@ -321,7 +318,7 @@ class SubscriptionAccount(unittest.TestCase):
                     patch.object(fixture, 'require_live_lease'), patch.object(fixture.pwd, 'getpwnam', return_value=account), \
                     patch('project_isolation_preflight.protected_parents'), patch('project_isolation_preflight.protected_control'), \
                     patch.object(fixture.os, 'dup', return_value=80), patch('project_executor.socket_filter', return_value=81), \
-                    patch('project_executor.sandbox_argv', return_value=['worker']) as args, \
+                    patch('project_executor.sandbox_argv', wraps=project_executor.sandbox_argv) as args, \
                     patch.object(fixture, 'run_subscription') as launch:
                 start = fixture.prepare(resources, checkout, 5, mapping, 100, subscription_account=self.digest)
                 self.assertEqual(args.call_args.args[4], {
@@ -329,22 +326,106 @@ class SubscriptionAccount(unittest.TestCase):
                 self.assertNotIn(str(fixture.SUBSCRIPTION_HOME), args.call_args.kwargs['extra_mounts'])
                 launch.assert_not_called()
                 start()
-                launch.assert_called_once_with(checkout, mapping, account, ['worker'], (80, 81), 100, self.digest)
+                cmd = launch.call_args.args[3]
+                self.assertIn('--unshare-net', cmd)
+                self.assertIn('--unshare-pid', cmd)
+                self.assertIn('--clearenv', cmd)
+                self.assertEqual(cmd[cmd.index('--seccomp') + 1], '81')
+                self.assertEqual(cmd[cmd.index('--ro-bind-fd') + 1:cmd.index('--ro-bind-fd') + 3], ['80', '/workspace'])
+                self.assertEqual(cmd[-4:], [fixture.EXEC_CODEX, 'exec-server', '--listen', 'stdio'])
+                self.assertNotIn(str(fixture.SUBSCRIPTION_HOME), cmd)
+                self.assertNotIn(fixture.APP_HOME, cmd)
+                self.assertNotIn('CODEX_HOME', cmd)
+                launch.assert_called_once_with(checkout, mapping, account, cmd, (80, 81), 100, self.digest)
 
-    def test_subscription_config_uses_builtin_provider_and_fixed_proxy_only(self):
+    def test_subscription_app_uses_normal_network_without_ambient_proxy_or_executor(self):
         with TemporaryDirectory() as work:
             config = Path(work)
             executor = Mock()
             executor.stdout.fileno.return_value = 10
             executor.stdin.fileno.return_value = 11
-            fixture.app_config(config, executor, fixture.TLS_PORT, 12, subscription=True)
-            data = (config / 'config.toml').read_text()
-            self.assertIn('model_provider = "openai"', data)
-            self.assertIn('forced_login_method = "chatgpt"', data)
-            self.assertNotIn('base_url', data)
-            cmd = fixture.app_sandbox(config, private_home=fixture.SUBSCRIPTION_HOME, subscription=True)
+            fixture.app_config(config, executor, None, 12, subscription=True)
+            data = tomllib.loads((config / 'config.toml').read_text())
+            self.assertEqual(data['model_provider'], 'openai')
+            self.assertEqual(data['forced_login_method'], 'chatgpt')
+            self.assertNotIn('openai_base_url', data)
+            self.assertEqual(data['mcp_servers'], {})
+            self.assertIs(data['features']['hooks'], False)
+            self.assertIs(data['agents']['enabled'], False)
+            self.assertIs(data['features']['code_mode_host'], False)
+            self.assertEqual(data['projects']['/workspace']['trust_level'], 'untrusted')
+            self.assertEqual(tomllib.loads((config / 'requirements.toml').read_text()),
+                             {'allow_remote_control': False, 'mcp_servers': {}})
+            self.assertEqual((config / '.env').read_bytes(), b'')
+            stdio = tomllib.loads((config / 'environments.toml').read_text())
+            self.assertEqual(stdio, {'default': 'fixture', 'include_local': False, 'environments': [
+                {'id': 'fixture', 'program': '/usr/bin/python3',
+                 'args': ['-I', '-S', fixture.APP_RELAY, '10', '11', '12', '--subscription']}]})
+            with patch.dict(os.environ, {'HTTPS_PROXY': 'http://example.test:3128', 'ALL_PROXY': 'http://example.test:80',
+                                         'CODEX_EXEC_SERVER_URL': 'wss://example.test/exec', 'OPENAI_API_KEY': 'fixture'}), \
+                    patch('project_isolation_preflight.protected_parents'), patch('project_isolation_preflight.protected_control'):
+                cmd = fixture.app_sandbox(config, private_home=fixture.SUBSCRIPTION_HOME, subscription=True)
+            self.assertNotIn('--unshare-net', cmd)
             self.assertIn('--clearenv', cmd)
-            self.assertNotIn('OPENAI_API_KEY', cmd)
-            self.assertNotIn('HTTP_PROXY', cmd)
-            self.assertEqual(cmd[cmd.index('HTTPS_PROXY') + 1], f'http://127.0.0.1:{fixture.TLS_PORT}')
-            self.assertIn(str(fixture.SYSTEM_CA), cmd)
+            self.assertTrue(all(variable not in cmd for variable in
+                                ('OPENAI_API_KEY', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY')))
+            self.assertFalse(any('example.test' in arg for arg in cmd))
+            self.assertEqual(cmd[cmd.index('CODEX_EXEC_SERVER_URL') + 1], 'none')
+            for mount in ('/etc/resolv.conf', '/etc/hosts', str(fixture.SYSTEM_CA),
+                          '/etc/codex/requirements.toml', fixture.APP_HOME + '/.env'):
+                self.assertTrue(any(cmd[i:i+1] == ['--ro-bind'] and cmd[i+2] == mount for i in range(len(cmd) - 2)))
+            self.assertEqual(cmd[-4:], [fixture.EXEC_CODEX, 'app-server', '--listen', 'stdio://'])
+
+    def test_subscription_launch_uses_only_two_stdio_processes_and_no_network_listener(self):
+        worker, app = Mock(), Mock()
+        worker.stdin.fileno.return_value = 81
+        worker.stdout.fileno.return_value = 82
+        for child in (worker, app):
+            child.wait.return_value = child.poll.return_value = 0
+
+        def spawn(command, **kwargs):
+            if command[-1] == 'isolated-executor':
+                self.assertEqual(kwargs['pass_fds'], (91, 92))
+                self.assertEqual(kwargs['user'], 1001)
+                return worker
+            self.assertEqual(command[-4:], [fixture.EXEC_CODEX, 'app-server', '--listen', 'stdio://'])
+            self.assertEqual(kwargs['env'], {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
+            self.assertEqual(kwargs['user'], 1003)
+            self.assertEqual(kwargs['umask'], 0o077)
+            reader, writer, proof = kwargs['pass_fds']
+            self.assertEqual((reader, writer), (82, 81))
+            os.write(proof, b'+')
+            return app
+
+        mapping = SimpleNamespace(runtime_uid=1001, runtime_gid=1001)
+        account = SimpleNamespace(pw_uid=1003, pw_gid=1003)
+        output = io.StringIO()
+        with TemporaryDirectory() as work, patch.object(fixture, 'validate_subscription_home'), \
+                patch.object(fixture, 'read_released_task', return_value=fixture.subscription_task()), \
+                patch.object(fixture, 'require_live_lease'), patch.object(fixture, 'AppWire'), \
+                patch('project_isolation_preflight.protected_parents'), patch('project_isolation_preflight.protected_control'), \
+                patch.object(fixture.subprocess, 'Popen', side_effect=spawn) as launch, \
+                patch.object(fixture.socket, 'socket') as listener, \
+                patch.object(fixture.select, 'select', side_effect=lambda reads, *_: ([reads[0]], [], [])), \
+                redirect_stdout(output):
+            fixture.run_subscription(Path(work), mapping, account, ['isolated-executor'], (91, 92), 100, self.digest)
+        self.assertEqual(launch.call_count, 2)
+        listener.assert_not_called()
+        self.assertIn('ready 1001 1001', output.getvalue())
+
+    def test_subscription_home_refuses_ambient_dotenv_and_alternate_state(self):
+        with TemporaryDirectory() as work:
+            home = Path(work)
+            account = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
+            with patch.object(fixture, 'SUBSCRIPTION_HOME', home), \
+                    patch('project_isolation_preflight.protected_parents'), \
+                    patch.object(fixture.os, 'getgrouplist', return_value=[account.pw_gid]):
+                fixture.validate_subscription_home(account)
+                extra = home / '.env'
+                extra.write_text('HTTPS_PROXY=http://example.test:3128')
+                with self.assertRaisesRegex(ValueError, 'Unexpected file'):
+                    fixture.validate_subscription_home(account)
+                extra.unlink()
+                (home / 'hooks.json').write_text('{}')
+                with self.assertRaisesRegex(ValueError, 'Unexpected file'):
+                    fixture.validate_subscription_home(account)
