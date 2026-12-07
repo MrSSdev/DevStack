@@ -2435,6 +2435,21 @@ if __name__ == '__main__':
             print(install_wsl_ca({})['message'])
         except (RuntimeError, InputError, OSError) as exc:
             sys.exit(str(exc))
+    elif len(sys.argv) == 3 and sys.argv[1] == '--register-tool-domain':
+        if os.environ.get('SUDO_USER') != config()['dev_user']:
+            sys.exit('Run as the configured developer via sudo.')
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+        from project_pilot import registry_lock
+        from tool_domains import register
+        try:
+            with registry_lock():
+                available = register(sys.argv[2], write_json_atomic)
+            if available:
+                warning = request_windows_hosts_sync()
+                if warning:
+                    print(warning.strip(), file=sys.stderr)
+        except (RuntimeError, ValueError, OSError) as exc:
+            sys.exit(str(exc))
     elif len(sys.argv) == 1:
         serve()
     else:

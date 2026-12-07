@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-import json
+"""Export project domains and optionally distinguish tool aliases for Hosts Sync."""
 from pathlib import Path
-import re
+import sys
 
-print('devstack.test')
-path = Path('/var/lib/devstack/projects.json')
-if path.exists():
-    state = json.loads(path.read_text(encoding='utf-8'))
-    for project in state.values():
-        if project.get('isolation_publish_pending') is True:
-            continue
-        domain = project.get('domain', '')
-        if isinstance(domain, str) and re.fullmatch(r'[a-z][a-z0-9-]{0,39}\.test', domain) and domain != 'devstack.test':
-            print(domain)
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
+from tool_domains import CORE_DOMAIN, available_aliases, project_domains
+
+print(CORE_DOMAIN)
+for domain in sorted(project_domains()):
+    print(domain)
+if sys.argv[1:] == ['--tool-domains']:
+    for domain in sorted(available_aliases()):
+        print('TOOL ' + domain)

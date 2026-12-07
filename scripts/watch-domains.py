@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stream only a constant SYNC marker when the root-owned project state changes.
+"""Stream only a constant SYNC marker when the root-owned domain inputs change.
 
 For the Windows DevStack hosts bridge. Uses Linux inotify (not polling), no
 third-party dependencies, network listener, secret output or Windows interop.
@@ -14,7 +14,7 @@ import struct
 import sys
 
 STATE_DIR = pathlib.Path('/var/lib/devstack')
-STATE_NAME = b'projects.json'
+DOMAIN_INPUTS = {b'projects.json', b'tool-domains.json'}
 IN_CLOSE_WRITE = 0x00000008
 IN_MOVED_TO = 0x00000080
 IN_CREATE = 0x00000100
@@ -25,7 +25,7 @@ HEADER = struct.Struct('iIII')
 
 
 def parse_change_events(data: bytes) -> tuple[bool, bool]:
-    """Return (project_state_changed, watch_removed) for complete inotify data."""
+    """Return (domain_input_changed, watch_removed) for complete inotify data."""
     offset = 0
     changed = removed = False
     while offset + HEADER.size <= len(data):
@@ -36,7 +36,7 @@ def parse_change_events(data: bytes) -> tuple[bool, bool]:
         name = data[offset:offset + size].split(b'\0', 1)[0]
         offset += size
         removed |= bool(mask & IN_IGNORED)
-        changed |= name == STATE_NAME and bool(mask & WATCH_MASK)
+        changed |= name in DOMAIN_INPUTS and bool(mask & WATCH_MASK)
     if offset != len(data):
         raise ValueError('Incomplete inotify data.')
     return changed, removed

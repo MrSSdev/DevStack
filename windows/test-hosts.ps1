@@ -44,4 +44,31 @@ try {
 } catch {
     Assert ($_.Exception.Message -match 'Unexpected content') 'corruption fails closed'
 }
+$projectDomains = @('devstack.test', 'alpha.test')
+$tools = @('paperclip.test')
+$withTool = Get-DevStackManagedHostsContent -Original $one -Domains $projectDomains -ToolDomains $tools
+Assert (($withTool -split '127.0.0.1 paperclip.test').Count -eq 2) 'one fixed loopback alias added'
+Assert ($withTool.Contains('127.0.0.1 alpha.test')) 'existing project retained with a tool alias'
+$repeatTool = Get-DevStackManagedHostsContent -Original $withTool -Domains $projectDomains -ToolDomains $tools
+Assert ($repeatTool -ceq $withTool) 'repeat is idempotent'
+$withoutTool = Get-DevStackManagedHostsContent -Original $withTool -Domains $projectDomains -ToolDomains @()
+Assert ($withoutTool -ceq $one) 'missing tool state contributes no entry'
+
+foreach ($manual in @(
+    "127.0.0.1 Paperclip.TEST",
+    "::1 other.test Paperclip.TEST # hand-written IPv6",
+    "192.0.2.4 another.test paperclip.test # hand-written conflict"
+)) {
+    $manualOriginal = $original + $manual + "`r`n"
+    $expected = Get-DevStackManagedHostsContent -Original $manualOriginal -Domains $projectDomains
+    $actual = Get-DevStackManagedHostsContent -Original $manualOriginal -Domains $projectDomains -ToolDomains $tools
+    Assert ($actual -ceq $expected) 'an existing manual alias is a no-op'
+}
+try {
+    Get-DevStackManagedHostsContent -Original $original -Domains $projectDomains -ToolDomains @('*.test') | Out-Null
+    throw 'Unsafe tool domain accepted'
+} catch {
+    Assert ($_.Exception.Message -match 'Invalid DevStack tool domain') 'wildcard tool alias rejected'
+}
+
 Write-Host 'Windows DevStack hosts sync tests: OK'

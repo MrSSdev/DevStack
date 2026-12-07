@@ -17,12 +17,21 @@ $hosts = Join-Path $env:WINDIR 'System32\drivers\etc\hosts'
 $backup = 'C:\DevStack\Hosts\hosts-before-last-sync.bak'
 
 function Invoke-DevStackHostsSync {
-    $rawDomains = @(& $wsl -d Ubuntu-26.04 -u root -- python3 /opt/devstack/scripts/list-domains.py)
+    $rawDomains = @(& $wsl -d Ubuntu-26.04 -u root -- python3 /opt/devstack/scripts/list-domains.py --tool-domains)
     if ($LASTEXITCODE -ne 0) { throw 'Cannot read WSL DevStack domains.' }
-    $domains = @($rawDomains | ForEach-Object { [string]$_ } | Where-Object { $_.Trim() -ne '' } | ForEach-Object { $_.Trim() })
+    $domains = @()
+    $toolDomains = @()
+    foreach ($row in $rawDomains) {
+        $line = ([string]$row).Trim()
+        if ($line.StartsWith('TOOL ', [StringComparison]::Ordinal)) {
+            $toolDomains += $line.Substring(5)
+        } elseif ($line) {
+            $domains += $line
+        }
+    }
     if ($domains.Count -eq 0) { throw 'Empty domain list.' }
     $original = [System.IO.File]::ReadAllText($hosts)
-    $next = Get-DevStackManagedHostsContent -Original $original -Domains $domains
+    $next = Get-DevStackManagedHostsContent -Original $original -Domains $domains -ToolDomains $toolDomains
     if ($next -cne $original) {
         # Back up before modifying a Windows system file. Never touch unrelated entries.
         [System.IO.File]::WriteAllText($backup, $original, ([System.Text.UTF8Encoding]::new($false)))

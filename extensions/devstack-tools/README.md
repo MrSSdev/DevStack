@@ -32,6 +32,27 @@ as the Core reconciler runs. It preserves manual links and project data
 and leaves Mailpit installed. The CLI and manually linked skills remain
 usable in a standalone Tools installation without DevStack Core.
 
+## Windows alias for a private Paperclip installation
+
+Tools install, update and an unchanged-build rerun register the fixed
+`paperclip.test` alias when the separately configured, root-owned
+`/etc/nginx/sites-enabled/zz-paperclip.test.conf` serves that name on loopback.
+The check uses the saved vhost configuration and works while Paperclip is
+stopped. With no matching vhost, this step is a no-op.
+
+Update DevStack Core and the existing Windows Hosts integration to a release
+that supports tool domains first. See [Update Windows hosts integration](../../docs/INSTALL-WINDOWS-WSL.md#5-update-windows-hosts-integration).
+Tools then asks Core to reconcile through the existing DevStack Hosts Event
+Sync task. The task adds only the `127.0.0.1 paperclip.test` mapping to its
+managed block. An existing manual Windows mapping is retained, including a
+conflicting address. A registered project with the same name takes precedence.
+Tools leaves the Paperclip, Nginx, TLS and project configuration alone.
+
+If Paperclip is provisioned after Tools, rerun
+`bash extensions/devstack-tools/update.sh` from the DevStack source checkout.
+An unchanged Tools build requests synchronization without downloading the
+browser again.
+
 ## Tools in project details
 
 With compatible Core, open any registered web project's details and use the

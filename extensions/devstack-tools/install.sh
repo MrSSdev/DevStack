@@ -40,12 +40,15 @@ mail_files=(mail/cli.py mail/contract.py mail/mailpit.py mail/message.py)
 skill_files=(skills/devstack-tools/SKILL.md skills/devstack-tools/references/mail.md
   skills/devstack-playwright/SKILL.md skills/devstack-mail/SKILL.md)
 files=(package.json manifest.json project-cards.json install.sh publish.sh update.sh uninstall.sh rollback.sh smoke.cjs
-  bin/playwright bin/playwright-cli bin/devstack-mail "${mail_files[@]}" "${skill_files[@]}")
+  bin/playwright bin/playwright-cli bin/devstack-mail paperclip-hosts.sh "${mail_files[@]}" "${skill_files[@]}")
 for file in "${files[@]}"; do
   [[ -f "$src/$file" && ! -L "$src/$file" ]] || { echo "Missing/unsafe source: $file" >&2; exit 1; }
 done
+# shellcheck source=paperclip-hosts.sh
+source "$src/paperclip-hosts.sh"
 build="$(cd "$src" && sha256sum -- "${files[@]}" | sha256sum | cut -d' ' -f1)"
 if ! $force && ! $deps && [[ -f "$base/current/BUILD" ]] && [[ "$(cat "$base/current/BUILD")" == "$build" ]]; then
+  sync_paperclip_tool_domain
   echo 'DevStack Tools is already at this build. Use --force to repair.'
   exit 0
 fi
@@ -105,4 +108,5 @@ JS
 rm -rf -- "$payload/browsers/.links"
 cd "$src"
 sudo -- /bin/bash "$src/publish.sh" publish "$stage" "$node_bin"
+sync_paperclip_tool_domain
 echo "DevStack Tools installed in $base/bin: playwright, playwright-cli, devstack-mail"

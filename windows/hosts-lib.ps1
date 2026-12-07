@@ -8,7 +8,8 @@ function Get-DevStackManagedHostsContent {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory=$true)][string]$Original,
-        [Parameter(Mandatory=$true)][string[]]$Domains
+        [Parameter(Mandatory=$true)][string[]]$Domains,
+        [string[]]$ToolDomains = @()
     )
 
     $valid = @()
@@ -20,6 +21,11 @@ function Get-DevStackManagedHostsContent {
     }
     $valid = @($valid | Sort-Object -Unique)
     if ($valid -notcontains 'devstack.test') { throw 'Missing devstack.test.' }
+    foreach ($domain in $ToolDomains) {
+        if ($domain -ceq 'devstack.test' -or $domain -cnotmatch '^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?\.test$') {
+            throw 'Invalid DevStack tool domain.'
+        }
+    }
 
     $remaining = New-Object 'System.Collections.Generic.List[string]'
     $inManaged = $false
@@ -64,6 +70,23 @@ function Get-DevStackManagedHostsContent {
         [void]$remaining.Add($line)
     }
     if ($inManaged) { throw 'Unterminated DevStack hosts block.' }
+
+    if ($ToolDomains.Count) {
+        $manual = @{}
+        foreach ($line in $remaining) {
+            $tokens = (($line -split '#', 2)[0].Trim()) -split '\s+'
+            $address = $null
+            if ($tokens.Count -gt 1 -and [Net.IPAddress]::TryParse($tokens[0], [ref]$address)) {
+                foreach ($hostname in ($tokens | Select-Object -Skip 1)) {
+                    $manual[$hostname.TrimEnd('.')] = $true
+                }
+            }
+        }
+        foreach ($domain in $ToolDomains) {
+            if (-not $manual.ContainsKey($domain)) { $valid += $domain }
+        }
+        $valid = @($valid | Sort-Object -Unique)
+    }
 
     # Preserve all other entries. Windows hosts requires only ASCII for local .test.
     $base = ($remaining -join "`r`n").TrimEnd("`r", "`n")
