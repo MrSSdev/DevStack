@@ -48,8 +48,11 @@ $unsafe = devstack_render_mail_preview('<img src="javascript:alert(1)"><img src=
 preview_check(!str_contains($unsafe, 'src='), 'Reject unsupported and credentialed image URLs');
 $missing = devstack_render_mail_preview('<style>p{color:red}</style><img><p>Safe text</p>');
 preview_check(str_contains($missing, '<style>p{color:red}</style>') && str_contains($missing, '<img alt=""'), 'Missing optional modern DOM attributes are safe');
-$policy = devstack_mail_preview_policy(false);
+$policy = devstack_mail_preview_policy(false, 'https://devstack.test');
 preview_check(str_contains($policy, "sandbox allow-popups allow-popups-to-escape-sandbox; script-src 'none'; style-src 'unsafe-inline'; img-src data:;"), 'Isolated no-network default policy');
 preview_check(str_contains($policy, "form-action 'none'; base-uri 'none'; frame-ancestors https://devstack.test"), 'Restrict forms and framing');
-preview_check(str_contains(devstack_mail_preview_policy(true), 'img-src data: https:;'), 'Only explicit preview widens image policy');
+preview_check(str_contains(devstack_mail_preview_policy(true, 'https://devstack.test'), 'img-src data: https:;'), 'Only explicit preview widens image policy');
+$localPolicy = devstack_mail_preview_policy(false, 'https://devstack.local');
+preview_check(str_ends_with($localPolicy, 'frame-ancestors https://devstack.local') &&
+    !str_contains($localPolicy, 'https://devstack.test'), 'Preview only permits framing from the panel in use');
 echo "Sandboxed mail preview, formatting, bounded images, isolated HTTP(S) links and inactive content: OK\n";

@@ -33,7 +33,8 @@ class ToolDomainTests(unittest.TestCase):
     def test_exact_single_test_label_and_no_address_or_command(self):
         for value in ('*.test', 'a.b.test', 'devstack.test', '-tool.test',
                       'tool-.test', '127.0.0.1 tool.test', 'tool.test\nother.test',
-                      'tool.test;cmd', 'tool.test/', 'A.test', 'tool.example'):
+                      'tool.test;cmd', 'tool.test/', 'A.test', 'tool.example', 'tool.local', '*.local',
+                      'devstack.local:443', '127.0.0.1 paperclip.local'):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 tool_domains.register(value, self.publish)
         self.assertFalse(self.aliases.exists())
@@ -115,6 +116,14 @@ with patch('os.geteuid', return_value=0):
             expect_sync(watcher)
             self.assertEqual(export('yes'), ['devstack.test', 'site.test', 'TOOL example.test'])
             self.assertEqual(export('no'), ['devstack.test', 'site.test'])
+        for domain in ('devstack.local', 'paperclip.local'):
+            self.assertTrue(tool_domains.register(domain, self.publish))
+            expect_sync(watcher)
+            self.assertIn('TOOL ' + domain, export('yes'))
+        for domain in ('paperclip.local', 'devstack.local'):
+            tool_domains.unregister(domain, self.publish)
+            expect_sync(watcher)
+            self.assertNotIn('TOOL ' + domain, export('yes'))
         self.assertEqual(self.projects.read_bytes(), original_projects)
         stop(watcher)
         restarted = start_watcher()

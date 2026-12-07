@@ -1,10 +1,26 @@
 <?php
 declare(strict_types=1);
 
+function devstack_panel_origin(): ?string
+{
+    $host = strtolower((string)($_SERVER['HTTP_HOST'] ?? ''));
+    return match ($host) {
+        'devstack.test' => 'https://devstack.test',
+        'devstack.local' => ($_SERVER['SERVER_NAME'] ?? '') === 'devstack.local' ? 'https://devstack.local' : null,
+        default => null,
+    };
+}
+
+function devstack_is_panel_origin(?string $origin): bool
+{
+    return $origin !== null && $origin === devstack_panel_origin();
+}
+
 /** Local-only session boundary for the DevStack web process. */
 function devstack_boot(): void
 {
-    if (!hash_equals('devstack.test', strtolower((string)($_SERVER['HTTP_HOST'] ?? '')))) {
+    $panelOrigin = devstack_panel_origin();
+    if ($panelOrigin === null) {
         http_response_code(421);
         exit('Unknown host');
     }
@@ -18,7 +34,7 @@ function devstack_boot(): void
     header('Referrer-Policy: no-referrer');
     header('X-Frame-Options: DENY');
     header('Permissions-Policy: camera=(), microphone=(), geolocation=()');
-    header("Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; font-src 'self'; manifest-src 'self'; worker-src 'self'; frame-src https://devstack.test/api/mail/message/; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
+    header("Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; font-src 'self'; manifest-src 'self'; worker-src 'self'; frame-src {$panelOrigin}/api/mail/message/; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
     ini_set('session.use_strict_mode', '1');
     ini_set('session.use_only_cookies', '1');
     ini_set('session.gc_maxlifetime', '28800');

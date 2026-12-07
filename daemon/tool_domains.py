@@ -10,11 +10,13 @@ ALIASES = STATE_DIR / 'tool-domains.json'
 PROJECTS = STATE_DIR / 'projects.json'
 CORE_DOMAIN = 'devstack.test'
 TOOL_DOMAIN = re.compile(r'[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?\.test')
+PANEL_ALIASES = frozenset({'devstack.local', 'paperclip.local'})
 MAX_ALIASES = 32
 
 
 def valid_alias(domain):
-    return isinstance(domain, str) and domain != CORE_DOMAIN and TOOL_DOMAIN.fullmatch(domain) is not None
+    return isinstance(domain, str) and (domain in PANEL_ALIASES
+                                       or (domain != CORE_DOMAIN and TOOL_DOMAIN.fullmatch(domain) is not None))
 
 
 def project_domains(*, include_pending=False):
@@ -45,7 +47,7 @@ def read_aliases():
 def register(domain, write):
     """Call under the Core project operations lock."""
     if not valid_alias(domain):
-        raise ValueError('Expected one non-reserved .test domain.')
+        raise ValueError('Expected a supported local alias.')
     if domain in project_domains(include_pending=True):
         return False
     aliases = read_aliases()
@@ -55,6 +57,15 @@ def register(domain, write):
     # A repeat is also a sync signal for an already-running Linux watcher.
     write(ALIASES, {'domains': sorted(aliases | {domain})})
     return True
+
+
+def unregister(domain, write):
+    """Remove only a registered alias under the project operations lock."""
+    if not valid_alias(domain):
+        raise ValueError('Expected a supported local alias.')
+    aliases = read_aliases()
+    if domain in aliases:
+        write(ALIASES, {'domains': sorted(aliases - {domain})})
 
 
 def available_aliases():

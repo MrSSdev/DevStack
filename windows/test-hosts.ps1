@@ -71,4 +71,25 @@ try {
     Assert ($_.Exception.Message -match 'Invalid DevStack tool domain') 'wildcard tool alias rejected'
 }
 
+$panels = @('devstack.local','paperclip.local')
+$withPanels = Get-DevStackManagedHostsContent -Original $withTool -Domains $projectDomains -ToolDomains ($tools + $panels)
+foreach ($panel in $panels) {
+    Assert (($withPanels -split ([Regex]::Escape("127.0.0.1 $panel"))).Count -eq 2) 'panel alias added once'
+}
+$panelsAgain = Get-DevStackManagedHostsContent -Original $withPanels -Domains $projectDomains -ToolDomains ($tools + $panels)
+Assert ($panelsAgain -ceq $withPanels) 'panel aliases can be resynchronized'
+$panelsRemoved = Get-DevStackManagedHostsContent -Original $withPanels -Domains $projectDomains -ToolDomains $tools
+Assert ($panelsRemoved -ceq $withTool) 'rollback removes only the two new aliases'
+$manualLocal = $original + "::1 PAPERCLIP.LOCAL" + [Environment]::NewLine
+$manualResult = Get-DevStackManagedHostsContent -Original $manualLocal -Domains $projectDomains -ToolDomains $panels
+Assert ($manualResult.Contains('::1 PAPERCLIP.LOCAL') -and -not $manualResult.Contains('127.0.0.1 paperclip.local')) 'manual panel alias wins'
+foreach ($invalid in @('other.local','*.local','192.0.2.4 paperclip.local')) {
+    try {
+        Get-DevStackManagedHostsContent -Original $one -Domains $projectDomains -ToolDomains @($invalid) | Out-Null
+        throw 'Invalid local panel alias accepted'
+    } catch {
+        Assert ($_.Exception.Message -match 'Invalid DevStack tool domain') 'invalid local panel alias rejected'
+    }
+}
+
 Write-Host 'Windows DevStack hosts sync tests: OK'

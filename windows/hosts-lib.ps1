@@ -3,6 +3,7 @@ Set-StrictMode -Version Latest
 $DevStackBegin = '# BEGIN DevStack managed domains'
 $DevStackEnd = '# END DevStack managed domains'
 $DevStackLegacy = '# DevStack local domains'
+$DevStackPanelAliases = 'devstack.local', 'paperclip.local'
 
 function Get-DevStackManagedHostsContent {
     [CmdletBinding()]
@@ -22,11 +23,13 @@ function Get-DevStackManagedHostsContent {
     $valid = @($valid | Sort-Object -Unique)
     if ($valid -notcontains 'devstack.test') { throw 'Missing devstack.test.' }
     foreach ($domain in $ToolDomains) {
-        if ($domain -ceq 'devstack.test' -or $domain -cnotmatch '^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?\.test$') {
+        if ($domain -ceq 'devstack.test' -or ($DevStackPanelAliases -cnotcontains $domain -and
+            $domain -cnotmatch '^[a-z](?:[a-z0-9-]{0,38}[a-z0-9])?\.test$')) {
             throw 'Invalid DevStack tool domain.'
         }
     }
 
+    $panelLines = @($DevStackPanelAliases | ForEach-Object { "127.0.0.1 $_" })
     $remaining = New-Object 'System.Collections.Generic.List[string]'
     $inManaged = $false
     $inLegacy = $false
@@ -39,7 +42,8 @@ function Get-DevStackManagedHostsContent {
             } else {
                 if ($line.Trim() -eq $DevStackBegin) { throw 'Nested DevStack hosts block.' }
                 # Strictly guard the managed region against unrelated entries.
-                if ($line.Trim() -and $line -cnotmatch '^127\.0\.0\.1 [a-z][a-z0-9-]{0,39}\.test$') {
+                if ($line.Trim() -and $line -cnotmatch '^127\.0\.0\.1 [a-z][a-z0-9-]{0,39}\.test$' -and
+                    $panelLines -cnotcontains $line) {
                     throw 'Unexpected content in the managed DevStack hosts block.'
                 }
             }
@@ -88,7 +92,7 @@ function Get-DevStackManagedHostsContent {
         $valid = @($valid | Sort-Object -Unique)
     }
 
-    # Preserve all other entries. Windows hosts requires only ASCII for local .test.
+    # Preserve all other entries. The DevStack domain names are ASCII.
     $base = ($remaining -join "`r`n").TrimEnd("`r", "`n")
     $managed = @($DevStackBegin) + @($valid | ForEach-Object { "127.0.0.1 $_" }) + @($DevStackEnd)
     if ($base.Length -eq 0) { return ($managed -join "`r`n") + "`r`n" }

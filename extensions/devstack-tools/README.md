@@ -51,7 +51,9 @@ Tools leaves the Paperclip, Nginx, TLS and project configuration alone.
 If Paperclip is provisioned after Tools, rerun
 `bash extensions/devstack-tools/update.sh` from the DevStack source checkout.
 An unchanged Tools build requests synchronization without downloading the
-browser again.
+browser again. If the optional [panel aliases](../../docs/PANEL-LOCAL-ALIASES.md)
+are configured, Tools also registers `paperclip.local` from its separate
+loopback vhost using the same path.
 
 ## Tools in project details
 

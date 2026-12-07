@@ -34,10 +34,10 @@ SCRIPTS = ('notifications-worker.php', 'devstack-notifications.service', 'devsta
            'devstackd.service', 'devstack-paperclip.socket', 'devstack-paperclip-instance.service',
            'apply-update.sh', 'devstack-baseline.py', 'list-domains.py',
            'watch-domains.py', 'set-password.php', 'configure-auth.php', 'core-release.py',
-           'read-windows-widgets.ps1')
+           'read-windows-widgets.ps1', 'panel-local/devstack-nginx.conf')
 INSTALLERS = ('README.md', 'catalog.json', 'common.py', 'registry.py', 'runner.py',
               'laravel/README.md', 'laravel/__init__.py', 'laravel/adapter.py')
-STATIC = ('index.html', 'sw.js', 'manifest.webmanifest', 'pwa/icon-192.png',
+STATIC = ('index.html', 'sw.js', 'manifest.webmanifest', 'panel-local.webmanifest', 'pwa/icon-192.png',
             'pwa/icon-512.png', 'pwa/devstack.svg')
 
 
