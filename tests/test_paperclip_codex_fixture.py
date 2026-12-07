@@ -1,8 +1,13 @@
 import base64
+import hashlib
+import io
+from contextlib import redirect_stdout
 import json
 import os
 from pathlib import Path
+import stat
 import sys
+import tomllib
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -12,6 +17,7 @@ from unittest.mock import MagicMock, Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
 from paperclip_codex_fixture import APP_OUTPUT, TASK_PREFIX, AppWire, FixtureOutput, task_payload, task_result
 import paperclip_codex_fixture as fixture
+import project_executor
 
 
 class CodexFixtureOutput(unittest.TestCase):
@@ -201,3 +207,416 @@ class CodexAssignedTask(unittest.TestCase):
                 else:
                     with self.assertRaises(ValueError):
                         wire.task(payload)
+
+class SubscriptionAccount(unittest.TestCase):
+    def setUp(self):
+        self.address = 'pilot@example.test'
+        self.user_id = 'user-fixture'
+        self.account_id = 'account-fixture'
+        self.digest = hashlib.sha256(b'["pilot@example.test","user-fixture","account-fixture"]').hexdigest()
+        self.valid = {
+            'account': {'type': 'chatgpt', 'planType': 'plus', 'email': self.address, 'workspaceName': 'Personal'},
+            'userId': self.user_id,
+            'requiresOpenaiAuth': True,
+            'workspaceRouting': {'chatgptAccountId': self.account_id, 'backendOrigin': 'https://chatgpt.com',
+                                 'accountRoutingOverride': 'NO_CONSTRAINT'},
+        }
+        limits = {'limitId': 'codex', 'limitName': None, 'normalModelSlug': None, 'primary': None, 'secondary': None,
+                  'credits': {'hasCredits': False, 'unlimited': False, 'balance': None}, 'individualLimit': None,
+                  'spendControlReached': None, 'planType': 'plus', 'rateLimitReachedType': None}
+        self.usage = {'ordinaryUsageAllowed': True, 'accountId': self.account_id, 'rateLimits': limits,
+                      'rateLimitsByLimitId': {'codex': limits}, 'rateLimitResetCredits': None, 'rateLimitUpsell': None}
+
+    def wire(self, response, usage=None, *, recheck=None):
+        wire = AppWire(Mock(), 100)
+        wire.request = Mock(side_effect=[{}, response, self.usage if usage is None else usage,
+                                         response if recheck is None else recheck, {'thread': {'id': 'thread'}},
+                                         {'turn': {'id': 'turn'}}])
+        wire.send = Mock()
+        wire.receive = Mock(side_effect=[
+            {'method': 'item/completed', 'params': {'threadId': 'thread', 'turnId': 'turn',
+                                                   'item': {'type': 'agentMessage', 'text': 'before'}}},
+            {'method': 'turn/completed', 'params': {'threadId': 'thread', 'turn': {'id': 'turn', 'status': 'completed'}}},
+        ])
+        return wire
+
+    def business_responses(self):
+        workspace = '123e4567-e89b-42d3-a456-426614174000'
+        account = {**self.valid, 'account': {**self.valid['account'], 'planType': 'self_serve_business_prolite',
+                                             'workspaceName': 'Example workspace'},
+                   'workspaceRouting': {**self.valid['workspaceRouting'], 'chatgptAccountId': workspace}}
+        limits = {**self.usage['rateLimits'], 'planType': 'self_serve_business_prolite',
+                  'credits': {'hasCredits': False, 'unlimited': False, 'balance': '0.00'}}
+        usage = {**self.usage, 'accountId': workspace, 'rateLimits': limits,
+                 'rateLimitsByLimitId': {'codex': limits}}
+        digest = hashlib.sha256(f'["pilot@example.test","user-fixture","{workspace}"]'.encode()).hexdigest()
+        return workspace, digest, account, usage
+
+    def test_subscription_business_pro_lite_pins_stock_workspace_plan_and_config(self):
+        workspace, digest, account, usage = self.business_responses()
+        wire = self.wire(account, usage)
+        with patch.object(fixture, 'require_live_lease'), patch.object(fixture.select, 'select', return_value=([], [], [])):
+            wire.task(fixture.subscription_task(), subscription_account=digest, business_workspace=workspace)
+        self.assertEqual([call.args[1] for call in wire.request.call_args_list],
+                         ['initialize', 'account/read', 'account/rateLimits/read', 'account/read',
+                          'thread/start', 'turn/start'])
+        self.assertNotIn(workspace, str(wire.request.call_args.args[2]))
+        with TemporaryDirectory() as work:
+            config = Path(work)
+            executor = Mock()
+            executor.stdout.fileno.return_value = 10
+            executor.stdin.fileno.return_value = 11
+            fixture.app_config(config, executor, None, 12, subscription=True, business_workspace=workspace)
+            native = tomllib.loads((config / 'config.toml').read_text())
+            self.assertEqual(native['forced_login_method'], 'chatgpt')
+            self.assertEqual(native['forced_chatgpt_workspace_id'], workspace)
+            self.assertEqual(native['web_search'], 'disabled')
+
+    def test_subscription_business_pro_lite_refuses_other_route_or_identity_before_quota(self):
+        workspace, digest, account, usage = self.business_responses()
+        route = account['workspaceRouting']
+        for fields, pin in [
+            ({}, None),
+            ({'account': {**account['account'], 'planType': 'business'}}, workspace),
+            ({'account': {**account['account'], 'planType': 'prolite'}}, workspace),
+            ({'userId': 'other-user'}, workspace),
+            ({'workspaceRouting': {**route, 'chatgptAccountId': '123e4567-e89b-42d3-a456-426614174001'}}, workspace),
+            ({'workspaceRouting': {**route, 'backendOrigin': 'https://other.invalid'}}, workspace),
+            ({'workspaceRouting': {**route, 'accountRoutingOverride': 'us'}}, workspace),
+        ]:
+            with self.subTest(fields=fields, pin=pin):
+                wire = self.wire({**account, **fields}, usage)
+                with self.assertRaises(ValueError):
+                    wire.task(fixture.subscription_task(), subscription_account=digest, business_workspace=pin)
+                self.assertEqual([call.args[1] for call in wire.request.call_args_list], ['initialize', 'account/read'])
+
+    def test_subscription_business_pro_lite_refuses_unconfirmed_inclusion_or_credit_state(self):
+        workspace, digest, account, usage = self.business_responses()
+        limits = usage['rateLimits']
+        for fields in [
+            {'ordinaryUsageAllowed': None},
+            {'accountId': 'other-workspace'},
+            {'rateLimits': {**limits, 'credits': None}},
+            {'rateLimits': {**limits, 'credits': {**limits['credits'], 'hasCredits': True}}},
+            {'rateLimits': {**limits, 'credits': {**limits['credits'], 'balance': '2.00'}}},
+            {'rateLimitsByLimitId': {'codex': {**limits, 'planType': 'business'}}},
+        ]:
+            with self.subTest(fields=fields):
+                wire = self.wire(account, {**usage, **fields})
+                with patch.object(fixture, 'require_live_lease'), \
+                        patch.object(fixture.select, 'select', return_value=([], [], [])), self.assertRaises(ValueError):
+                    wire.task(fixture.subscription_task(), subscription_account=digest, business_workspace=workspace)
+                self.assertEqual([call.args[1] for call in wire.request.call_args_list],
+                                 ['initialize', 'account/read', 'account/rateLimits/read'])
+
+    def test_subscription_checks_exact_account_before_one_turn(self):
+        wire = self.wire(self.valid)
+        with patch.object(fixture, 'require_live_lease'), patch.object(fixture.select, 'select', return_value=([], [], [])):
+            wire.task(fixture.subscription_task(), subscription_account=self.digest)
+        self.assertEqual([call.args[1] for call in wire.request.call_args_list],
+                         ['initialize', 'account/read', 'account/rateLimits/read', 'account/read',
+                          'thread/start', 'turn/start'])
+        for index in (1, 3):
+            self.assertEqual(wire.request.call_args_list[index].args[2], {'refreshToken': False})
+        self.assertEqual(wire.request.call_args.args[2]['sandboxPolicy'],
+                         {'type': 'externalSandbox', 'networkAccess': 'restricted'})
+
+    def test_subscription_wrong_or_missing_account_refuses_before_thread(self):
+        account = self.valid['account']
+        route = self.valid['workspaceRouting']
+        for fields, message in [
+            ({'account': None}, 'enrolled ChatGPT subscription plan'),
+            ({'account': {'type': 'apiKey'}}, 'enrolled ChatGPT subscription plan'),
+            ({'account': {**account, 'email': 'other@example.test'}}, 'differs from enrollment'),
+            ({'account': {**account, 'planType': 'free'}}, 'enrolled ChatGPT subscription plan'),
+            ({'account': {**account, 'planType': 'business'}}, 'enrolled ChatGPT subscription plan'),
+            ({'userId': 'another-user'}, 'differs from enrollment'),
+            ({'userId': None}, 'complete native ChatGPT identity'),
+            ({'workspaceRouting': {**route, 'chatgptAccountId': 'another-account'}}, 'differs from enrollment'),
+            ({'workspaceRouting': None}, 'approved default ChatGPT route'),
+            ({'workspaceRouting': {**route, 'backendOrigin': 'https://other.invalid'}}, 'approved default ChatGPT route'),
+            ({'workspaceRouting': {**route, 'accountRoutingOverride': 'us'}}, 'approved default ChatGPT route'),
+        ]:
+            with self.subTest(fields=fields):
+                wire = self.wire({**self.valid, **fields})
+                with self.assertRaisesRegex(ValueError, message):
+                    wire.task(fixture.subscription_task(), subscription_account=self.digest)
+                self.assertEqual([call.args[1] for call in wire.request.call_args_list], ['initialize', 'account/read'])
+
+    def test_subscription_rechecks_the_user_after_quota_response(self):
+        wire = self.wire(self.valid, recheck={**self.valid, 'userId': 'another-user'})
+        with patch.object(fixture, 'require_live_lease'), \
+                patch.object(fixture.select, 'select', return_value=([], [], [])), \
+                self.assertRaisesRegex(ValueError, 'differs from enrollment'):
+            wire.task(fixture.subscription_task(), subscription_account=self.digest)
+        self.assertEqual([call.args[1] for call in wire.request.call_args_list],
+                         ['initialize', 'account/read', 'account/rateLimits/read', 'account/read'])
+
+    def test_subscription_lease_close_refuses_before_thread(self):
+        wire = self.wire(self.valid)
+        with patch.object(fixture, 'require_live_lease'), \
+                patch.object(fixture.select, 'select', return_value=([0], [], [])), \
+                self.assertRaisesRegex(ValueError, 'lease ended before dispatch'):
+            wire.task(fixture.subscription_task(), subscription_account=self.digest)
+        self.assertEqual([call.args[1] for call in wire.request.call_args_list], ['initialize', 'account/read'])
+
+    def test_subscription_rejects_unconfirmed_allowance_or_available_paid_credits(self):
+        for fields in ({'ordinaryUsageAllowed': None}, {'ordinaryUsageAllowed': False},
+                       {'accountId': None}, {'accountId': 'different-account'},
+                       {'rateLimits': {'credits': None}},
+                       {'rateLimits': {'credits': {'hasCredits': True, 'unlimited': False}}},
+                       {'rateLimitsByLimitId': {'codex': {'credits': {'hasCredits': False, 'unlimited': True}}}}):
+            usage = {**self.usage, **fields}
+            with self.subTest(usage=usage):
+                wire = self.wire(self.valid, usage)
+                with patch.object(fixture, 'require_live_lease'), \
+                        patch.object(fixture.select, 'select', return_value=([], [], [])), self.assertRaises(ValueError):
+                    wire.task(fixture.subscription_task(), subscription_account=self.digest)
+                self.assertEqual([call.args[1] for call in wire.request.call_args_list],
+                                 ['initialize', 'account/read', 'account/rateLimits/read'])
+
+    def test_subscription_preparation_uses_existing_read_only_stdio_executor(self):
+        resources = Mock()
+        mapping = SimpleNamespace(runtime_uid=1001, runtime_gid=1001, developer=(1002, 1002))
+        account = SimpleNamespace(pw_uid=1003, pw_gid=1003)
+        with TemporaryDirectory() as work:
+            checkout = Path(work)
+            stock = checkout / 'codex'
+            stock.write_bytes(b'fake binary for argv test')
+            with patch.object(fixture, 'CODEX', stock), \
+                    patch.object(fixture, 'CODEX_DIGEST', hashlib.sha256(stock.read_bytes()).hexdigest()), \
+                    patch.object(fixture, 'require_live_lease'), patch.object(fixture.pwd, 'getpwnam', return_value=account), \
+                    patch('project_isolation_preflight.protected_parents'), patch('project_isolation_preflight.protected_control'), \
+                    patch.object(fixture.os, 'dup', return_value=80), patch('project_executor.socket_filter', return_value=81), \
+                    patch('project_executor.sandbox_argv', wraps=project_executor.sandbox_argv) as args, \
+                    patch.object(fixture, 'run_subscription') as launch:
+                start = fixture.prepare(resources, checkout, 5, mapping, 100, subscription_account=self.digest)
+                self.assertEqual(args.call_args.args[4], {
+                    'profile': 'read', 'argv': [fixture.EXEC_CODEX, 'exec-server', '--listen', 'stdio']})
+                self.assertNotIn(str(fixture.SUBSCRIPTION_HOME), args.call_args.kwargs['extra_mounts'])
+                launch.assert_not_called()
+                start()
+                cmd = launch.call_args.args[3]
+                self.assertIn('--unshare-net', cmd)
+                self.assertIn('--unshare-pid', cmd)
+                self.assertIn('--clearenv', cmd)
+                self.assertEqual(cmd[cmd.index('--seccomp') + 1], '81')
+                self.assertEqual(cmd[cmd.index('--ro-bind-fd') + 1:cmd.index('--ro-bind-fd') + 3], ['80', '/workspace'])
+                self.assertEqual(cmd[-4:], [fixture.EXEC_CODEX, 'exec-server', '--listen', 'stdio'])
+                self.assertNotIn(str(fixture.SUBSCRIPTION_HOME), cmd)
+                self.assertNotIn(fixture.APP_HOME, cmd)
+                self.assertNotIn('CODEX_HOME', cmd)
+                launch.assert_called_once_with(checkout, mapping, account, cmd, (80, 81), 100, self.digest,
+                                               business_workspace=None)
+
+    def test_subscription_app_uses_normal_network_without_ambient_proxy_or_executor(self):
+        with TemporaryDirectory() as work:
+            config = Path(work)
+            executor = Mock()
+            executor.stdout.fileno.return_value = 10
+            executor.stdin.fileno.return_value = 11
+            fixture.app_config(config, executor, None, 12, subscription=True)
+            data = tomllib.loads((config / 'config.toml').read_text())
+            self.assertEqual(data['model_provider'], 'openai')
+            self.assertEqual(data['forced_login_method'], 'chatgpt')
+            self.assertNotIn('openai_base_url', data)
+            self.assertEqual(data['mcp_servers'], {})
+            self.assertIs(data['features']['hooks'], False)
+            self.assertIs(data['agents']['enabled'], False)
+            self.assertIs(data['features']['code_mode_host'], False)
+            self.assertEqual(data['projects']['/workspace']['trust_level'], 'untrusted')
+            self.assertEqual(tomllib.loads((config / 'requirements.toml').read_text()),
+                             {'allow_remote_control': False, 'mcp_servers': {}})
+            self.assertEqual((config / '.env').read_bytes(), b'')
+            stdio = tomllib.loads((config / 'environments.toml').read_text())
+            self.assertEqual(stdio, {'default': 'fixture', 'include_local': False, 'environments': [
+                {'id': 'fixture', 'program': '/usr/bin/python3',
+                 'args': ['-I', '-S', fixture.APP_RELAY, '10', '11', '12', '--subscription']}]})
+            with patch.dict(os.environ, {'HTTPS_PROXY': 'http://example.test:3128', 'ALL_PROXY': 'http://example.test:80',
+                                         'CODEX_EXEC_SERVER_URL': 'wss://example.test/exec', 'OPENAI_API_KEY': 'fixture'}), \
+                    patch('project_isolation_preflight.protected_parents'), patch('project_isolation_preflight.protected_control'):
+                cmd = fixture.app_sandbox(config, private_home=fixture.SUBSCRIPTION_HOME, subscription=True,
+                                          resolver_mount=('--ro-bind', '/fixture-resolver', '/etc/resolv.conf'))
+            self.assertNotIn('--unshare-net', cmd)
+            self.assertIn('--clearenv', cmd)
+            self.assertTrue(all(variable not in cmd for variable in
+                                ('OPENAI_API_KEY', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY')))
+            self.assertFalse(any('example.test' in arg for arg in cmd))
+            self.assertEqual(cmd[cmd.index('CODEX_EXEC_SERVER_URL') + 1], 'none')
+            env = {cmd[i + 1]: cmd[i + 2] for i, flag in enumerate(cmd) if flag == '--setenv'}
+            self.assertEqual((env['HOME'], env['CODEX_HOME'], env['TMPDIR']),
+                             ('/state/tmp', fixture.APP_HOME, '/state'))
+            state = cmd.index('/state')
+            self.assertEqual(cmd[state - 5:state], ['--perms', '0700', '--size', str(fixture.APP_STATE_BYTES), '--tmpfs'])
+            for mount in ('/etc/resolv.conf', '/etc/hosts', str(fixture.SYSTEM_CA),
+                          '/etc/codex/requirements.toml', fixture.APP_HOME + '/.env'):
+                self.assertTrue(any(cmd[i:i+1] == ['--ro-bind'] and cmd[i+2] == mount for i in range(len(cmd) - 2)))
+            self.assertEqual(cmd[-4:], [fixture.EXEC_CODEX, 'app-server', '--listen', 'stdio://'])
+
+    def test_subscription_launch_uses_only_two_stdio_processes_and_no_network_listener(self):
+        worker, app = Mock(), Mock()
+        worker.stdin.fileno.return_value = 81
+        worker.stdout.fileno.return_value = 82
+        for child in (worker, app):
+            child.wait.return_value = child.poll.return_value = 0
+
+        def spawn(command, **kwargs):
+            if command[-1] == 'isolated-executor':
+                self.assertEqual(kwargs['pass_fds'], (91, 92))
+                self.assertEqual(kwargs['user'], 1001)
+                return worker
+            self.assertEqual(command[-4:], [fixture.EXEC_CODEX, 'app-server', '--listen', 'stdio://'])
+            self.assertEqual(kwargs['env'], {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
+            self.assertEqual(kwargs['user'], 1003)
+            self.assertEqual(kwargs['umask'], 0o077)
+            reader, writer, proof, resolver_fd = kwargs['pass_fds']
+            self.assertEqual((reader, writer), (82, 81))
+            mount = command.index('--ro-bind-data')
+            self.assertEqual(command[mount:mount + 3], ['--ro-bind-data', str(resolver_fd), '/etc/resolv.conf'])
+            os.write(proof, b'+')
+            return app
+
+        mapping = SimpleNamespace(runtime_uid=1001, runtime_gid=1001)
+        account = SimpleNamespace(pw_uid=1003, pw_gid=1003)
+        output = io.StringIO()
+        with TemporaryDirectory() as work, patch.object(fixture, 'validate_subscription_home'), \
+                patch.object(fixture, 'read_released_task', return_value=fixture.subscription_task()), \
+                patch.object(fixture, 'require_live_lease'), patch.object(fixture, 'AppWire'), \
+                patch.object(fixture, 'subscription_resolver') as resolver, \
+                patch('project_isolation_preflight.protected_parents'), patch('project_isolation_preflight.protected_control'), \
+                patch.object(fixture.subprocess, 'Popen', side_effect=spawn) as launch, \
+                patch.object(fixture.socket, 'socket') as listener, \
+                patch.object(fixture.select, 'select', side_effect=lambda reads, *_: ([reads[0]], [], [])), \
+                redirect_stdout(output):
+            resolver.return_value.__enter__.return_value = (('--ro-bind-data', '83', '/etc/resolv.conf'), (83,))
+            fixture.run_subscription(Path(work), mapping, account, ['isolated-executor'], (91, 92), 100, self.digest)
+        self.assertEqual(launch.call_count, 2)
+        listener.assert_not_called()
+        self.assertIn('ready 1001 1001', output.getvalue())
+
+    def test_subscription_resolver_keeps_protected_path_validation_outside_wsl(self):
+        with TemporaryDirectory() as work:
+            path = Path(work) / 'resolv.conf'
+            path.touch()
+            with patch.object(fixture, 'SYSTEM_RESOLVER', path), \
+                    patch('project_isolation_preflight.protected_parents') as parents, \
+                    patch('project_isolation_preflight.protected_control') as control:
+                with fixture.subscription_resolver() as (mount, fds):
+                    self.assertEqual(mount, ('--ro-bind', str(path), str(path)))
+                    self.assertEqual(fds, ())
+                parents.assert_called_with(path)
+                control.assert_called_once_with(path, directory=False)
+            with patch.object(fixture, 'SYSTEM_RESOLVER', path):
+                with self.assertRaisesRegex(ValueError, 'not root-protected'), fixture.subscription_resolver():
+                    self.fail('Accepted a resolver under a writable parent')
+
+    def test_subscription_wsl_resolver_snapshots_only_the_verified_file(self):
+        data = b'nameserver 192.0.2.1\n'
+        for kind in ('valid', 'kernel', 'link-owner', 'directory-mode', 'directory-owner', 'mount-type', 'leaf-mount',
+                     'file-owner', 'file-group', 'file-mode', 'symlink', 'fifo', 'hardlink', 'empty', 'oversized'):
+            with self.subTest(kind=kind), TemporaryDirectory() as work:
+                work = Path(work)
+                shared = work / 'wsl'
+                shared.mkdir()
+                shared.chmod(0o777 if kind == 'directory-mode' else 0o1777)
+                source = shared / 'resolv.conf'
+                resolver = work / 'resolv.conf'
+                resolver.symlink_to(source)
+                if kind == 'fifo':
+                    os.mkfifo(source, 0o644)
+                elif kind == 'symlink':
+                    source.symlink_to('absent')
+                else:
+                    contents = {'empty': b'', 'oversized': b'x' * (fixture.RESOLVER_BYTES + 1)}
+                    source.write_bytes(contents.get(kind, data))
+                    source.chmod(0o666 if kind == 'file-mode' else 0o644)
+                    if kind == 'hardlink':
+                        os.link(source, shared / 'other')
+
+                def owner(info, uid=0, gid=0):
+                    return SimpleNamespace(st_mode=info.st_mode, st_nlink=info.st_nlink, st_size=info.st_size,
+                                           st_uid=uid, st_gid=gid, st_mtime_ns=info.st_mtime_ns,
+                                           st_ctime_ns=info.st_ctime_ns)
+
+                real_fstat = os.fstat
+                mountinfo = '71 70 0:34 / %s rw - %s none rw\n' % (
+                    shared, 'ext4' if kind == 'mount-type' else 'tmpfs')
+                release = '6.18-linux' if kind == 'kernel' else '6.18-microsoft-standard-WSL2'
+                link = owner(resolver.lstat(), uid=int(kind == 'link-owner'))
+
+                def fstat(fd):
+                    info = real_fstat(fd)
+                    uid = (kind == 'directory-owner' if stat.S_ISDIR(info.st_mode) else kind == 'file-owner')
+                    return owner(info, uid=int(uid), gid=int(kind == 'file-group'))
+
+                def mount_id(fd):
+                    return 72 if kind == 'leaf-mount' and not stat.S_ISDIR(real_fstat(fd).st_mode) else 71
+
+                with patch.object(fixture, 'SYSTEM_RESOLVER', resolver), patch.object(fixture, 'WSL_RESOLVER', source), \
+                        patch.object(Path, 'lstat', return_value=link), patch.object(Path, 'read_text', return_value=mountinfo), \
+                        patch.object(os, 'fstat', side_effect=fstat), patch.object(os, 'uname', return_value=SimpleNamespace(release=release)), \
+                        patch('project_isolation_preflight.protected_parents'), \
+                        patch('project_isolation_preflight.mount_id', side_effect=mount_id):
+                    if kind == 'valid':
+                        with fixture.subscription_resolver() as (mount, (fd,)):
+                            self.assertEqual(mount, ('--perms', '0644', '--ro-bind-data', str(fd), str(resolver)))
+                            source.write_bytes(b'changed after snapshot')
+                            self.assertEqual(os.read(fd, fixture.RESOLVER_BYTES), data)
+                        with self.assertRaises(OSError):
+                            os.fstat(fd)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'Unexpected WSL resolver'), fixture.subscription_resolver():
+                            self.fail(f'Accepted WSL resolver fixture {kind}')
+
+    def test_subscription_home_refuses_ambient_dotenv_and_alternate_state(self):
+        with TemporaryDirectory() as work:
+            home = Path(work)
+            account = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
+            with patch.object(fixture, 'SUBSCRIPTION_HOME', home), \
+                    patch('project_isolation_preflight.protected_parents'), \
+                    patch.object(fixture.os, 'getgrouplist', return_value=[account.pw_gid]):
+                fixture.validate_subscription_home(account)
+                extra = home / '.env'
+                extra.write_text('HTTPS_PROXY=http://example.test:3128')
+                with self.assertRaisesRegex(ValueError, 'Unexpected file'):
+                    fixture.validate_subscription_home(account)
+                extra.unlink()
+                (home / 'hooks.json').write_text('{}')
+                with self.assertRaisesRegex(ValueError, 'Unexpected file'):
+                    fixture.validate_subscription_home(account)
+
+    def test_subscription_home_allows_only_the_exact_stock_commit_lock(self):
+        account = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
+        for kind in ('valid', 'directory', 'symlink', 'hardlink', 'owner', 'mode', 'nonempty'):
+            with self.subTest(kind=kind), TemporaryDirectory() as work:
+                home = Path(work) / 'home'
+                home.mkdir(mode=0o700)
+                lock = home / 'auth.json.lock'
+                if kind == 'directory':
+                    lock.mkdir(mode=0o700)
+                elif kind == 'symlink':
+                    lock.symlink_to('absent')
+                else:
+                    lock.write_bytes(b'not empty' if kind == 'nonempty' else b'')
+                    lock.chmod(0o640 if kind == 'mode' else 0o600)
+                    if kind == 'hardlink':
+                        os.link(lock, Path(work) / 'other-link')
+                real_lstat = Path.lstat
+
+                def lstat(path):
+                    info = real_lstat(path)
+                    if path == lock and kind == 'owner':
+                        fields = list(info)
+                        fields[4] = account.pw_uid + 1
+                        return os.stat_result(fields)
+                    return info
+
+                with patch.object(fixture, 'SUBSCRIPTION_HOME', home), \
+                        patch('project_isolation_preflight.protected_parents'), \
+                        patch.object(fixture.os, 'getgrouplist', return_value=[account.pw_gid]), \
+                        patch.object(Path, 'lstat', lstat):
+                    if kind == 'valid':
+                        fixture.validate_subscription_home(account)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'Unexpected file'):
+                            fixture.validate_subscription_home(account)

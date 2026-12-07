@@ -168,6 +168,42 @@ class PaperclipAuthority(unittest.TestCase):
                         else:
                             self.assertEqual(pilot.load_policy()['complete_read_only_issue_id'], ISSUE)
 
+    def test_subscription_policy_accepts_one_native_business_pro_lite_workspace(self):
+        base = {key: value for key, value in POLICY.items() if key != 'config_stamp'}
+        enrollment = {'issue_id': ISSUE, 'account_sha256': 'a' * 64}
+        with tempfile.TemporaryDirectory() as work, \
+                patch.object(pilot, 'CONFIG', Path(work) / 'policy.json'), \
+                patch.object(sessions, 'private_file', side_effect=lambda path, _: os.open(path, os.O_RDONLY)), \
+                patch('project_isolation_preflight.protected_parents'):
+            for value, valid in ((OTHER, True), ([OTHER], False), (None, False), ('business', False)):
+                with self.subTest(value=value):
+                    config = {**enrollment, 'business_prolite_workspace_id': value}
+                    pilot.CONFIG.write_text(json.dumps({**base, 'codex_subscription': config}))
+                    if valid:
+                        self.assertEqual(pilot.load_policy()['codex_subscription'], config)
+                    else:
+                        with self.assertRaises(pilot.Refused):
+                            pilot.load_policy()
+
+    def test_subscription_completion_reuses_one_confirmed_status_and_receipt_patch(self):
+        policy = {**POLICY, 'projects': {PROJECT: LOCAL},
+                  'codex_subscription': {'issue_id': ISSUE, 'account_sha256': 'a' * 64}}
+        api = pilot.PaperclipAPI(policy, request())
+        body = (f'DevStack PC-01 subscription | passed | run {RUN} | session {SID} | generation {GENERATION}'
+                f' | read-only | {pilot.CODEX_SUBSCRIPTION} | {pilot.SUBSCRIPTION_PROOF} | task sha256 ' + 'b' * 64)
+        comment = {'id': COMMENT, 'issueId': ISSUE, 'authorAgentId': AGENT, 'createdByRunId': RUN, 'body': body}
+        saved = {'id': ISSUE, 'companyId': COMPANY, 'projectId': PROJECT, 'assigneeAgentId': AGENT,
+                 'status': 'done', 'comment': comment}
+        receipt = {'outcome': 'passed', 'session_id': SID, 'generation': GENERATION, 'profile': 'read-only',
+                   'mode': pilot.CODEX_SUBSCRIPTION, 'operation': pilot.SUBSCRIPTION_PROOF, 'task_sha256': 'b' * 64}
+        rows = api_rows()
+        rows[-1]['status'] = 'in_progress'
+        with patch.object(pilot, 'load_policy', return_value=policy), \
+                patch.object(api, 'call', side_effect=[*rows, saved]) as call:
+            self.assertEqual(api.report((ISSUE, PROJECT), receipt, lambda: False), COMMENT)
+        self.assertEqual(call.call_count, 5)
+        call.assert_called_with('issues/' + ISSUE, {'status': 'done', 'comment': body}, method='PATCH')
+
     def test_read_only_completion_uses_one_status_and_receipt_patch(self):
         policy = {**POLICY, 'complete_read_only_issue_id': ISSUE}
         api = pilot.PaperclipAPI(policy, request())
@@ -240,6 +276,63 @@ class PaperclipDispatch(unittest.TestCase):
                 pilot.claim_run(RUN)
             pilot.claim_run(OTHER)
             self.assertEqual({path.name for path in (Path(work) / 'paperclip-pc01-runs').iterdir()}, {RUN, OTHER})
+
+    def test_subscription_claim_is_exclusive_across_run_ids(self):
+        with tempfile.TemporaryDirectory() as work, patch.object(sessions, 'SESSION_STATE', Path(work) / 'sessions'), \
+                patch.object(sessions, 'private_directory'):
+            pilot.claim_run(RUN)
+            pilot.claim_run(ISSUE, subscription=True)
+            pilot.claim_run(OTHER)
+            with self.assertRaisesRegex(pilot.Refused, 'assignment was already claimed'):
+                pilot.claim_run(ISSUE, subscription=True)
+
+    def test_subscription_needs_exact_read_only_grant(self):
+        workspace = '123e4567-e89b-42d3-a456-426614174000'
+        policy = {**POLICY, 'projects': {PROJECT: LOCAL},
+                  'codex_subscription': {'issue_id': ISSUE, 'account_sha256': 'a' * 64,
+                                         'business_prolite_workspace_id': workspace}}
+        api = SimpleNamespace(policy=policy, run=RUN)
+        approval = caps.project_binding(LOCAL, policy)
+        cap = {'profile': 'read-only', 'revision': 'd' * 32, 'draining': False, 'binding': approval}
+        for profile, slug in (('developer', 'executor-accept-paperclip-a'),
+                              ('read-only', 'executor-accept-paperclip-b'),
+                              ('read-only', 'executor-accept-paperclip-a')):
+            grant = {'session_id': SID, 'generation': GENERATION, 'profile': profile}
+            permit = {'request': grant, 'binding': {'path': '/tmp/' + slug, 'services': []},
+                      'paperclip_binding': approval}
+            session = SimpleNamespace(request=lambda: grant, output='fixture',
+                                      entry={'state': 'authorized', 'paperclip_binding': approval})
+            with self.subTest(profile=profile, slug=slug), \
+                    patch.object(pilot, 'admission_locks', return_value=nullcontext(123)), \
+                    patch.object(pilot, 'claim_run') as claim, patch.object(pilot, 'load_policy', return_value=policy), \
+                    patch.object(caps, 'read', return_value=cap), patch.object(sessions, 'Journal'), \
+                    patch.object(sessions, 'read_permit', return_value=permit), \
+                    patch.object(sessions, 'lookup', return_value=session), \
+                    patch.object(sessions, 'dispatch', return_value={'state': 'starting'}) as dispatch, \
+                    patch.object(sessions, 'private_file', return_value=44):
+                pilot.reserve_probe(None, api, (ISSUE, PROJECT), None, 'fixture')
+                eligible = profile == 'read-only' and slug.endswith('-a')
+                if eligible:
+                    self.assertEqual(dispatch.call_args.kwargs['paperclip']['mode'], pilot.CODEX_SUBSCRIPTION)
+                    self.assertEqual(dispatch.call_args.kwargs['paperclip']['account_sha256'], 'a' * 64)
+                    self.assertEqual(dispatch.call_args.kwargs['paperclip']['business_prolite_workspace_id'], workspace)
+                    claim.assert_any_call(ISSUE, deadline=123, subscription=True)
+                else:
+                    dispatch.assert_not_called()
+                    claim.assert_called_once_with(RUN, deadline=123)
+
+    def test_subscription_session_preserves_normal_wsl_network_and_fixture_isolated_loopback(self):
+        for mode, private in ((pilot.CODEX_SUBSCRIPTION, False), (pilot.CODEX_MODE, True)):
+            session = sessions.DurableSession(Path('/unused'), SID, {'request': {'profile': 'read-only'}, 'nonce': 'fixture'})
+            with self.subTest(mode=mode), patch.object(sessions, 'paperclip_run', return_value={'mode': mode}), \
+                    patch.object(sessions, 'run') as command:
+                session.enqueue()
+            argv = command.call_args.args[0]
+            self.assertEqual('--property=PrivateNetwork=yes' in argv, private)
+            self.assertIn('--property=KillMode=control-group', argv)
+            if not private:
+                from paperclip_codex_fixture import APP_FILE_BYTES
+                self.assertIn(f'--property=LimitFSIZE={sessions.EXECUTOR_FILE_BYTES}:{APP_FILE_BYTES}', argv)
 
     def test_no_grant_never_dispatches(self):
         conn, wrapper = socket.socketpair()

@@ -597,7 +597,7 @@ class DurableSession(RegisteredSession):
         file_limit = str(EXECUTOR_FILE_BYTES)
         paperclip = paperclip_run(self)
         if paperclip is not None:
-            from paperclip_pc01 import CODEX_MODE, WORKER_SECONDS
+            from paperclip_pc01 import CODEX_MODE, CODEX_SUBSCRIPTION, WORKER_SECONDS
 
             seconds = WORKER_SECONDS
             if paperclip['mode'] == CODEX_MODE:
@@ -605,6 +605,10 @@ class DurableSession(RegisteredSession):
                 # sets distinct hard limits for the App Server, fake provider,
                 # and exact Developer checkout before running their programs.
                 file_limit += ':' + str(DEVELOPER_FILE_BYTES)
+            elif paperclip['mode'] == CODEX_SUBSCRIPTION:
+                from paperclip_codex_fixture import APP_FILE_BYTES
+
+                file_limit += ':' + str(APP_FILE_BYTES)
         limits = (['--property=RuntimeMaxSec=1800s', '--property=MemoryMax=3G',
                    '--property=LimitFSIZE=' + str(DEVELOPER_FILE_BYTES), '--property=TasksMax=512',
                    '--property=CPUQuota=200%']
@@ -618,7 +622,7 @@ class DurableSession(RegisteredSession):
             limits += ['--property=BindsTo=' + services, '--property=After=' + services]
         properties = [p for p in EXECUTOR_PROPERTIES if not terminal or not p.startswith('--property=TasksMax=')]
         if paperclip is not None and paperclip['mode'] == CODEX_MODE:
-            # The only provider in this fixture shares the session's private loopback.
+            # The synthetic provider stays on the session's private loopback.
             properties.append('--property=PrivateNetwork=yes')
         return run([SYSTEMD_RUN, '--quiet', '--collect', '--service-type=exec',
                     '--unit=' + self.unit, '--description=' + self.description,
@@ -1051,15 +1055,24 @@ def read_paperclip_marker(record):
         fd = private_file(marker, 1024)
     except FileNotFoundError:
         return None
-    from paperclip_pc01 import CODEX_MODE, SERVICE_WORKLOADS, SCOPE, uuid
+    from paperclip_pc01 import CODEX_MODES, CODEX_SUBSCRIPTION, SERVICE_WORKLOADS, SCOPE, uuid
 
     with os.fdopen(fd, 'rb') as stream:
         invocation = json.load(stream)
     if (not isinstance(invocation, dict)
-            or set(invocation) - {'cap_revision', 'paperclip_binding'} != {'run_id', 'mode', 'deadline'}
-            or invocation['mode'] not in ('probe', 'late-write', CODEX_MODE, *SERVICE_WORKLOADS)
+            or set(invocation) - {'cap_revision', 'paperclip_binding', 'account_sha256',
+                                  'business_prolite_workspace_id'} != {'run_id', 'mode', 'deadline'}
+            or invocation['mode'] not in ('probe', 'late-write', *CODEX_MODES, *SERVICE_WORKLOADS)
             or type(invocation['deadline']) is not int or invocation['deadline'] <= 0):
         raise SessionError('Invalid Paperclip invocation')
+    account = invocation.get('account_sha256')
+    if invocation['mode'] == CODEX_SUBSCRIPTION:
+        if not isinstance(account, str) or not SCOPE.fullmatch(account):
+            raise SessionError('Invalid subscription account binding')
+        if 'business_prolite_workspace_id' in invocation:
+            uuid(invocation['business_prolite_workspace_id'])
+    elif 'account_sha256' in invocation or 'business_prolite_workspace_id' in invocation:
+        raise SessionError('Unexpected subscription account binding')
     uuid(invocation['run_id'])
     if 'cap_revision' in invocation:
         identifier(invocation['cap_revision'])
@@ -1067,7 +1080,7 @@ def read_paperclip_marker(record):
         binding = invocation['paperclip_binding']
         if 'cap_revision' not in invocation or not isinstance(binding, str) or not SCOPE.fullmatch(binding):
             raise SessionError('Invalid Paperclip invocation binding')
-    if invocation['mode'] in (*SERVICE_WORKLOADS, CODEX_MODE) and 'paperclip_binding' not in invocation:
+    if invocation['mode'] in (*SERVICE_WORKLOADS, *CODEX_MODES) and 'paperclip_binding' not in invocation:
         raise SessionError('Service workload requires a bound Paperclip revision')
     return invocation
 

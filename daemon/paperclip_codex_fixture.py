@@ -1,7 +1,8 @@
-"""One enrolled synthetic App Server task in the existing executor cgroup."""
+"""Enrolled stock App Server tasks in the existing PC-01 executor cgroup."""
 import base64
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
+import hmac
 import http.server
 import json
 import os
@@ -28,6 +29,13 @@ CODEX_DIGEST = '880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971
 TLS_FIXTURE = CODEX.with_name('tls-fixture')
 TLS_RELAY = '/usr/lib/systemd/systemd-socket-proxyd'
 RELAY_ACCOUNT = 'nobody'
+SUBSCRIPTION_HOME = Path('/var/lib/devstack-pc01-codex/home')
+SYSTEM_CA = Path('/etc/ssl/certs/ca-certificates.crt')
+SYSTEM_RESOLVER = Path('/etc/resolv.conf')
+WSL_RESOLVER = Path('/mnt/wsl/resolv.conf')
+RESOLVER_BYTES = 16 * 1024
+SUBSCRIPTION_OUTPUT = b'before\n'
+BUSINESS_PRO_LITE = 'self_serve_business_prolite'
 TLS_PORT = 43143
 ROUTED_HELPER = CODEX.with_name('routed-fixture.py')
 ROUTED_ORIGIN = '198.18.10.2'
@@ -44,7 +52,6 @@ ENVIRONMENT = [{'environmentId': 'fixture', 'cwd': '/workspace'}]
 TASK_BYTES = 8192
 TASK_PREFIX = 'Assigned Paperclip task\n'
 APP_OUTPUT = b'pc01 application output row\n' * 4096 + b'pc01-codex-application-pass\n'
-APP_OUTPUT_DIGEST = hashlib.sha256(APP_OUTPUT).digest()
 # Codex 0.170.0's own serialized Exec Server stdio message ceiling.
 STOCK_STDIO_MESSAGE_BYTES = 64 * 1024 * 1024
 STEPS = (
@@ -107,7 +114,13 @@ def task_result(task):
     return 'PC-01 application test passed for task ' + hashlib.sha256(task).hexdigest()
 
 
-def prepare(resources, work, view_fd, mapping, deadline):
+def subscription_task():
+    return task_payload({'title': 'Read-only PC-01 subscription pilot',
+                         'description': 'Use /usr/bin/cat to read /workspace/pc01-codex.txt once. '
+                                        'Report only that text. Do not change files or read other data.'})
+
+
+def prepare(resources, work, view_fd, mapping, deadline, *, subscription_account=None, business_workspace=None):
     from project_executor import sandbox_argv, socket_filter
     from project_isolation_preflight import protected_control, protected_parents
 
@@ -128,8 +141,12 @@ def prepare(resources, work, view_fd, mapping, deadline):
     seccomp = socket_filter()
     resources.callback(os.close, seccomp)
     command = sandbox_argv(checkout, None, None, seccomp, {
-        'profile': 'write-cli', 'argv': [EXEC_CODEX, 'exec-server', '--listen', 'stdio'],
+        'profile': 'read' if subscription_account is not None else 'write-cli',
+        'argv': [EXEC_CODEX, 'exec-server', '--listen', 'stdio'],
     }, extra_mounts=('--ro-bind', str(CODEX), EXEC_CODEX))
+    if subscription_account is not None:
+        return lambda: run_subscription(work, mapping, account, command, (checkout, seccomp),
+                                        deadline, subscription_account, business_workspace=business_workspace)
     return lambda: run(work, mapping, account, command, (checkout, seccomp), deadline)
 
 
@@ -150,8 +167,10 @@ def relay_bytes(source, destination, observe=None):
 class FixtureOutput:
     """Passive proof of the stock Exec Server stdout stream in the fixture relay."""
 
-    def __init__(self, proof):
+    def __init__(self, proof, expected=APP_OUTPUT):
         self.proof = proof
+        self.expected_size = len(expected)
+        self.expected_digest = hashlib.sha256(expected).digest()
         self.pending = bytearray()
         self.outputs = {}
         self.exits = {}
@@ -211,7 +230,7 @@ class FixtureOutput:
                 self.exits.pop(process, None)
                 return
             digest, size, last = output
-            if sequence <= last or size != len(APP_OUTPUT) or digest.digest() != APP_OUTPUT_DIGEST:
+            if sequence <= last or size != self.expected_size or digest.digest() != self.expected_digest:
                 self.exits.pop(process, None)
                 return
             self.matching_closes[process] = sequence
@@ -232,13 +251,14 @@ class FixtureOutput:
 def relay():
     # App Server invokes the fixed, unprivileged stdio helper with precisely
     # the anonymous pipes allocated by the session owner. No reconnect path.
-    if len(sys.argv) != 4:
+    mode = sys.argv[4:]
+    if len(sys.argv) < 4 or mode not in ([], ['--subscription']):
         raise ValueError('Unexpected Codex stdio relay caller')
-    reader, writer, proof = map(int, sys.argv[1:])
+    reader, writer, proof = map(int, sys.argv[1:4])
     if min(reader, writer, proof) < 3 or len({reader, writer, proof}) != 3:
         raise ValueError('Unexpected Codex stdio descriptors')
     threading.Thread(target=relay_bytes, args=(0, writer), daemon=True).start()
-    relay_bytes(reader, 1, FixtureOutput(proof))
+    relay_bytes(reader, 1, FixtureOutput(proof, SUBSCRIPTION_OUTPUT if mode else APP_OUTPUT))
 
 
 class FixtureModel(http.server.BaseHTTPRequestHandler):
@@ -396,14 +416,27 @@ class AppWire:
                     raise ValueError('App Server rejected ' + method)
                 return message['result']
 
-    def task(self, task, *, private_state=False):
+    def task(self, task, *, private_state=False, subscription_account=None, business_workspace=None):
         self.request(1, 'initialize', {'clientInfo': {'name': 'devstack-pc01-fixture', 'version': '1'},
                                       'capabilities': {'experimentalApi': True}})
         self.send({'method': 'initialized'})
-        if private_state:
+        if private_state or subscription_account is not None:
             self.stage = 'account-read'
             account = self.request(4, 'account/read', {'refreshToken': False})
-            if 'account' not in account or account['account'] is not None:
+            if subscription_account is not None:
+                account_id = require_subscription_account(account, subscription_account, business_workspace=business_workspace)
+                require_live_lease(self.deadline)
+                if select.select([0], [], [], 0)[0]:
+                    raise ValueError('Subscription lease ended before dispatch')
+                self.stage = 'included-usage'
+                require_included_usage(self.request(5, 'account/rateLimits/read', {}), account_id,
+                                       business_pro_lite=business_workspace is not None)
+                # The quota reply identifies the account but does not expose
+                # its user ID. Recheck the enrolled identity after that call.
+                self.stage = 'account-recheck'
+                require_subscription_account(self.request(6, 'account/read', {'refreshToken': False}),
+                                             subscription_account, business_workspace=business_workspace)
+            elif 'account' not in account or account['account'] is not None:
                 raise ValueError('The private state fixture must remain signed out')
         self.stage = 'thread-start'
         thread = self.request(2, 'thread/start', {
@@ -411,6 +444,10 @@ class AppWire:
             'environments': ENVIRONMENT, 'ephemeral': True,
         })['thread']['id']
         self.stage = 'turn-start'
+        if subscription_account is not None:
+            require_live_lease(self.deadline)
+            if select.select([0], [], [], 0)[0]:
+                raise ValueError('Subscription lease ended before turn/start')
         turn = self.request(3, 'turn/start', {
             'threadId': thread, 'environments': ENVIRONMENT, 'approvalPolicy': 'never',
             # Stock 0.170.0 delegates containment to the already active
@@ -426,7 +463,7 @@ class AppWire:
                 result = message['params']
                 item = result['item']
                 if (result['threadId'], result['turnId'], item['type']) == (thread, turn, 'agentMessage'):
-                    if result_seen or item.get('text') != task_result(task):
+                    if result_seen or (subscription_account is None and item.get('text') != task_result(task)):
                         raise ValueError('Unexpected Codex fixture task result')
                     result_seen = True
             if message.get('method') == 'turn/completed':
@@ -438,12 +475,75 @@ class AppWire:
                 return
 
 
-def app_config(home, executor, port, proof, *, tls=False, private_state=False, routed=False):
+def require_subscription_account(response, expected, *, business_workspace=None):
+    account = response.get('account') if isinstance(response, dict) else None
+    email = account.get('email') if isinstance(account, dict) else None
+    allowed_plans = (BUSINESS_PRO_LITE,) if business_workspace is not None else ('plus', 'pro', 'prolite', 'promax')
+    if (not isinstance(email, str) or not email.strip() or account.get('type') != 'chatgpt'
+            or account.get('planType') not in allowed_plans or response.get('requiresOpenaiAuth') is not True):
+        raise ValueError('Expected the enrolled ChatGPT subscription plan')
+    routing = response.get('workspaceRouting')
+    if (not isinstance(routing, dict) or routing.get('backendOrigin') != 'https://chatgpt.com'
+            or routing.get('accountRoutingOverride') != 'NO_CONSTRAINT'):
+        raise ValueError('Expected the approved default ChatGPT route')
+    user_id = response.get('userId')
+    account_id = routing.get('chatgptAccountId')
+    if any(not isinstance(value, str) or not value or value.strip() != value for value in (user_id, account_id)):
+        raise ValueError('Expected complete native ChatGPT identity')
+    if business_workspace is not None and account_id != business_workspace:
+        raise ValueError('ChatGPT workspace differs from enrollment')
+    identity = json.dumps([email.strip().lower(), user_id, account_id], ensure_ascii=False, separators=(',', ':'))
+    if not hmac.compare_digest(hashlib.sha256(identity.encode('utf-8')).hexdigest(), expected):
+        raise ValueError('ChatGPT account or user differs from enrollment')
+    return account_id
+
+
+def require_included_usage(response, account_id, *, business_pro_lite=False):
+    if (not isinstance(response, dict) or response.get('ordinaryUsageAllowed') is not True
+            or response.get('accountId') != account_id):
+        raise ValueError('Included subscription usage is unconfirmed for the enrolled account')
+    buckets = response.get('rateLimitsByLimitId')
+    if buckets is not None and not isinstance(buckets, dict):
+        raise ValueError('Unexpected subscription usage response')
+    for snapshot in (response.get('rateLimits'), *(buckets or {}).values()):
+        credits = snapshot.get('credits') if isinstance(snapshot, dict) else None
+        if not isinstance(credits, dict) or credits.get('hasCredits') is not False or credits.get('unlimited') is not False:
+            raise ValueError('Paid credit fallback is not explicitly unavailable')
+        if business_pro_lite:
+            if snapshot.get('planType') not in (None, BUSINESS_PRO_LITE):
+                raise ValueError('Quota reports a different ChatGPT subscription plan')
+            balance = credits.get('balance')
+            if balance is not None and (not isinstance(balance, str) or not re.fullmatch(r'0+(?:\.0+)?', balance)):
+                raise ValueError('Business Pro Lite paid credit balance is not confirmed empty')
+
+
+def app_config(home, executor, port, proof, *, tls=False, private_state=False, routed=False,
+               subscription=False, business_workspace=None):
     descriptors = (executor.stdout.fileno(), executor.stdin.fileno(), proof)
     arguments = ['-I', '-S', APP_RELAY, *map(str, descriptors)]
+    if subscription:
+        arguments.append('--subscription')
     (home / 'environments.toml').write_text(
         'default = "fixture"\ninclude_local = false\n[[environments]]\nid = "fixture"\n'
         f'program = "/usr/bin/python3"\nargs = {json.dumps(arguments)}\n', encoding='utf-8')
+    if subscription:
+        # Stock arg0 reads CODEX_HOME/.env, even with a clean inherited env.
+        (home / '.env').write_text('', encoding='utf-8')
+        (home / 'requirements.toml').write_text('allow_remote_control = false\nmcp_servers = {}\n', encoding='utf-8')
+        workspace_config = (f'forced_chatgpt_workspace_id = {json.dumps(business_workspace)}\n'
+                            if business_workspace is not None else '')
+        (home / 'config.toml').write_text(
+            workspace_config + 'model_provider = "openai"\nforced_login_method = "chatgpt"\n'
+            'cli_auth_credentials_store = "file"\nsqlite_home = "/state/tmp"\nlog_dir = "/state/tmp"\n'
+            'web_search = "disabled"\ncheck_for_update_on_startup = false\n'
+            'mcp_servers = {}\nproject_doc_max_bytes = 0\n'
+            '[projects."/workspace"]\ntrust_level = "untrusted"\n'
+            '[history]\npersistence = "none"\n[analytics]\nenabled = false\n[agents]\nenabled = false\n'
+            '[features]\nhooks = false\napps = false\nplugins = false\nshell_snapshot = false\n'
+            'multi_agent_v2 = false\ncode_mode = false\ncode_mode_host = false\nbrowser_use = false\n'
+            'computer_use = false\nskip_host_skill_discovery = true\nskill_mcp_dependency_install = false\n'
+            '[shell_environment_policy]\ninherit = "none"\n', encoding='utf-8')
+        return descriptors
     scheme = 'https' if tls else 'http'
     host = ROUTED_ORIGIN if routed else '127.0.0.1'
     storage_config = (
@@ -519,9 +619,60 @@ def advance_private_canary(home):
             raise ValueError('Private state replacement was incomplete')
 
 
-def app_sandbox(config, *, tls=False, private_home=None):
-    # No checkout, host home, /run or system bus. Only the disposable storage
-    # fixture can add its pre-validated mount; scratch remains a per-run tmpfs.
+@contextmanager
+def subscription_resolver():
+    from project_isolation_preflight import DIR_FLAGS, mount_id, protected_control, protected_parents
+
+    protected_parents(SYSTEM_RESOLVER)
+    link = SYSTEM_RESOLVER.lstat()
+    if not stat.S_ISLNK(link.st_mode) or os.readlink(SYSTEM_RESOLVER) != str(WSL_RESOLVER):
+        source = SYSTEM_RESOLVER.resolve(strict=True)
+        protected_parents(source)
+        protected_control(source, directory=False)
+        yield ('--ro-bind', str(source), str(SYSTEM_RESOLVER)), ()
+        return
+
+    # WSL init creates this link into its shared tmpfs. The sticky root-owned
+    # mount protects the root-owned file, but other names there are untrusted.
+    if (link.st_uid or link.st_gid or link.st_nlink != 1
+            or not os.uname().release.endswith('-microsoft-standard-WSL2')):
+        raise ValueError('Unexpected WSL resolver link')
+    shared = WSL_RESOLVER.parent
+    protected_parents(shared)
+    with ExitStack() as opened:
+        directory = os.open(shared, DIR_FLAGS)
+        opened.callback(os.close, directory)
+        info = os.fstat(directory)
+        shared_id = mount_id(directory)
+        mounts = (line.split() for line in Path('/proc/self/mountinfo').read_text().splitlines())
+        if (info.st_uid or info.st_gid or stat.S_IMODE(info.st_mode) != 0o1777
+                or not any(row[0] == str(shared_id) and row[3:5] == ['/', str(shared)]
+                           and row[row.index('-') + 1] == 'tmpfs' for row in mounts)):
+            raise ValueError('Unexpected WSL resolver mount')
+        leaf = os.open(WSL_RESOLVER.name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+        opened.callback(os.close, leaf)
+        info = os.fstat(leaf)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_gid or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o644 or not 0 < info.st_size <= RESOLVER_BYTES
+                or mount_id(leaf) != shared_id):
+            raise ValueError('Unexpected WSL resolver file')
+        with open(f'/proc/self/fd/{leaf}', 'rb') as stream:
+            data = stream.read(RESOLVER_BYTES + 1)
+            after = os.fstat(stream.fileno())
+        if (len(data) != info.st_size or after.st_mtime_ns != info.st_mtime_ns
+                or after.st_ctime_ns != info.st_ctime_ns):
+            raise ValueError('WSL resolver changed during snapshot')
+
+    with os.fdopen(os.memfd_create('devstack-wsl-resolver', os.MFD_CLOEXEC), 'w+b') as snapshot:
+        snapshot.write(data)
+        snapshot.seek(0)
+        fd = snapshot.fileno()
+        yield ('--perms', '0644', '--ro-bind-data', str(fd), str(SYSTEM_RESOLVER)), (fd,)
+
+
+def app_sandbox(config, *, tls=False, private_home=None, subscription=False, resolver_mount=()):
+    # No checkout, developer home, /run or system bus. A dedicated account
+    # home can be mounted here only; scratch remains a per-run tmpfs.
     argv = ['/usr/bin/bwrap', '--unshare-user', '--disable-userns', '--unshare-pid',
             '--unshare-ipc', '--unshare-uts', '--cap-drop', 'ALL', '--die-with-parent',
             '--new-session', '--clearenv']
@@ -531,6 +682,7 @@ def app_sandbox(config, *, tls=False, private_home=None):
     argv.extend(('--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib',
                  '--symlink', 'usr/lib64', '/lib64', '--proc', '/proc',
                  '--remount-ro', '/proc', '--dev-bind', '/dev/null', '/dev/null',
+                 *(['--perms', '0700'] if subscription else []),
                  '--size', str(APP_STATE_BYTES), '--tmpfs', '/state',
                  '--perms', '0700', '--dir', APP_HOME,
                  '--perms', '0700', '--dir', '/state/tmp',
@@ -543,11 +695,29 @@ def app_sandbox(config, *, tls=False, private_home=None):
     if tls:
         argv.extend(('--ro-bind', str(TLS_FIXTURE / 'ca.pem'), '/opt/pc01-fixture-ca.pem',
                      '--setenv', 'CODEX_CA_CERTIFICATE', '/opt/pc01-fixture-ca.pem'))
+    if subscription:
+        from project_isolation_preflight import protected_control, protected_parents
+
+        if not resolver_mount:
+            raise ValueError('Missing subscription resolver')
+        argv.extend(resolver_mount)
+        for destination in (Path('/etc/hosts'), SYSTEM_CA):
+            source = destination.resolve(strict=True)
+            protected_parents(source)
+            protected_control(source, directory=False)
+            argv.extend(('--ro-bind', str(source), str(destination)))
+        argv.extend(('--ro-bind', str(config / '.env'), APP_HOME + '/.env',
+                     '--ro-bind', str(config / 'requirements.toml'), '/etc/codex/requirements.toml',
+                     '--setenv', 'CODEX_CA_CERTIFICATE', str(SYSTEM_CA),
+                     '--setenv', 'CODEX_EXEC_SERVER_URL', 'none'))
+    # Stock 0.170.0 skips optional arg0 aliases when CODEX_HOME is under
+    # TMPDIR. Keep its temporary files and HOME outside the persistent mount.
+    scratch_parent = '/state' if subscription else '/state/tmp'
     argv.extend(('--remount-ro', '/', '--chdir', APP_HOME,
                  '--setenv', 'PATH', '/usr/bin:/bin', '--setenv', 'LANG', 'C.UTF-8',
-                 '--setenv', 'HOME', APP_HOME, '--setenv', 'CODEX_HOME', APP_HOME,
-                 '--setenv', 'TMPDIR', '/state/tmp', '--'))
-    if private_home is None:
+                 '--setenv', 'HOME', '/state/tmp' if subscription else APP_HOME,
+                 '--setenv', 'CODEX_HOME', APP_HOME, '--setenv', 'TMPDIR', scratch_parent, '--'))
+    if private_home is None or subscription:
         argv.extend((EXEC_CODEX, 'app-server', '--listen', 'stdio://'))
     else:
         argv.extend(('/usr/bin/python3', '-I', '-S', APP_RELAY, '--fixture-private-state'))
@@ -601,6 +771,80 @@ def stop_children(*children):
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait(timeout=1)
+
+
+def validate_subscription_home(account):
+    from project_isolation_preflight import protected_parents
+
+    protected_parents(SUBSCRIPTION_HOME)
+    info = SUBSCRIPTION_HOME.lstat()
+    owner = (account.pw_uid, account.pw_gid)
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700
+            or (info.st_uid, info.st_gid) != owner
+            or os.getgrouplist(APP_ACCOUNT, account.pw_gid) != [account.pw_gid]):
+        raise ValueError('Unexpected subscription CODEX_HOME')
+    # Only stock login state and empty mount placeholders belong in this home.
+    for entry in SUBSCRIPTION_HOME.iterdir():
+        leaf = entry.lstat()
+        if (not stat.S_ISREG(leaf.st_mode) or leaf.st_nlink != 1 or (leaf.st_uid, leaf.st_gid) != owner
+                or (entry.name in ('auth.json', 'auth.lock') and leaf.st_mode & 0o077)
+                or (entry.name == 'auth.json.lock' and (stat.S_IMODE(leaf.st_mode) != 0o600 or leaf.st_size != 0))
+                or (entry.name not in ('auth.json', 'auth.lock', 'auth.json.lock')
+                    and (entry.name not in ('config.toml', 'environments.toml', '.env') or leaf.st_size != 0))):
+            raise ValueError('Unexpected file in subscription CODEX_HOME')
+
+
+def run_subscription(work, mapping, account, command, checkout_fds, deadline, expected_account, *, business_workspace=None):
+    from project_executor import EXECUTOR_FILE_BYTES
+
+    task = read_released_task(deadline)
+    if task != subscription_task():
+        raise ValueError('Subscription pilot requires the fixed task')
+    validate_subscription_home(account)
+    config = work / 'codex-config'
+    config.mkdir(mode=0o700)
+    env = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
+    app = worker = None
+    proof_reader, proof_writer = os.pipe()
+    try:
+        require_live_lease(deadline)
+        worker = subprocess.Popen(file_limit(EXECUTOR_FILE_BYTES, command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, pass_fds=checkout_fds, cwd='/', env=env,
+                                  **identity(mapping.runtime_uid, mapping.runtime_gid))
+        descriptors = app_config(config, worker, None, proof_writer, subscription=True,
+                                 business_workspace=business_workspace)
+        for entry in config.iterdir():
+            entry.chmod(0o444)
+        config.chmod(0o755)
+        require_live_lease(deadline)
+        with subscription_resolver() as (resolver_mount, resolver_fds):
+            app = subprocess.Popen(app_sandbox(config, private_home=SUBSCRIPTION_HOME, subscription=True,
+                                               resolver_mount=resolver_mount),
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   pass_fds=(*descriptors, *resolver_fds), cwd='/', env=env, umask=0o077,
+                                   **identity(account.pw_uid, account.pw_gid))
+        worker.stdin.close()
+        worker.stdout.close()
+        os.close(proof_writer)
+        proof_writer = None
+        AppWire(app, deadline).task(task, subscription_account=expected_account, business_workspace=business_workspace)
+        proofs, _, _ = select.select([proof_reader, 0], [], [], remaining(deadline))
+        if proof_reader not in proofs or 0 in proofs or os.read(proof_reader, 1) != b'+':
+            raise ValueError('Stock executor did not produce the expected synthetic stdout')
+        app.stdin.close()
+        if any(child.wait(timeout=min(5, remaining(deadline))) for child in (app, worker)):
+            raise ValueError('Subscription pilot process did not complete as expected')
+    finally:
+        try:
+            stop_children(app, worker)
+        finally:
+            os.close(proof_reader)
+            if proof_writer is not None:
+                os.close(proof_writer)
+    require_live_lease(deadline)
+    print(f'ready {mapping.runtime_uid} {mapping.runtime_gid}', flush=True)
+    print('{"schema":"devstack-paperclip-codex-subscription-v1","task":"completed"}', flush=True)
+    print(f'complete {time.clock_gettime_ns(time.CLOCK_BOOTTIME)}', flush=True)
 
 
 def run(work, mapping, account, command, checkout_fds, deadline):
