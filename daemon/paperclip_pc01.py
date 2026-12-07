@@ -738,6 +738,9 @@ def reserve_probe(conn, api, binding, listener, admission_revision):
     with admission_locks(conn, api, binding, admission_revision) as deadline:
         if api.policy != load_policy():
             raise Refused('Paperclip mapping changed while waiting for admission')
+        subscription = api.policy.get('codex_subscription')
+        if subscription is not None and issue_id != subscription['issue_id']:
+            raise Refused('Paperclip issue is outside the subscription pilot')
         claim_run(api.run, deadline=deadline)
         if project is None:
             return {'outcome': 'denied'}, None
@@ -751,8 +754,7 @@ def reserve_probe(conn, api, binding, listener, admission_revision):
             return {'outcome': 'denied'}, None
         grant = permit['request']
         session = sessions.lookup(journal, grant['session_id'])
-        subscription = api.policy.get('codex_subscription', {})
-        if issue_id == subscription.get('issue_id'):
+        if subscription is not None:
             mode = CODEX_SUBSCRIPTION
         elif issue_id == api.policy.get('codex_issue_id'):
             mode = CODEX_MODE
