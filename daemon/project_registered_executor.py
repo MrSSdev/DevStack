@@ -513,7 +513,7 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
     profile = request['profile']
     if profile not in DIRECT_PROFILES:
         raise ValueError('Unsupported checkout profile')
-    from paperclip_pc01 import BROWSER_MODE, CODEX_MODE, MAIL_MODE, SERVICE_WORKLOADS
+    from paperclip_pc01 import BROWSER_MODE, CODEX_MODES, CODEX_SUBSCRIPTION, MAIL_MODE, SERVICE_WORKLOADS
 
     mode = paperclip['mode'] if paperclip is not None else None
     readonly = mode in SERVICE_WORKLOADS or profile in (CHECKOUT_RO, 'read-only')
@@ -561,9 +561,10 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
         elif mode == MAIL_MODE:
             from paperclip_pc01 import mail_argv
             args = mail_argv(pinned, binding, paperclip)
-        elif mode == CODEX_MODE:
-            if resources is None or readonly or profile != 'developer' or binding.get('services'):
-                raise ValueError('Codex fixture requires the reserved offline Developer checkout')
+        elif mode in CODEX_MODES:
+            expected = 'read-only' if mode == CODEX_SUBSCRIPTION else 'developer'
+            if resources is None or profile != expected or binding.get('services') or readonly != (expected == 'read-only'):
+                raise ValueError('Codex requires the exact reserved offline checkout profile')
         elif paperclip is not None:
             from paperclip_pc01 import worker_argv
             args = worker_argv(pinned, binding, readonly, paperclip)
@@ -581,9 +582,10 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
             from paperclip_pc01 import connect_worker_lease, require_worker_window
             require_worker_window(paperclip)
             connect_worker_lease(session.record)
-        if mode == CODEX_MODE:
+        if mode in CODEX_MODES:
             from paperclip_codex_fixture import prepare
-            return prepare(resources, work, pinned.fds[0], mapping, paperclip['deadline'])
+            return prepare(resources, work, pinned.fds[0], mapping, paperclip['deadline'],
+                           subscription_account=paperclip.get('account_sha256'))
         drop_credentials(mapping)
         if channel:
             connect_terminal(terminal_fd)

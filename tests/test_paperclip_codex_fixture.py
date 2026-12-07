@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -201,3 +202,118 @@ class CodexAssignedTask(unittest.TestCase):
                 else:
                     with self.assertRaises(ValueError):
                         wire.task(payload)
+
+class SubscriptionAccount(unittest.TestCase):
+    def setUp(self):
+        self.address = 'pilot@example.test'
+        self.digest = hashlib.sha256(self.address.encode()).hexdigest()
+        self.valid = {'account': {'type': 'chatgpt', 'planType': 'plus', 'email': self.address,
+                                  'workspaceName': None},
+                      'workspaceRouting': None, 'requiresOpenaiAuth': True}
+
+    def wire(self, response, usage=None):
+        wire = AppWire(Mock(), 100)
+        if usage is None:
+            usage = {'ordinaryUsageAllowed': True, 'rateLimits': {'credits': {'hasCredits': False, 'unlimited': False}}}
+        wire.request = Mock(side_effect=[{}, response, usage, {'thread': {'id': 'thread'}},
+                                         {'turn': {'id': 'turn'}}])
+        wire.send = Mock()
+        wire.receive = Mock(side_effect=[
+            {'method': 'item/completed', 'params': {'threadId': 'thread', 'turnId': 'turn',
+                                                   'item': {'type': 'agentMessage', 'text': 'before'}}},
+            {'method': 'turn/completed', 'params': {'threadId': 'thread', 'turn': {'id': 'turn', 'status': 'completed'}}},
+        ])
+        return wire
+
+    def test_subscription_checks_exact_account_and_network_before_one_turn(self):
+        wire = self.wire(self.valid)
+        with patch.object(fixture, 'subscription_transport') as ready, \
+                patch.object(fixture, 'require_live_lease'), patch.object(fixture.select, 'select', return_value=([], [], [])):
+            ready.side_effect = lambda: self.assertEqual(
+                [call.args[1] for call in wire.request.call_args_list], ['initialize', 'account/read'])
+            wire.task(fixture.subscription_task(), subscription_account=self.digest)
+        self.assertEqual([call.args[1] for call in wire.request.call_args_list],
+                         ['initialize', 'account/read', 'account/rateLimits/read', 'thread/start', 'turn/start'])
+        self.assertEqual(wire.request.call_args_list[1].args[2], {'refreshToken': False})
+        self.assertEqual(wire.request.call_args.args[2]['sandboxPolicy'],
+                         {'type': 'externalSandbox', 'networkAccess': 'restricted'})
+
+    def test_subscription_wrong_or_missing_account_refuses_before_thread(self):
+        for account, route in [
+            (None, None), ({'type': 'apiKey'}, None),
+            ({**self.valid['account'], 'email': 'other@example.test'}, None),
+            ({**self.valid['account'], 'planType': 'free'}, None),
+            ({**self.valid['account'], 'workspaceName': 'Company'}, None),
+            (self.valid['account'], {'backendOrigin': 'https://other.invalid'}),
+        ]:
+            with self.subTest(account=account, route=route):
+                wire = self.wire({**self.valid, 'account': account, 'workspaceRouting': route})
+                with patch.object(fixture, 'subscription_transport') as ready, \
+                        self.assertRaisesRegex(ValueError, 'enrolled personal ChatGPT'):
+                    wire.task(fixture.subscription_task(), subscription_account=self.digest)
+                self.assertEqual([call.args[1] for call in wire.request.call_args_list], ['initialize', 'account/read'])
+                ready.assert_not_called()
+
+    def test_subscription_transport_failure_or_lease_close_refuses_before_thread(self):
+        for network_error, readable in [(OSError('offline'), []), (None, [0])]:
+            wire = self.wire(self.valid)
+            with self.subTest(network_error=network_error, readable=readable), \
+                    patch.object(fixture, 'subscription_transport', side_effect=network_error), \
+                    patch.object(fixture, 'require_live_lease'), \
+                    patch.object(fixture.select, 'select', return_value=(readable, [], [])), \
+                    self.assertRaises((ValueError, OSError)):
+                wire.task(fixture.subscription_task(), subscription_account=self.digest)
+            self.assertEqual([call.args[1] for call in wire.request.call_args_list], ['initialize', 'account/read'])
+
+    def test_subscription_rejects_unconfirmed_allowance_or_available_paid_credits(self):
+        for usage in ({}, {'ordinaryUsageAllowed': False},
+                      {'ordinaryUsageAllowed': True, 'rateLimits': {'credits': None}},
+                      {'ordinaryUsageAllowed': True, 'rateLimits': {'credits': {'hasCredits': True, 'unlimited': False}}}):
+            with self.subTest(usage=usage):
+                wire = self.wire(self.valid, usage)
+                with patch.object(fixture, 'subscription_transport'), patch.object(fixture, 'require_live_lease'), \
+                        patch.object(fixture.select, 'select', return_value=([], [], [])), self.assertRaises(ValueError):
+                    wire.task(fixture.subscription_task(), subscription_account=self.digest)
+                self.assertEqual([call.args[1] for call in wire.request.call_args_list],
+                                 ['initialize', 'account/read', 'account/rateLimits/read'])
+
+    def test_subscription_preparation_uses_existing_read_only_stdio_executor(self):
+        resources = Mock()
+        mapping = SimpleNamespace(runtime_uid=1001, runtime_gid=1001, developer=(1002, 1002))
+        account = SimpleNamespace(pw_uid=1003, pw_gid=1003)
+        with TemporaryDirectory() as work:
+            checkout = Path(work)
+            stock = checkout / 'codex'
+            stock.write_bytes(b'fake binary for argv test')
+            with patch.object(fixture, 'CODEX', stock), \
+                    patch.object(fixture, 'CODEX_DIGEST', hashlib.sha256(stock.read_bytes()).hexdigest()), \
+                    patch.object(fixture, 'require_live_lease'), patch.object(fixture.pwd, 'getpwnam', return_value=account), \
+                    patch('project_isolation_preflight.protected_parents'), patch('project_isolation_preflight.protected_control'), \
+                    patch.object(fixture.os, 'dup', return_value=80), patch('project_executor.socket_filter', return_value=81), \
+                    patch('project_executor.sandbox_argv', return_value=['worker']) as args, \
+                    patch.object(fixture, 'run_subscription') as launch:
+                start = fixture.prepare(resources, checkout, 5, mapping, 100, subscription_account=self.digest)
+                self.assertEqual(args.call_args.args[4], {
+                    'profile': 'read', 'argv': [fixture.EXEC_CODEX, 'exec-server', '--listen', 'stdio']})
+                self.assertNotIn(str(fixture.SUBSCRIPTION_HOME), args.call_args.kwargs['extra_mounts'])
+                launch.assert_not_called()
+                start()
+                launch.assert_called_once_with(checkout, mapping, account, ['worker'], (80, 81), 100, self.digest)
+
+    def test_subscription_config_uses_builtin_provider_and_fixed_proxy_only(self):
+        with TemporaryDirectory() as work:
+            config = Path(work)
+            executor = Mock()
+            executor.stdout.fileno.return_value = 10
+            executor.stdin.fileno.return_value = 11
+            fixture.app_config(config, executor, fixture.TLS_PORT, 12, subscription=True)
+            data = (config / 'config.toml').read_text()
+            self.assertIn('model_provider = "openai"', data)
+            self.assertIn('forced_login_method = "chatgpt"', data)
+            self.assertNotIn('base_url', data)
+            cmd = fixture.app_sandbox(config, private_home=fixture.SUBSCRIPTION_HOME, subscription=True)
+            self.assertIn('--clearenv', cmd)
+            self.assertNotIn('OPENAI_API_KEY', cmd)
+            self.assertNotIn('HTTP_PROXY', cmd)
+            self.assertEqual(cmd[cmd.index('HTTPS_PROXY') + 1], f'http://127.0.0.1:{fixture.TLS_PORT}')
+            self.assertIn(str(fixture.SYSTEM_CA), cmd)

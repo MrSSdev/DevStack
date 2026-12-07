@@ -597,7 +597,7 @@ class DurableSession(RegisteredSession):
         file_limit = str(EXECUTOR_FILE_BYTES)
         paperclip = paperclip_run(self)
         if paperclip is not None:
-            from paperclip_pc01 import CODEX_MODE, WORKER_SECONDS
+            from paperclip_pc01 import CODEX_MODE, CODEX_MODES, WORKER_SECONDS
 
             seconds = WORKER_SECONDS
             if paperclip['mode'] == CODEX_MODE:
@@ -617,8 +617,8 @@ class DurableSession(RegisteredSession):
                                  *(f'devstack-pilot-{project}-{kind}.service' for kind in ('php', 'http'))])
             limits += ['--property=BindsTo=' + services, '--property=After=' + services]
         properties = [p for p in EXECUTOR_PROPERTIES if not terminal or not p.startswith('--property=TasksMax=')]
-        if paperclip is not None and paperclip['mode'] == CODEX_MODE:
-            # The only provider in this fixture shares the session's private loopback.
+        if paperclip is not None and paperclip['mode'] in CODEX_MODES:
+            # App Server reaches only the relay in its session's private loopback.
             properties.append('--property=PrivateNetwork=yes')
         return run([SYSTEMD_RUN, '--quiet', '--collect', '--service-type=exec',
                     '--unit=' + self.unit, '--description=' + self.description,
@@ -1051,15 +1051,21 @@ def read_paperclip_marker(record):
         fd = private_file(marker, 1024)
     except FileNotFoundError:
         return None
-    from paperclip_pc01 import CODEX_MODE, SERVICE_WORKLOADS, SCOPE, uuid
+    from paperclip_pc01 import CODEX_MODES, CODEX_SUBSCRIPTION, SERVICE_WORKLOADS, SCOPE, uuid
 
     with os.fdopen(fd, 'rb') as stream:
         invocation = json.load(stream)
     if (not isinstance(invocation, dict)
-            or set(invocation) - {'cap_revision', 'paperclip_binding'} != {'run_id', 'mode', 'deadline'}
-            or invocation['mode'] not in ('probe', 'late-write', CODEX_MODE, *SERVICE_WORKLOADS)
+            or set(invocation) - {'cap_revision', 'paperclip_binding', 'account_sha256'} != {'run_id', 'mode', 'deadline'}
+            or invocation['mode'] not in ('probe', 'late-write', *CODEX_MODES, *SERVICE_WORKLOADS)
             or type(invocation['deadline']) is not int or invocation['deadline'] <= 0):
         raise SessionError('Invalid Paperclip invocation')
+    account = invocation.get('account_sha256')
+    if invocation['mode'] == CODEX_SUBSCRIPTION:
+        if not isinstance(account, str) or not SCOPE.fullmatch(account):
+            raise SessionError('Invalid subscription account binding')
+    elif 'account_sha256' in invocation:
+        raise SessionError('Unexpected subscription account binding')
     uuid(invocation['run_id'])
     if 'cap_revision' in invocation:
         identifier(invocation['cap_revision'])
@@ -1067,7 +1073,7 @@ def read_paperclip_marker(record):
         binding = invocation['paperclip_binding']
         if 'cap_revision' not in invocation or not isinstance(binding, str) or not SCOPE.fullmatch(binding):
             raise SessionError('Invalid Paperclip invocation binding')
-    if invocation['mode'] in (*SERVICE_WORKLOADS, CODEX_MODE) and 'paperclip_binding' not in invocation:
+    if invocation['mode'] in (*SERVICE_WORKLOADS, *CODEX_MODES) and 'paperclip_binding' not in invocation:
         raise SessionError('Service workload requires a bound Paperclip revision')
     return invocation
 

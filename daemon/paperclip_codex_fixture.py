@@ -1,7 +1,8 @@
-"""One enrolled synthetic App Server task in the existing executor cgroup."""
+"""Enrolled stock App Server tasks in the existing PC-01 executor cgroup."""
 import base64
 from contextlib import nullcontext
 import hashlib
+import hmac
 import http.server
 import json
 import os
@@ -15,6 +16,7 @@ import socket
 import socketserver
 import ssl
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -28,6 +30,11 @@ CODEX_DIGEST = '880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971
 TLS_FIXTURE = CODEX.with_name('tls-fixture')
 TLS_RELAY = '/usr/lib/systemd/systemd-socket-proxyd'
 RELAY_ACCOUNT = 'nobody'
+SUBSCRIPTION_HOME = Path('/var/lib/devstack-pc01-codex/home')
+SUBSCRIPTION_PROXY = Path('/run/devstack-pc01-connect/forwarder.sock')
+SUBSCRIPTION_RELAY = 'devstack-pc01-codex-relay'
+SYSTEM_CA = Path('/etc/ssl/certs/ca-certificates.crt')
+SUBSCRIPTION_OUTPUT = b'before\n'
 TLS_PORT = 43143
 ROUTED_HELPER = CODEX.with_name('routed-fixture.py')
 ROUTED_ORIGIN = '198.18.10.2'
@@ -44,7 +51,6 @@ ENVIRONMENT = [{'environmentId': 'fixture', 'cwd': '/workspace'}]
 TASK_BYTES = 8192
 TASK_PREFIX = 'Assigned Paperclip task\n'
 APP_OUTPUT = b'pc01 application output row\n' * 4096 + b'pc01-codex-application-pass\n'
-APP_OUTPUT_DIGEST = hashlib.sha256(APP_OUTPUT).digest()
 # Codex 0.170.0's own serialized Exec Server stdio message ceiling.
 STOCK_STDIO_MESSAGE_BYTES = 64 * 1024 * 1024
 STEPS = (
@@ -107,7 +113,34 @@ def task_result(task):
     return 'PC-01 application test passed for task ' + hashlib.sha256(task).hexdigest()
 
 
-def prepare(resources, work, view_fd, mapping, deadline):
+def subscription_task():
+    return task_payload({'title': 'Read-only PC-01 subscription pilot',
+                         'description': 'Use /usr/bin/cat to read /workspace/pc01-codex.txt once. '
+                                        'Report only that text. Do not change files or read other data.'})
+
+
+def subscription_transport():
+    from project_isolation_preflight import protected_control, protected_parents
+
+    protected_parents(SUBSCRIPTION_PROXY)
+    info = SUBSCRIPTION_PROXY.lstat()
+    relay = pwd.getpwnam(SUBSCRIPTION_RELAY)
+    if (not relay.pw_uid or not relay.pw_gid
+            or not stat.S_ISSOCK(info.st_mode) or info.st_uid != 0
+            or info.st_gid != relay.pw_gid or stat.S_IMODE(info.st_mode) != 0o660):
+        raise ValueError('Subscription CONNECT endpoint is not approved')
+    protected_parents(SYSTEM_CA)
+    protected_control(SYSTEM_CA, directory=False)
+    with socket.socket(socket.AF_UNIX) as probe:
+        probe.settimeout(0.25)
+        probe.connect(str(SUBSCRIPTION_PROXY))
+        _, uid, _ = struct.unpack('3i', probe.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        if uid != 0:
+            raise ValueError('Subscription CONNECT endpoint identity differs')
+    return relay
+
+
+def prepare(resources, work, view_fd, mapping, deadline, *, subscription_account=None):
     from project_executor import sandbox_argv, socket_filter
     from project_isolation_preflight import protected_control, protected_parents
 
@@ -128,8 +161,12 @@ def prepare(resources, work, view_fd, mapping, deadline):
     seccomp = socket_filter()
     resources.callback(os.close, seccomp)
     command = sandbox_argv(checkout, None, None, seccomp, {
-        'profile': 'write-cli', 'argv': [EXEC_CODEX, 'exec-server', '--listen', 'stdio'],
+        'profile': 'read' if subscription_account is not None else 'write-cli',
+        'argv': [EXEC_CODEX, 'exec-server', '--listen', 'stdio'],
     }, extra_mounts=('--ro-bind', str(CODEX), EXEC_CODEX))
+    if subscription_account is not None:
+        return lambda: run_subscription(work, mapping, account, command, (checkout, seccomp),
+                                        deadline, subscription_account)
     return lambda: run(work, mapping, account, command, (checkout, seccomp), deadline)
 
 
@@ -150,8 +187,10 @@ def relay_bytes(source, destination, observe=None):
 class FixtureOutput:
     """Passive proof of the stock Exec Server stdout stream in the fixture relay."""
 
-    def __init__(self, proof):
+    def __init__(self, proof, expected=APP_OUTPUT):
         self.proof = proof
+        self.expected_size = len(expected)
+        self.expected_digest = hashlib.sha256(expected).digest()
         self.pending = bytearray()
         self.outputs = {}
         self.exits = {}
@@ -211,7 +250,7 @@ class FixtureOutput:
                 self.exits.pop(process, None)
                 return
             digest, size, last = output
-            if sequence <= last or size != len(APP_OUTPUT) or digest.digest() != APP_OUTPUT_DIGEST:
+            if sequence <= last or size != self.expected_size or digest.digest() != self.expected_digest:
                 self.exits.pop(process, None)
                 return
             self.matching_closes[process] = sequence
@@ -232,13 +271,14 @@ class FixtureOutput:
 def relay():
     # App Server invokes the fixed, unprivileged stdio helper with precisely
     # the anonymous pipes allocated by the session owner. No reconnect path.
-    if len(sys.argv) != 4:
+    mode = sys.argv[4:]
+    if len(sys.argv) < 4 or mode not in ([], ['--subscription']):
         raise ValueError('Unexpected Codex stdio relay caller')
-    reader, writer, proof = map(int, sys.argv[1:])
+    reader, writer, proof = map(int, sys.argv[1:4])
     if min(reader, writer, proof) < 3 or len({reader, writer, proof}) != 3:
         raise ValueError('Unexpected Codex stdio descriptors')
     threading.Thread(target=relay_bytes, args=(0, writer), daemon=True).start()
-    relay_bytes(reader, 1, FixtureOutput(proof))
+    relay_bytes(reader, 1, FixtureOutput(proof, SUBSCRIPTION_OUTPUT if mode else APP_OUTPUT))
 
 
 class FixtureModel(http.server.BaseHTTPRequestHandler):
@@ -396,14 +436,22 @@ class AppWire:
                     raise ValueError('App Server rejected ' + method)
                 return message['result']
 
-    def task(self, task, *, private_state=False):
+    def task(self, task, *, private_state=False, subscription_account=None):
         self.request(1, 'initialize', {'clientInfo': {'name': 'devstack-pc01-fixture', 'version': '1'},
                                       'capabilities': {'experimentalApi': True}})
         self.send({'method': 'initialized'})
-        if private_state:
+        if private_state or subscription_account is not None:
             self.stage = 'account-read'
             account = self.request(4, 'account/read', {'refreshToken': False})
-            if 'account' not in account or account['account'] is not None:
+            if subscription_account is not None:
+                require_subscription_account(account, subscription_account)
+                subscription_transport()
+                require_live_lease(self.deadline)
+                if select.select([0], [], [], 0)[0]:
+                    raise ValueError('Subscription lease ended before dispatch')
+                self.stage = 'included-usage'
+                require_included_usage(self.request(5, 'account/rateLimits/read', {}))
+            elif 'account' not in account or account['account'] is not None:
                 raise ValueError('The private state fixture must remain signed out')
         self.stage = 'thread-start'
         thread = self.request(2, 'thread/start', {
@@ -411,6 +459,10 @@ class AppWire:
             'environments': ENVIRONMENT, 'ephemeral': True,
         })['thread']['id']
         self.stage = 'turn-start'
+        if subscription_account is not None:
+            require_live_lease(self.deadline)
+            if select.select([0], [], [], 0)[0]:
+                raise ValueError('Subscription lease ended before turn/start')
         turn = self.request(3, 'turn/start', {
             'threadId': thread, 'environments': ENVIRONMENT, 'approvalPolicy': 'never',
             # Stock 0.170.0 delegates containment to the already active
@@ -426,7 +478,7 @@ class AppWire:
                 result = message['params']
                 item = result['item']
                 if (result['threadId'], result['turnId'], item['type']) == (thread, turn, 'agentMessage'):
-                    if result_seen or item.get('text') != task_result(task):
+                    if result_seen or (subscription_account is None and item.get('text') != task_result(task)):
                         raise ValueError('Unexpected Codex fixture task result')
                     result_seen = True
             if message.get('method') == 'turn/completed':
@@ -438,12 +490,45 @@ class AppWire:
                 return
 
 
-def app_config(home, executor, port, proof, *, tls=False, private_state=False, routed=False):
+def require_subscription_account(response, expected):
+    account = response.get('account') if isinstance(response, dict) else None
+    email = account.get('email') if isinstance(account, dict) else None
+    if (not isinstance(email, str) or not email.strip() or account.get('type') != 'chatgpt'
+            or account.get('planType') not in ('plus', 'pro', 'prolite', 'promax')
+            or account.get('workspaceName') is not None or response.get('workspaceRouting') is not None
+            or response.get('requiresOpenaiAuth') is not True
+            or not hmac.compare_digest(hashlib.sha256(email.strip().lower().encode()).hexdigest(), expected)):
+        raise ValueError('Expected the enrolled personal ChatGPT subscription')
+
+
+def require_included_usage(response):
+    if not isinstance(response, dict) or response.get('ordinaryUsageAllowed') is not True:
+        raise ValueError('Included subscription usage is unconfirmed')
+    buckets = response.get('rateLimitsByLimitId')
+    if buckets is not None and not isinstance(buckets, dict):
+        raise ValueError('Unexpected subscription usage response')
+    for snapshot in (response.get('rateLimits'), *(buckets or {}).values()):
+        credits = snapshot.get('credits') if isinstance(snapshot, dict) else None
+        if not isinstance(credits, dict) or credits.get('hasCredits') is not False or credits.get('unlimited') is not False:
+            raise ValueError('Paid credit fallback is not explicitly unavailable')
+
+
+def app_config(home, executor, port, proof, *, tls=False, private_state=False, routed=False, subscription=False):
     descriptors = (executor.stdout.fileno(), executor.stdin.fileno(), proof)
     arguments = ['-I', '-S', APP_RELAY, *map(str, descriptors)]
+    if subscription:
+        arguments.append('--subscription')
     (home / 'environments.toml').write_text(
         'default = "fixture"\ninclude_local = false\n[[environments]]\nid = "fixture"\n'
         f'program = "/usr/bin/python3"\nargs = {json.dumps(arguments)}\n', encoding='utf-8')
+    if subscription:
+        (home / 'config.toml').write_text(
+            'model_provider = "openai"\nforced_login_method = "chatgpt"\n'
+            'cli_auth_credentials_store = "file"\nsqlite_home = "/state/tmp"\nlog_dir = "/state/tmp"\n'
+            'web_search = "disabled"\n[history]\npersistence = "none"\n[analytics]\nenabled = false\n'
+            '[features]\nhooks = false\napps = false\nplugins = false\nshell_snapshot = false\n'
+            '[shell_environment_policy]\ninherit = "none"\n', encoding='utf-8')
+        return descriptors
     scheme = 'https' if tls else 'http'
     host = ROUTED_ORIGIN if routed else '127.0.0.1'
     storage_config = (
@@ -519,7 +604,7 @@ def advance_private_canary(home):
             raise ValueError('Private state replacement was incomplete')
 
 
-def app_sandbox(config, *, tls=False, private_home=None):
+def app_sandbox(config, *, tls=False, private_home=None, subscription=False):
     # No checkout, host home, /run or system bus. Only the disposable storage
     # fixture can add its pre-validated mount; scratch remains a per-run tmpfs.
     argv = ['/usr/bin/bwrap', '--unshare-user', '--disable-userns', '--unshare-pid',
@@ -543,11 +628,15 @@ def app_sandbox(config, *, tls=False, private_home=None):
     if tls:
         argv.extend(('--ro-bind', str(TLS_FIXTURE / 'ca.pem'), '/opt/pc01-fixture-ca.pem',
                      '--setenv', 'CODEX_CA_CERTIFICATE', '/opt/pc01-fixture-ca.pem'))
+    if subscription:
+        argv.extend(('--ro-bind', str(SYSTEM_CA), str(SYSTEM_CA),
+                     '--setenv', 'CODEX_CA_CERTIFICATE', str(SYSTEM_CA),
+                     '--setenv', 'HTTPS_PROXY', f'http://127.0.0.1:{TLS_PORT}'))
     argv.extend(('--remount-ro', '/', '--chdir', APP_HOME,
                  '--setenv', 'PATH', '/usr/bin:/bin', '--setenv', 'LANG', 'C.UTF-8',
                  '--setenv', 'HOME', APP_HOME, '--setenv', 'CODEX_HOME', APP_HOME,
                  '--setenv', 'TMPDIR', '/state/tmp', '--'))
-    if private_home is None:
+    if private_home is None or subscription:
         argv.extend((EXEC_CODEX, 'app-server', '--listen', 'stdio://'))
     else:
         argv.extend(('/usr/bin/python3', '-I', '-S', APP_RELAY, '--fixture-private-state'))
@@ -572,7 +661,21 @@ def tls_controls(account, mapping):
     return relay
 
 
-def exec_tls_relay(listener):
+def exec_tls_relay(listener, *, subscription=False):
+    if subscription:
+        if os.getuid() != pwd.getpwnam(SUBSCRIPTION_RELAY).pw_uid or os.getuid() == 0:
+            raise ValueError('Unexpected subscription relay identity')
+        origin = SUBSCRIPTION_PROXY
+    else:
+        origin = fixture_relay_origin()
+    os.dup2(listener, 3, inheritable=True)
+    if listener != 3:
+        os.close(listener)
+    os.execve(TLS_RELAY, [TLS_RELAY, '--connections-max=4', str(origin)],
+              {'LISTEN_PID': str(os.getpid()), 'LISTEN_FDS': '1'})
+
+
+def fixture_relay_origin():
     account = pwd.getpwnam(RELAY_ACCOUNT)
     directory = Path.cwd()
     if (directory.name != 'tls' or directory.parent.parent != Path('/run')
@@ -583,11 +686,7 @@ def exec_tls_relay(listener):
     if (not account.pw_uid or os.getuid() != account.pw_uid or not stat.S_ISSOCK(info.st_mode)
             or info.st_uid or info.st_gid != account.pw_gid or stat.S_IMODE(info.st_mode) != 0o660):
         raise ValueError('Unexpected synthetic TLS relay target')
-    os.dup2(listener, 3, inheritable=True)
-    if listener != 3:
-        os.close(listener)
-    os.execve(TLS_RELAY, [TLS_RELAY, '--connections-max=4', str(origin)],
-              {'LISTEN_PID': str(os.getpid()), 'LISTEN_FDS': '1'})
+    return origin
 
 
 def stop_children(*children):
@@ -601,6 +700,76 @@ def stop_children(*children):
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait(timeout=1)
+
+
+def run_subscription(work, mapping, account, command, checkout_fds, deadline, expected_account):
+    from project_isolation_preflight import protected_parents
+
+    task = read_released_task(deadline)
+    if (task != subscription_task()
+            or os.path.samestat(os.stat('/proc/self/ns/net'), os.stat('/proc/1/ns/net'))
+            or {line.split(':', 1)[0].strip() for line in Path('/proc/net/dev').read_text().splitlines()[2:]} != {'lo'}):
+        raise ValueError('Subscription pilot requires the fixed task and private loopback')
+    protected_parents(SUBSCRIPTION_HOME)
+    info = SUBSCRIPTION_HOME.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700
+            or (info.st_uid, info.st_gid) != (account.pw_uid, account.pw_gid)
+            or os.getgrouplist(APP_ACCOUNT, account.pw_gid) != [account.pw_gid]):
+        raise ValueError('Unexpected subscription CODEX_HOME')
+    relay_account = subscription_transport()
+    if (relay_account.pw_uid in (account.pw_uid, mapping.runtime_uid, mapping.developer[0])
+            or relay_account.pw_gid in (account.pw_gid, mapping.runtime_gid, mapping.developer[1])
+            or os.getgrouplist(SUBSCRIPTION_RELAY, relay_account.pw_gid) != [relay_account.pw_gid]):
+        raise ValueError('Expected a separate subscription relay identity')
+    config = work / 'codex-config'
+    config.mkdir(mode=0o700)
+    env = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
+    app = worker = forwarder = None
+    proof_reader, proof_writer = os.pipe()
+    try:
+        require_live_lease(deadline)
+        with socket.socket(socket.AF_INET) as listener:
+            listener.bind(('127.0.0.1', TLS_PORT))
+            listener.listen(4)
+            descriptor = listener.fileno()
+            forwarder = subprocess.Popen(
+                ['/usr/bin/python3', '-I', '-S', __file__, '--subscription-relay', str(descriptor)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                pass_fds=(descriptor,), cwd='/', env=env, **identity(relay_account.pw_uid, relay_account.pw_gid))
+        require_live_lease(deadline)
+        worker = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, pass_fds=checkout_fds, cwd='/', env=env,
+                                  **identity(mapping.runtime_uid, mapping.runtime_gid))
+        descriptors = app_config(config, worker, TLS_PORT, proof_writer, subscription=True)
+        for entry in config.iterdir():
+            entry.chmod(0o444)
+        config.chmod(0o755)
+        require_live_lease(deadline)
+        app = subprocess.Popen(app_sandbox(config, private_home=SUBSCRIPTION_HOME, subscription=True),
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                               pass_fds=descriptors, cwd='/', env=env, **identity(account.pw_uid, account.pw_gid))
+        worker.stdin.close()
+        worker.stdout.close()
+        os.close(proof_writer)
+        proof_writer = None
+        AppWire(app, deadline).task(task, subscription_account=expected_account)
+        proofs, _, _ = select.select([proof_reader, 0], [], [], remaining(deadline))
+        if proof_reader not in proofs or 0 in proofs or os.read(proof_reader, 1) != b'+':
+            raise ValueError('Stock executor did not produce the expected synthetic stdout')
+        app.stdin.close()
+        if any(child.wait(timeout=min(5, remaining(deadline))) for child in (app, worker)) or forwarder.poll() is not None:
+            raise ValueError('Subscription pilot process did not complete as expected')
+    finally:
+        try:
+            stop_children(app, worker, forwarder)
+        finally:
+            os.close(proof_reader)
+            if proof_writer is not None:
+                os.close(proof_writer)
+    require_live_lease(deadline)
+    print(f'ready {mapping.runtime_uid} {mapping.runtime_gid}', flush=True)
+    print('{"schema":"devstack-paperclip-codex-subscription-v1","task":"completed"}', flush=True)
+    print(f'complete {time.clock_gettime_ns(time.CLOCK_BOOTTIME)}', flush=True)
 
 
 def run(work, mapping, account, command, checkout_fds, deadline):
@@ -785,6 +954,8 @@ if __name__ == '__main__':
             model_main(FixtureTlsModel(int(sys.argv[2])), 'ready')
         else:
             raise ValueError('Unexpected TLS origin descriptors')
+    elif len(sys.argv) == 3 and sys.argv[1] == '--subscription-relay':
+        exec_tls_relay(int(sys.argv[2]), subscription=True)
     elif len(sys.argv) == 3 and sys.argv[1] == '--fixture-tls-relay':
         exec_tls_relay(int(sys.argv[2]))
     elif len(sys.argv) == 3 and sys.argv[1] == '--fixture-routed-model':

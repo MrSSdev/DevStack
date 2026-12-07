@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local, model-free Paperclip Process integration for the disposable PC-01 pilot."""
+"""Local Paperclip Process integration for the disposable PC-01 pilot."""
 import base64
 from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime
@@ -45,9 +45,12 @@ MAIL_MODE = 'private-mail'
 MAIL_PROOF = 'private test message verified'
 SERVICE_WORKLOADS = {BROWSER_MODE: 'browser', MAIL_MODE: 'private_mail'}
 CODEX_MODE = 'codex-fixture'
+CODEX_SUBSCRIPTION = 'codex-subscription'
+CODEX_MODES = {CODEX_MODE, CODEX_SUBSCRIPTION}
+SUBSCRIPTION_PROOF = 'Stock ChatGPT subscription turn and executor stdout verified'
 CODEX_PROOF = 'Codex read, edit, application test and stock output stream verified'
 OPERATIONS = {'late write verified', 'write denied (EROFS)', 'create, edit and delete verified',
-              BROWSER_PROOF, MAIL_PROOF, CODEX_PROOF}
+              BROWSER_PROOF, MAIL_PROOF, CODEX_PROOF, SUBSCRIPTION_PROOF}
 
 
 class Refused(ValueError):
@@ -111,7 +114,7 @@ def load_policy():
         if source != stamp(os.fstat(stream.fileno())):
             raise Refused('Paperclip policy changed while being read')
     if (set(policy) - {'browser_issue_ids', 'mail_issue_ids', 'codex_issue_id',
-                       'complete_read_only_issue_id'} != {
+                       'complete_read_only_issue_id', 'codex_subscription'} != {
             'api_port', 'api_cert_sha256', 'company_id', 'agent_id', 'projects', 'late_write_issue_ids'}
             or type(policy['api_port']) is not int or not 1024 <= policy['api_port'] <= 65535
             or not isinstance(policy['api_cert_sha256'], str)
@@ -138,6 +141,17 @@ def load_policy():
         completion = uuid(policy['complete_read_only_issue_id'])
         if completion in [*late, *browser, *mail, policy.get('codex_issue_id')]:
             raise Refused('Ambiguous read-only completion assignment')
+    if 'codex_subscription' in policy:
+        subscription = policy['codex_subscription']
+        if (not isinstance(subscription, dict)
+                or set(subscription) != {'issue_id', 'account_sha256', 'egress'}
+                or uuid(subscription['issue_id']) in [*late, *browser, *mail, policy.get('codex_issue_id'),
+                                                        policy.get('complete_read_only_issue_id')]
+                or not isinstance(subscription['account_sha256'], str)
+                or not SCOPE.fullmatch(subscription['account_sha256'])
+                or subscription['egress'] != 'owner-verified-private-connect'
+                or len(policy['projects']) != 1):
+            raise Refused('Invalid subscription pilot enrollment')
     policy['config_stamp'] = source
     return policy
 
@@ -251,31 +265,36 @@ class PaperclipAPI:
         if (issue['id'], issue['projectId']) != binding:
             raise Refused('Paperclip task changed before reporting')
         issue_id, project_id = binding
-        text = f"DevStack synthetic PC-01 | {receipt['outcome']} | run {self.run}"
+        kind = 'DevStack PC-01 subscription' if receipt.get('mode') == CODEX_SUBSCRIPTION else 'DevStack synthetic PC-01'
+        text = f"{kind} | {receipt['outcome']} | run {self.run}"
         if 'session_id' in receipt:
             text += (f" | session {receipt['session_id']} | generation {receipt['generation']}"
                      f" | {receipt['profile']} | {receipt['mode']}")
         if receipt['outcome'] == 'passed':
-            if receipt['mode'] not in (*SERVICE_WORKLOADS, CODEX_MODE):
+            if receipt['mode'] not in (*SERVICE_WORKLOADS, *CODEX_MODES):
                 text += ' | A marker verified'
             text += ' | ' + receipt['operation']
-            if receipt['mode'] == CODEX_MODE:
+            if receipt['mode'] in CODEX_MODES:
                 task_sha256 = receipt.get('task_sha256')
                 if not isinstance(task_sha256, str) or not re.fullmatch(r'[a-f0-9]{64}', task_sha256):
                     raise Refused('Assigned Codex task result is unconfirmed')
                 text += ' | task sha256 ' + task_sha256
         complete = receipt.pop('_complete_read_only', False) and receipt['outcome'] == 'passed'
-        if complete and (issue_id != self.policy.get('complete_read_only_issue_id')
-                         or issue.get('status') not in ('todo', 'in_progress')
-                         or issue.get('assigneeUserId') is not None or load_policy() != self.policy
-                         or (receipt['profile'], receipt['mode'], receipt['operation'])
-                         != ('read-only', 'probe', 'write denied (EROFS)')):
-            raise Refused('Paperclip read-only completion is no longer authorized')
+        subscription = receipt.get('mode') == CODEX_SUBSCRIPTION and receipt['outcome'] == 'passed'
+        if complete or subscription:
+            expected = (('read-only', CODEX_SUBSCRIPTION, SUBSCRIPTION_PROOF) if subscription
+                        else ('read-only', 'probe', 'write denied (EROFS)'))
+            enrolled_issue = (self.policy.get('codex_subscription', {}).get('issue_id') if subscription
+                              else self.policy.get('complete_read_only_issue_id'))
+            if (issue_id != enrolled_issue or issue.get('status') not in ('todo', 'in_progress')
+                    or issue.get('assigneeUserId') is not None or load_policy() != self.policy
+                    or (receipt['profile'], receipt['mode'], receipt['operation']) != expected):
+                raise Refused('Paperclip read-only completion is no longer authorized')
         if disconnected():
             raise Refused('Paperclip wrapper disconnected')
         # The protected claim gates a single write. Never retry or fall back
         # to a comment after an ambiguous response.
-        if complete:
+        if complete or subscription:
             updated = self.call('issues/' + issue_id, {'status': 'done', 'comment': text}, method='PATCH')
             if ((updated.get('id'), updated.get('companyId'), updated.get('projectId'),
                  updated.get('assigneeAgentId'), updated.get('status'))
@@ -482,6 +501,9 @@ def operation(output_fd, identity, profile, mode, deadline):
     if mode == MAIL_MODE:
         return MAIL_PROOF if profile == 'developer' and result.get('message') is True and result == {
             'schema': 'devstack-paperclip-mail-v1', 'message': True} else None
+    if mode == CODEX_SUBSCRIPTION:
+        return SUBSCRIPTION_PROOF if profile == 'read-only' and result == {
+            'schema': 'devstack-paperclip-codex-subscription-v1', 'task': 'completed'} else None
     if mode == CODEX_MODE:
         return CODEX_PROOF if profile == 'developer' and result == {
             'schema': 'devstack-paperclip-codex-fixture-v1', 'task': 'completed'} else None
@@ -519,10 +541,12 @@ def ledger_path(run_id):
     return SESSION_STATE.with_name('paperclip-pc01-runs') / uuid(run_id)
 
 
-def claim_run(run_id, *, deadline=None):
+def claim_run(run_id, *, deadline=None, subscription=False):
     from project_executor_sessions import private_directory, sync_directory
 
     path = ledger_path(run_id)
+    if subscription:
+        path = path.with_name('subscription-' + path.name)
     path.parent.mkdir(mode=0o700, exist_ok=True)
     private_directory(path.parent)
     if sum(1 for entry in path.parent.iterdir() if entry.name != LEDGER_SCRATCH) >= MAX_RUNS:
@@ -532,7 +556,8 @@ def claim_run(run_id, *, deadline=None):
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     except FileExistsError:
-        raise Refused('Paperclip run was already claimed') from None
+        raise Refused('Paperclip assignment was already claimed' if subscription
+                      else 'Paperclip run was already claimed') from None
     os.close(fd)
     sync_directory(path.parent)
     sync_directory(path.parent.parent)
@@ -725,7 +750,10 @@ def reserve_probe(conn, api, binding, listener, admission_revision):
             return {'outcome': 'denied'}, None
         grant = permit['request']
         session = sessions.lookup(journal, grant['session_id'])
-        if issue_id == api.policy.get('codex_issue_id'):
+        subscription = api.policy.get('codex_subscription', {})
+        if issue_id == subscription.get('issue_id'):
+            mode = CODEX_SUBSCRIPTION
+        elif issue_id == api.policy.get('codex_issue_id'):
             mode = CODEX_MODE
         elif issue_id in api.policy.get('mail_issue_ids', []):
             mode = MAIL_MODE
@@ -742,11 +770,19 @@ def reserve_probe(conn, api, binding, listener, admission_revision):
                 and permit['binding'].get('services') != ([service] if service is not None else [])
                 or mode == CODEX_MODE and (grant['profile'] != 'developer'
                                            or Path(permit['binding']['path']).name != 'executor-accept-paperclip-a')
+                or mode == CODEX_SUBSCRIPTION and (grant['profile'] != 'read-only' or cap['profile'] != 'read-only'
+                                                   or Path(permit['binding']['path']).name != 'executor-accept-paperclip-a')
                 or service == 'private_mail' and permit['binding']['routing'][1] is not True
                 or mode == 'late-write' and grant['profile'] != 'developer'):
             return {'outcome': 'denied'}, None
         marker = {'run_id': api.run, 'mode': mode, 'cap_revision': cap['revision'], 'paperclip_binding': approval,
                   'deadline': time.clock_gettime_ns(time.CLOCK_BOOTTIME) + WORKER_SECONDS * 1_000_000_000}
+        if mode == CODEX_SUBSCRIPTION:
+            from paperclip_codex_fixture import subscription_transport
+
+            subscription_transport()
+            claim_run(issue_id, deadline=deadline, subscription=True)
+            marker['account_sha256'] = subscription['account_sha256']
         sid, profile = grant['session_id'], grant['profile']
         started = sessions.dispatch(journal, sid, project, grant['generation'], AGENT, profile,
                                     listener=listener, paperclip=marker)
@@ -805,7 +841,7 @@ def release_probe(conn, api, binding, worker, result, marker, admission_revision
             print(f'DevStack PC-01 release refused: cap-revision-changed run {uuid(api.run)} session {sid}',
                   file=sys.stderr, flush=True)
             raise Refused('Paperclip project cap revision changed before release')
-        if (marker['mode'] == CODEX_MODE) != (task is not None):
+        if (marker['mode'] in CODEX_MODES) != (task is not None):
             raise Refused('Missing or unexpected assigned Codex task')
         worker.settimeout(min(remaining, 1))
         worker.sendall(b'+' if task is None else b'+' + task + b'\n')
@@ -847,7 +883,7 @@ def run_probe(conn, api, binding, admission_revision=None):
             return result
         marker, output_fd = reserved
         sid = result['session_id']
-        codex = marker.get('mode') == CODEX_MODE
+        codex = marker.get('mode') in CODEX_MODES
         attached = False
         task = None
         try:
@@ -870,9 +906,14 @@ def run_probe(conn, api, binding, admission_revision=None):
                     if current != binding:
                         raise Refused('Paperclip task changed before worker release')
                     if codex:
-                        from paperclip_codex_fixture import task_payload
+                        from paperclip_codex_fixture import subscription_task, task_payload
 
-                        task = task_payload(assigned)
+                        if marker['mode'] == CODEX_SUBSCRIPTION:
+                            if assigned.get('status') not in ('todo', 'in_progress') or assigned.get('assigneeUserId') is not None:
+                                raise Refused('Subscription pilot requires an agent-only active assignment')
+                            task = subscription_task()
+                        else:
+                            task = task_payload(assigned)
                     if lease.reason is None and not peer_gone(conn) and seconds_left(marker['deadline']) > 0:
                         release_probe(conn, api, binding, worker, result, marker, admission_revision, task=task)
                         watch_worker(lease, result, marker, output_fd)
