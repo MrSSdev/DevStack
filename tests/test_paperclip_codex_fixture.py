@@ -392,7 +392,8 @@ class SubscriptionAccount(unittest.TestCase):
                     patch.object(fixture, 'run_subscription') as launch:
                 start = fixture.prepare(resources, checkout, 5, mapping, 100, subscription_account=self.digest)
                 self.assertEqual(args.call_args.args[4], {
-                    'profile': 'read', 'argv': [fixture.EXEC_CODEX, 'exec-server', '--listen', 'stdio']})
+                    'profile': 'read', 'argv': ['/usr/bin/env', 'TOKIO_WORKER_THREADS=2',
+                                               fixture.EXEC_CODEX, 'exec-server', '--listen', 'stdio']})
                 self.assertNotIn(str(fixture.SUBSCRIPTION_HOME), args.call_args.kwargs['extra_mounts'])
                 launch.assert_not_called()
                 start()
@@ -402,12 +403,16 @@ class SubscriptionAccount(unittest.TestCase):
                 self.assertIn('--clearenv', cmd)
                 self.assertEqual(cmd[cmd.index('--seccomp') + 1], '81')
                 self.assertEqual(cmd[cmd.index('--ro-bind-fd') + 1:cmd.index('--ro-bind-fd') + 3], ['80', '/workspace'])
-                self.assertEqual(cmd[-4:], [fixture.EXEC_CODEX, 'exec-server', '--listen', 'stdio'])
+                self.assertEqual(cmd[-6:], ['/usr/bin/env', 'TOKIO_WORKER_THREADS=2',
+                                            fixture.EXEC_CODEX, 'exec-server', '--listen', 'stdio'])
                 self.assertNotIn(str(fixture.SUBSCRIPTION_HOME), cmd)
                 self.assertNotIn(fixture.APP_HOME, cmd)
                 self.assertNotIn('CODEX_HOME', cmd)
                 launch.assert_called_once_with(checkout, mapping, account, cmd, (80, 81), 100, self.digest,
                                                business_workspace=None)
+                fixture.prepare(resources, checkout, 5, mapping, 100)
+                self.assertEqual(args.call_args.args[4], {
+                    'profile': 'write-cli', 'argv': [fixture.EXEC_CODEX, 'exec-server', '--listen', 'stdio']})
 
     def test_subscription_app_uses_normal_network_without_ambient_proxy_or_executor(self):
         with TemporaryDirectory() as work:
@@ -433,10 +438,12 @@ class SubscriptionAccount(unittest.TestCase):
                 {'id': 'fixture', 'program': '/usr/bin/python3',
                  'args': ['-I', '-S', fixture.APP_RELAY, '10', '11', '12', '--subscription']}]})
             with patch.dict(os.environ, {'HTTPS_PROXY': 'http://example.test:3128', 'ALL_PROXY': 'http://example.test:80',
-                                         'CODEX_EXEC_SERVER_URL': 'wss://example.test/exec', 'OPENAI_API_KEY': 'fixture'}), \
+                                         'CODEX_EXEC_SERVER_URL': 'wss://example.test/exec', 'OPENAI_API_KEY': 'fixture',
+                                         'TOKIO_WORKER_THREADS': '999'}), \
                     patch('project_isolation_preflight.protected_parents'), patch('project_isolation_preflight.protected_control'):
                 cmd = fixture.app_sandbox(config, private_home=fixture.SUBSCRIPTION_HOME, subscription=True,
                                           resolver_mount=('--ro-bind', '/fixture-resolver', '/etc/resolv.conf'))
+                fixture_cmd = fixture.app_sandbox(config)
             self.assertNotIn('--unshare-net', cmd)
             self.assertIn('--clearenv', cmd)
             self.assertTrue(all(variable not in cmd for variable in
@@ -444,6 +451,8 @@ class SubscriptionAccount(unittest.TestCase):
             self.assertFalse(any('example.test' in arg for arg in cmd))
             self.assertEqual(cmd[cmd.index('CODEX_EXEC_SERVER_URL') + 1], 'none')
             env = {cmd[i + 1]: cmd[i + 2] for i, flag in enumerate(cmd) if flag == '--setenv'}
+            self.assertEqual(env['TOKIO_WORKER_THREADS'], '2')
+            self.assertNotIn('TOKIO_WORKER_THREADS', fixture_cmd)
             self.assertEqual((env['HOME'], env['CODEX_HOME'], env['TMPDIR']),
                              ('/state/tmp', fixture.APP_HOME, '/state'))
             state = cmd.index('/state')
