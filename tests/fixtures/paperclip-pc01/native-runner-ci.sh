@@ -18,7 +18,7 @@ fixture_root=/run/devstack-native-runner-ci
   cd "$fixtures"
   sha256sum --strict -c <<'HASHES'
 c596c92c2d64eb19d06e5db603fa38f167f3d409077b3aed5245d4a47efc340b  native-runner-paperclip.patch
-efa98f73febd67e5ebdd25e5572f166f9d6ba4defeea28a09c33005bc456533f  native-runner-systemd.patch
+bacd6fc0a08bdcc2f27f2094d9f521f052c4280768dc76d057166c43d4a4ef0f  native-runner-systemd.patch
 HASHES
 )
 git init -q "$upstream"

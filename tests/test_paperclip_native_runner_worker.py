@@ -1,9 +1,11 @@
 import os
 from contextlib import contextmanager
 from pathlib import Path
+from queue import Queue
 import runpy
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import ANY, Mock, call, patch
@@ -11,11 +13,31 @@ from unittest.mock import ANY, Mock, call, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'daemon'))
+import paperclip_pc01 as pilot
 import paperclip_project_cap as caps
 import project_executor_sessions as sessions
 
 
-prepare_grant = runpy.run_path(str(ROOT / 'tests/fixtures/paperclip-pc01/native-runner-worker.py'))['prepare_grant']
+worker = runpy.run_path(str(ROOT / 'tests/fixtures/paperclip-pc01/native-runner-worker.py'))
+prepare_grant = worker['prepare_grant']
+
+
+class NativeRunnerAuthorityReply(unittest.TestCase):
+    def test_only_explicit_current_core_reply_is_a_lease_denial(self):
+        replies = Queue()
+        replies.put({'authority': None})
+        with self.assertRaises(worker['CoreLeaseDenied']):
+            worker['read_authority_reply'](pilot, replies, time.monotonic() + 1)
+
+        for reply, remaining in ((None, 1), ({'authority': None}, 0)):
+            with self.subTest(reply=reply, remaining=remaining):
+                replies.put(reply)
+                with self.assertRaises(pilot.Refused):
+                    worker['read_authority_reply'](pilot, replies, time.monotonic() + remaining)
+
+    def test_core_authority_timeout_is_not_a_lease_denial(self):
+        with self.assertRaisesRegex(pilot.Refused, 'authority deadline elapsed'):
+            worker['read_authority_reply'](pilot, Queue(), time.monotonic())
 
 
 class NativeRunnerGrantSetup(unittest.TestCase):

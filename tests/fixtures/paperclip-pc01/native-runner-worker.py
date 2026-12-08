@@ -17,6 +17,10 @@ INSTALLED = Path('/opt/devstack')
 PROOF = 'Codex read, edit, application test and stock output stream verified'
 
 
+class CoreLeaseDenied(ValueError):
+    pass
+
+
 def send(kind, **fields):
     print(json.dumps({'kind': kind, **fields}), flush=True)
 
@@ -24,6 +28,19 @@ def send(kind, **fields):
 def assignment(pilot, row):
     return pilot.NativeTaskAssignment(*(row[key] for key in (
         'companyId', 'environmentId', 'leaseId', 'taskId', 'runId', 'issueId', 'agentId', 'projectId')))
+
+
+def read_authority_reply(pilot, replies, deadline):
+    try:
+        reply = replies.get(timeout=max(0, deadline - time.monotonic()))
+    except Empty:
+        raise pilot.Refused('Core authority deadline elapsed') from None
+    if not isinstance(reply, dict) or set(reply) != {'authority'} or time.monotonic() >= deadline:
+        raise pilot.Refused('Current Core authority unavailable')
+    authority = reply['authority']
+    if authority is None:
+        raise CoreLeaseDenied('Core denied the exact fixture lease')
+    return assignment(pilot, authority['assignment']), authority['issue']
 
 
 def prepare_grant(pilot, sessions, controller, task, project):
@@ -81,7 +98,7 @@ def run(root):
         assert Path(session.entry['binding']['path']) == checkout
 
     ledger = pilot.ledger_path(task.run_id)
-    prior_claim = ledger.read_bytes() if ledger.exists() else None
+    assert not ledger.exists(), 'Expected an unclaimed fixture run before admission'
     permit_before = permit_path.read_bytes()
     cursor = support['worker_journal_cursor']()
     replies = Queue()
@@ -104,13 +121,7 @@ def run(root):
 
     def read_current(*, deadline):
         send('read-current', remainingMs=max(1, int((deadline - time.monotonic()) * 1000)))
-        try:
-            reply = replies.get(timeout=max(0, deadline - time.monotonic()))
-        except Empty:
-            raise pilot.Refused('Core authority deadline elapsed') from None
-        if reply is None or time.monotonic() >= deadline:
-            raise pilot.Refused('Current Core authority unavailable')
-        return assignment(pilot, reply['assignment']), reply['issue']
+        return read_authority_reply(pilot, replies, deadline)
 
     def observe_worker():
         while not finished.is_set():
@@ -135,13 +146,13 @@ def run(root):
         observation = observers.submit(observe_worker)
         try:
             result = pilot.run_native_task_fixture(server, task, read_current)
-        except pilot.Refused:
+        except CoreLeaseDenied:
             finished.set()
             assert not observation.result()
             assert not support['worker_starts_since'](cursor)
-            assert (ledger.read_bytes() if ledger.exists() else None) == prior_claim
+            assert not ledger.exists()
             assert not session.output.exists() and permit_path.read_bytes() == permit_before
-            send('denied', enqueues=0, claimed=False, permitPreserved=True)
+            send('denied', reason='core-lease-denied', enqueues=0, claimed=False, permitPreserved=True)
             return
         finally:
             finished.set()
