@@ -900,6 +900,52 @@ class NativeTaskHandoff(unittest.TestCase):
         self.assertFalse(pilot.ledger_path(RUN).exists())
         self.enqueue.assert_not_called()
 
+    def test_disconnect_during_locked_snapshot_does_not_claim_or_enqueue(self):
+        conn, provider = socket.socketpair()
+
+        def current(**_):
+            if self.read_current.call_count == 2:
+                provider.close()
+            return self.task, self.issue
+
+        self.read_current.side_effect = current
+        with conn, provider, patch.object(pilot, 'claim_run', wraps=pilot.claim_run) as claim:
+            with self.assertRaisesRegex(pilot.Refused, 'provider disconnected'):
+                pilot.run_native_task_fixture(conn, self.task, self.read_current)
+        claim.assert_not_called()
+        self.assertFalse(pilot.ledger_path(RUN).exists())
+        session = sessions.lookup(sessions.Journal(), SID)
+        self.assertEqual(session.entry['state'], 'authorized')
+        self.assertIsNone(sessions.paperclip_run(session))
+        self.enqueue.assert_not_called()
+
+    def test_disconnect_during_grant_lookup_does_not_enqueue(self):
+        conn, provider = socket.socketpair()
+
+        def read_cap(_):
+            provider.close()
+            return self.cap
+
+        with conn, provider, patch.object(caps, 'read', side_effect=read_cap):
+            with self.assertRaisesRegex(pilot.Refused, 'provider disconnected'):
+                pilot.run_native_task_fixture(conn, self.task, self.read_current)
+        self.enqueue.assert_not_called()
+
+    def test_disconnect_during_release_snapshot_does_not_deliver_task(self):
+        conn, provider = socket.socketpair()
+
+        def current(**_):
+            if self.read_current.call_count == 4:
+                provider.close()
+            return self.task, self.issue
+
+        self.read_current.side_effect = current
+        with conn, provider, self.assertRaisesRegex(pilot.Refused, 'ended before release'):
+            pilot.run_native_task_fixture(conn, self.task, self.read_current)
+        self.assertEqual(self.worker.recv(1), b'')
+        self.assertEqual(pilot.read_settlement(RUN, SID)['outcome'], 'stopped')
+        self.enqueue.assert_called_once()
+
     def test_runner_lease_change_before_worker_release_fences_and_settles(self):
         self.read_current.side_effect = [(self.task, self.issue)] * 3 + [(replace(self.task, lease_id=OTHER), self.issue)]
         with self.assertRaisesRegex(pilot.Refused, 'authority changed'):

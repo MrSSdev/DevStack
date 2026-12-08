@@ -826,6 +826,8 @@ def reserve_probe(conn, api, binding, listener, admission_revision):
             raise Refused('Paperclip issue is outside the subscription pilot')
         if isinstance(api, _NativeTaskAuthority):
             api.active_issue(deadline=deadline)
+            if peer_gone(conn):
+                raise Refused('Native Runner provider disconnected before reservation')
         claim_run(api.run, deadline=deadline)
         if project is None:
             return {'outcome': 'denied'}, None
@@ -871,6 +873,8 @@ def reserve_probe(conn, api, binding, listener, admission_revision):
             if 'business_prolite_workspace_id' in subscription:
                 marker['business_prolite_workspace_id'] = subscription['business_prolite_workspace_id']
         sid, profile = grant['session_id'], grant['profile']
+        if isinstance(api, _NativeTaskAuthority) and peer_gone(conn):
+            raise Refused('Native Runner provider disconnected before dispatch')
         started = sessions.dispatch(journal, sid, project, grant['generation'], AGENT, profile,
                                     listener=listener, paperclip=marker)
         if started['state'] != 'starting':
