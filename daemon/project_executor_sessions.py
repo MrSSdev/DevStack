@@ -264,8 +264,9 @@ def replace_private(path, payload, *, scratch=None):
 class Journal:
     """The registry lock serializes the hot journal and immutable retirement receipts."""
 
-    def __init__(self, base=SESSION_STATE):
+    def __init__(self, base=SESSION_STATE, *, recover=True):
         self.base = base
+        self.recover = recover
         self.path = base / 'journal.json'
         self.records = {}
         self.hot = {}
@@ -354,10 +355,14 @@ class Journal:
                         self.ambiguous_dirs = True
                 elif self.indexed and re.fullmatch(r'retired-[0-9a-f]{64}\.json', child.name):
                     self.park(child)
+            if not recover and self.ambiguous_dirs:
+                raise SessionError('Untracked executor resources require administrator recovery')
         except ERRORS:
             raise SessionError('Executor journal requires administrator recovery') from None
 
     def park(self, path):
+        if not self.recover:
+            raise SessionError('Retirement evidence requires recovery')
         directory = self.base / 'retained'
         directory.mkdir(mode=0o700, exist_ok=True)
         private_directory(directory)
@@ -369,6 +374,8 @@ class Journal:
         sync_directory(self.base)
 
     def publish_index(self):
+        if not self.recover:
+            raise SessionError('Retirement index requires recovery')
         os.close(private_file(self.prepared, 2**63 - 1))
         self.prepared.rename(self.index)
         sync_directory(self.base)
@@ -385,7 +392,8 @@ class Journal:
                 os.close(parent)
         finally:
             os.close(fd)
-        with closing(sqlite3.connect(self.index.as_uri() + '?mode=rw', uri=True)) as db:
+        mode = 'rw' if self.recover else 'ro'
+        with closing(sqlite3.connect(self.index.as_uri() + '?mode=' + mode, uri=True)) as db:
             db.execute('PRAGMA trusted_schema=OFF')
             with db:
                 yield db
@@ -434,7 +442,7 @@ class Journal:
             if tip != self.archive:
                 # A crash can leave exactly one prepared terminal receipt ahead
                 # of the checkpoint. Only discard a byte-exact duplicate still hot.
-                if (row is None or row[3] != self.archive or row[1] not in self.hot
+                if (not self.recover or row is None or row[3] != self.archive or row[1] not in self.hot
                         or self.hot[row[1]]['state'] not in TERMINAL or encoded(self.hot[row[1]]) != row[2]
                         or hashlib.sha256(row[3].encode('ascii') + row[2]).hexdigest() != tip):
                     raise SessionError('Retirement checkpoint mismatch')
@@ -874,7 +882,7 @@ def read_permit(path):
     return entry
 
 
-def publish_permit(entry):
+def publish_permit(entry, *, before_replace=None):
     PERMITS.mkdir(mode=0o700, exist_ok=True)
     private_directory(PERMITS)
     req = entry['request']
@@ -884,6 +892,8 @@ def publish_permit(entry):
     other = read_permit(path)
     if other is not None and (other['nonce'], other['request']) != (entry['nonce'], req):
         raise SessionError('Conflicting boot-local agent permission')
+    if before_replace is not None:
+        before_replace()
     replace_private(path, encoded(entry))
 
 
@@ -1642,7 +1652,8 @@ def audit_writer_conflict(base, session, paperclip, conflict):
 def enqueue(journal, session, identity, binding, *, listener=None, paperclip=None, admit=None):
     conflict = writer_conflict(journal, session, binding, paperclip is not None)
     if conflict is not None:
-        audit_writer_conflict(journal.base, session, paperclip, conflict)
+        if admit is None:
+            audit_writer_conflict(journal.base, session, paperclip, conflict)
         if session.entry['state'] == 'reserved':
             return stop(journal, session, 'start-failed')
         raise SessionError('A developer worker already occupies the pilot checkout')
@@ -1710,27 +1721,34 @@ def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listene
             raise SessionError('A managed service operation is pending')
         verified_binding(session, expected_binding=session.entry['binding'])
     except ERRORS:
+        if admit is not None:
+            raise SessionError('Paperclip checkout binding or service readiness could not be verified') from None
         return stop(journal, session, 'binding-changed')
-    with permit_lock():
-        permit = permit_path(project_id, agent_id)
-        with os.fdopen(private_file(permit, MAX_JOURNAL), 'rb') as current:
-            try:
-                fcntl.flock(current, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise SessionError('Agent response is already active') from None
-            if not permitted(session):
-                raise SessionError('Agent permission was withdrawn')
-            # Discard the previous invocation only after the manager confirms
-            # the old unit is absent. Emergency recovery can identify a new
-            # unit before its launcher publishes its fresh invocation.
-            publish_permit(session.entry)
+
+    def prepare_permit():
+        with permit_lock():
+            permit = permit_path(project_id, agent_id)
+            with os.fdopen(private_file(permit, MAX_JOURNAL), 'rb') as current:
+                try:
+                    fcntl.flock(current, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise SessionError('Agent response is already active') from None
+                if not permitted(session):
+                    raise SessionError('Agent permission was withdrawn')
+                # Reset the previous invocation after the manager confirms
+                # the old unit is absent and the new run is accepted.
+                publish_permit(session.entry, before_replace=admit)
+
+    if admit is None:
+        prepare_permit()
     if paperclip is not None:
         if listener is None or read_tools:
             raise SessionError('Paperclip launch requires its private lease')
     elif listener is not None and profile != ('read-only' if read_tools else 'developer'):
         raise SessionError('Terminal requires a developer grant')
     return enqueue(journal, session, session.entry['identity'], session.entry['binding'],
-                   listener=listener, paperclip=paperclip, admit=admit)
+                   listener=listener, paperclip=paperclip,
+                   admit=prepare_permit if admit is not None else None)
 
 
 def launch(journal, session, nonce, resources):

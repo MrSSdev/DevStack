@@ -639,14 +639,20 @@ def claim_run(run_id, *, deadline=None, subscription=False, before_commit=None):
     path = ledger_path(run_id)
     if subscription:
         path = path.with_name('subscription-' + path.name)
-    path.parent.mkdir(mode=0o700, exist_ok=True)
-    private_directory(path.parent)
-    if sum(1 for entry in path.parent.iterdir() if entry.name != LEDGER_SCRATCH) >= MAX_RUNS:
-        raise Refused('Paperclip pilot replay ledger is full')
+    initialize_after_check = before_commit is not None and not os.path.lexists(path.parent)
+    if not initialize_after_check:
+        if before_commit is None:
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+        private_directory(path.parent)
+        if sum(1 for entry in path.parent.iterdir() if entry.name != LEDGER_SCRATCH) >= MAX_RUNS:
+            raise Refused('Paperclip pilot replay ledger is full')
     if before_commit is not None:
         before_commit()
     if deadline is not None:
         admission_time_left(deadline)
+    if initialize_after_check:
+        path.parent.mkdir(mode=0o700)
+        private_directory(path.parent)
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     except FileExistsError:
@@ -843,7 +849,9 @@ def reserve_probe(conn, api, binding, listener, admission_revision):
         cap = caps.read(project)
         if not caps.allows(cap, 'read-only', binding=approval):
             return {'outcome': 'denied'}, None
-        journal = sessions.Journal()
+        # Native admissions inspect the journal without repairing an
+        # interrupted retirement before the provider has been accepted.
+        journal = sessions.Journal(recover=False) if native else sessions.Journal()
         permit = sessions.read_permit(sessions.permit_path(project, AGENT))
         if permit is None:
             return {'outcome': 'denied'}, None

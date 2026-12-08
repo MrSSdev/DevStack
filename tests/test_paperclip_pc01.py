@@ -786,7 +786,8 @@ class NativeTaskHandoff(unittest.TestCase):
         self.enterContext(patch.object(sessions, 'private_file', side_effect=lambda path, _: (
             os.open(path, os.O_RDONLY | os.O_NOFOLLOW))))
         journal_class = sessions.Journal
-        self.enterContext(patch.object(sessions, 'Journal', side_effect=lambda base=self.base: journal_class(base)))
+        self.enterContext(patch.object(sessions, 'Journal',
+                                      side_effect=lambda base=self.base, **options: journal_class(base, **options)))
         self.enterContext(patch.object(sessions, 'read_control_json', side_effect=lambda path: json.loads(path.read_bytes())))
         self.enterContext(patch.object(sessions, 'installed_core')).return_value.managed_services.action_pending.return_value = False
         self.enterContext(patch.object(sessions, 'verified_binding'))
@@ -808,6 +809,7 @@ class NativeTaskHandoff(unittest.TestCase):
         entry['binding']['services'] = []
         entry['paperclip_binding'] = approval
         journal.save(SID, entry)
+        journal.ensure_index()
         session = sessions.lookup(journal, SID)
         session.record.mkdir(mode=0o700)
         (session.record / 'identity-s.json').touch(mode=0o600)
@@ -904,6 +906,14 @@ class NativeTaskHandoff(unittest.TestCase):
         self.enqueue.assert_not_called()
 
     def test_disconnect_during_locked_snapshot_does_not_claim_or_enqueue(self):
+        journal = sessions.Journal()
+        original_session = sessions.lookup(journal, SID).entry
+        original_invocation = 'f' * 32
+        sessions.publish_permit({**original_session, 'state': 'starting', 'invocation': original_invocation})
+        permit = sessions.permit_path(LOCAL, pilot.AGENT)
+        original_permit = permit.read_bytes()
+        original_stat = permit.stat()
+        original_journal = journal.path.read_bytes()
         conn, provider = socket.socketpair()
 
         def current(**_):
@@ -915,10 +925,47 @@ class NativeTaskHandoff(unittest.TestCase):
         with conn, provider:
             with self.assertRaisesRegex(pilot.Refused, 'provider disconnected'):
                 pilot.run_native_task_fixture(conn, self.task, self.read_current)
-        self.assertFalse(pilot.ledger_path(RUN).exists())
+        self.assertEqual(permit.read_bytes(), original_permit)
+        self.assertEqual(permit.stat().st_ino, original_stat.st_ino)
+        self.assertEqual(sessions.read_permit(permit)['invocation'], original_invocation)
+        self.assertEqual(journal.path.read_bytes(), original_journal)
+        self.assertFalse(pilot.ledger_path(RUN).parent.exists())
         session = sessions.lookup(sessions.Journal(), SID)
-        self.assertEqual(session.entry['state'], 'authorized')
+        self.assertEqual(session.entry, original_session)
         self.assertIsNone(sessions.paperclip_run(session))
+        self.enqueue.assert_not_called()
+
+    def test_native_admission_leaves_journal_recovery_to_the_controller(self):
+        journal = sessions.Journal()
+        journal.ensure_index()
+        journal.index.rename(journal.prepared)
+        prepared = journal.prepared.read_bytes()
+        with self.assertRaisesRegex(sessions.SessionError, 'administrator recovery'):
+            self.invoke()
+        self.assertEqual(journal.prepared.read_bytes(), prepared)
+        self.assertFalse(journal.index.exists())
+        self.assertFalse(pilot.ledger_path(RUN).parent.exists())
+        self.enqueue.assert_not_called()
+
+    def test_checkout_validation_failure_does_not_withdraw_native_grant(self):
+        permit = sessions.permit_path(LOCAL, pilot.AGENT)
+        original = permit.read_bytes()
+        with patch.object(sessions, 'verified_binding', side_effect=ValueError('fixture binding changed')):
+            with self.assertRaisesRegex(sessions.SessionError, 'could not be verified'):
+                self.invoke()
+        self.assertEqual(permit.read_bytes(), original)
+        self.assertFalse(pilot.ledger_path(RUN).parent.exists())
+        self.enqueue.assert_not_called()
+
+    def test_writer_conflict_does_not_write_native_session_state(self):
+        permit = sessions.permit_path(LOCAL, pilot.AGENT)
+        original_inode = permit.stat().st_ino
+        with patch.object(sessions, 'writer_conflict', return_value=(LOCAL, None)):
+            with self.assertRaisesRegex(sessions.SessionError, 'worker already occupies'):
+                self.invoke()
+        self.assertEqual(permit.stat().st_ino, original_inode)
+        self.assertFalse((self.base / 'paperclip-writer-conflicts.json').exists())
+        self.assertFalse(pilot.ledger_path(RUN).parent.exists())
         self.enqueue.assert_not_called()
 
     def test_disconnect_during_cap_lookup_does_not_claim_or_enqueue(self):
@@ -950,6 +997,7 @@ class NativeTaskHandoff(unittest.TestCase):
 
     def test_disconnect_during_ledger_scan_does_not_claim_or_enqueue(self):
         conn, provider = socket.socketpair()
+        pilot.claim_run(OTHER)
         ledger = pilot.ledger_path(RUN)
         iterdir = Path.iterdir
 
