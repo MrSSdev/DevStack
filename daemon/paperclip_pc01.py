@@ -2,6 +2,7 @@
 """Local Paperclip Process integration for the disposable PC-01 pilot."""
 import base64
 from contextlib import ExitStack, closing, contextmanager
+from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import hmac
@@ -322,6 +323,76 @@ class PaperclipAPI:
                 issue_id, self.agent, self.run, text):
             raise Refused('Paperclip result delivery is unconfirmed')
         return uuid(saved.get('id'))
+
+
+@dataclass(frozen=True)
+class NativeTaskAssignment:
+    company_id: str
+    environment_id: str
+    lease_id: str
+    task_id: str
+    run_id: str
+    issue_id: str
+    agent_id: str
+    project_id: str
+
+    def __post_init__(self):
+        for value in (self.company_id, self.environment_id, self.lease_id, self.run_id,
+                      self.issue_id, self.agent_id, self.project_id):
+            uuid(value)
+        if not isinstance(self.task_id, str) or not self.task_id:
+            raise Refused('Missing native Runner task identity')
+
+
+class _NativeTaskAuthority:
+    def __init__(self, policy, assignment, read_current):
+        self.policy = policy
+        self.assignment = assignment
+        self.read_current = read_current
+        self.run = assignment.run_id
+
+    def active_issue(self, *, deadline=None):
+        deadline = deadline if deadline is not None else time.monotonic() + REGISTRY_WAIT_SECONDS
+        current, issue = self.read_current(deadline=deadline)
+        admission_time_left(deadline)
+        task = self.assignment
+        if (type(current) is not NativeTaskAssignment or current != task or not isinstance(issue, dict)
+                or tuple(issue.get(key) for key in ('id', 'companyId', 'assigneeAgentId', 'executionRunId', 'projectId'))
+                != (task.issue_id, task.company_id, task.agent_id, task.run_id, task.project_id)
+                or issue.get('status') not in ('todo', 'in_progress')
+                or issue.get('assigneeUserId') is not None or issue.get('conversationAgentId') is not None
+                or issue.get('checkoutRunId') not in (None, task.run_id)):
+            raise Refused('Native Runner task authority changed')
+        return issue
+
+    def active_context(self, *, deadline=None):
+        issue = self.active_issue(deadline=deadline)
+        return issue['id'], issue['projectId']
+
+
+def run_native_task_fixture(conn, assignment, read_current):
+    """Internal handoff for a trusted provider and the offline Codex fixture.
+
+    The caller owns an authenticated Core submit and derives assignment from
+    the active, task-only per-turn lease and its server-side run and issue.
+    read_current must recheck that authority through trusted state by the
+    monotonic deadline, including when called with the registry lock held.
+    It returns the live assignment and authoritative issue row or refuses.
+    The registry lock must not be acquired by the callback.
+    The caller must fence conn on loss of authority or cancellation. Neither
+    the assignment nor conn is accepted from a model or the Process socket.
+    """
+    from paperclip_maintenance import require_open
+
+    revision = require_open()
+    policy = load_policy()
+    if (type(assignment) is not NativeTaskAssignment
+            or (assignment.company_id, assignment.agent_id) != (policy['company_id'], policy['agent_id'])
+            or assignment.project_id not in policy['projects'] or assignment.issue_id != policy.get('codex_issue_id')
+            or 'codex_subscription' in policy):
+        raise Refused('Native Runner task is outside the offline fixture policy')
+    api = _NativeTaskAuthority(policy, assignment, read_current)
+    return run_probe(conn, api, api.active_context(), revision)
 
 
 WORKER = r"""
@@ -753,6 +824,8 @@ def reserve_probe(conn, api, binding, listener, admission_revision):
         subscription = api.policy.get('codex_subscription')
         if subscription is not None and issue_id != subscription['issue_id']:
             raise Refused('Paperclip issue is outside the subscription pilot')
+        if isinstance(api, _NativeTaskAuthority):
+            api.active_issue(deadline=deadline)
         claim_run(api.run, deadline=deadline)
         if project is None:
             return {'outcome': 'denied'}, None
@@ -825,7 +898,7 @@ def release_probe(conn, api, binding, worker, result, marker, admission_revision
     import project_executor_sessions as sessions
 
     project = api.policy['projects'][binding[1]]
-    with admission_locks(conn, api, binding, admission_revision):
+    with admission_locks(conn, api, binding, admission_revision) as deadline:
         approval = caps.project_binding(project, api.policy)
         cap = caps.read(project)
         service = SERVICE_WORKLOADS.get(marker['mode'])
@@ -860,6 +933,14 @@ def release_probe(conn, api, binding, worker, result, marker, admission_revision
             raise Refused('Paperclip project cap revision changed before release')
         if (marker['mode'] in CODEX_MODES) != (task is not None):
             raise Refused('Missing or unexpected assigned Codex task')
+        if isinstance(api, _NativeTaskAuthority):
+            from paperclip_codex_fixture import task_payload
+
+            if task != task_payload(api.active_issue(deadline=deadline)):
+                raise Refused('Native Runner task text changed before release')
+            remaining = seconds_left(marker['deadline'])
+            if peer_gone(conn) or remaining == 0:
+                raise Refused('Native Runner task ended before release')
         worker.settimeout(min(remaining, 1))
         worker.sendall(b'+' if task is None else b'+' + task + b'\n')
 

@@ -1,5 +1,6 @@
 import base64
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import io
@@ -766,6 +767,160 @@ class PaperclipDispatch(unittest.TestCase):
                             sessions.enqueue(journal, session, [], root, paperclip=pilot_marker if incoming_pilot else None)
                         stop.assert_not_called()
                 session.enqueue.assert_not_called()
+
+
+class NativeTaskHandoff(unittest.TestCase):
+    def setUp(self):
+        work = Path(self.enterContext(tempfile.TemporaryDirectory(dir='/tmp')))
+        self.base = work / 'sessions'
+        self.policy = {**POLICY, 'codex_issue_id': ISSUE}
+        approval = caps.project_binding(LOCAL, self.policy)
+        self.cap = {'profile': 'developer', 'revision': 'd' * 32, 'draining': False, 'binding': approval}
+        use_disposable_registry(self, work)
+        for module, attribute, value in ((sessions, 'SESSION_STATE', self.base),
+                                         (sessions, 'PERMITS', work / 'permits'),
+                                         (sessions, 'MAINTENANCE_LOCK', work / 'maintenance.lock')):
+            self.enterContext(patch.object(module, attribute, value))
+        self.enterContext(patch.object(sessions, 'protected_parents'))
+        self.enterContext(patch.object(sessions, 'private_directory'))
+        self.enterContext(patch.object(sessions, 'private_file', side_effect=lambda path, _: (
+            os.open(path, os.O_RDONLY | os.O_NOFOLLOW))))
+        journal_class = sessions.Journal
+        self.enterContext(patch.object(sessions, 'Journal', side_effect=lambda base=self.base: journal_class(base)))
+        self.enterContext(patch.object(sessions, 'read_control_json', side_effect=lambda path: json.loads(path.read_bytes())))
+        self.enterContext(patch.object(sessions, 'installed_core')).return_value.managed_services.action_pending.return_value = False
+        self.enterContext(patch.object(sessions, 'verified_binding'))
+        self.enterContext(patch.object(sessions.DurableSession, 'observe', return_value=('absent', None)))
+        self.enterContext(patch.object(sessions.DurableSession, 'identity', return_value=[802, 803]))
+        for name in ('drain_known', 'wait_for_cleanup', 'wait_response_reader',
+                     'drain_boot_receipts', 'require_tracked_resources'):
+            self.enterContext(patch.object(sessions, name))
+        self.enterContext(patch.object(maintenance, 'read', return_value=maintenance.INITIAL))
+        self.enterContext(patch.object(pilot, 'load_policy', return_value=self.policy))
+        self.enterContext(patch.object(caps, 'read', return_value=self.cap))
+        self.enterContext(patch.object(caps, 'allows_running', return_value=True))
+        self.enterContext(patch.object(pilot, 'peer_uid', return_value=0))
+
+        journal = sessions.Journal()
+        entry = authorized(SID, LOCAL, pilot.AGENT, GENERATION)
+        entry['request']['profile'] = 'developer'
+        entry['binding']['path'] = '/home/fixture/projects/executor-accept-paperclip-a'
+        entry['binding']['services'] = []
+        entry['paperclip_binding'] = approval
+        journal.save(SID, entry)
+        session = sessions.lookup(journal, SID)
+        session.record.mkdir(mode=0o700)
+        (session.record / 'identity-s.json').touch(mode=0o600)
+        sessions.publish_permit(entry)
+        endpoint = session.record / 'paperclip-lease.sock'
+        lstat = Path.lstat
+
+        def endpoint_owner(path):
+            info = lstat(path)
+            if path == endpoint:
+                # The test creates this socket as its own UID. Keep the
+                # real file type and unlink for the lifecycle checks.
+                return SimpleNamespace(st_uid=0, st_mode=info.st_mode)
+            return info
+
+        self.enterContext(patch.object(Path, 'lstat', endpoint_owner))
+
+        self.task = pilot.NativeTaskAssignment(COMPANY, OTHER, COMMENT, 'fixture:task', RUN, ISSUE, AGENT, PROJECT)
+        self.issue = {**api_rows()[-1], 'status': 'in_progress', 'title': 'Edit synthetic PHP',
+                      'description': 'Edit the local application and run its test.'}
+        self.read_current = Mock(side_effect=lambda **_: (self.task, self.issue))
+        self.worker = self.enterContext(socket.socket(socket.AF_UNIX))
+        self.worker.settimeout(1)
+        self.enqueue = self.enterContext(patch.object(sessions.DurableSession, 'enqueue', autospec=True,
+                                                     side_effect=self.attach_worker))
+
+    def attach_worker(self, session):
+        # Substitute the manager launching its unit. The dispatch, protected
+        # marker, listener, scoped release and settlement are the real ones.
+        sessions.Journal().save(SID, {**session.entry, 'invocation': 'e' * 32})
+        self.worker.connect(str(session.record / 'paperclip-lease.sock'))
+        return SimpleNamespace(returncode=0)
+
+    def invoke(self, task=None):
+        conn, provider = socket.socketpair()
+        with conn, provider:
+            return pilot.run_native_task_fixture(conn, task or self.task, self.read_current)
+
+    def test_exact_task_reaches_worker_and_settles_without_parallel_or_replayed_dispatch(self):
+        watch_worker = pilot.watch_worker
+
+        def finish(lease, result, marker, fd):
+            with self.assertRaisesRegex(pilot.Refused, 'already claimed'):
+                self.invoke()
+            parallel = replace(self.task, run_id=OTHER, task_id='fixture:parallel')
+            with patch.object(self, 'read_current', return_value=(parallel, {**self.issue, 'executionRunId': OTHER})):
+                self.assertEqual(self.invoke(parallel), {'outcome': 'denied'})
+            with self.worker.makefile('rb') as worker:
+                released = worker.readline()
+            self.assertTrue(released.startswith(b'+'))
+            self.assertEqual(json.loads(released[1:]), {key: self.issue[key] for key in ('title', 'description')})
+            payload = sessions.encoded({'schema': 'devstack-paperclip-codex-fixture-v1', 'task': 'completed'}).strip()
+            output = sessions.lookup(sessions.Journal(), SID).output
+            output.write_bytes(b'ready 802 803\n' + payload + b'\ncomplete ' +
+                               str(time.clock_gettime_ns(time.CLOCK_BOOTTIME)).encode('ascii') + b'\n')
+            watch_worker(lease, result, marker, fd)
+
+        with patch.object(pilot, 'watch_worker', side_effect=finish):
+            result = self.invoke()
+        self.assertEqual((result['outcome'], result['operation']), ('passed', pilot.CODEX_PROOF))
+        self.assertEqual(pilot.read_settlement(RUN, SID)['settlement'], 'confirmed')
+        with self.assertRaisesRegex(pilot.Refused, 'already claimed'):
+            self.invoke()
+        self.enqueue.assert_called_once()
+
+    def test_no_grant_never_dispatches(self):
+        sessions.permit_path(LOCAL, pilot.AGENT).unlink()
+        self.assertEqual(self.invoke(), {'outcome': 'denied'})
+        self.enqueue.assert_not_called()
+
+    def test_subscription_policy_cannot_be_used_by_the_native_fixture(self):
+        self.policy['codex_subscription'] = {'issue_id': OTHER, 'account_sha256': 'e' * 64}
+        with self.assertRaisesRegex(pilot.Refused, 'outside the offline fixture policy'):
+            self.invoke()
+        self.read_current.assert_not_called()
+        self.enqueue.assert_not_called()
+
+    def test_foreign_task_binding_never_claims_or_dispatches(self):
+        for field in ('company_id', 'environment_id', 'lease_id', 'task_id', 'run_id',
+                      'issue_id', 'agent_id', 'project_id'):
+            with self.subTest(field=field), self.assertRaises(pilot.Refused):
+                self.invoke(replace(self.task, **{field: '50000000-0000-4000-8000-000000000001'}))
+        self.assertFalse(pilot.ledger_path(RUN).exists())
+        self.enqueue.assert_not_called()
+
+    def test_runner_lease_change_after_initial_validation_does_not_consume_run(self):
+        self.read_current.side_effect = [(self.task, self.issue), (replace(self.task, lease_id=OTHER), self.issue)]
+        with self.assertRaisesRegex(pilot.Refused, 'authority changed'):
+            self.invoke()
+        self.assertFalse(pilot.ledger_path(RUN).exists())
+        self.enqueue.assert_not_called()
+
+    def test_runner_lease_change_before_worker_release_fences_and_settles(self):
+        self.read_current.side_effect = [(self.task, self.issue)] * 3 + [(replace(self.task, lease_id=OTHER), self.issue)]
+        with self.assertRaisesRegex(pilot.Refused, 'authority changed'):
+            self.invoke()
+        self.assertEqual(self.worker.recv(1), b'')
+        self.assertEqual(pilot.read_settlement(RUN, SID)['outcome'], 'stopped')
+        self.enqueue.assert_called_once()
+
+    def test_revocation_after_dispatch_prevents_release_and_settles_exact_worker(self):
+        def current(**_):
+            if self.enqueue.called:
+                with sessions.registry_lock():
+                    sessions.revoke_agent(sessions.Journal(), LOCAL, pilot.AGENT)
+            return self.task, self.issue
+
+        self.read_current.side_effect = current
+        with self.assertRaisesRegex(pilot.Refused, 'grant or invocation changed'):
+            self.invoke()
+        self.assertEqual(self.worker.recv(1), b'')
+        self.assertFalse(sessions.permit_path(LOCAL, pilot.AGENT).exists())
+        self.assertEqual(pilot.read_settlement(RUN, SID)['outcome'], 'revoked')
 
 
 class PaperclipSettlementRecovery(unittest.TestCase):
