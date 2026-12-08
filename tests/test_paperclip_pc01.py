@@ -850,11 +850,11 @@ class NativeTaskHandoff(unittest.TestCase):
         watch_worker = pilot.watch_worker
 
         def finish(lease, result, marker, fd):
-            with self.assertRaisesRegex(pilot.Refused, 'already claimed'):
-                self.invoke()
+            self.assertEqual(self.invoke(), {'outcome': 'denied'})
             parallel = replace(self.task, run_id=OTHER, task_id='fixture:parallel')
             with patch.object(self, 'read_current', return_value=(parallel, {**self.issue, 'executionRunId': OTHER})):
                 self.assertEqual(self.invoke(parallel), {'outcome': 'denied'})
+            self.assertFalse(pilot.ledger_path(OTHER).exists())
             with self.worker.makefile('rb') as worker:
                 released = worker.readline()
             self.assertTrue(released.startswith(b'+'))
@@ -873,9 +873,12 @@ class NativeTaskHandoff(unittest.TestCase):
             self.invoke()
         self.enqueue.assert_called_once()
 
-    def test_no_grant_never_dispatches(self):
+    def test_no_grant_never_claims_or_enqueues(self):
         sessions.permit_path(LOCAL, pilot.AGENT).unlink()
-        self.assertEqual(self.invoke(), {'outcome': 'denied'})
+        with patch.object(pilot, 'claim_run', wraps=pilot.claim_run) as claim:
+            self.assertEqual(self.invoke(), {'outcome': 'denied'})
+        claim.assert_not_called()
+        self.assertFalse(pilot.ledger_path(RUN).exists())
         self.enqueue.assert_not_called()
 
     def test_subscription_policy_cannot_be_used_by_the_native_fixture(self):
@@ -909,17 +912,16 @@ class NativeTaskHandoff(unittest.TestCase):
             return self.task, self.issue
 
         self.read_current.side_effect = current
-        with conn, provider, patch.object(pilot, 'claim_run', wraps=pilot.claim_run) as claim:
+        with conn, provider:
             with self.assertRaisesRegex(pilot.Refused, 'provider disconnected'):
                 pilot.run_native_task_fixture(conn, self.task, self.read_current)
-        claim.assert_not_called()
         self.assertFalse(pilot.ledger_path(RUN).exists())
         session = sessions.lookup(sessions.Journal(), SID)
         self.assertEqual(session.entry['state'], 'authorized')
         self.assertIsNone(sessions.paperclip_run(session))
         self.enqueue.assert_not_called()
 
-    def test_disconnect_during_grant_lookup_does_not_enqueue(self):
+    def test_disconnect_during_cap_lookup_does_not_claim_or_enqueue(self):
         conn, provider = socket.socketpair()
 
         def read_cap(_):
@@ -929,6 +931,37 @@ class NativeTaskHandoff(unittest.TestCase):
         with conn, provider, patch.object(caps, 'read', side_effect=read_cap):
             with self.assertRaisesRegex(pilot.Refused, 'provider disconnected'):
                 pilot.run_native_task_fixture(conn, self.task, self.read_current)
+        self.assertFalse(pilot.ledger_path(RUN).exists())
+        self.enqueue.assert_not_called()
+
+    def test_disconnect_during_checkout_validation_does_not_claim_or_enqueue(self):
+        conn, provider = socket.socketpair()
+
+        def verify_checkout(*_, **__):
+            provider.close()
+
+        with conn, provider, patch.object(sessions, 'verified_binding', side_effect=verify_checkout) as verify:
+            with self.assertRaisesRegex(pilot.Refused, 'provider disconnected'):
+                pilot.run_native_task_fixture(conn, self.task, self.read_current)
+        verify.assert_called_once()
+        self.assertFalse(pilot.ledger_path(RUN).exists())
+        self.assertEqual(sessions.lookup(sessions.Journal(), SID).entry['state'], 'authorized')
+        self.enqueue.assert_not_called()
+
+    def test_disconnect_during_ledger_scan_does_not_claim_or_enqueue(self):
+        conn, provider = socket.socketpair()
+        ledger = pilot.ledger_path(RUN)
+        iterdir = Path.iterdir
+
+        def scan(path):
+            if path == ledger.parent:
+                provider.close()
+            return iterdir(path)
+
+        with conn, provider, patch.object(Path, 'iterdir', scan):
+            with self.assertRaisesRegex(pilot.Refused, 'provider disconnected'):
+                pilot.run_native_task_fixture(conn, self.task, self.read_current)
+        self.assertFalse(ledger.exists())
         self.enqueue.assert_not_called()
 
     def test_disconnect_during_release_snapshot_does_not_deliver_task(self):

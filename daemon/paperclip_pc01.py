@@ -369,6 +369,14 @@ class _NativeTaskAuthority:
         issue = self.active_issue(deadline=deadline)
         return issue['id'], issue['projectId']
 
+    def claim(self, conn, deadline):
+        def revalidate():
+            self.active_issue(deadline=deadline)
+            if peer_gone(conn):
+                raise Refused('Native Runner provider disconnected before acceptance')
+
+        claim_run(self.run, deadline=deadline, before_commit=revalidate)
+
 
 def run_native_task_fixture(conn, assignment, read_current):
     """Internal handoff for a trusted provider and the offline Codex fixture.
@@ -625,7 +633,7 @@ def ledger_path(run_id):
     return SESSION_STATE.with_name('paperclip-pc01-runs') / uuid(run_id)
 
 
-def claim_run(run_id, *, deadline=None, subscription=False):
+def claim_run(run_id, *, deadline=None, subscription=False, before_commit=None):
     from project_executor_sessions import private_directory, sync_directory
 
     path = ledger_path(run_id)
@@ -635,6 +643,8 @@ def claim_run(run_id, *, deadline=None, subscription=False):
     private_directory(path.parent)
     if sum(1 for entry in path.parent.iterdir() if entry.name != LEDGER_SCRATCH) >= MAX_RUNS:
         raise Refused('Paperclip pilot replay ledger is full')
+    if before_commit is not None:
+        before_commit()
     if deadline is not None:
         admission_time_left(deadline)
     try:
@@ -818,17 +828,15 @@ def reserve_probe(conn, api, binding, listener, admission_revision):
 
     issue_id, paperclip_project = binding
     project = api.policy['projects'].get(paperclip_project)
+    native = isinstance(api, _NativeTaskAuthority)
     with admission_locks(conn, api, binding, admission_revision) as deadline:
         if api.policy != load_policy():
             raise Refused('Paperclip mapping changed while waiting for admission')
         subscription = api.policy.get('codex_subscription')
         if subscription is not None and issue_id != subscription['issue_id']:
             raise Refused('Paperclip issue is outside the subscription pilot')
-        if isinstance(api, _NativeTaskAuthority):
-            api.active_issue(deadline=deadline)
-            if peer_gone(conn):
-                raise Refused('Native Runner provider disconnected before reservation')
-        claim_run(api.run, deadline=deadline)
+        if not native:
+            claim_run(api.run, deadline=deadline)
         if project is None:
             return {'outcome': 'denied'}, None
         approval = caps.project_binding(project, api.policy)
@@ -873,10 +881,9 @@ def reserve_probe(conn, api, binding, listener, admission_revision):
             if 'business_prolite_workspace_id' in subscription:
                 marker['business_prolite_workspace_id'] = subscription['business_prolite_workspace_id']
         sid, profile = grant['session_id'], grant['profile']
-        if isinstance(api, _NativeTaskAuthority) and peer_gone(conn):
-            raise Refused('Native Runner provider disconnected before dispatch')
+        admit = (lambda: api.claim(conn, deadline)) if native else None
         started = sessions.dispatch(journal, sid, project, grant['generation'], AGENT, profile,
-                                    listener=listener, paperclip=marker)
+                                    listener=listener, paperclip=marker, admit=admit)
         if started['state'] != 'starting':
             if started['state'] not in sessions.TERMINAL:
                 raise Refused('Paperclip worker cleanup is unconfirmed')

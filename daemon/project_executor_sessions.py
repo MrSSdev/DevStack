@@ -1639,13 +1639,17 @@ def audit_writer_conflict(base, session, paperclip, conflict):
         pass
 
 
-def enqueue(journal, session, identity, binding, *, listener=None, paperclip=None):
+def enqueue(journal, session, identity, binding, *, listener=None, paperclip=None, admit=None):
     conflict = writer_conflict(journal, session, binding, paperclip is not None)
     if conflict is not None:
         audit_writer_conflict(journal.base, session, paperclip, conflict)
         if session.entry['state'] == 'reserved':
             return stop(journal, session, 'start-failed')
         raise SessionError('A developer worker already occupies the pilot checkout')
+    # The caller still holds the registry lock. A refusal here precedes the
+    # worker record and must leave the existing grant available.
+    if admit is not None:
+        admit()
     if listener is not None and paperclip is None:
         # Preserve existing terminal preparation and its refusal semantics.
         endpoint = session.record / 'terminal.sock'
@@ -1676,7 +1680,7 @@ def enqueue(journal, session, identity, binding, *, listener=None, paperclip=Non
 
 
 def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listener=None,
-             read_tools=False, paperclip=None):
+             read_tools=False, paperclip=None, admit=None):
     from paperclip_pc01 import MANAGED_GRANT_AGENTS, SERVICE_WORKLOADS
 
     if agent_id in MANAGED_GRANT_AGENTS and paperclip is None:
@@ -1726,7 +1730,7 @@ def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listene
     elif listener is not None and profile != ('read-only' if read_tools else 'developer'):
         raise SessionError('Terminal requires a developer grant')
     return enqueue(journal, session, session.entry['identity'], session.entry['binding'],
-                   listener=listener, paperclip=paperclip)
+                   listener=listener, paperclip=paperclip, admit=admit)
 
 
 def launch(journal, session, nonce, resources):
