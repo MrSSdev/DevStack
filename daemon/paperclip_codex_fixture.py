@@ -35,6 +35,9 @@ SYSTEM_RESOLVER = Path('/etc/resolv.conf')
 WSL_RESOLVER = Path('/mnt/wsl/resolv.conf')
 RESOLVER_BYTES = 16 * 1024
 SUBSCRIPTION_OUTPUT = b'before\n'
+# Both stock processes share the session's 64-task cgroup. Tokio defaults to
+# the visible CPU count, even when systemd limits the unit's CPU bandwidth.
+SUBSCRIPTION_TOKIO_THREADS = '2'
 BUSINESS_PRO_LITE = 'self_serve_business_prolite'
 TLS_PORT = 43143
 ROUTED_HELPER = CODEX.with_name('routed-fixture.py')
@@ -140,9 +143,12 @@ def prepare(resources, work, view_fd, mapping, deadline, *, subscription_account
     resources.callback(os.close, checkout)
     seccomp = socket_filter()
     resources.callback(os.close, seccomp)
+    executor = [EXEC_CODEX, 'exec-server', '--listen', 'stdio']
+    if subscription_account is not None:
+        executor[:0] = ['/usr/bin/env', f'TOKIO_WORKER_THREADS={SUBSCRIPTION_TOKIO_THREADS}']
     command = sandbox_argv(checkout, None, None, seccomp, {
         'profile': 'read' if subscription_account is not None else 'write-cli',
-        'argv': [EXEC_CODEX, 'exec-server', '--listen', 'stdio'],
+        'argv': executor,
     }, extra_mounts=('--ro-bind', str(CODEX), EXEC_CODEX))
     if subscription_account is not None:
         return lambda: run_subscription(work, mapping, account, command, (checkout, seccomp),
@@ -709,6 +715,7 @@ def app_sandbox(config, *, tls=False, private_home=None, subscription=False, res
         argv.extend(('--ro-bind', str(config / '.env'), APP_HOME + '/.env',
                      '--ro-bind', str(config / 'requirements.toml'), '/etc/codex/requirements.toml',
                      '--setenv', 'CODEX_CA_CERTIFICATE', str(SYSTEM_CA),
+                     '--setenv', 'TOKIO_WORKER_THREADS', SUBSCRIPTION_TOKIO_THREADS,
                      '--setenv', 'CODEX_EXEC_SERVER_URL', 'none'))
     # Stock 0.170.0 skips optional arg0 aliases when CODEX_HOME is under
     # TMPDIR. Keep its temporary files and HOME outside the persistent mount.
