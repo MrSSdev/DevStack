@@ -49,7 +49,9 @@ SUBSCRIPTION_FAILURE_LINE = re.compile(
     rb'resolver|app-start|initialize|account-read|included-usage|account-recheck|thread-start|'
     rb'turn-start|turn-complete|turn-status|stdout-proof|child-exit) '
     rb'turn=(?:not-started|send-started|acknowledged) app=(?:not-started|pending|-?[0-9]{1,3}) '
-    rb'exec=(?:not-started|pending|-?[0-9]{1,3}))$', re.M)
+    rb'exec=(?:not-started|pending|-?[0-9]{1,3})'
+    rb'(?: thread_start=(?:not-sent|rpc-rejected|lease-expired|transport|unexpected-callback|'
+    rb'unexpected-response|model-mismatch|acknowledged) thread_budget_ms=[0-9]{1,5})?)$', re.M)
 BUSINESS_PRO_LITE = 'self_serve_business_prolite'
 TLS_PORT = 43143
 ROUTED_HELPER = CODEX.with_name('routed-fixture.py')
@@ -526,6 +528,12 @@ def subscription_item_event(method):
         ('item/commandExecution/', 'item/fileChange/', 'item/mcpToolCall/'))
 
 
+class AppWireError(ValueError):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
 class AppWire:
     """Private stock App Server pipes, bounded by the existing exact-run lease."""
 
@@ -534,6 +542,8 @@ class AppWire:
         self.deadline = deadline
         self.buffer = b''
         self.stage = 'initialize'
+        self.thread_start = 'not-sent'
+        self.thread_budget_ms = 0
         self.turn_start = 'not-started'
 
     def send(self, message):
@@ -546,16 +556,26 @@ class AppWire:
     def receive(self):
         while b'\n' not in self.buffer:
             streams, _, _ = select.select([0, self.process.stdout], [], [], remaining(self.deadline))
-            if not streams or 0 in streams:
-                raise ValueError('Codex fixture lease ended')
+            if not streams:
+                raise AppWireError('lease-expired', 'Codex fixture lease ended')
+            if 0 in streams:
+                status = 'lease-expired' if not remaining(self.deadline) else 'transport'
+                raise AppWireError(status, 'Codex fixture lease ended')
             block = os.read(self.process.stdout.fileno(), 65536)
-            if not block or len(self.buffer) + len(block) > 262144:
-                raise ValueError('Invalid App Server frame')
+            if not block:
+                raise AppWireError('transport', 'App Server closed its output')
+            if len(self.buffer) + len(block) > 262144:
+                raise AppWireError('unexpected-response', 'Invalid App Server frame')
             self.buffer += block
         line, self.buffer = self.buffer.split(b'\n', 1)
-        message = json.loads(line)
+        try:
+            message = json.loads(line)
+        except ValueError:
+            raise AppWireError('unexpected-response', 'Invalid App Server frame') from None
+        if not isinstance(message, dict):
+            raise AppWireError('unexpected-response', 'Invalid App Server frame')
         if 'id' in message and 'method' in message:
-            raise ValueError('Unexpected App Server callback')
+            raise AppWireError('unexpected-callback', 'Unexpected App Server callback')
         return message
 
     def request(self, request_id, method, params, *, pending=None):
@@ -564,13 +584,50 @@ class AppWire:
             message = self.receive()
             if message.get('id') == request_id:
                 if 'error' in message:
-                    raise ValueError('App Server rejected ' + method)
+                    raise AppWireError('rpc-rejected', 'App Server rejected ' + method)
+                if 'result' not in message:
+                    raise AppWireError('unexpected-response', 'App Server response has no result')
                 return message['result']
+            if method == 'thread/start' and 'method' not in message:
+                raise AppWireError('unexpected-response', 'Unexpected App Server thread response')
             event = message.get('method', '')
             if pending is not None and (event == 'turn/completed' or subscription_item_event(event)):
                 if len(pending) >= 16:
                     raise ValueError('Too many subscription events before turn acknowledgment')
                 pending.append(message)
+
+    def start_thread(self, model, *, subscription):
+        if subscription:
+            self.thread_budget_ms = min(99999, int(remaining(self.deadline) * 1000))
+        try:
+            started = self.request(2, 'thread/start', {
+                'model': model, 'approvalPolicy': 'never', 'sandbox': 'read-only',
+                'environments': ENVIRONMENT, 'ephemeral': True,
+            })
+        except AppWireError as error:
+            if subscription:
+                self.thread_start = error.status
+            raise
+        except OSError:
+            if not subscription:
+                raise
+            self.thread_start = 'transport'
+            raise AppWireError('transport', 'App Server thread transport failed') from None
+        if subscription:
+            thread = started.get('thread') if isinstance(started, dict) else None
+            if not isinstance(thread, dict) or not isinstance(thread.get('id'), str) or not thread['id']:
+                self.thread_start = 'unexpected-response'
+                raise ValueError('Invalid App Server thread response')
+            reported_model = started.get('model')
+            if (not isinstance(reported_model, str) or not reported_model or not reported_model.isprintable()
+                    or any(character.isspace() for character in reported_model)):
+                self.thread_start = 'unexpected-response'
+                raise ValueError('Invalid App Server model response')
+            if reported_model != model:
+                self.thread_start = 'model-mismatch'
+                raise ValueError('App Server did not confirm the requested subscription model')
+            self.thread_start = 'acknowledged'
+        return started['thread']['id']
 
     def task(self, task, *, private_state=False, subscription_account=None, business_workspace=None):
         self.request(1, 'initialize', {'clientInfo': {'name': 'devstack-pc01-fixture', 'version': '1'},
@@ -585,7 +642,8 @@ class AppWire:
                 if select.select([0], [], [], 0)[0]:
                     raise ValueError('Subscription lease ended before dispatch')
                 self.stage = 'included-usage'
-                require_included_usage(self.request(5, 'account/rateLimits/read', {}), account_id,
+                usage = self.request(5, 'account/rateLimits/read', {'excludeResetCreditDetails': True})
+                require_included_usage(usage, account_id,
                                        business_pro_lite=business_workspace is not None)
                 # The quota reply identifies the account but does not expose
                 # its user ID. Recheck the enrolled identity after that call.
@@ -595,20 +653,14 @@ class AppWire:
             elif 'account' not in account or account['account'] is not None:
                 raise ValueError('The private state fixture must remain signed out')
         self.stage = 'thread-start'
-        model = SUBSCRIPTION_MODEL if subscription_account is not None else 'gpt-5.4'
-        started = self.request(2, 'thread/start', {
-            'model': model, 'approvalPolicy': 'never', 'sandbox': 'read-only',
-            'environments': ENVIRONMENT, 'ephemeral': True,
-        })
-        if subscription_account is not None and (not isinstance(started, dict) or started.get('model') != model):
-            raise ValueError('App Server did not confirm the requested subscription model')
-        thread = started['thread']['id']
+        subscription = subscription_account is not None
+        model = SUBSCRIPTION_MODEL if subscription else 'gpt-5.4'
+        thread = self.start_thread(model, subscription=subscription)
         self.stage = 'turn-start'
-        if subscription_account is not None:
+        if subscription:
             require_live_lease(self.deadline)
             if select.select([0], [], [], 0)[0]:
                 raise ValueError('Subscription lease ended before turn/start')
-        subscription = subscription_account is not None
         pending = deque()
         turn = self.request(3, 'turn/start', {
             'threadId': thread, 'environments': ENVIRONMENT, 'approvalPolicy': 'never',
@@ -1052,12 +1104,15 @@ def run_subscription(work, mapping, account, command, checkout_fds, deadline, ex
         if stage == 'app-rpc':
             stage = wire.stage if wire is not None else 'initialize'
         turn = wire.turn_start if wire is not None else 'not-started'
+        thread_start = wire.thread_start if wire is not None else 'not-sent'
+        thread_budget_ms = wire.thread_budget_ms if wire is not None else 0
         try:
             statuses = []
             for child in (app, worker):
                 code = child.poll() if child is not None else 'not-started'
                 statuses.append(code if code is not None else 'pending')
-            print(f'Paperclip subscription failure: {stage} turn={turn} app={statuses[0]} exec={statuses[1]}',
+            print(f'Paperclip subscription failure: {stage} turn={turn} app={statuses[0]} exec={statuses[1]} '
+                  f'thread_start={thread_start} thread_budget_ms={thread_budget_ms}',
                   file=sys.stderr, flush=True)
         except OSError:
             pass
