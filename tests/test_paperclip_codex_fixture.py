@@ -444,6 +444,10 @@ class SubscriptionAccount(unittest.TestCase):
             self.assertIs(data['features']['hooks'], False)
             self.assertIs(data['agents']['enabled'], False)
             self.assertIs(data['features']['code_mode_host'], False)
+            self.assertEqual(data['features']['code_mode'],
+                             {'enabled': False, 'direct_only_tool_namespaces': ['functions']})
+            self.assertIs(data['features']['unified_exec_tty'], False)
+            self.assertIs(data['allow_login_shell'], False)
             self.assertEqual(data['projects']['/workspace']['trust_level'], 'untrusted')
             self.assertEqual(tomllib.loads((config / 'requirements.toml').read_text()),
                              {'allow_remote_control': False, 'mcp_servers': {}})

@@ -36,6 +36,7 @@ WSL_RESOLVER = Path('/mnt/wsl/resolv.conf')
 RESOLVER_BYTES = 16 * 1024
 SUBSCRIPTION_OUTPUT = b'before\n'
 SUBSCRIPTION_MODEL = 'gpt-6.1-terra'
+SUBSCRIPTION_COMMAND = '/usr/bin/cat /workspace/pc01-codex.txt'
 # Both stock processes share the session's 64-task cgroup. Tokio defaults to
 # the visible CPU count, even when systemd limits the unit's CPU bandwidth.
 SUBSCRIPTION_TOKIO_THREADS = '2'
@@ -127,7 +128,9 @@ def task_result(task):
 
 def subscription_task():
     return task_payload({'title': 'Read-only PC-01 subscription pilot',
-                         'description': 'Use /usr/bin/cat to read /workspace/pc01-codex.txt once. '
+                         'description': f'Call exec_command once with cmd {SUBSCRIPTION_COMMAND}, '
+                                        'workdir /workspace, shell /usr/bin/bash and login false. '
+                                        'Use a non-interactive process without a PTY. '
                                         'Report only that text. Do not change files or read other data.'})
 
 
@@ -560,11 +563,13 @@ def app_config(home, executor, port, proof, *, tls=False, private_state=False, r
             workspace_config + 'model_provider = "openai"\nforced_login_method = "chatgpt"\n'
             'cli_auth_credentials_store = "file"\nsqlite_home = "/state/tmp"\nlog_dir = "/state/tmp"\n'
             'web_search = "disabled"\ncheck_for_update_on_startup = false\n'
-            'mcp_servers = {}\nproject_doc_max_bytes = 0\n'
+            'mcp_servers = {}\nproject_doc_max_bytes = 0\nallow_login_shell = false\n'
             '[projects."/workspace"]\ntrust_level = "untrusted"\n'
             '[history]\npersistence = "none"\n[analytics]\nenabled = false\n[agents]\nenabled = false\n'
             '[features]\nhooks = false\napps = false\nplugins = false\nshell_snapshot = false\n'
-            'multi_agent_v2 = false\ncode_mode = false\ncode_mode_host = false\nbrowser_use = false\n'
+            'multi_agent_v2 = false\n'
+            'code_mode = { enabled = false, direct_only_tool_namespaces = ["functions"] }\n'
+            'code_mode_host = false\nunified_exec_tty = false\nbrowser_use = false\n'
             'computer_use = false\nskip_host_skill_discovery = true\nskill_mcp_dependency_install = false\n'
             '[shell_environment_policy]\ninherit = "none"\n', encoding='utf-8')
         return descriptors
