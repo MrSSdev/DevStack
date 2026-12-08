@@ -33,6 +33,9 @@ SCOPE = re.compile(r'[0-9a-f]{64}')
 TOKEN = re.compile(r'([A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]{43}')
 CHECKOUTS = {'executor-accept-paperclip-a', 'executor-accept-paperclip-b'}
 WORKER_SECONDS = 25
+SUBSCRIPTION_WORKER_SECONDS = 120
+RUN_ADMISSION_SECONDS = 120
+WRAPPER_SECONDS = 160
 REGISTRY_WAIT_SECONDS = 2
 MAX_REQUEST = 8192
 MAX_API_BODY = 512 * 1024
@@ -51,6 +54,10 @@ SUBSCRIPTION_PROOF = 'Stock ChatGPT subscription turn and executor stdout verifi
 CODEX_PROOF = 'Codex read, edit, application test and stock output stream verified'
 OPERATIONS = {'late write verified', 'write denied (EROFS)', 'create, edit and delete verified',
               BROWSER_PROOF, MAIL_PROOF, CODEX_PROOF, SUBSCRIPTION_PROOF}
+
+
+def worker_seconds(mode):
+    return SUBSCRIPTION_WORKER_SECONDS if mode == CODEX_SUBSCRIPTION else WORKER_SECONDS
 
 
 class Refused(ValueError):
@@ -229,7 +236,7 @@ class PaperclipAPI:
         issue = self.active_issue(deadline=deadline)
         return issue['id'], issue['projectId']
 
-    def active_issue(self, *, deadline=None):
+    def active_issue(self, *, deadline=None, max_age=RUN_ADMISSION_SECONDS):
         health = self.call('health', deadline=deadline)
         if tuple(health.get(k) for k in ('status', 'commit', 'deploymentMode', 'deploymentExposure')) != (
                 'ok', PAPERCLIP_SHA, 'authenticated', 'private'):
@@ -244,7 +251,7 @@ class PaperclipAPI:
                 != (self.run, self.agent, self.company, 'running', 'issue', 'legacy')):
             raise Refused('No active task-bound Process run')
         started = datetime.fromisoformat(run['startedAt'])
-        if started.tzinfo is None or not -2 <= time.time() - started.timestamp() <= 120:
+        if started.tzinfo is None or not -2 <= time.time() - started.timestamp() <= max_age:
             raise Refused('Paperclip run is too old')
         issue_id = uuid(run.get('issueId'))
         snapshot = run.get('contextSnapshot')
@@ -262,7 +269,12 @@ class PaperclipAPI:
         return issue
 
     def report(self, binding, receipt, disconnected):
-        issue = self.active_issue()
+        # A subscription-mode receipt is returned by run_probe only after exact
+        # settlement. Allow that same run to report after the admission window.
+        max_age = RUN_ADMISSION_SECONDS
+        if receipt.get('mode') == CODEX_SUBSCRIPTION:
+            max_age += WRAPPER_SECONDS
+        issue = self.active_issue(max_age=max_age)
         if (issue['id'], issue['projectId']) != binding:
             raise Refused('Paperclip task changed before reporting')
         issue_id, project_id = binding
@@ -779,7 +791,7 @@ def reserve_probe(conn, api, binding, listener, admission_revision):
                 or mode == 'late-write' and grant['profile'] != 'developer'):
             return {'outcome': 'denied'}, None
         marker = {'run_id': api.run, 'mode': mode, 'cap_revision': cap['revision'], 'paperclip_binding': approval,
-                  'deadline': time.clock_gettime_ns(time.CLOCK_BOOTTIME) + WORKER_SECONDS * 1_000_000_000}
+                  'deadline': time.clock_gettime_ns(time.CLOCK_BOOTTIME) + worker_seconds(mode) * 1_000_000_000}
         if mode == CODEX_SUBSCRIPTION:
             claim_run(issue_id, deadline=deadline, subscription=True)
             marker['account_sha256'] = subscription['account_sha256']
@@ -892,7 +904,9 @@ def report_subscription_failure(output_fd):
         match = SUBSCRIPTION_FAILURE_LINE.search(os.pread(output_fd, 4096, 0))
     except OSError:
         pass
-    detail = match[1].decode('ascii') if match else 'unavailable turn=unknown app=unknown exec=unknown'
+    detail = 'unavailable turn=unknown app=unknown exec=unknown'
+    if match and (match[2] is None or int(match[2]) <= SUBSCRIPTION_WORKER_SECONDS * 1000):
+        detail = match[1].decode('ascii')
     log_subscription_diagnostic(detail)
 
 
@@ -1042,7 +1056,7 @@ def wrapper(environ):
     if not all(isinstance(value, str) and 0 < len(value) <= 4096 for value in request.values()):
         raise Refused('Missing Paperclip Process environment')
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-        conn.settimeout(65)
+        conn.settimeout(WRAPPER_SECONDS)
         conn.connect(SOCKET)
         if peer_uid(conn) != 0:
             raise Refused('Unexpected DevStack socket owner')

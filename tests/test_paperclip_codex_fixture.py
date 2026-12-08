@@ -754,12 +754,45 @@ class SubscriptionAccount(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Missing subscription auth storage'):
             fixture.app_sandbox(Path('/unused'), subscription=True)
 
-    def test_subscription_launch_uses_only_two_stdio_processes_and_no_network_listener(self):
+    def test_subscription_launch_accepts_a_late_thread_ack_and_proves_the_read_over_stdio(self):
         worker, app = Mock(), Mock()
         worker.stdin.fileno.return_value = 81
         worker.stdout.fileno.return_value = 82
+        app.stdout.fileno.return_value = 90
         for child in (worker, app):
             child.wait.return_value = child.poll.return_value = 0
+
+        clock = Mock(return_value=1_000_000_000)
+        deadline = 121_000_000_000
+        replies = iter((
+            [{'id': number, 'result': result} for number, result in
+             ((1, {}), (4, self.valid), (5, self.usage), (6, self.valid))],
+            [{'id': 2, 'result': {'thread': {'id': 'thread'}, 'model': fixture.SUBSCRIPTION_MODEL}}],
+            [{'id': 3, 'result': {'turn': {'id': 'turn'}}},
+             self.command_completed(),
+             {'method': 'item/completed', 'params': {'threadId': 'thread', 'turnId': 'turn',
+                                                    'item': {'type': 'agentMessage', 'text': 'before'}}},
+             {'method': 'turn/completed', 'params': {'threadId': 'thread',
+                                                       'turn': {'id': 'turn', 'status': 'completed'}}}],
+        ))
+        read_fd = os.read
+
+        def read(fd, count):
+            if fd != 90:
+                return read_fd(fd, count)
+            return b''.join(json.dumps(frame).encode() + b'\n' for frame in next(replies))
+
+        waits = []
+
+        def ready(reads, _writes, _errors, timeout):
+            if reads == [0]:
+                return [], [], []
+            if reads == [0, app.stdout]:
+                waits.append(timeout)
+                if len(waits) == 2:
+                    clock.return_value += 31_000_000_000
+                return [app.stdout], [], []
+            return [reads[0]], [], []
 
         def spawn(command, **kwargs):
             if command[-1] == 'isolated-executor':
@@ -782,19 +815,23 @@ class SubscriptionAccount(unittest.TestCase):
         output = io.StringIO()
         with TemporaryDirectory() as work, patch.object(fixture, 'validate_subscription_home'), \
                 patch.object(fixture, 'read_released_task', return_value=fixture.subscription_task()), \
-                patch.object(fixture, 'require_live_lease'), patch.object(fixture, 'AppWire') as wire, \
                 patch.object(fixture, 'subscription_resolver') as resolver, \
                 patch('project_isolation_preflight.protected_parents'), patch('project_isolation_preflight.protected_control'), \
                 patch.object(fixture.subprocess, 'Popen', side_effect=spawn) as launch, \
                 patch.object(fixture.socket, 'socket') as listener, \
-                patch.object(fixture.select, 'select', side_effect=lambda reads, *_: ([reads[0]], [], [])), \
+                patch.object(fixture.select, 'select', side_effect=ready), \
+                patch.object(fixture.time, 'clock_gettime_ns', clock), patch.object(fixture.os, 'read', side_effect=read), \
                 redirect_stdout(output):
             resolver.return_value.__enter__.return_value = (('--ro-bind-data', '83', '/etc/resolv.conf'), (83,))
-            wire.return_value.task.return_value = fixture.subscription_receipt('thread', 'call')
-            fixture.run_subscription(Path(work), mapping, account, ['isolated-executor'], (91, 92), 100, self.digest)
+            fixture.run_subscription(Path(work), mapping, account, ['isolated-executor'], (91, 92), deadline, self.digest)
         self.assertEqual(launch.call_count, 2)
         listener.assert_not_called()
+        self.assertEqual(waits, [120.0, 120.0, 89.0])
+        self.assertEqual([json.loads(call.args[0])['method'] for call in app.stdin.write.call_args_list],
+                         ['initialize', 'initialized', 'account/read', 'account/rateLimits/read', 'account/read',
+                          'thread/start', 'turn/start'])
         self.assertIn('ready 1001 1001', output.getvalue())
+        self.assertIn('complete 32000000000', output.getvalue())
 
     def test_subscription_failure_preserves_final_stage_and_turn_state_without_rpc_data(self):
         private = 'Bearer fixture-secret /private/workspace private@example.invalid'
@@ -882,7 +919,7 @@ class SubscriptionAccount(unittest.TestCase):
                     wire.task(fixture.subscription_task(), subscription_account=self.digest)
                 self.assertNotIn('synthetic', str(failed.exception))
                 self.assertEqual(wire.thread_start, expected)
-                self.assertEqual(wire.thread_budget_ms, 99999)
+                self.assertEqual(wire.thread_budget_ms, 120000)
                 self.assertEqual(wire.turn_start, 'not-started')
                 methods = [json.loads(call.args[0])['method'] for call in wire.process.stdin.write.call_args_list]
                 self.assertEqual(methods[-1], 'thread/start')

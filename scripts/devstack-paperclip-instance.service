@@ -18,5 +18,5 @@ PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-RuntimeMaxSec=60s
+RuntimeMaxSec=155s
 TimeoutStopSec=3s

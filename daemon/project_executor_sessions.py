@@ -597,9 +597,9 @@ class DurableSession(RegisteredSession):
         file_limit = str(EXECUTOR_FILE_BYTES)
         paperclip = paperclip_run(self)
         if paperclip is not None:
-            from paperclip_pc01 import CODEX_MODE, CODEX_SUBSCRIPTION, WORKER_SECONDS
+            from paperclip_pc01 import CODEX_MODE, CODEX_SUBSCRIPTION, worker_seconds
 
-            seconds = WORKER_SECONDS
+            seconds = worker_seconds(paperclip['mode'])
             if paperclip['mode'] == CODEX_MODE:
                 # The trusted launcher retains the baseline soft limit. It
                 # sets distinct hard limits for the App Server, fake provider,
