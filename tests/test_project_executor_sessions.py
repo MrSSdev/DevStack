@@ -511,6 +511,7 @@ class LifecycleTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name)
+        self.enterContext(patch.object(sessions, 'PERMITS', self.base / 'permits'))
         self.record = starting()
         self.session = sessions.DurableSession(self.base, SID, self.record)
         self.journal = Mock(base=self.base, records={SID: self.record})
