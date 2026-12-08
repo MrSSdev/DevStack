@@ -26,6 +26,29 @@ def assignment(pilot, row):
         'companyId', 'environmentId', 'leaseId', 'taskId', 'runId', 'issueId', 'agentId', 'projectId')))
 
 
+def prepare_grant(pilot, sessions, controller, task, project):
+    from paperclip_project_cap import read
+
+    policy_path = pilot.CONFIG
+    if policy_path.exists():
+        return
+    policy = {'api_port': 3443, 'api_cert_sha256': '0' * 64, 'company_id': task.company_id,
+              'agent_id': task.agent_id, 'projects': {task.project_id: project},
+              'late_write_issue_ids': [], 'codex_issue_id': task.issue_id}
+    try:
+        sessions.replace_private(policy_path, sessions.encoded(policy))
+        controller('grant', 'developer', project, os.urandom(16).hex(), pilot.AGENT, '--services', '')
+        with sessions.registry_lock():
+            revision = read(project)['revision']
+        controller('set-paperclip-project-cap', project, revision, 'developer')
+    except BaseException:
+        try:
+            controller('grant', 'none', project, pilot.AGENT)
+        finally:
+            policy_path.unlink(missing_ok=True)
+        raise
+
+
 def run(root):
     if (root != Path('/run/devstack-native-runner-ci') or os.geteuid() != 0
             or not sys.flags.isolated or not sys.flags.no_site):
@@ -48,15 +71,7 @@ def run(root):
     control = os.fdopen(0, 'rb', buffering=0, closefd=False)
     initial = pilot.json_object(control.readline(65_536))
     task = assignment(pilot, initial['assignment'])
-    policy_path = pilot.CONFIG
-    if not policy_path.exists():
-        policy = {'api_port': 3443, 'api_cert_sha256': '0' * 64, 'company_id': task.company_id,
-                  'agent_id': task.agent_id, 'projects': {task.project_id: local_project},
-                  'late_write_issue_ids': [], 'codex_issue_id': task.issue_id}
-        sessions.replace_private(policy_path, sessions.encoded(policy))
-        controller('grant', 'developer', local_project, os.urandom(16).hex(), pilot.AGENT, '--services', '')
-        cap = support['Cases'](None, None, None, {}, {support['A']: local_project}, {}, None, None, None)
-        controller('set-paperclip-project-cap', local_project, cap.project_cap()['revision'], 'developer')
+    prepare_grant(pilot, sessions, controller, task, local_project)
     with sessions.registry_lock():
         permit_path = sessions.permit_path(local_project, pilot.AGENT)
         permit = sessions.read_permit(permit_path)
