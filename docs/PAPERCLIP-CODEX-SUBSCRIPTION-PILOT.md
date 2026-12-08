@@ -24,6 +24,12 @@ fails. Do not retry an uncertain run or remove its claim. A confirmed completion
 uses the existing single done-and-receipt transaction. The synthetic expected
 stdout and the stock turn status are checked before settlement.
 
+For failed attempts, the broker journal records the failure stage, the
+available App Server and Exec Server exit statuses, and the local state of
+`turn/start`. `send-started` leaves delivery uncertain. `acknowledged`
+means the App Server returned a turn ID. Neither establishes provider
+inference or billing. A missing diagnostic is reported as unknown.
+
 Use the verified stock Codex 0.170.0 binary and the dedicated
 `devstack-pc01-codex` identity. The mode-0700 Linux home
 `/var/lib/devstack-pc01-codex/home` is mounted only in App Server. Root provides

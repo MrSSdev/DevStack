@@ -35,6 +35,12 @@ SYSTEM_RESOLVER = Path('/etc/resolv.conf')
 WSL_RESOLVER = Path('/mnt/wsl/resolv.conf')
 RESOLVER_BYTES = 16 * 1024
 SUBSCRIPTION_OUTPUT = b'before\n'
+SUBSCRIPTION_FAILURE_LINE = re.compile(
+    rb'^Paperclip subscription failure: ((?:task-release|home-validation|app-config|exec-start|'
+    rb'resolver|app-start|initialize|account-read|included-usage|account-recheck|thread-start|'
+    rb'turn-start|turn-complete|turn-status|stdout-proof|child-exit) '
+    rb'turn=(?:not-started|send-started|acknowledged) app=(?:not-started|pending|-?[0-9]{1,3}) '
+    rb'exec=(?:not-started|pending|-?[0-9]{1,3}))$', re.M)
 BUSINESS_PRO_LITE = 'self_serve_business_prolite'
 TLS_PORT = 43143
 ROUTED_HELPER = CODEX.with_name('routed-fixture.py')
@@ -387,9 +393,13 @@ class AppWire:
         self.deadline = deadline
         self.buffer = b''
         self.stage = 'initialize'
+        self.turn_start = 'not-started'
 
     def send(self, message):
-        self.process.stdin.write(json.dumps(message).encode('utf-8') + b'\n')
+        frame = json.dumps(message).encode('utf-8') + b'\n'
+        if message.get('method') == 'turn/start':
+            self.turn_start = 'send-started'
+        self.process.stdin.write(frame)
         self.process.stdin.flush()
 
     def receive(self):
@@ -455,6 +465,8 @@ class AppWire:
             'sandboxPolicy': {'type': 'externalSandbox', 'networkAccess': 'restricted'},
             'input': [{'type': 'text', 'text': TASK_PREFIX + task.decode('utf-8'), 'text_elements': []}],
         })['turn']['id']
+        if isinstance(turn, str) and turn:
+            self.turn_start = 'acknowledged'
         self.stage = 'turn-complete'
         result_seen = False
         while True:
@@ -797,27 +809,34 @@ def validate_subscription_home(account):
 def run_subscription(work, mapping, account, command, checkout_fds, deadline, expected_account, *, business_workspace=None):
     from project_executor import EXECUTOR_FILE_BYTES
 
-    task = read_released_task(deadline)
-    if task != subscription_task():
-        raise ValueError('Subscription pilot requires the fixed task')
-    validate_subscription_home(account)
-    config = work / 'codex-config'
-    config.mkdir(mode=0o700)
     env = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
-    app = worker = None
-    proof_reader, proof_writer = os.pipe()
+    app = worker = wire = proof_reader = proof_writer = None
+    stage = 'task-release'
     try:
+        task = read_released_task(deadline)
+        if task != subscription_task():
+            raise ValueError('Subscription pilot requires the fixed task')
+        stage = 'home-validation'
+        validate_subscription_home(account)
+        stage = 'app-config'
+        config = work / 'codex-config'
+        config.mkdir(mode=0o700)
+        proof_reader, proof_writer = os.pipe()
+        stage = 'exec-start'
         require_live_lease(deadline)
         worker = subprocess.Popen(file_limit(EXECUTOR_FILE_BYTES, command), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, pass_fds=checkout_fds, cwd='/', env=env,
                                   **identity(mapping.runtime_uid, mapping.runtime_gid))
+        stage = 'app-config'
         descriptors = app_config(config, worker, None, proof_writer, subscription=True,
                                  business_workspace=business_workspace)
         for entry in config.iterdir():
             entry.chmod(0o444)
         config.chmod(0o755)
+        stage = 'resolver'
         require_live_lease(deadline)
         with subscription_resolver() as (resolver_mount, resolver_fds):
+            stage = 'app-start'
             app = subprocess.Popen(app_sandbox(config, private_home=SUBSCRIPTION_HOME, subscription=True,
                                                resolver_mount=resolver_mount),
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -827,18 +846,37 @@ def run_subscription(work, mapping, account, command, checkout_fds, deadline, ex
         worker.stdout.close()
         os.close(proof_writer)
         proof_writer = None
-        AppWire(app, deadline).task(task, subscription_account=expected_account, business_workspace=business_workspace)
+        stage = 'app-rpc'
+        wire = AppWire(app, deadline)
+        wire.task(task, subscription_account=expected_account, business_workspace=business_workspace)
+        stage = 'stdout-proof'
         proofs, _, _ = select.select([proof_reader, 0], [], [], remaining(deadline))
         if proof_reader not in proofs or 0 in proofs or os.read(proof_reader, 1) != b'+':
             raise ValueError('Stock executor did not produce the expected synthetic stdout')
+        stage = 'child-exit'
         app.stdin.close()
         if any(child.wait(timeout=min(5, remaining(deadline))) for child in (app, worker)):
             raise ValueError('Subscription pilot process did not complete as expected')
+    except Exception:
+        if stage == 'app-rpc':
+            stage = wire.stage if wire is not None else 'initialize'
+        turn = wire.turn_start if wire is not None else 'not-started'
+        try:
+            statuses = []
+            for child in (app, worker):
+                code = child.poll() if child is not None else 'not-started'
+                statuses.append(code if code is not None else 'pending')
+            print(f'Paperclip subscription failure: {stage} turn={turn} app={statuses[0]} exec={statuses[1]}',
+                  file=sys.stderr, flush=True)
+        except OSError:
+            pass
+        raise
     finally:
         try:
             stop_children(app, worker)
         finally:
-            os.close(proof_reader)
+            if proof_reader is not None:
+                os.close(proof_reader)
             if proof_writer is not None:
                 os.close(proof_writer)
     require_live_lease(deadline)

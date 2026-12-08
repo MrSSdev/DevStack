@@ -1,7 +1,7 @@
 import base64
 import hashlib
 import io
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import json
 import os
 from pathlib import Path
@@ -493,6 +493,50 @@ class SubscriptionAccount(unittest.TestCase):
         self.assertEqual(launch.call_count, 2)
         listener.assert_not_called()
         self.assertIn('ready 1001 1001', output.getvalue())
+
+    def test_subscription_failure_preserves_final_stage_and_turn_state_without_rpc_data(self):
+        private = 'Bearer fixture-secret /private/workspace private@example.invalid'
+        turn_events = [
+            {'method': 'item/completed', 'params': {'threadId': 'thread', 'turnId': 'turn',
+                                                   'item': {'type': 'agentMessage', 'text': private}}},
+            {'method': 'turn/completed', 'params': {'threadId': 'thread', 'turn': {'id': 'turn', 'status': 'completed'}}},
+        ]
+        replies = [{'id': number, 'result': result} for number, result in
+                   ((1, {}), (4, self.valid), (5, self.usage), (6, self.valid), (2, {'thread': {'id': 'thread'}}),
+                    (3, {'turn': {'id': 'turn'}}))]
+        for case, frames, stage, turn, app_exit in (
+                ('spawn', [], 'app-start', 'not-started', 'not-started'),
+                ('mount', [OSError(private)], 'initialize', 'not-started', '1'),
+                ('missing-reply', [*replies[:-1], TimeoutError(private)], 'turn-start', 'send-started', 'pending'),
+                ('acknowledged', [*replies, OSError(private)], 'turn-complete', 'acknowledged', '0'),
+                ('missing-stdout', [*replies, *turn_events], 'stdout-proof', 'acknowledged', '0')):
+            with self.subTest(case=case), TemporaryDirectory() as work:
+                worker, app = Mock(), Mock()
+                worker.stdin.fileno.return_value = 81
+                worker.stdout.fileno.return_value = 82
+                worker.poll.return_value = -9
+                app.poll.return_value = int(app_exit) if app_exit.isdigit() else None
+                children = [worker, OSError(private) if case == 'spawn' else app]
+                account = SimpleNamespace(pw_uid=1003, pw_gid=1003)
+                mapping = SimpleNamespace(runtime_uid=1001, runtime_gid=1001)
+                output = io.StringIO()
+                with patch.object(fixture, 'validate_subscription_home'), \
+                        patch.object(fixture, 'read_released_task', return_value=fixture.subscription_task()), \
+                        patch.object(fixture, 'require_live_lease'), \
+                        patch.object(fixture, 'subscription_resolver', return_value=nullcontext((('fixture-resolver',), ()))), \
+                        patch.object(fixture, 'app_sandbox', return_value=['fixture-app']), \
+                        patch.object(fixture.subprocess, 'Popen', side_effect=children) as launch, \
+                        patch.object(fixture.AppWire, 'receive', side_effect=frames), \
+                        patch.object(fixture.select, 'select', return_value=([], [], [])), \
+                        patch.object(fixture, 'stop_children') as cleanup, redirect_stderr(output):
+                    with self.assertRaises((OSError, ValueError)):
+                        fixture.run_subscription(Path(work), mapping, account, ['fixture-exec'], (), 100, self.digest)
+                    cleanup.assert_called_once_with(None if case == 'spawn' else app, worker)
+                self.assertEqual(launch.call_count, 2)
+                self.assertEqual(output.getvalue(),
+                                 f'Paperclip subscription failure: {stage} turn={turn} app={app_exit} exec=-9\n')
+                self.assertEqual(sum(b'"turn/start"' in call.args[0] for call in app.stdin.write.call_args_list),
+                                 int(turn != 'not-started'))
 
     def test_subscription_resolver_keeps_protected_path_validation_outside_wsl(self):
         with TemporaryDirectory() as work:

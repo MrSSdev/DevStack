@@ -1,7 +1,8 @@
 import base64
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -285,6 +286,21 @@ class PaperclipDispatch(unittest.TestCase):
             pilot.claim_run(OTHER)
             with self.assertRaisesRegex(pilot.Refused, 'assignment was already claimed'):
                 pilot.claim_run(ISSUE, subscription=True)
+
+    def test_subscription_diagnostic_reports_only_allowed_fields_or_unknown(self):
+        marker = b'Paperclip subscription failure: turn-start turn=send-started app=pending exec=-9\n'
+        private = b'Bearer fixture-secret /private/workspace private@example.invalid'
+        for raw, expected in (
+                (private + b'\n' + marker + private, 'turn-start turn=send-started app=pending exec=-9'),
+                (marker.rstrip() + b' ' + private + b'\n', 'unavailable turn=unknown app=unknown exec=unknown'),
+                (marker.replace(b'turn-start', b'private-workspace'), 'unavailable turn=unknown app=unknown exec=unknown'),
+                (marker.replace(b'send-started', b'invented-state'), 'unavailable turn=unknown app=unknown exec=unknown'),
+                (OSError(private), 'unavailable turn=unknown app=unknown exec=unknown')):
+            with self.subTest(expected=expected), redirect_stderr(io.StringIO()) as output, \
+                    patch.object(pilot.os, 'pread', side_effect=[raw]) as read:
+                pilot.report_subscription_failure(72)
+                read.assert_called_once_with(72, 4096, 0)
+                self.assertEqual(output.getvalue(), f'DevStack PC-01 subscription diagnostic: {expected}\n')
 
     def test_subscription_rejects_other_issue_before_claim_or_reporting(self):
         policy = {**POLICY, 'codex_subscription': {'issue_id': ISSUE, 'account_sha256': 'a' * 64}}
