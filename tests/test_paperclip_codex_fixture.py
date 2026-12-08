@@ -407,6 +407,7 @@ class SubscriptionAccount(unittest.TestCase):
                                             fixture.EXEC_CODEX, 'exec-server', '--listen', 'stdio'])
                 self.assertNotIn(str(fixture.SUBSCRIPTION_HOME), cmd)
                 self.assertNotIn(fixture.APP_HOME, cmd)
+                self.assertNotIn(fixture.APP_AUTH, cmd)
                 self.assertNotIn('CODEX_HOME', cmd)
                 launch.assert_called_once_with(checkout, mapping, account, cmd, (80, 81), 100, self.digest,
                                                business_workspace=None)
@@ -457,10 +458,21 @@ class SubscriptionAccount(unittest.TestCase):
                              ('/state/tmp', fixture.APP_HOME, '/state'))
             state = cmd.index('/state')
             self.assertEqual(cmd[state - 5:state], ['--perms', '0700', '--size', str(fixture.APP_STATE_BYTES), '--tmpfs'])
+            source = cmd.index(str(fixture.SUBSCRIPTION_HOME))
+            self.assertEqual(cmd[source - 1:source + 2], ['--bind', str(fixture.SUBSCRIPTION_HOME), '/state/auth'])
+            self.assertEqual(cmd.count(str(fixture.SUBSCRIPTION_HOME)), 1)
+            for name in ('auth.json', 'auth.lock'):
+                target = cmd.index(f'/state/auth/{name}')
+                self.assertEqual(cmd[target - 1:target + 2], ['--symlink', f'/state/auth/{name}', f'/state/home/{name}'])
+            self.assertNotIn('/state/auth', fixture_cmd)
             for mount in ('/etc/resolv.conf', '/etc/hosts', str(fixture.SYSTEM_CA),
                           '/etc/codex/requirements.toml', fixture.APP_HOME + '/.env'):
                 self.assertTrue(any(cmd[i:i+1] == ['--ro-bind'] and cmd[i+2] == mount for i in range(len(cmd) - 2)))
             self.assertEqual(cmd[-4:], [fixture.EXEC_CODEX, 'app-server', '--listen', 'stdio://'])
+
+    def test_subscription_app_requires_a_separate_auth_store(self):
+        with self.assertRaisesRegex(ValueError, 'Missing subscription auth storage'):
+            fixture.app_sandbox(Path('/unused'), subscription=True)
 
     def test_subscription_launch_uses_only_two_stdio_processes_and_no_network_listener(self):
         worker, app = Mock(), Mock()

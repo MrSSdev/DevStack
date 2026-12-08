@@ -52,6 +52,7 @@ EXEC_CODEX = '/opt/pc01-codex'
 APP_FILE_BYTES = 4 * 1024 * 1024
 APP_STATE_BYTES = 16 * 1024 * 1024
 APP_HOME = '/state/home'
+APP_AUTH = '/state/auth'
 APP_RELAY = '/opt/pc01-codex-relay.py'
 PRIVATE_ROOT = Path('/run/devstack-pc01-codex-private-ci')
 PRIVATE_BYTES = 8 * 1024 * 1024
@@ -706,7 +707,16 @@ def app_sandbox(config, *, tls=False, private_home=None, subscription=False, res
                  '--perms', '0700', '--dir', '/state/tmp',
                  '--symlink', '/state/tmp', '/tmp',
                  '--ro-bind', str(CODEX), EXEC_CODEX, '--ro-bind', __file__, APP_RELAY))
-    if private_home is not None:
+    if subscription:
+        if private_home is None:
+            raise ValueError('Missing subscription auth storage')
+        argv.extend(('--bind', str(private_home), APP_AUTH))
+        # Stock file storage resolves auth.json before atomic replacement and
+        # derives its commit lock from that target. The legacy lock is opened
+        # relative to CODEX_HOME, so it also needs a link to the same store.
+        for name in ('auth.json', 'auth.lock'):
+            argv.extend(('--symlink', APP_AUTH + '/' + name, APP_HOME + '/' + name))
+    elif private_home is not None:
         argv.extend(('--bind', str(private_home), APP_HOME))
     for name in ('config.toml', 'environments.toml'):
         argv.extend(('--ro-bind', str(config / name), APP_HOME + '/' + name))

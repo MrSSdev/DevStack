@@ -66,12 +66,14 @@ standard symlink, root-owned sticky tmpfs and root-owned regular file.
 Leave automatic resolver generation enabled for WSL DNS tunneling.
 
 The App Server starts with an empty environment and a read-only empty file
-over its persistent `CODEX_HOME/.env`. The root-generated
-configuration disables MCP, hooks and alternate execution, and selects one
-stdio environment with no local fallback. The Exec Server stays in the
-existing read-only checkout sandbox, with its own network namespace, socket
-filter and no App Server home or auth mounts. Stop and revoke still drain
-the exact session cgroup.
+at `.env` in its ephemeral `CODEX_HOME`. Its separate persistent auth
+directory is mounted only in the App Server. Fixed links in the ephemeral
+home let stock file storage replace `auth.json` atomically beside its commit
+lock. The root-generated configuration disables MCP, hooks and alternate
+execution and selects one stdio environment with no local fallback. The Exec
+Server stays in the existing read-only checkout sandbox with its own network
+namespace and socket filter. Only the App Server can access its home and
+auth mounts. Stop and revoke still drain the exact session cgroup.
 
 ## Owner handoff after CI and review
 
@@ -99,9 +101,9 @@ The persistent home accepts stock private auth files and empty configuration
 mount placeholders only. It also accepts the exact empty mode-0600
 `auth.json.lock` with the dedicated owner and one link. Stock Codex uses
 that lock during credential commits. Preserve it together with `auth.json`
-and `auth.lock`. App Server places `HOME`, logs and SQLite in its private
-ephemeral mount, with `TMPDIR` set to the parent of its mounted `CODEX_HOME`.
-Stock 0.170.0 then skips creating optional arg0 aliases in persistent state.
+and `auth.lock`. App Server places `CODEX_HOME`, `HOME`, logs and SQLite in
+its private ephemeral mount. It sets `TMPDIR` to the parent of `CODEX_HOME`
+so stock 0.170.0 skips creating optional arg0 aliases.
 
 ### Existing sign-in residue (requires separate approval)
 
