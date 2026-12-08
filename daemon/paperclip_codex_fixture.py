@@ -642,7 +642,8 @@ class AppWire:
                 if select.select([0], [], [], 0)[0]:
                     raise ValueError('Subscription lease ended before dispatch')
                 self.stage = 'included-usage'
-                require_included_usage(self.request(5, 'account/rateLimits/read', {}), account_id,
+                usage = self.request(5, 'account/rateLimits/read', {'excludeResetCreditDetails': True})
+                require_included_usage(usage, account_id,
                                        business_pro_lite=business_workspace is not None)
                 # The quota reply identifies the account but does not expose
                 # its user ID. Recheck the enrolled identity after that call.

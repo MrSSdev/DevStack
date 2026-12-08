@@ -571,6 +571,8 @@ class SubscriptionAccount(unittest.TestCase):
         self.assertEqual(wire.request.call_args_list[4].args[2]['model'], 'gpt-6.1-terra')
         for index in (1, 3):
             self.assertEqual(wire.request.call_args_list[index].args[2], {'refreshToken': False})
+        self.assertEqual(wire.request.call_args_list[2].args,
+                         (5, 'account/rateLimits/read', {'excludeResetCreditDetails': True}))
         self.assertEqual(wire.request.call_args.args[2]['sandboxPolicy'],
                          {'type': 'externalSandbox', 'networkAccess': 'restricted'})
 
@@ -626,12 +628,16 @@ class SubscriptionAccount(unittest.TestCase):
         self.assertEqual([call.args[1] for call in wire.request.call_args_list], ['initialize', 'account/read'])
 
     def test_subscription_rejects_unconfirmed_allowance_or_available_paid_credits(self):
-        for fields in ({'ordinaryUsageAllowed': None}, {'ordinaryUsageAllowed': False},
-                       {'accountId': None}, {'accountId': 'different-account'},
-                       {'rateLimits': {'credits': None}},
-                       {'rateLimits': {'credits': {'hasCredits': True, 'unlimited': False}}},
-                       {'rateLimitsByLimitId': {'codex': {'credits': {'hasCredits': False, 'unlimited': True}}}}):
-            usage = {**self.usage, **fields}
+        invalid_usage = (
+            {'ordinaryUsageAllowed': None}, {'ordinaryUsageAllowed': False},
+            {'accountId': None}, {'accountId': 'different-account'},
+            {'rateLimits': {'credits': None}},
+            {'rateLimits': {'credits': {'hasCredits': True, 'unlimited': False}}},
+            {'rateLimitsByLimitId': {'codex': {'credits': {'hasCredits': False, 'unlimited': True}}}},
+        )
+        responses = [{**self.usage, **fields} for fields in invalid_usage]
+        responses.append(fixture.AppWireError('rpc-rejected', 'Synthetic usage error'))
+        for usage in responses:
             with self.subTest(usage=usage):
                 wire = self.wire(self.valid, usage)
                 with patch.object(fixture, 'require_live_lease'), \
@@ -639,6 +645,9 @@ class SubscriptionAccount(unittest.TestCase):
                     wire.task(fixture.subscription_task(), subscription_account=self.digest)
                 self.assertEqual([call.args[1] for call in wire.request.call_args_list],
                                  ['initialize', 'account/read', 'account/rateLimits/read'])
+                self.assertEqual(wire.request.call_args.args,
+                                 (5, 'account/rateLimits/read', {'excludeResetCreditDetails': True}))
+                self.assertEqual(wire.turn_start, 'not-started')
 
     def test_subscription_preparation_uses_existing_read_only_stdio_executor(self):
         resources = Mock()
