@@ -24,6 +24,15 @@ fails. Do not retry an uncertain run or remove its claim. A confirmed completion
 uses the existing single done-and-receipt transaction. The synthetic expected
 stdout and the stock turn status are checked before settlement.
 
+The native read-only run has a single 120-second `CLOCK_BOOTTIME` work
+budget from reservation, including launch, account checks and proof. Install
+and reload the updated broker unit using the PC-01 operator instructions so its
+outer lifetime is 155 seconds. In the dedicated subscription agent's Process
+configuration use `timeoutSec: 160` with the existing `graceSec: 3`. Allow at
+least 170 seconds from assignment to observe admission and settlement. Keep
+exact Stop/revoke armed and close the temporary grant as soon as the attempt
+ends. The model-free and offline fixture work budgets are still 25 seconds.
+
 For failed attempts, the broker journal records the failure stage, the
 available App Server and Exec Server exit statuses, and the local state of
 `turn/start`. `send-started` leaves delivery uncertain. `acknowledged`

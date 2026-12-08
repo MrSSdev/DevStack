@@ -51,7 +51,7 @@ SUBSCRIPTION_FAILURE_LINE = re.compile(
     rb'turn=(?:not-started|send-started|acknowledged) app=(?:not-started|pending|-?[0-9]{1,3}) '
     rb'exec=(?:not-started|pending|-?[0-9]{1,3})'
     rb'(?: thread_start=(?:not-sent|rpc-rejected|lease-expired|transport|unexpected-callback|'
-    rb'unexpected-response|model-mismatch|acknowledged) thread_budget_ms=[0-9]{1,5})?)$', re.M)
+    rb'unexpected-response|model-mismatch|acknowledged) thread_budget_ms=([0-9]{1,6}))?)$', re.M)
 BUSINESS_PRO_LITE = 'self_serve_business_prolite'
 TLS_PORT = 43143
 ROUTED_HELPER = CODEX.with_name('routed-fixture.py')
@@ -598,7 +598,9 @@ class AppWire:
 
     def start_thread(self, model, *, subscription):
         if subscription:
-            self.thread_budget_ms = min(99999, int(remaining(self.deadline) * 1000))
+            from paperclip_pc01 import SUBSCRIPTION_WORKER_SECONDS
+
+            self.thread_budget_ms = min(SUBSCRIPTION_WORKER_SECONDS * 1000, int(remaining(self.deadline) * 1000))
         try:
             started = self.request(2, 'thread/start', {
                 'model': model, 'approvalPolicy': 'never', 'sandbox': 'read-only',

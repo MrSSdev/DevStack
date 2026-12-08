@@ -1,6 +1,6 @@
 import base64
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
@@ -198,12 +198,25 @@ class PaperclipAuthority(unittest.TestCase):
         receipt = {'outcome': 'passed', 'session_id': SID, 'generation': GENERATION, 'profile': 'read-only',
                    'mode': pilot.CODEX_SUBSCRIPTION, 'operation': pilot.SUBSCRIPTION_PROOF, 'task_sha256': 'b' * 64}
         rows = api_rows()
+        rows[2]['startedAt'] = (datetime.now(timezone.utc) - timedelta(seconds=121)).isoformat()
         rows[-1]['status'] = 'in_progress'
+        with patch.object(api, 'call', side_effect=rows), self.assertRaisesRegex(pilot.Refused, 'run is too old'):
+            api.active_context()
+        for index, changed in ((2, {'status': 'cancelled'}), (3, {'executionRunId': OTHER}),
+                               (3, {'assigneeAgentId': OTHER}), (3, {'projectId': OTHER})):
+            changed_rows = [{**row, **changed} if i == index else row for i, row in enumerate(rows)]
+            with self.subTest(changed=changed), patch.object(api, 'call', side_effect=changed_rows) as call, \
+                    self.assertRaises(pilot.Refused):
+                api.report((ISSUE, PROJECT), receipt.copy(), lambda: False)
+            self.assertTrue(all(entry.kwargs.get('method') != 'PATCH' for entry in call.call_args_list))
         with patch.object(pilot, 'load_policy', return_value=policy), \
                 patch.object(api, 'call', side_effect=[*rows, saved]) as call:
-            self.assertEqual(api.report((ISSUE, PROJECT), receipt, lambda: False), COMMENT)
+            self.assertEqual(api.report((ISSUE, PROJECT), receipt.copy(), lambda: False), COMMENT)
         self.assertEqual(call.call_count, 5)
         call.assert_called_with('issues/' + ISSUE, {'status': 'done', 'comment': body}, method='PATCH')
+        rows[2]['startedAt'] = (datetime.now(timezone.utc) - timedelta(seconds=281)).isoformat()
+        with patch.object(api, 'call', side_effect=rows), self.assertRaisesRegex(pilot.Refused, 'run is too old'):
+            api.report((ISSUE, PROJECT), receipt, lambda: False)
 
     def test_read_only_completion_uses_one_status_and_receipt_patch(self):
         policy = {**POLICY, 'complete_read_only_issue_id': ISSUE}
@@ -298,7 +311,9 @@ class PaperclipDispatch(unittest.TestCase):
                  'thread-start turn=not-started app=pending exec=-9 thread_start=lease-expired thread_budget_ms=700'),
                 (extended.replace(b'lease-expired', b'invented-state'),
                  'unavailable turn=unknown app=unknown exec=unknown'),
-                (extended.replace(b'700', b'100000'), 'unavailable turn=unknown app=unknown exec=unknown'),
+                (extended.replace(b'700', b'120000'),
+                 'thread-start turn=not-started app=pending exec=-9 thread_start=lease-expired thread_budget_ms=120000'),
+                (extended.replace(b'700', b'120001'), 'unavailable turn=unknown app=unknown exec=unknown'),
                 (extended.rstrip() + b' ' + private + b'\n', 'unavailable turn=unknown app=unknown exec=unknown'),
                 (marker.rstrip() + b' ' + private + b'\n', 'unavailable turn=unknown app=unknown exec=unknown'),
                 (marker.replace(b'turn-start', b'private-workspace'), 'unavailable turn=unknown app=unknown exec=unknown'),
@@ -431,11 +446,13 @@ class PaperclipDispatch(unittest.TestCase):
                     patch.object(sessions, 'read_permit', return_value=permit), \
                     patch.object(sessions, 'lookup', return_value=session), \
                     patch.object(sessions, 'dispatch', return_value={'state': 'starting'}) as dispatch, \
-                    patch.object(sessions, 'private_file', return_value=44):
+                    patch.object(sessions, 'private_file', return_value=44), \
+                    patch.object(pilot.time, 'clock_gettime_ns', return_value=1_000_000_000):
                 pilot.reserve_probe(None, api, (ISSUE, PROJECT), None, 'fixture')
                 eligible = profile == 'read-only' and slug.endswith('-a')
                 if eligible:
                     self.assertEqual(dispatch.call_args.kwargs['paperclip']['mode'], pilot.CODEX_SUBSCRIPTION)
+                    self.assertEqual(dispatch.call_args.kwargs['paperclip']['deadline'], 121_000_000_000)
                     self.assertEqual(dispatch.call_args.kwargs['paperclip']['account_sha256'], 'a' * 64)
                     self.assertEqual(dispatch.call_args.kwargs['paperclip']['business_prolite_workspace_id'], workspace)
                     self.assertEqual(claim.call_count, 2)
@@ -446,17 +463,20 @@ class PaperclipDispatch(unittest.TestCase):
                     claim.assert_called_once_with(RUN, deadline=123)
 
     def test_subscription_session_preserves_normal_wsl_network_and_fixture_isolated_loopback(self):
-        for mode, private in ((pilot.CODEX_SUBSCRIPTION, False), (pilot.CODEX_MODE, True)):
+        for mode, private, seconds in ((pilot.CODEX_SUBSCRIPTION, False, 120), (pilot.CODEX_MODE, True, 25),
+                                       ('probe', False, 25)):
             session = sessions.DurableSession(Path('/unused'), SID, {'request': {'profile': 'read-only'}, 'nonce': 'fixture'})
             with self.subTest(mode=mode), patch.object(sessions, 'paperclip_run', return_value={'mode': mode}), \
                     patch.object(sessions, 'run') as command:
                 session.enqueue()
-            argv = command.call_args.args[0]
-            self.assertEqual('--property=PrivateNetwork=yes' in argv, private)
-            self.assertIn('--property=KillMode=control-group', argv)
-            if not private:
-                from paperclip_codex_fixture import APP_FILE_BYTES
-                self.assertIn(f'--property=LimitFSIZE={sessions.EXECUTOR_FILE_BYTES}:{APP_FILE_BYTES}', argv)
+                argv = command.call_args.args[0]
+                self.assertEqual('--property=PrivateNetwork=yes' in argv, private)
+                self.assertIn('--property=KillMode=control-group', argv)
+                self.assertIn(f'--property=RuntimeMaxSec={seconds}s', argv)
+                self.assertIn('--property=TimeoutStopSec=3s', argv)
+                if mode == pilot.CODEX_SUBSCRIPTION:
+                    from paperclip_codex_fixture import APP_FILE_BYTES
+                    self.assertIn(f'--property=LimitFSIZE={sessions.EXECUTOR_FILE_BYTES}:{APP_FILE_BYTES}', argv)
 
     def test_no_grant_never_dispatches(self):
         conn, wrapper = socket.socketpair()
@@ -811,6 +831,20 @@ class PaperclipSettlementRecovery(unittest.TestCase):
         self.assertTrue(self.output.exists())
         self.drain.assert_not_called()
 
+    def test_exact_stop_drains_subscription_with_the_full_budget_still_available(self):
+        deadline = time.clock_gettime_ns(time.CLOCK_BOOTTIME) + 120_000_000_000
+        self.marker.write_bytes(sessions.encoded({
+            'run_id': RUN, 'mode': pilot.CODEX_SUBSCRIPTION, 'deadline': deadline,
+            'account_sha256': 'a' * 64, 'cap_revision': 'd' * 32, 'paperclip_binding': 'e' * 64,
+        }))
+        with patch.object(sessions, 'paperclip_cap_stop_reason', return_value=None):
+            receipt = self.stop_from_cli()
+        self.assertEqual((receipt['state'], receipt['outcome'], receipt['settlement']),
+                         ('authorized', 'stopped', 'confirmed'))
+        self.drain.assert_called()
+        self.assertFalse(self.marker.exists())
+        self.assertGreater(pilot.seconds_left(deadline), 100)
+
     def test_intent_write_failure_leaves_exact_marker_and_unconfirmed_receipt(self):
         with patch.object(pilot, 'prepare_settlement', side_effect=OSError('ledger unavailable')):
             with self.assertRaisesRegex(OSError, 'ledger unavailable'):
@@ -1046,7 +1080,8 @@ class PaperclipWorkerLease(unittest.TestCase):
     def test_wrapper_disconnect_fences_an_open_lease_without_registry_progress(self):
         conn, wrapper = socket.socketpair()
         broker, worker = socket.socketpair()
-        with conn, wrapper, broker, worker, pilot.WorkerLease(conn, broker, self.deadline(4)) as lease:
+        deadline = self.deadline(pilot.SUBSCRIPTION_WORKER_SECONDS)
+        with conn, wrapper, broker, worker, pilot.WorkerLease(conn, broker, deadline) as lease:
             wrapper.close()
             worker.settimeout(2)
             self.assertEqual(worker.recv(1), b'')
