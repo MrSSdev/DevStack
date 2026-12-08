@@ -302,6 +302,69 @@ class PaperclipDispatch(unittest.TestCase):
                 read.assert_called_once_with(72, 4096, 0)
                 self.assertEqual(output.getvalue(), f'DevStack PC-01 subscription diagnostic: {expected}\n')
 
+    def test_subscription_diagnostic_reads_pinned_output_after_exact_stop_attempt(self):
+        marker = {'mode': pilot.CODEX_SUBSCRIPTION,
+                  'deadline': time.clock_gettime_ns(time.CLOCK_BOOTTIME) + 2_000_000_000}
+        line = b'Paperclip subscription failure: turn-start turn=send-started app=pending exec=-9\n'
+        for stop_failed in (False, True):
+            with self.subTest(stop_failed=stop_failed), tempfile.TemporaryDirectory() as work:
+                path = Path(work) / 'output'
+                path.touch()
+                fd = os.open(path, os.O_RDONLY)
+                conn, wrapper = socket.socketpair()
+                log = io.StringIO()
+
+                def stop(session, run, output_fd, **_):
+                    self.assertEqual((session, run, output_fd), (SID, RUN, fd))
+                    self.assertEqual(log.getvalue(), '')
+                    path.write_bytes(line)
+                    path.unlink()
+                    path.write_bytes(b'private replacement data')
+                    if stop_failed:
+                        raise sessions.SessionError('synthetic stop failure')
+                    return {'settlement': 'confirmed', 'outcome': 'stopped'}
+
+                reserved = {'session_id': SID, 'outcome': 'stopped'}, (marker, fd)
+                with conn, wrapper, redirect_stderr(log), \
+                        patch.object(pilot, 'reserve_probe', return_value=reserved), \
+                        patch.object(sessions, 'stop_paperclip_run', side_effect=stop) as settle:
+                    wrapper.close()
+                    if stop_failed:
+                        with self.assertRaisesRegex(sessions.SessionError, 'synthetic stop failure'):
+                            pilot.run_probe(conn, SimpleNamespace(run=RUN), (ISSUE, PROJECT))
+                    else:
+                        result = pilot.run_probe(conn, SimpleNamespace(run=RUN), (ISSUE, PROJECT))
+                        self.assertEqual(result['outcome'], 'stopped')
+                settle.assert_called_once()
+                self.assertEqual(log.getvalue(),
+                                 'DevStack PC-01 subscription diagnostic: turn-start turn=send-started app=pending exec=-9\n')
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+
+    def test_subscription_terminal_dispatch_reports_unit_start_refusal_without_private_details(self):
+        policy = {**POLICY, 'codex_subscription': {'issue_id': ISSUE, 'account_sha256': 'a' * 64}}
+        api = SimpleNamespace(policy=policy, run=RUN)
+        approval = caps.project_binding(LOCAL, policy)
+        cap = {'profile': 'read-only', 'revision': 'd' * 32, 'draining': False, 'binding': approval}
+        grant = {'session_id': SID, 'generation': GENERATION, 'profile': 'read-only'}
+        permit = {'request': grant, 'binding': {'path': '/tmp/executor-accept-paperclip-a'},
+                  'paperclip_binding': approval}
+        session = SimpleNamespace(request=lambda: grant, entry={'state': 'authorized', 'paperclip_binding': approval})
+        with patch.object(pilot, 'admission_locks', return_value=nullcontext(123)), \
+                patch.object(pilot, 'load_policy', return_value=policy), patch.object(pilot, 'claim_run') as claim, \
+                patch.object(caps, 'read', return_value=cap), patch.object(sessions, 'Journal'), \
+                patch.object(sessions, 'read_permit', return_value=permit), \
+                patch.object(sessions, 'lookup', return_value=session), \
+                patch.object(sessions, 'dispatch', return_value={'state': 'failed', 'reason': 'private detail'}) as dispatch, \
+                patch.object(sessions, 'private_file') as output_file, redirect_stderr(io.StringIO()) as log:
+            self.assertEqual(pilot.reserve_probe(None, api, (ISSUE, PROJECT), None, 'fixture'),
+                             ({'outcome': 'probe-failed'}, None))
+        dispatch.assert_called_once()
+        claim.assert_any_call(ISSUE, deadline=123, subscription=True)
+        output_file.assert_not_called()
+        self.assertEqual(log.getvalue(),
+                         'DevStack PC-01 subscription diagnostic: unit-start-refused turn=not-started app=not-started exec=not-started\n')
+
     def test_subscription_rejects_other_issue_before_claim_or_reporting(self):
         policy = {**POLICY, 'codex_subscription': {'issue_id': ISSUE, 'account_sha256': 'a' * 64}}
         api = Mock(policy=policy, run=RUN)
