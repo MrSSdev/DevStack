@@ -798,12 +798,15 @@ class SubscriptionAccount(unittest.TestCase):
                    ((1, {}), (4, self.valid), (5, self.usage), (6, self.valid),
                     (2, {'thread': {'id': 'thread'}, 'model': 'gpt-6.1-terra'}),
                     (3, {'turn': {'id': 'turn'}}))]
-        for case, frames, stage, turn, app_exit in (
-                ('spawn', [], 'app-start', 'not-started', 'not-started'),
-                ('mount', [OSError(private)], 'initialize', 'not-started', '1'),
-                ('missing-reply', [*replies[:-1], TimeoutError(private)], 'turn-start', 'send-started', 'pending'),
-                ('acknowledged', [*replies, OSError(private)], 'turn-complete', 'acknowledged', '0'),
-                ('missing-stdout', [*replies, *turn_events], 'stdout-proof', 'acknowledged', '0')):
+        for case, frames, stage, turn, app_exit, thread_status in (
+                ('spawn', [], 'app-start', 'not-started', 'not-started', 'not-sent'),
+                ('mount', [OSError(private)], 'initialize', 'not-started', '1', 'not-sent'),
+                ('thread-rejected', [*replies[:4], {'id': 2, 'error': {'message': private}}],
+                 'thread-start', 'not-started', '0', 'rpc-rejected'),
+                ('missing-reply', [*replies[:-1], TimeoutError(private)],
+                 'turn-start', 'send-started', 'pending', 'acknowledged'),
+                ('acknowledged', [*replies, OSError(private)], 'turn-complete', 'acknowledged', '0', 'acknowledged'),
+                ('missing-stdout', [*replies, *turn_events], 'stdout-proof', 'acknowledged', '0', 'acknowledged')):
             with self.subTest(case=case), TemporaryDirectory() as work:
                 worker, app = Mock(), Mock()
                 worker.stdin.fileno.return_value = 81
@@ -818,6 +821,7 @@ class SubscriptionAccount(unittest.TestCase):
                 with patch.object(fixture, 'validate_subscription_home'), \
                         patch.object(fixture, 'read_released_task', return_value=fixture.subscription_task()), \
                         patch.object(fixture, 'require_live_lease'), \
+                        patch.object(fixture, 'remaining', return_value=4.25), \
                         patch.object(fixture, 'subscription_resolver', return_value=nullcontext((('fixture-resolver',), ()))), \
                         patch.object(fixture, 'app_sandbox', return_value=['fixture-app']), \
                         patch.object(fixture.subprocess, 'Popen', side_effect=children) as launch, \
@@ -828,10 +832,51 @@ class SubscriptionAccount(unittest.TestCase):
                         fixture.run_subscription(Path(work), mapping, account, ['fixture-exec'], (), 100, self.digest)
                     cleanup.assert_called_once_with(None if case == 'spawn' else app, worker)
                 self.assertEqual(launch.call_count, 2)
-                self.assertEqual(output.getvalue(),
-                                 f'Paperclip subscription failure: {stage} turn={turn} app={app_exit} exec=-9\n')
+                budget = 0 if thread_status == 'not-sent' else 4250
+                self.assertEqual(output.getvalue(), f'Paperclip subscription failure: {stage} '
+                                 f'turn={turn} app={app_exit} exec=-9 thread_start={thread_status} thread_budget_ms={budget}\n')
                 self.assertEqual(sum(b'"turn/start"' in call.args[0] for call in app.stdin.write.call_args_list),
                                  int(turn != 'not-started'))
+
+    def test_subscription_thread_start_classifies_failed_wire_responses_before_any_turn(self):
+        prefix = b''.join(json.dumps({'id': number, 'result': result}).encode() + b'\n'
+                          for number, result in ((1, {}), (4, self.valid), (5, self.usage), (6, self.valid)))
+        for case, frame, expected in (
+                ('rejected', {'id': 2, 'error': {'message': 'synthetic rejection'}}, 'rpc-rejected'),
+                ('deadline', None, 'lease-expired'),
+                ('eof', None, 'transport'),
+                ('send-error', None, 'transport'),
+                ('callback', {'id': 88, 'method': 'synthetic/callback'}, 'unexpected-callback'),
+                ('wrong-reply', {'id': 99, 'result': {}}, 'unexpected-response'),
+                ('missing-result', {'id': 2}, 'unexpected-response'),
+                ('invalid-json', b'{', 'unexpected-response'),
+                ('invalid-thread', {'id': 2, 'result': {'model': fixture.SUBSCRIPTION_MODEL}}, 'unexpected-response'),
+                ('wrong-model', {'id': 2, 'result': {'thread': {'id': 'synthetic'}, 'model': 'different'}},
+                 'model-mismatch')):
+            with self.subTest(case=case):
+                wire = AppWire(Mock(), 100)
+                wire.buffer = prefix
+                if frame is not None:
+                    wire.buffer += (frame if isinstance(frame, bytes) else json.dumps(frame).encode()) + b'\n'
+                def ready(descriptors, *_):
+                    return ([wire.process.stdout] if case == 'eof' and len(descriptors) == 2 else [], [], [])
+                if case == 'send-error':
+                    def write(raw):
+                        if json.loads(raw)['method'] == 'thread/start':
+                            raise OSError('synthetic private transport error')
+                    wire.process.stdin.write.side_effect = write
+                with patch.object(fixture, 'require_live_lease'), \
+                        patch.object(fixture, 'remaining', return_value=200), \
+                        patch.object(fixture.select, 'select', side_effect=ready), \
+                        patch.object(fixture.os, 'read', return_value=b''), self.assertRaises(ValueError) as failed:
+                    wire.task(fixture.subscription_task(), subscription_account=self.digest)
+                self.assertNotIn('synthetic', str(failed.exception))
+                self.assertEqual(wire.thread_start, expected)
+                self.assertEqual(wire.thread_budget_ms, 99999)
+                self.assertEqual(wire.turn_start, 'not-started')
+                methods = [json.loads(call.args[0])['method'] for call in wire.process.stdin.write.call_args_list]
+                self.assertEqual(methods[-1], 'thread/start')
+                self.assertNotIn('turn/start', methods)
 
     def test_subscription_resolver_keeps_protected_path_validation_outside_wsl(self):
         with TemporaryDirectory() as work:

@@ -289,9 +289,17 @@ class PaperclipDispatch(unittest.TestCase):
 
     def test_subscription_diagnostic_reports_only_allowed_fields_or_unknown(self):
         marker = b'Paperclip subscription failure: turn-start turn=send-started app=pending exec=-9\n'
+        extended = (b'Paperclip subscription failure: thread-start turn=not-started app=pending exec=-9 '
+                    b'thread_start=lease-expired thread_budget_ms=700\n')
         private = b'Bearer fixture-secret /private/workspace private@example.invalid'
         for raw, expected in (
                 (private + b'\n' + marker + private, 'turn-start turn=send-started app=pending exec=-9'),
+                (private + b'\n' + extended + private,
+                 'thread-start turn=not-started app=pending exec=-9 thread_start=lease-expired thread_budget_ms=700'),
+                (extended.replace(b'lease-expired', b'invented-state'),
+                 'unavailable turn=unknown app=unknown exec=unknown'),
+                (extended.replace(b'700', b'100000'), 'unavailable turn=unknown app=unknown exec=unknown'),
+                (extended.rstrip() + b' ' + private + b'\n', 'unavailable turn=unknown app=unknown exec=unknown'),
                 (marker.rstrip() + b' ' + private + b'\n', 'unavailable turn=unknown app=unknown exec=unknown'),
                 (marker.replace(b'turn-start', b'private-workspace'), 'unavailable turn=unknown app=unknown exec=unknown'),
                 (marker.replace(b'send-started', b'invented-state'), 'unavailable turn=unknown app=unknown exec=unknown'),
@@ -305,7 +313,8 @@ class PaperclipDispatch(unittest.TestCase):
     def test_subscription_diagnostic_reads_pinned_output_after_exact_stop_attempt(self):
         marker = {'mode': pilot.CODEX_SUBSCRIPTION,
                   'deadline': time.clock_gettime_ns(time.CLOCK_BOOTTIME) + 2_000_000_000}
-        line = b'Paperclip subscription failure: turn-start turn=send-started app=pending exec=-9\n'
+        line = (b'Paperclip subscription failure: thread-start turn=not-started app=pending exec=-9 '
+                b'thread_start=rpc-rejected thread_budget_ms=700\n')
         for stop_failed in (False, True):
             with self.subTest(stop_failed=stop_failed), tempfile.TemporaryDirectory() as work:
                 path = Path(work) / 'output'
@@ -336,8 +345,8 @@ class PaperclipDispatch(unittest.TestCase):
                         result = pilot.run_probe(conn, SimpleNamespace(run=RUN), (ISSUE, PROJECT))
                         self.assertEqual(result['outcome'], 'stopped')
                 settle.assert_called_once()
-                self.assertEqual(log.getvalue(),
-                                 'DevStack PC-01 subscription diagnostic: turn-start turn=send-started app=pending exec=-9\n')
+                self.assertEqual(log.getvalue(), 'DevStack PC-01 subscription diagnostic: thread-start '
+                                 'turn=not-started app=pending exec=-9 thread_start=rpc-rejected thread_budget_ms=700\n')
                 with self.assertRaises(OSError):
                     os.fstat(fd)
 
