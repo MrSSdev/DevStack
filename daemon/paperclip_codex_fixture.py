@@ -1,5 +1,6 @@
 """Enrolled stock App Server tasks in the existing PC-01 executor cgroup."""
 import base64
+from collections import deque
 from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 import hmac
@@ -12,6 +13,7 @@ import re
 import resource
 import runpy
 import select
+import shlex
 import socket
 import socketserver
 import ssl
@@ -37,6 +39,7 @@ RESOLVER_BYTES = 16 * 1024
 SUBSCRIPTION_OUTPUT = b'before\n'
 SUBSCRIPTION_MODEL = 'gpt-6.1-terra'
 SUBSCRIPTION_COMMAND = '/usr/bin/cat /workspace/pc01-codex.txt'
+SUBSCRIPTION_ARGV = ['/usr/bin/bash', '-c', SUBSCRIPTION_COMMAND]
 # Both stock processes share the session's 64-task cgroup. Tokio defaults to
 # the visible CPU count, even when systemd limits the unit's CPU bandwidth.
 SUBSCRIPTION_TOKIO_THREADS = '2'
@@ -199,7 +202,7 @@ class FixtureOutput:
             return
         try:
             self.observe(block)
-        except (OSError, TypeError, ValueError, KeyError):
+        except (OSError, TypeError, ValueError, KeyError, AttributeError):
             # A witness failure leaves the ordinary relay unaffected. The
             # supervisor will refuse a success receipt without the proof.
             self.finished = True
@@ -261,8 +264,85 @@ class FixtureOutput:
         del self.exits[process], self.matching_closes[process]
         exit_code, exit_sequence = exited
         if exit_code == 0 and exit_sequence < closed:
-            os.write(self.proof, b'+')
+            self.complete()
+
+    def complete(self):
+        os.write(self.proof, b'+')
+        self.finished = True
+
+
+class SubscriptionOutput(FixtureOutput):
+    """Admit one fixed read and witness only its acknowledged process."""
+
+    def __init__(self, proof):
+        super().__init__(proof, SUBSCRIPTION_OUTPUT)
+        self.process = None
+        self.request_id = None
+        self.receipt = None
+        self.acknowledged = False
+        self.output_verified = False
+
+    def permit(self, request):
+        method = request.get('method')
+        if method in ('initialize', 'initialized', 'fs/getMetadata', 'fs/watchMissing', 'environmentConfig/read'):
+            return
+        params = request['params']
+        process = params['processId']
+        if method == 'process/start':
+            if (self.process is not None or not isinstance(process, str) or not process
+                    or type(request.get('id')) not in (str, int)
+                    or params.get('argv') != SUBSCRIPTION_ARGV or params.get('cwd') != 'file:///workspace'
+                    or params.get('tty') is not False or params.get('pipeStdin') is not False
+                    or params.get('arg0') is not None):
+                raise ValueError('Unexpected subscription command')
+            metadata = params['metadata']
+            self.receipt = subscription_receipt(metadata['threadId'], metadata['toolCallId'])
+            self.request_id = request['id']
+            self.process = process
+        elif method != 'process/terminate' or self.process is None or process != self.process:
+            raise ValueError('Unexpected subscription executor request')
+
+    def record(self, message):
+        if self.finished or self.process is None:
+            return
+        if message.get('id') == self.request_id:
+            if message.get('result', {}).get('processId') != self.process:
+                raise ValueError('Subscription command was not acknowledged')
+            self.acknowledged = True
+            if self.output_verified:
+                self.complete()
+        elif message.get('params', {}).get('processId') == self.process:
+            super().record(message)
+
+    def complete(self):
+        self.output_verified = True
+        if self.acknowledged:
+            os.write(self.proof, self.receipt)
             self.finished = True
+
+
+def subscription_receipt(thread, call):
+    # Stock uses the same tool call ID in the executor request and the
+    # App Server's command item. Keep the IDs inside the private stdio path.
+    if not all(isinstance(value, str) and value for value in (thread, call)):
+        raise ValueError('Missing subscription command attribution')
+    return hashlib.sha256(json.dumps([thread, call]).encode()).digest()
+
+
+def forward_subscription_requests(writer, witness):
+    try:
+        with os.fdopen(0, 'rb', closefd=False) as requests:
+            while line := requests.readline(STOCK_STDIO_MESSAGE_BYTES + 1):
+                if len(line) > STOCK_STDIO_MESSAGE_BYTES or not line.endswith(b'\n'):
+                    raise ValueError('Invalid subscription executor frame')
+                witness.permit(json.loads(line))
+                pending = memoryview(line)
+                while pending:
+                    pending = pending[os.write(writer, pending):]
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    finally:
+        os.close(writer)
 
 
 def relay():
@@ -274,8 +354,13 @@ def relay():
     reader, writer, proof = map(int, sys.argv[1:4])
     if min(reader, writer, proof) < 3 or len({reader, writer, proof}) != 3:
         raise ValueError('Unexpected Codex stdio descriptors')
-    threading.Thread(target=relay_bytes, args=(0, writer), daemon=True).start()
-    relay_bytes(reader, 1, FixtureOutput(proof, SUBSCRIPTION_OUTPUT if mode else APP_OUTPUT))
+    if mode:
+        witness = SubscriptionOutput(proof)
+        threading.Thread(target=forward_subscription_requests, args=(writer, witness), daemon=True).start()
+        relay_bytes(reader, 1, witness)
+    else:
+        threading.Thread(target=relay_bytes, args=(0, writer), daemon=True).start()
+        relay_bytes(reader, 1, FixtureOutput(proof))
 
 
 class FixtureModel(http.server.BaseHTTPRequestHandler):
@@ -428,7 +513,7 @@ class AppWire:
             raise ValueError('Unexpected App Server callback')
         return message
 
-    def request(self, request_id, method, params):
+    def request(self, request_id, method, params, *, pending=None):
         self.send({'id': request_id, 'method': method, 'params': params})
         while True:
             message = self.receive()
@@ -436,6 +521,10 @@ class AppWire:
                 if 'error' in message:
                     raise ValueError('App Server rejected ' + method)
                 return message['result']
+            if pending is not None and message.get('method') in ('item/completed', 'turn/completed'):
+                if len(pending) >= 16:
+                    raise ValueError('Too many subscription events before turn acknowledgment')
+                pending.append(message)
 
     def task(self, task, *, private_state=False, subscription_account=None, business_workspace=None):
         self.request(1, 'initialize', {'clientInfo': {'name': 'devstack-pc01-fixture', 'version': '1'},
@@ -473,33 +562,44 @@ class AppWire:
             require_live_lease(self.deadline)
             if select.select([0], [], [], 0)[0]:
                 raise ValueError('Subscription lease ended before turn/start')
+        subscription = subscription_account is not None
+        pending = deque()
         turn = self.request(3, 'turn/start', {
             'threadId': thread, 'environments': ENVIRONMENT, 'approvalPolicy': 'never',
             # Stock 0.170.0 delegates containment to the already active
             # DevStack namespace without starting a second user namespace.
             'sandboxPolicy': {'type': 'externalSandbox', 'networkAccess': 'restricted'},
             'input': [{'type': 'text', 'text': TASK_PREFIX + task.decode('utf-8'), 'text_elements': []}],
-        })['turn']['id']
+        }, pending=pending if subscription else None)['turn']['id']
         if isinstance(turn, str) and turn:
             self.turn_start = 'acknowledged'
         self.stage = 'turn-complete'
         result_seen = False
+        receipt = None
         while True:
-            message = self.receive()
+            message = pending.popleft() if pending else self.receive()
             if message.get('method') == 'item/completed':
                 result = message['params']
                 item = result['item']
-                if (result['threadId'], result['turnId'], item['type']) == (thread, turn, 'agentMessage'):
-                    if result_seen or (subscription_account is None and item.get('text') != task_result(task)):
+                if (result['threadId'], result['turnId']) != (thread, turn):
+                    continue
+                if item['type'] == 'agentMessage':
+                    if result_seen or (not subscription and item.get('text') != task_result(task)):
                         raise ValueError('Unexpected Codex fixture task result')
                     result_seen = True
+                elif subscription and item['type'] == 'commandExecution':
+                    if (receipt is not None or item.get('command') != shlex.join(SUBSCRIPTION_ARGV)
+                            or item.get('cwd') != '/workspace' or item.get('status') != 'completed'
+                            or item.get('exitCode') != 0):
+                        raise ValueError('Unexpected subscription command result')
+                    receipt = subscription_receipt(thread, item.get('id'))
             if message.get('method') == 'turn/completed':
                 result = message['params']
                 if (result['threadId'], result['turn']['id'], result['turn']['status']) != (
-                        thread, turn, 'completed') or not result_seen:
+                        thread, turn, 'completed') or not result_seen or (subscription and receipt is None):
                     self.stage = 'turn-status'
                     raise ValueError('Exact fixture turn did not complete')
-                return
+                return receipt
 
 
 def require_subscription_account(response, expected, *, business_workspace=None):
@@ -570,6 +670,8 @@ def app_config(home, executor, port, proof, *, tls=False, private_state=False, r
             'multi_agent_v2 = false\n'
             'code_mode = { enabled = false, direct_only_tool_namespaces = ["functions"] }\n'
             'code_mode_host = false\nunified_exec_tty = false\nbrowser_use = false\n'
+            'request_permissions_tool = false\nexec_permission_approvals = false\n'
+            'view_image = false\ngoals = false\n'
             'computer_use = false\nskip_host_skill_discovery = true\nskill_mcp_dependency_install = false\n'
             '[shell_environment_policy]\ninherit = "none"\n', encoding='utf-8')
         return descriptors
@@ -875,11 +977,11 @@ def run_subscription(work, mapping, account, command, checkout_fds, deadline, ex
         proof_writer = None
         stage = 'app-rpc'
         wire = AppWire(app, deadline)
-        wire.task(task, subscription_account=expected_account, business_workspace=business_workspace)
+        receipt = wire.task(task, subscription_account=expected_account, business_workspace=business_workspace)
         stage = 'stdout-proof'
         proofs, _, _ = select.select([proof_reader, 0], [], [], remaining(deadline))
-        if proof_reader not in proofs or 0 in proofs or os.read(proof_reader, 1) != b'+':
-            raise ValueError('Stock executor did not produce the expected synthetic stdout')
+        if proof_reader not in proofs or 0 in proofs or os.read(proof_reader, len(receipt)) != receipt:
+            raise ValueError('Stock executor did not prove the fixed subscription read')
         stage = 'child-exit'
         app.stdin.close()
         if any(child.wait(timeout=min(5, remaining(deadline))) for child in (app, worker)):

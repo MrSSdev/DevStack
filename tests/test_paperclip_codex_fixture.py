@@ -5,6 +5,7 @@ from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import json
 import os
 from pathlib import Path
+import shlex
 import stat
 import sys
 import tomllib
@@ -73,6 +74,61 @@ class CodexFixtureOutput(unittest.TestCase):
         self.notify('exited', 2, exitCode=0)
         self.notify('closed', 3)
         self.assert_no_proof()
+
+    def subscription_start(self, **overrides):
+        return {'id': 42, 'method': 'process/start', 'params': {
+            'processId': 'app-test', 'argv': fixture.SUBSCRIPTION_ARGV,
+            'cwd': 'file:///workspace', 'tty': False, 'pipeStdin': False,
+            'metadata': {'threadId': 'thread', 'toolCallId': 'call'}, **overrides,
+        }}
+
+    def test_subscription_refuses_wrong_command_cwd_pty_and_duplicate_starts(self):
+        with os.fdopen(os.open(os.devnull, os.O_WRONLY), 'wb') as sink:
+            witness = fixture.SubscriptionOutput(sink.fileno())
+            for overrides in ({'argv': ['/usr/bin/printf', 'before\n']},
+                              {'argv': ['/usr/bin/bash', '-lc', fixture.SUBSCRIPTION_COMMAND]},
+                              {'cwd': 'file:///'}, {'tty': True}, {'pipeStdin': True}):
+                with self.subTest(overrides=overrides), self.assertRaisesRegex(ValueError, 'Unexpected subscription command'):
+                    witness.permit(self.subscription_start(**overrides))
+                self.assertIsNone(witness.process)
+            witness.permit(self.subscription_start())
+            with self.assertRaisesRegex(ValueError, 'Unexpected subscription command'):
+                witness.permit(self.subscription_start(processId='another'))
+
+    def test_subscription_relay_never_forwards_an_alternate_command(self):
+        requests = [{'id': 1, 'method': 'initialize'},
+                    self.subscription_start(argv=['/usr/bin/printf', 'before\n'])]
+        frames = [json.dumps(request).encode() + b'\n' for request in requests]
+        reader, writer = os.pipe()
+        try:
+            witness = fixture.SubscriptionOutput(None)
+            with patch.object(fixture.os, 'fdopen', return_value=io.BytesIO(b''.join(frames))):
+                fixture.forward_subscription_requests(writer, witness)
+            self.assertEqual(os.read(reader, 4096), frames[0])
+            self.assertFalse(os.read(reader, 4096))
+        finally:
+            os.close(reader)
+
+    def test_subscription_witness_needs_exact_start_and_ack_even_with_early_events(self):
+        reader, writer = os.pipe2(os.O_NONBLOCK)
+        try:
+            self.witness = fixture.SubscriptionOutput(writer)
+            self.stdout(1, fixture.SUBSCRIPTION_OUTPUT)
+            self.notify('exited', 2, exitCode=0)
+            self.notify('closed', 3)
+            with self.assertRaises(BlockingIOError):
+                os.read(reader, 1)
+            self.witness.permit(self.subscription_start())
+            self.stdout(1, fixture.SUBSCRIPTION_OUTPUT)
+            self.notify('exited', 2, exitCode=0)
+            self.notify('closed', 3)
+            with self.assertRaises(BlockingIOError):
+                os.read(reader, 1)
+            self.witness.record({'id': 42, 'result': {'processId': 'app-test'}})
+            self.assertEqual(os.read(reader, 32), fixture.subscription_receipt('thread', 'call'))
+        finally:
+            os.close(reader)
+            os.close(writer)
 
 
 class CodexAssignedTask(unittest.TestCase):
@@ -236,11 +292,48 @@ class SubscriptionAccount(unittest.TestCase):
                                          {'turn': {'id': 'turn'}}])
         wire.send = Mock()
         wire.receive = Mock(side_effect=[
+            self.command_completed(),
             {'method': 'item/completed', 'params': {'threadId': 'thread', 'turnId': 'turn',
                                                    'item': {'type': 'agentMessage', 'text': 'before'}}},
             {'method': 'turn/completed', 'params': {'threadId': 'thread', 'turn': {'id': 'turn', 'status': 'completed'}}},
         ])
         return wire
+
+    def command_completed(self, *, turn='turn'):
+        return {'method': 'item/completed', 'params': {
+            'threadId': 'thread', 'turnId': turn, 'item': {
+                'type': 'commandExecution', 'id': 'call', 'command': shlex.join(fixture.SUBSCRIPTION_ARGV),
+                'cwd': '/workspace', 'status': 'completed', 'exitCode': 0,
+            },
+        }}
+
+    def test_subscription_preserves_matching_command_completion_before_turn_ack(self):
+        wire = self.wire(self.valid)
+        requests = wire.request
+        real_request = AppWire.request.__get__(wire)
+        responses = self.wire(self.valid).receive
+        responses()
+        def request(number, method, params, **kwargs):
+            if method == 'turn/start':
+                wire.receive = Mock(side_effect=[self.command_completed(),
+                                                  {'id': number, 'result': {'turn': {'id': 'turn'}}},
+                                                  responses(), responses()])
+                return real_request(number, method, params, **kwargs)
+            return requests(number, method, params, **kwargs)
+        wire.request = request
+        with patch.object(fixture, 'require_live_lease'), patch.object(fixture.select, 'select', return_value=([], [], [])):
+            receipt = wire.task(fixture.subscription_task(), subscription_account=self.digest)
+        self.assertEqual(wire.turn_start, 'acknowledged')
+        self.assertEqual(receipt, fixture.subscription_receipt('thread', 'call'))
+
+    def test_subscription_ignores_command_proof_from_a_different_turn(self):
+        wire = self.wire(self.valid)
+        wire.receive()
+        remaining = wire.receive
+        wire.receive = Mock(side_effect=[self.command_completed(turn='other'), remaining(), remaining()])
+        with patch.object(fixture, 'require_live_lease'), patch.object(fixture.select, 'select', return_value=([], [], [])):
+            with self.assertRaisesRegex(ValueError, 'Exact fixture turn did not complete'):
+                wire.task(fixture.subscription_task(), subscription_account=self.digest)
 
     def business_responses(self):
         workspace = '123e4567-e89b-42d3-a456-426614174000'
@@ -447,6 +540,8 @@ class SubscriptionAccount(unittest.TestCase):
             self.assertEqual(data['features']['code_mode'],
                              {'enabled': False, 'direct_only_tool_namespaces': ['functions']})
             self.assertIs(data['features']['unified_exec_tty'], False)
+            for name in ('request_permissions_tool', 'exec_permission_approvals', 'view_image', 'goals'):
+                self.assertIs(data['features'][name], False)
             self.assertIs(data['allow_login_shell'], False)
             self.assertEqual(data['projects']['/workspace']['trust_level'], 'untrusted')
             self.assertEqual(tomllib.loads((config / 'requirements.toml').read_text()),
@@ -512,7 +607,7 @@ class SubscriptionAccount(unittest.TestCase):
             self.assertEqual((reader, writer), (82, 81))
             mount = command.index('--ro-bind-data')
             self.assertEqual(command[mount:mount + 3], ['--ro-bind-data', str(resolver_fd), '/etc/resolv.conf'])
-            os.write(proof, b'+')
+            os.write(proof, fixture.subscription_receipt('thread', 'call'))
             return app
 
         mapping = SimpleNamespace(runtime_uid=1001, runtime_gid=1001)
@@ -520,7 +615,7 @@ class SubscriptionAccount(unittest.TestCase):
         output = io.StringIO()
         with TemporaryDirectory() as work, patch.object(fixture, 'validate_subscription_home'), \
                 patch.object(fixture, 'read_released_task', return_value=fixture.subscription_task()), \
-                patch.object(fixture, 'require_live_lease'), patch.object(fixture, 'AppWire'), \
+                patch.object(fixture, 'require_live_lease'), patch.object(fixture, 'AppWire') as wire, \
                 patch.object(fixture, 'subscription_resolver') as resolver, \
                 patch('project_isolation_preflight.protected_parents'), patch('project_isolation_preflight.protected_control'), \
                 patch.object(fixture.subprocess, 'Popen', side_effect=spawn) as launch, \
@@ -528,6 +623,7 @@ class SubscriptionAccount(unittest.TestCase):
                 patch.object(fixture.select, 'select', side_effect=lambda reads, *_: ([reads[0]], [], [])), \
                 redirect_stdout(output):
             resolver.return_value.__enter__.return_value = (('--ro-bind-data', '83', '/etc/resolv.conf'), (83,))
+            wire.return_value.task.return_value = fixture.subscription_receipt('thread', 'call')
             fixture.run_subscription(Path(work), mapping, account, ['isolated-executor'], (91, 92), 100, self.digest)
         self.assertEqual(launch.call_count, 2)
         listener.assert_not_called()
@@ -536,6 +632,7 @@ class SubscriptionAccount(unittest.TestCase):
     def test_subscription_failure_preserves_final_stage_and_turn_state_without_rpc_data(self):
         private = 'Bearer fixture-secret /private/workspace private@example.invalid'
         turn_events = [
+            self.command_completed(),
             {'method': 'item/completed', 'params': {'threadId': 'thread', 'turnId': 'turn',
                                                    'item': {'type': 'agentMessage', 'text': private}}},
             {'method': 'turn/completed', 'params': {'threadId': 'thread', 'turn': {'id': 'turn', 'status': 'completed'}}},
