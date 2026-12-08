@@ -340,14 +340,29 @@ def subscription_receipt(thread, call):
 
 def forward_subscription_requests(writer, witness, clean_eof):
     try:
+        os.set_blocking(writer, False)
         with os.fdopen(0, 'rb', closefd=False) as requests:
             while line := requests.readline(STOCK_STDIO_MESSAGE_BYTES + 1):
                 if len(line) > STOCK_STDIO_MESSAGE_BYTES or not line.endswith(b'\n'):
                     raise ValueError('Invalid subscription executor frame')
-                witness.permit(json.loads(line))
+                request = json.loads(line)
+                method = request.get('method')
+                if method == 'process/start' and len(line) > select.PIPE_BUF:
+                    raise ValueError('Subscription start requires an atomic pipe write')
+                drain = method in ('process/read', 'process/terminate')
+                select.select([], [writer], [])
+                if not drain and signal.SIGTERM in signal.sigpending():
+                    raise ValueError('Subscription executor is closing')
+                witness.permit(request)
                 pending = memoryview(line)
                 while pending:
+                    # Check again at the actual write, after validation or
+                    # backpressure. A start fits in one nonblocking write.
+                    if not drain and signal.SIGTERM in signal.sigpending():
+                        raise ValueError('Subscription executor is closing')
                     pending = pending[os.write(writer, pending):]
+                    if pending:
+                        select.select([], [writer], [])
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return
     finally:
@@ -356,9 +371,10 @@ def forward_subscription_requests(writer, witness, clean_eof):
 
 
 def relay_subscription(reader, writer, proof):
-    # Stock 0.170.0 sends SIGTERM before dropping its stdio tasks. Let the
-    # pipes close and validate their final frames under the existing deadline.
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    # Stock sends SIGTERM before closing stdio. Keep the signal pending in
+    # both threads so the request gate can reject new work while draining.
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
     witness = SubscriptionOutput(proof)
     clean_eof = threading.Event()
     requests = threading.Thread(target=forward_subscription_requests, args=(writer, witness, clean_eof), daemon=True)

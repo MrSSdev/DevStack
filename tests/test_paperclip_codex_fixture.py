@@ -11,6 +11,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import tomllib
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -109,6 +110,23 @@ class CodexFixtureOutput(unittest.TestCase):
             with self.subTest(request=request), self.assertRaisesRegex(ValueError, 'Unexpected subscription executor request'):
                 witness.permit(request)
 
+    def test_subscription_checks_for_sigterm_after_waiting_to_forward_a_start(self):
+        frame = json.dumps(self.subscription_start()).encode() + b'\n'
+        for signals in ([{signal.SIGTERM}], [set(), {signal.SIGTERM}]):
+            with self.subTest(check=len(signals)):
+                reader, writer = os.pipe()
+                clean_eof = threading.Event()
+                try:
+                    with patch.object(fixture.os, 'fdopen', return_value=io.BytesIO(frame)), \
+                            patch.object(fixture.signal, 'sigpending', side_effect=signals), \
+                            patch.object(fixture.select, 'select', return_value=([], [writer], [])) as writable:
+                        fixture.forward_subscription_requests(writer, fixture.SubscriptionOutput(None), clean_eof)
+                    writable.assert_called_once_with([], [writer], [])
+                    self.assertFalse(clean_eof.is_set())
+                    self.assertEqual(os.read(reader, 4096), b'')
+                finally:
+                    os.close(reader)
+
     def test_subscription_relay_receipt_requires_clean_final_status(self):
         def encode(data):
             return json.dumps(data).encode() + b'\n'
@@ -128,7 +146,8 @@ class CodexFixtureOutput(unittest.TestCase):
         read_reply = encode({'id': 43, 'result': {'chunks': [
             {'seq': 1, 'stream': 'stdout', 'chunk': base64.b64encode(fixture.SUBSCRIPTION_OUTPUT).decode()},
         ]}})
-        for outcome in ('clean-eof', 'sigterm', 'before-output', 'after-output', 'missing-close',
+        for outcome in ('clean-eof', 'sigterm', 'sigterm-before-start', 'sigterm-before-setup',
+                        'before-output', 'after-output', 'missing-close',
                         'request-tail', 'response-tail', 'invalid-response', 'extra-exit'):
             with self.subTest(outcome=outcome), ExitStack() as stack:
                 def pipe():
@@ -150,6 +169,18 @@ class CodexFixtureOutput(unittest.TestCase):
                 stack.callback(child.kill)
                 for descriptor in (worker_output, worker_input, proof_output):
                     descriptor.close()
+                if outcome == 'sigterm-before-start':
+                    initialize = encode({'id': 1, 'method': 'initialize'})
+                    child.stdin.write(initialize)
+                    self.assertEqual(read_line(requests), initialize)
+                    child.send_signal(signal.SIGTERM)
+                    child.stdin.write(start)
+                    self.assertEqual(read_line(requests), b'')
+                    child.stdin.close()
+                    responses.close()
+                    self.assertEqual(child.wait(timeout=3), 1)
+                    self.assertEqual(proof.read(), b'')
+                    continue
                 child.stdin.write(start)
                 self.assertEqual(read_line(requests), start)
                 if outcome == 'before-output':
@@ -158,12 +189,18 @@ class CodexFixtureOutput(unittest.TestCase):
                 frames = reply[:-1] if outcome == 'missing-close' else reply
                 responses.write(b''.join(frames))
                 self.assertEqual([read_line(child.stdout) for _ in frames], frames)
+                signal_sent = outcome in ('sigterm', 'sigterm-before-setup')
+                if signal_sent:
+                    child.send_signal(signal.SIGTERM)
                 if outcome != 'before-output':
                     child.stdin.write(read)
                     self.assertEqual(read_line(requests), read)
                     responses.write(read_reply)
                     self.assertEqual(read_line(child.stdout), read_reply)
                 self.assertFalse(select.select([proof], [], [], 0)[0])
+                if outcome == 'sigterm-before-setup':
+                    child.stdin.write(encode({'id': 44, 'method': 'environmentConfig/read'}))
+                    self.assertEqual(read_line(requests), b'')
                 if outcome == 'after-output':
                     child.stdin.write(denied)
                     self.assertEqual(read_line(requests), b'')
@@ -177,7 +214,7 @@ class CodexFixtureOutput(unittest.TestCase):
                 if outcome == 'extra-exit':
                     responses.write(reply[2])
                     self.assertEqual(read_line(child.stdout), reply[2])
-                if outcome != 'clean-eof':
+                if outcome != 'clean-eof' and not signal_sent:
                     child.send_signal(signal.SIGTERM)
                     self.assertFalse(select.select([proof], [], [], 0)[0])
                 child.stdin.close()
