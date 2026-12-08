@@ -559,7 +559,8 @@ class AppWire:
             if not streams:
                 raise AppWireError('lease-expired', 'Codex fixture lease ended')
             if 0 in streams:
-                raise AppWireError('transport', 'Codex fixture lease ended')
+                status = 'lease-expired' if not remaining(self.deadline) else 'transport'
+                raise AppWireError(status, 'Codex fixture lease ended')
             block = os.read(self.process.stdout.fileno(), 65536)
             if not block:
                 raise AppWireError('transport', 'App Server closed its output')
@@ -617,7 +618,12 @@ class AppWire:
             if not isinstance(thread, dict) or not isinstance(thread.get('id'), str) or not thread['id']:
                 self.thread_start = 'unexpected-response'
                 raise ValueError('Invalid App Server thread response')
-            if started.get('model') != model:
+            reported_model = started.get('model')
+            if (not isinstance(reported_model, str) or not reported_model or not reported_model.isprintable()
+                    or any(character.isspace() for character in reported_model)):
+                self.thread_start = 'unexpected-response'
+                raise ValueError('Invalid App Server model response')
+            if reported_model != model:
                 self.thread_start = 'model-mismatch'
                 raise ValueError('App Server did not confirm the requested subscription model')
             self.thread_start = 'acknowledged'

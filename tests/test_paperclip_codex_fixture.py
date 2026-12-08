@@ -575,7 +575,7 @@ class SubscriptionAccount(unittest.TestCase):
                          {'type': 'externalSandbox', 'networkAccess': 'restricted'})
 
     def test_subscription_stops_before_turn_if_app_server_resolves_another_model(self):
-        for model in ('gpt-5.4', 'gpt-6.2-sol', None):
+        for model in ('gpt-5.4', 'gpt-6.2-sol'):
             wire = self.wire(self.valid, thread_model=model)
             with self.subTest(model=model), patch.object(fixture, 'require_live_lease'), \
                     patch.object(fixture.select, 'select', return_value=([], [], [])):
@@ -583,6 +583,7 @@ class SubscriptionAccount(unittest.TestCase):
                     wire.task(fixture.subscription_task(), subscription_account=self.digest)
             self.assertEqual(wire.request.call_count, 5)
             self.assertEqual(wire.request.call_args.args[1], 'thread/start')
+            self.assertEqual(wire.thread_start, 'model-mismatch')
             self.assertEqual(wire.turn_start, 'not-started')
 
     def test_subscription_wrong_or_missing_account_refuses_before_thread(self):
@@ -875,6 +876,48 @@ class SubscriptionAccount(unittest.TestCase):
                 self.assertEqual(wire.thread_budget_ms, 99999)
                 self.assertEqual(wire.turn_start, 'not-started')
                 methods = [json.loads(call.args[0])['method'] for call in wire.process.stdin.write.call_args_list]
+                self.assertEqual(methods[-1], 'thread/start')
+                self.assertNotIn('turn/start', methods)
+
+    def test_subscription_thread_start_classifies_watchdog_close_at_the_lease_boundary(self):
+        prefix = b''.join(json.dumps({'id': number, 'result': result}).encode() + b'\n'
+                          for number, result in ((1, {}), (4, self.valid), (5, self.usage), (6, self.valid)))
+        deadline = 100_000_000
+        for offset, expected in ((-1, 'transport'), (0, 'lease-expired'), (1, 'lease-expired')):
+            with self.subTest(offset=offset):
+                wire = AppWire(Mock(), deadline)
+                wire.buffer = prefix
+                with patch.object(fixture, 'require_live_lease'), \
+                        patch.object(fixture.time, 'clock_gettime_ns', side_effect=(0, 0, deadline + offset)), \
+                        patch.object(fixture.select, 'select', side_effect=[([], [], []), ([0], [], [])]), \
+                        self.assertRaisesRegex(ValueError, '^Codex fixture lease ended$'):
+                    wire.task(fixture.subscription_task(), subscription_account=self.digest)
+                self.assertEqual(wire.thread_start, expected)
+                self.assertEqual(wire.turn_start, 'not-started')
+                self.assertNotIn(b'"turn/start"', b''.join(call.args[0] for call in wire.process.stdin.write.call_args_list))
+
+    def test_subscription_thread_start_requires_an_explicit_well_formed_model_name(self):
+        for fields, expected in (
+                ({}, 'unexpected-response'),
+                ({'model': None}, 'unexpected-response'),
+                ({'model': 123}, 'unexpected-response'),
+                ({'model': ''}, 'unexpected-response'),
+                ({'model': '  '}, 'unexpected-response'),
+                ({'model': 'invalid model'}, 'unexpected-response'),
+                ({'model': 'synthetic-other-model'}, 'model-mismatch')):
+            with self.subTest(fields=fields):
+                wire = self.wire(self.valid)
+                wire.request.side_effect = [{}, self.valid, self.usage, self.valid,
+                                            {'thread': {'id': 'synthetic'}, **fields}]
+                with patch.object(fixture, 'require_live_lease'), \
+                        patch.object(fixture.select, 'select', return_value=([], [], [])), \
+                        self.assertRaisesRegex(ValueError,
+                                               '^(Invalid App Server model response|'
+                                               'App Server did not confirm the requested subscription model)$'):
+                    wire.task(fixture.subscription_task(), subscription_account=self.digest)
+                self.assertEqual(wire.thread_start, expected)
+                self.assertEqual(wire.turn_start, 'not-started')
+                methods = [call.args[1] for call in wire.request.call_args_list]
                 self.assertEqual(methods[-1], 'thread/start')
                 self.assertNotIn('turn/start', methods)
 
