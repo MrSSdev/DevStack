@@ -179,9 +179,10 @@ def relay_bytes(source, destination, observe=None):
             if observe is not None:
                 observe(block)
     except BrokenPipeError:
-        pass
+        return False
     finally:
         os.close(destination)
+    return True
 
 
 class FixtureOutput:
@@ -299,7 +300,7 @@ class SubscriptionOutput(FixtureOutput):
             self.receipt = subscription_receipt(metadata['threadId'], metadata['toolCallId'])
             self.request_id = request['id']
             self.process = process
-        elif method != 'process/terminate' or self.process is None or process != self.process:
+        elif method not in ('process/read', 'process/terminate') or self.process is None or process != self.process:
             raise ValueError('Unexpected subscription executor request')
 
     def record(self, message):
@@ -309,16 +310,17 @@ class SubscriptionOutput(FixtureOutput):
             if message.get('result', {}).get('processId') != self.process:
                 raise ValueError('Subscription command was not acknowledged')
             self.acknowledged = True
-            if self.output_verified:
-                self.complete()
         elif message.get('params', {}).get('processId') == self.process:
             super().record(message)
 
     def complete(self):
         self.output_verified = True
-        if self.acknowledged:
+
+    def finish(self):
+        if self.acknowledged and self.output_verified and not self.finished and not self.pending:
             os.write(self.proof, self.receipt)
-            self.finished = True
+            return True
+        return False
 
 
 def subscription_receipt(thread, call):
@@ -329,7 +331,7 @@ def subscription_receipt(thread, call):
     return hashlib.sha256(json.dumps([thread, call]).encode()).digest()
 
 
-def forward_subscription_requests(writer, witness):
+def forward_subscription_requests(writer, witness, clean_eof):
     try:
         with os.fdopen(0, 'rb', closefd=False) as requests:
             while line := requests.readline(STOCK_STDIO_MESSAGE_BYTES + 1):
@@ -340,9 +342,22 @@ def forward_subscription_requests(writer, witness):
                 while pending:
                     pending = pending[os.write(writer, pending):]
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
-        pass
+        return
     finally:
         os.close(writer)
+    clean_eof.set()
+
+
+def relay_subscription(reader, writer, proof):
+    witness = SubscriptionOutput(proof)
+    clean_eof = threading.Event()
+    requests = threading.Thread(target=forward_subscription_requests, args=(writer, witness, clean_eof), daemon=True)
+    requests.start()
+    response_eof = relay_bytes(reader, 1, witness)
+    requests.join()
+    # Only the terminal result counts. A rejected request in either part of
+    # the stream leaves clean_eof unset, even after the expected stdout.
+    return response_eof and clean_eof.is_set() and witness.finish()
 
 
 def relay():
@@ -355,9 +370,8 @@ def relay():
     if min(reader, writer, proof) < 3 or len({reader, writer, proof}) != 3:
         raise ValueError('Unexpected Codex stdio descriptors')
     if mode:
-        witness = SubscriptionOutput(proof)
-        threading.Thread(target=forward_subscription_requests, args=(writer, witness), daemon=True).start()
-        relay_bytes(reader, 1, witness)
+        if not relay_subscription(reader, writer, proof):
+            raise SystemExit(1)
     else:
         threading.Thread(target=relay_bytes, args=(0, writer), daemon=True).start()
         relay_bytes(reader, 1, FixtureOutput(proof))
@@ -481,6 +495,11 @@ def model_main(model, announcement):
             raise ValueError('Application test result is unconfirmed')
 
 
+def subscription_item_event(method):
+    return method in ('item/started', 'item/completed') or method.startswith(
+        ('item/commandExecution/', 'item/fileChange/', 'item/mcpToolCall/'))
+
+
 class AppWire:
     """Private stock App Server pipes, bounded by the existing exact-run lease."""
 
@@ -521,7 +540,8 @@ class AppWire:
                 if 'error' in message:
                     raise ValueError('App Server rejected ' + method)
                 return message['result']
-            if pending is not None and message.get('method') in ('item/completed', 'turn/completed'):
+            event = message.get('method', '')
+            if pending is not None and (event == 'turn/completed' or subscription_item_event(event)):
                 if len(pending) >= 16:
                     raise ValueError('Too many subscription events before turn acknowledgment')
                 pending.append(message)
@@ -575,31 +595,47 @@ class AppWire:
             self.turn_start = 'acknowledged'
         self.stage = 'turn-complete'
         result_seen = False
+        turn_done = False
+        command_id = None
         receipt = None
-        while True:
+        while pending or not turn_done:
             message = pending.popleft() if pending else self.receive()
-            if message.get('method') == 'item/completed':
+            event = message.get('method', '')
+            if event == 'item/completed' or (subscription and subscription_item_event(event)):
                 result = message['params']
-                item = result['item']
                 if (result['threadId'], result['turnId']) != (thread, turn):
                     continue
-                if item['type'] == 'agentMessage':
+                if event not in ('item/started', 'item/completed'):
+                    if (event != 'item/commandExecution/outputDelta' or command_id is None
+                            or result.get('itemId') != command_id):
+                        raise ValueError('Unexpected subscription tool event')
+                    continue
+                item = result['item']
+                if item['type'] == 'agentMessage' and event == 'item/completed':
                     if result_seen or (not subscription and item.get('text') != task_result(task)):
                         raise ValueError('Unexpected Codex fixture task result')
                     result_seen = True
                 elif subscription and item['type'] == 'commandExecution':
+                    item_id = item.get('id')
                     if (receipt is not None or item.get('command') != shlex.join(SUBSCRIPTION_ARGV)
-                            or item.get('cwd') != '/workspace' or item.get('status') != 'completed'
-                            or item.get('exitCode') != 0):
+                            or item.get('cwd') != '/workspace' or not isinstance(item_id, str) or not item_id
+                            or (command_id is not None and (event == 'item/started' or item_id != command_id))):
                         raise ValueError('Unexpected subscription command result')
-                    receipt = subscription_receipt(thread, item.get('id'))
-            if message.get('method') == 'turn/completed':
+                    command_id = item_id
+                    if event == 'item/completed':
+                        if item.get('status') != 'completed' or item.get('exitCode') != 0:
+                            raise ValueError('Unexpected subscription command result')
+                        receipt = subscription_receipt(thread, command_id)
+                elif subscription and item['type'] not in ('agentMessage', 'userMessage', 'reasoning'):
+                    raise ValueError('Unexpected subscription tool item')
+            if event == 'turn/completed':
                 result = message['params']
                 if (result['threadId'], result['turn']['id'], result['turn']['status']) != (
                         thread, turn, 'completed') or not result_seen or (subscription and receipt is None):
                     self.stage = 'turn-status'
                     raise ValueError('Exact fixture turn did not complete')
-                return receipt
+                turn_done = True
+        return receipt
 
 
 def require_subscription_account(response, expected, *, business_workspace=None):
@@ -978,14 +1014,14 @@ def run_subscription(work, mapping, account, command, checkout_fds, deadline, ex
         stage = 'app-rpc'
         wire = AppWire(app, deadline)
         receipt = wire.task(task, subscription_account=expected_account, business_workspace=business_workspace)
-        stage = 'stdout-proof'
-        proofs, _, _ = select.select([proof_reader, 0], [], [], remaining(deadline))
-        if proof_reader not in proofs or 0 in proofs or os.read(proof_reader, len(receipt)) != receipt:
-            raise ValueError('Stock executor did not prove the fixed subscription read')
         stage = 'child-exit'
         app.stdin.close()
         if any(child.wait(timeout=min(5, remaining(deadline))) for child in (app, worker)):
             raise ValueError('Subscription pilot process did not complete as expected')
+        stage = 'stdout-proof'
+        proofs, _, _ = select.select([proof_reader, 0], [], [], remaining(deadline))
+        if proof_reader not in proofs or 0 in proofs or os.read(proof_reader, len(receipt) + 1) != receipt:
+            raise ValueError('Stock executor did not finish and prove the fixed subscription read')
     except Exception:
         if stage == 'app-rpc':
             stage = wire.stage if wire is not None else 'initialize'
