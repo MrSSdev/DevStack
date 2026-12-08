@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import select
 import shlex
+import signal
 import stat
 import subprocess
 import sys
@@ -118,17 +119,18 @@ class CodexFixtureOutput(unittest.TestCase):
 
         start = encode(self.subscription_start())
         denied = encode(self.subscription_start(argv=['/usr/bin/printf', 'before\n'], processId='other-process'))
-        reply = encode({'id': 42, 'result': {'processId': 'app-test'}})
+        reply = [encode({'id': 42, 'result': {'processId': 'app-test'}})]
         for seq, method, fields in (
                 (1, 'output', {'stream': 'stdout', 'chunk': base64.b64encode(fixture.SUBSCRIPTION_OUTPUT).decode()}),
                 (2, 'exited', {'exitCode': 0}), (3, 'closed', {})):
-            reply += encode({'method': 'process/' + method, 'params': {'processId': 'app-test', 'seq': seq, **fields}})
+            reply.append(encode({'method': 'process/' + method, 'params': {'processId': 'app-test', 'seq': seq, **fields}}))
         read = encode({'id': 43, 'method': 'process/read', 'params': {'processId': 'app-test', 'afterSeq': 0}})
         read_reply = encode({'id': 43, 'result': {'chunks': [
             {'seq': 1, 'stream': 'stdout', 'chunk': base64.b64encode(fixture.SUBSCRIPTION_OUTPUT).decode()},
         ]}})
-        for denial in ('before-output', 'after-output', None):
-            with self.subTest(denial=denial), ExitStack() as stack:
+        for outcome in ('clean-eof', 'sigterm', 'before-output', 'after-output', 'missing-close',
+                        'request-tail', 'response-tail', 'invalid-response', 'extra-exit'):
+            with self.subTest(outcome=outcome), ExitStack() as stack:
                 def pipe():
                     reader, writer = os.pipe()
                     return (stack.enter_context(os.fdopen(reader, 'rb', buffering=0)),
@@ -150,24 +152,39 @@ class CodexFixtureOutput(unittest.TestCase):
                     descriptor.close()
                 child.stdin.write(start)
                 self.assertEqual(read_line(requests), start)
-                if denial == 'before-output':
+                if outcome == 'before-output':
                     child.stdin.write(denied)
                     self.assertEqual(read_line(requests), b'')
-                responses.write(reply)
-                self.assertEqual(b''.join(read_line(child.stdout) for _ in range(4)), reply)
-                if denial != 'before-output':
+                frames = reply[:-1] if outcome == 'missing-close' else reply
+                responses.write(b''.join(frames))
+                self.assertEqual([read_line(child.stdout) for _ in frames], frames)
+                if outcome != 'before-output':
                     child.stdin.write(read)
                     self.assertEqual(read_line(requests), read)
                     responses.write(read_reply)
                     self.assertEqual(read_line(child.stdout), read_reply)
                 self.assertFalse(select.select([proof], [], [], 0)[0])
-                if denial == 'after-output':
+                if outcome == 'after-output':
                     child.stdin.write(denied)
                     self.assertEqual(read_line(requests), b'')
+                if outcome == 'request-tail':
+                    child.stdin.write(read[:-1])
+                if outcome == 'response-tail':
+                    responses.write(read_reply[:-1])
+                if outcome == 'invalid-response':
+                    responses.write(b'{}\n')
+                    self.assertEqual(read_line(child.stdout), b'{}\n')
+                if outcome == 'extra-exit':
+                    responses.write(reply[2])
+                    self.assertEqual(read_line(child.stdout), reply[2])
+                if outcome != 'clean-eof':
+                    child.send_signal(signal.SIGTERM)
+                    self.assertFalse(select.select([proof], [], [], 0)[0])
                 child.stdin.close()
                 responses.close()
-                self.assertEqual(child.wait(timeout=3), int(denial is not None))
-                expected = b'' if denial else fixture.subscription_receipt('thread', 'call')
+                success = outcome in ('clean-eof', 'sigterm')
+                self.assertEqual(child.wait(timeout=3), int(not success))
+                expected = fixture.subscription_receipt('thread', 'call') if success else b''
                 self.assertEqual(proof.read(), expected)
 
     def test_subscription_witness_needs_exact_start_and_ack_even_with_early_events(self):
@@ -179,6 +196,8 @@ class CodexFixtureOutput(unittest.TestCase):
             self.notify('closed', 3)
             with self.assertRaises(BlockingIOError):
                 os.read(reader, 1)
+            self.assertFalse(self.witness.finish())
+            self.witness = fixture.SubscriptionOutput(writer)
             self.witness.permit(self.subscription_start())
             self.stdout(1, fixture.SUBSCRIPTION_OUTPUT)
             self.notify('exited', 2, exitCode=0)

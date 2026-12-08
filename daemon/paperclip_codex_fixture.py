@@ -14,6 +14,7 @@ import resource
 import runpy
 import select
 import shlex
+import signal
 import socket
 import socketserver
 import ssl
@@ -304,13 +305,19 @@ class SubscriptionOutput(FixtureOutput):
             raise ValueError('Unexpected subscription executor request')
 
     def record(self, message):
-        if self.finished or self.process is None:
-            return
-        if message.get('id') == self.request_id:
-            if message.get('result', {}).get('processId') != self.process:
-                raise ValueError('Subscription command was not acknowledged')
-            self.acknowledged = True
-        elif message.get('params', {}).get('processId') == self.process:
+        method = message.get('method')
+        if 'method' not in message:
+            if type(message.get('id')) not in (str, int) or ('result' in message) == ('error' in message):
+                raise ValueError('Invalid subscription executor response')
+            if self.process is not None and message['id'] == self.request_id:
+                if self.acknowledged or message.get('result', {}).get('processId') != self.process:
+                    raise ValueError('Subscription command was not acknowledged')
+                self.acknowledged = True
+        elif not isinstance(method, str) or not method:
+            raise ValueError('Invalid subscription executor notification')
+        elif method in ('process/output', 'process/exited', 'process/closed'):
+            if self.output_verified or self.process is None or message['params']['processId'] != self.process:
+                raise ValueError('Unexpected subscription process event')
             super().record(message)
 
     def complete(self):
@@ -349,6 +356,9 @@ def forward_subscription_requests(writer, witness, clean_eof):
 
 
 def relay_subscription(reader, writer, proof):
+    # Stock 0.170.0 sends SIGTERM before dropping its stdio tasks. Let the
+    # pipes close and validate their final frames under the existing deadline.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     witness = SubscriptionOutput(proof)
     clean_eof = threading.Event()
     requests = threading.Thread(target=forward_subscription_requests, args=(writer, witness, clean_eof), daemon=True)
