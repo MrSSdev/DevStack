@@ -35,6 +35,7 @@ SYSTEM_RESOLVER = Path('/etc/resolv.conf')
 WSL_RESOLVER = Path('/mnt/wsl/resolv.conf')
 RESOLVER_BYTES = 16 * 1024
 SUBSCRIPTION_OUTPUT = b'before\n'
+SUBSCRIPTION_MODEL = 'gpt-6.1-terra'
 # Both stock processes share the session's 64-task cgroup. Tokio defaults to
 # the visible CPU count, even when systemd limits the unit's CPU bandwidth.
 SUBSCRIPTION_TOKIO_THREADS = '2'
@@ -456,10 +457,14 @@ class AppWire:
             elif 'account' not in account or account['account'] is not None:
                 raise ValueError('The private state fixture must remain signed out')
         self.stage = 'thread-start'
-        thread = self.request(2, 'thread/start', {
-            'model': 'gpt-5.4', 'approvalPolicy': 'never', 'sandbox': 'read-only',
+        model = SUBSCRIPTION_MODEL if subscription_account is not None else 'gpt-5.4'
+        started = self.request(2, 'thread/start', {
+            'model': model, 'approvalPolicy': 'never', 'sandbox': 'read-only',
             'environments': ENVIRONMENT, 'ephemeral': True,
-        })['thread']['id']
+        })
+        if subscription_account is not None and (not isinstance(started, dict) or started.get('model') != model):
+            raise ValueError('App Server did not confirm the requested subscription model')
+        thread = started['thread']['id']
         self.stage = 'turn-start'
         if subscription_account is not None:
             require_live_lease(self.deadline)

@@ -202,6 +202,7 @@ class CodexAssignedTask(unittest.TestCase):
                 wire.receive = Mock(side_effect=[*messages, completed])
                 if observed == task_result(payload):
                     wire.task(payload)
+                    self.assertEqual(wire.request.call_args_list[1].args[2]['model'], 'gpt-5.4')
                     self.assertEqual(wire.request.call_args.args[2]['input'][0]['text'],
                                      TASK_PREFIX + payload.decode('utf-8'))
                 else:
@@ -227,10 +228,11 @@ class SubscriptionAccount(unittest.TestCase):
         self.usage = {'ordinaryUsageAllowed': True, 'accountId': self.account_id, 'rateLimits': limits,
                       'rateLimitsByLimitId': {'codex': limits}, 'rateLimitResetCredits': None, 'rateLimitUpsell': None}
 
-    def wire(self, response, usage=None, *, recheck=None):
+    def wire(self, response, usage=None, *, recheck=None, thread_model='gpt-6.1-terra'):
         wire = AppWire(Mock(), 100)
         wire.request = Mock(side_effect=[{}, response, self.usage if usage is None else usage,
-                                         response if recheck is None else recheck, {'thread': {'id': 'thread'}},
+                                         response if recheck is None else recheck,
+                                         {'thread': {'id': 'thread'}, 'model': thread_model},
                                          {'turn': {'id': 'turn'}}])
         wire.send = Mock()
         wire.receive = Mock(side_effect=[
@@ -316,10 +318,22 @@ class SubscriptionAccount(unittest.TestCase):
         self.assertEqual([call.args[1] for call in wire.request.call_args_list],
                          ['initialize', 'account/read', 'account/rateLimits/read', 'account/read',
                           'thread/start', 'turn/start'])
+        self.assertEqual(wire.request.call_args_list[4].args[2]['model'], 'gpt-6.1-terra')
         for index in (1, 3):
             self.assertEqual(wire.request.call_args_list[index].args[2], {'refreshToken': False})
         self.assertEqual(wire.request.call_args.args[2]['sandboxPolicy'],
                          {'type': 'externalSandbox', 'networkAccess': 'restricted'})
+
+    def test_subscription_stops_before_turn_if_app_server_resolves_another_model(self):
+        for model in ('gpt-5.4', 'gpt-6.2-sol', None):
+            wire = self.wire(self.valid, thread_model=model)
+            with self.subTest(model=model), patch.object(fixture, 'require_live_lease'), \
+                    patch.object(fixture.select, 'select', return_value=([], [], [])):
+                with self.assertRaisesRegex(ValueError, 'did not confirm the requested subscription model'):
+                    wire.task(fixture.subscription_task(), subscription_account=self.digest)
+            self.assertEqual(wire.request.call_count, 5)
+            self.assertEqual(wire.request.call_args.args[1], 'thread/start')
+            self.assertEqual(wire.turn_start, 'not-started')
 
     def test_subscription_wrong_or_missing_account_refuses_before_thread(self):
         account = self.valid['account']
@@ -523,7 +537,8 @@ class SubscriptionAccount(unittest.TestCase):
             {'method': 'turn/completed', 'params': {'threadId': 'thread', 'turn': {'id': 'turn', 'status': 'completed'}}},
         ]
         replies = [{'id': number, 'result': result} for number, result in
-                   ((1, {}), (4, self.valid), (5, self.usage), (6, self.valid), (2, {'thread': {'id': 'thread'}}),
+                   ((1, {}), (4, self.valid), (5, self.usage), (6, self.valid),
+                    (2, {'thread': {'id': 'thread'}, 'model': 'gpt-6.1-terra'}),
                     (3, {'turn': {'id': 'turn'}}))]
         for case, frames, stage, turn, app_exit in (
                 ('spawn', [], 'app-start', 'not-started', 'not-started'),
