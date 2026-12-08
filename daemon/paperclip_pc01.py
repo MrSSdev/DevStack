@@ -791,6 +791,9 @@ def reserve_probe(conn, api, binding, listener, admission_revision):
         if started['state'] != 'starting':
             if started['state'] not in sessions.TERMINAL:
                 raise Refused('Paperclip worker cleanup is unconfirmed')
+            if mode == CODEX_SUBSCRIPTION:
+                # The subscription task has not been released to a worker.
+                log_subscription_diagnostic('unit-start-refused turn=not-started app=not-started exec=not-started')
             return {'outcome': 'probe-failed'}, None
         try:
             output_fd = sessions.private_file(session.output, 65536)
@@ -872,6 +875,25 @@ def watch_worker(lease, result, marker, output_fd):
             result['outcome'] = lease.reason
             return
         time.sleep(0.15)
+
+
+def log_subscription_diagnostic(detail):
+    try:
+        print(f'DevStack PC-01 subscription diagnostic: {detail}', file=sys.stderr, flush=True)
+    except OSError:
+        pass
+
+
+def report_subscription_failure(output_fd):
+    from paperclip_codex_fixture import SUBSCRIPTION_FAILURE_LINE
+
+    match = None
+    try:
+        match = SUBSCRIPTION_FAILURE_LINE.search(os.pread(output_fd, 4096, 0))
+    except OSError:
+        pass
+    detail = match[1].decode('ascii') if match else 'unavailable turn=unknown app=unknown exec=unknown'
+    log_subscription_diagnostic(detail)
 
 
 def run_probe(conn, api, binding, admission_revision=None):
@@ -974,7 +996,13 @@ def run_probe(conn, api, binding, admission_revision=None):
                     result.pop('operation', None)
                 result['outcome'] = ended['outcome']
             finally:
-                os.close(output_fd)
+                try:
+                    # The worker may finish its diagnostic during the drain.
+                    # Read the pinned file even if settlement unlinked it.
+                    if marker.get('mode') == CODEX_SUBSCRIPTION and result['outcome'] != 'passed':
+                        report_subscription_failure(output_fd)
+                finally:
+                    os.close(output_fd)
     return result
 
 
