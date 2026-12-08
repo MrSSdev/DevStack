@@ -1,0 +1,45 @@
+name: PC-01 installed integration at PR 159 head
+
+on:
+  push:
+    branches: [codex/100-thread-budget-installed-check]
+
+permissions:
+  contents: read
+
+jobs:
+  installed:
+    if: github.repository == 'MrSSdev/DevStack'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: c26f8301c00f56bbfeb59130af0e667032dbd2fc
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - name: Run existing synthetic installed fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected=c26f8301c00f56bbfeb59130af0e667032dbd2fc
+          base=932f2ece98f6b3cc36802d20c4498f1be11cf097
+          test "$(git rev-parse HEAD)" = "$expected"
+          test -z "$(git status --porcelain)"
+          printf 'Verified test checkout %s\n' "$expected"
+
+          umask 077
+          scratch=$(mktemp -d "$RUNNER_TEMP/pc01-installed.XXXXXXXX")
+          install -d -m 0700 "$scratch/evidence"
+          result=0
+          env -i HOME="$HOME" USER="$USER" PATH="$PATH" LANG=C.UTF-8 \
+            GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            EVENT_BASE="$base" INSTALL_MODE=fresh PC01_WORKLOAD_CODEX=1 \
+            PC01_EVIDENCE_DIR="$scratch/evidence" \
+            /usr/bin/bash tests/fixtures/paperclip-pc01/installed-ci.sh \
+            >"$scratch/fixture.log" 2>&1 || result=$?
+          printf 'Synthetic installed fixture exited %s\n' "$result"
+          test "$result" -eq 0
+          grep -qxF "install=fresh event_base=$base installed=$expected" "$scratch/evidence/install.txt"
