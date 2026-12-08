@@ -267,4 +267,8 @@ if [[ ${PC01_PANEL_BROWSER:-} == 1 ]]; then
   if [[ ! -f $HOME/.pki/nssdb/cert9.db ]]; then certutil -N --empty-password -d "sql:$HOME/.pki/nssdb"; fi
   certutil -A -d "sql:$HOME/.pki/nssdb" -n DevStack-PC01-panel -t 'C,,' -i "$ca"
 fi
-"$py" -I tests/fixtures/paperclip-pc01/installed-smoke.py "$work" "$(command -v node)"
+if [[ ${PC01_WORKLOAD_NATIVE_RUNNER:-} == 1 ]]; then
+  bash tests/fixtures/paperclip-pc01/native-runner-ci.sh "$work" "$target"
+else
+  "$py" -I tests/fixtures/paperclip-pc01/installed-smoke.py "$work" "$(command -v node)"
+fi

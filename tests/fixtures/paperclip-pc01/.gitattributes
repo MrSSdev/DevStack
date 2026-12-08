@@ -1,0 +1,3 @@
+# Preserve the blank context lines in the exact Paperclip patches.
+native-runner-paperclip.patch whitespace=-blank-at-eol
+native-runner-systemd.patch whitespace=-blank-at-eol
