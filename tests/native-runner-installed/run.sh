@@ -109,6 +109,6 @@ jq -n --arg revision "$revision" --arg project "$project" --arg digest "$digest"
   | sudo install -o root -g root -m 0600 /dev/stdin "$root/installed.json"
 (
   cd "$paperclip/packages/paperclip-runner"
-  corepack pnpm run ensure:eval-build-deps
+  corepack pnpm --filter @paperclipai/paperclip-eval-kernel build
   DEVSTACK_INSTALLED_NATIVE_CI=1 corepack pnpm exec vitest run "$testfile"
 )
