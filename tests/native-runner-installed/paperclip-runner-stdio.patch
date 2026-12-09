@@ -1,0 +1,159 @@
+diff --git a/packages/paperclip-runner/src/live/devstack-installed-native-runner.test.ts b/packages/paperclip-runner/src/live/devstack-installed-native-runner.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a8a19175685223181009cb9c3a5bdc4b8c57b62a
+--- /dev/null
++++ b/packages/paperclip-runner/src/live/devstack-installed-native-runner.test.ts
+@@ -0,0 +1,153 @@
++import { spawn, type ChildProcessByStdio } from "node:child_process";
++import type { Readable, Writable } from "node:stream";
++import { createHash, randomUUID } from "node:crypto";
++import { readFileSync, statSync } from "node:fs";
++import { createServer } from "node:http";
++import { createInterface } from "node:readline";
++import { once } from "node:events";
++import { mkdtemp, rm } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { expect, it } from "vitest";
++import { createCapabilityRunnerdCodexTransport } from "./runnerd-codex-transport.js";
++
++const root = "/run/devstack-native-runner-ci";
++const executable = join(root, "paperclip-runnerd");
++const home = join(root, "private");
++const steps = [
++  { command: "cat native-stdio.txt", evidence: "before" },
++  { command: "printf 'after\\n' > native-stdio.txt", evidence: "" },
++  { command: "test \"$(cat native-stdio.txt)\" = after && printf 'test passed\\n'", evidence: "test passed" },
++];
++
++it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
++  "runs an edit and test through native PRP and drains the exact installed worker on Stop", async () => {
++    const workspace = await mkdtemp(join(tmpdir(), "native-runner-controller-"));
++    const identity = {
++      runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(), runId: randomUUID(),
++      normalizedSessionId: randomUUID(), turnId: randomUUID(), itemId: randomUUID(),
++    };
++    let step = 0;
++    let finished!: () => void;
++    let fail!: (error: unknown) => void;
++    const toolsExecuted = new Promise<void>((resolve, reject) => { finished = resolve; fail = reject; });
++    void toolsExecuted.catch(() => undefined);
++    const model = createServer(async (req, res) => {
++      try {
++        if (req.method === "GET" && req.url === "/v1/models") {
++          res.setHeader("Content-Type", "application/json");
++          res.end('{"models":[]}');
++          return;
++        }
++        expect(req.method).toBe("POST");
++        expect(req.url?.split("?")[0]).toBe("/v1/responses");
++        expect(req.headers.authorization).toBeUndefined();
++        let body = "";
++        for await (const chunk of req) {
++          body += chunk;
++          if (body.length > 256_000) throw new Error("Unexpected local model request size");
++        }
++        const message = JSON.parse(body);
++        if (step > 0) {
++          const previous = message.input.find((item: Record<string, unknown>) =>
++            item.type === "function_call_output" && item.call_id === `installed-native-${step - 1}`);
++          expect(previous?.output).toContain("Process exited with code 0");
++          if (steps[step - 1]!.evidence) expect(previous.output).toContain(steps[step - 1]!.evidence);
++        }
++        if (step === steps.length) {
++          // Keep the real turn active until its exact reservation is stopped.
++          finished();
++          return;
++        }
++        const command = steps[step]!.command;
++        const response = { id: `installed-native-response-${step}` };
++        const item = {
++          type: "function_call", name: "exec_command", call_id: `installed-native-${step}`,
++          arguments: JSON.stringify({ cmd: command, workdir: "/workspace", login: false }),
++        };
++        step += 1;
++        const events = [
++          { type: "response.created", response },
++          { type: "response.output_item.done", item },
++          { type: "response.completed", response: { ...response, usage: {
++            input_tokens: 0, input_tokens_details: null, output_tokens: 0,
++            output_tokens_details: null, total_tokens: 0,
++          } } },
++        ];
++        res.setHeader("Content-Type", "text/event-stream");
++        res.end(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""));
++      } catch (error) {
++        fail(error);
++        res.destroy();
++      }
++    });
++    model.listen(0, "127.0.0.1");
++    await once(model, "listening");
++    const origin = model.address();
++    if (!origin || typeof origin === "string") throw new Error("No local model socket");
++
++    let owner: ChildProcessByStdio<Writable, Readable, null> | undefined;
++    let ownerDone: Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }> | undefined;
++    let settled = false;
++    const bundle = createCapabilityRunnerdCodexTransport({
++      provider: "codex",
++      runnerBinary: executable,
++      runnerArtifact: { version: "0.0.0-devstack-ci", digest: `sha256:${createHash("sha256").update(readFileSync(executable)).digest("hex")}` },
++      prpIdentity: identity,
++      codexCommand: "/opt/devstack-pc01-codex/codex",
++      stateDirectory: workspace,
++      runnerFilesystemRoot: home,
++      runnerStateDirectory: join(home, "runner"),
++      lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null },
++      homeMode: "preconfigured",
++      environment: { HOME: home, CODEX_HOME: join(home, "codex"), PATH: "/usr/bin:/bin" },
++      externallySandboxed: true,
++      runnerProcessLauncher: spec => {
++        if (owner || spec.command !== executable || spec.nativeRunner?.connection?.mode !== "connect") {
++          throw new Error("Expected a single local native Runner launch");
++        }
++        const child = spawn("sudo", ["-n", "/usr/bin/python3", "-I", "-S", join(root, "owner.py")],
++          { stdio: ["pipe", "pipe", "inherit"] });
++        owner = child;
++        const receipt = createInterface({ input: child.stdout });
++        receipt.on("line", line => {
++          const event = JSON.parse(line);
++          if (event.kind === "settled") settled = true;
++        });
++        ownerDone = new Promise((resolve, reject) => {
++          child.once("error", reject);
++          child.once("close", (code, signal) => {
++            resolve({ code, signal, stdout: "", stderr: "" });
++            if (code !== 0) fail(new Error("Installed Runner owner failed"));
++          });
++        });
++        child.stdin.write(JSON.stringify({
++          identity: spec.nativeRunner.identity, ticket: spec.nativeRunner.ticket,
++          connectUrl: spec.nativeRunner.connection.connectUrl, runnerVersion: spec.nativeRunner.runnerVersion,
++          originPort: origin.port,
++        }) + "\n");
++        return { child, completion: ownerDone, restart: null };
++      },
++    });
++
++    try {
++      await bundle.transport.request("thread/start", { cwd: "/workspace", dynamicTools: [], model: "gpt-5.4" });
++      const turn = bundle.transport.request("turn/start", {
++        input: [{ type: "text", text: "Read native-stdio.txt, replace its content with after, and verify the new content." }],
++      });
++      await Promise.race([toolsExecuted, turn.then(() => toolsExecuted)]);
++      expect(step).toBe(3);
++      owner?.stdin?.end("stop\n");
++      expect((await ownerDone)?.code).toBe(0);
++      expect(settled).toBe(true);
++      expect(readFileSync(join(process.env.HOME!, "projects/executor-accept-native-runner-stdio/native-stdio.txt"), "utf8")).toBe("after\n");
++      expect(statSync(join(process.env.HOME!, "projects/executor-accept-native-runner-stdio/native-stdio.txt")).uid).toBe(process.getuid!());
++    } finally {
++      owner?.stdin?.end();
++      model.closeAllConnections();
++      model.close();
++      await ownerDone?.catch(() => undefined);
++      await bundle.transport.close().catch(() => undefined);
++      await rm(workspace, { recursive: true, force: true });
++    }
++  }, 55_000);
