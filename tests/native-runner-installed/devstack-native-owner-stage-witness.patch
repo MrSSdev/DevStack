@@ -1,0 +1,144 @@
+diff --git a/daemon/paperclip_native_exec.py b/daemon/paperclip_native_exec.py
+index edc272fc4e42e52d440472556d47e304f35b5af5..519073e0d320b38f1b058c1954a583bf70d7b14b 100644
+--- a/daemon/paperclip_native_exec.py
++++ b/daemon/paperclip_native_exec.py
+@@ -29,6 +29,14 @@ AUTH_BYTES = 65_536
+ PRIVATE_PRP_PORT = 43127
+
+
++def report_native_stage(stage):
++    # Diagnostic build only. All call sites use fixed labels, never inputs.
++    try:
++        os.write(2, b'SDK_OWNER_NATIVE_STAGE ' + stage + b'\n')
++    except OSError:
++        pass
++
++
+ @dataclass(frozen=True)
+ class RunnerHost:
+     """Operator-provided immutable binary and private home for a fresh host Runner."""
+@@ -245,6 +253,7 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
+                 stream.write(app_environment(relay_path))
+                 stream.flush()
+                 os.fchown(stream.fileno(), host.uid, host.gid)
++            report_native_stage(b'relay_ready')
+             with reservation.exec_server(authorize_start) as app:
+                 if task.read_only:
+                     # exec_server has confirmed this exact RO invocation and grant.
+@@ -258,6 +267,7 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
+                     return spawn_runner(argv, host.home, environment, account)
+
+                 process = reservation.launch_native_runner(app, spawn)
++                report_native_stage(b'runner_spawned')
+                 try:
+                     with serve_relay(listener, relay_path, host, process, reservation, app):
+                         yield process
+@@ -392,10 +402,13 @@ def serve_relay(listener, endpoint, host, runner, reservation, app):
+             peer, _ = listener.accept()
+             with peer:
+                 verify_relay_peer(peer, endpoint, host, runner)
++                report_native_stage(b'relay_peer_verified')
+                 # No pathname remains for a second attach.
+                 endpoint.unlink()
+                 reservation.send_native_app_descriptor(app, peer)
++                report_native_stage(b'descriptor_sent')
+         except (OSError, ValueError, RuntimeError):
++            report_native_stage(b'relay_handoff_failed')
+             # An unbound or stopped peer receives no descriptor.
+             return
+
+diff --git a/daemon/paperclip_native_owner.py b/daemon/paperclip_native_owner.py
+index 2630f84c5694be1beed7914d0301012c19e83a7c..400b37febde04eeee11065915f32ea6b435760d0 100644
+--- a/daemon/paperclip_native_owner.py
++++ b/daemon/paperclip_native_owner.py
+@@ -127,6 +127,7 @@ class Allocation:
+         self.managed = None
+         self.process = None
+         self.worker = None
++        self.listener_observation = None
+         self.stopped = threading.Event()
+         self.drained = threading.Event()
+         self.completed = False
+@@ -216,12 +217,15 @@ class Allocation:
+         return {'generation': self.generation}
+
+     def decide_start(self, generation, allowed):
++        native.report_native_stage(b'decision_received')
+         if (self.stopped.is_set() or self.reservation is None or self.worker is not None
+                 or generation != self.generation):
++            native.report_native_stage(b'decision_refused')
+             raise ValueError('No matching native start decision')
+         ticket, launch = self.launch_spec
+         self.launch_spec = None
+         if allowed is not True or time.monotonic() >= self.deadline:
++            native.report_native_stage(b'decision_refused')
+             self.stop()
+             raise ValueError('Core did not authorize this native launch')
+         _, identity, _, _, _ = self.prepared
+@@ -241,6 +245,7 @@ class Allocation:
+                     self.exit_code = runner.poll()
+                 self.drained.set()
+             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
++                native.report_native_stage(b'launch_thread_failed')
+                 self.stopped.set()
+                 # A controller Stop can win before host launch. Accept only
+                 # its exact receipt (or finish settling this same run).
+@@ -251,6 +256,7 @@ class Allocation:
+
+         self.worker = threading.Thread(target=execute, daemon=True)
+         self.worker.start()
++        native.report_native_stage(b'launch_thread_started')
+         return None
+
+     def observe(self):
+@@ -261,7 +267,16 @@ class Allocation:
+             if self.exit_code is not None:
+                 result['exitCode'] = self.exit_code
+             return result
+-        return {'phase': 'running' if self.process is not None and native.owns_prp_listener(self.process) else 'preparing'}
++        process = self.process
++        listening = process is not None and native.owns_prp_listener(process)
++        if self.listener_observation is None:
++            if listening:
++                self.listener_observation = b'runner_listener_verified'
++            elif process is not None and process.returncode is not None:
++                self.listener_observation = b'runner_exited_before_listener'
++            if self.listener_observation is not None:
++                native.report_native_stage(self.listener_observation)
++        return {'phase': 'running' if listening else 'preparing'}
+
+     def connection(self):
+         if self.stopped.is_set() or self.process is None:
+diff --git a/daemon/project_executor_sessions.py b/daemon/project_executor_sessions.py
+index 27608879ed8d2da4e76166ae167b598f3d4da699..ea198ddded413a06fd52687cb1e9253beff7c908 100644
+--- a/daemon/project_executor_sessions.py
++++ b/daemon/project_executor_sessions.py
+@@ -1373,7 +1373,7 @@ class PendingNativeStart:
+         retain this context and pass a duplicate solely to its App Server.
+         """
+         from paperclip_maintenance import require_open
+-        from paperclip_native_exec import MODE, app_stream, close_stream, peer_cgroup
++        from paperclip_native_exec import MODE, app_stream, close_stream, peer_cgroup, report_native_stage
+         from paperclip_pc01 import admission_time_left, require_worker_window, worker_seconds
+         from paperclip_project_cap import allows, read
+
+@@ -1391,9 +1391,11 @@ class PendingNativeStart:
+                                        req['agent_id'], req['profile'], listener=listener, paperclip=marker)
+                     if started['state'] != 'starting':
+                         raise SessionError('Native Exec Server launch was not confirmed')
++                report_native_stage(b'executor_enqueued')
+                 listener.settimeout(admission_time_left(self._deadline))
+                 stream, _ = listener.accept()
+                 with stream, ExitStack() as channels:
++                    report_native_stage(b'executor_connected')
+                     listener.close()
+                     with self._lock, registry_lock(blocking=False):
+                         if self._stopped:
+@@ -1426,6 +1428,7 @@ class PendingNativeStart:
+                         self._native_stream = stream
+                         self._native_app = app
+                         self._native_session = current
++                    report_native_stage(b'executor_verified')
+                     try:
+                         with app_stream(stream, owner):
+                             with self._lock:

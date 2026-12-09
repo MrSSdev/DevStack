@@ -233,6 +233,7 @@ async function runInstalled() {
       case "DevStack protected Runner handoff is unavailable": return "owner_handoff_unavailable";
       case "Plugin Runner status unavailable; reconcile the saved task": return "runner_status_unconfirmed";
       case "Plugin Runner termination is unconfirmed; retain the lease for cleanup": return "runner_stop_unconfirmed";
+      case "SDK owner ingress watchdog expired": return "ingress_watchdog";
       default: return "unexpected";
     }
   }
@@ -316,6 +317,8 @@ async function runInstalled() {
       try {
         const result = await runtime.task({ companyId, leaseId: lease.id, operation, expectedTaskId: options?.expectedTaskId });
         if (result.kind === "admission_rejected") console.log("SDK_OWNER_TASK submit rejected", result.reason === "account_binding_mismatch" ? "account_binding_mismatch" : "other_admission_rejection");
+        if (readOnly && operation.kind === "submit" && result.kind === "accepted") console.log("SDK_OWNER_TASK submit accepted");
+        if (readOnly && operation.kind === "connection" && result.kind === "connection") console.log("SDK_OWNER_TASK private_endpoint received");
         return result;
       } catch (error) {
         console.log("SDK_OWNER_TASK", operation.kind, "failed", failureCategory(error));
@@ -390,7 +393,18 @@ async function runInstalled() {
       });
       await stage("ingress_ready", async () => {
         const ready = ingress.ready();
-        await (readOnly ? Promise.race([ready, submitFailure.promise]) : ready);
+        if (readOnly) {
+          let watchdog: ReturnType<typeof setTimeout> | undefined;
+          const deadline = new Promise<never>((_, reject) => {
+            // The synthetic bootstrap ticket is valid for 20 s. Leave a
+            // short margin and reserve the outer unit budget for exact cleanup.
+            watchdog = setTimeout(() => reject(new Error("SDK owner ingress watchdog expired")), 25_000);
+          });
+          try { await Promise.race([ready, submitFailure.promise, deadline]); }
+          finally { clearTimeout(watchdog); }
+        } else {
+          await ready;
+        }
         assert.equal(authority.activeRunnerConnectionCount(), 1);
         const [active] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id));
         assert.equal(active?.metadata?.runnerTaskStartConsumed, true);

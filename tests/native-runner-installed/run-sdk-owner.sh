@@ -21,8 +21,11 @@ case "$sdk_mode" in
     paperclip_tree=2e3829cb1d6f4dc8400d7918282534794bc2fafe
     ;;
   read-only)
-    devstack_revision=35c4804e7a1adc8cda7532b0752a83324c49b2c4
-    devstack_tree=4483192782870d8e14f37845fe05c4b4fd53ae9d
+    devstack_revision=b5c4579aafcda7f976b24f4744489b0354b8444b
+    devstack_tree=3067ff4278f9470514245ddd9f63304f80c02c2b
+    : "${PC01_EVIDENCE_DIR:?verified evidence directory is required}"
+    [[ -d $PC01_EVIDENCE_DIR && ! -L $PC01_EVIDENCE_DIR && -O $PC01_EVIDENCE_DIR ]] ||
+      fail 'unexpected diagnostic evidence directory'
     paperclip_tree=8dfd83c4568442a2e6e9961c35c28867a8949945
     ;;
   *) fail 'expected developer or read-only fixture mode' ;;
@@ -47,7 +50,9 @@ assert_hash() { [[ $(sha256sum "$1" | cut -d' ' -f1) == "$2" ]] || fail "digest 
 [[ $(git -C "$source_root" write-tree) == "$devstack_tree" ]] || fail 'unexpected DevStack product tree'
 if [[ $sdk_mode == read-only ]]; then
   [[ $(git -C "$source_root" rev-parse HEAD) == "$devstack_revision" &&
-     $(git -C "$source_root" rev-parse 'HEAD^{tree}') == "$devstack_tree" ]] || fail 'unexpected DevStack RO revision'
+     $(git -C "$source_root" rev-parse 'HEAD^{tree}') == "$devstack_tree" &&
+     $(git -C "$source_root" rev-parse 'HEAD^') == 35c4804e7a1adc8cda7532b0752a83324c49b2c4 ]] ||
+    fail 'unexpected diagnostic RO revision or production parent'
   [[ $(jq -er '.revision' "$installed/core-release.json") == "$devstack_revision" ]] ||
     fail 'installed Core revision differs from RO candidate'
 fi
@@ -56,7 +61,7 @@ fi
 git -C "$paperclip" diff --quiet || fail 'unstaged Paperclip changes'
 git -C "$source_root" diff --quiet || fail 'unstaged DevStack changes'
 [[ -z $(git -C "$paperclip" ls-files --others --exclude-standard) ]] || fail 'unexpected Paperclip source files'
-assert_hash "$smoke" f10b5af1bfc1a1ecf5fb8a4d7642772cc0240153f282ab0711a2c47689926c69
+assert_hash "$smoke" e0b76f23aa9bc46baa09fd070f4d6e0b618c98c8c99e636aea09b6d357b33d39
 assert_hash /opt/devstack-pc01-codex/codex 880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971
 for rel in daemon/{paperclip_native_owner,paperclip_native_exec,project_executor_sessions,paperclip_pc01,paperclip_project_cap,project_registered_executor,project_executor}.py \
   scripts/apply-update.sh scripts/devstack-paperclip-native{.socket,-instance.service,-nginx.conf}; do
@@ -242,11 +247,36 @@ summarize_native_owner() {
   printf 'SDK_OWNER_SYSTEMD instances=%s active=%s failed=%s exited_nonzero=%s unknown=%s protected_refusals=%s\n' \
     "$instances" "$running" "$failed" "$exited_nonzero" "$unknown" "$refusals"
 }
+collect_native_owner_stages() {
+  # Filter before retaining evidence. This also works if the exact owner unit
+  # has already been collected by systemd after the Core watchdog.
+  sudo journalctl --no-pager -q --output=cat --unit="$session@*.service" 2>/dev/null |
+    awk '/^SDK_OWNER_NATIVE_STAGE (decision_received|decision_refused|launch_thread_started|launch_thread_failed|relay_ready|executor_enqueued|executor_connected|executor_verified|runner_spawned|runner_listener_verified|runner_exited_before_listener|relay_peer_verified|descriptor_sent|relay_handoff_failed)$/ { print }'
+}
+record_sdk_owner_stages() {
+  awk -v evidence="$PC01_EVIDENCE_DIR/sdk-owner-stages.txt" '
+    { print; fflush() }
+    /^SDK_OWNER_STAGE ingress_ready (begin|ok|failed ingress_watchdog)$/ ||
+    /^SDK_OWNER_CORE_AUTHORIZATION (begin|allowed|refused|failed)$/ ||
+    /^SDK_OWNER_TASK (submit accepted|private_endpoint received)$/ {
+      print >> evidence
+      fflush(evidence)
+    }'
+}
 cleanup() {
   local status=$? keep_stage=false keep_owner=false
   trap - EXIT
   set +e
   if [[ "$status" != 0 ]] && $smoke_requested; then summarize_native_owner; fi
+  if $smoke_requested && [[ $sdk_mode == read-only ]]; then
+    if ! collect_native_owner_stages | tee "$PC01_EVIDENCE_DIR/native-owner-stages.txt"; then
+      printf 'SDK_OWNER_NATIVE_OBSERVATION unavailable\n' >> "$PC01_EVIDENCE_DIR/native-owner-stages.txt"
+      if [[ $status == 0 ]]; then status=1; fi
+    elif [[ $status == 0 ]] && ! grep -Fxq 'SDK_OWNER_NATIVE_STAGE runner_listener_verified' "$PC01_EVIDENCE_DIR/native-owner-stages.txt"; then
+      printf 'SDK_OWNER_NATIVE_OBSERVATION listener_unconfirmed\n' >> "$PC01_EVIDENCE_DIR/native-owner-stages.txt"
+      status=1
+    fi
+  fi
   if ! cleanup_native_units; then
     printf 'Native SDK fixture retained after unconfirmed teardown\n' >&2
     keep_owner=true
@@ -415,7 +445,8 @@ sudo systemd-run --unit="$unit" --description="$smoke_description" --wait --pipe
   --setenv="PAPERCLIP_TEST_DATABASE_URL=postgresql://sdk_smoke@127.0.0.1:$pg_port/devstack_sdk_test" \
   --setenv="DEVSTACK_FIXTURE_COMPANY_ID=$company" --setenv="DEVSTACK_FIXTURE_AGENT_ID=$agent" \
   --setenv="DEVSTACK_FIXTURE_PROJECT_ID=$paperclip_project" \
-  "$node_bin" --import tsx "${testfile#server/}"
+  "$node_bin" --import tsx "${testfile#server/}" |
+  { if [[ $sdk_mode == read-only ]]; then record_sdk_owner_stages; else cat; fi; }
 if [[ $sdk_mode == read-only ]]; then
   assert_runner
   printf 'PASS exact 0755 Runner after SDK settlement\n'
