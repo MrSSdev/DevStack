@@ -1,0 +1,229 @@
+diff --git a/server/src/services/native-runtime/plugin-runner-release-resume.integration.test.ts b/server/src/services/native-runtime/plugin-runner-release-resume.integration.test.ts
+index 584ab75f..ac4e3fbb 100644
+--- a/server/src/services/native-runtime/plugin-runner-release-resume.integration.test.ts
++++ b/server/src/services/native-runtime/plugin-runner-release-resume.integration.test.ts
+@@ -1,6 +1,6 @@
+ import { execFileSync } from "node:child_process";
+ import { createHash, randomUUID } from "node:crypto";
+-import { existsSync } from "node:fs";
++import { existsSync, renameSync, writeFileSync } from "node:fs";
+ import { mkdir, readFile, readdir, rename, writeFile } from "node:fs/promises";
+ import https, { createServer } from "node:https";
+ import { createServer as createTcpServer } from "node:net";
+@@ -15,6 +15,7 @@ import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
+ import { definePlugin } from "../../../../packages/plugins/sdk/src/define-plugin.js";
+ import { environmentTaskWorker } from "../../__tests__/helpers/environment-task-worker.js";
+ import { devStackRegistryHandoff, requireDevStackFixtureRoot } from "../../__tests__/helpers/devstack-registry-handoff.js";
++import { fixtureActivation } from "../../__tests__/helpers/native-runner-activation.mts";
+ import { fixtureTaskAuthority, type FixtureTaskAuthority } from "../../__tests__/helpers/native-task-authority.js";
+ import { readRunnerdArtifactBinding, defaultCapabilityRunnerdBinary,
+   parseNativeExecutionInput, parseNativeRuntimeContext, QUALIFIED_ACPX_PROFILES, type DurableRecoveryIdentity, type RunnerProcessHandle, type RunnerProcessLaunchSpec } from "../../vendor/paperclip-runner/index.js";
+@@ -48,6 +49,20 @@ const adoptedIdleTimeoutMs = 10_000;
+ const toolDefinitions = PaperclipRunnerToolAuthority.prototype.definitions;
+ const parkId = (source: DurableRecoveryIdentity) => `park_${sha(JSON.stringify(Object.fromEntries(Object.entries(source).sort(([a], [b]) => a.localeCompare(b)))))}`;
+
++// The installed fixture exports only this fixed marker from the private report.
++function installedFailure(stage: string, error: unknown) {
++  let category = "unclassified";
++  if (error instanceof Error) {
++    const code = (error as NodeJS.ErrnoException).code;
++    category = error.name === "AssertionError" ? "assertion"
++      : ["EACCES", "EEXIST", "EIO", "ENOENT", "ENOSPC", "EPERM", "EROFS"].some(value => value === code) ? "filesystem"
++      : error.message === "Current fixture activation was refused" ? "activation-refused"
++      : error.message.startsWith("Installed DevStack worker did not report settlement (") ? "worker-exit"
++      : error instanceof TypeError ? "type-error" : "runtime-error";
++  }
++  return new Error(`PC01_NATIVE_FAILURE ${stage} ${category}`, { cause: error });
++}
++
+ // The only replaced service is the external environment-task/Launcher edge.
+ // Runtime, backend, owner, PRP ingress, checkpoint persistence and native Runner are real.
+ describeEmbeddedPostgres("plugin Runner release/resume through the Core execution entry", () => {
+@@ -88,7 +103,7 @@ describeEmbeddedPostgres("plugin Runner release/resume through the Core executio
+     const devStackAuthority = mode === "DevStack task authority";
+     const devStackRoot = devStackAuthority ? await requireDevStackFixtureRoot(process.env.PAPERCLIP_DEVSTACK_FIXTURE_ROOT) : undefined;
+     const installedCase = process.env.PAPERCLIP_DEVSTACK_INSTALLED_CASE;
+-    if (devStackAuthority && installedCase !== "completed" && installedCase !== "stopped" && installedCase !== "revoked") {
++    if (devStackAuthority && installedCase !== "completed" && installedCase !== "stopped" && installedCase !== "revoked" && installedCase !== "stop-before-start") {
+       throw new Error("DevStack fixture requires an installed systemd case");
+     }
+     const restart = mode.includes("restart"), relaunch = mode.includes("relaunch");
+@@ -338,12 +353,31 @@ describeEmbeddedPostgres("plugin Runner release/resume through the Core executio
+     void allowInstalledStart.promise.catch(() => undefined);
+     let activeHandoff: Handoff | undefined;
+     let cgroupDrained = false;
++    let delayedApprovalRefused = false;
++    const activationDirectory = join(root, "fixture-activation");
++    const generation = sha(JSON.stringify([companyId, environmentId, leaseA, taskId, runId, issueId, agentId, projectId]));
++    const activation = fixtureActivation(activationDirectory, generation, "fresh");
++    let installedStage = "activation-setup";
++    function markInstalledStage(stage: string) {
++      installedStage = stage;
++      const temporary = process.env.TMPDIR;
++      if (!devStackAuthority || !temporary) return;
++      try {
++        const pending = join(temporary, "pc01-native-stage.next");
++        writeFileSync(pending, stage, { mode: 0o600 });
++        renameSync(pending, join(temporary, "pc01-native-stage"));
++      } catch {
++        // Optional diagnostics must not affect the test outcome.
++      }
++    }
+     const refusedReads = (["foreign", "cancelled", "pending-project-auth", "expired"] as const).map(reason => ({
+       reason, start: Promise.withResolvers<void>(), result: Promise.withResolvers<FixtureTaskAuthority | null>(),
+     }));
+     const sdkOperations: PluginEnvironmentTaskOperation["kind"][] = [];
+     let workers: PluginWorkerManager | undefined;
+     if (devStackAuthority) {
++      markInstalledStage("activation-setup");
++      await mkdir(activationDirectory, { mode: 0o700 }).catch(error => { throw installedFailure("activation-setup", error); });
+       let activeRead: ReturnType<typeof fixtureTaskAuthority> | undefined;
+       taskWorker = environmentTaskWorker(definePlugin({
+         async setup() {},
+@@ -359,7 +393,7 @@ describeEmbeddedPostgres("plugin Runner release/resume through the Core executio
+             for (const step of refusedReads) {
+               await step.start.promise;
+               const denied = await read();
+-              if (devStackRoot && initial && (step.reason === "foreign" || step.reason === "expired")) {
++              if (installedCase !== "stop-before-start" && devStackRoot && initial && (step.reason === "foreign" || step.reason === "expired")) {
+                 const handoff = devStackRegistryHandoff(devStackRoot, initial, async () => {
+                   // A carrier timeout also yields null. Require the exact Core reader
+                   // itself to finish and deny this pair before reporting a denial.
+@@ -378,18 +412,38 @@ describeEmbeddedPostgres("plugin Runner release/resume through the Core executio
+             }
+             await allowInstalledStart.promise;
+             if (devStackRoot && initial) {
+-              activeHandoff = devStackRegistryHandoff(devStackRoot, initial, read);
+-              positiveHandoff.resolve(activeHandoff);
+-              cgroupDrained = (await activeHandoff.completion).cgroupDrained === true;
++              // The fixture releases its synthetic decision only at this gate.
++              // Check provider state before spawning even the trusted handoff.
++              const launch = () => devStackRegistryHandoff(devStackRoot, initial, read);
++              const started = activation.start(generation, launch);
++              if (installedCase === "stop-before-start") {
++                activeHandoff = started ?? undefined;
++                expect(started).toBeNull();
++                expect(activation.start(generation, launch)).toBeNull();
++                const recovered = fixtureActivation(activationDirectory, generation, "recovered");
++                expect(recovered.start(generation, launch)).toBeNull();
++                delayedApprovalRefused = true;
++              } else {
++                if (!started) throw new Error("Current fixture activation was refused");
++                activeHandoff = started;
++                markInstalledStage("worker-release");
++                positiveHandoff.resolve(started);
++                cgroupDrained = (await started.completion).cgroupDrained === true;
++              }
+             }
+             throw new Error("DevStack execution is outside this authority fixture");
+           }
+           if (params.operation.kind === "status") return { kind: "status", taskId: params.taskId,
+-            phase: !cgroupDrained ? "running" : installedCase === "completed" ? "completed" : "cancelled",
+-            executionStopped: cgroupDrained, sessionStateAvailable: false };
+-          if (params.operation.kind === "stop" && activeHandoff) {
+-            activeHandoff.stop();
+-            expect((await activeHandoff.completion).cgroupDrained).toBe(true);
++            phase: activation.stopped() && !activeHandoff ? "cancelled"
++              : !cgroupDrained ? "running" : installedCase === "completed" ? "completed" : "cancelled",
++            executionStopped: cgroupDrained || (activation.stopped() && !activeHandoff), sessionStateAvailable: false };
++          if (params.operation.kind === "stop") {
++            expect(params.taskId).toBe(taskId);
++            activation.stop();
++            if (activeHandoff) {
++              activeHandoff.stop();
++              expect((await activeHandoff.completion).cgroupDrained).toBe(true);
++            }
+           }
+           if (params.operation.kind === "complete" || params.operation.kind === "stop") return { kind: "accepted", taskId: params.taskId };
+           const result = await task(params.operation, params.runId!);
+@@ -401,7 +455,8 @@ describeEmbeddedPostgres("plugin Runner release/resume through the Core executio
+         return current && activeRead === read && Date.parse(current.expiresAt) > Date.now() ? current : null;
+       });
+       const carrier = taskWorker;
+-      const { supportedMethods } = await carrier.initialize();
++      markInstalledStage("provider-initialize");
++      const { supportedMethods } = await carrier.initialize().catch(error => { throw installedFailure("provider-initialize", error); });
+       workers = {
+         getWorker: (id: string) => id === pluginId ? { supportedMethods } : undefined,
+         async call(id: string, method: string, payload: PluginEnvironmentTaskParams) {
+@@ -433,11 +488,13 @@ describeEmbeddedPostgres("plugin Runner release/resume through the Core executio
+     restoreAdoption = () => adoption.mockRestore();
+     try {
+       if (devStackAuthority) {
++        markInstalledStage("core-submit");
+         const attempted = execute(execution, leaseA).then(value => ({ value }), error => ({ error: error as unknown }));
+         try {
+           const received = await Promise.race([deliveredSubmit.promise, attempted.then(result => {
+             throw new Error("Native execution ended before delivering submit", { cause: "error" in result ? result.error : result.value.errorMessage });
+           })]);
++          markInstalledStage("current-authority");
+           expect(received).toMatchObject({ companyId, environmentId, taskId, runId, issueId, agentId, projectIds: [projectId],
+             lease: { providerLeaseId: taskId }, operation: { kind: "submit", preparedLaunchId: `configuration-${runId}`,
+               runner: { leaseId: leaseA, runId }, launch: { lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
+@@ -450,6 +507,7 @@ describeEmbeddedPostgres("plugin Runner release/resume through the Core executio
+           expect(Date.parse(current!.expiresAt)).toBeGreaterThan(Date.now());
+
+           if (!workers || !devStackRoot) throw new Error("Native installed provider dispatch unavailable");
++          markInstalledStage("denial-controls");
+           const [currentLease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseA));
+           const [currentRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+           const originalAuth = currentLease!.metadata?.runnerTaskProjectAuthValidation as Record<string, unknown>;
+@@ -478,25 +536,42 @@ describeEmbeddedPostgres("plugin Runner release/resume through the Core executio
+           if (!prepared) throw new Error("Native provider preparation unavailable");
+           await expect(executeEnvironmentTask(db, workers, { companyId, leaseId: leaseA, expectedTaskId: taskId,
+             operation: prepared.operation })).rejects.toThrow("Plugin-provided Runner execution lease is not active");
++          markInstalledStage("authority-restore");
+           await db.update(environmentLeases).set({ metadata: currentLease!.metadata, expiresAt: currentLease!.expiresAt })
+             .where(eq(environmentLeases.id, leaseA));
+-          allowInstalledStart.resolve();
+-          const handoff = await positiveHandoff.promise;
+-          await handoff.released;
+-          if (installedCase === "stopped") {
++          if (installedCase === "stop-before-start") {
++            markInstalledStage("pre-start-stop");
+             expect(await executeEnvironmentTask(db, workers, { companyId, leaseId: leaseA, expectedTaskId: taskId,
+               operation: { kind: "stop" } })).toEqual({ kind: "accepted", taskId });
++            expect(await readFile(join(activationDirectory, generation), "utf8")).toBe("stopped\n");
++            markInstalledStage("activation");
++            allowInstalledStart.resolve();
++            await attempted;
++            expect(delayedApprovalRefused).toBe(true);
++            expect(activeHandoff).toBeUndefined();
++          } else {
++            markInstalledStage("activation");
++            allowInstalledStart.resolve();
++            const handoff = await positiveHandoff.promise;
++            await handoff.released;
++            if (installedCase === "stopped") {
++              markInstalledStage("worker-stop");
++              expect(await executeEnvironmentTask(db, workers, { companyId, leaseId: leaseA, expectedTaskId: taskId,
++                operation: { kind: "stop" } })).toEqual({ kind: "accepted", taskId });
++            }
++            markInstalledStage("worker-settlement");
++            expect(await handoff.completion).toEqual({ kind: "settled", worker: "systemd", enqueues: 1,
++              cgroupObserved: true, cgroupDrained: true,
++              outcome: installedCase === "completed" ? "passed" : installedCase,
++              settlement: "confirmed", permitPreserved: installedCase !== "revoked" });
+           }
+-          expect(await handoff.completion).toEqual({ kind: "settled", worker: "systemd", enqueues: 1,
+-            cgroupObserved: true, cgroupDrained: true,
+-            outcome: installedCase === "completed" ? "passed" : installedCase,
+-            settlement: "confirmed", permitPreserved: installedCase !== "revoked" });
+         } finally {
+           activeHandoff?.close();
+           for (const step of refusedReads) step.start.resolve();
+           allowInstalledStart.reject(new Error("Installed fixture stopped before positive admission"));
+           await attempted;
+         }
++        markInstalledStage("native-result");
+         const result = await attempted;
+         expect("error" in result || result.value.exitCode !== 0).toBe(true);
+         expect(sdkOperations.slice(0, 4)).toEqual(["describe", "prepare", "check_project_auth", "submit"]);
+@@ -612,6 +687,7 @@ describeEmbeddedPostgres("plugin Runner release/resume through the Core executio
+       const live = await state().catch(() => ({}));
+       console.info("entry-fixture", { releases: releases.length, claims: claims.length, lifecycle: live.lifecycle,
+         lastCommand: live.lastControllerCommandSeq, ackedSource: live.ackedSourceSeq, outbox: live.outbox?.map((e: { envelope?: { payload?: { eventType?: string } } }) => e.envelope?.payload?.eventType), wire: wireEvents.slice(-70) });
++      if (devStackAuthority) throw installedFailure(installedStage, error);
+       throw error;
+     } finally {
+       releaseClaimReply();

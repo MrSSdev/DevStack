@@ -1,0 +1,721 @@
+diff --git a/server/src/__tests__/plugin-runner-task.integration.test.ts b/server/src/__tests__/plugin-runner-task.integration.test.ts
+index 403eba17..7f47fc8c 100644
+--- a/server/src/__tests__/plugin-runner-task.integration.test.ts
++++ b/server/src/__tests__/plugin-runner-task.integration.test.ts
+@@ -1,13 +1,12 @@
+ import * as pluginProbe from "../services/native-runtime/plugin-runner-probe.js";
+ import { randomUUID } from "node:crypto";
+-import { PassThrough } from "node:stream";
+ import { setTimeout as delay } from "node:timers/promises";
+ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+ import { eq } from "drizzle-orm";
+ import { agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, plugins, projects } from "@paperclipai/db";
+ import { definePlugin } from "../../../packages/plugins/sdk/src/define-plugin.js";
+-import { startWorkerRpcHost } from "../../../packages/plugins/sdk/src/worker-rpc-host.js";
+-import { createRequest, parseMessage, serializeMessage, isJsonRpcResponse, isJsonRpcSuccessResponse, JsonRpcCallError } from "../../../packages/plugins/sdk/src/protocol.js";
++import { environmentTaskWorker } from "./helpers/environment-task-worker.js";
++import { JsonRpcCallError } from "../../../packages/plugins/sdk/src/protocol.js";
+ import { environmentTaskOperationSchema, environmentTaskResultSchema, readEnvironmentTaskErrorDiagnostic, type PluginEnvironmentTaskOperation } from "@paperclipai/plugin-sdk";
+ import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
+ import { agentEnvironmentTestService } from "../services/agent-environment-test.js";
+@@ -25,35 +24,6 @@ const ingress = vi.hoisted(() => ({ connect: vi.fn() }));
+ vi.mock("../realtime/runner-prp-outbound.js", () => ({ connectRunnerPrpIngress: ingress.connect }));
+ const databaseSuite = support.supported ? describe : describe.skip;
+ 
+-/** Real SDK serialization and dispatch with synthetic provider resources. */
+-function workerHarness(plugin: ReturnType<typeof definePlugin>, manifest: PaperclipPluginManifestV1) {
+-  const stdin = new PassThrough(), stdout = new PassThrough();
+-  const host = startWorkerRpcHost({ plugin, stdin, stdout });
+-  const pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>();
+-  let nextId = 0, buffer = "";
+-  stdout.on("data", chunk => {
+-    buffer += String(chunk);
+-    let end: number;
+-    while ((end = buffer.indexOf("\n")) >= 0) {
+-      const message = parseMessage(buffer.slice(0, end));
+-      buffer = buffer.slice(end + 1);
+-      if (!isJsonRpcResponse(message)) continue;
+-      const waiter = pending.get(Number(message.id));
+-      pending.delete(Number(message.id));
+-      if (isJsonRpcSuccessResponse(message)) waiter?.resolve(message.result);
+-      else waiter?.reject(new JsonRpcCallError(message.error));
+-    }
+-  });
+-  const call = (method: string, params: unknown) => new Promise<any>((resolve, reject) => {
+-    const id = ++nextId;
+-    pending.set(id, { resolve, reject });
+-    stdin.write(serializeMessage(createRequest(method as never, params as never, id)));
+-  });
+-  return { call, stop: () => host.stop(), initialize: () => call("initialize", {
+-    manifest, config: {}, instanceInfo: { instanceId: "fixture", hostVersion: "1.0.0" }, apiVersion: 1,
+-  }) };
+-}
+-
+ databaseSuite("Core plugin Runner task lifecycle", () => {
+   let db!: ReturnType<typeof createDb>;
+   let stopDb: (() => Promise<void>) | undefined;
+@@ -89,7 +59,7 @@ databaseSuite("Core plugin Runner task lifecycle", () => {
+       { id: leaseId, companyId, environmentId, heartbeatRunId: runId, provider: source.provider, providerLeaseId: "current-task", status: "active", metadata: pin },
+     ]);
+     const dispatched: string[] = [];
+-    const rpc = workerHarness(definePlugin({ async setup() {}, async onEnvironmentTask(params) {
++    const rpc = environmentTaskWorker(definePlugin({ async setup() {}, async onEnvironmentTask(params) {
+       dispatched.push(params.operation.kind);
+       throw Object.assign(new Error("synthetic-private-provider-text"), { status: 409, code: "SESSION_STATE_UNAVAILABLE", reason,
+         operationId: "forged-operation", callId: "forged-call", taskId: "foreign-task" });
+@@ -200,7 +170,7 @@ databaseSuite("Core plugin Runner task lifecycle", () => {
+         }
+       },
+     });
+-    const harness = workerHarness(plugin, manifest);
++    const harness = environmentTaskWorker(plugin, manifest);
+     const { supportedMethods } = await harness.initialize();
+     const workers = { isRunning: () => true, getWorker: () => ({ supportedMethods }),
+       call: (_id: string, method: string, params: unknown) => harness.call(method, params) } as unknown as PluginWorkerManager;
+diff --git a/server/src/services/native-runtime/plugin-runner-release-resume.integration.test.ts b/server/src/services/native-runtime/plugin-runner-release-resume.integration.test.ts
+index 4600c8aa..dd84b946 100644
+--- a/server/src/services/native-runtime/plugin-runner-release-resume.integration.test.ts
++++ b/server/src/services/native-runtime/plugin-runner-release-resume.integration.test.ts
+@@ -9,8 +9,13 @@ import { getCACertificates, setDefaultCACertificates } from "node:tls";
+ import { and, eq } from "drizzle-orm";
+ import WebSocket, { WebSocketServer, type RawData } from "ws";
+ import { afterAll, afterEach, beforeAll, expect, it, vi } from "vitest";
+-import { completionContracts, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
+-import { environmentTaskOperationSchema, type PluginEnvironmentTaskOperation } from "@paperclipai/plugin-sdk";
++import { completionContracts, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, plugins, projects } from "@paperclipai/db";
++import { environmentTaskOperationSchema, environmentTaskResultSchema, type PluginEnvironmentTaskOperation, type PluginEnvironmentTaskParams } from "@paperclipai/plugin-sdk";
++import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
++import { definePlugin } from "../../../../packages/plugins/sdk/src/define-plugin.js";
++import { environmentTaskWorker } from "../../__tests__/helpers/environment-task-worker.js";
++import { devStackRegistryHandoff, requireDevStackFixtureRoot } from "../../__tests__/helpers/devstack-registry-handoff.js";
++import { fixtureTaskAuthority, type FixtureTaskAuthority } from "../../__tests__/helpers/native-task-authority.js";
+ import { readRunnerdArtifactBinding, defaultCapabilityRunnerdBinary,
+   parseNativeExecutionInput, parseNativeRuntimeContext, QUALIFIED_ACPX_PROFILES, type DurableRecoveryIdentity, type RunnerProcessHandle, type RunnerProcessLaunchSpec } from "../../vendor/paperclip-runner/index.js";
+ import { createRunnerProviderLaunch, runnerLaunchRequirementsDigest, canonicalNativeRuntimeContextDigest } from "@paperclipai/paperclip-runner";
+@@ -25,6 +30,9 @@ import { buildNativeCompletionContract } from "./completion-contracts.js";
+ import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
+ import { PROCESS_START_REQUESTED } from "../native-local-process-stop.js";
+ import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
++import { executeEnvironmentTask } from "../environment-task-runtime.js";
++import type { PluginWorkerManager } from "../plugin-worker-manager.js";
++import { cancellationIntentId, hasPendingNativeRunStop } from "./native-cancellation-request.js";
+ 
+ const { createPrivateHostControlFixture } = await import(new URL("../../../../packages/paperclip-runner/test/support/private-host-control.ts", import.meta.url).href) as {
+   createPrivateHostControlFixture(): {
+@@ -65,15 +73,20 @@ describeEmbeddedPostgres("plugin Runner release/resume through the Core executio
+     https.globalAgent.destroy(); https.globalAgent = oldAgent; setDefaultCACertificates(oldCAs);
+   });
+   const nativeIt = process.platform === "win32" ? it.skip : realProcessIt;
+-  nativeIt.for([...(["codex", "claude"] as const).flatMap(harness => (["cached", "adopted", "adopted restart"] as const).map(mode => [harness, mode] as const)), ["codex", "adopted cancellation"] as const, ["codex", "adopted legacy cancellation"] as const,
++  const lifecycleCases = [...(["codex", "claude"] as const).flatMap(harness => (["cached", "adopted", "adopted restart"] as const).map(mode => [harness, mode] as const)), ["codex", "adopted cancellation"] as const, ["codex", "adopted legacy cancellation"] as const,
+     ["codex", "cached cancellation"] as const, ["codex", "cached held claim"] as const, ["claude", "cached held claim"] as const,
+     ["codex", "cached relaunch"] as const, ["claude", "cached relaunch"] as const, ["codex", "adopted relaunch"] as const,
+     ["codex", "adopted restart relaunch"] as const, ["claude", "adopted restart relaunch"] as const,
+-    ["codex", "cached managed GitHub"] as const, ["codex", "adopted managed GitHub"] as const, ["codex", "adopted restart managed GitHub"] as const])("completes %s runs through a retained %s process", { timeout: 60_000 }, async ([harness, mode], context) => {
++    ["codex", "cached managed GitHub"] as const, ["codex", "adopted managed GitHub"] as const, ["codex", "adopted restart managed GitHub"] as const]
++    .map(([harness, mode]) => ({ harness, mode, title: `completes ${harness} runs through a retained ${mode} process` }));
++  nativeIt.for([...lifecycleCases, { harness: "codex" as const, mode: "DevStack task authority" as const,
++    title: "rechecks DevStack task authority on the private fixture transport" }])("$title", { timeout: 60_000 }, async ({ harness, mode }, context) => {
+     if (harness === "claude" && !existsSync(fakeAcpxSidecar)) context.skip();
+     const thisCase: { teardown?: () => Promise<void> } = {};
+     currentCase = thisCase;
+     const adopted = mode.startsWith("adopted"), cancellation = mode.includes("cancellation"), heldClaimMode = mode === "cached held claim";
++    const devStackAuthority = mode === "DevStack task authority";
++    const devStackRoot = devStackAuthority ? await requireDevStackFixtureRoot(process.env.PAPERCLIP_DEVSTACK_FIXTURE_ROOT) : undefined;
+     const restart = mode.includes("restart"), relaunch = mode.includes("relaunch");
+     const qualifiedCancellation = mode === "adopted cancellation" || mode === "cached cancellation";
+     const managedGitHub = mode.endsWith("managed GitHub"), brokerUrl = "https://core.example.test/api", brokerToken = (runId: string) => `fixture-broker-${runId}`;
+@@ -85,11 +98,29 @@ describeEmbeddedPostgres("plugin Runner release/resume through the Core executio
+     await mkdir(workspace, { recursive: true }); await mkdir(home, { recursive: true });
+     await writeFile(join(home, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "synthetic-fixture" }), { mode: 0o600 });
+     const workspaceId = randomUUID(), environmentId = randomUUID(), leaseA = randomUUID(), taskId = randomUUID();
++    const projectId = randomUUID(), pluginId = randomUUID();
++    const manifest: PaperclipPluginManifestV1 = {
++      id: "test.devstack-task-authority", apiVersion: 1, version: "1.0.0", displayName: "DevStack task authority fixture",
++      description: "Synthetic native Runner task authority check", author: "Paperclip", categories: ["automation"],
++      capabilities: ["environment.drivers.register"], entrypoints: { worker: "fixture" },
++      environmentDrivers: ["tasks", "foreign-tasks"].map(driverKey => ({ driverKey, displayName: driverKey, supportsTasks: true, configSchema: { type: "object" } })),
++    };
++    if (devStackAuthority) {
++      await db.insert(projects).values({ id: projectId, companyId, name: "Fixture project", status: "active" });
++      await db.update(issues).set({ projectId, assigneeAgentId: agentId, executionRunId: runId, status: "in_progress",
++        title: "Edit synthetic PHP", description: "Edit the local application and run its test." }).where(eq(issues.id, issueId));
++      await db.insert(plugins).values({ id: pluginId, pluginKey: manifest.id, packageName: "@test/devstack-task-authority",
++        version: manifest.version, apiVersion: 1, categories: manifest.categories, manifestJson: manifest, status: "ready" });
++    }
+     await db.insert(executionWorkspaces).values({ id: workspaceId, companyId, sourceIssueId: issueId,
+       mode: "isolated", strategyType: "directory", name: "Release fixture", cwd: workspace });
+-    await db.insert(environments).values({ id: environmentId, name: environmentId, driver: "plugin" });
++    await db.insert(environments).values({ id: environmentId, name: environmentId, driver: "plugin",
++      ...(devStackAuthority ? { config: { pluginKey: manifest.id, driverKey: "tasks", driverConfig: {} } } : {}) });
+     await db.insert(environmentLeases).values({ id: leaseA, companyId, environmentId, heartbeatRunId: runId, issueId,
+-      executionWorkspaceId: workspaceId, provider: "plugin:fixture:tasks", providerLeaseId: taskId, status: "active", leasePolicy: "reuse_by_environment", metadata: { remoteCwd: workspace } });
++      executionWorkspaceId: workspaceId, provider: "plugin:fixture:tasks", providerLeaseId: taskId, status: "active",
++      leasePolicy: devStackAuthority ? "ephemeral" : "reuse_by_environment",
++      ...(devStackAuthority ? { expiresAt: new Date(Date.now() + 60_000) } : {}),
++      metadata: { remoteCwd: workspace, ...(devStackAuthority ? { driver: "plugin", pluginId, driverKey: "tasks" } : {}) } });
+     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+     const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
+     const runtimeContext = nativeRuntimeContextFixture();
+@@ -103,7 +134,7 @@ describeEmbeddedPostgres("plugin Runner release/resume through the Core executio
+       task: { identifier: "RELEASE-ENTRY", title: issue!.title, description: null, prompt: "Complete the controlled task.", workMode: "standard" },
+       workspace: { cwd: workspace, repoUrl: null, repoRef: null, branchName: null },
+       session: { normalizedSessionId: native.normalizedSessionId, driverKind: harness === "codex" ? "codex_app_server" : "acpx_runtime", protocolVersion: 1,
+-        lifecyclePolicy: { mode: "warm", idleTimeoutMs: adopted && !restart ? adoptedIdleTimeoutMs : 60_000 } },
++        lifecyclePolicy: devStackAuthority ? { mode: "per_turn", idleTimeoutMs: null } : { mode: "warm", idleTimeoutMs: adopted && !restart ? adoptedIdleTimeoutMs : 60_000 } },
+       completionContract: { id: contract!.id, sha256: contract!.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
+         contract: buildNativeCompletionContract(issue!, { revision: contract!.revision }) }, interactionResponses: [], credentialBindings: [] });
+     const resultFile = join(root, "result.json"), calls = join(root, "provider-calls");
+@@ -167,6 +198,7 @@ describeEmbeddedPostgres("plugin Runner release/resume through the Core executio
+     const heldClaim = new Promise<void>(done => { observeHeldClaim = done; });
+     let pendingFollowup: Promise<unknown> | undefined;
+     let restoreAdoption: (() => void) | undefined;
++    let taskWorker: ReturnType<typeof environmentTaskWorker> | undefined;
+     thisCase.teardown = async () => {
+       releaseClaimReply();
+       try {
+@@ -176,6 +208,7 @@ describeEmbeddedPostgres("plugin Runner release/resume through the Core executio
+         const failures = cleanup.filter((result): result is PromiseRejectedResult => result.status === "rejected");
+         if (failures.length) throw new AggregateError(failures.map(result => result.reason), "Fixture cleanup failed");
+       } finally {
++        taskWorker?.stop();
+         restoreAdoption?.(); preparation.mockRestore();
+       }
+     };
+@@ -293,6 +326,74 @@ describeEmbeddedPostgres("plugin Runner release/resume through the Core executio
+       throw new Error("Fixture supervisor record unavailable");
+     };
+     const proof = async () => (await supervisor()).releasedRunner;
++    const deliveredSubmit = Promise.withResolvers<PluginEnvironmentTaskParams>();
++    const currentRead = Promise.withResolvers<FixtureTaskAuthority | null>();
++    type Handoff = ReturnType<typeof devStackRegistryHandoff>;
++    const positiveHandoff = Promise.withResolvers<Handoff>();
++    let activeHandoff: Handoff | undefined;
++    const refusedReads = (["foreign", "cancelled", "pending-project-auth", "expired"] as const).map(reason => ({
++      reason, start: Promise.withResolvers<void>(), result: Promise.withResolvers<FixtureTaskAuthority | null>(),
++    }));
++    const sdkOperations: PluginEnvironmentTaskOperation["kind"][] = [];
++    let workers: PluginWorkerManager | undefined;
++    if (devStackAuthority) {
++      let activeRead: ReturnType<typeof fixtureTaskAuthority> | undefined;
++      taskWorker = environmentTaskWorker(definePlugin({
++        async setup() {},
++        async onEnvironmentTask(params) {
++          sdkOperations.push(params.operation.kind);
++          if (params.operation.kind === "submit") {
++            deliveredSubmit.resolve(params);
++            const pair = { leaseId: params.operation.runner.leaseId, taskId: params.taskId };
++            expect(await taskWorker!.currentTask({ ...pair, taskId: randomUUID() })).toBeNull();
++            const read = () => taskWorker!.currentTask(pair);
++            const initial = await read();
++            currentRead.resolve(initial);
++            if (devStackRoot && initial) {
++              activeHandoff = devStackRegistryHandoff(devStackRoot, initial, read);
++              positiveHandoff.resolve(activeHandoff);
++              await activeHandoff.completion;
++            }
++            for (const step of refusedReads) {
++              await step.start.promise;
++              const denied = await read();
++              if (devStackRoot && initial && (step.reason === "foreign" || step.reason === "expired")) {
++                const handoff = devStackRegistryHandoff(devStackRoot, initial, read);
++                try { expect(await handoff.completion).toEqual({ kind: "denied", enqueues: 0, claimed: false, permitPreserved: true }); }
++                finally { handoff.close(); }
++              }
++              step.result.resolve(denied);
++            }
++            throw new Error("DevStack execution is outside this authority fixture");
++          }
++          if (params.operation.kind === "status") return { kind: "status", taskId: params.taskId, phase: "cancelled", executionStopped: true, sessionStateAvailable: false };
++          if (params.operation.kind === "stop" && activeHandoff) {
++            activeHandoff.stop();
++            await activeHandoff.completion;
++          }
++          if (params.operation.kind === "complete" || params.operation.kind === "stop") return { kind: "accepted", taskId: params.taskId };
++          const result = await task(params.operation, params.runId!);
++          return environmentTaskResultSchema.parse(result);
++        },
++      }), manifest, async pair => {
++        const read = activeRead;
++        const current = await read?.(pair);
++        return current && activeRead === read && Date.parse(current.expiresAt) > Date.now() ? current : null;
++      });
++      const carrier = taskWorker;
++      const { supportedMethods } = await carrier.initialize();
++      workers = {
++        getWorker: (id: string) => id === pluginId ? { supportedMethods } : undefined,
++        async call(id: string, method: string, payload: PluginEnvironmentTaskParams) {
++          if (id !== pluginId || method !== "environmentTask") throw new Error("Invalid fixture worker dispatch");
++          if (payload.operation.kind !== "submit") return carrier.call(method, payload);
++          if (activeRead) throw new Error("Fixture task authority is already bound");
++          activeRead = fixtureTaskAuthority(db, workers!, id, payload);
++          try { return await carrier.call(method, payload); }
++          finally { activeRead = undefined; }
++        },
++      } as PluginWorkerManager;
++    }
+     const execute = async (current: typeof execution, leaseId: string) => {
+       await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: current }, runnerInstanceId: native.runnerInstanceId, completionContractId: contract!.id, completionContractSha256: contract!.canonicalSha256, nativeSessionId: current.session.normalizedSessionId })
+         .where(eq(heartbeatRuns.id, current.binding.runId));
+@@ -301,12 +402,83 @@ describeEmbeddedPostgres("plugin Runner release/resume through the Core executio
+           ...(managedGitHub ? { PAPERCLIP_GITHUB_BROKER_URL: brokerUrl, PAPERCLIP_GITHUB_BROKER_TOKEN: brokerToken(current.binding.runId) } : {}) },
+         managedGitHub,
+         managedAiCredentialHome: home, managedAiCredentialIdentity: "fixture-revision", managedAiAccountIdentity: "fixture-account", turnTimeoutMs: 15_000,
+-        runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd: workspace, environmentId, leaseId, providerKey: "plugin:fixture:tasks", runnerTask: operation => task(operation, current.binding.runId),
++        runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd: workspace, environmentId, leaseId, providerKey: "plugin:fixture:tasks",
++          ...(devStackAuthority ? { runnerTaskProjectIds: [projectId] } : {}),
++          runnerTask: (operation, context) => workers ? executeEnvironmentTask(db, workers, { companyId, leaseId,
++            operation: environmentTaskOperationSchema.parse(operation), expectedTaskId: context?.expectedTaskId }) : task(operation, current.binding.runId),
+           sandboxLeaseAcquisition: { outcome: leaseId === leaseA ? "created" : "resumed", providerLeaseId: taskId } } });
+     };
+     const adoption = vi.spyOn(remoteWarmRecovery, "inspectRemoteWarmSessionRecovery");
+     restoreAdoption = () => adoption.mockRestore();
+     try {
++      if (devStackAuthority) {
++        const attempted = execute(execution, leaseA).then(value => ({ value }), error => ({ error: error as unknown }));
++        try {
++          const received = await Promise.race([deliveredSubmit.promise, attempted.then(result => {
++            throw new Error("Native execution ended before delivering submit", { cause: "error" in result ? result.error : result.value.errorMessage });
++          })]);
++          expect(received).toMatchObject({ companyId, environmentId, taskId, runId, issueId, agentId, projectIds: [projectId],
++            lease: { providerLeaseId: taskId }, operation: { kind: "submit", preparedLaunchId: `configuration-${runId}`,
++              runner: { leaseId: leaseA, runId }, launch: { lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
++              accountIdentity: "fixture-account", credentialIdentity: "fixture-revision",
++              credential: { type: "codex-auth-json", authJson: '{"OPENAI_API_KEY":"synthetic-fixture"}' } } });
++          expect(received.lease).not.toHaveProperty("expiresAt");
++          const current = await currentRead.promise;
++          expect(current).toMatchObject({ assignment: { companyId, environmentId, leaseId: leaseA, taskId, runId, issueId, agentId, projectId },
++            issue: { id: issueId, companyId, projectId, executionRunId: runId, assigneeAgentId: agentId, status: "in_progress" } });
++          expect(Date.parse(current!.expiresAt)).toBeGreaterThan(Date.now());
++
++          if (!workers) throw new Error("Native provider dispatch unavailable");
++          if (devStackRoot) {
++            const handoff = await positiveHandoff.promise;
++            await Promise.race([handoff.released, handoff.completion.then(() => { throw new Error("DevStack stopped before releasing the task"); })]);
++            expect(await executeEnvironmentTask(db, workers, { companyId, leaseId: leaseA, expectedTaskId: taskId,
++              operation: { kind: "stop" } })).toEqual({ kind: "accepted", taskId });
++            expect(await handoff.completion).toEqual({ kind: "settled", worker: "socket-mock", enqueues: 1,
++              outcome: "stopped", settlement: "confirmed", permitPreserved: true });
++          }
++
++          const [currentLease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseA));
++          const [currentRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
++          const originalAuth = currentLease!.metadata?.runnerTaskProjectAuthValidation as Record<string, unknown>;
++          expect(originalAuth).not.toHaveProperty("atSubmit");
++          const cancelled = { ...currentRun!.resultJson, nativeCancellation: {
++            schema: "paperclip.native-cancellation.v1", scope: "run", reasonCode: "cancellation_run_only", companyId, runId, issueId,
++            intentId: cancellationIntentId(randomUUID()), intentAuditId: randomUUID(), dispatchState: "pending", dispatched: false,
++            effects: ["release_run_resources"],
++          } };
++          const expired = new Date(Date.now() - 1_000);
++          for (const step of refusedReads) {
++            const metadata = step.reason === "foreign" ? { ...currentLease!.metadata, driverKey: "foreign-tasks" }
++              : step.reason === "pending-project-auth" ? { ...currentLease!.metadata, runnerTaskProjectAuthValidation: { ...originalAuth, atSubmit: true } }
++              : currentLease!.metadata;
++            await db.update(environmentLeases).set({ metadata, expiresAt: step.reason === "expired" ? expired : currentLease!.expiresAt }).where(eq(environmentLeases.id, leaseA));
++            const [run] = await db.update(heartbeatRuns).set({ resultJson: step.reason === "cancelled" ? cancelled : currentRun!.resultJson })
++              .where(eq(heartbeatRuns.id, runId)).returning();
++            expect(run?.status).toBe("running");
++            if (step.reason === "cancelled") expect(hasPendingNativeRunStop(run!)).toBe(true);
++            step.start.resolve();
++            expect(await step.result.promise, step.reason).toBeNull();
++          }
++          expect((await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseA)))[0]?.expiresAt).toEqual(expired);
++          expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]).toMatchObject({ projectId, executionRunId: runId, assigneeAgentId: agentId });
++          const prepared = preparations.get(`configuration-${runId}`);
++          if (!prepared) throw new Error("Native provider preparation unavailable");
++          await expect(executeEnvironmentTask(db, workers, { companyId, leaseId: leaseA, expectedTaskId: taskId,
++            operation: prepared.operation })).rejects.toThrow("Plugin-provided Runner execution lease is not active");
++        } finally {
++          activeHandoff?.close();
++          for (const step of refusedReads) step.start.resolve();
++          await attempted;
++        }
++        const result = await attempted;
++        expect("error" in result || result.value.exitCode !== 0).toBe(true);
++        expect(sdkOperations.slice(0, 4)).toEqual(["describe", "prepare", "check_project_auth", "submit"]);
++        expect(sdkOperations.filter(kind => kind === "submit")).toHaveLength(1);
++        expect(handle).toBeUndefined();
++        expect(existsSync(calls)).toBe(false);
++        return;
++      }
+       const a = await execute(execution, leaseA); expect(a).toMatchObject({ exitCode: 0, timedOut: false });
+       await waitForCondition("automatic release A", () => releases.length === 1);
+       expect((await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, runId)))[0]).toMatchObject({ schemaStatus: "accepted", resultJson: { result: { reportedWorkDisposition: "done" } } });
+diff --git a/server/src/__tests__/helpers/environment-task-worker.ts b/server/src/__tests__/helpers/environment-task-worker.ts
+new file mode 100644
+index 00000000..3ba74f09
+--- /dev/null
++++ b/server/src/__tests__/helpers/environment-task-worker.ts
+@@ -0,0 +1,77 @@
++import { createInterface } from "node:readline";
++import { PassThrough } from "node:stream";
++import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
++import type { definePlugin } from "../../../../packages/plugins/sdk/src/define-plugin.js";
++import { startWorkerRpcHost } from "../../../../packages/plugins/sdk/src/worker-rpc-host.js";
++import { createRequest, createSuccessResponse, parseMessage, serializeMessage, isJsonRpcRequest, isJsonRpcResponse, isJsonRpcSuccessResponse, JsonRpcCallError } from "../../../../packages/plugins/sdk/src/protocol.js";
++import type { FixtureTaskAuthority, FixtureTaskPair } from "./native-task-authority.js";
++
++const authorityMethod = "fixture.readCurrentTaskAuthority";
++const authorityTimeoutMs = 2_000;
++
++/** Real SDK serialization and dispatch with synthetic provider resources. */
++export function environmentTaskWorker(
++  plugin: ReturnType<typeof definePlugin>,
++  manifest: PaperclipPluginManifestV1,
++  readAuthority?: (pair: FixtureTaskPair) => Promise<FixtureTaskAuthority | null>,
++) {
++  const stdin = new PassThrough(), stdout = new PassThrough();
++  const host = startWorkerRpcHost({ plugin, stdin, stdout });
++  const pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>();
++  const authorityReplies = new Map<string, (value: FixtureTaskAuthority | null) => void>();
++  const replies = readAuthority ? createInterface({ input: stdin }) : undefined;
++  replies?.on("line", line => {
++    const message = parseMessage(line);
++    if (!isJsonRpcSuccessResponse(message) || typeof message.id !== "string") return;
++    authorityReplies.get(message.id)?.(message.result as FixtureTaskAuthority | null);
++  });
++  let nextId = 0, buffer = "";
++  stdout.on("data", chunk => {
++    buffer += String(chunk);
++    let end: number;
++    while ((end = buffer.indexOf("\n")) >= 0) {
++      const message = parseMessage(buffer.slice(0, end));
++      buffer = buffer.slice(end + 1);
++      if (readAuthority && isJsonRpcRequest(message) && message.method === authorityMethod) {
++        const pair = message.params as Partial<FixtureTaskPair> | undefined;
++        const result = pair && Object.keys(pair).length === 2 && typeof pair.leaseId === "string" && typeof pair.taskId === "string"
++          ? readAuthority({ leaseId: pair.leaseId, taskId: pair.taskId }) : Promise.resolve(null);
++        void result.catch(() => null).then(value => {
++          stdin.write(serializeMessage(createSuccessResponse(message.id, value)));
++        });
++        continue;
++      }
++      if (!isJsonRpcResponse(message)) continue;
++      const waiter = pending.get(Number(message.id));
++      pending.delete(Number(message.id));
++      if (isJsonRpcSuccessResponse(message)) waiter?.resolve(message.result);
++      else waiter?.reject(new JsonRpcCallError(message.error));
++    }
++  });
++  const call = (method: string, params: unknown) => new Promise<any>((resolve, reject) => {
++    const id = ++nextId;
++    pending.set(id, { resolve, reject });
++    stdin.write(serializeMessage(createRequest(method as never, params as never, id)));
++  });
++  async function currentTask(pair: FixtureTaskPair): Promise<FixtureTaskAuthority | null> {
++    if (!readAuthority || !host.running) return null;
++    const id = `fixture-authority-${++nextId}`;
++    const reply = Promise.withResolvers<FixtureTaskAuthority | null>();
++    const timer = setTimeout(() => reply.resolve(null), authorityTimeoutMs);
++    authorityReplies.set(id, reply.resolve);
++    try {
++      stdout.write(serializeMessage(createRequest(authorityMethod, pair, id)));
++      return await reply.promise;
++    } finally {
++      clearTimeout(timer);
++      authorityReplies.delete(id);
++    }
++  }
++  return { call, currentTask, stop: () => {
++    replies?.close();
++    for (const resolve of authorityReplies.values()) resolve(null);
++    host.stop();
++  }, initialize: () => call("initialize", {
++    manifest, config: {}, instanceInfo: { instanceId: "fixture", hostVersion: "1.0.0" }, apiVersion: 1,
++  }) };
++}
+diff --git a/server/src/__tests__/helpers/native-task-authority.ts b/server/src/__tests__/helpers/native-task-authority.ts
+new file mode 100644
+index 00000000..708c4b94
+--- /dev/null
++++ b/server/src/__tests__/helpers/native-task-authority.ts
+@@ -0,0 +1,76 @@
++import { and, eq } from "drizzle-orm";
++import { heartbeatRuns, type Db } from "@paperclipai/db";
++import type { PluginEnvironmentTaskParams } from "@paperclipai/plugin-sdk";
++import type { Issue } from "@paperclipai/shared";
++import { environmentService } from "../../services/environments.js";
++import { pluginEnvironmentSupportsTasks } from "../../services/environment-task-runtime.js";
++import { issueService } from "../../services/issues.js";
++import type { PluginWorkerManager } from "../../services/plugin-worker-manager.js";
++
++export type FixtureTaskPair = { leaseId: string; taskId: string };
++
++type Assignment = FixtureTaskPair & {
++  companyId: string;
++  environmentId: string;
++  runId: string;
++  issueId: string;
++  agentId: string;
++  projectId: string;
++};
++
++export type FixtureTaskAuthority = {
++  assignment: Assignment;
++  expiresAt: string;
++  issue: Pick<Issue, "id" | "companyId" | "projectId" | "assigneeAgentId" | "executionRunId" | "status" |
++    "assigneeUserId" | "conversationAgentId" | "checkoutRunId" | "title" | "description">;
++};
++
++/** Bound by the Core-side worker dispatch. The provider can supply only the pair. */
++export function fixtureTaskAuthority(db: Db, workers: PluginWorkerManager, pluginId: string, params: PluginEnvironmentTaskParams) {
++  const { operation, companyId, environmentId, runId, issueId, agentId, taskId, driverKey } = params;
++  const [projectId] = params.projectIds;
++  if (operation.kind !== "submit" || !environmentId || !runId || !issueId || !agentId || !projectId ||
++      params.projectIds.length !== 1 || operation.projectIds.length !== 1 || operation.projectIds[0] !== projectId ||
++      operation.runner.runId !== runId || params.lease.providerLeaseId !== taskId || operation.launch?.lifecyclePolicy.mode !== "per_turn") {
++    throw new Error("Invalid fixture submit scope");
++  }
++  const leaseId = operation.runner.leaseId;
++  const assignment = { companyId, environmentId, leaseId, taskId, runId, issueId, agentId, projectId };
++  const preparedLaunchId = operation.preparedLaunchId;
++  const runner = { ...operation.runner };
++
++  return async (pair: FixtureTaskPair): Promise<FixtureTaskAuthority | null> => {
++    if (pair.leaseId !== leaseId || pair.taskId !== taskId) return null;
++    return db.transaction(async connection => {
++      const tx = connection as unknown as Db;
++      const environments = environmentService(tx);
++      const lease = await environments.getLeaseById(leaseId);
++      const metadata = lease?.metadata;
++      if (!lease || lease.companyId !== companyId || lease.environmentId !== environmentId || lease.providerLeaseId !== taskId ||
++          lease.heartbeatRunId !== runId || lease.issueId !== issueId || lease.status !== "active" || lease.releasedAt !== null ||
++          !lease.expiresAt || lease.expiresAt.getTime() <= Date.now() || metadata?.pluginId !== pluginId || metadata.driverKey !== driverKey ||
++          metadata.runnerTaskRetiring === true || metadata.runnerTaskDispatched !== true || metadata.runnerTaskExecutionStopped === true) return null;
++      const identity = metadata.runnerTaskIdentity as Partial<typeof runner> | undefined;
++      const auth = metadata.runnerTaskProjectAuthValidation as { configurationId?: unknown; provider?: unknown; projectIds?: unknown; atSubmit?: unknown } | undefined;
++      if (!identity || !Object.entries(runner).every(([key, value]) => identity[key as keyof typeof runner] === value) ||
++          !preparedLaunchId || auth?.configurationId !== preparedLaunchId || auth.provider !== "openai" || auth.atSubmit !== undefined ||
++          !Array.isArray(auth.projectIds) || auth.projectIds.length !== 1 || auth.projectIds[0] !== projectId) return null;
++
++      const [environment, ready, [run], issue] = await Promise.all([
++        environments.getById(environmentId),
++        pluginEnvironmentSupportsTasks(tx, workers, lease),
++        tx.select({ agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
++          .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId))).limit(1),
++        issueService(tx).getById(issueId),
++      ]);
++      if (environment?.driver !== "plugin" || !ready || run?.status !== "running" || run.agentId !== agentId || run.resultJson?.nativeCancellation != null || !issue ||
++          issue.companyId !== companyId || issue.projectId !== projectId || issue.assigneeAgentId !== agentId || issue.executionRunId !== runId ||
++          (issue.status !== "todo" && issue.status !== "in_progress") || issue.assigneeUserId !== null || issue.conversationAgentId !== null ||
++          (issue.checkoutRunId !== null && issue.checkoutRunId !== runId) || lease.expiresAt.getTime() <= Date.now()) return null;
++      const { id, status, assigneeAgentId, executionRunId, assigneeUserId, conversationAgentId, checkoutRunId, title, description } = issue;
++      return { assignment, expiresAt: lease.expiresAt.toISOString(), issue: {
++        id, companyId, projectId, status, assigneeAgentId, executionRunId, assigneeUserId, conversationAgentId, checkoutRunId, title, description,
++      } };
++    }, { isolationLevel: "repeatable read", accessMode: "read only" });
++  };
++}
+diff --git a/server/src/__tests__/helpers/devstack-registry-handoff.py b/server/src/__tests__/helpers/devstack-registry-handoff.py
+new file mode 100644
+index 00000000..a8b64111
+--- /dev/null
++++ b/server/src/__tests__/helpers/devstack-registry-handoff.py
+@@ -0,0 +1,115 @@
++"""Private test adapter for the pinned DevStack registry fixture."""
++
++import json
++import os
++from pathlib import Path
++import select
++import socket
++import sys
++import time
++from concurrent.futures import ThreadPoolExecutor
++from unittest.mock import patch
++
++
++ROOT = Path(sys.argv[1]).resolve()
++REVISION = 'f5f07c8d9b5eea0b1e3fcd4a272555cfe4844b55'
++if (ROOT / 'fixture-revision').read_text().strip() != REVISION:
++    raise SystemExit('Incorrect DevStack fixture revision')
++sys.path.insert(0, str(ROOT / 'tests'))
++import test_paperclip_pc01 as fixture
++from paperclip_codex_fixture import task_payload
++
++
++def send(kind, **fields):
++    os.write(sys.stdout.fileno(), (json.dumps({'kind': kind, **fields}) + '\n').encode())
++
++
++def assignment(value):
++    return fixture.pilot.NativeTaskAssignment(
++        value['companyId'], value['environmentId'], value['leaseId'], value['taskId'],
++        value['runId'], value['issueId'], value['agentId'], value['projectId'],
++    )
++
++
++def read_current(*, deadline):
++    remaining = int((deadline - time.monotonic()) * 1000)
++    if remaining <= 0:
++        raise fixture.pilot.Refused('Core authority deadline elapsed')
++    send('read-current', remainingMs=remaining)
++    if not select.select([sys.stdin], [], [], max(0, deadline - time.monotonic()))[0]:
++        raise fixture.pilot.Refused('Core authority deadline elapsed')
++    response = json.loads(sys.stdin.readline(65_536) or 'null')
++    if response is None or time.monotonic() >= deadline:
++        raise fixture.pilot.Refused('Current Core authority unavailable')
++    return assignment(response['assignment']), response['issue']
++
++
++def run(initial):
++    task = assignment(initial['assignment'])
++    policy = {**fixture.POLICY, 'company_id': task.company_id, 'agent_id': task.agent_id,
++              'projects': {task.project_id: fixture.LOCAL}}
++    # Reuse the DevStack tests' synthetic grant and systemd boundary, unchanged.
++    test = fixture.NativeTaskHandoff()
++    with patch.multiple(fixture, COMPANY=task.company_id, AGENT=task.agent_id,
++                        ISSUE=task.issue_id, PROJECT=task.project_id, RUN=task.run_id, POLICY=policy):
++        try:
++            test.setUp()
++            exercise(test, task, task_payload(initial['issue']))
++        finally:
++            test.doCleanups()
++
++
++def exercise(test, task, payload):
++    pilot, sessions = fixture.pilot, fixture.sessions
++    permit = sessions.permit_path(fixture.LOCAL, pilot.AGENT)
++    permit_before = permit.read_bytes()
++    test.worker.settimeout(4)
++    conn, provider = socket.socketpair()
++    with provider, conn, os.fdopen(3, 'rb', buffering=0) as control, ThreadPoolExecutor(max_workers=1) as pool:
++        enqueued = test.enqueue.side_effect
++        mock_worker = None
++
++        def receive_task():
++            try:
++                with test.worker.makefile('rb') as worker:
++                    assert worker.readline(65_536) == b'+' + payload + b'\n'
++                    send('worker-released')
++                    assert select.select([control], [], [], 4)[0] and control.read(1) == b'S'
++                    provider.shutdown(socket.SHUT_WR)
++                    assert worker.read(1) == b''  # Observe the real WorkerLease fence.
++            finally:
++                provider.close()
++
++        def launch_mock(session):
++            nonlocal mock_worker
++            result = enqueued(session)
++            mock_worker = pool.submit(receive_task)
++            return result
++
++        test.enqueue.side_effect = launch_mock
++        sessions.DurableSession.observe.side_effect = lambda: (
++            ('active', 'e' * 32) if mock_worker is not None and not mock_worker.done() else ('absent', None))
++        try:
++            result = pilot.run_native_task_fixture(conn, task, read_current)
++        except pilot.Refused:
++            assert mock_worker is None
++            assert not pilot.ledger_path(task.run_id).exists()
++            current = sessions.lookup(sessions.Journal(), fixture.SID)
++            assert current.entry['state'] == 'authorized' and sessions.paperclip_run(current) is None
++            assert not current.output.exists() and permit.read_bytes() == permit_before
++            send('denied', enqueues=test.enqueue.call_count, claimed=False, permitPreserved=True)
++            return
++
++        assert mock_worker is not None
++        mock_worker.result(timeout=3)
++        receipt = pilot.read_settlement(task.run_id, fixture.SID)
++        assert result['outcome'] == receipt['outcome'] == 'stopped' and receipt['settlement'] == 'confirmed'
++        assert 'operation' not in receipt
++        current = sessions.lookup(sessions.Journal(), fixture.SID)
++        assert current.entry['state'] == 'authorized' and sessions.paperclip_run(current) is None
++        assert not current.output.exists() and permit.read_bytes() == permit_before
++        send('settled', worker='socket-mock', enqueues=test.enqueue.call_count,
++             outcome=receipt['outcome'], settlement=receipt['settlement'], permitPreserved=True)
++
++
++run(json.loads(sys.stdin.readline(65_536)))
+diff --git a/server/src/__tests__/helpers/devstack-registry-handoff.ts b/server/src/__tests__/helpers/devstack-registry-handoff.ts
+new file mode 100644
+index 00000000..3be0aad9
+--- /dev/null
++++ b/server/src/__tests__/helpers/devstack-registry-handoff.ts
+@@ -0,0 +1,85 @@
++import { spawn } from "node:child_process";
++import { createHash } from "node:crypto";
++import { readFile } from "node:fs/promises";
++import { join } from "node:path";
++import { createInterface } from "node:readline";
++import type { Writable } from "node:stream";
++import { fileURLToPath } from "node:url";
++import type { FixtureTaskAuthority } from "./native-task-authority.js";
++
++type Report = { kind: "denied" | "settled"; enqueues: number; permitPreserved: boolean;
++  claimed?: boolean; worker?: "socket-mock"; outcome?: string; settlement?: string };
++
++const devStackRevision = "f5f07c8d9b5eea0b1e3fcd4a272555cfe4844b55";
++const devStackSources = {
++  "daemon/paperclip_pc01.py": "0a72c014c3ef41e0f7053907411efcf80b3428c9b2bb254d06f11b4202cab38a",
++  "daemon/project_executor_sessions.py": "4de80e2b2c34eb1697fc7f913b2e791d09e489582666f0337172bf34933ceb71",
++  "daemon/paperclip_codex_fixture.py": "011d62065fca55acaaecd2f94fbb440209fc90307d915420cb8ed9de081bbb12",
++  "tests/test_paperclip_pc01.py": "bdaa4849168745aacafb2df7f6c22e3db9fb1c8d0c7aa87cc8b984e782d013d9",
++};
++
++export async function requireDevStackFixtureRoot(root: string | undefined): Promise<string> {
++  if (!root) throw new Error("DevStack registry case requires PAPERCLIP_DEVSTACK_FIXTURE_ROOT");
++  if ((await readFile(join(root, "fixture-revision"), "utf8")).trim() !== devStackRevision) {
++    throw new Error("Incorrect DevStack fixture revision");
++  }
++  for (const [path, expected] of Object.entries(devStackSources)) {
++    const source = await readFile(join(root, path));
++    if (createHash("sha256").update(source).digest("hex") !== expected) {
++      throw new Error(`DevStack fixture content differs: ${path}`);
++    }
++  }
++  return root;
++}
++
++/** Private child pipes. The child cannot select a lease, task, or command. */
++export function devStackRegistryHandoff(root: string, initial: FixtureTaskAuthority, current: () => Promise<FixtureTaskAuthority | null>) {
++  const script = fileURLToPath(new URL("./devstack-registry-handoff.py", import.meta.url));
++  const child = spawn("/usr/bin/python3", ["-I", "-B", script, root], {
++    stdio: ["pipe", "pipe", "pipe", "pipe"],
++    env: { PATH: "/usr/bin:/bin", HOME: "/tmp", LANG: "C.UTF-8" },
++  });
++  const released = Promise.withResolvers<void>();
++  const completion = Promise.withResolvers<Report>();
++  // The rejection is also surfaced through completion when admission fails.
++  void released.promise.catch(() => undefined);
++  void completion.promise.catch(() => undefined);
++  let report: Report | undefined, stderr = "";
++  const lines = createInterface({ input: child.stdout! });
++  const limit = setTimeout(() => child.kill("SIGKILL"), 12_000);
++  child.stderr!.on("data", chunk => { stderr = (stderr + String(chunk)).slice(-1600); });
++  child.once("error", error => { completion.reject(error); released.reject(error); });
++  child.once("close", code => {
++    clearTimeout(limit);
++    if (code === 0 && report) completion.resolve(report);
++    else {
++      const error = new Error(`DevStack registry fixture failed (${code}): ${stderr}`);
++      completion.reject(error);
++      released.reject(error);
++    }
++  });
++  const send = (value: FixtureTaskAuthority | null) => {
++    if (!child.stdin!.destroyed) child.stdin!.write(`${JSON.stringify(value)}\n`);
++  };
++  const control = child.stdio[3] as Writable;
++  child.stdin!.on("error", () => child.kill("SIGKILL"));
++  control?.on("error", () => child.kill("SIGKILL"));
++  lines.on("line", line => {
++    try {
++      const message = JSON.parse(line) as Report | { kind: "worker-released" } | { kind: "read-current"; remainingMs: number };
++      if (message.kind === "read-current" && Number.isSafeInteger(message.remainingMs) && message.remainingMs > 0) {
++        const deadline = performance.now() + message.remainingMs;
++        void current().then(value => send(performance.now() < deadline ? value : null), () => send(null));
++      } else if (message.kind === "worker-released") released.resolve();
++      else if (message.kind === "denied" || message.kind === "settled") report = message;
++      else child.kill("SIGKILL");
++    } catch { child.kill("SIGKILL"); }
++  });
++  send(initial);
++  return {
++    released: released.promise,
++    completion: completion.promise,
++    stop: () => control?.end("S"),
++    close: () => { if (!report) child.kill("SIGKILL"); },
++  };
++}

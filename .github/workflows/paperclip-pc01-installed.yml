@@ -82,3 +82,47 @@ jobs:
           path: ${{ runner.temp }}/pc01-installed-evidence/
           if-no-files-found: error
           retention-days: 7
+
+  native-runner:
+    if: >-
+      github.repository == 'MrSSdev/DevStack' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'fix/pc100-native-runner-handoff'
+    name: Installed PC-01 (native Runner)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      EVENT_REF: refs/heads/${{ github.base_ref }}
+      EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+      EVENT_TOPIC: ${{ github.event.pull_request.head.sha }}
+      INSTALL_MODE: fresh
+      PC01_WORKLOAD_CODEX: '1'
+      PC01_CODEX_PRIVATE_STATE: '1'
+      PC01_WORKLOAD_NATIVE_RUNNER: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the native Runner topic checkout
+        run: |
+          export PC01_EVIDENCE_DIR="$RUNNER_TEMP/pc01-native-runner-evidence"
+          mkdir "$PC01_EVIDENCE_DIR"
+          printf 'PC01_EVIDENCE_DIR=%s\n' "$PC01_EVIDENCE_DIR" >> "$GITHUB_ENV"
+          bash tests/verify-ci-revision.sh candidate | tee "$PC01_EVIDENCE_DIR/revisions.txt"
+          cp tests/verify-ci-revision.sh "$RUNNER_TEMP/pc01-native-revision.sh"
+          git switch --detach "$EVENT_TOPIC"
+          bash "$RUNNER_TEMP/pc01-native-revision.sh" topic | tee -a "$PC01_EVIDENCE_DIR/revisions.txt"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24.21.0'
+      - name: Verify native task admission, installed execution and drain
+        run: bash tests/fixtures/paperclip-pc01/installed-ci.sh
+      - name: Retain sanitized native Runner evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: installed-pc01-native-runner-${{ github.sha }}
+          path: ${{ runner.temp }}/pc01-native-runner-evidence/
+          if-no-files-found: error
+          retention-days: 7

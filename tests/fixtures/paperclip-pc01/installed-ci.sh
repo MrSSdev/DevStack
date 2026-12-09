@@ -30,7 +30,21 @@ cleanup() {
     sudo systemctl daemon-reload || result=1
   fi
   if [[ $account_created == true ]]; then
-    sudo systemctl stop "$unit" || result=1
+    if [[ ${PC01_WORKLOAD_NATIVE_RUNNER:-} == 1 ]]; then
+      # This variant starts only the separately checked native fixture units.
+      local legacy_unit
+      if ! legacy_unit=$(sudo systemctl list-units --all --plain --no-legend -- "$unit.service"); then
+        printf 'FAIL could not verify absence of the legacy fixture unit\n' >&2
+        sudo systemctl stop "$unit" || result=1
+        result=1
+      elif [[ -n $legacy_unit ]]; then
+        printf 'FAIL unexpectedly loaded legacy fixture unit in the native variant\n' >&2
+        sudo systemctl stop "$unit" || result=1
+        result=1
+      fi
+    else
+      sudo systemctl stop "$unit" || result=1
+    fi
     sudo userdel "$account" || result=1
     sudo rm -rf -- "$state"
   fi
@@ -267,4 +281,8 @@ if [[ ${PC01_PANEL_BROWSER:-} == 1 ]]; then
   if [[ ! -f $HOME/.pki/nssdb/cert9.db ]]; then certutil -N --empty-password -d "sql:$HOME/.pki/nssdb"; fi
   certutil -A -d "sql:$HOME/.pki/nssdb" -n DevStack-PC01-panel -t 'C,,' -i "$ca"
 fi
-"$py" -I tests/fixtures/paperclip-pc01/installed-smoke.py "$work" "$(command -v node)"
+if [[ ${PC01_WORKLOAD_NATIVE_RUNNER:-} == 1 ]]; then
+  bash tests/fixtures/paperclip-pc01/native-runner-ci.sh "$work" "$target"
+else
+  "$py" -I tests/fixtures/paperclip-pc01/installed-smoke.py "$work" "$(command -v node)"
+fi

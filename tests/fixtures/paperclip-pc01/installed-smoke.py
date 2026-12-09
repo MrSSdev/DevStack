@@ -1991,7 +1991,7 @@ with registry_lock():
         self.record('sibling-unchanged')
 
 
-def live_codex_pair(session):
+def live_codex_pair(session, *, project_root=None):
     unit = SUPPORT['executor_unit'](session)
     group = '/system.slice/' + unit
     if cmd('systemctl', 'show', '--property=ControlGroup', '--value', unit).stdout.strip() != group:
@@ -2107,7 +2107,8 @@ assert len({*networks.values(), Path('/proc/1/ns/net').stat().st_ino}) == 3
 assert app_mounts is not None
 print(json.dumps({'processes': found, 'app_storage': app_mounts}))
 '''
-    result = admin('/usr/bin/python3', '-I', '-S', '-c', script, group, unit.removesuffix('.service'), PROJECTS / A,
+    result = admin('/usr/bin/python3', '-I', '-S', '-c', script, group, unit.removesuffix('.service'),
+                   PROJECTS / A if project_root is None else project_root,
                    CODEX_PRIVATE_ROOT if CODEX_PRIVATE_STATE else '',
                    check=False)
     if result.returncode != 0 and result.stderr:
@@ -2362,6 +2363,10 @@ def main(work, node):
             assert SUPPORT['pilot']('activate', slug)['project_id'] == local[slug]
         if not WORKLOAD_CODEX:
             verify_service_boundary()
+        if os.environ.get('PC01_WORKLOAD_NATIVE_RUNNER') == '1':
+            native = runpy.run_path(str(HERE / 'native-runner-suite.py'))
+            native['run_cases'](work, node, local[A], globals())
+            return
         api_port = claim_port()
         origin = launch_paperclip(work, node, api_port)
         paperclip = Paperclip(origin)
