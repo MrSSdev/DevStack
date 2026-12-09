@@ -1,0 +1,90 @@
+name: Installed Paperclip Native SDK owner
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/paperclip-native-sdk-owner-installed.yml'
+      - 'daemon/paperclip_native_owner.py'
+      - 'tests/native-runner-installed/**'
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic-owner:
+    if: >-
+      github.repository == 'MrSSdev/DevStack' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'codex/100-native-sdk-owner-installed'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      EVENT_REF: refs/heads/${{ github.base_ref }}
+      EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+      EVENT_TOPIC: ${{ github.event.pull_request.head.sha }}
+      INSTALL_MODE: fresh
+      PC01_WORKLOAD_CODEX: '1'
+      PC01_NATIVE_SDK_OWNER_CI: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the test topic and preserve its exact disposable harness
+        run: |
+          evidence="$RUNNER_TEMP/native-sdk-owner-evidence"
+          assets="$RUNNER_TEMP/native-sdk-owner-assets"
+          mkdir "$evidence" "$assets"
+          printf 'PC01_EVIDENCE_DIR=%s\nSDK_OWNER_ASSETS=%s\n' "$evidence" "$assets" >> "$GITHUB_ENV"
+          bash tests/verify-ci-revision.sh candidate | tee "$evidence/revisions.txt"
+          git switch --detach "$EVENT_TOPIC"
+          bash tests/verify-ci-revision.sh topic | tee -a "$evidence/revisions.txt"
+          src=tests/native-runner-installed
+          git archive "$EVENT_TOPIC" "$src/run-sdk-owner.sh" "$src/owner-smoke.ts" "$src/paperclip-sdk-owner.patch" tests/fixtures/paperclip-pc01/installed-ci.sh | tar -xf - -C "$assets"
+          payload=$(git rev-parse "$EVENT_TOPIC^")
+          test "$(git rev-parse "$payload^{tree}")" = '28d7adea4630a714bfe5b7f077ccda73fc0f8cc6'
+          git switch --detach "$payload"
+          printf 'payload=%s tree=%s\n' "$payload" "$(git rev-parse 'HEAD^{tree}')" | tee "$evidence/payload.txt"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - name: Provision pinned build tools and disposable PostgreSQL binaries
+        run: |
+          bin="$RUNNER_TEMP/native-sdk-owner-bin"
+          mkdir "$bin"
+          corepack enable --install-directory "$bin" pnpm
+          corepack install --global pnpm@9.15.4
+          printf '%s\n' "$bin" >> "$GITHUB_PATH"
+          test "$("$bin/pnpm" --version)" = '9.15.4'
+          rustup toolchain install 1.97.1 --profile minimal
+          pg_bin=$(pg_config --bindir 2>/dev/null || true)
+          if [[ -z $pg_bin || ! -x $pg_bin/initdb || ! -x $pg_bin/pg_ctl ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-18
+          fi
+      - name: Fetch and verify the pinned Paperclip Core and SDK source
+        run: |
+          pc="$RUNNER_TEMP/paperclip-native-sdk-owner"
+          patch="$SDK_OWNER_ASSETS/tests/native-runner-installed/paperclip-sdk-owner.patch"
+          printf '%s  %s\n' 94b9a120f333a3bef348a3e013f1a29a24117f2b68c7fe7e8a4eb9c3e44e75ac "$patch" | sha256sum --check
+          git clone --quiet --depth 1 --branch v2026.1207.0 https://github.com/paperclipai/paperclip.git "$pc"
+          test "$(git -C "$pc" rev-parse HEAD)" = '89c6e38ad182962d6deb99f58580b822131316f2'
+          git -C "$pc" apply --index "$patch"
+          tree=$(git -C "$pc" write-tree)
+          test "$tree" = '2e3829cb1d6f4dc8400d7918282534794bc2fafe'
+          printf '%s\n' "$tree" > "$PC01_EVIDENCE_DIR/paperclip-tree.txt"
+          printf 'PAPERCLIP_NATIVE_CHECKOUT=%s\n' "$pc" >> "$GITHUB_ENV"
+      - name: Verify the installed private SDK owner with synthetic credentials only
+        run: |
+          export SDK_OWNER_RUNNER="$SDK_OWNER_ASSETS/tests/native-runner-installed/run-sdk-owner.sh"
+          export SDK_OWNER_SMOKE="$SDK_OWNER_ASSETS/tests/native-runner-installed/owner-smoke.ts"
+          bash "$SDK_OWNER_ASSETS/tests/fixtures/paperclip-pc01/installed-ci.sh"
+      - name: Retain sanitized result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-sdk-owner-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/native-sdk-owner-evidence/
+          if-no-files-found: error
+          retention-days: 7

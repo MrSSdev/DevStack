@@ -1,0 +1,342 @@
+#!/usr/bin/env bash
+# Run on a fresh installed #166 job, after provisioning Codex and Bubblewrap.
+set -Eeuo pipefail
+umask 022
+
+fail() { printf 'native SDK owner preflight: %s\n' "$*" >&2; exit 1; }
+preflight_only=false
+if [[ ${1:-} == --preflight ]]; then preflight_only=true; shift; fi
+[[ $# == 2 ]] || fail 'usage: run-sdk-owner.sh [--preflight] PAPERCLIP_CHECKOUT SMOKE_TS'
+[[ $(ps -p 1 -o comm=) == systemd ]] || fail 'requires systemd as PID 1'
+[[ $(. /etc/os-release; printf '%s %s' "$ID" "$VERSION_ID") == 'ubuntu 26.04' ]] || fail 'requires Ubuntu 26.04'
+[[ $EUID != 0 && ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]] || fail 'requires the disposable hosted job account'
+[[ $(/usr/bin/bwrap --version) == 'bubblewrap 0.13.1' ]] || fail 'requires the #166 Bubblewrap backport'
+source_root=$(git rev-parse --show-toplevel)
+paperclip=$(realpath "$1")
+smoke=$(realpath "$2")
+installed=/opt/devstack
+bundle=$installed/paperclip-native
+socket_source=devstack-paperclip-native.socket
+template_source=devstack-paperclip-native-instance.service
+unit=devstack-sdk-owner-smoke.service
+runtime=/run/devstack-paperclip-native
+testfile=server/src/__tests__/devstack-native-installed-smoke.ts
+slug=executor-accept-paperclip-a
+core=devstack-sdk-owner-ci
+runner=devstack-sdk-runner-ci
+group=devstack-paperclip
+owner_config=/etc/devstack/paperclip-native.json
+policy=/etc/devstack/paperclip-pc01.json
+vhost=/etc/nginx/sites-available/devstack-manager.conf
+ca=/var/lib/devstack/ca/rootCA.pem
+pg_port=55438
+host_line='127.0.0.1 devstack.test # devstack-sdk-owner-ci'
+
+assert_hash() { [[ $(sha256sum "$1" | cut -d' ' -f1) == "$2" ]] || fail "digest mismatch for $1"; }
+[[ $(git -C "$source_root" write-tree) == 28d7adea4630a714bfe5b7f077ccda73fc0f8cc6 ]] || fail 'unexpected DevStack tree'
+[[ $(git -C "$paperclip" rev-parse HEAD) == 89c6e38ad182962d6deb99f58580b822131316f2 &&
+   $(git -C "$paperclip" write-tree) == 2e3829cb1d6f4dc8400d7918282534794bc2fafe ]] || fail 'unexpected Paperclip base or tree'
+git -C "$paperclip" diff --quiet || fail 'unstaged Paperclip changes'
+git -C "$source_root" diff --quiet || fail 'unstaged DevStack changes'
+[[ -z $(git -C "$paperclip" ls-files --others --exclude-standard) ]] || fail 'unexpected Paperclip source files'
+assert_hash "$smoke" 3816306bf292d4cf307eea375180392e8462a78ea234e434f0fa4cf4a3b155f3
+assert_hash /opt/devstack-pc01-codex/codex 880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971
+for rel in daemon/{paperclip_native_owner,paperclip_native_exec,project_executor_sessions,paperclip_pc01,paperclip_project_cap}.py \
+  scripts/devstack-paperclip-native{.socket,-instance.service,-nginx.conf}; do
+  cmp "$source_root/$rel" "$installed/$rel" || fail "installed $rel differs from candidate"
+done
+for path in "$bundle" "$runtime" "$owner_config" "$policy" /run/devstack-paperclip-native.sock \
+  "$HOME/projects/$slug" "$paperclip/$testfile"; do
+  [[ ! -e $path && ! -L $path ]] || fail "occupied fixture path $path"
+done
+list_units() { systemctl list-units --all --no-legend --no-pager --plain --full "$@"; }
+assert_free_units() {
+  local loaded defined candidate pattern
+  loaded=$(list_units) || fail 'systemd list-units failed'
+  defined=$(systemctl list-unit-files --no-legend --no-pager --full) || fail 'systemd list-unit-files failed'
+  # An empty filtered list can return 1, so enumerate first and match names here.
+  while read -r candidate _; do
+    [[ -n $candidate ]] || continue
+    for pattern in "$@"; do
+      [[ $candidate != $pattern ]] || fail 'a matching systemd unit already exists'
+    done
+  done <<<"$loaded"$'\n'"$defined"
+}
+assert_free_units "$unit" 'devstack-paperclip-native*.socket' 'devstack-paperclip-native*@*.service'
+for account in "$core" "$runner"; do ! getent passwd "$account" || fail "fixture account $account already exists"; done
+sudo -n test -r "$ca" || fail 'DevStack root CA unavailable'
+for service in devstackd nginx; do systemctl is-active --quiet "$service" || fail "requires $service"; done
+[[ $(grep -Fc '    listen 127.0.0.1:443 ssl;' "$vhost") == 1 ]] || fail 'unexpected DevStack TLS vhost'
+! grep -Fq 'devstack-paperclip-native-nginx.conf' "$vhost" || fail 'PRP already configured'
+[[ -z $(ss -Hlt "sport = :43127 or sport = :$pg_port") ]] || fail 'fixture port occupied'
+[[ ! -e /workspace || ( ! -L /workspace && $(stat -c '%u %a' /workspace) == '0 755' && -z $(ls -A /workspace) ) ]] ||
+  fail 'requires an empty protected host /workspace'
+node_bin=$(command -v node) || fail 'requires Node 24 from #166'
+[[ $("$node_bin" -p 'process.versions.node.split(".")[0]') == 24 ]] || fail 'requires Node 24'
+[[ $(pnpm --version) == 9.15.4 ]] || fail 'requires pinned pnpm from the #166 setup'
+rustup run 1.97.1 cargo --version >/dev/null || fail 'requires the #166 Rust toolchain'
+pg_bin=$(pg_config --bindir) || fail 'provision PostgreSQL server binaries in the hosted job'
+[[ -x $pg_bin/initdb && -x $pg_bin/pg_ctl ]] || fail 'missing PostgreSQL server binaries'
+printf 'PASS native SDK owner preflight\n'
+if $preflight_only; then exit 0; fi
+
+stage=$(mktemp -d /tmp/devstack-sdk-owner-ci.XXXXXXXX)
+chmod 0711 "$stage"
+session="devstack-paperclip-native-ci-${stage##*.}"
+socket=$session.socket
+template=$session@.service
+smoke_description="DevStack SDK smoke $session"
+workspace_created=false
+project_requested=false
+project=
+core_created=false
+runner_created=false
+group_created=false
+bundle_created=false
+socket_installed=false
+template_installed=false
+smoke_requested=false
+pg_started=false
+policy_installed=false
+config_installed=false
+vhost_edited=false
+hosts_edited=false
+smoke_copied=false
+project_fixture() {
+  python3 - "$source_root/tests/project-activation-smoke.py" "$slug" "$1" <<'PY'
+import runpy
+import sys
+support = runpy.run_path(sys.argv[1])
+slug, operation = sys.argv[2:]
+if operation == 'check':
+    assert slug not in support['registry'](), 'fixture project already registered'
+elif operation == 'create':
+    support['wait_manager']()
+    support['create'](slug)
+    project = support['registry']()[slug]['project_id']
+    assert support['pilot']('activate', slug)['project_id'] == project
+    (support['PROJECTS'] / slug).chmod(0o700)
+    print(project)
+elif slug in support['registry']():
+    support['delete'](slug)
+PY
+}
+controller() { sudo -n /usr/bin/python3 -I -S "$installed/daemon/project_executor_sessions.py" "$@"; }
+stop_owned_unit() {
+  local name=$1 property=$2 expected=$3 observed
+  if ! observed=$(systemctl show --property="$property" --value "$name"); then
+    printf 'Cannot inspect fixture unit %s\n' "$name" >&2
+    return 1
+  fi
+  if [[ $observed != "$expected" ]]; then
+    printf 'Fixture unit ownership unconfirmed for %s\n' "$name" >&2
+    return 1
+  fi
+  sudo systemctl stop "$name"
+}
+cleanup_native_units() {
+  local loaded name
+  if $smoke_requested; then
+    loaded=$(list_units "$unit") || return 1
+    if [[ -n $loaded ]]; then
+      read -r name _ <<<"$loaded"
+      [[ $name == "$unit" ]] || return 1
+      stop_owned_unit "$unit" Description "$smoke_description" || return 1
+    fi
+  fi
+  if $socket_installed; then
+    loaded=$(list_units "$socket") || return 1
+    if [[ -n $loaded ]]; then
+      read -r name _ <<<"$loaded"
+      [[ $name == "$socket" ]] || return 1
+      stop_owned_unit "$socket" FragmentPath "/etc/systemd/system/$socket" || return 1
+    fi
+  fi
+  if $template_installed; then
+    # Accept=yes derives instance names from this invocation's socket unit.
+    loaded=$(list_units "$session@*.service") || return 1
+    while read -r name _; do
+      [[ -n $name ]] || continue
+      [[ $name == "$session@"*.service ]] || return 1
+      stop_owned_unit "$name" FragmentPath "/etc/systemd/system/$template" || return 1
+    done <<<"$loaded"
+    sudo rm -f "/etc/systemd/system/$template" || return 1
+  fi
+  if $socket_installed; then sudo rm -f "/etc/systemd/system/$socket" || return 1; fi
+  if $template_installed || $socket_installed; then
+    sudo systemctl daemon-reload || return 1
+    if sudo test -d "$runtime"; then sudo rmdir "$runtime" || return 1; fi
+  fi
+}
+cleanup_postgres() {
+  local state
+  if "$pg_bin/pg_ctl" -D "$stage/pg" status >/dev/null; then
+    "$pg_bin/pg_ctl" -D "$stage/pg" -m fast -w stop || return 1
+    if "$pg_bin/pg_ctl" -D "$stage/pg" status >/dev/null; then
+      state=0
+    else
+      state=$?
+    fi
+  else
+    state=$?
+  fi
+  # pg_ctl status returns 3 for a stopped server; anything else is unsafe to remove.
+  if [[ $state != 3 ]]; then
+    printf 'PostgreSQL fixture stop unconfirmed (pg_ctl status %s)\n' "$state" >&2
+    return 1
+  fi
+}
+cleanup() {
+  local status=$? keep_stage=false keep_owner=false
+  trap - EXIT
+  set +e
+  if ! cleanup_native_units; then
+    printf 'Native SDK fixture retained after unconfirmed teardown\n' >&2
+    keep_owner=true
+    keep_stage=true
+    status=1
+  fi
+  if ! $keep_owner && [[ -n $project ]] && $policy_installed; then
+    controller grant none "$project" paperclip-pc01 >/dev/null || status=1
+  fi
+  if ! $keep_owner && $project_requested; then project_fixture delete || status=1; fi
+  if $vhost_edited; then
+    sudo install -m 0644 "$stage/vhost.original" "$vhost" &&
+      sudo nginx -t && sudo systemctl reload nginx || status=1
+  fi
+  if $hosts_edited; then
+    sudo python3 - "$host_line" <<'PYHOST' || status=1
+import sys
+from pathlib import Path
+hosts = Path('/etc/hosts')
+marker = (sys.argv[1] + '\n').encode()
+hosts.write_bytes(b''.join(line for line in hosts.read_bytes().splitlines(keepends=True) if line != marker))
+PYHOST
+  fi
+  if $pg_started && ! cleanup_postgres; then
+    printf 'PostgreSQL fixture retained after an unconfirmed stop\n' >&2
+    keep_stage=true
+    status=1
+  fi
+  if $smoke_copied; then rm -f "$paperclip/$testfile" || status=1; fi
+  if ! $keep_owner && $config_installed; then sudo rm -f "$owner_config" || status=1; fi
+  if ! $keep_owner && $policy_installed; then sudo rm -f "$policy" || status=1; fi
+  if ! $keep_owner && $bundle_created; then sudo rm -rf -- "$bundle" || status=1; fi
+  if ! $keep_owner && $runner_created; then sudo userdel "$runner" || status=1; fi
+  if ! $keep_owner && $core_created; then sudo userdel "$core" || status=1; fi
+  if ! $keep_owner && $group_created; then sudo groupdel "$group" || status=1; fi
+  if ! $keep_owner && $workspace_created; then sudo rmdir /workspace || status=1; fi
+  if $keep_stage; then
+    printf 'Retained fixture directory: %s\n' "$stage" >&2
+  else
+    rm -rf -- "$stage" || status=1
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+
+cd "$paperclip"
+pnpm --filter '@paperclipai/server...' install --frozen-lockfile --ignore-scripts
+pnpm --filter @paperclipai/plugin-sdk build
+pnpm --dir packages/paperclip-runner run ensure:eval-build-deps
+pnpm --dir packages/paperclip-runner exec tsc -p tsconfig.json
+CARGO_PROFILE_DEV_DEBUG=0 cargo +1.97.1 build --locked --manifest-path packages/paperclip-runner/runner/Cargo.toml \
+  -p paperclip-runner-core --bin paperclip-runnerd
+binary=$(realpath "${CARGO_TARGET_DIR:-packages/paperclip-runner/runner/target}/debug/paperclip-runnerd")
+digest="sha256:$(sha256sum "$binary" | cut -d' ' -f1)"
+# The provider is a standalone package outside the workspace lockfile.
+plugin=$paperclip/packages/plugins/sandbox-providers/devstack-native
+cp -R "$plugin/src" "$plugin/build.mjs" "$plugin/package.json" "$stage/"
+npm --prefix "$stage" install --no-package-lock --ignore-scripts --no-audit --no-fund
+mkdir -p "$stage/node_modules/@paperclipai"
+ln -s "$paperclip/packages/plugins/sdk" "$stage/node_modules/@paperclipai/plugin-sdk"
+ln -s "$paperclip/packages/paperclip-runner" "$stage/node_modules/@paperclipai/paperclip-runner"
+(cd "$stage"; "$node_bin" build.mjs)
+
+if [[ ! -e /workspace ]]; then sudo install -d -m 0755 /workspace; workspace_created=true; fi
+if ! getent group "$group" >/dev/null; then sudo groupadd --system "$group"; group_created=true; fi
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$core"
+core_created=true
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$runner"
+runner_created=true
+sudo install -d -m 0755 "$bundle/dist"
+bundle_created=true
+sudo install -m 0755 "$binary" "$bundle/paperclip-runnerd"
+sudo install -m 0644 "$stage/package.json" "$bundle/package.json"
+sudo install -m 0644 "$stage/dist/"{worker.js,manifest.js} "$bundle/dist/"
+sudo install -m 0644 "$ca" "$stage/ca.pem"
+
+cd "$source_root"
+project_fixture check
+project_requested=true
+project=$(project_fixture create)
+company=$(cat /proc/sys/kernel/random/uuid)
+agent=$(cat /proc/sys/kernel/random/uuid)
+jq -n --arg c "$company" --arg a "$agent" --arg p "$project" --arg pin "$(printf '%064d' 0)" \
+  '{api_port:3443,api_cert_sha256:$pin,company_id:$c,agent_id:$a,projects:{($p):$p},late_write_issue_ids:[]}' |
+  sudo install -m 0600 /dev/stdin "$policy"
+policy_installed=true
+generation=$(tr -d '-' </proc/sys/kernel/random/uuid)
+controller grant developer "$project" "$generation" paperclip-pc01 --services '' >/dev/null
+# A fresh project normally starts at revision zero. Use its actual revision.
+cap_revision=$(sudo /usr/bin/python3 -I -S - "$project" <<'PY'
+import sys
+sys.path.append('/opt/devstack/daemon')
+from paperclip_project_cap import read
+from project_executor_sessions import registry_lock
+with registry_lock():
+    print(read(sys.argv[1])['revision'])
+PY
+)
+controller set-paperclip-project-cap "$project" "$cap_revision" developer >/dev/null
+jq -n --arg core "$core" --arg unit "$unit" --arg user "$runner" --arg binary "$bundle/paperclip-runnerd" \
+  --arg digest "$digest" '{core_user:$core,core_unit:$unit,runner_user:$user,runner:$binary,digest:$digest,version:"2026.1207.0"}' |
+  sudo install -m 0600 /dev/stdin "$owner_config"
+config_installed=true
+
+if ! getent hosts devstack.test >/dev/null; then
+  printf '%s\n' "$host_line" | sudo tee -a /etc/hosts >/dev/null
+  hosts_edited=true
+fi
+python3 -c 'import socket; assert {x[4][0] for x in socket.getaddrinfo("devstack.test", 443, type=socket.SOCK_STREAM)} == {"127.0.0.1"}'
+cp "$vhost" "$stage/vhost.original"
+sed '/^    listen 127\.0\.0\.1:443 ssl;$/a\    include /opt/devstack/scripts/devstack-paperclip-native-nginx.conf;' "$stage/vhost.original" >"$stage/vhost.fixture"
+vhost_edited=true
+sudo install -m 0644 "$stage/vhost.fixture" "$vhost"
+sudo nginx -t
+sudo systemctl reload nginx
+curl --silent --show-error --fail --noproxy '*' --max-time 5 --cacert "$stage/ca.pem" \
+  --resolve devstack.test:443:127.0.0.1 https://devstack.test/ >/dev/null
+
+"$pg_bin/initdb" -D "$stage/pg" -A trust --no-locale -U sdk_smoke >/dev/null
+(umask 077; touch "$stage/postgres.log")
+pg_started=true
+"$pg_bin/pg_ctl" -D "$stage/pg" -l "$stage/postgres.log" -o "-h 127.0.0.1 -p $pg_port -k $stage" -w start >/dev/null
+"$pg_bin/createdb" -h 127.0.0.1 -p "$pg_port" -U sdk_smoke devstack_sdk_test
+
+install -m 0644 "$smoke" "$paperclip/$testfile"
+smoke_copied=true
+(cd "$paperclip/server"; sudo -u "$core" "$node_bin" --import tsx -e '') ||
+  fail 'fixture Core account cannot load dependencies from Paperclip checkout'
+sudo -u "$core" test -r "$paperclip/$testfile" || fail 'fixture Core account cannot read Paperclip checkout'
+# Refuse collisions again before installing the invocation-specific socket.
+assert_free_units "$unit" 'devstack-paperclip-native*.socket' 'devstack-paperclip-native*@*.service'
+sudo install -m 0644 "$installed/scripts/$template_source" "/etc/systemd/system/$template"
+template_installed=true
+sudo install -m 0644 "$installed/scripts/$socket_source" "/etc/systemd/system/$socket"
+socket_installed=true
+sudo systemctl daemon-reload
+sudo systemctl start "$socket"
+assert_free_units "$unit"
+smoke_requested=true
+sudo systemd-run --unit="$unit" --description="$smoke_description" --wait --pipe --collect --uid="$core" \
+  --property=Type=exec --property="SupplementaryGroups=$group" --property=RuntimeMaxSec=180 \
+  --property=RuntimeDirectory=devstack-sdk-owner-smoke --property=RuntimeDirectoryMode=0700 \
+  --working-directory="$paperclip/server" \
+  --setenv=PAPERCLIP_HOME=/run/devstack-sdk-owner-smoke \
+  --setenv=DEVSTACK_INSTALLED_SDK_OWNER_CI=1 --setenv=PAPERCLIP_DEVSTACK_NATIVE_OWNER=1 \
+  --setenv="NODE_EXTRA_CA_CERTS=$stage/ca.pem" \
+  --setenv="PAPERCLIP_TEST_DATABASE_URL=postgresql://sdk_smoke@127.0.0.1:$pg_port/devstack_sdk_test" \
+  --setenv="DEVSTACK_FIXTURE_COMPANY_ID=$company" --setenv="DEVSTACK_FIXTURE_AGENT_ID=$agent" \
+  --setenv="DEVSTACK_FIXTURE_PROJECT_ID=$project" \
+  "$node_bin" --import tsx "${testfile#server/}"
