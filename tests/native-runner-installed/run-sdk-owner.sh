@@ -33,7 +33,7 @@ pg_port=55438
 host_line='127.0.0.1 devstack.test # devstack-sdk-owner-ci'
 
 assert_hash() { [[ $(sha256sum "$1" | cut -d' ' -f1) == "$2" ]] || fail "digest mismatch for $1"; }
-[[ $(git -C "$source_root" write-tree) == 28d7adea4630a714bfe5b7f077ccda73fc0f8cc6 ]] || fail 'unexpected DevStack tree'
+[[ $(git -C "$source_root" write-tree) == bed2e280a2dd5daf7bff57aac3a4af40b5fc59a0 ]] || fail 'unexpected DevStack tree'
 [[ $(git -C "$paperclip" rev-parse HEAD) == 89c6e38ad182962d6deb99f58580b822131316f2 &&
    $(git -C "$paperclip" write-tree) == 2e3829cb1d6f4dc8400d7918282534794bc2fafe ]] || fail 'unexpected Paperclip base or tree'
 git -C "$paperclip" diff --quiet || fail 'unstaged Paperclip changes'
@@ -200,11 +200,11 @@ cleanup() {
   if ! $keep_owner && [[ -n $project ]] && $policy_installed; then
     controller grant none "$project" paperclip-pc01 >/dev/null || status=1
   fi
-  if ! $keep_owner && $project_requested; then project_fixture delete || status=1; fi
   if $vhost_edited; then
     sudo install -m 0644 "$stage/vhost.original" "$vhost" &&
       sudo nginx -t && sudo systemctl reload nginx || status=1
   fi
+  if ! $keep_owner && $project_requested; then project_fixture delete || status=1; fi
   if $hosts_edited; then
     sudo python3 - "$host_line" <<'PYHOST' || status=1
 import sys
