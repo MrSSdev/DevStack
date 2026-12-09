@@ -1,0 +1,157 @@
+name: Installed Paperclip Native SDK owner
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/paperclip-native-sdk-owner-installed.yml'
+      - 'daemon/paperclip_native_owner.py'
+      - 'tests/native-runner-installed/**'
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic-owner:
+    if: >-
+      github.repository == 'MrSSdev/DevStack' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'codex/100-native-sdk-owner-installed'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      EVENT_REF: refs/heads/${{ github.base_ref }}
+      EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+      EVENT_TOPIC: ${{ github.event.pull_request.head.sha }}
+      INSTALL_MODE: fresh
+      PC01_WORKLOAD_CODEX: '1'
+      PC01_NATIVE_SDK_OWNER_CI: '1'
+      SDK_OWNER_SMOKE_MODE: read-only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the test topic and preserve its exact disposable harness
+        run: |
+          evidence="$RUNNER_TEMP/native-sdk-owner-evidence"
+          assets="$RUNNER_TEMP/native-sdk-owner-assets"
+          mkdir "$evidence" "$assets"
+          printf 'PC01_EVIDENCE_DIR=%s\nSDK_OWNER_ASSETS=%s\n' "$evidence" "$assets" >> "$GITHUB_ENV"
+          bash tests/verify-ci-revision.sh candidate | tee "$evidence/revisions.txt"
+          git switch --detach "$EVENT_TOPIC"
+          bash tests/verify-ci-revision.sh topic | tee -a "$evidence/revisions.txt"
+          src=tests/native-runner-installed
+          git archive "$EVENT_TOPIC" "$src/run-sdk-owner.sh" "$src/owner-smoke.ts" \
+            "$src/paperclip-sdk-owner.patch" "$src/paperclip-sdk-owner-ro.patch" \
+            "$src/devstack-native-owner-stage-witness.patch" \
+            tests/fixtures/paperclip-pc01/installed-ci.sh | tar -xf - -C "$assets"
+          # The RO fixture and the reviewed #168 product have separate histories.
+          payload=3b7ae5c1357f582e9f468db830a254b102452ea6
+          payload_tree=8b31e4e0fd8661bdcc0d67469ccfbcbc627d14cc
+          if ! git cat-file -e "$payload^{commit}"; then
+            git fetch --no-tags --depth=1 https://github.com/MrSSdev/DevStack.git "$payload"
+          fi
+          test "$(git rev-parse "$payload^{commit}")" = "$payload"
+          test "$(git rev-parse "$payload^{tree}")" = "$payload_tree"
+          git switch --detach "$payload"
+          test "$(git rev-parse HEAD)" = "$payload"
+          test "$(git write-tree)" = "$payload_tree"
+          test -z "$(git status --porcelain --untracked-files=normal)"
+          printf 'production_base=%s tree=%s\n' "$payload" "$payload_tree" | tee "$evidence/payload.txt"
+
+          # The ordinary Core build requires a clean commit. Create an exact,
+          # local-only diagnostic child of the reviewed production payload.
+          [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted && $EUID != 0 ]]
+          [[ $SDK_OWNER_SMOKE_MODE == read-only && $INSTALL_MODE == fresh ]]
+          witness="$assets/$src/devstack-native-owner-stage-witness.patch"
+          printf '%s  %s\n' cc26528b726b10ab79345a69eca77b48fb876d84d3ba606a6ec4bd42a42ae273 "$witness" | sha256sum --check
+          git apply --index "$witness"
+          diagnostic_tree=fbb1f0da2fb611f2149188978c6d30a3ea8bfbe6
+          test "$(git write-tree)" = "$diagnostic_tree"
+          diagnostic=$(
+            GIT_AUTHOR_NAME='DevStack CI' GIT_AUTHOR_EMAIL='ci@devstack.invalid' GIT_AUTHOR_DATE='2026-12-09T00:00:00Z' \
+            GIT_COMMITTER_NAME='DevStack CI' GIT_COMMITTER_EMAIL='ci@devstack.invalid' GIT_COMMITTER_DATE='2026-12-09T00:00:00Z' \
+              git -c commit.gpgSign=false -c i18n.commitEncoding=UTF-8 commit-tree "$diagnostic_tree" -p "$payload" \
+                -m 'Test-only native SDK owner stage witness'
+          )
+          test "$diagnostic" = a8f9e8aec6a885bd6bc59e9379cded8d33c92ead
+          git switch --detach "$diagnostic"
+          test "$(git rev-parse 'HEAD^')" = "$payload"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$diagnostic_tree"
+          test "$(git write-tree)" = "$diagnostic_tree"
+          test -z "$(git status --porcelain --untracked-files=normal)"
+          printf 'diagnostic_payload=%s tree=%s\n' "$diagnostic" "$diagnostic_tree" | tee -a "$evidence/payload.txt"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - name: Provision pinned build tools and disposable PostgreSQL binaries
+        run: |
+          bin="$RUNNER_TEMP/native-sdk-owner-bin"
+          mkdir "$bin"
+          corepack enable --install-directory "$bin" pnpm
+          corepack install --global pnpm@9.15.4
+          printf '%s\n' "$bin" >> "$GITHUB_PATH"
+          test "$("$bin/pnpm" --version)" = '9.15.4'
+          rustup toolchain install 1.97.1 --profile minimal
+          pg_bin=$(pg_config --bindir 2>/dev/null || true)
+          if [[ -z $pg_bin || ! -x $pg_bin/initdb || ! -x $pg_bin/pg_ctl ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-18
+          fi
+      - name: Fetch and verify the pinned Paperclip Core and SDK source
+        run: |
+          umask 022
+          checkout_root=$(mktemp -d /tmp/paperclip-native-sdk-owner.XXXXXXXX)
+          printf 'PAPERCLIP_NATIVE_CHECKOUT_ROOT=%s\n' "$checkout_root" >> "$GITHUB_ENV"
+          chmod 0711 "$checkout_root"
+          pc="$checkout_root/checkout"
+          patch="$SDK_OWNER_ASSETS/tests/native-runner-installed/paperclip-sdk-owner.patch"
+          ro_patch="$SDK_OWNER_ASSETS/tests/native-runner-installed/paperclip-sdk-owner-ro.patch"
+          printf '%s  %s\n' 94b9a120f333a3bef348a3e013f1a29a24117f2b68c7fe7e8a4eb9c3e44e75ac "$patch" | sha256sum --check
+          printf '%s  %s\n' 851bc515664b2f72bd4e55d5724aa0eb1cf4667cd2e5815915333a8e25938491 "$ro_patch" | sha256sum --check
+          git clone --quiet --depth 1 --branch v2026.1207.0 https://github.com/paperclipai/paperclip.git "$pc"
+          test "$(git -C "$pc" rev-parse HEAD)" = '89c6e38ad182962d6deb99f58580b822131316f2'
+          git -C "$pc" apply --index "$patch"
+          test "$(git -C "$pc" write-tree)" = '2e3829cb1d6f4dc8400d7918282534794bc2fafe'
+          git -C "$pc" apply --index --unidiff-zero "$ro_patch"
+          tree=$(git -C "$pc" write-tree)
+          test "$tree" = '8dfd83c4568442a2e6e9961c35c28867a8949945'
+          printf '%s\n' "$tree" > "$PC01_EVIDENCE_DIR/paperclip-tree.txt"
+          printf 'PAPERCLIP_NATIVE_CHECKOUT=%s\n' "$pc" >> "$GITHUB_ENV"
+      - name: Verify the installed read-only SDK owner with synthetic credentials only
+        run: |
+          # The GitHub Ubuntu image makes /opt writable. Keep Core's ancestor guard.
+          [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted && $EUID != 0 ]]
+          [[ -d /opt && ! -L /opt && $(stat -c %u -- /opt) == 0 ]]
+          opt_mode=$(stat -c %a -- /opt)
+          if (( (8#$opt_mode & 8#022) != 0 )); then
+            printf 'SDK_OWNER_OPT_BEFORE_PROTECTED=false\n'
+            sudo chmod go-w -- /opt
+          else
+            printf 'SDK_OWNER_OPT_BEFORE_PROTECTED=true\n'
+          fi
+          opt_mode=$(stat -c %a -- /opt)
+          (( (8#$opt_mode & 8#022) == 0 ))
+          printf 'SDK_OWNER_OPT_AFTER_PROTECTED=true\n'
+          export SDK_OWNER_RUNNER="$SDK_OWNER_ASSETS/tests/native-runner-installed/run-sdk-owner.sh"
+          export SDK_OWNER_SMOKE="$SDK_OWNER_ASSETS/tests/native-runner-installed/owner-smoke.ts"
+          bash "$SDK_OWNER_ASSETS/tests/fixtures/paperclip-pc01/installed-ci.sh"
+      - name: Remove the disposable Paperclip checkout
+        if: success() && env.PAPERCLIP_NATIVE_CHECKOUT_ROOT != ''
+        run: |
+          checkout_root="$PAPERCLIP_NATIVE_CHECKOUT_ROOT"
+          [[ $checkout_root =~ ^/tmp/paperclip-native-sdk-owner\.[a-zA-Z0-9]{8}$ ]]
+          [[ -d $checkout_root && ! -L $checkout_root && -O $checkout_root ]]
+          rm -rf -- "$checkout_root"
+      - name: Retain sanitized result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-sdk-owner-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/native-sdk-owner-evidence/
+          if-no-files-found: error
+          retention-days: 7

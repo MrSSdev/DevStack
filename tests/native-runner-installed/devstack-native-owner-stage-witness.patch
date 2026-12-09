@@ -1,0 +1,310 @@
+diff --git a/daemon/paperclip_native_exec.py b/daemon/paperclip_native_exec.py
+index edc272fc4e42e52d440472556d47e304f35b5af5..ed6b7edd36156d1382ca55289fe8ca73aa1599e1 100644
+--- a/daemon/paperclip_native_exec.py
++++ b/daemon/paperclip_native_exec.py
+@@ -3,6 +3,7 @@
+ from array import array
+ from contextlib import contextmanager
+ from dataclasses import dataclass
++import errno
+ import hashlib
+ import json
+ import os
+@@ -29,6 +30,42 @@ AUTH_BYTES = 65_536
+ PRIVATE_PRP_PORT = 43127
+
+
++def report_native_stage(stage):
++    # Diagnostic build only. All call sites use fixed labels, never inputs.
++    try:
++        os.write(2, b'SDK_OWNER_NATIVE_STAGE ' + stage + b'\n')
++    except OSError:
++        pass
++
++
++def report_pre_spawn_failure(step, error):
++    # Diagnostic build: a fixed operation label and bounded exception category
++    # are sufficient. Exception messages, arguments and paths stay private.
++    if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
++        category = b'timeout'
++    elif isinstance(error, OSError):
++        category = {
++            errno.EAGAIN: b'busy',
++            errno.EACCES: b'permission',
++            errno.EPERM: b'permission',
++            errno.EEXIST: b'already_exists',
++            errno.ENOENT: b'not_found',
++            errno.ENOEXEC: b'exec_format',
++            errno.ENOSPC: b'storage',
++            errno.EROFS: b'storage',
++            errno.EIO: b'storage',
++        }.get(error.errno, b'os_error')
++    elif error.args in (('Project registry admission deadline expired',), ('Paperclip worker deadline elapsed',)):
++        category = b'deadline'
++    elif error.args == ('Native Runner launch is no longer available',):
++        category = b'guard_refused'
++    elif isinstance(error, ValueError):
++        category = b'invalid_state'
++    else:
++        category = b'operation_error'
++    report_native_stage(b'pre_spawn_' + step + b'_' + category)
++
++
+ @dataclass(frozen=True)
+ class RunnerHost:
+     """Operator-provided immutable binary and private home for a fresh host Runner."""
+@@ -245,19 +282,34 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
+                 stream.write(app_environment(relay_path))
+                 stream.flush()
+                 os.fchown(stream.fileno(), host.uid, host.gid)
++            report_native_stage(b'relay_ready')
+             with reservation.exec_server(authorize_start) as app:
+                 if task.read_only:
+                     # exec_server has confirmed this exact RO invocation and grant.
+                     environment['PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR'] = '1'
+-                if managed_auth is not None:
+-                    managed_auth.stage()
+-
+-                def spawn():
++                step = b'auth_stage'
++                try:
+                     if managed_auth is not None:
+-                        managed_auth.launching()
+-                    return spawn_runner(argv, host.home, environment, account)
+-
+-                process = reservation.launch_native_runner(app, spawn)
++                        managed_auth.stage()
++
++                    def spawn():
++                        nonlocal step
++                        if managed_auth is not None:
++                            step = b'auth_launch'
++                            managed_auth.launching()
++                        step = b'popen'
++                        return spawn_runner(argv, host.home, environment, account)
++
++                    step = b'host_claim'
++                    process = reservation.launch_native_runner(app, spawn)
++                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
++                    # launch_native_runner has released its locks here. Report
++                    # before context cleanup can raise another exception.
++                    report_pre_spawn_failure(step, error)
++                    if step == b'popen':
++                        report_popen_permission(b'popen', error, argv[0], host.home)
++                    raise
++                report_native_stage(b'runner_spawned')
+                 try:
+                     with serve_relay(listener, relay_path, host, process, reservation, app):
+                         yield process
+@@ -329,6 +381,53 @@ def owns_prp_listener(runner):
+         return False
+
+
++def report_popen_permission(phase, error, executable, cwd):
++    if not isinstance(error, PermissionError) or error.errno not in (errno.EACCES, errno.EPERM):
++        return False
++    # CPython labels the failed chdir or exec target, and uses no filename
++    # for other child setup errors. Do not retain paths or exception text.
++    if error.filename in (cwd, os.fspath(cwd)):
++        operation = b'cwd'
++    elif error.filename == executable:
++        operation = b'executable'
++    elif error.filename is None:
++        operation = b'setup'
++    elif error.filename == os.devnull:
++        operation = b'stdio'
++    else:
++        operation = b'unknown'
++    code = b'eacces' if error.errno == errno.EACCES else b'eperm'
++    report_native_stage(phase + b'_permission_' + operation + b'_' + code)
++    return True
++
++
++def probe_runner_exec(host):
++    # Diagnostic child of the published payload only. Same binary, cwd,
++    # privilege drop and service, before the owner accepts task data.
++    host.verify()
++    executable = str(host.binary)
++    environment = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'HOME': str(host.home),
++                   'CODEX_HOME': str(host.codex_home)}
++    account = {'user': host.uid, 'group': host.gid, 'extra_groups': ()}
++    try:
++        process = spawn_runner([executable, '--build-metadata'], host.home, environment, account)
++    except OSError as error:
++        if not report_popen_permission(b'probe', error, executable, host.home):
++            report_native_stage(b'probe_spawn_error')
++        raise
++    try:
++        status = process.wait(timeout=3)
++    except subprocess.TimeoutExpired:
++        report_native_stage(b'probe_timeout')
++        process.kill()
++        process.wait(timeout=2)
++        raise
++    if status != 0:
++        report_native_stage(b'probe_exit_nonzero')
++        raise RuntimeError('Native Runner metadata probe failed')
++    report_native_stage(b'probe_ok')
++
++
+ def spawn_runner(argv, cwd, environment, account):
+     return subprocess.Popen(argv, cwd=cwd, env=environment, **account, close_fds=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+@@ -362,6 +461,25 @@ def relay_arguments(endpoint):
+     return [PYTHON, '-I', '-S', INSTALLED_RELAY, '--receive', str(endpoint)]
+
+
++def observe_runner_identity(runner, host):
++    # Test-only, from the Popen object whose listener was just verified.
++    if runner.pid <= 1 or runner.poll() is not None:
++        return False
++    try:
++        lines = Path(f'/proc/{runner.pid}/status').read_text().splitlines()
++        status = dict(line.split(':', 1) for line in lines if ':' in line)
++        usable_caps = int(status['CapEff'], 16) | int(status['CapPrm'], 16) | int(status['CapAmb'], 16)
++        return (host.uid > 0 and host.gid > 0
++                and tuple(map(int, status['Uid'].split())) == (host.uid,) * 4
++                and tuple(map(int, status['Gid'].split())) == (host.gid,) * 4
++                and not status['Groups'].strip()
++                and not usable_caps & (1 << 7)
++                and status['NoNewPrivs'].strip() == '1'
++                and runner.poll() is None)
++    except (OSError, KeyError, ValueError):
++        return False
++
++
+ def verify_relay_peer(peer, endpoint, host, runner):
+     pid, uid, gid = struct.unpack('3i', peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+     if pid <= 1 or (uid, gid) != (host.uid, host.gid) or runner.poll() is not None:
+@@ -392,10 +510,13 @@ def serve_relay(listener, endpoint, host, runner, reservation, app):
+             peer, _ = listener.accept()
+             with peer:
+                 verify_relay_peer(peer, endpoint, host, runner)
++                report_native_stage(b'relay_peer_verified')
+                 # No pathname remains for a second attach.
+                 endpoint.unlink()
+                 reservation.send_native_app_descriptor(app, peer)
++                report_native_stage(b'descriptor_sent')
+         except (OSError, ValueError, RuntimeError):
++            report_native_stage(b'relay_handoff_failed')
+             # An unbound or stopped peer receives no descriptor.
+             return
+
+diff --git a/daemon/paperclip_native_owner.py b/daemon/paperclip_native_owner.py
+index 2630f84c5694be1beed7914d0301012c19e83a7c..0a2cf004d67a453324dd67916ecc27fa1911f414 100644
+--- a/daemon/paperclip_native_owner.py
++++ b/daemon/paperclip_native_owner.py
+@@ -127,6 +127,7 @@ class Allocation:
+         self.managed = None
+         self.process = None
+         self.worker = None
++        self.listener_observation = None
+         self.stopped = threading.Event()
+         self.drained = threading.Event()
+         self.completed = False
+@@ -150,6 +151,7 @@ class Allocation:
+             for path in (home, self.host.codex_home, self.host.state):
+                 path.mkdir(mode=0o700)
+                 os.chown(path, account.pw_uid, account.pw_gid)
++            native.probe_runner_exec(self.host)
+         except BaseException:
+             shutil.rmtree(self.root)
+             raise
+@@ -216,12 +218,15 @@ class Allocation:
+         return {'generation': self.generation}
+
+     def decide_start(self, generation, allowed):
++        native.report_native_stage(b'decision_received')
+         if (self.stopped.is_set() or self.reservation is None or self.worker is not None
+                 or generation != self.generation):
++            native.report_native_stage(b'decision_refused')
+             raise ValueError('No matching native start decision')
+         ticket, launch = self.launch_spec
+         self.launch_spec = None
+         if allowed is not True or time.monotonic() >= self.deadline:
++            native.report_native_stage(b'decision_refused')
+             self.stop()
+             raise ValueError('Core did not authorize this native launch')
+         _, identity, _, _, _ = self.prepared
+@@ -241,6 +246,7 @@ class Allocation:
+                     self.exit_code = runner.poll()
+                 self.drained.set()
+             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
++                native.report_native_stage(b'launch_thread_failed')
+                 self.stopped.set()
+                 # A controller Stop can win before host launch. Accept only
+                 # its exact receipt (or finish settling this same run).
+@@ -251,6 +257,7 @@ class Allocation:
+
+         self.worker = threading.Thread(target=execute, daemon=True)
+         self.worker.start()
++        native.report_native_stage(b'launch_thread_started')
+         return None
+
+     def observe(self):
+@@ -261,7 +268,18 @@ class Allocation:
+             if self.exit_code is not None:
+                 result['exitCode'] = self.exit_code
+             return result
+-        return {'phase': 'running' if self.process is not None and native.owns_prp_listener(self.process) else 'preparing'}
++        process = self.process
++        listening = process is not None and native.owns_prp_listener(process)
++        if self.listener_observation is None:
++            if listening:
++                self.listener_observation = b'runner_listener_verified'
++                native.report_native_stage(b'runner_identity_confirmed' if native.observe_runner_identity(process, self.host)
++                                           else b'runner_identity_unconfirmed')
++            elif process is not None and process.returncode is not None:
++                self.listener_observation = b'runner_exited_before_listener'
++            if self.listener_observation is not None:
++                native.report_native_stage(self.listener_observation)
++        return {'phase': 'running' if listening else 'preparing'}
+
+     def connection(self):
+         if self.stopped.is_set() or self.process is None:
+diff --git a/daemon/project_executor_sessions.py b/daemon/project_executor_sessions.py
+index 27608879ed8d2da4e76166ae167b598f3d4da699..f305ef0df4d42135f7512b7b025b6c5796891cd3 100644
+--- a/daemon/project_executor_sessions.py
++++ b/daemon/project_executor_sessions.py
+@@ -1373,7 +1373,8 @@ class PendingNativeStart:
+         retain this context and pass a duplicate solely to its App Server.
+         """
+         from paperclip_maintenance import require_open
+-        from paperclip_native_exec import MODE, app_stream, close_stream, peer_cgroup
++        from paperclip_native_exec import (MODE, app_stream, close_stream, peer_cgroup,
++                                           report_native_stage, report_pre_spawn_failure)
+         from paperclip_pc01 import admission_time_left, require_worker_window, worker_seconds
+         from paperclip_project_cap import allows, read
+
+@@ -1391,9 +1392,11 @@ class PendingNativeStart:
+                                        req['agent_id'], req['profile'], listener=listener, paperclip=marker)
+                     if started['state'] != 'starting':
+                         raise SessionError('Native Exec Server launch was not confirmed')
++                report_native_stage(b'executor_enqueued')
+                 listener.settimeout(admission_time_left(self._deadline))
+                 stream, _ = listener.accept()
+                 with stream, ExitStack() as channels:
++                    report_native_stage(b'executor_connected')
+                     listener.close()
+                     with self._lock, registry_lock(blocking=False):
+                         if self._stopped:
+@@ -1426,12 +1429,19 @@ class PendingNativeStart:
+                         self._native_stream = stream
+                         self._native_app = app
+                         self._native_session = current
++                    report_native_stage(b'executor_verified')
++                    bridge_open = False
+                     try:
+                         with app_stream(stream, owner):
+                             with self._lock:
+                                 if self._stopped:
+                                     raise SessionError('Native Exec Server reservation was stopped')
++                            bridge_open = True
+                             yield app
++                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
++                        if not bridge_open:
++                            report_pre_spawn_failure(b'bridge', error)
++                        raise
+                     finally:
+                         with self._lock:
+                             close_stream(stream)

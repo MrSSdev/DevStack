@@ -2,6 +2,7 @@
 """Local Paperclip Process integration for the disposable PC-01 pilot."""
 import base64
 from contextlib import ExitStack, closing, contextmanager
+from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import hmac
@@ -322,6 +323,25 @@ class PaperclipAPI:
                 issue_id, self.agent, self.run, text):
             raise Refused('Paperclip result delivery is unconfirmed')
         return uuid(saved.get('id'))
+
+
+@dataclass(frozen=True)
+class NativeTaskAssignment:
+    company_id: str
+    environment_id: str
+    lease_id: str
+    task_id: str
+    run_id: str
+    issue_id: str
+    agent_id: str
+    project_id: str
+
+    def __post_init__(self):
+        for value in (self.company_id, self.environment_id, self.lease_id, self.run_id,
+                      self.issue_id, self.agent_id, self.project_id):
+            uuid(value)
+        if not isinstance(self.task_id, str) or not self.task_id:
+            raise Refused('Missing native Runner task identity')
 
 
 WORKER = r"""
