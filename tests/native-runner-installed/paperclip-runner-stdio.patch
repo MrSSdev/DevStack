@@ -157,3 +157,76 @@ index 0000000000000000000000000000000000000000..22b4e6c197b4c0007166014fb40c2ce9
 +      await rm(workspace, { recursive: true, force: true });
 +    }
 +  }, 55_000);
+diff --git a/packages/paperclip-runner/src/drivers/codex/codex-security-config.test.ts b/packages/paperclip-runner/src/drivers/codex/codex-security-config.test.ts
+index 8650602a7240e62cfe33489d0ff2d797dbe7d1d6..338e0e21425d755d753335b9909f16a24ec2cefa 100644
+--- a/packages/paperclip-runner/src/drivers/codex/codex-security-config.test.ts
++++ b/packages/paperclip-runner/src/drivers/codex/codex-security-config.test.ts
+@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
+ import { dirname, join, resolve } from "node:path";
+ import { resolvePinnedCodexCommand } from "./codex-command.js";
+ import { evalProviderTransportOptions } from "../../cli/eval-provider-runtime.js";
++import { parse as parseToml } from "smol-toml";
+ import { describe, expect, it } from "vitest";
+
+ import {
+@@ -272,6 +273,27 @@ describe("Codex security configuration", () => {
+     });
+   });
+
++  it("keeps an overlapping protected preconfigured HOME denied in both filesystem profiles", () => {
++    const home = "/runtime/private";
++    const args = createIsolatedCodexAppServerArgs({
++      HOME: home, CODEX_HOME: `${home}/codex`, PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
++    }, [], undefined, [`${home}/.`]);
++    for (const [profile, workspaceAccess] of [
++      ["paperclip-runner-workspace-only", "write"],
++      ["paperclip-runner-workspace-read-only", "read"],
++    ]) {
++      const prefix = `permissions.${profile}.filesystem=`;
++      const override = args.find(arg => arg.startsWith(prefix));
++      expect(override).toBeDefined();
++      const { filesystem } = parseToml(`filesystem=${override!.slice(prefix.length)}`);
++      expect(filesystem).toMatchObject({
++        [home]: "none",
++        ":root": "none",
++        ":workspace_roots": { ".": workspaceAccess },
++      });
++    }
++  });
++
+   it("allows only the registered private instruction directory while keeping shared context read-only", () => {
+     const args = createIsolatedCodexAppServerArgs({ HOME: "/host/home" }, ["/runtime/immutable-context"], "/runtime/instruction-edits/run-1").join("\n");
+     expect(args).toContain('"/runtime/instruction-edits/run-1"="write"');
+diff --git a/packages/paperclip-runner/src/drivers/codex/codex-security-config.ts b/packages/paperclip-runner/src/drivers/codex/codex-security-config.ts
+index 062c9915cb2cd13d321ecebc838a447b75341ca7..c83c0fccbe08d1aff829286f6f87cce673384066 100644
+--- a/packages/paperclip-runner/src/drivers/codex/codex-security-config.ts
++++ b/packages/paperclip-runner/src/drivers/codex/codex-security-config.ts
+@@ -305,6 +305,10 @@ export function createIsolatedCodexAppServerArgs(
+   const generatedImagesRoot = typeof source.CODEX_HOME === "string" && source.CODEX_HOME.trim()
+     ? join(resolve(source.CODEX_HOME), "generated_images") : undefined;
+   const preconfiguredHome = usesPreconfiguredHome(source) && source.HOME ? resolve(source.HOME) : undefined;
++  // A protected runtime directory can also be the preconfigured HOME.
++  // Preserve the deny rule and avoid a duplicate TOML key in that case.
++  const grantedHome = preconfiguredHome && !protectedPaths.some(path => resolve(path) === preconfiguredHome)
++    ? source.HOME : undefined;
+   const generatedImageRoots = generatedImagesRoot
+     && !(preconfiguredHome && codexPathInside(preconfiguredHome, generatedImagesRoot))
+     ? [generatedImagesRoot] : [];
+@@ -314,7 +318,7 @@ export function createIsolatedCodexAppServerArgs(
+     `":tmpdir"="none"`,
+     ...deniedHostRoots.map((path) => `${tomlString(path)}="none"`),
+     ...protectedPaths.map((path) => `${tomlString(resolve(path))}="none"`),
+-    ...(usesPreconfiguredHome(source) && source.HOME ? [`${tomlString(source.HOME)}="write"`] : []),
++    ...(grantedHome ? [`${tomlString(grantedHome)}="write"`] : []),
+     ...readOnlyRoots.map((path) => `${tomlString(resolve(path))}="read"`),
+     ...generatedImageRoots.map((path) => `${tomlString(path)}="read"`),
+     ...gitRoots.read.map((path) => `${tomlString(path)}="read"`),
+@@ -334,7 +338,7 @@ export function createIsolatedCodexAppServerArgs(
+     `":tmpdir"="none"`,
+     ...deniedHostRoots.map((path) => `${tomlString(path)}="none"`),
+     ...protectedPaths.map((path) => `${tomlString(resolve(path))}="none"`),
+-    ...(usesPreconfiguredHome(source) && source.HOME ? [`${tomlString(source.HOME)}="read"`] : []),
++    ...(grantedHome ? [`${tomlString(grantedHome)}="read"`] : []),
+     ...readOnlyRoots.map((path) => `${tomlString(resolve(path))}="read"`),
+     ...generatedImageRoots.map((path) => `${tomlString(path)}="read"`),
+     ...[...gitRoots.read, ...gitRoots.write].map((path) => `${tomlString(path)}="read"`),
