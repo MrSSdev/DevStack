@@ -82,6 +82,19 @@ jobs:
           printf 'PAPERCLIP_NATIVE_CHECKOUT=%s\n' "$pc" >> "$GITHUB_ENV"
       - name: Verify the installed private SDK owner with synthetic credentials only
         run: |
+          # The GitHub Ubuntu image makes /opt writable. Keep Core's ancestor guard.
+          [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted && $EUID != 0 ]]
+          [[ -d /opt && ! -L /opt && $(stat -c %u -- /opt) == 0 ]]
+          opt_mode=$(stat -c %a -- /opt)
+          if (( (8#$opt_mode & 8#022) != 0 )); then
+            printf 'SDK_OWNER_OPT_BEFORE_PROTECTED=false\n'
+            sudo chmod go-w -- /opt
+          else
+            printf 'SDK_OWNER_OPT_BEFORE_PROTECTED=true\n'
+          fi
+          opt_mode=$(stat -c %a -- /opt)
+          (( (8#$opt_mode & 8#022) == 0 ))
+          printf 'SDK_OWNER_OPT_AFTER_PROTECTED=true\n'
           export SDK_OWNER_RUNNER="$SDK_OWNER_ASSETS/tests/native-runner-installed/run-sdk-owner.sh"
           export SDK_OWNER_SMOKE="$SDK_OWNER_ASSETS/tests/native-runner-installed/owner-smoke.ts"
           bash "$SDK_OWNER_ASSETS/tests/fixtures/paperclip-pc01/installed-ci.sh"
