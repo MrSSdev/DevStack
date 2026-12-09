@@ -247,6 +247,9 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
                 stream.flush()
                 os.fchown(stream.fileno(), host.uid, host.gid)
             with reservation.exec_server(authorize_start) as app:
+                if task.read_only:
+                    # exec_server has confirmed this exact RO invocation and grant.
+                    environment['PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR'] = '1'
                 if managed_auth is not None:
                     managed_auth.stage()
 

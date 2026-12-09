@@ -69,6 +69,9 @@ jobs:
           test "$(git -C "$pc" write-tree)" = '57fb06e22abd710d06371de1cbb2df9b813dd60a'
           apply_exact paperclip-native-proof-checkout.patch 9c4c3c6d3eca8e3a85ba96b856b598b98507fba442745d28463911d023982b8e
           test "$(git -C "$pc" rev-parse ':packages/paperclip-runner/src/live/devstack-installed-native-runner.test.ts')" = '3e5f699e6a55dcb5960a908c039834fcb81e616c'
+          apply_exact paperclip-native-read-only-external-turn.patch e7c2ba3df24259dab3c7f1b0d8be7d7fcd75c828653b89dd231cf05df5880a4f
+          test "$(git -C "$pc" rev-parse ':packages/paperclip-runner/runner/crates/runner-core/src/codex_provider.rs')" = '2581574f3871c3e68a1db4541c0e5d02f435bbdf'
+          test "$(git -C "$pc" rev-parse ':packages/paperclip-runner/src/live/devstack-installed-native-runner.test.ts')" = '33571ec47b7d298090bbbdbc43d2cce9654d2acd'
           tree=$(git -C "$pc" write-tree)
           printf '%s\n' "$tree" > "$PC01_EVIDENCE_DIR/paperclip-tree.txt"
           printf 'DEVSTACK_VERIFIED_PAPERCLIP_TREE=%s\n' "$tree" >> "$GITHUB_ENV"
