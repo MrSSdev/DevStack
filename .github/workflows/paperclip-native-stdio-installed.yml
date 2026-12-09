@@ -52,7 +52,7 @@ jobs:
         run: |
           pc="$RUNNER_TEMP/paperclip-native-stdio"
           patch=tests/native-runner-installed/paperclip-runner-stdio.patch
-          printf '%s  %s\n' 0ccfe26361b322e7edc76309509675f17e4d0a5eca2dd352866a1f1bc17e1341 "$patch" | sha256sum --check
+          printf '%s  %s\n' a1fb95e13fc2a3dd6f171d55a8d37190d358cf3bb2dbd89e9108a38a92fad988 "$patch" | sha256sum --check
           git clone --quiet --depth 1 --branch v2026.1207.0 https://github.com/paperclipai/paperclip.git "$pc"
           test "$(git -C "$pc" rev-parse HEAD)" = '89c6e38ad182962d6deb99f58580b822131316f2'
           git -C "$pc" apply --index "$PWD/$patch"

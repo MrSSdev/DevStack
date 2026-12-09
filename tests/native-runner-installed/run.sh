@@ -7,12 +7,12 @@ source_root=$(git rev-parse --show-toplevel)
 paperclip=$(realpath "$1")
 root=/run/devstack-native-runner-ci
 account=devstack-native-runner-ci
-slug=executor-accept-native-runner-stdio
+slug=executor-accept-paperclip-a
 testfile=src/live/devstack-installed-native-runner.test.ts
 revision=$(git rev-parse HEAD)
 
 paperclip_base=89c6e38ad182962d6deb99f58580b822131316f2
-paperclip_tree=8143b93fa782fe75d717aa5253d83af456f95a24
+paperclip_tree=fb63ecedd5cf198e37f1c03c162079a59a2e33eb
 [[ $(git -C "$paperclip" rev-parse HEAD) == "$paperclip_base" ]]
 [[ $(git -C "$paperclip" rev-parse v2026.1207.0) == "$paperclip_base" ]]
 [[ $(git -C "$paperclip" write-tree) == "$paperclip_tree" ]]

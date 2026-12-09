@@ -1,6 +1,6 @@
 diff --git a/packages/paperclip-runner/src/live/devstack-installed-native-runner.test.ts b/packages/paperclip-runner/src/live/devstack-installed-native-runner.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..a8a19175685223181009cb9c3a5bdc4b8c57b62a
+index 0000000000000000000000000000000000000000..22b4e6c197b4c0007166014fb40c2ce98c438c35
 --- /dev/null
 +++ b/packages/paperclip-runner/src/live/devstack-installed-native-runner.test.ts
 @@ -0,0 +1,153 @@
@@ -146,8 +146,8 @@ index 0000000000000000000000000000000000000000..a8a19175685223181009cb9c3a5bdc4b
 +      owner?.stdin?.end("stop\n");
 +      expect((await ownerDone)?.code).toBe(0);
 +      expect(settled).toBe(true);
-+      expect(readFileSync(join(process.env.HOME!, "projects/executor-accept-native-runner-stdio/native-stdio.txt"), "utf8")).toBe("after\n");
-+      expect(statSync(join(process.env.HOME!, "projects/executor-accept-native-runner-stdio/native-stdio.txt")).uid).toBe(process.getuid!());
++      expect(readFileSync(join(process.env.HOME!, "projects/executor-accept-paperclip-a/native-stdio.txt"), "utf8")).toBe("after\n");
++      expect(statSync(join(process.env.HOME!, "projects/executor-accept-paperclip-a/native-stdio.txt")).uid).toBe(process.getuid!());
 +    } finally {
 +      owner?.stdin?.end();
 +      model.closeAllConnections();

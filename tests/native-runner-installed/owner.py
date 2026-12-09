@@ -10,7 +10,7 @@ from uuid import uuid4
 
 ROOT = Path('/run/devstack-native-runner-ci')
 INSTALLED = Path('/opt/devstack')
-SLUG = 'executor-accept-native-runner-stdio'
+SLUG = 'executor-accept-paperclip-a'
 CODEX_HOME = ROOT / 'private' / 'codex'
 PRODUCTION_POLICY = Path('/etc/devstack/paperclip-pc01.json')
 
