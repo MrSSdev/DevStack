@@ -514,6 +514,7 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
     if profile not in DIRECT_PROFILES:
         raise ValueError('Unsupported checkout profile')
     from paperclip_pc01 import BROWSER_MODE, CODEX_MODES, CODEX_SUBSCRIPTION, MAIL_MODE, SERVICE_WORKLOADS
+    from paperclip_native_exec import MODE as NATIVE_EXEC, prepare_checkout
 
     mode = paperclip['mode'] if paperclip is not None else None
     readonly = mode in SERVICE_WORKLOADS or profile in (CHECKOUT_RO, 'read-only')
@@ -561,6 +562,9 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
         elif mode == MAIL_MODE:
             from paperclip_pc01 import mail_argv
             args = mail_argv(pinned, binding, paperclip)
+        elif mode == NATIVE_EXEC:
+            if resources is None or binding.get('services', [] if readonly else None) != []:
+                raise ValueError('Native Exec Server requires the bound service-free grant')
         elif mode in CODEX_MODES:
             expected = 'read-only' if mode == CODEX_SUBSCRIPTION else 'developer'
             if resources is None or profile != expected or binding.get('services') or readonly != (expected == 'read-only'):
@@ -581,6 +585,10 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
         if paperclip is not None:
             from paperclip_pc01 import connect_worker_lease, require_worker_window
             require_worker_window(paperclip)
+            if mode == NATIVE_EXEC:
+                # Connect only after main releases the registry lock. The
+                # owner can then verify the exact invocation before handoff.
+                return prepare_checkout(resources, pinned.fds[0], mapping, paperclip, readonly=readonly)
             connect_worker_lease(session.record)
         if mode in CODEX_MODES:
             from paperclip_codex_fixture import prepare

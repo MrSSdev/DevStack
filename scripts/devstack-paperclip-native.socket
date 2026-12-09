@@ -1,0 +1,13 @@
+[Unit]
+Description=DevStack private native Paperclip SDK socket
+BindsTo=devstackd.service
+After=devstackd.service
+
+[Socket]
+ListenStream=/run/devstack-paperclip-native.sock
+SocketUser=root
+SocketGroup=devstack-paperclip
+SocketMode=0660
+Accept=yes
+MaxConnections=1
+RemoveOnStop=yes

@@ -1,0 +1,24 @@
+[Unit]
+Description=DevStack bound native Paperclip SDK owner
+BindsTo=devstackd.service
+After=devstackd.service
+
+[Service]
+Type=exec
+# systemd 259 can drop CAP_SETUID on the explicit User= path with seccomp.
+Group=root
+ExecStart=/usr/bin/python3 -I -S /opt/devstack/daemon/paperclip_native_owner.py
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+UMask=0077
+RuntimeDirectory=devstack-paperclip-native
+RuntimeDirectoryMode=0711
+RuntimeDirectoryPreserve=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+TimeoutStopSec=15s
