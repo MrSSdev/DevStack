@@ -295,7 +295,7 @@ sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$
 core_created=true
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$runner"
 runner_created=true
-sudo install -d -m 0755 "$bundle/dist"
+sudo install -d -m 0755 -o root -g root "$bundle" "$bundle/dist"
 bundle_created=true
 sudo install -m 0755 "$binary" "$bundle/paperclip-runnerd"
 sudo install -m 0644 "$stage/package.json" "$bundle/package.json"
