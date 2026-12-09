@@ -3,6 +3,8 @@ set -Eeuo pipefail
 [[ $# == 1 && ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted && $EUID != 0 ]]
 [[ $(ps -p 1 -o comm=) == systemd && $(. /etc/os-release && printf '%s %s' "$ID" "$VERSION_ID") == 'ubuntu 26.04' ]]
 [[ $(/usr/bin/bwrap --version) == 'bubblewrap 0.13.1' ]]
+profile=${DEVSTACK_INSTALLED_NATIVE_PROFILE:-developer}
+[[ $profile == developer || $profile == read-only ]]
 source_root=$(git rev-parse --show-toplevel)
 paperclip=$(realpath "$1")
 root=/run/devstack-native-runner-ci
@@ -12,15 +14,17 @@ testfile=src/live/devstack-installed-native-runner.test.ts
 revision=$(git rev-parse HEAD)
 
 paperclip_base=89c6e38ad182962d6deb99f58580b822131316f2
-paperclip_tree=a0b3fb16a78af4bd0be92709edcbaa9ddec6b173
+paperclip_tree=${DEVSTACK_VERIFIED_PAPERCLIP_TREE:?verified Paperclip tree is required}
+[[ $paperclip_tree =~ ^[0-9a-f]{40}$ ]]
 [[ $(git -C "$paperclip" rev-parse HEAD) == "$paperclip_base" ]]
 [[ $(git -C "$paperclip" rev-parse v2026.1207.0) == "$paperclip_base" ]]
 [[ $(git -C "$paperclip" write-tree) == "$paperclip_tree" ]]
 git -C "$paperclip" diff --quiet --exit-code
 [[ -z $(git -C "$paperclip" ls-files --others --exclude-standard) ]]
 [[ $(jq -er '.revision' /opt/devstack/core-release.json) == "$revision" ]]
-cmp "$source_root/daemon/project_executor_sessions.py" /opt/devstack/daemon/project_executor_sessions.py
-cmp "$source_root/daemon/paperclip_native_exec.py" /opt/devstack/daemon/paperclip_native_exec.py
+for module in project_executor_sessions paperclip_native_exec paperclip_pc01 project_registered_executor; do
+  cmp "$source_root/daemon/$module.py" "/opt/devstack/daemon/$module.py"
+done
 [[ $(sha256sum /opt/devstack-pc01-codex/codex | cut -d' ' -f1) == 880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971 ]]
 python3 "$source_root/tests/native-runner-installed/no-local-fallback.py" /opt/devstack-pc01-codex/codex
 [[ ! -e $root && ! -e /etc/devstack/paperclip-pc01.json && ! -e $HOME/projects/$slug ]]
@@ -105,10 +109,10 @@ print(project)
 PY
 )
 jq -n --arg revision "$revision" --arg project "$project" --arg digest "$digest" --argjson developer_uid "$UID" \
-  '{revision:$revision,project:$project,digest:$digest,developer_uid:$developer_uid}' \
+  --arg profile "$profile" '{revision:$revision,project:$project,digest:$digest,developer_uid:$developer_uid,profile:$profile}' \
   | sudo install -o root -g root -m 0600 /dev/stdin "$root/installed.json"
 (
   cd "$paperclip/packages/paperclip-runner"
   corepack pnpm --filter @paperclipai/paperclip-eval-kernel build
-  DEVSTACK_INSTALLED_NATIVE_CI=1 corepack pnpm exec vitest run "$testfile"
+  DEVSTACK_INSTALLED_NATIVE_CI=1 DEVSTACK_INSTALLED_NATIVE_PROFILE="$profile" corepack pnpm exec vitest run "$testfile"
 )

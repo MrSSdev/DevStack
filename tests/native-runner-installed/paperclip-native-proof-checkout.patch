@@ -1,0 +1,15 @@
+diff --git a/packages/paperclip-runner/src/live/devstack-installed-native-runner.test.ts b/packages/paperclip-runner/src/live/devstack-installed-native-runner.test.ts
+index 294900c..3e5f699 100644
+--- a/packages/paperclip-runner/src/live/devstack-installed-native-runner.test.ts
++++ b/packages/paperclip-runner/src/live/devstack-installed-native-runner.test.ts
+@@ -157,8 +157,8 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
+       owner?.stdin?.end("stop\n");
+       expect((await ownerDone)?.code).toBe(0);
+       expect(settled).toBe(true);
+-      expect(readFileSync(join(process.env.HOME!, "projects/executor-accept-native-runner-stdio/native-stdio.txt"), "utf8")).toBe(`${expected}\n`);
+-      expect(statSync(join(process.env.HOME!, "projects/executor-accept-native-runner-stdio/native-stdio.txt")).uid).toBe(process.getuid!());
++      expect(readFileSync(join(process.env.HOME!, "projects/executor-accept-paperclip-a/native-stdio.txt"), "utf8")).toBe(`${expected}\n`);
++      expect(statSync(join(process.env.HOME!, "projects/executor-accept-paperclip-a/native-stdio.txt")).uid).toBe(process.getuid!());
+     } finally {
+       owner?.stdin?.end();
+       model.closeAllConnections();

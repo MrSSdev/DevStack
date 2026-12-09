@@ -27,6 +27,7 @@ jobs:
       INSTALL_MODE: fresh
       PC01_WORKLOAD_CODEX: '1'
       PC01_NATIVE_RUNNER_STDIO: '1'
+      DEVSTACK_INSTALLED_NATIVE_PROFILE: read-only
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -51,14 +52,28 @@ jobs:
       - name: Fetch and verify the pinned Runner source
         run: |
           pc="$RUNNER_TEMP/paperclip-native-stdio"
-          patch=tests/native-runner-installed/paperclip-runner-stdio.patch
-          printf '%s  %s\n' 93720949ca037f7cea67ad05b26f4a689732c17033335abcd65a38aa5a9f564e "$patch" | sha256sum --check
           git clone --quiet --depth 1 --branch v2026.1207.0 https://github.com/paperclipai/paperclip.git "$pc"
           test "$(git -C "$pc" rev-parse HEAD)" = '89c6e38ad182962d6deb99f58580b822131316f2'
-          git -C "$pc" apply --index "$PWD/$patch"
-          git -C "$pc" write-tree > "$PC01_EVIDENCE_DIR/paperclip-tree.txt"
+          apply_exact() {
+            local patch="tests/native-runner-installed/$1"
+            printf '%s  %s\n' "$2" "$patch" | sha256sum --check
+            git -C "$pc" apply --index "$PWD/$patch"
+          }
+          apply_exact paperclip-sdk-owner.patch 94b9a120f333a3bef348a3e013f1a29a24117f2b68c7fe7e8a4eb9c3e44e75ac
+          test "$(git -C "$pc" write-tree)" = '2e3829cb1d6f4dc8400d7918282534794bc2fafe'
+          apply_exact paperclip-common-permissions.patch c3b2815da91892bf290f6652d3c2728e497d0a139660f7d503039a12094ff994
+          test "$(git -C "$pc" write-tree)" = '37f581be7401a86980d91b1935511df9b785644a'
+          apply_exact paperclip-native-read-only.patch 235c1b204feef8847508977f3b2f34bf8e8be4620da94df86aaf3e2de6fadb84
+          test "$(git -C "$pc" write-tree)" = '3e3cf00f0a280de728b572fc790d24ca58f6a9ee'
+          apply_exact paperclip-native-read-only-proof.patch a5034cfc8cbbc20ddcae5b93a9f7ee4e11a8c11a3ed31ba99dc0b169163aad7f
+          test "$(git -C "$pc" write-tree)" = '57fb06e22abd710d06371de1cbb2df9b813dd60a'
+          apply_exact paperclip-native-proof-checkout.patch 9c4c3c6d3eca8e3a85ba96b856b598b98507fba442745d28463911d023982b8e
+          test "$(git -C "$pc" rev-parse ':packages/paperclip-runner/src/live/devstack-installed-native-runner.test.ts')" = '3e5f699e6a55dcb5960a908c039834fcb81e616c'
+          tree=$(git -C "$pc" write-tree)
+          printf '%s\n' "$tree" > "$PC01_EVIDENCE_DIR/paperclip-tree.txt"
+          printf 'DEVSTACK_VERIFIED_PAPERCLIP_TREE=%s\n' "$tree" >> "$GITHUB_ENV"
           printf 'PAPERCLIP_NATIVE_CHECKOUT=%s\n' "$pc" >> "$GITHUB_ENV"
-      - name: Verify isolated read, edit, test and Stop without real credentials
+      - name: Verify native read-only access, system write denial and Stop
         run: bash tests/fixtures/paperclip-pc01/installed-ci.sh
       - name: Retain sanitized result
         if: always()

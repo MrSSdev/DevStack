@@ -1,0 +1,147 @@
+diff --git a/packages/plugins/sandbox-providers/devstack-native/src/lifecycle.ts b/packages/plugins/sandbox-providers/devstack-native/src/lifecycle.ts
+index 08b5bbdf25219fb5e07ba337564479692e12fcdb..68a51646982b875523f119c98b5c7cdcac9ac7cd 100644
+--- a/packages/plugins/sandbox-providers/devstack-native/src/lifecycle.ts
++++ b/packages/plugins/sandbox-providers/devstack-native/src/lifecycle.ts
+@@ -34,6 +34,7 @@ interface Preparation {
+   projectId: string;
+   identity: Identity;
+   accountIdentity: string;
++  readOnly: boolean;
+   launch: PluginEnvironmentPreparedLaunch;
+ }
+ 
+@@ -50,7 +51,7 @@ export interface ProtectedRunnerTask {
+   /** Check the same grant again and retain the exact reservation before calling
+    * authorize. Consume the result once at the protected launch gate. */
+   submit(input: { gate: Start; identity: Identity; ticket: string; launch: NonNullable<Submit["launch"]>;
+-    managed: ManagedCodexSelection },
++    managed: ManagedCodexSelection; readOnly: boolean },
+     authorize: (generation: string) => Promise<boolean>): Promise<void>;
+   connection(): Promise<Endpoint>;
+   /** Terminal evidence requires exact DevStack drain, native Runner lineage
+@@ -231,11 +232,11 @@ export function createDevStackNativePlugin(owner?: ProtectedRunnerOwner) {
+             launchPreparationVersion: 1, projectAuthCheckVersion: 1 };
+         case "prepare": {
+           const projectId = projectSelected(params, operation.projectIds);
+-          if (operation.requirements.provider !== "codex" || operation.requirements.readOnly
++          if (operation.requirements.provider !== "codex"
+               || operation.requirements.identity.runId !== task.scope.runId
+               || operation.githubBroker || operation.resumeFrom
+               || operation.recovery || operation.priorIdentity) {
+-            throw new Error("DevStack requires a fresh assigned Developer task for Codex");
++            throw new Error("DevStack requires a fresh assigned task for Codex");
+           }
+           if (!managedIdentity(operation.accountIdentity)) {
+             throw new Error("DevStack requires a selected managed Codex subscription");
+@@ -271,7 +272,8 @@ export function createDevStackNativePlugin(owner?: ProtectedRunnerOwner) {
+           let authorized = false;
+           let active = true;
+           try {
+-            await task.submit({ gate: currentGate, identity, ticket: operation.bootstrapTicket, launch, managed }, async generation => {
++            await task.submit({ gate: currentGate, identity, ticket: operation.bootstrapTicket, launch,
++              managed, readOnly: prepared.readOnly }, async generation => {
+               if (!active || attempted || generation !== currentGate.generation || Date.now() >= currentGate.deadlineAtMs) return false;
+               attempted = true;
+               authorized = await authorize({ generation }) === true && active && Date.now() < currentGate.deadlineAtMs;
+diff --git a/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts b/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts
+index 2565b7bcd8e57efec359baf02dcde9e4519486ae..39de7182417c06936fdb30fd692237fc5e6ae518 100644
+--- a/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts
++++ b/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts
+@@ -117,7 +117,8 @@ class BoundTask implements ProtectedRunnerTask {
+         disableCodexProjectInstructions: requirements.settings.disableCodexProjectInstructions },
+       runtimeContext: requirements.runtimeContext ? parseNativeRuntimeContext(requirements.runtimeContext) : null,
+     };
+-    const paths = await this.#call<PreparedPaths>("prepare", { projectId, identity: requirements.identity, accountIdentity });
++    const paths = await this.#call<PreparedPaths>("prepare", { projectId, identity: requirements.identity,
++      accountIdentity, readOnly: requirements.readOnly });
+     const launch = { configurationId: paths.configurationId, requirementsDigest: runnerLaunchRequirementsDigest(nativeRequirements),
+       provider: createRunnerProviderLaunch(nativeRequirements, {
+         options: { homeMode: "preconfigured", externallySandboxed: true, runnerFilesystemRoot: paths.home,
+@@ -126,7 +127,7 @@ class BoundTask implements ProtectedRunnerTask {
+         root: paths.home, cwd: paths.cwd, codexHome: paths.codexHome, codexCommand: paths.command,
+         providerNodeCommand: "", opencodeProxyPath: "", acpxSidecarPath: "",
+       }) };
+-    this.prepared = { projectId, identity: requirements.identity, accountIdentity, launch };
++    this.prepared = { projectId, identity: requirements.identity, accountIdentity, readOnly: requirements.readOnly, launch };
+     return launch;
+   }
+ 
+diff --git a/packages/plugins/sandbox-providers/devstack-native/test/lifecycle.test.mjs b/packages/plugins/sandbox-providers/devstack-native/test/lifecycle.test.mjs
+index a7774dd4ad05e197000197a529dd8d3b84977400..a5297c845f434f92534e4abdd11be3f17a6ef4a4 100644
+--- a/packages/plugins/sandbox-providers/devstack-native/test/lifecycle.test.mjs
++++ b/packages/plugins/sandbox-providers/devstack-native/test/lifecycle.test.mjs
+@@ -14,7 +14,7 @@ const managedFile = marker => ({ type: "auth-file", provider: "codex", content:
+   tokens: { id_token: "fixture-id", access_token: marker, refresh_token: "fixture-refresh", account_id: "fixture-seat" },
+ }) });
+ 
+-async function installedFixture(t, { authorize = async () => true } = {}) {
++async function installedFixture(t, { authorize = async () => true, readOnly = false } = {}) {
+   const tmp = await mkdtemp(join(tmpdir(), "devstack-sdk-owner-"));
+   t.after(() => rm(tmp, { recursive: true, force: true }));
+   const module = join(tmp, "worker.mjs");
+@@ -48,11 +48,12 @@ async function installedFixture(t, { authorize = async () => true } = {}) {
+       assert.equal(requirements.model, "synthetic-model");
+       assert.equal(accountIdentity, "fixture-account");
+       const launch = { configurationId, requirementsDigest: `sha256:${"c".repeat(64)}`, provider: {} };
+-      this.prepared = { projectId, identity: requirements.identity, accountIdentity, launch };
++      this.prepared = { projectId, identity: requirements.identity, accountIdentity, readOnly: requirements.readOnly, launch };
+       return launch;
+     },
+     async submit(input, approve) {
+-      const keys = ["gate", "identity", "launch", "managed", "ticket"];
++      const keys = ["gate", "identity", "launch", "managed", "readOnly", "ticket"];
++      assert.equal(input.readOnly, readOnly);
+       assert.deepEqual(Object.keys(input).sort(), keys.sort());
+       assert.deepEqual(input.managed, { credential: managedFile("fixture-original"),
+         accountIdentity: "fixture-account", credentialIdentity: "fixture-revision" });
+@@ -132,7 +133,7 @@ async function installedFixture(t, { authorize = async () => true } = {}) {
+     operation: { kind: "prepare", projectIds: [projectId], accountIdentity: "fixture-account", requirements: {
+       schema: "paperclip.runner.launch-requirements.v1", identity, provider: "codex", model: "synthetic-model",
+       instructions: "Use the disposable project", runtimeContext: null, settings: {}, approvalPolicy: "never",
+-      readOnly: false, preparedConversation: false, includeCollaborationModeInstructions: false,
++      readOnly, preparedConversation: false, includeCollaborationModeInstructions: false,
+     } } }).then(reply => assert.equal(reply.result.projectAuthChecked, true, JSON.stringify(reply.error)));
+   const submit = { kind: "submit", projectIds: [projectId], preparedLaunchId: configurationId, bootstrapTicket: "synthetic-prp-ticket",
+     accountIdentity: "fixture-account", credentialIdentity: "fixture-revision", credential: managedFile("fixture-original"),
+@@ -168,6 +169,14 @@ test("actual SDK worker dispatch binds submit, status, connection, Stop and Comp
+   assert.deepEqual(f.calls, { authorize: 1, launches: 1, stops: 2, completes: 1 });
+ });
+ 
++test("actual SDK owner keeps the prepared read-only mode through submit and Stop", { timeout: 15000 }, async t => {
++  const f = await installedFixture(t, { readOnly: true });
++  assert.deepEqual(await f.result(f.submit), { kind: "accepted", taskId: f.taskId });
++  await f.result({ kind: "stop" });
++  assert.equal((await f.result({ kind: "status" })).executionStopped, true);
++  assert.deepEqual(f.calls, { authorize: 1, launches: 1, stops: 1, completes: 0 });
++});
++
+ test("foreign ownership, project proof and account transfer fail before Core authorization", { timeout: 15000 }, async t => {
+   const f = await installedFixture(t);
+   assert.match((await f.invoke(f.submit, { companyId: randomUUID() })).error.message, /protected allocation/);
+diff --git a/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs b/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs
+index fdb4c20c984c238f2db372db94d466bc875738a7..a9c2ddb9f3f9fb97f8e50089371d021e196f1787 100644
+--- a/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs
++++ b/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs
+@@ -140,7 +140,7 @@ test("installed worker uses only its Core-supplied private socket", { timeout: 1
+     const request = JSON.parse(line);
+     if (request.op === "prepare") {
+       assert.deepEqual(request.params, { taskId: args.creationOperationId, projectId, identity,
+-        accountIdentity: "fixture-selection" });
++        accountIdentity: "fixture-selection", readOnly: true });
+       protectedPeer.write(JSON.stringify({ id: request.id, result: paths }) + "\n");
+       return;
+     }
+@@ -166,10 +166,12 @@ test("installed worker uses only its Core-supplied private socket", { timeout: 1
+     operation: { kind: "prepare", projectIds: [projectId], accountIdentity: "fixture-selection",
+       requirements: { schema: "paperclip.runner.launch-requirements.v1", identity, provider: "codex",
+         model: "fixture", instructions: "", runtimeContext: null, settings: {}, approvalPolicy: "never",
+-        readOnly: false, preparedConversation: false, includeCollaborationModeInstructions: false } } });
++        readOnly: true, preparedConversation: false, includeCollaborationModeInstructions: false } } });
+   assert.equal(prepared.result?.kind, "prepared", prepared.error?.message);
+   const { provider } = prepared.result.launch;
+   assert.equal(provider.externallySandboxed, true);
++  assert.equal(provider.readOnly, true);
++  assert.equal(provider.collaborationMode, "plan");
+   assert.deepEqual(provider.preconfiguredHome, { HOME: home, CODEX_HOME: paths.codexHome });
+   const filesystem = provider.args.filter(arg => arg.startsWith("permissions.") && arg.includes(".filesystem="));
+   assert.equal(filesystem.length, 2);

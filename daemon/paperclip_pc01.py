@@ -335,6 +335,7 @@ class NativeTaskAssignment:
     issue_id: str
     agent_id: str
     project_id: str
+    read_only: bool = False
 
     def __post_init__(self):
         for value in (self.company_id, self.environment_id, self.lease_id, self.run_id,
@@ -342,6 +343,12 @@ class NativeTaskAssignment:
             uuid(value)
         if not isinstance(self.task_id, str) or not self.task_id:
             raise Refused('Missing native Runner task identity')
+        if type(self.read_only) is not bool:
+            raise Refused('Invalid native Runner checkout mode')
+
+    @property
+    def profile(self):
+        return 'read-only' if self.read_only else 'developer'
 
 
 WORKER = r"""

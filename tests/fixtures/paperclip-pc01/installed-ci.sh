@@ -163,7 +163,21 @@ if [[ ${PC01_NATIVE_RUNNER_STDIO:-} == 1 ]]; then
   : "${PAPERCLIP_NATIVE_CHECKOUT:?pinned Paperclip Runner checkout is required}"
   install_codex_fixture
   bash tests/native-runner-installed/run.sh "$PAPERCLIP_NATIVE_CHECKOUT"
-  printf 'isolated_checkout_read_edit_test_and_stop=PASS\n' > "$PC01_EVIDENCE_DIR/native-runner-result.txt"
+  printf 'isolated_checkout_read_only_denied_write_and_stop=PASS\n' > "$PC01_EVIDENCE_DIR/native-runner-result.txt"
+  exit 0
+fi
+
+if [[ ${PC01_NATIVE_SDK_OWNER_CI:-} == 1 ]]; then
+  [[ $INSTALL_MODE == fresh && ${PC01_WORKLOAD_CODEX:-} == 1 ]]
+  : "${PAPERCLIP_NATIVE_CHECKOUT:?pinned Paperclip Runner checkout is required}"
+  : "${SDK_OWNER_RUNNER:?verified harness is required}"
+  : "${SDK_OWNER_SMOKE:?verified synthetic smoke is required}"
+  install_codex_fixture
+  sudo install -m 0644 /var/lib/devstack/ca/rootCA.pem /usr/local/share/ca-certificates/devstack-activation.crt
+  printf '127.0.0.1 devstack.test\n' | sudo tee -a /etc/hosts >/dev/null
+  bash "$SDK_OWNER_RUNNER" --preflight "$PAPERCLIP_NATIVE_CHECKOUT" "$SDK_OWNER_SMOKE"
+  bash "$SDK_OWNER_RUNNER" "$PAPERCLIP_NATIVE_CHECKOUT" "$SDK_OWNER_SMOKE"
+  printf 'sdk_owner_start_stop_credentials_and_release=PASS\n' > "$PC01_EVIDENCE_DIR/native-sdk-owner-result.txt"
   exit 0
 fi
 

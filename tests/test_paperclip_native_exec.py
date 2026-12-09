@@ -112,7 +112,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         with self.assertRaisesRegex(ValueError, 'Unverified native Exec Server peer'):
             native.root_peer(worker)
 
-    def test_stock_exec_argv_uses_only_the_writable_bound_checkout(self):
+    def test_stock_exec_argv_uses_the_required_checkout_mount(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         exe = root / 'codex'
         exe.write_bytes(b'abc')
@@ -120,15 +120,20 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         with (patch.object(native, 'CODEX', exe), patch.object(native, 'CODEX_DIGEST', digest),
               patch('project_isolation_preflight.protected_control'),
               patch('project_isolation_preflight.protected_parents')):
-            command = native.checkout_command(12, 13)
+            command = native.checkout_command(12, 13, readonly=False)
+            readonly = native.checkout_command(12, 13, readonly=True)
             exe.write_bytes(b'changed')
             with self.assertRaisesRegex(ValueError, 'Unverified stock Codex executable'):
-                native.checkout_command(12, 13)
+                native.checkout_command(12, 13, readonly=False)
         self.assertEqual(command[0], '/usr/bin/bwrap')
         for flag in ('--unshare-net', '--unshare-pid', '--disable-userns', '--clearenv'):
             self.assertIn(flag, command)
         bind = command.index('--bind-fd')
         self.assertEqual(command[bind:bind + 3], ['--bind-fd', '12', '/workspace'])
+        self.assertNotIn('--bind-fd', readonly)
+        self.assertEqual(readonly[bind:bind + 3], ['--ro-bind-fd', '12', '/workspace'])
+        self.assertEqual(readonly[:bind], command[:bind])
+        self.assertEqual(readonly[bind + 3:], command[bind + 3:])
         seccomp = command.index('--seccomp')
         self.assertEqual(command[seccomp + 1], '13')
         self.assertEqual(command[-4:], ['/opt/pc01-codex', 'exec-server', '--listen', 'stdio'])

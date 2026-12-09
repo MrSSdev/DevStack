@@ -29,7 +29,7 @@ def main():
     from paperclip_native_exec import RunnerHost, launch_runner
     from paperclip_project_cap import read as read_cap
     from project_executor_sessions import (
-        Journal, PendingNativeStart, SESSION_STATE, identifier, lookup,
+        Journal, PendingNativeStart, SESSION_STATE, SessionError, identifier, lookup,
         paperclip_run, permitted, registry_lock,
     )
 
@@ -37,6 +37,10 @@ def main():
     release = pilot.json_object((INSTALLED / 'core-release.json').read_bytes())
     assert release['revision'] == fixture['revision']
     assert isinstance(fixture['digest'], str) and fixture['digest'].startswith('sha256:')
+    profile = fixture['profile']
+    assert profile in ('developer', 'read-only')
+    read_only = profile == 'read-only'
+    expected_content = 'before\n' if read_only else 'after\n'
     project = identifier(fixture['project'])
     developer = pwd.getpwuid(fixture['developer_uid'])
     checkout = Path(developer.pw_dir) / 'projects' / SLUG
@@ -48,7 +52,7 @@ def main():
     identity = requested['identity']
     task = pilot.NativeTaskAssignment(str(uuid4()), str(uuid4()), identity['environmentLeaseId'],
                                       'installed-native-stdio', identity['runId'], str(uuid4()),
-                                      str(uuid4()), str(uuid4()))
+                                      str(uuid4()), str(uuid4()), read_only=read_only)
     generation = str(uuid4())
     port = requested['originPort']
     assert type(port) is int and 1024 < port < 65536
@@ -82,11 +86,25 @@ def main():
         os.fchmod(file.fileno(), 0o600)
         json.dump(policy, file)
     try:
-        granted = controller('grant', 'developer', project, uuid4().hex, pilot.AGENT, '--services', '')
+        grant_options = () if read_only else ('--services', '')
+        granted = controller('grant', profile, project, uuid4().hex, pilot.AGENT, *grant_options)
         sid = granted['session_id']
         with registry_lock():
             revision = read_cap(project)['revision']
         controller('set-paperclip-project-cap', project, revision, 'developer')
+        if read_only:
+            try:
+                PendingNativeStart(task, generation, deadline=time.monotonic() + 15)
+            except SessionError as exc:
+                assert str(exc) == 'Native Runner project cap does not allow the requested access'
+            else:
+                raise AssertionError('Developer ceiling admitted the read-only pilot')
+            assert not pilot.ledger_path(task.run_id).exists()
+            with registry_lock():
+                revision = read_cap(project)['revision']
+            controller('set-paperclip-project-cap', project, revision, profile)
+            with registry_lock():
+                assert read_cap(project)['profile'] == profile
         reservation = PendingNativeStart(task, generation, deadline=time.monotonic() + 15)
         count = 0
 
@@ -110,7 +128,7 @@ def main():
             # Channel EOF also takes the same exact Stop path.
             command = sys.stdin.buffer.readline(16)
             assert command in (b'stop\n', b'')
-            assert (checkout / 'native-stdio.txt').read_text() == 'after\n'
+            assert (checkout / 'native-stdio.txt').read_text() == expected_content
             assert (cgroup / 'cgroup.events').exists()
             assert 'populated 1' in (cgroup / 'cgroup.events').read_text().splitlines()
             receipt = reservation.stop()
@@ -121,7 +139,7 @@ def main():
                 session = lookup(Journal(), sid)
                 assert session.entry['state'] == 'authorized' and permitted(session) and paperclip_run(session) is None
         assert runner.poll() is not None and count == 1
-        assert (checkout / 'native-stdio.txt').read_text() == 'after\n'
+        assert (checkout / 'native-stdio.txt').read_text() == expected_content
         send('settled')
     finally:
         try:

@@ -1,0 +1,2366 @@
+diff --git a/packages/paperclip-runner/runner/crates/runner-core/src/bin/paperclip-runnerd.rs b/packages/paperclip-runner/runner/crates/runner-core/src/bin/paperclip-runnerd.rs
+index 63fdfc7c0d9a10eaed0440ec2f3de0cb4791cbb2..27c85043a98ca680b5ee8a67b10f54a66bf45149 100644
+--- a/packages/paperclip-runner/runner/crates/runner-core/src/bin/paperclip-runnerd.rs
++++ b/packages/paperclip-runner/runner/crates/runner-core/src/bin/paperclip-runnerd.rs
+@@ -407,9 +407,9 @@ fn durable_connect_url(args: &[String], run_id: &str) -> Result<String, LocalRun
+                 ));
+             }
+             let path = value(args, "--listen-path")?;
+-            if address != "0.0.0.0" {
++            if !matches!(address.as_str(), "0.0.0.0" | "127.0.0.1") {
+                 return Err(LocalRunnerError::invalid(
+-                    "runner listener requires --listen-address 0.0.0.0",
++                    "runner listener requires --listen-address 0.0.0.0 or 127.0.0.1",
+                 ));
+             }
+             if path != format!("/api/runner/v1/connect/{run_id}") {
+@@ -827,6 +827,12 @@ mod tests {
+             assert!(durable_connect_url(&args, "run_1").is_err());
+         }
+         assert!(durable_connect_url(&base, "another_run").is_err());
++        let mut local = base.clone();
++        local[1] = "127.0.0.1".to_owned();
++        assert_eq!(
++            durable_connect_url(&local, "run_1").unwrap(),
++            "listen://127.0.0.1:43127/api/runner/v1/connect/run_1"
++        );
+         let mut mixed = base.clone();
+         mixed.extend([
+             "--connect-url".to_owned(),
+diff --git a/packages/paperclip-runner/runner/crates/runner-core/src/durable/transport.rs b/packages/paperclip-runner/runner/crates/runner-core/src/durable/transport.rs
+index ff94d7c22d6fb5adaf0ea0b399b16478c5d88f88..8212740ddb6c8b3bc0dd30d12c0c149275a7bca8 100644
+--- a/packages/paperclip-runner/runner/crates/runner-core/src/durable/transport.rs
++++ b/packages/paperclip-runner/runner/crates/runner-core/src/durable/transport.rs
+@@ -403,12 +403,13 @@ fn configure_prp_tcp_stream(stream: &TcpStream) -> io::Result<()> {
+ fn validate_listener_authority(authority: &str) -> Result<SocketAddr, DurableRunnerError> {
+     let address: SocketAddr = authority.parse().map_err(|_| {
+         DurableRunnerError::invalid(
+-            "runner listener address must be 0.0.0.0 with a port in 1..=65535",
++            "runner listener address must be 0.0.0.0 or 127.0.0.1 with a port in 1..=65535",
+         )
+     })?;
+-    if !address.is_ipv4() || !address.ip().is_unspecified() || address.port() == 0 {
++    if !matches!(address.ip(), std::net::IpAddr::V4(ip) if ip.is_unspecified() || ip == std::net::Ipv4Addr::LOCALHOST)
++        || address.port() == 0 {
+         return Err(DurableRunnerError::invalid(
+-            "runner listener address must be 0.0.0.0 with a port in 1..=65535",
++            "runner listener address must be 0.0.0.0 or 127.0.0.1 with a port in 1..=65535",
+         ));
+     }
+     Ok(address)
+@@ -2221,7 +2222,7 @@ mod tests {
+         for authority in [
+             "0.0.0.0:0",
+             "0.0.0.0:65536",
+-            "127.0.0.1:43000",
++            "127.0.0.2:43000",
+             "[::]:43000",
+             "example.test:43000",
+         ] {
+@@ -2232,6 +2233,20 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn local_plugin_listener_opens_only_on_loopback() {
++        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
++        let endpoint = RunnerTransportEndpoint::new(
++            &format!("listen://127.0.0.1:{port}/api/runner/v1/connect/run_1"),
++            "run_1",
++        ).unwrap();
++        let RunnerTransportEndpoint::Listen { listener, path } = endpoint else {
++            panic!("expected local listener");
++        };
++        assert_eq!(listener.local_addr().unwrap().ip(), std::net::Ipv4Addr::LOCALHOST);
++        assert_eq!(path, "/api/runner/v1/connect/run_1");
++    }
++
+     #[test]
+     fn listener_checks_its_backlog_sooner_than_a_dial_reconnects() {
+         let configured = Duration::from_millis(250);
+diff --git a/packages/paperclip-runner/src/live/devstack-installed-native-runner.test.ts b/packages/paperclip-runner/src/live/devstack-installed-native-runner.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a8a19175685223181009cb9c3a5bdc4b8c57b62a
+--- /dev/null
++++ b/packages/paperclip-runner/src/live/devstack-installed-native-runner.test.ts
+@@ -0,0 +1,153 @@
++import { spawn, type ChildProcessByStdio } from "node:child_process";
++import type { Readable, Writable } from "node:stream";
++import { createHash, randomUUID } from "node:crypto";
++import { readFileSync, statSync } from "node:fs";
++import { createServer } from "node:http";
++import { createInterface } from "node:readline";
++import { once } from "node:events";
++import { mkdtemp, rm } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { expect, it } from "vitest";
++import { createCapabilityRunnerdCodexTransport } from "./runnerd-codex-transport.js";
++
++const root = "/run/devstack-native-runner-ci";
++const executable = join(root, "paperclip-runnerd");
++const home = join(root, "private");
++const steps = [
++  { command: "cat native-stdio.txt", evidence: "before" },
++  { command: "printf 'after\\n' > native-stdio.txt", evidence: "" },
++  { command: "test \"$(cat native-stdio.txt)\" = after && printf 'test passed\\n'", evidence: "test passed" },
++];
++
++it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
++  "runs an edit and test through native PRP and drains the exact installed worker on Stop", async () => {
++    const workspace = await mkdtemp(join(tmpdir(), "native-runner-controller-"));
++    const identity = {
++      runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(), runId: randomUUID(),
++      normalizedSessionId: randomUUID(), turnId: randomUUID(), itemId: randomUUID(),
++    };
++    let step = 0;
++    let finished!: () => void;
++    let fail!: (error: unknown) => void;
++    const toolsExecuted = new Promise<void>((resolve, reject) => { finished = resolve; fail = reject; });
++    void toolsExecuted.catch(() => undefined);
++    const model = createServer(async (req, res) => {
++      try {
++        if (req.method === "GET" && req.url === "/v1/models") {
++          res.setHeader("Content-Type", "application/json");
++          res.end('{"models":[]}');
++          return;
++        }
++        expect(req.method).toBe("POST");
++        expect(req.url?.split("?")[0]).toBe("/v1/responses");
++        expect(req.headers.authorization).toBeUndefined();
++        let body = "";
++        for await (const chunk of req) {
++          body += chunk;
++          if (body.length > 256_000) throw new Error("Unexpected local model request size");
++        }
++        const message = JSON.parse(body);
++        if (step > 0) {
++          const previous = message.input.find((item: Record<string, unknown>) =>
++            item.type === "function_call_output" && item.call_id === `installed-native-${step - 1}`);
++          expect(previous?.output).toContain("Process exited with code 0");
++          if (steps[step - 1]!.evidence) expect(previous.output).toContain(steps[step - 1]!.evidence);
++        }
++        if (step === steps.length) {
++          // Keep the real turn active until its exact reservation is stopped.
++          finished();
++          return;
++        }
++        const command = steps[step]!.command;
++        const response = { id: `installed-native-response-${step}` };
++        const item = {
++          type: "function_call", name: "exec_command", call_id: `installed-native-${step}`,
++          arguments: JSON.stringify({ cmd: command, workdir: "/workspace", login: false }),
++        };
++        step += 1;
++        const events = [
++          { type: "response.created", response },
++          { type: "response.output_item.done", item },
++          { type: "response.completed", response: { ...response, usage: {
++            input_tokens: 0, input_tokens_details: null, output_tokens: 0,
++            output_tokens_details: null, total_tokens: 0,
++          } } },
++        ];
++        res.setHeader("Content-Type", "text/event-stream");
++        res.end(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""));
++      } catch (error) {
++        fail(error);
++        res.destroy();
++      }
++    });
++    model.listen(0, "127.0.0.1");
++    await once(model, "listening");
++    const origin = model.address();
++    if (!origin || typeof origin === "string") throw new Error("No local model socket");
++
++    let owner: ChildProcessByStdio<Writable, Readable, null> | undefined;
++    let ownerDone: Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }> | undefined;
++    let settled = false;
++    const bundle = createCapabilityRunnerdCodexTransport({
++      provider: "codex",
++      runnerBinary: executable,
++      runnerArtifact: { version: "0.0.0-devstack-ci", digest: `sha256:${createHash("sha256").update(readFileSync(executable)).digest("hex")}` },
++      prpIdentity: identity,
++      codexCommand: "/opt/devstack-pc01-codex/codex",
++      stateDirectory: workspace,
++      runnerFilesystemRoot: home,
++      runnerStateDirectory: join(home, "runner"),
++      lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null },
++      homeMode: "preconfigured",
++      environment: { HOME: home, CODEX_HOME: join(home, "codex"), PATH: "/usr/bin:/bin" },
++      externallySandboxed: true,
++      runnerProcessLauncher: spec => {
++        if (owner || spec.command !== executable || spec.nativeRunner?.connection?.mode !== "connect") {
++          throw new Error("Expected a single local native Runner launch");
++        }
++        const child = spawn("sudo", ["-n", "/usr/bin/python3", "-I", "-S", join(root, "owner.py")],
++          { stdio: ["pipe", "pipe", "inherit"] });
++        owner = child;
++        const receipt = createInterface({ input: child.stdout });
++        receipt.on("line", line => {
++          const event = JSON.parse(line);
++          if (event.kind === "settled") settled = true;
++        });
++        ownerDone = new Promise((resolve, reject) => {
++          child.once("error", reject);
++          child.once("close", (code, signal) => {
++            resolve({ code, signal, stdout: "", stderr: "" });
++            if (code !== 0) fail(new Error("Installed Runner owner failed"));
++          });
++        });
++        child.stdin.write(JSON.stringify({
++          identity: spec.nativeRunner.identity, ticket: spec.nativeRunner.ticket,
++          connectUrl: spec.nativeRunner.connection.connectUrl, runnerVersion: spec.nativeRunner.runnerVersion,
++          originPort: origin.port,
++        }) + "\n");
++        return { child, completion: ownerDone, restart: null };
++      },
++    });
++
++    try {
++      await bundle.transport.request("thread/start", { cwd: "/workspace", dynamicTools: [], model: "gpt-5.4" });
++      const turn = bundle.transport.request("turn/start", {
++        input: [{ type: "text", text: "Read native-stdio.txt, replace its content with after, and verify the new content." }],
++      });
++      await Promise.race([toolsExecuted, turn.then(() => toolsExecuted)]);
++      expect(step).toBe(3);
++      owner?.stdin?.end("stop\n");
++      expect((await ownerDone)?.code).toBe(0);
++      expect(settled).toBe(true);
++      expect(readFileSync(join(process.env.HOME!, "projects/executor-accept-native-runner-stdio/native-stdio.txt"), "utf8")).toBe("after\n");
++      expect(statSync(join(process.env.HOME!, "projects/executor-accept-native-runner-stdio/native-stdio.txt")).uid).toBe(process.getuid!());
++    } finally {
++      owner?.stdin?.end();
++      model.closeAllConnections();
++      model.close();
++      await ownerDone?.catch(() => undefined);
++      await bundle.transport.close().catch(() => undefined);
++      await rm(workspace, { recursive: true, force: true });
++    }
++  }, 55_000);
+diff --git a/packages/plugins/sandbox-providers/devstack-native/README.md b/packages/plugins/sandbox-providers/devstack-native/README.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..a8d37ea2ddfd28aa79255cfff2f30f76ad2d3474
+--- /dev/null
++++ b/packages/plugins/sandbox-providers/devstack-native/README.md
+@@ -0,0 +1,75 @@
++# DevStack Native local driver
++
++This disposable installed candidate targets Paperclip `v2026.1207.0` and the
++reviewed task-start SDK overlays. It supports a fresh, assigned stock Codex
++Runner task in one registered Developer project with a current grant. Account
++login, warm/reuse, source recovery, the GitHub credential broker and configured
++environment injection remain unavailable for this driver.
++
++The official SDK worker handles acquire, describe, prepare, submit, connection,
++status, read_state, stop, credentials, complete and lease retirement. The
++trusted Core process connects the protected DevStack Unix socket and passes its
++connected endpoint to the deployed worker over normal Node IPC. Without that
++attachment, the driver refuses validation and acquisition. The protected owner
++checks the project grant and binds the lease, issue, run and generation.
++Submit obtains Core authorization in its active SDK invocation without the
++DevStack registry lock. The existing local reservation consumes that decision
++under the short lock, and the dedicated stdio relay supplies the Exec Server
++stream. The owner confirms Stop only after exact DevStack and Runner cleanup.
++
++## Disposable installation prerequisites
++
++1. Build the plugin with the linked pinned SDK and Runner packages and esbuild.
++   Run `npm run build && npm test` in this directory. Register the manifest and
++   install the plugin package at `/opt/devstack/paperclip-native` with the
++   manifest's root-owned `dist/worker.js` and protected parent directories.
++   Build the pinned `paperclip-runnerd` with the loopback listener change and
++   install it in the same directory.
++2. Install the DevStack candidate payload and the native socket. Install the
++   payload file `devstack-paperclip-native-instance.service` under the systemd
++   name `devstack-paperclip-native@.service`. The socket stays disabled by
++   default. Enroll the dedicated non-root Core account in the socket group and
++   set up a separate non-root Runner/App Server account outside the project
++   identities. The Core service's MainPID must be the actual Node server.
++   Create root-private `/etc/devstack/paperclip-native.json` with `core_user`,
++   `core_unit`, `runner_user`, `version`, `runner` and `digest`. The digest is
++   the installed binary SHA-256 with a `sha256:` prefix. Leave the host
++   `/workspace` empty and root-owned. The disposable checkout is mounted by the
++   existing controller inside the executor only.
++3. Resolve `devstack.test` exclusively to `127.0.0.1` in the Core and owner
++   context. Include the shipped PRP location only in the existing loopback
++   DevStack TLS vhost and verify its Nginx configuration. Keep the stock TLS
++   verification active in Core with a readable, root-owned copy of the public
++   DevStack CA certificate. Port 43127 must be free on loopback. Runner's native
++   PRP bootstrap authenticates the connection on the exact run path. Keep the
++   disposable environment offline. The trusted Runner and its App Server share
++   their host network context, so the unit does not impose a loopback-only
++   egress filter that also blocks native renewal. The separate checkout
++   executor keeps its existing isolated network.
++4. Enable the private socket and set `PAPERCLIP_DEVSTACK_NATIVE_OWNER=1` for that
++   Core service in the disposable installation. Reuse the existing enrollment,
++   protected project cap and current Developer grant. Verify a regular read,
++   edit and test, exact Stop and revoke, and no execution after an expired
++   decision or lost protected transport.
++
++## Managed Codex subscription
++
++The SDK requires a selected Paperclip Managed AI Connection and the stock
++Codex `auth-file` payload. This driver accepts only the ChatGPT
++subscription shape. It rejects API keys and mixed credentials before
++authorization. The owner stages the file in the trusted App Server's private
++`CODEX_HOME`. The executor only gets the raw stock Exec Server protocol.
++Core's existing `credentials` hook receives the same account's updated file
++after confirmed drain. Core owns writeback and freshness checks, then invokes
++`complete`. Stop can confirm process termination while writeback is pending.
++Release and destroy wait for completion. If the channel is lost, a leftover
++private runtime directory closes acquisition until the original allocation is
++reconciled. A new owner cannot use that directory to read a credential or
++resume a task.
++
++Local tests use synthetic accounts and exercise the bundled SDK worker over
++the private Unix channel. They do not exercise real subscription renewal,
++installed Nginx/systemd or the WSL App Server egress policy. Use a credential-free
++disposable project for installed acceptance. Any later owner's official sign-in
++uses Paperclip's Managed AI Connection when needed, after the installed gates
++and host egress boundary have been verified.
+diff --git a/packages/plugins/sandbox-providers/devstack-native/build.mjs b/packages/plugins/sandbox-providers/devstack-native/build.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4e681889f2e4babf770a01fada727c2befe75fbf
+--- /dev/null
++++ b/packages/plugins/sandbox-providers/devstack-native/build.mjs
+@@ -0,0 +1,5 @@
++import { build } from "esbuild";
++import { createPluginBundlerPresets } from "@paperclipai/plugin-sdk/bundlers";
++
++const { esbuild } = createPluginBundlerPresets({ sourcemap: false });
++await Promise.all([build(esbuild.manifest), build(esbuild.worker)]);
+diff --git a/packages/plugins/sandbox-providers/devstack-native/package.json b/packages/plugins/sandbox-providers/devstack-native/package.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..cdd725e8b0d618d74018b4f9a67893d20451430f
+--- /dev/null
++++ b/packages/plugins/sandbox-providers/devstack-native/package.json
+@@ -0,0 +1,19 @@
++{
++  "name": "@paperclipai/plugin-devstack-native",
++  "version": "0.1.0-alpha.1",
++  "type": "module",
++  "private": true,
++  "description": "Local DevStack environment driver for Paperclip Runner",
++  "files": ["dist", "README.md"],
++  "paperclipPlugin": {
++    "manifest": "./dist/manifest.js",
++    "worker": "./dist/worker.js"
++  },
++  "scripts": {
++    "build": "node build.mjs",
++    "test": "node --test"
++  },
++  "devDependencies": {
++    "esbuild": "0.28.2"
++  }
++}
+diff --git a/packages/plugins/sandbox-providers/devstack-native/src/lifecycle.ts b/packages/plugins/sandbox-providers/devstack-native/src/lifecycle.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..08b5bbdf25219fb5e07ba337564479692e12fcdb
+--- /dev/null
++++ b/packages/plugins/sandbox-providers/devstack-native/src/lifecycle.ts
+@@ -0,0 +1,323 @@
++import { createHash } from "node:crypto";
++import { definePlugin } from "@paperclipai/plugin-sdk";
++import type {
++  PluginEnvironmentDestroyLeaseParams,
++  PluginEnvironmentPreparedLaunch,
++  PluginEnvironmentReleaseLeaseParams,
++  PluginEnvironmentRunnerLaunchRequirements,
++  PluginEnvironmentTaskOperation,
++  PluginEnvironmentTaskParams,
++  PluginEnvironmentTaskResult,
++} from "@paperclipai/plugin-sdk";
++import { DRIVER_KEY } from "./manifest.js";
++
++const UNAVAILABLE = "DevStack protected Runner handoff is unavailable";
++const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
++type Identity = PluginEnvironmentRunnerLaunchRequirements["identity"];
++type Start = NonNullable<PluginEnvironmentTaskParams["startAuthorization"]>;
++type Submit = Extract<PluginEnvironmentTaskOperation, { kind: "submit" }>;
++type CodexCredential = {type: "auth-file"; provider: "codex"; content: string};
++export type ManagedCodexSelection = {
++  accountIdentity: string;
++  credentialIdentity: string;
++  credential: CodexCredential;
++};
++type Endpoint = Extract<PluginEnvironmentTaskResult, { kind: "connection" }>["endpoint"];
++type Scope = { companyId: string; environmentId: string; issueId: string; agentId: string; runId: string };
++type TerminalPhase = "completed" | "failed" | "cancelled" | "interrupted";
++type Observation =
++  | { phase: "preparing" | "running" }
++  | { phase: TerminalPhase; taskId: string; runId: string; executionStopped: true;
++      preparationStopped: true; exitCode?: number };
++
++interface Preparation {
++  projectId: string;
++  identity: Identity;
++  accountIdentity: string;
++  launch: PluginEnvironmentPreparedLaunch;
++}
++
++/** In-process contract for an explicitly installed binding to the protected
++ * DevStack owner. It has no SDK, network, environment variable or RPC entry. */
++export interface ProtectedRunnerTask {
++  readonly id: string;
++  readonly scope: Readonly<Scope>;
++  readonly expiresAt: number;
++  readonly prepared: Readonly<Preparation> | null;
++  /** Attest the registered project's current grant before returning. */
++  prepare(projectId: string, requirements: PluginEnvironmentRunnerLaunchRequirements,
++    accountIdentity: string): Promise<PluginEnvironmentPreparedLaunch>;
++  /** Check the same grant again and retain the exact reservation before calling
++   * authorize. Consume the result once at the protected launch gate. */
++  submit(input: { gate: Start; identity: Identity; ticket: string; launch: NonNullable<Submit["launch"]>;
++    managed: ManagedCodexSelection },
++    authorize: (generation: string) => Promise<boolean>): Promise<void>;
++  connection(): Promise<Endpoint>;
++  /** Terminal evidence requires exact DevStack drain, native Runner lineage
++   * cleanup and a closed preparation gate. Never infer it from an exit phase. */
++  observe(): Promise<Observation>;
++  stop(): Promise<void>;
++  retire(): Promise<void>;
++  complete(): Promise<void>;
++  /** Read an observed stock Runner checkpoint, including its exact identity. */
++  readState(): Promise<Identity & { schema: "paperclip.runner.durable.state.v1"; lifecycle: string }>;
++  credentialSnapshot(accountIdentity: string): Promise<CodexCredential | null>;
++}
++
++export interface ProtectedRunnerOwner {
++  readonly runner: Readonly<{ version: string; digest: string }>;
++  ready?(): boolean;
++  /** Creates a stopped, fresh allocation. The same creation ID must resolve to
++   * the same task or fail closed; no grant or process is started here. */
++  acquire(scope: Readonly<Scope>, creationId: string, expiresAt: number | null): Promise<ProtectedRunnerTask>;
++  find(taskId: string): ProtectedRunnerTask | undefined;
++}
++
++function unavailable(): never {
++  throw new Error(UNAVAILABLE);
++}
++
++function matches(task: ProtectedRunnerTask, observed: Partial<Record<keyof Scope, string | null | undefined>>) {
++  return Object.entries(observed).every(([name, value]) => task.scope[name as keyof Scope] === value);
++}
++
++function sameIdentity(a: Identity, b: Identity) {
++  return a.runnerInstanceId === b.runnerInstanceId && a.environmentLeaseId === b.environmentLeaseId
++    && a.runId === b.runId && a.normalizedSessionId === b.normalizedSessionId
++    && a.turnId === b.turnId && a.itemId === b.itemId;
++}
++
++function checkFreshSubmit(params: PluginEnvironmentTaskParams, operation: Submit): Start {
++  const gate = params.startAuthorization;
++  if (params.driverKey !== DRIVER_KEY || !gate || !UUID.test(gate.generation)
++      || !/^[a-f0-9]{64}$/.test(gate.projectAuthDigest) || operation.runner.harness !== "codex"
++      || operation.runner.runId !== params.runId || operation.runner.leaseId !== gate.leaseId
++      || operation.projectIds.length !== 1 || operation.projectIds[0] !== gate.projectId
++      || !Number.isSafeInteger(gate.deadlineAtMs) || Date.now() >= gate.deadlineAtMs
++      || operation.resumeFrom || operation.launch?.lifecyclePolicy.mode !== "per_turn") {
++    throw new Error("DevStack start authorization does not match the current Runner task");
++  }
++  return gate;
++}
++
++function projectSelected(params: PluginEnvironmentTaskParams, projectIds: string[]) {
++  const projectId = projectIds[0];
++  if (projectIds.length !== 1 || !projectId || !UUID.test(projectId)
++      || params.projectIds.length !== 1 || params.projectIds[0] !== projectId || params.fresh) {
++    throw new Error("DevStack requires one registered project");
++  }
++  return projectId;
++}
++
++function stopped(task: ProtectedRunnerTask, state: Observation): state is Extract<Observation, { phase: TerminalPhase }> {
++  return "executionStopped" in state && state.executionStopped === true
++    && state.preparationStopped === true
++    && state.taskId === task.id && state.runId === task.scope.runId;
++}
++
++function confirmedStatus(task: ProtectedRunnerTask, state: Observation): PluginEnvironmentTaskResult {
++  if ("executionStopped" in state && !stopped(task, state)) {
++    throw new Error("DevStack termination is unconfirmed");
++  }
++  return { kind: "status", taskId: task.id, phase: state.phase,
++    ...(stopped(task, state) ? {
++      executionStopped: true, preparationStopped: true, sessionStateAvailable: false,
++      ...(state.exitCode !== undefined ? { exitCode: state.exitCode } : {}),
++    } : {}) };
++}
++
++function matchProof(projectId: string, configurationId: string, digest: string) {
++  // Canonical key order of Core's nativeSha256(project-auth proof).
++  return createHash("sha256").update(JSON.stringify({
++    configurationId, projectIds: [projectId], provider: "openai",
++  })).digest("hex") === digest;
++}
++
++function subscriptionFile(credential: unknown): credential is CodexCredential {
++  if (credential === null || typeof credential !== "object" || !("type" in credential) || credential.type !== "auth-file"
++      || !("provider" in credential) || credential.provider !== "codex"
++      || !("content" in credential) || typeof credential.content !== "string"
++      || Buffer.byteLength(credential.content) > 65_536) return false;
++  try {
++    const file = JSON.parse(credential.content);
++    const tokens = file.tokens;
++    return file.OPENAI_API_KEY == null && (file.auth_mode === undefined || file.auth_mode === "chatgpt")
++      && tokens !== null && typeof tokens === "object" && !Array.isArray(tokens)
++      && ["id_token", "access_token", "refresh_token", "account_id"].every(key =>
++        typeof tokens[key] === "string" && tokens[key].trim().length > 0 && !tokens[key].includes("\0"));
++  } catch {
++    return false;
++  }
++}
++
++function managedIdentity(value: unknown): value is string {
++  return typeof value === "string" && value.trim().length > 0 && value.length <= 1024 && !value.includes("\0");
++}
++
++export function createDevStackNativePlugin(owner?: ProtectedRunnerOwner) {
++  let authorizeCore: ((input: { generation: string }) => Promise<boolean>) | undefined;
++  const getOwner = () => owner && owner.ready?.() !== false ? owner : unavailable();
++  function taskFor(params: PluginEnvironmentTaskParams) {
++    const task = getOwner().find(params.taskId);
++    if (!task || params.driverKey !== DRIVER_KEY || params.lease.providerLeaseId !== task.id
++        || params.taskId !== task.id || !matches(task, { companyId: params.companyId, environmentId: params.environmentId,
++          issueId: params.issueId, agentId: params.agentId, runId: params.runId })) {
++      throw new Error("DevStack task does not match the protected allocation");
++    }
++    return task;
++  }
++  async function retire(params: PluginEnvironmentReleaseLeaseParams | PluginEnvironmentDestroyLeaseParams,
++    release: boolean) {
++    const owner = getOwner();
++    const task = params.providerLeaseId && owner.find(params.providerLeaseId);
++    if (!task || task.id !== params.providerLeaseId || params.driverKey !== DRIVER_KEY
++        || !matches(task, { companyId: params.companyId, environmentId: params.environmentId, issueId: params.issueId })) {
++      throw new Error("DevStack teardown does not match the protected allocation");
++    }
++    if (release) await task.retire();
++    else await task.stop();
++    if (!stopped(task, await task.observe())) throw new Error("DevStack termination is unconfirmed");
++    // This allocation uses a reusable project grant. No grant deletion follows
++    // lease destruction; the receipt attests the stopped exact task only.
++    return { providerLeaseId: task.id, state: "stopped" as const };
++  }
++
++  return definePlugin({
++    async setup(ctx) {
++      if (typeof ctx.environmentTasks.authorizeStart !== "function") {
++        throw new Error("DevStack Native requires the task-start authorization SDK");
++      }
++      authorizeCore = input => ctx.environmentTasks.authorizeStart(input);
++    },
++    async onEnvironmentValidateConfig({ driverKey, config }) {
++      if (driverKey !== DRIVER_KEY || Object.keys(config).length !== 0) {
++        return { ok: false, errors: ["Unsupported DevStack driver configuration"] };
++      }
++      return owner && owner.ready?.() !== false ? { ok: true } : { ok: false, errors: [UNAVAILABLE] };
++    },
++    async onEnvironmentProbe() {
++      return owner && owner.ready?.() !== false ? { ok: true } : { ok: false, summary: UNAVAILABLE };
++    },
++    async onEnvironmentAcquireLease(params) {
++      const { companyId, environmentId, issueId, agentId, runId, creationOperationId } = params;
++      if (params.driverKey !== DRIVER_KEY || params.purpose === "login" || Object.keys(params.config).length !== 0
++          || params.adapterType !== "paperclip_runner" || params.runnerLifecyclePolicy || params.resolveSnapshotIdentity
++          || !issueId || !agentId || ![companyId, environmentId, issueId, agentId, runId].every(id => UUID.test(id))) {
++        throw new Error("DevStack requires a fresh assigned Runner task");
++      }
++      const installed = getOwner();
++      if (!creationOperationId || !UUID.test(creationOperationId)) throw new Error("DevStack task creation identity is unavailable");
++      const expiresAt = params.requestedExpiresAt == null ? null : Date.parse(params.requestedExpiresAt);
++      if (expiresAt !== null && (!Number.isFinite(expiresAt) || Date.now() >= expiresAt)) {
++        throw new Error("DevStack task acquisition has expired");
++      }
++      const scope = { companyId, environmentId, issueId, agentId, runId };
++      const task = await installed.acquire(scope, creationOperationId, expiresAt);
++      if (!task.id || !matches(task, scope) || !Number.isSafeInteger(task.expiresAt)
++          || task.expiresAt <= Date.now() || expiresAt !== null && task.expiresAt > expiresAt) {
++        throw new Error("DevStack acquisition is unconfirmed");
++      }
++      return { providerLeaseId: task.id, expiresAt: new Date(task.expiresAt).toISOString(),
++        metadata: { creationOperationId } };
++    },
++    async onEnvironmentTask(params) {
++      const { operation } = params;
++      const gate = operation.kind === "submit" ? checkFreshSubmit(params, operation) : undefined;
++      const task = taskFor(params);
++      const taskId = task.id;
++      switch (operation.kind) {
++        case "describe":
++          return { kind: "description", taskId, runner: getOwner().runner,
++            launchPreparationVersion: 1, projectAuthCheckVersion: 1 };
++        case "prepare": {
++          const projectId = projectSelected(params, operation.projectIds);
++          if (operation.requirements.provider !== "codex" || operation.requirements.readOnly
++              || operation.requirements.identity.runId !== task.scope.runId
++              || operation.githubBroker || operation.resumeFrom
++              || operation.recovery || operation.priorIdentity) {
++            throw new Error("DevStack requires a fresh assigned Developer task for Codex");
++          }
++          if (!managedIdentity(operation.accountIdentity)) {
++            throw new Error("DevStack requires a selected managed Codex subscription");
++          }
++          const launch = await task.prepare(projectId, operation.requirements, operation.accountIdentity);
++          return { kind: "prepared", taskId, launch, projectAuthChecked: true };
++        }
++        case "submit": {
++          const prepared = task.prepared;
++          if (!managedIdentity(operation.accountIdentity) || !managedIdentity(operation.credentialIdentity)
++              || !subscriptionFile(operation.credential) || prepared?.accountIdentity !== operation.accountIdentity) {
++            return { kind: "admission_rejected", taskId, reason: "account_binding_mismatch" };
++          }
++          const managed = { accountIdentity: operation.accountIdentity, credentialIdentity: operation.credentialIdentity,
++            credential: operation.credential };
++          const { runner } = operation;
++          const launch = operation.launch!;
++          const currentGate = gate!;
++          const projectId = projectSelected(params, operation.projectIds);
++          const identity = { runnerInstanceId: runner.runnerId, environmentLeaseId: runner.leaseId, runId: runner.runId,
++            normalizedSessionId: runner.sessionId, turnId: runner.turnId, itemId: runner.itemId };
++          if (!prepared || prepared.projectId !== projectId || !sameIdentity(prepared.identity, identity)
++              || prepared.launch.configurationId !== operation.preparedLaunchId
++              || operation.configuredEnvironment !== undefined
++              || launch.runnerDigest !== getOwner().runner.digest || launch.runnerVersion !== getOwner().runner.version
++              || currentGate.deadlineAtMs > task.expiresAt
++              || !matchProof(projectId, prepared.launch.configurationId, currentGate.projectAuthDigest)
++              || !authorizeCore) {
++            throw new Error("DevStack start authorization does not match the prepared task");
++          }
++          const authorize = authorizeCore;
++          let attempted = false;
++          let authorized = false;
++          let active = true;
++          try {
++            await task.submit({ gate: currentGate, identity, ticket: operation.bootstrapTicket, launch, managed }, async generation => {
++              if (!active || attempted || generation !== currentGate.generation || Date.now() >= currentGate.deadlineAtMs) return false;
++              attempted = true;
++              authorized = await authorize({ generation }) === true && active && Date.now() < currentGate.deadlineAtMs;
++              return authorized;
++            });
++          } finally {
++            active = false;
++          }
++          if (!authorized) throw new Error("DevStack Core start authorization was not consumed");
++          return { kind: "accepted", taskId };
++        }
++        case "connection": {
++          if ((await task.observe()).phase !== "running") throw new Error("DevStack Runner connection is unavailable");
++          return { kind: "connection", taskId, endpoint: await task.connection() };
++        }
++        case "status":
++          return confirmedStatus(task, await task.observe());
++        case "credentials": {
++          if (!stopped(task, await task.observe())) throw new Error("DevStack credential snapshot requires a confirmed drain");
++          const credential = await task.credentialSnapshot(operation.accountIdentity);
++          if (credential !== null && !subscriptionFile(credential)) throw new Error("DevStack subscription snapshot is unconfirmed");
++          return { kind: "credentials", taskId, credential };
++        }
++        case "read_state": {
++          if (operation.resumeFrom || !task.prepared || !sameIdentity(task.prepared.identity, operation.identity)) {
++            throw new Error("DevStack Runner checkpoint does not match the selected task");
++          }
++          const state = await task.readState();
++          if (!sameIdentity(state, operation.identity) || state.schema !== "paperclip.runner.durable.state.v1") {
++            throw new Error("DevStack Runner checkpoint is unconfirmed");
++          }
++          return { kind: "state", taskId, state: {
++            schema: state.schema, lifecycle: state.lifecycle, ...operation.identity,
++          } };
++        }
++        case "stop":
++        case "complete":
++          await task[operation.kind]();
++          if (!stopped(task, await task.observe())) throw new Error("DevStack termination is unconfirmed");
++          return { kind: "accepted", taskId };
++        default:
++          throw new Error("Unsupported DevStack native task operation");
++      }
++    },
++    onEnvironmentStopLease: params => retire(params, false),
++    onEnvironmentReleaseLease: params => retire(params, true),
++    onEnvironmentDestroyLease: params => retire(params, true),
++  });
++}
+diff --git a/packages/plugins/sandbox-providers/devstack-native/src/manifest.ts b/packages/plugins/sandbox-providers/devstack-native/src/manifest.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b53fe095921932ff8ae8b05afbc96931590f3357
+--- /dev/null
++++ b/packages/plugins/sandbox-providers/devstack-native/src/manifest.ts
+@@ -0,0 +1,26 @@
++import type { PaperclipPluginManifestV1 } from "@paperclipai/plugin-sdk";
++
++export const DRIVER_KEY = "devstack-native";
++
++const manifest: PaperclipPluginManifestV1 = {
++  id: "devstack.native-environment",
++  apiVersion: 1,
++  version: "0.1.0-alpha.1",
++  displayName: "DevStack Native (local preview)",
++  description: "Native Codex Runner tasks in an enrolled DevStack project.",
++  author: "DevStack",
++  categories: ["automation"],
++  capabilities: ["environment.drivers.register"],
++  entrypoints: { worker: "./dist/worker.js" },
++  environmentDrivers: [{
++    driverKey: DRIVER_KEY,
++    kind: "environment_driver",
++    displayName: "DevStack Native",
++    requiresAgent: true,
++    supportsTasks: true,
++    taskStartAuthorizationVersion: 1,
++    configSchema: { type: "object", properties: {}, additionalProperties: false },
++  }],
++};
++
++export default manifest;
+diff --git a/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts b/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..24f20050ce47ede044c4885d03e635f940c01058
+--- /dev/null
++++ b/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts
+@@ -0,0 +1,155 @@
++import { Socket } from "node:net";
++import type { PluginEnvironmentPreparedLaunch, PluginEnvironmentRunnerLaunchRequirements } from "@paperclipai/plugin-sdk";
++import { createRunnerProviderLaunch, parseNativeRuntimeContext, runnerLaunchRequirementsDigest,
++  type RunnerProviderLaunchRequirements } from "@paperclipai/paperclip-runner";
++import type { ProtectedRunnerOwner, ProtectedRunnerTask } from "./lifecycle.js";
++
++const FRAME_BYTES = 256 * 1024;
++const TIMEOUT_MS = 13_000;
++type Handler = { finish(value: unknown, error?: Error): void };
++type Scope = ProtectedRunnerTask["scope"];
++type Artifact = ProtectedRunnerOwner["runner"];
++type PreparedPaths = { configurationId: string; home: string; codexHome: string; state: string; cwd: string; command: string };
++
++function unavailable() {
++  return new Error("DevStack protected Runner handoff is unavailable");
++}
++
++/** Private channel inherited through trusted Core's Node worker IPC. */
++export class OwnerChannel implements ProtectedRunnerOwner {
++  #socket: Socket | undefined;
++  #installed = false;
++  #pending = new Map<number, Handler>();
++  #buffer = Buffer.alloc(0);
++  #sequence = 0;
++  #artifact = { version: "", digest: "" };
++  #current?: BoundTask;
++  #previous?: BoundTask;
++
++  get runner() { return this.#artifact; }
++  ready() { return this.#socket !== undefined && !this.#socket.destroyed; }
++
++  close() { this.#socket?.destroy(); }
++
++  attach(socket: Socket) {
++    if (this.#installed) return socket.destroy();
++    this.#installed = true;
++    this.#socket = socket;
++    const lost = () => {
++      this.#socket = undefined;
++      socket.destroy();
++      for (const pending of this.#pending.values()) pending.finish(undefined, unavailable());
++    };
++    socket.on("error", lost);
++    socket.on("end", lost);
++    socket.on("close", lost);
++    socket.on("data", data => {
++      this.#buffer = Buffer.concat([this.#buffer, data]);
++      try {
++        let newline: number;
++        while ((newline = this.#buffer.indexOf(10)) >= 0) {
++          if (newline > FRAME_BYTES) return lost();
++          const frame = JSON.parse(this.#buffer.subarray(0, newline).toString("utf8"));
++          this.#buffer = this.#buffer.subarray(newline + 1);
++          const pending = this.#pending.get(frame.id);
++          if (!pending) return lost();
++          pending.finish(frame.result, Object.hasOwn(frame, "error") ? unavailable() : undefined);
++        }
++        if (this.#buffer.length > FRAME_BYTES) lost();
++      } catch {
++        lost();
++      }
++    });
++    socket.resume();
++  }
++
++  request<Result>(op: string, params: object = {}): Promise<Result> {
++    const socket = this.#socket;
++    if (!socket || socket.destroyed) return Promise.reject(unavailable());
++    const id = ++this.#sequence;
++    const encoded = JSON.stringify({ id, op, params }) + "\n";
++    if (Buffer.byteLength(encoded) > FRAME_BYTES) return Promise.reject(unavailable());
++    return new Promise((resolve, reject) => {
++      const deadline = setTimeout(() => {
++        socket.destroy();
++        this.#pending.get(id)?.finish(undefined, unavailable());
++      }, TIMEOUT_MS);
++      this.#pending.set(id, { finish: (result, error) => {
++        this.#pending.delete(id);
++        clearTimeout(deadline);
++        if (error) reject(error);
++        else resolve(result as Result);
++      } });
++      socket.write(encoded, error => { if (error) socket.destroy(); });
++    });
++  }
++
++  async acquire(scope: Scope, creationId: string, expiresAt: number | null) {
++    const accepted = await this.request<{ taskId: string; expiresAt: number; runner: Artifact }>(
++      "acquire", { scope, creationId, expiresAt });
++    if (accepted.taskId !== creationId || !/^sha256:[0-9a-f]{64}$/.test(accepted.runner.digest)
++        || !accepted.runner.version || !Number.isSafeInteger(accepted.expiresAt)) throw unavailable();
++    if (this.#current?.id === creationId) return this.#current;
++    this.#artifact = accepted.runner;
++    this.#previous = this.#current;
++    return this.#current = new BoundTask(this, accepted.taskId, Object.freeze({ ...scope }), accepted.expiresAt);
++  }
++
++  find(taskId: string) {
++    return [this.#current, this.#previous].find(task => task?.id === taskId);
++  }
++}
++
++class BoundTask implements ProtectedRunnerTask {
++  prepared: ProtectedRunnerTask["prepared"] = null;
++
++  constructor(readonly owner: OwnerChannel, readonly id: string, readonly scope: Scope, readonly expiresAt: number) {}
++
++  #call<Result>(op: string, params: object = {}) {
++    return this.owner.request<Result>(op, { ...params, taskId: this.id });
++  }
++
++  async prepare(projectId: string, requirements: PluginEnvironmentRunnerLaunchRequirements, accountIdentity: string): Promise<PluginEnvironmentPreparedLaunch> {
++    if (requirements.provider !== "codex" || Object.keys(requirements.settings).some(key =>
++      key !== "disableCodexWebSearch" && key !== "disableCodexProjectInstructions")) throw unavailable();
++    const nativeRequirements: RunnerProviderLaunchRequirements = { ...requirements, provider: "codex",
++      settings: { disableCodexWebSearch: requirements.settings.disableCodexWebSearch,
++        disableCodexProjectInstructions: requirements.settings.disableCodexProjectInstructions },
++      runtimeContext: requirements.runtimeContext ? parseNativeRuntimeContext(requirements.runtimeContext) : null,
++    };
++    const paths = await this.#call<PreparedPaths>("prepare", { projectId, identity: requirements.identity, accountIdentity });
++    const launch = { configurationId: paths.configurationId, requirementsDigest: runnerLaunchRequirementsDigest(nativeRequirements),
++      provider: createRunnerProviderLaunch(nativeRequirements, {
++        options: { homeMode: "preconfigured", externallySandboxed: true, runnerFilesystemRoot: paths.home,
++          environment: { HOME: paths.home, CODEX_HOME: paths.codexHome },
++          disableCodexProjectInstructions: true },
++        root: paths.home, cwd: paths.cwd, codexHome: paths.codexHome, codexCommand: paths.command,
++        providerNodeCommand: "", opencodeProxyPath: "", acpxSidecarPath: "",
++      }) };
++    this.prepared = { projectId, identity: requirements.identity, accountIdentity, launch };
++    return launch;
++  }
++
++  async submit(input: Parameters<ProtectedRunnerTask["submit"]>[0], authorize: Parameters<ProtectedRunnerTask["submit"]>[1]) {
++    const { generation } = await this.#call<{ generation: string }>("request_start", input);
++    if (generation !== input.gate.generation) throw unavailable();
++    let allowed = false;
++    try {
++      // This continuation is still inside the SDK submit invocation. A
++      // handler on the socket itself would not have its Core authority.
++      allowed = await authorize(generation);
++    } finally {
++      await this.#call("decide_start", { generation, allowed });
++    }
++  }
++
++  async connection(): ReturnType<ProtectedRunnerTask["connection"]> { return this.#call("connection"); }
++  async observe(): ReturnType<ProtectedRunnerTask["observe"]> { return this.#call("status"); }
++  async stop() { await this.#call("stop"); }
++  async retire() { await this.#call("retire"); }
++  async complete() { await this.#call("complete"); }
++  async readState(): ReturnType<ProtectedRunnerTask["readState"]> { return this.#call("state"); }
++  async credentialSnapshot(accountIdentity: string): ReturnType<ProtectedRunnerTask["credentialSnapshot"]> {
++    return this.#call("credentials", { accountIdentity });
++  }
++}
+diff --git a/packages/plugins/sandbox-providers/devstack-native/src/worker.ts b/packages/plugins/sandbox-providers/devstack-native/src/worker.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..2e2bf0a2a4e3177b4e3fb909326a4b891d041e01
+--- /dev/null
++++ b/packages/plugins/sandbox-providers/devstack-native/src/worker.ts
+@@ -0,0 +1,12 @@
++import { Socket } from "node:net";
++import { runWorker } from "@paperclipai/plugin-sdk";
++import { createDevStackNativePlugin } from "./lifecycle.js";
++import { OwnerChannel } from "./owner-channel.js";
++
++const owner = new OwnerChannel();
++process.once("disconnect", () => owner.close());
++process.on("message", (message, handle) => {
++  if (message && typeof message === "object" && "type" in message
++      && message.type === "devstack-native-owner-v1" && handle instanceof Socket) owner.attach(handle);
++});
++runWorker(createDevStackNativePlugin(owner), import.meta.url);
+diff --git a/packages/plugins/sandbox-providers/devstack-native/test/lifecycle.test.mjs b/packages/plugins/sandbox-providers/devstack-native/test/lifecycle.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7774dd4ad05e197000197a529dd8d3b84977400
+--- /dev/null
++++ b/packages/plugins/sandbox-providers/devstack-native/test/lifecycle.test.mjs
+@@ -0,0 +1,228 @@
++import assert from "node:assert/strict";
++import { createHash, randomUUID } from "node:crypto";
++import { mkdtemp, rm } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { createInterface } from "node:readline";
++import { PassThrough } from "node:stream";
++import { test } from "node:test";
++import { fileURLToPath, pathToFileURL } from "node:url";
++import { build } from "esbuild";
++
++const managedFile = marker => ({ type: "auth-file", provider: "codex", content: JSON.stringify({
++  auth_mode: "chatgpt", OPENAI_API_KEY: null,
++  tokens: { id_token: "fixture-id", access_token: marker, refresh_token: "fixture-refresh", account_id: "fixture-seat" },
++}) });
++
++async function installedFixture(t, { authorize = async () => true } = {}) {
++  const tmp = await mkdtemp(join(tmpdir(), "devstack-sdk-owner-"));
++  t.after(() => rm(tmp, { recursive: true, force: true }));
++  const module = join(tmp, "worker.mjs");
++  await build({ stdin: { contents: `
++    export { createDevStackNativePlugin } from "../src/lifecycle.ts";
++    export { default as manifest } from "../src/manifest.ts";
++    export { startWorkerRpcHost, parseEnvironmentTaskResult } from "@paperclipai/plugin-sdk";`,
++    resolveDir: fileURLToPath(new URL(".", import.meta.url)) },
++    outfile: module, bundle: true, format: "esm", platform: "node", external: ["react", "react-dom"] });
++  const { createDevStackNativePlugin, manifest, startWorkerRpcHost, parseEnvironmentTaskResult } = await import(pathToFileURL(module));
++  const scope = { companyId: randomUUID(), environmentId: randomUUID(), issueId: randomUUID(),
++    agentId: randomUUID(), runId: randomUUID() };
++  const taskId = randomUUID(), projectId = randomUUID(), leaseId = randomUUID(), generation = randomUUID();
++  const artifact = { version: "0.0.0-synthetic", digest: `sha256:${"b".repeat(64)}` };
++  const configurationId = "protected-fixture-configuration";
++  const identity = { runnerInstanceId: randomUUID(), environmentLeaseId: leaseId, runId: scope.runId,
++    normalizedSessionId: randomUUID(), turnId: randomUUID(), itemId: randomUUID() };
++  const gate = { generation, leaseId, projectId, deadlineAtMs: Date.now() + 5000,
++    projectAuthDigest: createHash("sha256").update(JSON.stringify({
++      configurationId, projectIds: [projectId], provider: "openai",
++    })).digest("hex") };
++  const calls = { authorize: 0, launches: 0, stops: 0, completes: 0 };
++  let phase = "preparing";
++  let confirmed = true;
++  let receiptId = taskId;
++  let checkpoint = "ready";
++  const task = {
++    id: taskId, scope, expiresAt: Date.now() + 15_000, prepared: null,
++    async prepare(project, requirements, accountIdentity) {
++      assert.equal(project, projectId);
++      assert.equal(requirements.model, "synthetic-model");
++      assert.equal(accountIdentity, "fixture-account");
++      const launch = { configurationId, requirementsDigest: `sha256:${"c".repeat(64)}`, provider: {} };
++      this.prepared = { projectId, identity: requirements.identity, accountIdentity, launch };
++      return launch;
++    },
++    async submit(input, approve) {
++      const keys = ["gate", "identity", "launch", "managed", "ticket"];
++      assert.deepEqual(Object.keys(input).sort(), keys.sort());
++      assert.deepEqual(input.managed, { credential: managedFile("fixture-original"),
++        accountIdentity: "fixture-account", credentialIdentity: "fixture-revision" });
++      if (phase !== "preparing") throw new Error("Exact synthetic allocation unavailable");
++      const result = await approve(input.gate.generation);
++      assert.equal(await approve(input.gate.generation), false, "Core decision requested twice");
++      if (phase !== "preparing" || !result) throw new Error("Exact synthetic reservation fenced");
++      calls.launches++;
++      phase = "running";
++    },
++    async connection() {
++      // This is SDK result-shape coverage. No network listener is created.
++      return { kind: "authenticated_websocket", websocketUrl: "wss://runner.invalid/fixture",
++        generation, secretHeaders: [] };
++    },
++    async observe() {
++      if (phase === "cancelled" && confirmed) {
++        return { phase, taskId: receiptId, runId: scope.runId, executionStopped: true, preparationStopped: true };
++      }
++      return { phase: phase === "cancelled" ? "preparing" : phase };
++    },
++    async stop() { phase = "cancelled"; calls.stops++; },
++    async complete() { phase = "cancelled"; calls.completes++; },
++    async retire() { await this.stop(); if (confirmed && !calls.completes) throw new Error("Fixture writeback is pending"); },
++    async readState() { return { schema: "paperclip.runner.durable.state.v1", lifecycle: checkpoint, ...identity }; },
++    async credentialSnapshot(accountIdentity) {
++      if (accountIdentity !== "fixture-account") throw new Error("Wrong fixture account");
++      if (phase === "preparing") throw new Error("Fixture App Server has not started");
++      return managedFile("fixture-rotated");
++    },
++  };
++  const owner = {
++    runner: artifact,
++    async acquire(request, creationId, cap) {
++      assert.deepEqual(request, scope);
++      assert.ok(creationId);
++      if (cap !== null) task.expiresAt = cap;
++      return task;
++    },
++    find(id) { return task.id === id ? task : undefined; },
++  };
++  const stdin = new PassThrough(), stdout = new PassThrough();
++  const host = startWorkerRpcHost({ plugin: createDevStackNativePlugin(owner), stdin, stdout });
++  const lines = createInterface({ input: stdout });
++  t.after(() => { lines.close(); host.stop(); stdin.destroy(); stdout.destroy(); });
++  const pending = new Map();
++  const send = message => stdin.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n");
++  lines.on("line", async line => {
++    const received = JSON.parse(line);
++    if (received.method === "environmentTasks.authorizeStart") {
++      calls.authorize++;
++      assert.deepEqual(received.params, { generation });
++      send({ id: received.id, result: await authorize() });
++      return;
++    }
++    const resolve = pending.get(received.id);
++    if (resolve) {
++      pending.delete(received.id);
++      resolve(received);
++    }
++  });
++  let id = 0;
++  function call(method, params) {
++    return new Promise(resolve => {
++      const requestId = ++id;
++      pending.set(requestId, resolve);
++      send({ id: requestId, method, params });
++    });
++  }
++  const ready = await call("initialize", { manifest, config: {}, instanceInfo: { instanceId: "synthetic", hostVersion: "1.0.0" }, apiVersion: 1 });
++  assert.ok(ready.result, JSON.stringify(ready.error));
++  const base = { ...scope, driverKey: "devstack-native", config: {} };
++  const acquire = await call("environmentAcquireLease", { ...base, adapterType: "paperclip_runner",
++    creationOperationId: randomUUID(), requestedExpiresAt: new Date(Date.now() + 9000).toISOString() });
++  assert.equal(acquire.result.providerLeaseId, taskId);
++  await call("environmentTask", { ...base, taskId, projectIds: [projectId], lease: { providerLeaseId: taskId },
++    operation: { kind: "prepare", projectIds: [projectId], accountIdentity: "fixture-account", requirements: {
++      schema: "paperclip.runner.launch-requirements.v1", identity, provider: "codex", model: "synthetic-model",
++      instructions: "Use the disposable project", runtimeContext: null, settings: {}, approvalPolicy: "never",
++      readOnly: false, preparedConversation: false, includeCollaborationModeInstructions: false,
++    } } }).then(reply => assert.equal(reply.result.projectAuthChecked, true, JSON.stringify(reply.error)));
++  const submit = { kind: "submit", projectIds: [projectId], preparedLaunchId: configurationId, bootstrapTicket: "synthetic-prp-ticket",
++    accountIdentity: "fixture-account", credentialIdentity: "fixture-revision", credential: managedFile("fixture-original"),
++    runner: { runnerId: identity.runnerInstanceId, leaseId, runId: identity.runId, harness: "codex", protocolMin: 1,
++      protocolMax: 1, sessionId: identity.normalizedSessionId, turnId: identity.turnId, itemId: identity.itemId },
++    launch: { runnerVersion: artifact.version, runnerDigest: artifact.digest,
++      maxOutboxBytes: 2, p0ReserveBytes: 1, lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } } };
++  const invoke = (operation, patch = {}) => call("environmentTask", { ...base, taskId, projectIds: [projectId],
++    lease: { providerLeaseId: taskId }, operation, ...(operation.kind === "submit" ? { startAuthorization: gate } : {}), ...patch });
++  const result = async (operation, patch) => {
++    const response = await invoke(operation, patch);
++    assert.ok(response.result, JSON.stringify(response.error));
++    return parseEnvironmentTaskResult(operation, taskId, response.result);
++  };
++  const retire = method => call(method, { ...base, providerLeaseId: taskId });
++  return { result, invoke, retire, submit, identity, taskId, gate, calls,
++    setReceipt: (id, ok = true) => { receiptId = id; confirmed = ok; },
++    suspend: () => { checkpoint = "suspended"; } };
++}
++
++test("actual SDK worker dispatch binds submit, status, connection, Stop and Complete to one owner", { timeout: 15000 }, async t => {
++  const f = await installedFixture(t);
++  assert.equal((await f.result({ kind: "describe" })).projectAuthCheckVersion, 1);
++  assert.deepEqual(await f.result(f.submit), { kind: "accepted", taskId: f.taskId });
++  assert.equal((await f.result({ kind: "status" })).phase, "running");
++  assert.equal((await f.result({ kind: "connection" })).endpoint.kind, "authenticated_websocket");
++  f.suspend();
++  assert.equal((await f.result({ kind: "read_state", identity: f.identity })).state.lifecycle, "suspended");
++  await f.result({ kind: "stop" });
++  assert.equal((await f.result({ kind: "status" })).executionStopped, true);
++  await f.result({ kind: "complete" });
++  assert.deepEqual((await f.retire("environmentReleaseLease")).result, { providerLeaseId: f.taskId, state: "stopped" });
++  assert.deepEqual(f.calls, { authorize: 1, launches: 1, stops: 2, completes: 1 });
++});
++
++test("foreign ownership, project proof and account transfer fail before Core authorization", { timeout: 15000 }, async t => {
++  const f = await installedFixture(t);
++  assert.match((await f.invoke(f.submit, { companyId: randomUUID() })).error.message, /protected allocation/);
++  assert.match((await f.invoke(f.submit, { startAuthorization: { ...f.gate, projectAuthDigest: "e".repeat(64) } })).error.message, /prepared task/);
++  assert.equal((await f.result({ ...f.submit, accountIdentity: "synthetic-external",
++    credential: { type: "auth-file", provider: "codex", content: "synthetic-never-forwarded" } })).reason, "account_binding_mismatch");
++  assert.equal(f.calls.authorize, 0);
++  assert.equal(f.calls.launches, 0);
++});
++
++test("Stop fences the owner while the one Core authorization reply is outstanding", { timeout: 15000 }, async t => {
++  let allow, observed;
++  const pending = new Promise(resolve => { allow = resolve; });
++  const inFlight = new Promise(resolve => { observed = resolve; });
++  const f = await installedFixture(t, { authorize: () => { observed(); return pending; } });
++  const submit = f.invoke(f.submit);
++  await inFlight;
++  await f.result({ kind: "stop" });
++  allow(true);
++  assert.match((await submit).error.message, /reservation fenced/);
++  assert.equal(f.calls.authorize, 1);
++  assert.equal(f.calls.launches, 0);
++  assert.equal((await f.result({ kind: "status" })).executionStopped, true);
++});
++
++test("an ambiguous owner or foreign receipt cannot confirm Stop or Complete", { timeout: 15000 }, async t => {
++  const f = await installedFixture(t);
++  f.setReceipt(f.taskId, false);
++  assert.match((await f.invoke({ kind: "stop" })).error.message, /termination is unconfirmed/);
++  assert.equal((await f.result({ kind: "status" })).executionStopped, undefined);
++  f.setReceipt(randomUUID());
++  assert.match((await f.invoke({ kind: "status" })).error.message, /termination is unconfirmed/);
++  assert.match((await f.invoke({ kind: "complete" })).error.message, /termination is unconfirmed/);
++  assert.match((await f.retire("environmentDestroyLease")).error.message, /termination is unconfirmed/);
++});
++
++test("the official auth-file operation accepts only the selected subscription and reads its native snapshot", { timeout: 15000 }, async t => {
++  const f = await installedFixture(t);
++  const accountIdentity = "fixture-account", credentialIdentity = "fixture-revision";
++  const operation = { ...f.submit, accountIdentity, credentialIdentity };
++  const apiKey = { type: "auth-file", provider: "codex", content: '{"OPENAI_API_KEY":"synthetic"}' };
++  for (const patch of [{ accountIdentity: undefined }, { credentialIdentity: " " }, { credential: undefined },
++    { credential: apiKey }, { credential: { ...apiKey, content: '{"auth_mode":"chatgpt","tokens":{"id_token":"fixture"}}' } }]) {
++    assert.equal((await f.result({ ...operation, ...patch })).kind, "admission_rejected");
++  }
++  assert.equal(f.calls.authorize, 0);
++  await f.result({ ...operation, credential: managedFile("fixture-original") });
++  assert.equal(f.calls.authorize, 1);
++  assert.match((await f.invoke({ kind: "credentials", accountIdentity })).error.message, /requires a confirmed drain/);
++  await f.result({ kind: "stop" });
++  for (const method of ["environmentReleaseLease", "environmentDestroyLease"]) {
++    assert.match((await f.retire(method)).error.message, /writeback is pending/);
++  }
++  assert.match((await f.invoke({ kind: "credentials", accountIdentity: "different-account" })).error.message, /Wrong fixture account/);
++  assert.deepEqual((await f.result({ kind: "credentials", accountIdentity })).credential, managedFile("fixture-rotated"));
++  await f.result({ kind: "complete" });
++  assert.equal((await f.retire("environmentReleaseLease")).result.state, "stopped");
++});
+diff --git a/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs b/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e64147ccce09f5777c7bdf1c5e03b95a971e10c6
+--- /dev/null
++++ b/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs
+@@ -0,0 +1,153 @@
++import assert from "node:assert/strict";
++import { spawn } from "node:child_process";
++import { randomUUID } from "node:crypto";
++import { once } from "node:events";
++import { readFile } from "node:fs/promises";
++import { createInterface } from "node:readline";
++import { test } from "node:test";
++import { fileURLToPath } from "node:url";
++
++test("the installable worker exposes native lifecycle but never consumes an unwired approval", { timeout: 10000 }, async t => {
++  const metadata = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8"));
++  const root = new URL("../", import.meta.url);
++  const manifest = (await import(new URL(metadata.paperclipPlugin.manifest, root))).default;
++  const worker = spawn(process.execPath, [fileURLToPath(new URL(metadata.paperclipPlugin.worker, root))],
++    { stdio: ["pipe", "pipe", "inherit"] });
++  t.after(async () => {
++    if (worker.exitCode === null && worker.signalCode === null) {
++      const closed = once(worker, "close");
++      worker.stdin.end();
++      worker.kill();
++      await closed;
++    }
++  });
++  const lines = createInterface({ input: worker.stdout })[Symbol.asyncIterator]();
++  let next = 0;
++  async function call(method, params) {
++    const id = ++next;
++    worker.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
++    for (;;) {
++      const line = await lines.next();
++      assert.equal(line.done, false, "worker closed before responding");
++      const reply = JSON.parse(line.value);
++      assert.notEqual(reply.method, "environmentTasks.authorizeStart");
++      if (reply.id === id) return reply;
++    }
++  }
++
++  const ready = await call("initialize", { manifest, config: {}, databaseNamespace: null,
++    instanceInfo: { instanceId: "fixture", hostVersion: "1.0.0" }, apiVersion: 1 });
++  assert.equal(ready.error, undefined, JSON.stringify(ready.error));
++  for (const method of ["environmentAcquireLease", "environmentTask", "environmentStopLease",
++    "environmentReleaseLease", "environmentDestroyLease"]) {
++    assert.ok(ready.result.supportedMethods.includes(method), method);
++  }
++  const scope = { driverKey: "devstack-native", companyId: randomUUID(), environmentId: randomUUID(),
++    issueId: randomUUID(), runId: randomUUID(), agentId: randomUUID(), config: {} };
++  const unavailable = /protected Runner handoff is unavailable/;
++  assert.equal((await call("environmentValidateConfig", scope)).result.ok, false);
++  assert.equal((await call("environmentProbe", scope)).result.ok, false);
++  assert.match((await call("environmentAcquireLease", { ...scope, adapterType: "paperclip_runner" })).error.message, unavailable);
++  assert.match((await call("environmentAcquireLease", { ...scope, purpose: "login" })).error.message, /fresh assigned/);
++
++  const leaseId = randomUUID(), taskId = "synthetic-task", projectId = randomUUID();
++  const startAuthorization = { leaseId, generation: randomUUID(), deadlineAtMs: Date.now() + 5000,
++    projectId, projectAuthDigest: "a".repeat(64) };
++  const submit = { ...scope, taskId, lease: { providerLeaseId: taskId }, projectIds: [projectId], startAuthorization,
++    operation: { kind: "submit", projectIds: [projectId], bootstrapTicket: "synthetic-ticket",
++      runner: { runnerId: "runner", leaseId, runId: scope.runId, harness: "codex", protocolMin: 1,
++        protocolMax: 1, sessionId: "session", turnId: "turn", itemId: "item" },
++      launch: { runnerVersion: "1", runnerDigest: `sha256:${"b".repeat(64)}`, maxOutboxBytes: 2, p0ReserveBytes: 1,
++        lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } } } };
++  assert.match((await call("environmentTask", submit)).error.message, unavailable);
++  for (const invalid of [
++    { deadlineAtMs: Date.now() - 1 },
++    { projectId: randomUUID() },
++    { leaseId: randomUUID() },
++  ]) {
++    assert.match((await call("environmentTask", { ...submit, startAuthorization: {
++      ...startAuthorization, ...invalid,
++    } })).error.message, /does not match/);
++  }
++  for (const kind of ["stop", "status", "complete"]) {
++    assert.match((await call("environmentTask", { ...submit, operation: { kind } })).error.message, unavailable);
++  }
++  for (const method of ["environmentStopLease", "environmentReleaseLease", "environmentDestroyLease"]) {
++    assert.match((await call(method, { ...scope, providerLeaseId: taskId })).error.message, unavailable);
++  }
++});
++
++test("installed worker uses only its Core-supplied private socket", { timeout: 10_000 }, async t => {
++  const { fork } = await import("node:child_process");
++  const { mkdtemp, rm } = await import("node:fs/promises");
++  const { createConnection, createServer } = await import("node:net");
++  const { tmpdir } = await import("node:os");
++  const { join } = await import("node:path");
++  const home = await mkdtemp(join(tmpdir(), "devstack-owner-ipc-"));
++  t.after(() => rm(home, { recursive: true, force: true }));
++  const socketPath = join(home, "fixture.sock");
++  const server = createServer();
++  server.listen(socketPath);
++  await once(server, "listening");
++  t.after(() => server.close());
++  const ownerConnection = once(server, "connection");
++  const parent = createConnection(socketPath);
++  await once(parent, "connect");
++  const [protectedPeer] = await ownerConnection;
++  t.after(() => { parent.destroy(); protectedPeer.destroy(); });
++
++  const root = new URL("../", import.meta.url);
++  const manifest = (await import(new URL("./dist/manifest.js", root))).default;
++  const worker = fork(fileURLToPath(new URL("./dist/worker.js", root)), [], {
++    stdio: ["pipe", "pipe", "inherit", "ipc"],
++  });
++  t.after(async () => {
++    if (worker.exitCode !== null) return;
++    const closed = once(worker, "exit");
++    worker.stdin.end();
++    worker.kill();
++    await closed;
++  });
++  const lines = createInterface({ input: worker.stdout })[Symbol.asyncIterator]();
++  let next = 0;
++  async function call(method, params) {
++    const id = ++next;
++    worker.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
++    for (;;) {
++      const line = await lines.next();
++      assert.equal(line.done, false);
++      const response = JSON.parse(line.value);
++      if (response.id === id) return response;
++    }
++  }
++
++  assert.ok((await call("initialize", { manifest, config: {},
++    instanceInfo: { instanceId: "fixture", hostVersion: "1.0.0" }, apiVersion: 1 })).result);
++  const scope = { companyId: randomUUID(), environmentId: randomUUID(),
++    issueId: randomUUID(), runId: randomUUID(), agentId: randomUUID() };
++  const args = { ...scope, driverKey: "devstack-native", config: {}, adapterType: "paperclip_runner", creationOperationId: randomUUID() };
++  assert.match((await call("environmentAcquireLease", args)).error.message, /protected Runner handoff is unavailable/);
++
++  const received = createInterface({ input: protectedPeer });
++  t.after(() => received.close());
++  let acquires = 0;
++  received.on("line", line => {
++    const request = JSON.parse(line);
++    assert.equal(request.op, "acquire");
++    assert.deepEqual(request.params.scope, scope);
++    assert.equal(request.params.creationId, args.creationOperationId);
++    acquires++;
++    protectedPeer.write(JSON.stringify({ id: request.id, result: { taskId: args.creationOperationId,
++      expiresAt: Date.now() + 5000, runner: { version: "fixture", digest: `sha256:${"b".repeat(64)}` } } }) + "\n");
++  });
++  await new Promise((resolve, reject) => worker.send({ type: "devstack-native-owner-v1" }, parent, { keepOpen: false },
++    error => { if (error) reject(error); else resolve(); }));
++  let ready = false;
++  for (let retry = 0; !ready && retry < 20; retry++) {
++    ready = (await call("environmentProbe", args)).result.ok;
++    if (!ready) await new Promise(resolve => setTimeout(resolve, 20));
++  }
++  assert.equal(ready, true);
++  assert.equal((await call("environmentAcquireLease", args)).result.providerLeaseId, args.creationOperationId);
++  assert.equal(acquires, 1);
++});
+diff --git a/packages/plugins/sdk/src/environment-tasks.ts b/packages/plugins/sdk/src/environment-tasks.ts
+index 19aab0dfc57564809326459b5a8b74a4f6545e78..1b744935fe9556e0b832400ab749cab06cca9bc7 100644
+--- a/packages/plugins/sdk/src/environment-tasks.ts
++++ b/packages/plugins/sdk/src/environment-tasks.ts
+@@ -294,6 +294,14 @@ export interface PluginEnvironmentTaskParams extends Omit<PluginEnvironmentDrive
+   workspace?: import("@paperclipai/shared").WorkspaceProviderBinding;
+   fresh?: import("./workspace-provider.js").PluginFreshWorkspace;
+   operation: PluginEnvironmentTaskOperation;
++  /** Issued only on a fresh, gated submit. The provider must call authorizeStart before any task execution. */
++  startAuthorization?: {
++    leaseId: string;
++    generation: string;
++    projectId: string;
++    projectAuthDigest: string;
++    deadlineAtMs: number;
++  };
+   executionContextSupported?: 1;
+   executionContext?: PluginEnvironmentTaskExecutionContext;
+ }
+diff --git a/packages/plugins/sdk/src/host-client-factory.ts b/packages/plugins/sdk/src/host-client-factory.ts
+index 8f76d518b4b43a41436b516cb2929165611bd483..d57429aa23debb406cbe3d9fc0ec3b2d78b33581 100644
+--- a/packages/plugins/sdk/src/host-client-factory.ts
++++ b/packages/plugins/sdk/src/host-client-factory.ts
+@@ -162,6 +162,7 @@ export interface HostServices {
+   /** Provides `environmentTasks.reportStartupStage`. */
+   environmentTasks: {
+     reportStartupStage(params: WorkerToHostMethods["environmentTasks.reportStartupStage"][0]): Promise<void>;
++    authorizeStart?(params: WorkerToHostMethods["environmentTasks.authorizeStart"][0], context?: WorkerHostCallContext): Promise<boolean>;
+   };
+ 
+   /** Provides `activity.log`. */
+@@ -431,6 +432,7 @@ const METHOD_CAPABILITY_MAP: Record<WorkerToHostMethodName, PluginCapability | n
+ 
+   // Environment tasks
+   "environmentTasks.reportStartupStage": "environment.drivers.register",
++  "environmentTasks.authorizeStart": "environment.drivers.register",
+ 
+   // Metrics
+   "metrics.write": "metrics.write",
+@@ -811,6 +813,9 @@ export function createHostClientHandlers(
+     }),
+ 
+     // Environment tasks
++    "environmentTasks.authorizeStart": gated("environmentTasks.authorizeStart", async (params, context) => {
++      return await services.environmentTasks.authorizeStart?.(params, context) ?? false;
++    }),
+     "environmentTasks.reportStartupStage": gated("environmentTasks.reportStartupStage", async (params) => {
+       return services.environmentTasks.reportStartupStage(params);
+     }),
+diff --git a/packages/plugins/sdk/src/protocol.ts b/packages/plugins/sdk/src/protocol.ts
+index a61de4d6501dcac9d3ecaae2d2ccabcafc899f09..68fff80b5d28bb6697b79a23a4d9cd819cc322c0 100644
+--- a/packages/plugins/sdk/src/protocol.ts
++++ b/packages/plugins/sdk/src/protocol.ts
+@@ -328,6 +328,16 @@ export function validateProjectSnapshotRequest(projectIds: unknown, entityType:
+ export interface WorkerHostCallContext {
+   /** Host-owned aggregate timing budget; never received from the worker. */
+   providerSpanBudget?: { remaining: number };
++  /** Host-owned scope recovered only from the worker's active submit invocation. */
++  environmentTaskStart?: NonNullable<PluginEnvironmentTaskParams["startAuthorization"]> & {
++    taskId: string;
++    runId: string;
++    agentId: string;
++    issueId: string;
++    environmentId: string;
++    driverKey: string;
++    isCurrent(): boolean;
++  };
+   invocationScope?: PluginInvocationScope | null;
+   invalidInvocationScope?: boolean;
+   /**
+@@ -1819,6 +1829,7 @@ export interface WorkerToHostMethods {
+   ];
+ 
+   // Environment tasks
++  "environmentTasks.authorizeStart": [params: { generation: string }, result: boolean];
+   "environmentTasks.reportStartupStage": [
+     params: { taskId: string; stage: RunStartupStage },
+     result: void,
+diff --git a/packages/plugins/sdk/src/testing.ts b/packages/plugins/sdk/src/testing.ts
+index d40b4c1cada40a3a371085612774b64aa1b984a0..96e90c1a21c0373c9f0cdc6fae04ddfef513b8b9 100644
+--- a/packages/plugins/sdk/src/testing.ts
++++ b/packages/plugins/sdk/src/testing.ts
+@@ -986,6 +986,10 @@ export function createTestHarness(options: TestHarnessOptions): TestHarness {
+       },
+     },
+     environmentTasks: {
++      async authorizeStart() {
++        requireCapability(manifest, capabilitySet, "environment.drivers.register");
++        return false;
++      },
+       async reportStartupStage(input) {
+         requireCapability(manifest, capabilitySet, "environment.drivers.register");
+         startupStageReports.push({ ...input });
+diff --git a/packages/plugins/sdk/src/types.ts b/packages/plugins/sdk/src/types.ts
+index 1391d1599de9da2c0a3e7c9cacaf1448cedf6dac..ac7b45c4dccd603381659042083d7ad6aeb6d46d 100644
+--- a/packages/plugins/sdk/src/types.ts
++++ b/packages/plugins/sdk/src/types.ts
+@@ -808,6 +808,13 @@ export interface PluginEnvironmentTasksClient {
+    * after the run's agent turn has started. It never fails the operation.
+    */
+   reportStartupStage(input: { taskId: string; stage: RunStartupStage }): Promise<void>;
++  /**
++   * Consume the start authorization for this submit invocation at the last
++   * point before starting work. Refusal, timeout, or an uncertain reply must
++   * prevent launch. A positive reply still requires the provider's local
++   * generation fence against Stop.
++   */
++  authorizeStart(input: { generation: string }): Promise<boolean>;
+ }
+ 
+ /**
+diff --git a/packages/plugins/sdk/src/worker-rpc-host.ts b/packages/plugins/sdk/src/worker-rpc-host.ts
+index 1fe5ce2c81362af765db249a4c804dfd04688683..67c9d5b74038021332765cc326de8a2abb1c2dd1 100644
+--- a/packages/plugins/sdk/src/worker-rpc-host.ts
++++ b/packages/plugins/sdk/src/worker-rpc-host.ts
+@@ -362,6 +362,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
+   let configCompanyId: string | null = null;
+   let databaseNamespace: string | null = null;
+   const invocationContextStorage = new AsyncLocalStorage<PluginInvocationContext>();
++  const taskStartStorage = new AsyncLocalStorage<NonNullable<PluginEnvironmentTaskParams["startAuthorization"]>>();
+   const canRecordSpans = () => Boolean(invocationContextStorage.getStore()?.traceparent)
+     && (manifest?.capabilities.includes("environment.drivers.register") === true
+       || manifest?.capabilities.includes("workspaces.manage") === true);
+@@ -683,6 +684,12 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
+       },
+ 
+       environmentTasks: {
++        async authorizeStart(input) {
++          const scope = taskStartStorage.getStore();
++          if (!scope || scope.generation !== input.generation || !(Date.now() < scope.deadlineAtMs)) return false;
++          const authorized = await callHost("environmentTasks.authorizeStart", { generation: input.generation });
++          return authorized === true && Date.now() < scope.deadlineAtMs;
++        },
+         async reportStartupStage(input): Promise<void> {
+           await callHost("environmentTasks.reportStartupStage", { taskId: input.taskId, stage: input.stage });
+         },
+@@ -1787,7 +1794,10 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
+         if (input.workspace !== undefined) workspaceProviderBindingSchema.parse(input.workspace);
+         if (input.fresh !== undefined) freshWorkspaceSchema.parse(input.fresh);
+         const operation = environmentTaskOperationSchema.parse(input.operation);
+-        return parseEnvironmentTaskResult(operation, input.taskId, await plugin.definition.onEnvironmentTask({ ...input, operation }));
++        const invoke = plugin.definition.onEnvironmentTask.bind(plugin.definition, { ...input, operation });
++        const result = operation.kind === "submit" && input.startAuthorization
++          ? await taskStartStorage.run({ ...input.startAuthorization }, invoke) : await invoke();
++        return parseEnvironmentTaskResult(operation, input.taskId, result);
+       }
+ 
+       case "environmentProbe":
+diff --git a/packages/shared/src/types/plugin.ts b/packages/shared/src/types/plugin.ts
+index 8745a3dd3043baa4a132df6dd223da18e68e7797..40969df3ca6f31e4e0bbb9abb2020e9e3218ba8a 100644
+--- a/packages/shared/src/types/plugin.ts
++++ b/packages/shared/src/types/plugin.ts
+@@ -203,6 +203,8 @@ export interface PluginEnvironmentDriverDeclaration {
+   /** Codex task retention and authorized run attachment, version 1. */
+   warmTaskVersion?: 1;
+   sessionHandoffVersion?: 1;
++  /** Requires Core start authorization for fresh assigned-task submit. */
++  taskStartAuthorizationVersion?: 1;
+   protectedEnvironmentKeys?: string[];
+   /** Stable driver key, unique within the plugin. Namespaced by plugin ID at runtime. */
+   driverKey: string;
+diff --git a/packages/shared/src/validators/plugin.ts b/packages/shared/src/validators/plugin.ts
+index 10f4f8ecdee02eeb9f9c11556efeea79cd64bc60..c919a801667338ff29979f392ad2d43a429ec670 100644
+--- a/packages/shared/src/validators/plugin.ts
++++ b/packages/shared/src/validators/plugin.ts
+@@ -174,6 +174,7 @@ export const pluginEnvironmentDriverDeclarationSchema = z.object({
+   creationOperationVersion: z.literal(1).optional(),
+   warmTaskVersion: z.literal(1).optional(),
+   sessionHandoffVersion: z.literal(1).optional(),
++  taskStartAuthorizationVersion: z.literal(1).optional(),
+   protectedEnvironmentKeys: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,127}$/)).max(64).optional(),
+   driverKey: z.string().min(1).regex(
+     /^[a-z0-9][a-z0-9._-]*$/,
+@@ -203,6 +204,10 @@ export const pluginEnvironmentDriverDeclarationSchema = z.object({
+   supportsSetupTokenLogin: z.boolean().optional(),
+   configSchema: jsonSchemaSchema,
+ }).strict().superRefine((driver, ctx) => {
++  if (driver.taskStartAuthorizationVersion && (driver.kind !== "environment_driver" || driver.supportsTasks !== true ||
++      driver.warmTaskVersion || driver.sessionHandoffVersion || driver.supportsReusableLeases)) {
++    ctx.addIssue({ code: z.ZodIssueCode.custom, message: "Start authorization requires a fresh Runner task environment driver", path: ["taskStartAuthorizationVersion"] });
++  }
+   if (driver.supportedAdapters) {
+     const adapters = driver.supportedAdapters;
+     if (new Set(adapters).size !== adapters.length) {
+diff --git a/server/src/__tests__/environment-task-runtime.test.ts b/server/src/__tests__/environment-task-runtime.test.ts
+index c7f6f2be83833d0a2482c383d750a2de53758173..00dd74b6981954f7ecc46a1c4916e2e3020cda4a 100644
+--- a/server/src/__tests__/environment-task-runtime.test.ts
++++ b/server/src/__tests__/environment-task-runtime.test.ts
+@@ -63,6 +63,21 @@ describe("stopped Runner checkpoint settlement", () => {
+ });
+ 
+ describe("plugin-provided Runner execution", () => {
++  it("keeps stock Stop and complete outside the opt-in admission fence", async () => {
++    const workers = worker();
++    for (const kind of ["stop", "complete"] as const) {
++      const fixture = database();
++      await expect(executeEnvironmentTask(fixture.db, workers as never, {
++        companyId: "company", leaseId, operation: { kind },
++      })).resolves.toEqual({ kind: "accepted", taskId: "attempt-1" });
++      expect(fixture.transaction).not.toHaveBeenCalled();
++      for (const change of fixture.sets) {
++        expect(new PgDialect().sqlToQuery(change.metadata as never).sql).not.toMatch(/runnerTaskStartPolicy|runnerTaskRetiring/);
++      }
++    }
++    expect(workers.call).toHaveBeenCalledTimes(2);
++  });
++
+   it("records a confirmed admission refusal so lease cleanup never looks for a Runner", async () => {
+     const value = row();
+     const fixture = database(value);
+diff --git a/server/src/__tests__/fixtures/environment-task-start-worker.mjs b/server/src/__tests__/fixtures/environment-task-start-worker.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f837514506358a9a957da2ec7dc44c8fbc33a34
+--- /dev/null
++++ b/server/src/__tests__/fixtures/environment-task-start-worker.mjs
+@@ -0,0 +1,18 @@
++import { definePlugin, runWorker } from "../../../../packages/plugins/sdk/src/index.ts";
++
++let environmentTasks;
++runWorker(definePlugin({
++  async setup(ctx) { environmentTasks = ctx.environmentTasks; },
++  async onEnvironmentTask({ taskId, operation, startAuthorization }) {
++    if (operation.kind === "status") {
++      return { kind: "status", taskId, phase: "cancelled", executionStopped: true };
++    }
++    if (operation.kind !== "submit") return { kind: "accepted", taskId };
++    if (!startAuthorization) throw new Error("Missing synthetic start authorization");
++    const request = { generation: startAuthorization.generation };
++    const allowed = await environmentTasks.authorizeStart(request);
++    if (await environmentTasks.authorizeStart(request)) throw new Error("Second start was authorized");
++    return allowed ? { kind: "accepted", taskId }
++      : { kind: "admission_rejected", taskId, reason: "session_state_unavailable" };
++  },
++}), import.meta.url);
+diff --git a/server/src/__tests__/plugin-runner-task.integration.test.ts b/server/src/__tests__/plugin-runner-task.integration.test.ts
+index 515af4b21d4cb712a98ea979f4a0894c5fabf5c5..0a82716ea64c015b060d8d2198bc8e33e0d11f10 100644
+--- a/server/src/__tests__/plugin-runner-task.integration.test.ts
++++ b/server/src/__tests__/plugin-runner-task.integration.test.ts
+@@ -1,24 +1,31 @@
+ import * as pluginProbe from "../services/native-runtime/plugin-runner-probe.js";
+ import { randomUUID } from "node:crypto";
++import { createRequire } from "node:module";
+ import { PassThrough } from "node:stream";
++import { fileURLToPath } from "node:url";
+ import { setTimeout as delay } from "node:timers/promises";
+ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+-import { eq } from "drizzle-orm";
+-import { agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, plugins, projects } from "@paperclipai/db";
++import { eq, sql } from "drizzle-orm";
++import { agents, companies, createDb, type Db, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, issues, plugins, projects } from "@paperclipai/db";
+ import { definePlugin } from "../../../packages/plugins/sdk/src/define-plugin.js";
+ import { startWorkerRpcHost } from "../../../packages/plugins/sdk/src/worker-rpc-host.js";
+ import { createRequest, parseMessage, serializeMessage, isJsonRpcResponse, isJsonRpcSuccessResponse, JsonRpcCallError } from "../../../packages/plugins/sdk/src/protocol.js";
+-import { environmentTaskOperationSchema, environmentTaskResultSchema, readEnvironmentTaskErrorDiagnostic, type PluginEnvironmentTaskOperation } from "@paperclipai/plugin-sdk";
++import { createHostClientHandlers, environmentTaskOperationSchema, environmentTaskResultSchema, readEnvironmentTaskErrorDiagnostic, type PluginEnvironmentTaskOperation } from "@paperclipai/plugin-sdk";
+ import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
+ import { agentEnvironmentTestService } from "../services/agent-environment-test.js";
+ import { heartbeatService } from "../services/heartbeat.js";
+ import { remoteExecutionHasStopped, remoteTerminationReceipt } from "../services/remote-execution-termination.js";
+ import { resolvePluginTaskResume } from "../services/environment-task-runtime.js";
++import { environmentService } from "../services/environments.js";
++import { fenceEnvironmentTaskStop } from "../services/environment-task-start.js";
++import { buildHostServices } from "../services/plugin-host-services.js";
++import { createPluginEventBus } from "../services/plugin-event-bus.js";
+ import { environmentRuntimeService } from "../services/environment-runtime.js";
+ import { environmentRunOrchestrator } from "../services/environment-run-orchestrator.js";
+ import { createRunnerProviderLaunch, runnerLaunchRequirementsDigest, type RunnerProviderLaunchRequirements } from "@paperclipai/paperclip-runner";
+ import { createPluginRunnerTaskOwner } from "../services/native-runtime/plugin-runner-task.js";
+-import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
++import { claimCancellationRequest, startupCancellationFence } from "../services/native-runtime/native-cancellation-request.js";
++import { createPluginWorkerManager, type PluginWorkerManager } from "../services/plugin-worker-manager.js";
+ import { recoveryPostgresSupport as support, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
+ 
+ const ingress = vi.hoisted(() => ({ connect: vi.fn() }));
+@@ -63,6 +70,181 @@ databaseSuite("Core plugin Runner task lifecycle", () => {
+   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+   afterAll(async () => { await stopDb?.(); });
+ 
++  it.each(["fresh", "expired", "stopped", "reassigned", "cancelling", "startup-fenced", "retiring",
++    "project-moved", "project-proof-changed", "late-positive"] as const)("authorizes the exact provider submit once (%s)", async mode => {
++    const companyId = randomUUID(), agentId = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID();
++    const runId = randomUUID(), leaseId = randomUUID(), issueId = randomUUID();
++    const projectId = randomUUID(), otherProjectId = randomUUID();
++    let leaseDeadline: number | undefined;
++    const taskId = "synthetic-task";
++    const manifest: PaperclipPluginManifestV1 = { id: pluginId, apiVersion: 1, version: "1.0.0", displayName: "Start fixture",
++      description: "Synthetic task provider", author: "Paperclip", categories: ["automation"],
++      capabilities: ["environment.drivers.register"], entrypoints: { worker: "fixture" },
++      environmentDrivers: [{ kind: "environment_driver", driverKey: "tasks", displayName: "Tasks", supportsTasks: true,
++        taskStartAuthorizationVersion: 1, configSchema: { type: "object" } }] };
++    await db.insert(companies).values({ id: companyId, name: "Start fixture", issuePrefix: `A${companyId.slice(0, 7).toUpperCase()}` });
++    await db.insert(agents).values({ id: agentId, companyId, name: "Fixture", adapterType: "paperclip_runner" });
++    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "manual", status: "running",
++      ...(mode === "cancelling" ? { runtimeMode: "native" as const } : {}) });
++    await db.insert(projects).values([{ id: projectId, companyId, name: "Synthetic project" }, { id: otherProjectId, companyId, name: "Sibling project" }]);
++    await db.insert(issues).values({ id: issueId, companyId, projectId, title: "Synthetic assignment", assigneeAgentId: agentId, executionRunId: runId });
++    await db.insert(environments).values({ id: environmentId, name: `Start ${environmentId}`, driver: "plugin", config: {} });
++    await db.insert(plugins).values({ id: pluginId, pluginKey: pluginId, packageName: "fixture", version: "1.0.0", status: "ready", manifestJson: manifest });
++    const stalePreparationMetadata = { driver: "plugin", pluginId, driverKey: "tasks", runnerTaskLease: true,
++      runnerTaskTeardownScope: { runId, issueId, agentId, taskId, environmentId },
++      runnerTaskProjectAuthValidation: { configurationId: "fixture", provider: "openai", projectIds: [projectId] } };
++    await db.insert(environmentLeases).values({
++      id: leaseId, companyId, environmentId, heartbeatRunId: runId, issueId, provider: `plugin:${pluginId}:tasks`,
++      providerLeaseId: taskId, status: "active", leasePolicy: "ephemeral", metadata: stalePreparationMetadata,
++    });
++    const workers = createPluginWorkerManager();
++    const runtime = environmentRuntimeService(db, { pluginWorkerManager: workers });
++    const services = buildHostServices(db, pluginId, pluginId, createPluginEventBus());
++    const sibling = buildHostServices(db, randomUUID(), "sibling-fixture", createPluginEventBus());
++    const gate = services.environmentTasks.authorizeStart!;
++    let checks = 0;
++    services.environmentTasks.authorizeStart = async (params, context) => {
++      if (++checks === 1) {
++        expect(context?.environmentTaskStart).toMatchObject({ taskId, leaseId, issueId, runId, agentId, projectId });
++        if (leaseDeadline) expect(context?.environmentTaskStart?.deadlineAtMs).toBe(leaseDeadline);
++        await expect(gate(params)).resolves.toBe(false);
++        await expect(gate({ generation: randomUUID() }, context)).resolves.toBe(false);
++        await expect(sibling.environmentTasks.authorizeStart!(params, context)).resolves.toBe(false);
++        if (mode === "expired") await db.update(environmentLeases).set({ expiresAt: new Date(0) }).where(eq(environmentLeases.id, leaseId));
++        if (mode === "stopped") await runtime.task({ companyId, leaseId, operation: { kind: "stop" } });
++        if (mode === "reassigned") await db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, issueId));
++        if (mode === "project-moved") await db.update(issues).set({ projectId: otherProjectId }).where(eq(issues.id, issueId));
++        if (mode === "project-proof-changed") {
++          await db.update(environmentLeases).set({
++            metadata: sql`jsonb_set(${environmentLeases.metadata}, '{runnerTaskProjectAuthValidation,configurationId}', '"replaced"'::jsonb)`,
++          }).where(eq(environmentLeases.id, leaseId));
++        }
++        if (mode === "retiring") {
++          const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
++          await db.update(environmentLeases).set({
++            metadata: sql`${environmentLeases.metadata} || '{"pluginLeaseCleanupMethod":"release"}'::jsonb`,
++          }).where(eq(environmentLeases.id, leaseId));
++          // Release records intent before it settles the worker.
++          await environmentService(db).updateLeaseMetadata(leaseId, lease!.metadata);
++        }
++        if (mode === "cancelling") {
++          await db.transaction(async tx => {
++            await claimCancellationRequest(tx as unknown as Db, runId, companyId, randomUUID(), null);
++            await expect(gate(params, context)).resolves.toBe(false);
++          });
++        }
++        if (mode === "startup-fenced") {
++          await db.update(heartbeatRuns).set({
++            resultJson: sql`jsonb_build_object('startupCancellation', ${startupCancellationFence(new Date().toISOString())})`,
++          }).where(eq(heartbeatRuns.id, runId));
++        }
++      }
++      const allowed = await gate(params, context);
++      if (mode === "late-positive") {
++        expect(allowed).toBe(true);
++        await delay(Math.max(0, leaseDeadline! - Date.now() + 15));
++        return allowed;
++      }
++      if (allowed) {
++        // A stale preparation metadata write must preserve the one-time decision.
++        const lease = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId)).then(rows => rows[0]!);
++        const { runnerTaskStartConsumed: _consumed, ...staleMetadata } = lease.metadata!;
++        await environmentService(db).updateLeaseMetadata(leaseId, staleMetadata);
++      }
++      return allowed;
++    };
++    const scope = { companyId, leaseId };
++    const operation = { kind: "submit" as const, preparedLaunchId: "fixture", projectIds: [projectId], bootstrapTicket: "fixture-start",
++      runner: { runnerId: "runner", leaseId, runId, sessionId: "session", turnId: "turn", itemId: "item",
++        harness: "codex", protocolMin: 1, protocolMax: 3 } };
++    try {
++      await workers.startWorker(pluginId, {
++        entrypointPath: fileURLToPath(new URL("./fixtures/environment-task-start-worker.mjs", import.meta.url)),
++        execArgv: ["--import", createRequire(import.meta.url).resolve("tsx")],
++        manifest, config: {}, instanceInfo: { instanceId: "fixture", hostVersion: "1.0.0" }, apiVersion: 1,
++        hostHandlers: createHostClientHandlers({ pluginId, capabilities: manifest.capabilities, services }),
++      });
++      if (mode === "late-positive") {
++        leaseDeadline = Date.now() + 850;
++        await db.update(environmentLeases).set({ expiresAt: new Date(leaseDeadline) }).where(eq(environmentLeases.id, leaseId));
++        // Core consumed the grant, but the SDK refused the late positive and
++        // Core kept its conservative cleanup obligation.
++        await expect(runtime.task({ ...scope, operation })).rejects.toThrow("reconcile the same task");
++        expect(checks).toBe(1);
++      } else {
++        const result = await runtime.task({ ...scope, operation });
++        expect(result.kind).toBe(mode === "fresh" ? "accepted" : "admission_rejected");
++        expect(checks).toBe(2);
++      }
++      const [saved] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
++      expect(saved.metadata?.runnerTaskStartConsumed).toBe(mode === "fresh" || mode === "late-positive" ? true : undefined);
++      if (mode !== "project-moved" && mode !== "project-proof-changed") {
++        await expect(runtime.task({ ...scope, operation })).rejects.toThrow("lease is not active");
++      }
++      if (mode === "fresh") {
++        const replacementRunId = randomUUID();
++        await db.insert(heartbeatRuns).values({ id: replacementRunId, companyId, agentId, invocationSource: "manual", status: "running" });
++        await db.update(environmentLeases).set({ heartbeatRunId: replacementRunId }).where(eq(environmentLeases.id, leaseId));
++        for (const kind of ["stop", "complete"] as const) {
++          await expect(runtime.task({ ...scope, operation: { kind } })).rejects.toThrow("termination scope changed");
++        }
++      }
++    } finally {
++      await workers.stopAll();
++      services.dispose();
++      sibling.dispose();
++    }
++  });
++
++  it.each(["reassigned-before-submit", "first-generation-after-snapshot", "successor"] as const)(
++    "resolves the original acquired task under the Stop fence (%s)", async mode => {
++      const companyId = randomUUID(), agentId = randomUUID(), provider = randomUUID(), environmentId = randomUUID();
++      const runId = randomUUID(), successor = randomUUID(), issueId = randomUUID(), leaseId = randomUUID();
++      const taskId = "original-task", projectId = randomUUID();
++      const original = { runId, issueId, agentId, taskId, environmentId };
++      await db.insert(companies).values({ id: companyId, name: "Early Stop fixture", issuePrefix: `S${companyId.slice(0, 7).toUpperCase()}` });
++      await db.insert(agents).values({ id: agentId, companyId, name: "Fixture", adapterType: "paperclip_runner" });
++      await db.insert(heartbeatRuns).values([
++        { id: runId, companyId, agentId, invocationSource: "manual", status: "running" },
++        { id: successor, companyId, agentId, invocationSource: "manual", status: "running" },
++      ]);
++      await db.insert(projects).values({ id: projectId, companyId, name: "Synthetic project" });
++      await db.insert(issues).values({ id: issueId, companyId, projectId, title: "Synthetic assignment",
++        assigneeAgentId: agentId, executionRunId: runId });
++      await db.insert(environments).values({ id: environmentId, name: `Early Stop ${environmentId}`, driver: "plugin", config: {} });
++      await db.insert(environmentLeases).values({ id: leaseId, companyId, environmentId, heartbeatRunId: runId,
++        issueId, provider: `plugin:${provider}:tasks`, providerLeaseId: taskId, status: "active", leasePolicy: "ephemeral",
++        metadata: { driver: "plugin", pluginId: provider, driverKey: "tasks", runnerTaskStartPolicy: 1,
++          runnerTaskTeardownScope: original } });
++
++      const scope = { ...original, companyId, leaseId, pluginId: provider, driverKey: "tasks",
++        generation: undefined, startScope: undefined };
++      const generation = randomUUID();
++      if (mode === "reassigned-before-submit" || mode === "successor") {
++        await db.update(issues).set({ executionRunId: successor }).where(eq(issues.id, issueId));
++      }
++      if (mode === "first-generation-after-snapshot") {
++        const first = { ...original, projectId, projectAuthDigest: "a".repeat(64) };
++        await db.update(environmentLeases).set({
++          metadata: sql`${environmentLeases.metadata} || ${JSON.stringify({
++            runnerTaskStartGeneration: generation, runnerTaskStartScope: first,
++          })}::jsonb`,
++        }).where(eq(environmentLeases.id, leaseId));
++      }
++      if (mode === "successor") {
++        await db.update(environmentLeases).set({ heartbeatRunId: successor, providerLeaseId: "successor-task",
++          metadata: { driver: "plugin", pluginId: provider, driverKey: "tasks", runnerTaskStartPolicy: 1,
++            runnerTaskTeardownScope: { ...original, runId: successor, taskId: "successor-task" } },
++        }).where(eq(environmentLeases.id, leaseId));
++        await expect(fenceEnvironmentTaskStop(db, scope)).rejects.toThrow("termination scope changed");
++      } else {
++        await expect(fenceEnvironmentTaskStop(db, scope)).resolves.toMatchObject({ runnerTaskRetiring: true,
++          ...(mode === "first-generation-after-snapshot" ? { runnerTaskStartGeneration: generation } : {}) });
++      }
++      const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
++      expect(lease.metadata?.runnerTaskRetiring).toBe(mode === "successor" ? undefined : true);
++    });
++
+   it.each(["unresolved_operation", "source_state_unverified", "malformed_rpc", "extra_rpc_fields"] as const)("relays only the closed source refusal through Core (%s)", async mode => {
+     const reason = mode === "source_state_unverified" ? mode : "unresolved_operation";
+     const companyId = randomUUID(), agentId = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID();
+diff --git a/server/src/__tests__/plugin-task-credential-writeback.test.ts b/server/src/__tests__/plugin-task-credential-writeback.test.ts
+index 182af3d3b227b293d4156b7ee4d78866a811975e..c7141cc4bb8d30213d6b7da25030e09fec9fb3f7 100644
+--- a/server/src/__tests__/plugin-task-credential-writeback.test.ts
++++ b/server/src/__tests__/plugin-task-credential-writeback.test.ts
+@@ -29,7 +29,7 @@ suite("durable plugin task credential handoff", () => {
+     database = await startEmbeddedPostgresTestDatabase("plugin-task-credential-"); db = createDb(database.connectionString);
+   }, 90_000);
+   afterAll(async () => { await database?.cleanup(); vi.unstubAllEnvs(); if (home) await rm(home, { recursive: true, force: true }); });
+-  async function fixture(dispatched = true, provider: "codex" | "grok" = "codex") {
++  async function fixture(dispatched = true, provider: "codex" | "grok" = "codex", devstack = false) {
+     const selectedProvider = provider === "codex" ? "openai" as const : "xai" as const;
+     const credential = (token: string, year = 2020) => provider === "codex" ? auth(token, year) : JSON.stringify({
+       "https://issuer.example.test::11111111-1111-4111-8111-111111111111": {
+@@ -37,6 +37,8 @@ suite("durable plugin task credential handoff", () => {
+       },
+     });
+     const companyId = randomUUID(), agentId = randomUUID(), runId = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID(), leaseId = randomUUID();
++    const pluginKey = devstack ? "devstack.native-environment" : pluginId;
++    const driverKey = devstack ? "devstack-native" : "tasks";
+     const owner = `fixture-${randomUUID()}`;
+     await db.insert(companies).values({ id: companyId, name: "Task credential fixture", issuePrefix: `C${companyId.slice(0, 6)}` });
+     await db.insert(agents).values({ id: agentId, companyId, name: "Fixture", adapterType: "paperclip_runner" });
+@@ -48,13 +50,14 @@ suite("durable plugin task credential handoff", () => {
+       binding: { mode: "responsible_user", provider: selectedProvider, method: "subscription" },
+       config: provider === "codex" ? { provider: "codex" } : { provider: "acpx", acpxAgent: "grok" } });
+     expect(managed.credentialWriteback).toBeDefined();
+-    await db.insert(environments).values({ id: environmentId, name: `Fixture ${environmentId}`, driver: "plugin", status: "active", config: { pluginKey: pluginId, driverKey: "tasks", driverConfig: {} } });
+-    await db.insert(plugins).values({ id: pluginId, pluginKey: pluginId, packageName: "fixture-tasks", version: "1.0.0", status: "ready", manifestJson: {
+-      capabilities: ["environment.drivers.register"], environmentDrivers: [{ driverKey: "tasks", supportsTasks: true }],
++    await db.insert(environments).values({ id: environmentId, name: `Fixture ${environmentId}`, driver: "plugin", status: "active", config: { pluginKey, driverKey, driverConfig: {} } });
++    await db.insert(plugins).values({ id: pluginId, pluginKey, packageName: "fixture-tasks", version: "1.0.0", status: "ready", manifestJson: {
++      capabilities: ["environment.drivers.register"], environmentDrivers: [{ driverKey, supportsTasks: true }],
+     } as never });
+     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "manual", status: "running" });
+-    await db.insert(environmentLeases).values({ id: leaseId, companyId, environmentId, heartbeatRunId: runId, provider: `plugin:${pluginId}:tasks`, providerLeaseId: "fixture-task", status: "active",
+-      metadata: { driver: "plugin", pluginId, driverKey: "tasks", runnerTaskLease: true, runnerTaskDispatched: dispatched, runnerTaskExecutionStopped: false } });
++    await db.insert(environmentLeases).values({ id: leaseId, companyId, environmentId, heartbeatRunId: runId, provider: `plugin:${pluginKey}:${driverKey}`, providerLeaseId: "fixture-task", status: "active",
++      metadata: { driver: "plugin", pluginId, driverKey, runnerTaskLease: true, runnerTaskDispatched: dispatched, runnerTaskExecutionStopped: false,
++        ...(devstack ? { pluginKey, runnerTaskStartConsumed: true } : {}) } });
+     await registerPluginTaskCredentialHandoff(db, { companyId, leaseId }, managed.sessionIdentity, managed.credentialWriteback!, provider);
+     // Recovery must not depend on the original controller or its private home.
+     await rm(managed.home!, { recursive: true, force: true });
+@@ -97,6 +100,17 @@ suite("durable plugin task credential handoff", () => {
+     expect(f.calls).toHaveLength(4);
+   });
+ 
++  it("settles a DevStack subscription refresh only after confirmed drain", async () => {
++    const f = await fixture(true, "codex", true);
++    await expect(f.synchronize()).resolves.toBeUndefined();
++    expect(f.calls).toEqual([]);
++    expect(await f.credential()).toBe(auth("fixture-original"));
++    await expect(f.settle()).resolves.toBe("completed");
++    expect(f.calls).toEqual(["stop", "status", "credentials", "complete"]);
++    expect(await f.credential()).toBe(auth("fixture-refreshed", 2021));
++    expect((await f.lease()).metadata?.runnerTaskCredentialHandoff).toMatchObject({ state: "complete", outcome: "rotated" });
++  });
++
+   it("writes a Grok task's refreshed sign-in file back to its account", async () => {
+     const f = await fixture(true, "grok");
+     await expect(f.synchronize()).resolves.toBe("rotated");
+diff --git a/server/src/services/devstack-native-worker-channel.ts b/server/src/services/devstack-native-worker-channel.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..4803c8ad5558b9b1ff91aefd1d8c15ca33f26e56
+--- /dev/null
++++ b/server/src/services/devstack-native-worker-channel.ts
+@@ -0,0 +1,47 @@
++import type { ChildProcess } from "node:child_process";
++import { lstatSync, realpathSync } from "node:fs";
++import { createConnection } from "node:net";
++import { dirname, isAbsolute } from "node:path";
++
++const WORKER = "/opt/devstack/paperclip-native/dist/worker.js";
++const SOCKET = "/run/devstack-paperclip-native.sock";
++
++function ownedParents(path: string) {
++  for (let location = dirname(path); ; location = dirname(location)) {
++    const entry = lstatSync(location);
++    if (!entry.isDirectory() || entry.uid !== 0 || (entry.mode & 0o022) !== 0) return false;
++    if (location === "/") return true;
++  }
++}
++
++/** Give only the operator-installed native driver an existing local owner channel.
++ * Core is the verified Unix peer. The worker and its SDK receive one socket
++ * through the usual Node worker IPC, never an endpoint selected by the plugin. */
++export function attachDevStackNativeOwner(child: ChildProcess, manifestId: string, entrypoint: string) {
++  if (process.env.PAPERCLIP_DEVSTACK_NATIVE_OWNER !== "1" || manifestId !== "devstack.native-environment") return;
++  try {
++    if (!isAbsolute(entrypoint) || realpathSync(entrypoint) !== WORKER || !ownedParents(WORKER) || !ownedParents(SOCKET)) return;
++    const worker = lstatSync(WORKER), socket = lstatSync(SOCKET);
++    if (!worker.isFile() || worker.uid !== 0 || worker.mode & 0o022
++        || !socket.isSocket() || socket.uid !== 0 || socket.mode & 0o007) return;
++  } catch {
++    return;
++  }
++  const channel = createConnection(SOCKET);
++  const close = () => channel.destroy();
++  child.once("exit", close);
++  channel.setTimeout(1000, close);
++  channel.once("error", close);
++  channel.once("connect", () => {
++    channel.setTimeout(0);
++    if (!child.connected) return close();
++    try {
++      child.send({ type: "devstack-native-owner-v1" }, channel, { keepOpen: false }, error => {
++        child.removeListener("exit", close);
++        if (error) close();
++      });
++    } catch {
++      close();
++    }
++  });
++}
+diff --git a/server/src/services/environment-runtime.ts b/server/src/services/environment-runtime.ts
+index 6731cdc600193c00ad61a0abfb911d11c23b7f7d..57e195cd63c0d4ee132e8b9b0b2d2f76ff4967af 100644
+--- a/server/src/services/environment-runtime.ts
++++ b/server/src/services/environment-runtime.ts
+@@ -3623,6 +3623,13 @@ function createPluginEnvironmentDriver(
+         driver.defaultAcquireTimeoutMs,
+       );
+       const timeoutOverride: [number?] = rpcTimeoutMs === undefined ? [] : [rpcTimeoutMs];
++      const requiresStartAuthorization = driver.taskStartAuthorizationVersion === 1 &&
++        input.adapterType === "paperclip_runner" && input.purpose !== "login";
++      if (requiresStartAuthorization && (!input.heartbeatRunId || !input.issueId || !input.agentId ||
++          parsed.config.runnerLifecycleMode === "warm" || driver.warmTaskVersion ||
++          driver.sessionHandoffVersion || driver.supportsReusableLeases)) {
++        throw new Error("Plugin Runner start authorization requires a fresh lease");
++      }
+       const warm = input.adapterType === "paperclip_runner" && parsed.config.runnerLifecycleMode === "warm" &&
+         driver.warmTaskVersion === 1 && !!input.issueId && !!input.agentId && !!input.heartbeatRunId &&
+         workerManager.getWorker(plugin.id)?.supportedMethods.includes("environmentResumeLease");
+@@ -3736,6 +3743,10 @@ function createPluginEnvironmentDriver(
+           ...(input.purpose ? { purpose: input.purpose, loginCommandKey: input.loginCommandKey } : {}),
+           environmentId: input.environment.id,
+           ...(input.purpose !== "login" && input.adapterType === "paperclip_runner" && driver.supportsTasks === true ? { runnerTaskLease: true } : {}),
++          ...(requiresStartAuthorization ? { runnerTaskStartPolicy: 1, runnerTaskTeardownScope: {
++            runId: input.heartbeatRunId, issueId: input.issueId, agentId: input.agentId,
++            taskId: providerLease.providerLeaseId, environmentId: input.environment.id,
++          } } : {}),
+           driver: input.environment.driver,
+           executionWorkspaceMode: input.executionWorkspaceMode,
+           pluginId: plugin.id,
+diff --git a/server/src/services/environment-task-runtime.ts b/server/src/services/environment-task-runtime.ts
+index ded4de1a616db01de2ea4dd16296d681bf78c444..f50226f8304679e43bcc426337e919ce63975b03 100644
+--- a/server/src/services/environment-task-runtime.ts
++++ b/server/src/services/environment-task-runtime.ts
+@@ -1,3 +1,4 @@
++import { randomUUID } from "node:crypto";
+ import { pluginTaskResumeRefused, resolvePluginTaskResume } from "./plugin-task-resume.js";
+ export { resolvePluginTaskResume } from "./plugin-task-resume.js";
+ import { attachSandboxCreation, environmentService } from "./environments.js";
+@@ -13,7 +14,7 @@ import { freshWorkspaceSchema, environmentTaskOperationSchema, parseEnvironmentT
+   environmentTaskErrorData, readEnvironmentTaskErrorDiagnostic, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES,
+   environmentTaskErrorCodeData, PluginEnvironmentTaskError, readEnvironmentTaskErrorCode, ENVIRONMENT_TASK_ERROR_CODES,
+   type HostToWorkerMethodName, type HostToWorkerMethods, type PluginEnvironmentTaskOperation, type PluginEnvironmentTaskResult,
+-  type PluginEnvironmentTaskErrorCode } from "@paperclipai/plugin-sdk";
++  type PluginEnvironmentTaskErrorCode, type PluginEnvironmentTaskParams } from "@paperclipai/plugin-sdk";
+ import { pluginRegistryService } from "./plugin-registry.js";
+ import { remoteTerminationReceipt } from "./remote-execution-termination.js";
+ import type { PluginWorkerManager } from "./plugin-worker-manager.js";
+@@ -22,6 +23,8 @@ import { assertPluginTaskSourceAttachment, assertPluginTaskSourceRecovery } from
+ import { pluginAgentRuntimeIdentity } from "./plugin-agent-runtime-state.js";
+ import { runnerLaunchPreparationDigest, runnerLaunchRunDigest } from "../vendor/paperclip-runner/index.js";
+ import { assertPluginTaskOwnershipDispatch, PluginTaskOwnershipPendingError, readyPortableTaskSource, reconcilePluginTaskAdmission } from "./plugin-task-ownership.js";
++import { nativeSha256 } from "./native-runtime/canonical.js";
++import { fenceEnvironmentTaskStop } from "./environment-task-start.js";
+ import { openPluginStartupWindow } from "./run-startup-stage.js";
+ 
+ export type PluginTaskDescription = Extract<PluginEnvironmentTaskResult, { kind: "description" }>;
+@@ -336,6 +339,18 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
+       !plugin.manifestJson.capabilities.includes("environment.drivers.register")) {
+     throw new Error("Plugin-provided Runner execution provider unavailable");
+   }
++  const requiresStartAuthorization = driver.taskStartAuthorizationVersion === 1;
++  const gatedLease = requiresStartAuthorization || metadata.runnerTaskStartGeneration !== undefined ||
++    metadata.runnerTaskStartPolicy === 1;
++  if (gatedLease && (["release", "resume", "ensure_ownership", "copilot_metadata"].includes(operation.kind) ||
++      (launches && (lease.leasePolicy !== "ephemeral" ||
++        driver.warmTaskVersion || driver.sessionHandoffVersion || driver.supportsReusableLeases)) ||
++      (operation.kind === "prepare" && operation.priorIdentity))) {
++    throw new Error("Plugin Runner start authorization requires a fresh lease");
++  }
++  if (launches && gatedLease && !requiresStartAuthorization) {
++    throw new Error("Plugin Runner start authorization provider changed");
++  }
+   const worker = workers.getWorker(plugin.id);
+   if (ownership && !worker && driver.sessionHandoffVersion === 1) throw new PluginTaskOwnershipPendingError();
+   if (!worker?.supportedMethods.includes("environmentTask")) {
+@@ -364,7 +379,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
+     context.assertOpen();
+     return result;
+   };
+-  const issue = scopesProjects && lease.issueId ? await db.select({ id: issues.id }).from(issues)
++  const issue = scopesProjects && lease.issueId ? await db.select({ id: issues.id, projectId: issues.projectId }).from(issues)
+     .where(and(eq(issues.id, lease.issueId), eq(issues.companyId, input.companyId))).limit(1).then(rows => rows[0]) : null;
+   if (scopesProjects && lease.issueId && !issue) throw new Error("Plugin-provided Runner execution issue unavailable");
+   const workspaceBinding = readWorkspaceProviderBinding(lease.metadata);
+@@ -445,12 +460,48 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
+     operation.launch.maxRuntimeMs = Math.min(remainingMs, ...requestedLimits);
+     delete operation.launch.maxLifetimeMs;
+   }
++  let startAuthorization: PluginEnvironmentTaskParams["startAuthorization"];
++  let startScope: Record<string, string> | undefined;
++  let teardownScope: Record<string, string> | undefined;
++  if (operation.kind === "submit" && requiresStartAuthorization) {
++    if (!environment || !run || !lease.issueId || lease.leasePolicy !== "ephemeral" ||
++        operation.runner.leaseId !== lease.id || operation.runner.runId !== run.id ||
++        operation.resumeFrom || metadata.runnerTaskReused === true ||
++        metadata.portableTaskPredecessor !== undefined || metadata.portableTaskPreviousLeaseId !== undefined) {
++      throw new Error("Plugin Runner start authorization requires a fresh assigned task");
++    }
++    const projectId = issue?.projectId;
++    if (!projectId || projectIds.length !== 1 || projectIds[0] !== projectId || !requiredProjectAuthProof) {
++      throw new Error("Plugin Runner start authorization requires the assigned project");
++    }
++    const projectAuthDigest = nativeSha256(requiredProjectAuthProof);
++    const deadlineAtMs = Math.min(Date.now() + 15_000, context?.deadlineAtMs ?? Infinity, lease.expiresAt?.getTime() ?? Infinity);
++    if (deadlineAtMs <= Date.now()) throw new Error("Plugin-provided Runner execution lease is not active");
++    startAuthorization = { leaseId: lease.id, generation: randomUUID(), deadlineAtMs, projectId, projectAuthDigest };
++    teardownScope = { runId: run.id, issueId: lease.issueId, agentId: run.agentId,
++      taskId, environmentId: environment.id };
++    if (nativeSha256(metadata.runnerTaskTeardownScope ?? null) !== nativeSha256(teardownScope)) {
++      throw new Error("Plugin Runner termination scope is unavailable");
++    }
++    startScope = { ...teardownScope, projectId, projectAuthDigest };
++  }
++  const exactLease = and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, input.companyId),
++    eq(environmentLeases.providerLeaseId, taskId));
++  let terminationMetadata: Record<string, unknown> | undefined;
++  if ((operation.kind === "stop" || operation.kind === "complete") && gatedLease) {
++    if (!run || !environment || !lease.issueId) throw new Error("Plugin Runner termination scope is unavailable");
++    terminationMetadata = await fenceEnvironmentTaskStop(db, { companyId: input.companyId, leaseId: lease.id, issueId: lease.issueId,
++      runId: run.id, agentId: run.agentId, environmentId: environment.id, taskId, pluginId: plugin.id,
++      driverKey: metadata.driverKey, generation: metadata.runnerTaskStartGeneration, startScope: metadata.runnerTaskStartScope });
++  }
+   if (operation.kind === "submit" || operation.kind === "copilot_metadata" || firstPortableResume) {
+     // No ticket, headers, environment values, or launch paths belong in metadata.
+     // New execution invalidates this lease's earlier stop receipt with its stop flag.
+     const dispatched = {
+       runnerTaskLease: true, runnerTaskDispatched: true,
+       runnerTaskExecutionStopped: false, runnerTaskSessionRetained: false,
++      ...(startAuthorization ? { runnerTaskStartPolicy: 1, runnerTaskStartGeneration: startAuthorization.generation,
++        runnerTaskStartScope: startScope } : {}),
+       ...(operation.kind === "submit" ? {
+         runnerTaskIdentity: operation.runner,
+         runnerTaskHarness: operation.runner.harness,
+@@ -464,6 +515,11 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
+       eq(environmentLeases.status, "active"), sql`coalesce(${environmentLeases.metadata}->>'runnerTaskRetiring', 'false') != 'true'`,
+       requiredProjectAuthProof ? sql`${environmentLeases.metadata}->'runnerTaskProjectAuthValidation' = ${JSON.stringify(requiredProjectAuthProof)}::jsonb` : undefined,
+       firstPortableResume ? portableAuthority : undefined,
++      startAuthorization ? and(exactLease, eq(environmentLeases.heartbeatRunId, run!.id),
++        eq(environmentLeases.issueId, lease.issueId!), eq(environmentLeases.environmentId, environment!.id),
++        sql`${environmentLeases.metadata}->'runnerTaskTeardownScope' = ${JSON.stringify(teardownScope)}::jsonb`,
++        sql`not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) ?|
++          array['runnerTaskStartGeneration', 'pluginLeaseCleanupMethod'])`) : undefined,
+     )).returning({ id: environmentLeases.id });
+     if (marked.length !== 1) throw new Error("Plugin-provided Runner execution lease is not active");
+   }
+@@ -612,10 +668,11 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
+       driverKey: metadata.driverKey, companyId: input.companyId, environmentId: environment?.id ?? null,
+       issueId: lease.issueId, config: driverConfig,
+       taskId, runId: run?.id ?? (activeProbe ? String(probe.runId) : null), agentId: run?.agentId ?? null, projectIds,
+-      lease: { providerLeaseId: lease.providerLeaseId, metadata: lease.metadata ?? undefined },
++      lease: { providerLeaseId: lease.providerLeaseId, metadata: terminationMetadata ?? lease.metadata ?? undefined },
+       ...(workspaceBinding ? { workspace: workspaceBinding } : {}),
+       ...(freshWorkspace && (scopesProjects || retainedTask) ? { fresh: freshWorkspace } : {}), operation,
+       executionContextSupported: 1 as const,
++      ...(startAuthorization ? { startAuthorization } : {}),
+       ...(executionContext ? { executionContext } : {}),
+     };
+     const timeout = operation.kind === "copilot_metadata" ? Math.max(1, Math.min(40_000, Number(probe?.expiresAtMs) - Date.now()))
+@@ -631,6 +688,12 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
+     });
+     if (executionContext) context!.assertOpen();
+     const parsed = parseEnvironmentTaskResult(operation, taskId, result);
++    if (startAuthorization && parsed.kind !== "admission_rejected") {
++      const [confirmed] = await db.select({ id: environmentLeases.id }).from(environmentLeases)
++        .where(and(exactLease, sql`${environmentLeases.metadata}->>'runnerTaskStartGeneration' = ${startAuthorization.generation}
++          and ${environmentLeases.metadata}->>'runnerTaskStartConsumed' = 'true'`)).limit(1);
++      if (!confirmed) throw new Error("Plugin Runner start authorization was not consumed");
++    }
+     if (operation.kind === "submit" && parsed.kind === "admission_rejected") {
+       const recorded = await db.update(environmentLeases).set({
+         metadata: sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'runnerTaskIdentity') || ${JSON.stringify({
+@@ -641,6 +704,8 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
+         eq(environmentLeases.providerLeaseId, taskId),
+         sql`${environmentLeases.metadata}->>'runnerTaskDispatched' = 'true'`,
+         sql`${environmentLeases.metadata}->'runnerTaskIdentity' = ${JSON.stringify(operation.runner)}::jsonb`,
++        startAuthorization ? sql`${environmentLeases.metadata}->>'runnerTaskStartGeneration' = ${startAuthorization.generation}
++          and not (${environmentLeases.metadata} ? 'runnerTaskStartConsumed')` : undefined,
+       )).returning({ id: environmentLeases.id });
+       if (recorded.length !== 1) throw new Error("Plugin Runner admission receipt is stale");
+       return parsed;
+diff --git a/server/src/services/environment-task-start.ts b/server/src/services/environment-task-start.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..9051e3d87dfdd520b9d194ba8b67853834b8b908
+--- /dev/null
++++ b/server/src/services/environment-task-start.ts
+@@ -0,0 +1,133 @@
++import { and, eq, sql } from "drizzle-orm";
++import { environmentLeases, heartbeatRuns, issues, plugins, projects, type Db } from "@paperclipai/db";
++import type { WorkerHostCallContext } from "@paperclipai/plugin-sdk";
++import { nativeSha256 } from "./native-runtime/canonical.js";
++import { postgresErrorCode } from "./transient-lock-contention.js";
++
++/** The worker supplies only the echoed generation. The channel and invocation supply all authority. */
++export async function consumeEnvironmentTaskStart(
++  db: Db,
++  pluginId: string,
++  generation: unknown,
++  context?: WorkerHostCallContext,
++): Promise<boolean> {
++  const scope = context?.environmentTaskStart;
++  const companyId = context?.invocationScope?.companyId;
++  const live = () => scope && scope.isCurrent() && Date.now() < scope.deadlineAtMs;
++  if (!scope || !companyId || generation !== scope.generation || !live()) return false;
++
++  // Reply after the database commit. The provider calls without its own registry
++  // lock, then rechecks and consumes the decision under its local Stop fence.
++  try {
++    const authorized = await db.transaction(async tx => {
++      // Match Stop and reassignment's task -> run order, then serialize with
++      // lease retirement on the lease row. A busy owner is a refusal.
++      const [issue] = await tx.select().from(issues)
++        .where(and(eq(issues.companyId, companyId), eq(issues.id, scope.issueId))).for("update", { noWait: true });
++      if (!issue || issue.projectId !== scope.projectId || issue.assigneeUserId ||
++          issue.assigneeAgentId !== scope.agentId || (issue.executionRunId ?? issue.checkoutRunId) !== scope.runId) return false;
++      const [run] = await tx.select().from(heartbeatRuns)
++        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, scope.runId))).for("update", { noWait: true });
++      if (!run || run.status !== "running" || run.agentId !== scope.agentId ||
++          run.resultJson?.startupCancellation || run.resultJson?.executionCancellation || run.resultJson?.cancellation ||
++          run.resultJson?.nativeCancellation || run.resultJson?.reassignmentStopRequested) return false;
++
++      const leaseScope = and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.id, scope.leaseId),
++        eq(environmentLeases.environmentId, scope.environmentId), eq(environmentLeases.heartbeatRunId, scope.runId),
++        eq(environmentLeases.issueId, scope.issueId), eq(environmentLeases.providerLeaseId, scope.taskId));
++      const [lease] = await tx.select().from(environmentLeases).where(leaseScope).for("update", { noWait: true });
++      const metadata = lease?.metadata;
++      if (!lease || lease.status !== "active" || lease.releasedAt || lease.leasePolicy !== "ephemeral" || !metadata ||
++          metadata.driver !== "plugin" || metadata.pluginId !== pluginId || metadata.driverKey !== scope.driverKey ||
++          metadata.runnerTaskStartGeneration !== generation ||
++          nativeSha256(metadata.runnerTaskStartScope ?? null) !== nativeSha256({
++            projectId: scope.projectId, projectAuthDigest: scope.projectAuthDigest, runId: scope.runId,
++            issueId: scope.issueId, agentId: scope.agentId, taskId: scope.taskId, environmentId: scope.environmentId,
++          }) ||
++          nativeSha256(metadata.runnerTaskProjectAuthValidation ?? null) !== scope.projectAuthDigest ||
++          (lease.expiresAt !== null && lease.expiresAt.getTime() < scope.deadlineAtMs) ||
++          metadata.runnerTaskStartConsumed !== undefined ||
++          metadata.runnerTaskRetiring === true || metadata.pluginLeaseCleanupMethod !== undefined ||
++          metadata.runnerTaskDispatched !== true ||
++          metadata.runnerTaskExecutionStopped === true || metadata.portableTaskSuccessor !== undefined ||
++          metadata.reusableLeaseSuccessor !== undefined) return false;
++      const [project] = await tx.select({ id: projects.id }).from(projects)
++        .where(and(eq(projects.id, scope.projectId), eq(projects.companyId, companyId))).for("share", { noWait: true });
++      if (!project) return false;
++      const [provider] = await tx.select({ status: plugins.status, manifest: plugins.manifestJson }).from(plugins)
++        .where(eq(plugins.id, pluginId)).for("share", { noWait: true });
++      if (provider?.status !== "ready" || !provider.manifest.capabilities.includes("environment.drivers.register") ||
++          !provider.manifest.environmentDrivers?.some(driver => driver.driverKey === scope.driverKey &&
++            driver.supportsTasks && driver.taskStartAuthorizationVersion === 1 && !driver.warmTaskVersion &&
++            !driver.sessionHandoffVersion && !driver.supportsReusableLeases) || !live()) return false;
++
++      const claimed = await tx.update(environmentLeases).set({
++        metadata: sql`${environmentLeases.metadata} || '{"runnerTaskStartConsumed":true}'::jsonb`,
++      }).where(and(leaseScope, sql`clock_timestamp() < ${new Date(scope.deadlineAtMs).toISOString()}::timestamptz
++        and (${environmentLeases.expiresAt} is null or clock_timestamp() < ${environmentLeases.expiresAt})`))
++        .returning({ id: environmentLeases.id });
++      return claimed.length === 1;
++    });
++    return authorized && Boolean(live());
++  } catch (error) {
++    if (postgresErrorCode(error) === "55P03") return false;
++    throw error;
++  }
++}
++
++/** Fence only the original physical task. A moved assignment can still drain
++ * its saved task, but cannot route that cleanup through a successor's lease. */
++export async function fenceEnvironmentTaskStop(db: Db, scope: {
++  companyId: string;
++  leaseId: string;
++  issueId: string;
++  runId: string;
++  agentId: string;
++  environmentId: string;
++  taskId: string;
++  pluginId: string;
++  driverKey: string;
++  generation: unknown;
++  startScope: unknown;
++}): Promise<Record<string, unknown>> {
++  const fenced = await db.transaction(async tx => {
++    // Match start's lock order even if the issue now belongs to a different run.
++    await tx.select({ id: issues.id }).from(issues)
++      .where(and(eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId))).for("update", { noWait: true });
++    const [run] = await tx.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns)
++      .where(and(eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.id, scope.runId))).for("update", { noWait: true });
++    if (run?.agentId !== scope.agentId) return false;
++    const leaseScope = and(eq(environmentLeases.companyId, scope.companyId), eq(environmentLeases.id, scope.leaseId),
++      eq(environmentLeases.environmentId, scope.environmentId), eq(environmentLeases.heartbeatRunId, scope.runId),
++      eq(environmentLeases.issueId, scope.issueId), eq(environmentLeases.providerLeaseId, scope.taskId),
++      eq(environmentLeases.leasePolicy, "ephemeral"));
++    const [lease] = await tx.select({ metadata: environmentLeases.metadata }).from(environmentLeases)
++      .where(leaseScope).for("update", { noWait: true });
++    const metadata = lease?.metadata;
++    const exactTask = { runId: scope.runId, agentId: scope.agentId, issueId: scope.issueId,
++      taskId: scope.taskId, environmentId: scope.environmentId };
++    if (!metadata || metadata.driver !== "plugin" || metadata.pluginId !== scope.pluginId ||
++        metadata.driverKey !== scope.driverKey ||
++        nativeSha256(metadata.runnerTaskTeardownScope ?? null) !== nativeSha256(exactTask)) return false;
++
++    const currentGeneration = metadata.runnerTaskStartGeneration;
++    const started = metadata.runnerTaskStartScope as Record<string, unknown> | undefined;
++    // A generation-free snapshot may lag the first submit of this same task.
++    // A snapshot naming a generation must still match it exactly.
++    if (scope.generation !== undefined && (scope.generation !== currentGeneration ||
++        nativeSha256(started ?? null) !== nativeSha256(scope.startScope ?? null))) return false;
++    if (currentGeneration !== undefined) {
++      if (typeof currentGeneration !== "string" || !started || typeof started.projectId !== "string" ||
++          Object.entries(exactTask).some(([key, value]) => started[key] !== value)) return false;
++    } else if (started !== undefined) {
++      return false;
++    }
++
++    const [retired] = await tx.update(environmentLeases).set({
++      metadata: sql`${environmentLeases.metadata} || '{"runnerTaskStartPolicy":1,"runnerTaskRetiring":true}'::jsonb`,
++    }).where(leaseScope).returning({ metadata: environmentLeases.metadata });
++    return retired?.metadata ?? false;
++  });
++  if (!fenced) throw new Error("Plugin Runner termination scope changed");
++  return fenced;
++}
+diff --git a/server/src/services/environments.ts b/server/src/services/environments.ts
+index c96461c37d594af6ff8cbf1e3fec97a9d0660138..29972278c539a1579e436fd73196b5a708525ee7 100644
+--- a/server/src/services/environments.ts
++++ b/server/src/services/environments.ts
+@@ -1890,9 +1890,22 @@ export function environmentService(db: Db) {
+           .from(environmentLeases).where(eq(environmentLeases.id, id)).for("update");
+         if (!lease) return null;
+         await notifyEnvironmentCleanup(tx, { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined, leaseId: id });
++        let next = preserveReusableLeaseHandoff(lease.metadata, withoutCleanupVerification(metadata));
++        // A preparation snapshot cannot rewind the exact task's admission state.
++        for (const key of ["runnerTaskStartPolicy", "runnerTaskTeardownScope", "runnerTaskStartGeneration", "runnerTaskStartScope", "runnerTaskStartConsumed"]) {
++          const previous = lease.metadata?.[key];
++          if (previous !== undefined) (next ??= {})[key] = previous;
++          else if (next) delete next[key];
++        }
++        // Keep committed teardown intent even if the earlier snapshot predates submit.
++        if (lease.metadata?.runnerTaskStartPolicy === 1) {
++          if (lease.metadata.runnerTaskRetiring === true) (next ??= {}).runnerTaskRetiring = true;
++          if (lease.metadata.pluginLeaseCleanupMethod !== undefined)
++            (next ??= {}).pluginLeaseCleanupMethod = lease.metadata.pluginLeaseCleanupMethod;
++        }
+         return tx.update(environmentLeases)
+         .set({
+-          metadata: preserveReusableLeaseHandoff(lease.metadata, withoutCleanupVerification(metadata)),
++          metadata: next,
+           lastUsedAt: new Date(),
+           updatedAt: new Date(),
+         })
+diff --git a/server/src/services/plugin-capability-validator.ts b/server/src/services/plugin-capability-validator.ts
+index 3b341a25b6e8ca14bdec0586f42224ef8459ebc8..42fd741e424bfa12a16d9b27628bd673e8f241a9 100644
+--- a/server/src/services/plugin-capability-validator.ts
++++ b/server/src/services/plugin-capability-validator.ts
+@@ -108,6 +108,7 @@ const OPERATION_CAPABILITIES: Record<string, readonly PluginCapability[]> = {
+   "approvals.decide": ["approvals.respond"],
+   "activity.log": ["activity.log.write"],
+   "environmentTasks.reportStartupStage": ["environment.drivers.register"],
++  "environmentTasks.authorizeStart": ["environment.drivers.register"],
+   "metrics.write": ["metrics.write"],
+   "telemetry.track": ["telemetry.track"],
+   "db.migrate": ["database.namespace.migrate"],
+diff --git a/server/src/services/plugin-host-services.ts b/server/src/services/plugin-host-services.ts
+index 14f98e953c645ed0af90e480e85453112f91c0f2..c63ee03db9fa8e1cc14d1ba33bc7c86196f1db1e 100644
+--- a/server/src/services/plugin-host-services.ts
++++ b/server/src/services/plugin-host-services.ts
+@@ -38,6 +38,7 @@ import type {
+ import type { CreateIssueThreadInteraction, InviteJoinType, IssueDocumentSummary, IssueRelationIssueSummary, PermissionKey, PrincipalType } from "@paperclipai/shared";
+ import { pluginOperationIssueOriginKind, RUN_STARTUP_STAGES, type RunStartupStage } from "@paperclipai/shared";
+ import { reportPluginStartupStage } from "./run-startup-stage.js";
++import { consumeEnvironmentTaskStart } from "./environment-task-start.js";
+ import { companyService } from "./companies.js";
+ import { agentService } from "./agents.js";
+ import { projectService } from "./projects.js";
+@@ -1813,6 +1814,9 @@ export function buildHostServices(
+     },
+ 
+     environmentTasks: {
++      async authorizeStart(params, context) {
++        return consumeEnvironmentTaskStart(db, pluginId, params?.generation, context);
++      },
+       async reportStartupStage(params) {
+         // Display only: the tracker accepts it during this plugin's own task operation.
+         const stage = (params as { stage?: unknown } | undefined)?.stage;
+diff --git a/server/src/services/plugin-task-credential-writeback.ts b/server/src/services/plugin-task-credential-writeback.ts
+index 30a55fdac522d832053ef48db6e90c891917d4a5..6aa9bc085983c5797b3a86f28db027a3a851307c 100644
+--- a/server/src/services/plugin-task-credential-writeback.ts
++++ b/server/src/services/plugin-task-credential-writeback.ts
+@@ -65,6 +65,11 @@ export async function syncPluginTaskCredentialHandoff(
+   if (!lease.metadata?.[key]) return;
+   const handoff = handoffSchema.parse(lease.metadata[key]);
+   if (handoff.state === "complete") return;
++  // This installed relay exports the subscription only after its exact drain.
++  // Keep any live notification in Core and settle through the existing lease.
++  if (lease.metadata.pluginKey === "devstack.native-environment" && lease.metadata.driverKey === "devstack-native"
++      && lease.metadata.runnerTaskStartConsumed === true
++      && lease.metadata.runnerTaskExecutionStopped !== true && (handoff.provider ?? "codex") === "codex") return;
+   if (handoff.provider === "antigravity" && lease.metadata.runnerTaskExecutionStopped === true) return;
+   const outcome = await writeBackCredentials(db, scope, lease.metadata, handoff, fetchCredential);
+   if (outcome === "no_credentials") throw new Error("Plugin task credential snapshot unavailable");
+diff --git a/server/src/services/plugin-worker-manager.ts b/server/src/services/plugin-worker-manager.ts
+index aad28a6e8b45540a0d8d957ae525207213a3f72a..d3d2e49db6d06a3a87d99c0689053e1f0b1670b0 100644
+--- a/server/src/services/plugin-worker-manager.ts
++++ b/server/src/services/plugin-worker-manager.ts
+@@ -73,6 +73,7 @@ import { logger } from "../middleware/logger.js";
+ import { measureRunPhase } from "./execution-preparation-timing.js";
+ import { context as otelContext } from "@opentelemetry/api";
+ import { traceparentFromContextToken } from "../instrumentation.js";
++import { attachDevStackNativeOwner } from "./devstack-native-worker-channel.js";
+ 
+ // ---------------------------------------------------------------------------
+ // Constants
+@@ -564,6 +565,7 @@ interface PendingRequest {
+ 
+ interface ActiveInvocation {
+   startupContextId?: string;
++  environmentTaskStart?: Omit<NonNullable<WorkerHostCallContext["environmentTaskStart"]>, "isCurrent">;
+   providerSpanBudget: {remaining:number};
+   scope: PluginInvocationScope;
+   timer?: ReturnType<typeof setTimeout>;
+@@ -2879,7 +2881,13 @@ export function createPluginWorkerHandle(
+     }
+     const entry = activeInvocations.get(invocationId);
+     if (!entry) return { invalidInvocationScope: true };
+-    return { invocationScope: entry.scope, traceparent: entry.traceparent, providerSpanBudget:entry.providerSpanBudget };
++    return {
++      invocationScope: entry.scope, traceparent: entry.traceparent, providerSpanBudget: entry.providerSpanBudget,
++      ...(entry.environmentTaskStart && { environmentTaskStart: {
++        ...entry.environmentTaskStart, isCurrent: () => activeInvocations.get(invocationId) === entry &&
++          (!entry.startupContextId || !startupRetirements.has(entry.startupContextId)),
++      } }),
++    };
+   }
+ 
+   /**
+@@ -3116,6 +3124,7 @@ export function createPluginWorkerHandle(
+       // Don't let the child keep the parent alive
+       detached: false,
+     });
++    attachDevStackNativeOwner(child, options.manifest.id, options.entrypointPath);
+ 
+     return child;
+   }
+@@ -3686,6 +3695,15 @@ export function createPluginWorkerHandle(
+       const invocationScope = deriveInvocationScope(method, params);
+       const invocation = invocationScope ? registerInvocation(invocationScope) : null;
+       if (invocation && startupContextId) activeInvocations.get(invocation.id)!.startupContextId = startupContextId;
++      if (invocation && method === "environmentTask") {
++        const task = params as HostToWorkerMethods["environmentTask"][0];
++        if (task.operation.kind === "submit" && task.startAuthorization && task.runId && task.agentId && task.issueId && task.environmentId) {
++          activeInvocations.get(invocation.id)!.environmentTaskStart = {
++            ...task.startAuthorization, taskId: task.taskId, runId: task.runId, agentId: task.agentId, issueId: task.issueId,
++            environmentId: task.environmentId, driverKey: task.driverKey,
++          };
++        }
++      }
+       // Register the host-owned execute route only for an execute call that
+       // carries a log sink. The company id comes from the host-derived
+       // invocation scope, never from the worker. This binds the sink to the
+diff --git a/tests/runner-e2e/source-sdk-public-inputs.json b/tests/runner-e2e/source-sdk-public-inputs.json
+index 4c910b4732464b96619c6afdcfc2693ac4968979..235f7b9d973336ddf8f8c54c8c30bcd793b65bbc 100644
+--- a/tests/runner-e2e/source-sdk-public-inputs.json
++++ b/tests/runner-e2e/source-sdk-public-inputs.json
+@@ -13,23 +13,23 @@
+     "packages/plugins/sdk/src/environment-stop-error.ts": "b0e03f8aa2b2170ba095da5c7138050fced3f3cb",
+     "packages/plugins/sdk/src/environment-sync-error.ts": "7d6a51a95da49a7da4525aebbab6382dc5c44ae8",
+     "packages/plugins/sdk/src/environment-task-error.ts": "98aae8a06743b38884b68cb9a3ec44c57b34c0e4",
+-    "packages/plugins/sdk/src/environment-tasks.ts": "19aab0dfc57564809326459b5a8b74a4f6545e78",
+-    "packages/plugins/sdk/src/host-client-factory.ts": "8f76d518b4b43a41436b516cb2929165611bd483",
++    "packages/plugins/sdk/src/environment-tasks.ts": "1b744935fe9556e0b832400ab749cab06cca9bc7",
++    "packages/plugins/sdk/src/host-client-factory.ts": "d57429aa23debb406cbe3d9fc0ec3b2d78b33581",
+     "packages/plugins/sdk/src/idle-drain.test.ts": "cc59f7881e7d46c89395a1d93d74f6c6b9b0a64a",
+     "packages/plugins/sdk/src/idle-drain.ts": "ae6e4c6be4657a3d541396922b3bc551b8db557f",
+     "packages/plugins/sdk/src/index.ts": "3d57b26092ec8877d51c10a42764b582231af1eb",
+     "packages/plugins/sdk/src/invocation-tracer.ts": "b28ac4aa4bc3e82658abac4a8081ed4508008696",
+     "packages/plugins/sdk/src/protocol.duplex-channel.test.ts": "18255eb3d63038dc459240c111cbcb29fcba25cc",
+-    "packages/plugins/sdk/src/protocol.ts": "a61de4d6501dcac9d3ecaae2d2ccabcafc899f09",
+-    "packages/plugins/sdk/src/testing.ts": "d40b4c1cada40a3a371085612774b64aa1b984a0",
+-    "packages/plugins/sdk/src/types.ts": "1391d1599de9da2c0a3e7c9cacaf1448cedf6dac",
++    "packages/plugins/sdk/src/protocol.ts": "68fff80b5d28bb6697b79a23a4d9cd819cc322c0",
++    "packages/plugins/sdk/src/testing.ts": "96e90c1a21c0373c9f0cdc6fae04ddfef513b8b9",
++    "packages/plugins/sdk/src/types.ts": "ac7b45c4dccd603381659042083d7ad6aeb6d46d",
+     "packages/plugins/sdk/src/ui/clipboard.ts": "1f42069c97d731e636a6ad5481dad22d20c0ed63",
+     "packages/plugins/sdk/src/ui/components.ts": "3f0594408a1bb5ac3a8d00e709f91877dd260359",
+     "packages/plugins/sdk/src/ui/hooks.ts": "686d02cf4b35f1cddb79a83a4c4d81fd52f0100e",
+     "packages/plugins/sdk/src/ui/index.ts": "f7d1cee64a8f0c924bd10a1bd20745a52fe2060e",
+     "packages/plugins/sdk/src/ui/runtime.ts": "998428e9701eba3b762d3417236d32c2d0d5763d",
+     "packages/plugins/sdk/src/ui/types.ts": "5a5644acf6554d2e5e1d000bfd03b97d57001eb2",
+-    "packages/plugins/sdk/src/worker-rpc-host.ts": "1fe5ce2c81362af765db249a4c804dfd04688683",
++    "packages/plugins/sdk/src/worker-rpc-host.ts": "67c9d5b74038021332765cc326de8a2abb1c2dd1",
+     "packages/plugins/sdk/src/workspace-operation-error.ts": "2cd247d002d83b163239229e631bca4e519e5075",
+     "packages/plugins/sdk/src/workspace-provider.ts": "38e945b807f22150710c11b136af0a28aab2cb7c",
+     "packages/plugins/sdk/tsconfig.json": "d62ebdff94bc4b75dabf1fcad187e1e7a90fc794",
+@@ -466,7 +466,7 @@
+     "packages/shared/src/types/issue.ts": "1a01870cfda97510486c20425fabe7ac553460ac",
+     "packages/shared/src/types/live.ts": "b90e55e4de8600c6fc17d7fa8d89079d4ae655ec",
+     "packages/shared/src/types/native-finalization.ts": "c026a73003ae232fea4f7624d561493b383df358",
+-    "packages/shared/src/types/plugin.ts": "8745a3dd3043baa4a132df6dd223da18e68e7797",
++    "packages/shared/src/types/plugin.ts": "40969df3ca6f31e4e0bbb9abb2020e9e3218ba8a",
+     "packages/shared/src/types/project.ts": "50b9d9c51cb38d5862e287c1a47726716603f21c",
+     "packages/shared/src/types/quota.ts": "a0686a9afb3111a4de093f66200dc0c9152e883e",
+     "packages/shared/src/types/resource-memberships.ts": "9eab6fad50facf3e489f8c40e5bedd92e1d1faf8",
+@@ -553,7 +553,7 @@
+     "packages/shared/src/validators/onboarding-seed.ts": "de302a8400d4199053f379d9ed853522a3ac6d32",
+     "packages/shared/src/validators/partial.ts": "fa60ec7481fc14175365e9e500c814b159f1ab53",
+     "packages/shared/src/validators/plugin.test.ts": "4e281c0ceec0d3404b6b60f2c96ccb558600455a",
+-    "packages/shared/src/validators/plugin.ts": "10f4f8ecdee02eeb9f9c11556efeea79cd64bc60",
++    "packages/shared/src/validators/plugin.ts": "c919a801667338ff29979f392ad2d43a429ec670",
+     "packages/shared/src/validators/project.ts": "6ea168f5faf3161e6004ea47274f60634c77b219",
+     "packages/shared/src/validators/provider-trace.ts": "b38b6200a2e51513f5dca0f8b008f2fe68175e82",
+     "packages/shared/src/validators/resource-memberships.ts": "b124ac8a8f24b4dbb03ae82bcc87541f6b4ecdfd",

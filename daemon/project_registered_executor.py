@@ -563,8 +563,8 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
             from paperclip_pc01 import mail_argv
             args = mail_argv(pinned, binding, paperclip)
         elif mode == NATIVE_EXEC:
-            if resources is None or profile != 'developer' or binding.get('services') != [] or readonly:
-                raise ValueError('Native Exec Server requires the bound service-free Developer grant')
+            if resources is None or binding.get('services', [] if readonly else None) != []:
+                raise ValueError('Native Exec Server requires the bound service-free grant')
         elif mode in CODEX_MODES:
             expected = 'read-only' if mode == CODEX_SUBSCRIPTION else 'developer'
             if resources is None or profile != expected or binding.get('services') or readonly != (expected == 'read-only'):
@@ -588,7 +588,7 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
             if mode == NATIVE_EXEC:
                 # Connect only after main releases the registry lock. The
                 # owner can then verify the exact invocation before handoff.
-                return prepare_checkout(resources, session.record, pinned.fds[0], mapping, paperclip)
+                return prepare_checkout(resources, session.record, pinned.fds[0], mapping, paperclip, readonly=readonly)
             connect_worker_lease(session.record)
         if mode in CODEX_MODES:
             from paperclip_codex_fixture import prepare

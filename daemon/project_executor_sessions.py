@@ -29,7 +29,7 @@ MODULES = (
     'project_idmap.py', 'project_mounts.py', 'project_access.py', 'project_data_views.py',
     'project_runtime.py', 'project_http.py', 'project_lifecycle.py', 'devstackd.py',
     'managed_services.py', 'ai_project_tools.py', 'paperclip_pc01.py', 'paperclip_project_cap.py', 'paperclip_maintenance.py',
-    'paperclip_codex_fixture.py', 'paperclip_native_exec.py',
+    'paperclip_codex_fixture.py', 'paperclip_native_exec.py', 'paperclip_native_owner.py',
 )
 
 
@@ -1148,7 +1148,7 @@ class PendingNativeStart:
     reconstruct start authority. No existing Process or CLI route uses this.
     """
 
-    def __init__(self, assignment, core_generation, *, deadline):
+    def __init__(self, assignment, core_generation, *, deadline, prepared_grant=None):
         from paperclip_maintenance import require_open
         from paperclip_pc01 import NativeTaskAssignment, RUN_ADMISSION_SECONDS, claim_run, uuid
 
@@ -1170,6 +1170,8 @@ class PendingNativeStart:
             require_current_installation()
             self._admission_revision = require_open()
             _, session, self._cap_revision = self._current_grant()
+            if prepared_grant is not None and prepared_grant != self.grant_identity(session, self._cap_revision):
+                raise SessionError('Prepared native Runner project session changed before reservation')
             self._ending = result(session.entry)
             self._grant_binding = (session.entry['nonce'], session.entry['binding'])
             claim_run(assignment.run_id, deadline=self._deadline)
@@ -1179,10 +1181,17 @@ class PendingNativeStart:
             raise SessionError('Native Runner reservation owner changed')
 
     def _current_grant(self, *, expected_revision=None):
+        return self.project_grant(self._assignment, expected_revision=expected_revision)
+
+    @staticmethod
+    def grant_identity(session, revision):
+        return (session.session_id, session.request()['generation'], session.entry['nonce'], revision)
+
+    @staticmethod
+    def project_grant(task, *, expected_revision=None):
         from paperclip_pc01 import AGENT as PAPERCLIP_AGENT, load_policy
         from paperclip_project_cap import allows, project_binding, read
 
-        task = self._assignment
         policy = load_policy()
         project = policy['projects'].get(task.project_id)
         if (project is None or 'codex_subscription' in policy
@@ -1190,16 +1199,17 @@ class PendingNativeStart:
             raise SessionError('Native Runner task is outside the approved mapping')
         approval = project_binding(project, policy)
         cap = read(project)
-        if not allows(cap, 'developer', binding=approval, revision=expected_revision):
-            raise SessionError('Native Runner project cap does not allow Developer access')
+        if cap['profile'] != task.profile or not allows(cap, task.profile, binding=approval, revision=expected_revision):
+            raise SessionError('Native Runner project cap does not allow the requested access')
         permit = read_permit(permit_path(project, PAPERCLIP_AGENT))
         if permit is None:
             raise SessionError('Native Runner project grant is unavailable')
         journal = Journal(SESSION_STATE, recover=False)
         session = lookup(journal, permit['request']['session_id'])
-        if (session.entry['state'] != 'authorized' or session.request()['profile'] != 'developer'
+        if (session.entry['state'] != 'authorized' or session.request()['profile'] != task.profile
                 or session.entry.get('paperclip_binding') != approval or not permitted(session)
-                or session.entry['binding'].get('services') != [] or paperclip_run(session) is not None
+                or session.entry['binding'].get('services', [] if task.read_only else None) != []
+                or paperclip_run(session) is not None
                 or session.observe()[0] != 'absent'
                 or os.path.lexists(RUNTIME / session.runtime_directory)):
             raise SessionError('Native Runner project grant is unavailable')
@@ -1292,11 +1302,14 @@ class PendingNativeStart:
                         require_open(self._admission_revision)
                         current = lookup(Journal(SESSION_STATE, recover=False), self._ending['session_id'])
                         state, invocation = current.observe()
+                        cap = read(current.request()['project_id'])
                         if ((current.entry['nonce'], current.entry['binding']) != self._grant_binding
                                 or current.entry['state'] not in {'starting', 'running'}
+                                or current.request()['profile'] != self._assignment.profile
                                 or paperclip_run(current) != marker or not permitted(current)
                                 or current.entry.get('paperclip_binding') != marker['paperclip_binding']
-                                or not allows(read(current.request()['project_id']), 'developer',
+                                or cap['profile'] != self._assignment.profile
+                                or not allows(cap, self._assignment.profile,
                                               binding=marker['paperclip_binding'], revision=self._cap_revision)
                                 or state != 'active' or invocation is None or invocation != current.entry['invocation']
                                 or peer_cgroup(stream) != ['0::' + current.cgroup]):

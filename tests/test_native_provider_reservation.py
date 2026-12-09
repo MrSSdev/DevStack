@@ -1,4 +1,5 @@
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -146,6 +147,45 @@ class PendingNativeStartTests(unittest.TestCase):
         with pending.admit(self.approve) as (_, session):
             self.assertEqual(session.session_id, SID)
 
+    def read_only_grant(self):
+        entry = json.loads(json.dumps(self.grant))
+        entry['request']['profile'] = 'read-only'
+        entry['binding']['request'] = entry['request']
+        del entry['binding']['services']
+        self.grant = entry
+        sessions.Journal(self.base).save(SID, entry)
+        self.permit.unlink()
+        sessions.publish_permit(entry)
+
+    def test_read_only_requires_an_exact_cap_and_grant_and_no_legacy_mapping(self):
+        self.assignment = replace(self.assignment, read_only=True)
+        with self.assertRaisesRegex(sessions.SessionError, 'cap does not allow'):
+            self.reserve()
+        self.cap['profile'] = 'read-only'
+        with self.assertRaisesRegex(sessions.SessionError, 'grant is unavailable'):
+            self.reserve()
+        self.read_only_grant()
+        with patch.object(pilot, 'load_policy', return_value={**POLICY, 'codex_subscription': {}}):
+            with self.assertRaisesRegex(sessions.SessionError, 'outside the approved mapping'):
+                self.reserve()
+        pending = self.reserve()
+        with pending.admit(self.approve) as (_, session):
+            self.assertEqual(session.request()['profile'], 'read-only')
+        self.enqueue.assert_not_called()
+
+    def test_read_only_prepared_revision_cannot_be_rebound_before_claim(self):
+        self.assignment = replace(self.assignment, read_only=True)
+        self.cap['profile'] = 'read-only'
+        self.read_only_grant()
+        _, session, revision = sessions.PendingNativeStart.project_grant(self.assignment)
+        prepared = sessions.PendingNativeStart.grant_identity(session, revision)
+        self.cap['revision'] = 'e' * 32
+        with self.assertRaisesRegex(sessions.SessionError, 'changed before reservation'):
+            sessions.PendingNativeStart(self.assignment, self.generation, deadline=time.monotonic() + 10,
+                                        prepared_grant=prepared)
+        self.assertFalse(pilot.ledger_path(RUN).exists())
+        self.assert_no_worker()
+
     def test_rechecks_cap_and_withdrawal_after_core_reply(self):
         for cause in ('cap revision', 'withdrawn permit'):
             with self.subTest(cause=cause):
@@ -228,6 +268,7 @@ class PendingNativeStartTests(unittest.TestCase):
 
             def dispatch(journal, sid, project, generation, agent, profile, *, listener, paperclip):
                 session = sessions.lookup(journal, sid)
+                self.assertEqual(profile, self.assignment.profile)
                 entry = session.entry
                 session.record.mkdir(exist_ok=True)
                 target = session.record / 'paperclip-lease.sock'
@@ -304,6 +345,22 @@ class PendingNativeStartTests(unittest.TestCase):
                 with pending.exec_server(self.approve):
                     self.fail('Unbound worker stream was exposed')
             drain.assert_called_once_with(SID, RUN, expected_marker=dispatched[0])
+
+    def test_exact_read_only_stream_and_stop(self):
+        self.assignment = replace(self.assignment, read_only=True)
+        self.cap['profile'] = 'read-only'
+        self.read_only_grant()
+        pending = self.reserve()
+        with self.staged_exec_peer() as (checkout, dispatched, drain):
+            with pending.exec_server(self.approve) as app:
+                app.sendall(b'ordinary read test message')
+                self.assertEqual(checkout.recv(65536), b'ordinary read test message')
+                self.assertEqual(pending.stop()['settlement'], 'confirmed')
+                self.assertEqual(checkout.recv(1), b'')
+            self.assertEqual(len(dispatched), 1)
+            for call in drain.call_args_list:
+                self.assertEqual(call.args, (SID, RUN))
+                self.assertEqual(call.kwargs, {'expected_marker': dispatched[0]})
 
     def test_cap_revision_between_dispatch_and_stream_attachment_refuses_release(self):
         pending = self.reserve()
