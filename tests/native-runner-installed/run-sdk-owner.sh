@@ -21,8 +21,8 @@ case "$sdk_mode" in
     paperclip_tree=2e3829cb1d6f4dc8400d7918282534794bc2fafe
     ;;
   read-only)
-    devstack_revision=b5c4579aafcda7f976b24f4744489b0354b8444b
-    devstack_tree=3067ff4278f9470514245ddd9f63304f80c02c2b
+    devstack_revision=49685a3a880a9a992dd8369910fe998eb0fa0a65
+    devstack_tree=6b6539df268cc1a69d4fc641554d47b1d117c4e5
     : "${PC01_EVIDENCE_DIR:?verified evidence directory is required}"
     [[ -d $PC01_EVIDENCE_DIR && ! -L $PC01_EVIDENCE_DIR && -O $PC01_EVIDENCE_DIR ]] ||
       fail 'unexpected diagnostic evidence directory'
@@ -61,7 +61,7 @@ fi
 git -C "$paperclip" diff --quiet || fail 'unstaged Paperclip changes'
 git -C "$source_root" diff --quiet || fail 'unstaged DevStack changes'
 [[ -z $(git -C "$paperclip" ls-files --others --exclude-standard) ]] || fail 'unexpected Paperclip source files'
-assert_hash "$smoke" e0b76f23aa9bc46baa09fd070f4d6e0b618c98c8c99e636aea09b6d357b33d39
+assert_hash "$smoke" 1d1d8de092ead6635d035a9c698918bf8d96f986ab660d3343678c7ca43e4df6
 assert_hash /opt/devstack-pc01-codex/codex 880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971
 for rel in daemon/{paperclip_native_owner,paperclip_native_exec,project_executor_sessions,paperclip_pc01,paperclip_project_cap,project_registered_executor,project_executor}.py \
   scripts/apply-update.sh scripts/devstack-paperclip-native{.socket,-instance.service,-nginx.conf}; do
@@ -251,7 +251,8 @@ collect_native_owner_stages() {
   # Filter before retaining evidence. This also works if the exact owner unit
   # has already been collected by systemd after the Core watchdog.
   sudo journalctl --no-pager -q --output=cat --unit="$session@*.service" 2>/dev/null |
-    awk '/^SDK_OWNER_NATIVE_STAGE (decision_received|decision_refused|launch_thread_started|launch_thread_failed|relay_ready|executor_enqueued|executor_connected|executor_verified|runner_spawned|runner_listener_verified|runner_exited_before_listener|relay_peer_verified|descriptor_sent|relay_handoff_failed)$/ { print }'
+    awk '/^SDK_OWNER_NATIVE_STAGE (decision_received|decision_refused|launch_thread_started|launch_thread_failed|relay_ready|executor_enqueued|executor_connected|executor_verified|runner_spawned|runner_listener_verified|runner_exited_before_listener|relay_peer_verified|descriptor_sent|relay_handoff_failed)$/ { print }
+    /^SDK_OWNER_NATIVE_STAGE pre_spawn_(bridge|auth_stage|host_claim|auth_launch|popen)_(timeout|busy|permission|already_exists|not_found|exec_format|storage|os_error|deadline|guard_refused|invalid_state|operation_error)$/ { print }'
 }
 record_sdk_owner_stages() {
   awk -v evidence="$PC01_EVIDENCE_DIR/sdk-owner-stages.txt" '

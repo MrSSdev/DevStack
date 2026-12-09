@@ -68,9 +68,9 @@ jobs:
           [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted && $EUID != 0 ]]
           [[ $SDK_OWNER_SMOKE_MODE == read-only && $INSTALL_MODE == fresh ]]
           witness="$assets/$src/devstack-native-owner-stage-witness.patch"
-          printf '%s  %s\n' b7056a55beb6d869a67cf63e608a9bd7e106e78e5eeae83a44323b5e6f06678d "$witness" | sha256sum --check
+          printf '%s  %s\n' 3918568da0c6dfcb057b25a6b0931180e19ab8cc298f16d0320d701570e78008 "$witness" | sha256sum --check
           git apply --index "$witness"
-          diagnostic_tree=3067ff4278f9470514245ddd9f63304f80c02c2b
+          diagnostic_tree=6b6539df268cc1a69d4fc641554d47b1d117c4e5
           test "$(git write-tree)" = "$diagnostic_tree"
           diagnostic=$(
             GIT_AUTHOR_NAME='DevStack CI' GIT_AUTHOR_EMAIL='ci@devstack.invalid' GIT_AUTHOR_DATE='2026-12-09T00:00:00Z' \
@@ -78,7 +78,7 @@ jobs:
               git -c commit.gpgSign=false -c i18n.commitEncoding=UTF-8 commit-tree "$diagnostic_tree" -p "$payload" \
                 -m 'Test-only native SDK owner stage witness'
           )
-          test "$diagnostic" = b5c4579aafcda7f976b24f4744489b0354b8444b
+          test "$diagnostic" = 49685a3a880a9a992dd8369910fe998eb0fa0a65
           git switch --detach "$diagnostic"
           test "$(git rev-parse 'HEAD^')" = "$payload"
           test "$(git rev-parse 'HEAD^{tree}')" = "$diagnostic_tree"

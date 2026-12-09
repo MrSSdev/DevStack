@@ -1,8 +1,16 @@
 diff --git a/daemon/paperclip_native_exec.py b/daemon/paperclip_native_exec.py
-index edc272fc4e42e52d440472556d47e304f35b5af5..519073e0d320b38f1b058c1954a583bf70d7b14b 100644
+index edc272fc4e42e52d440472556d47e304f35b5af5..245366dfba48f41303168cdf782ff95fbfd84a78 100644
 --- a/daemon/paperclip_native_exec.py
 +++ b/daemon/paperclip_native_exec.py
-@@ -29,6 +29,14 @@ AUTH_BYTES = 65_536
+@@ -3,6 +3,7 @@
+ from array import array
+ from contextlib import contextmanager
+ from dataclasses import dataclass
++import errno
+ import hashlib
+ import json
+ import os
+@@ -29,6 +30,42 @@ AUTH_BYTES = 65_536
  PRIVATE_PRP_PORT = 43127
 
 
@@ -14,10 +22,38 @@ index edc272fc4e42e52d440472556d47e304f35b5af5..519073e0d320b38f1b058c1954a583bf
 +        pass
 +
 +
++def report_pre_spawn_failure(step, error):
++    # Diagnostic build: a fixed operation label and bounded exception category
++    # are sufficient. Exception messages, arguments and paths stay private.
++    if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
++        category = b'timeout'
++    elif isinstance(error, OSError):
++        category = {
++            errno.EAGAIN: b'busy',
++            errno.EACCES: b'permission',
++            errno.EPERM: b'permission',
++            errno.EEXIST: b'already_exists',
++            errno.ENOENT: b'not_found',
++            errno.ENOEXEC: b'exec_format',
++            errno.ENOSPC: b'storage',
++            errno.EROFS: b'storage',
++            errno.EIO: b'storage',
++        }.get(error.errno, b'os_error')
++    elif error.args in (('Project registry admission deadline expired',), ('Paperclip worker deadline elapsed',)):
++        category = b'deadline'
++    elif error.args == ('Native Runner launch is no longer available',):
++        category = b'guard_refused'
++    elif isinstance(error, ValueError):
++        category = b'invalid_state'
++    else:
++        category = b'operation_error'
++    report_native_stage(b'pre_spawn_' + step + b'_' + category)
++
++
  @dataclass(frozen=True)
  class RunnerHost:
      """Operator-provided immutable binary and private home for a fresh host Runner."""
-@@ -245,6 +253,7 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
+@@ -245,19 +282,32 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
                  stream.write(app_environment(relay_path))
                  stream.flush()
                  os.fchown(stream.fileno(), host.uid, host.gid)
@@ -25,15 +61,40 @@ index edc272fc4e42e52d440472556d47e304f35b5af5..519073e0d320b38f1b058c1954a583bf
              with reservation.exec_server(authorize_start) as app:
                  if task.read_only:
                      # exec_server has confirmed this exact RO invocation and grant.
-@@ -258,6 +267,7 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
-                     return spawn_runner(argv, host.home, environment, account)
-
-                 process = reservation.launch_native_runner(app, spawn)
+                     environment['PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR'] = '1'
+-                if managed_auth is not None:
+-                    managed_auth.stage()
+-
+-                def spawn():
++                step = b'auth_stage'
++                try:
+                     if managed_auth is not None:
+-                        managed_auth.launching()
+-                    return spawn_runner(argv, host.home, environment, account)
+-
+-                process = reservation.launch_native_runner(app, spawn)
++                        managed_auth.stage()
++
++                    def spawn():
++                        nonlocal step
++                        if managed_auth is not None:
++                            step = b'auth_launch'
++                            managed_auth.launching()
++                        step = b'popen'
++                        return spawn_runner(argv, host.home, environment, account)
++
++                    step = b'host_claim'
++                    process = reservation.launch_native_runner(app, spawn)
++                except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
++                    # launch_native_runner has released its locks here. Report
++                    # before context cleanup can raise another exception.
++                    report_pre_spawn_failure(step, error)
++                    raise
 +                report_native_stage(b'runner_spawned')
                  try:
                      with serve_relay(listener, relay_path, host, process, reservation, app):
                          yield process
-@@ -392,10 +402,13 @@ def serve_relay(listener, endpoint, host, runner, reservation, app):
+@@ -392,10 +442,13 @@ def serve_relay(listener, endpoint, host, runner, reservation, app):
              peer, _ = listener.accept()
              with peer:
                  verify_relay_peer(peer, endpoint, host, runner)
@@ -110,19 +171,20 @@ index 2630f84c5694be1beed7914d0301012c19e83a7c..400b37febde04eeee11065915f32ea6b
      def connection(self):
          if self.stopped.is_set() or self.process is None:
 diff --git a/daemon/project_executor_sessions.py b/daemon/project_executor_sessions.py
-index 27608879ed8d2da4e76166ae167b598f3d4da699..ea198ddded413a06fd52687cb1e9253beff7c908 100644
+index 27608879ed8d2da4e76166ae167b598f3d4da699..f305ef0df4d42135f7512b7b025b6c5796891cd3 100644
 --- a/daemon/project_executor_sessions.py
 +++ b/daemon/project_executor_sessions.py
-@@ -1373,7 +1373,7 @@ class PendingNativeStart:
+@@ -1373,7 +1373,8 @@ class PendingNativeStart:
          retain this context and pass a duplicate solely to its App Server.
          """
          from paperclip_maintenance import require_open
 -        from paperclip_native_exec import MODE, app_stream, close_stream, peer_cgroup
-+        from paperclip_native_exec import MODE, app_stream, close_stream, peer_cgroup, report_native_stage
++        from paperclip_native_exec import (MODE, app_stream, close_stream, peer_cgroup,
++                                           report_native_stage, report_pre_spawn_failure)
          from paperclip_pc01 import admission_time_left, require_worker_window, worker_seconds
          from paperclip_project_cap import allows, read
 
-@@ -1391,9 +1391,11 @@ class PendingNativeStart:
+@@ -1391,9 +1392,11 @@ class PendingNativeStart:
                                         req['agent_id'], req['profile'], listener=listener, paperclip=marker)
                      if started['state'] != 'starting':
                          raise SessionError('Native Exec Server launch was not confirmed')
@@ -134,11 +196,23 @@ index 27608879ed8d2da4e76166ae167b598f3d4da699..ea198ddded413a06fd52687cb1e9253b
                      listener.close()
                      with self._lock, registry_lock(blocking=False):
                          if self._stopped:
-@@ -1426,6 +1428,7 @@ class PendingNativeStart:
+@@ -1426,12 +1429,19 @@ class PendingNativeStart:
                          self._native_stream = stream
                          self._native_app = app
                          self._native_session = current
 +                    report_native_stage(b'executor_verified')
++                    bridge_open = False
                      try:
                          with app_stream(stream, owner):
                              with self._lock:
+                                 if self._stopped:
+                                     raise SessionError('Native Exec Server reservation was stopped')
++                            bridge_open = True
+                             yield app
++                    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
++                        if not bridge_open:
++                            report_pre_spawn_failure(b'bridge', error)
++                        raise
+                     finally:
+                         with self._lock:
+                             close_stream(stream)

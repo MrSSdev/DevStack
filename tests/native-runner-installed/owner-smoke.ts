@@ -313,6 +313,7 @@ async function runInstalled() {
     afterAcquire = true;
     const submitFailure = Promise.withResolvers<never>();
     void submitFailure.promise.catch(() => undefined);
+    const reportedStatusFailures = new Set<string>();
     const task = async (operation: PluginEnvironmentTaskOperation, options?: { expectedTaskId?: string }) => {
       try {
         const result = await runtime.task({ companyId, leaseId: lease.id, operation, expectedTaskId: options?.expectedTaskId });
@@ -321,7 +322,12 @@ async function runInstalled() {
         if (readOnly && operation.kind === "connection" && result.kind === "connection") console.log("SDK_OWNER_TASK private_endpoint received");
         return result;
       } catch (error) {
-        console.log("SDK_OWNER_TASK", operation.kind, "failed", failureCategory(error));
+        const category = failureCategory(error) ?? "unexpected";
+        const quietStatus = readOnly && operation.kind === "status";
+        if (!quietStatus || !reportedStatusFailures.has(category)) {
+          console.log("SDK_OWNER_TASK", operation.kind, "failed", category);
+          if (quietStatus) reportedStatusFailures.add(category);
+        }
         if (readOnly && operation.kind === "submit") submitFailure.reject(error);
         throw error;
       }
