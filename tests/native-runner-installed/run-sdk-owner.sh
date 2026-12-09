@@ -21,8 +21,8 @@ case "$sdk_mode" in
     paperclip_tree=2e3829cb1d6f4dc8400d7918282534794bc2fafe
     ;;
   read-only)
-    devstack_revision=49685a3a880a9a992dd8369910fe998eb0fa0a65
-    devstack_tree=6b6539df268cc1a69d4fc641554d47b1d117c4e5
+    devstack_revision=8509e409bc3fd3e3eab8ada710395c2d2e496fcd
+    devstack_tree=46306391f40c98df93ac6c07140d8fe49e0e1e68
     : "${PC01_EVIDENCE_DIR:?verified evidence directory is required}"
     [[ -d $PC01_EVIDENCE_DIR && ! -L $PC01_EVIDENCE_DIR && -O $PC01_EVIDENCE_DIR ]] ||
       fail 'unexpected diagnostic evidence directory'
@@ -252,7 +252,8 @@ collect_native_owner_stages() {
   # has already been collected by systemd after the Core watchdog.
   sudo journalctl --no-pager -q --output=cat --unit="$session@*.service" 2>/dev/null |
     awk '/^SDK_OWNER_NATIVE_STAGE (decision_received|decision_refused|launch_thread_started|launch_thread_failed|relay_ready|executor_enqueued|executor_connected|executor_verified|runner_spawned|runner_listener_verified|runner_exited_before_listener|relay_peer_verified|descriptor_sent|relay_handoff_failed)$/ { print }
-    /^SDK_OWNER_NATIVE_STAGE pre_spawn_(bridge|auth_stage|host_claim|auth_launch|popen)_(timeout|busy|permission|already_exists|not_found|exec_format|storage|os_error|deadline|guard_refused|invalid_state|operation_error)$/ { print }'
+    /^SDK_OWNER_NATIVE_STAGE pre_spawn_(bridge|auth_stage|host_claim|auth_launch|popen)_(timeout|busy|permission|already_exists|not_found|exec_format|storage|os_error|deadline|guard_refused|invalid_state|operation_error)$/ { print }
+    /^SDK_OWNER_NATIVE_STAGE (probe_(ok|spawn_error|exit_nonzero|timeout)|(probe|popen)_permission_(cwd|executable|setup|stdio|unknown)_(eacces|eperm))$/ { print }'
 }
 record_sdk_owner_stages() {
   awk -v evidence="$PC01_EVIDENCE_DIR/sdk-owner-stages.txt" '
@@ -273,6 +274,9 @@ cleanup() {
     if ! collect_native_owner_stages | tee "$PC01_EVIDENCE_DIR/native-owner-stages.txt"; then
       printf 'SDK_OWNER_NATIVE_OBSERVATION unavailable\n' >> "$PC01_EVIDENCE_DIR/native-owner-stages.txt"
       if [[ $status == 0 ]]; then status=1; fi
+    elif [[ $status == 0 ]] && ! grep -Fxq 'SDK_OWNER_NATIVE_STAGE probe_ok' "$PC01_EVIDENCE_DIR/native-owner-stages.txt"; then
+      printf 'SDK_OWNER_NATIVE_OBSERVATION spawn_probe_unconfirmed\n' >> "$PC01_EVIDENCE_DIR/native-owner-stages.txt"
+      status=1
     elif [[ $status == 0 ]] && ! grep -Fxq 'SDK_OWNER_NATIVE_STAGE runner_listener_verified' "$PC01_EVIDENCE_DIR/native-owner-stages.txt"; then
       printf 'SDK_OWNER_NATIVE_OBSERVATION listener_unconfirmed\n' >> "$PC01_EVIDENCE_DIR/native-owner-stages.txt"
       status=1

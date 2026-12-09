@@ -1,5 +1,5 @@
 diff --git a/daemon/paperclip_native_exec.py b/daemon/paperclip_native_exec.py
-index edc272fc4e42e52d440472556d47e304f35b5af5..245366dfba48f41303168cdf782ff95fbfd84a78 100644
+index edc272fc4e42e52d440472556d47e304f35b5af5..af520a97c1cdd043ce67ee307d3ecca29981bed6 100644
 --- a/daemon/paperclip_native_exec.py
 +++ b/daemon/paperclip_native_exec.py
 @@ -3,6 +3,7 @@
@@ -53,7 +53,7 @@ index edc272fc4e42e52d440472556d47e304f35b5af5..245366dfba48f41303168cdf782ff95f
  @dataclass(frozen=True)
  class RunnerHost:
      """Operator-provided immutable binary and private home for a fresh host Runner."""
-@@ -245,19 +282,32 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
+@@ -245,19 +282,34 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
                  stream.write(app_environment(relay_path))
                  stream.flush()
                  os.fchown(stream.fileno(), host.uid, host.gid)
@@ -89,12 +89,68 @@ index edc272fc4e42e52d440472556d47e304f35b5af5..245366dfba48f41303168cdf782ff95f
 +                    # launch_native_runner has released its locks here. Report
 +                    # before context cleanup can raise another exception.
 +                    report_pre_spawn_failure(step, error)
++                    if step == b'popen':
++                        report_popen_permission(b'popen', error, argv[0], host.home)
 +                    raise
 +                report_native_stage(b'runner_spawned')
                  try:
                      with serve_relay(listener, relay_path, host, process, reservation, app):
                          yield process
-@@ -392,10 +442,13 @@ def serve_relay(listener, endpoint, host, runner, reservation, app):
+@@ -329,6 +381,53 @@ def owns_prp_listener(runner):
+         return False
+
+
++def report_popen_permission(phase, error, executable, cwd):
++    if not isinstance(error, PermissionError) or error.errno not in (errno.EACCES, errno.EPERM):
++        return False
++    # CPython labels the failed chdir or exec target, and uses no filename
++    # for other child setup errors. Do not retain paths or exception text.
++    if error.filename in (cwd, os.fspath(cwd)):
++        operation = b'cwd'
++    elif error.filename == executable:
++        operation = b'executable'
++    elif error.filename is None:
++        operation = b'setup'
++    elif error.filename == os.devnull:
++        operation = b'stdio'
++    else:
++        operation = b'unknown'
++    code = b'eacces' if error.errno == errno.EACCES else b'eperm'
++    report_native_stage(phase + b'_permission_' + operation + b'_' + code)
++    return True
++
++
++def probe_runner_exec(host):
++    # Diagnostic child of the published payload only. Same binary, cwd,
++    # privilege drop and service, before the owner accepts task data.
++    host.verify()
++    executable = str(host.binary)
++    environment = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'HOME': str(host.home),
++                   'CODEX_HOME': str(host.codex_home)}
++    account = {'user': host.uid, 'group': host.gid, 'extra_groups': ()}
++    try:
++        process = spawn_runner([executable, '--build-metadata'], host.home, environment, account)
++    except OSError as error:
++        if not report_popen_permission(b'probe', error, executable, host.home):
++            report_native_stage(b'probe_spawn_error')
++        raise
++    try:
++        status = process.wait(timeout=3)
++    except subprocess.TimeoutExpired:
++        report_native_stage(b'probe_timeout')
++        process.kill()
++        process.wait(timeout=2)
++        raise
++    if status != 0:
++        report_native_stage(b'probe_exit_nonzero')
++        raise RuntimeError('Native Runner metadata probe failed')
++    report_native_stage(b'probe_ok')
++
++
+ def spawn_runner(argv, cwd, environment, account):
+     return subprocess.Popen(argv, cwd=cwd, env=environment, **account, close_fds=True,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+@@ -392,10 +491,13 @@ def serve_relay(listener, endpoint, host, runner, reservation, app):
              peer, _ = listener.accept()
              with peer:
                  verify_relay_peer(peer, endpoint, host, runner)
@@ -109,7 +165,7 @@ index edc272fc4e42e52d440472556d47e304f35b5af5..245366dfba48f41303168cdf782ff95f
              return
 
 diff --git a/daemon/paperclip_native_owner.py b/daemon/paperclip_native_owner.py
-index 2630f84c5694be1beed7914d0301012c19e83a7c..400b37febde04eeee11065915f32ea6b435760d0 100644
+index 2630f84c5694be1beed7914d0301012c19e83a7c..772aeefc28fe18261c4a62825d5344501fc4c9f2 100644
 --- a/daemon/paperclip_native_owner.py
 +++ b/daemon/paperclip_native_owner.py
 @@ -127,6 +127,7 @@ class Allocation:
@@ -120,7 +176,15 @@ index 2630f84c5694be1beed7914d0301012c19e83a7c..400b37febde04eeee11065915f32ea6b
          self.stopped = threading.Event()
          self.drained = threading.Event()
          self.completed = False
-@@ -216,12 +217,15 @@ class Allocation:
+@@ -150,6 +151,7 @@ class Allocation:
+             for path in (home, self.host.codex_home, self.host.state):
+                 path.mkdir(mode=0o700)
+                 os.chown(path, account.pw_uid, account.pw_gid)
++            native.probe_runner_exec(self.host)
+         except BaseException:
+             shutil.rmtree(self.root)
+             raise
+@@ -216,12 +218,15 @@ class Allocation:
          return {'generation': self.generation}
 
      def decide_start(self, generation, allowed):
@@ -136,7 +200,7 @@ index 2630f84c5694be1beed7914d0301012c19e83a7c..400b37febde04eeee11065915f32ea6b
              self.stop()
              raise ValueError('Core did not authorize this native launch')
          _, identity, _, _, _ = self.prepared
-@@ -241,6 +245,7 @@ class Allocation:
+@@ -241,6 +246,7 @@ class Allocation:
                      self.exit_code = runner.poll()
                  self.drained.set()
              except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
@@ -144,7 +208,7 @@ index 2630f84c5694be1beed7914d0301012c19e83a7c..400b37febde04eeee11065915f32ea6b
                  self.stopped.set()
                  # A controller Stop can win before host launch. Accept only
                  # its exact receipt (or finish settling this same run).
-@@ -251,6 +256,7 @@ class Allocation:
+@@ -251,6 +257,7 @@ class Allocation:
 
          self.worker = threading.Thread(target=execute, daemon=True)
          self.worker.start()
@@ -152,7 +216,7 @@ index 2630f84c5694be1beed7914d0301012c19e83a7c..400b37febde04eeee11065915f32ea6b
          return None
 
      def observe(self):
-@@ -261,7 +267,16 @@ class Allocation:
+@@ -261,7 +268,16 @@ class Allocation:
              if self.exit_code is not None:
                  result['exitCode'] = self.exit_code
              return result
