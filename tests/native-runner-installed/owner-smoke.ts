@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { lstatSync, readFileSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import type { PluginEnvironmentTaskOperation } from "@paperclipai/plugin-sdk";
 import type { RunnerProviderLaunchRequirements } from "@paperclipai/paperclip-runner";
 
@@ -15,6 +15,64 @@ const credential = {type: "auth-file", provider: "codex", content: JSON.stringif
   tokens: { id_token: "fixture-id", access_token: "fixture-access", refresh_token: "fixture-refresh",
     account_id: selectedAccount },
 })} as const;
+
+function loadFixtureManifest() {
+  return import("../../../packages/plugins/sandbox-providers/devstack-native/src/manifest.js");
+}
+
+async function reportOwnerGuard() {
+  // Mirror the exact SDK fixture's guard for observation only. This check
+  // never opens the socket, starts the worker or changes any permissions.
+  const worker = "/opt/devstack/paperclip-native/dist/worker.js";
+  const socket = "/run/devstack-paperclip-native.sock";
+  const manifest = await loadFixtureManifest().then(module => module.default).catch(() => undefined);
+  const entrypoint = manifest ? join(pluginRoot, manifest.entrypoints.worker) : "";
+  const resolveEntrypoint = () => {
+    try { return entrypoint ? realpathSync(entrypoint) : undefined; } catch { return undefined; }
+  };
+  const resolved = resolveEntrypoint();
+  const stat = (path: string) => {
+    try { return lstatSync(path); } catch { return undefined; }
+  };
+  const checks: Record<string, boolean> = {
+    owner_enabled: process.env.PAPERCLIP_DEVSTACK_NATIVE_OWNER === "1",
+    manifest_loaded: manifest !== undefined,
+    manifest_id_exact: manifest?.id === "devstack.native-environment",
+    entrypoint_absolute: isAbsolute(entrypoint),
+    entrypoint_realpath_ok: resolved !== undefined,
+    entrypoint_realpath_exact: resolved === worker,
+  };
+  for (const [name, path] of [
+    ["worker_dist", "/opt/devstack/paperclip-native/dist"],
+    ["worker_bundle", "/opt/devstack/paperclip-native"],
+    ["worker_devstack", "/opt/devstack"],
+    ["opt", "/opt"],
+    ["run", "/run"],
+    ["root", "/"],
+  ]) {
+    const entry = stat(path);
+    checks[`${name}_lstat_ok`] = entry !== undefined;
+    checks[`${name}_directory`] = entry?.isDirectory() === true;
+    checks[`${name}_root_owned`] = entry?.uid === 0;
+    checks[`${name}_write_protected`] = !!entry && (entry.mode & 0o022) === 0;
+  }
+  const workerStat = stat(worker);
+  const socketStat = stat(socket);
+  checks.worker_lstat_ok = workerStat !== undefined;
+  checks.worker_regular = workerStat?.isFile() === true;
+  checks.worker_root_owned = workerStat?.uid === 0;
+  checks.worker_write_protected = !!workerStat && (workerStat.mode & 0o022) === 0;
+  checks.socket_lstat_ok = socketStat !== undefined;
+  checks.socket_unix = socketStat?.isSocket() === true;
+  checks.socket_root_owned = socketStat?.uid === 0;
+  checks.socket_other_denied = !!socketStat && (socketStat.mode & 0o007) === 0;
+  // Supplementary-group access is a connect prerequisite, outside Core's guard.
+  const uid = process.getuid?.();
+  checks.core_nonroot = uid !== undefined && uid !== 0;
+  checks.socket_group_writable = !!socketStat && (socketStat.mode & 0o020) !== 0;
+  checks.core_in_socket_group = !!socketStat && (process.getgroups?.().includes(socketStat.gid) ?? false);
+  console.log("SDK_OWNER_GUARD " + JSON.stringify(checks));
+}
 
 function installedInputs() {
   assert.equal(process.env.DEVSTACK_INSTALLED_SDK_OWNER_CI, "1", "explicit disposable installation required");
@@ -113,7 +171,7 @@ async function runInstalled() {
     { buildHostServices }, { createPluginWorkerManager }, { startRecoveryPostgres },
   ] = await Promise.all([
     import("drizzle-orm"), import("@paperclipai/db"), import("@paperclipai/plugin-sdk"), import("@paperclipai/paperclip-runner"),
-    import("../../../packages/plugins/sandbox-providers/devstack-native/src/manifest.js"),
+    loadFixtureManifest(),
     import("../services/environment-runtime.js"), import("../services/environments.js"),
     import("../services/native-runtime/plugin-runner-task.js"),
     import("../services/plugin-event-bus.js"), import("../services/plugin-host-services.js"),
@@ -241,4 +299,5 @@ async function runInstalled() {
   }
 }
 
-await runInstalled();
+if (process.argv[2] === "--owner-guard-preflight") await reportOwnerGuard();
+else await runInstalled();

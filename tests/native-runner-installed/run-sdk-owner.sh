@@ -39,7 +39,7 @@ assert_hash() { [[ $(sha256sum "$1" | cut -d' ' -f1) == "$2" ]] || fail "digest 
 git -C "$paperclip" diff --quiet || fail 'unstaged Paperclip changes'
 git -C "$source_root" diff --quiet || fail 'unstaged DevStack changes'
 [[ -z $(git -C "$paperclip" ls-files --others --exclude-standard) ]] || fail 'unexpected Paperclip source files'
-assert_hash "$smoke" fdfafe1b2c85cb975f4c302364e1e8c93b6c39484b368512acb5c04fa5ddc084
+assert_hash "$smoke" 99720cf395d1fcc3f957091b5cd0b7702fffcf911bcfc712ba55401592e697c5
 assert_hash /opt/devstack-pc01-codex/codex 880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971
 for rel in daemon/{paperclip_native_owner,paperclip_native_exec,project_executor_sessions,paperclip_pc01,paperclip_project_cap}.py \
   scripts/devstack-paperclip-native{.socket,-instance.service,-nginx.conf}; do
@@ -367,10 +367,14 @@ socket_installed=true
 sudo systemctl daemon-reload
 sudo systemctl start "$socket"
 assert_free_units "$unit"
+# ExecStartPre uses the same user, primary and supplementary groups,
+# environment and working directory as the smoke's ExecStart.
+[[ "$node_bin" =~ ^/[a-zA-Z0-9_./-]+$ ]] || fail 'unexpected Node path for systemd preflight'
 smoke_requested=true
 sudo systemd-run --unit="$unit" --description="$smoke_description" --wait --pipe --collect --uid="$core" \
   --property=Type=exec --property="SupplementaryGroups=$group" --property=RuntimeMaxSec=180 \
   --property=RuntimeDirectory=devstack-sdk-owner-smoke --property=RuntimeDirectoryMode=0700 \
+  --property="ExecStartPre=$node_bin --import tsx ${testfile#server/} --owner-guard-preflight" \
   --working-directory="$paperclip/server" \
   --setenv=PAPERCLIP_HOME=/run/devstack-sdk-owner-smoke \
   --setenv=DEVSTACK_INSTALLED_SDK_OWNER_CI=1 --setenv=PAPERCLIP_DEVSTACK_NATIVE_OWNER=1 \
