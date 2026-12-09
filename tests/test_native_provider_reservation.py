@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from test_paperclip_pc01 import AGENT, COMPANY, ISSUE, LOCAL, OTHER, POLICY, PROJECT, RUN, SID, GENERATION
 from test_paperclip_pc01 import authorized, use_disposable_registry
+import paperclip_admin as admin
 import paperclip_maintenance as maintenance
 import paperclip_native_exec as native
 import paperclip_pc01 as pilot
@@ -42,6 +43,7 @@ class PendingNativeStartTests(unittest.TestCase):
         self.approval = caps.project_binding(LOCAL, POLICY)
         self.cap = {'profile': 'developer', 'binding': self.approval, 'revision': 'd' * 32, 'draining': False}
         self.enterContext(patch.object(caps, 'read', return_value=self.cap))
+        self.enterContext(patch.object(caps, 'records', return_value=(self.cap, None)))
         use_disposable_registry(self, tmp)
 
         entry = authorized(SID, LOCAL, pilot.AGENT, GENERATION)
@@ -260,7 +262,7 @@ class PendingNativeStartTests(unittest.TestCase):
         self.assert_no_worker()
 
     @contextmanager
-    def staged_exec_peer(self, *, valid_cgroup=True, cap_change=False):
+    def staged_exec_peer(self, *, valid_cgroup=True, cap_change=False, mock_stop=True):
         """The real local admission and socket gates, with a substitute for systemd."""
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as checkout:
             checkout.settimeout(2)
@@ -275,6 +277,7 @@ class PendingNativeStartTests(unittest.TestCase):
                 listener.bind(str(target))
                 listener.listen(1)
                 (session.record / 'paperclip-pc01.json').write_text(json.dumps(paperclip))
+                session.output.touch()
                 sessions.Journal(self.base).save(sid, {**entry, 'state': 'starting', 'invocation': 'b' * 32})
                 checkout.connect(str(target))
                 cgroup.return_value = ['0::' + session.cgroup] if valid_cgroup else ['0::/other.service']
@@ -285,13 +288,20 @@ class PendingNativeStartTests(unittest.TestCase):
 
             def observe(session):
                 invocation = session.entry['invocation']
-                return ('active', invocation) if invocation else ('absent', None)
+                return ('active', invocation) if invocation and not self.drain.called else ('absent', None)
 
             confirmed = {'run_id': RUN, 'settlement': 'confirmed'}
+            stop_fixture = patch.object(sessions, 'stop_paperclip_run', return_value=confirmed) if mock_stop else nullcontext()
+            # The stand-in worker runs as the test user and retains its bound
+            # pathname. Only the kernel ownership/cleanup boundary is replaced.
+            def remove_channel(session):
+                (session.record / 'paperclip-lease.sock').unlink(missing_ok=True)
+
             with (patch.object(sessions.DurableSession, 'observe', observe),
                   patch.object(native, 'peer_cgroup') as cgroup,
                   patch.object(sessions, 'dispatch', side_effect=dispatch),
-                  patch.object(sessions, 'stop_paperclip_run', return_value=confirmed) as drain):
+                  patch.object(sessions, 'remove_channel', side_effect=remove_channel),
+                  stop_fixture as drain):
                 yield checkout, dispatched, drain
 
     def test_exact_stop_fences_a_live_exposed_stream_and_targets_only_its_marker(self):
@@ -445,3 +455,99 @@ class PendingNativeStartTests(unittest.TestCase):
                 sender.close()
                 with self.assertRaisesRegex(ValueError, 'descriptor'):
                     native.receive_app_descriptor(receiver)
+
+
+    def stop_from_admin(self):
+        def controller(argv, *, timeout):
+            return sessions.main(argv[4:])
+
+        with (patch.object(admin, 'require_admin_mode'),
+              patch.object(pilot, 'protected_bytes', side_effect=lambda path, limit: path.read_bytes()),
+              patch.object(sessions, 'run', side_effect=controller)):
+            return admin.stop({'project_id': LOCAL, 'session_id': SID, 'run_id': self.assignment.run_id})
+
+    @contextmanager
+    def disposable_controller(self):
+        original_journal = sessions.Journal.__init__
+
+        def disposable_journal(journal, base=self.base, *, recover=True):
+            original_journal(journal, base, recover=recover)
+
+        with (patch.object(sessions.Journal, '__init__', disposable_journal),
+              patch.object(sessions, 'wait_for_cleanup'),
+              patch.object(sessions.DurableSession, 'identity', return_value=None),
+              patch.object(sessions, 'require_tracked_resources')):
+            record = self.base / ('session-' + SID)
+            record.mkdir(exist_ok=True)
+            (record / 'identity-s.json').touch()
+            yield
+
+    def test_admin_stop_before_host_claim_fences_delayed_runner(self):
+        pending = self.reserve()
+        with self.staged_exec_peer(mock_stop=False), patch.object(sessions, 'wait_for_cleanup'):
+            with pending.exec_server(self.approve) as app:
+                self.assertEqual(self.stop_from_admin()['settlement'], 'confirmed')
+                with self.assertRaises(sessions.SessionError):
+                    pending.launch_native_runner(app, lambda: self.fail('Started after admin Stop'))
+        self.assertEqual(sessions.read_permit(self.permit), self.grant)
+
+    def test_admin_stop_waits_for_host_drain_and_fences_descriptor(self):
+        pending = self.reserve()
+        with self.staged_exec_peer(mock_stop=False), patch.object(sessions, 'wait_for_cleanup'):
+            with pending.exec_server(self.approve) as app:
+                pending.launch_native_runner(app, lambda: 'synthetic Runner')
+                refused = self.stop_from_admin()
+                self.assertEqual((refused['settlement'], refused['reason']), ('unconfirmed', 'unavailable'))
+                self.assertIsNone(pilot.read_settlement(RUN, SID))
+                self.assertTrue(pending.native_stop_requested())
+                self.drain.assert_not_called()
+                with self.assertRaisesRegex(sessions.SessionError, 'stream is unavailable'):
+                    pending.send_native_app_descriptor(app, None)
+                pending.fence()
+                pending.native_host_drained()
+                self.assertEqual(self.stop_from_admin()['settlement'], 'confirmed')
+        self.assertEqual(sessions.read_permit(self.permit), self.grant)
+
+    def test_revoke_waits_for_host_drain_with_grant_already_withdrawn(self):
+        pending = self.reserve()
+        with self.staged_exec_peer(mock_stop=False), self.disposable_controller():
+            with pending.exec_server(self.approve) as app:
+                pending.launch_native_runner(app, lambda: 'synthetic Runner')
+                with self.assertRaisesRegex(sessions.SessionError, 'host drain is unconfirmed'):
+                    sessions.main(['grant', 'none', LOCAL, pilot.AGENT])
+                self.assertIsNone(sessions.read_permit(self.permit))
+                self.assertIsNone(pilot.read_settlement(RUN, SID))
+                self.assertTrue(pending.native_stop_requested())
+                with self.assertRaisesRegex(sessions.SessionError, 'stream is unavailable'):
+                    pending.send_native_app_descriptor(app, None)
+                pending.fence()
+                pending.native_host_drained()
+                self.assertEqual(sessions.main(['grant', 'none', LOCAL, pilot.AGENT])['state'], 'revoked')
+        self.assertEqual(pilot.read_settlement(RUN, SID)['outcome'], 'revoked')
+
+    def test_grant_withdrawn_while_core_reply_is_pending_refuses_late_start(self):
+        pending = self.reserve()
+
+        def delayed(generation, *, deadline):
+            self.approve(generation, deadline=deadline)
+            self.assertEqual(sessions.main(['grant', 'none', LOCAL, pilot.AGENT])['state'], 'revoked')
+            return True
+
+        with self.disposable_controller(), patch.object(sessions, 'dispatch') as dispatch:
+            with self.assertRaises(sessions.ERRORS), pending.exec_server(delayed):
+                self.fail('A reply in flight started after grant withdrawal')
+            dispatch.assert_not_called()
+        self.assertIsNone(sessions.read_permit(self.permit))
+
+    def test_failed_host_fence_write_leaves_revoked_grant_unusable(self):
+        pending = self.reserve()
+        with self.staged_exec_peer(mock_stop=False), self.disposable_controller():
+            with pending.exec_server(self.approve) as app:
+                with patch.object(sessions, 'save_native_host_state', side_effect=OSError('fixture write failed')):
+                    with self.assertRaisesRegex(sessions.SessionError, 'host drain is unconfirmed'):
+                        sessions.main(['grant', 'none', LOCAL, pilot.AGENT])
+                self.assertIsNone(pilot.read_settlement(RUN, SID))
+                self.assertIsNone(sessions.read_permit(self.permit))
+                with self.assertRaisesRegex(sessions.SessionError, 'launch is no longer available'):
+                    pending.launch_native_runner(app, lambda: self.fail('Revoked grant allowed host launch'))
+        self.assertEqual(pilot.read_settlement(RUN, SID)['outcome'], 'revoked')

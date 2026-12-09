@@ -236,7 +236,6 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
     environment = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'HOME': str(host.home),
                    'CODEX_HOME': str(host.codex_home), 'PAPERCLIP_RUNNER_HOME_MODE': 'preconfigured',
                    'PAPERCLIP_RUNNER_BOOTSTRAP_TICKET': ticket}
-    process = None
     account = {'user': host.uid, 'group': host.gid, 'extra_groups': ()}
     try:
         with relay_listener(host) as (listener, relay_path):
@@ -259,27 +258,35 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
                     return spawn_runner(argv, host.home, environment, account)
 
                 process = reservation.launch_native_runner(app, spawn)
-                with serve_relay(listener, relay_path, host, process, reservation, app):
-                    yield process
+                try:
+                    with serve_relay(listener, relay_path, host, process, reservation, app):
+                        yield process
+                finally:
+                    try:
+                        reservation.fence()
+                    finally:
+                        drain_native_runner(process, host, account)
+                        reservation.native_host_drained()
     finally:
         if managed_auth is not None and not managed_auth._launching:
             managed_auth.forget()
-        if process is not None:
-            try:
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                process.terminate()
-                try:
-                    process.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=2)
-            # Preserve Runner's own lineage proof for the trusted App Server.
-            # The DevStack context already settled its separate executor.
-            subprocess.run([str(host.binary), 'reap-lineage', '--state-dir', str(host.state),
-                            '--runner-pid', str(process.pid)], cwd=host.home, **account,
-                           env={'PATH': '/usr/bin:/bin', 'HOME': str(host.home)},
-                           check=True, timeout=12, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+
+
+def drain_native_runner(process, host, account):
+    try:
+        process.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        process.terminate()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=2)
+    # Only the pinned Runner can confirm that its own App Server lineage drained.
+    subprocess.run([str(host.binary), 'reap-lineage', '--state-dir', str(host.state),
+                    '--runner-pid', str(process.pid)], cwd=host.home, **account,
+                   env={'PATH': '/usr/bin:/bin', 'HOME': str(host.home)},
+                   check=True, timeout=12, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
 
 
 def private_prp_path(run_id):

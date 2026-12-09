@@ -5,7 +5,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
-from contextlib import closing
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -105,6 +105,53 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
             self.assertEqual(app.recv(65536), b'{"result":{}}\n')
         self.assertEqual(survivor.recv(1), b'')
         self.assertEqual(checkout.recv(1), b'')
+
+    def test_launch_records_host_drain_before_executor_settlement_only_after_reap(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        identity = dict.fromkeys(('runnerInstanceId', 'environmentLeaseId', 'runId',
+                                  'normalizedSessionId', 'turnId', 'itemId'), 'fixture')
+        task = SimpleNamespace(run_id='fixture', lease_id='fixture', read_only=True)
+        binding = {'developer': [1200, 1201], 'pilot': [1202, 1203], 'executor': [None, 1204, 1205]}
+        for reaper_fails in (False, True):
+            with self.subTest(reaper_fails=reaper_fails):
+                home = root / str(reaper_fails)
+                home.mkdir()
+                host = SimpleNamespace(binary=home / 'runner', digest='fixture', home=home, codex_home=home,
+                                       state=home, uid=os.getuid(), gid=os.getgid(), verify=lambda: None)
+                events = []
+
+                @contextmanager
+                def exec_server(_authorize):
+                    try:
+                        yield object()
+                    finally:
+                        events.append('executor settlement')
+
+                def reap(argv, **kwargs):
+                    self.assertEqual(argv[1:], ['reap-lineage', '--state-dir', str(home), '--runner-pid', '234'])
+                    self.assertTrue(kwargs['check'])
+                    events.append('lineage reap')
+                    if reaper_fails:
+                        raise subprocess.CalledProcessError(1, 'fixture-reap')
+
+                reservation = SimpleNamespace(_assignment=task, _grant_binding=(None, binding), exec_server=exec_server,
+                                              launch_native_runner=lambda _app, spawn: spawn(),
+                                              fence=lambda: events.append('fence'),
+                                              native_host_drained=lambda: events.append('host proof'))
+                runner = SimpleNamespace(pid=234, wait=lambda **_: events.append('runner wait'))
+                failure = self.assertRaises(subprocess.CalledProcessError) if reaper_fails else nullcontext()
+                relay = nullcontext((None, Path('/run/fixture') / native.RELAY_SOCKET))
+                with (patch.object(native, 'relay_listener', return_value=relay),
+                      patch.object(native, 'serve_relay', return_value=nullcontext()),
+                      patch.object(native, 'spawn_runner', return_value=runner),
+                      patch.object(native.subprocess, 'run', side_effect=reap), failure):
+                    with native.launch_runner(reservation, None, host, ticket='fixture', identity=identity,
+                                              version='fixture', connect_url='ws://127.0.0.1:1/durableRecovery/connect'):
+                        self.assertEqual(events, [])
+                expected = ['fence', 'runner wait', 'lineage reap']
+                if not reaper_fails:
+                    expected.append('host proof')
+                self.assertEqual(events, [*expected, 'executor settlement'])
 
     @unittest.skipIf(os.geteuid() == 0, 'requires an unprivileged test peer')
     def test_unprivileged_peer_is_refused(self):

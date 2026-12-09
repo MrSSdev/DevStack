@@ -37,7 +37,7 @@ if __name__ == '__main__':
 
 import paperclip_native_exec as native
 from paperclip_pc01 import NativeTaskAssignment, json_object, load_policy, uuid
-from project_executor_sessions import PendingNativeStart, private_file, registry_lock
+from project_executor_sessions import ERRORS, PendingNativeStart, private_file, registry_lock
 from project_isolation_preflight import protected_control, protected_parents
 
 
@@ -235,12 +235,19 @@ class Allocation:
                 ) as runner:
                     self.process = runner
                     while runner.poll() is None and not self.stopped.wait(0.05):
-                        pass
+                        if self.reservation.native_stop_requested():
+                            self.stopped.set()
+                            break
                     self.exit_code = runner.poll()
                 self.drained.set()
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-                # Native proof is unknown after any failed launcher cleanup.
                 self.stopped.set()
+                # A controller Stop can win before host launch. Accept only
+                # its exact receipt (or finish settling this same run).
+                try:
+                    self.confirm_stop()
+                except ERRORS:
+                    pass
 
         self.worker = threading.Thread(target=execute, daemon=True)
         self.worker.start()
@@ -295,21 +302,24 @@ class Allocation:
         self.credential_observed = True
         return snapshot
 
+    def confirm_stop(self):
+        receipt = self.reservation.stop()
+        if receipt.get('settlement') != 'confirmed' or receipt.get('run_id') != self.scope['runId']:
+            raise ValueError('DevStack stop is unconfirmed')
+        self.drained.set()
+
     def stop(self):
         self.stopped.set()
         self.launch_spec = None
         if self.reservation is None:
             self.drained.set()
         else:
-            receipt = self.reservation.stop()
-            if receipt.get('settlement') != 'confirmed' or receipt.get('run_id') != self.scope['runId']:
-                raise ValueError('DevStack stop is unconfirmed')
-            if self.worker is None:
-                self.drained.set()
-            else:
+            self.reservation.fence()
+            if self.worker is not None:
                 self.worker.join(10)
-        if not self.drained.is_set():
-            raise ValueError('Native Runner stop is unconfirmed')
+                if self.worker.is_alive():
+                    raise ValueError('Native Runner stop is unconfirmed')
+            self.confirm_stop()
         if self.managed is not None and not self.managed._launching:
             self.managed.forget()
         return None

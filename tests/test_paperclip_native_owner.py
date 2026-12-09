@@ -79,7 +79,8 @@ class NativeOwnerTests(unittest.TestCase):
                                                 'selected-account', 'fixture-revision', synthetic_auth())
         target.managed.stage()
         target.managed.launching()
-        target.reservation = SimpleNamespace(stop=lambda: {'settlement': 'confirmed', 'run_id': target.scope['runId']})
+        target.reservation = SimpleNamespace(fence=lambda: None,
+                                             stop=lambda: {'settlement': 'confirmed', 'run_id': target.scope['runId']})
         auth_file = private / 'auth.json'
         rotated = synthetic_auth(segment='fixture-rotated')
         auth_file.write_text(rotated)
