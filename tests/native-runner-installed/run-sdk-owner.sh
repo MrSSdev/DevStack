@@ -21,8 +21,8 @@ case "$sdk_mode" in
     paperclip_tree=2e3829cb1d6f4dc8400d7918282534794bc2fafe
     ;;
   read-only)
-    devstack_revision=8509e409bc3fd3e3eab8ada710395c2d2e496fcd
-    devstack_tree=46306391f40c98df93ac6c07140d8fe49e0e1e68
+    devstack_revision=a8f9e8aec6a885bd6bc59e9379cded8d33c92ead
+    devstack_tree=fbb1f0da2fb611f2149188978c6d30a3ea8bfbe6
     : "${PC01_EVIDENCE_DIR:?verified evidence directory is required}"
     [[ -d $PC01_EVIDENCE_DIR && ! -L $PC01_EVIDENCE_DIR && -O $PC01_EVIDENCE_DIR ]] ||
       fail 'unexpected diagnostic evidence directory'
@@ -51,7 +51,7 @@ assert_hash() { [[ $(sha256sum "$1" | cut -d' ' -f1) == "$2" ]] || fail "digest 
 if [[ $sdk_mode == read-only ]]; then
   [[ $(git -C "$source_root" rev-parse HEAD) == "$devstack_revision" &&
      $(git -C "$source_root" rev-parse 'HEAD^{tree}') == "$devstack_tree" &&
-     $(git -C "$source_root" rev-parse 'HEAD^') == 35c4804e7a1adc8cda7532b0752a83324c49b2c4 ]] ||
+     $(git -C "$source_root" rev-parse 'HEAD^') == 3b7ae5c1357f582e9f468db830a254b102452ea6 ]] ||
     fail 'unexpected diagnostic RO revision or production parent'
   [[ $(jq -er '.revision' "$installed/core-release.json") == "$devstack_revision" ]] ||
     fail 'installed Core revision differs from RO candidate'
@@ -251,7 +251,7 @@ collect_native_owner_stages() {
   # Filter before retaining evidence. This also works if the exact owner unit
   # has already been collected by systemd after the Core watchdog.
   sudo journalctl --no-pager -q --output=cat --unit="$session@*.service" 2>/dev/null |
-    awk '/^SDK_OWNER_NATIVE_STAGE (decision_received|decision_refused|launch_thread_started|launch_thread_failed|relay_ready|executor_enqueued|executor_connected|executor_verified|runner_spawned|runner_listener_verified|runner_exited_before_listener|relay_peer_verified|descriptor_sent|relay_handoff_failed)$/ { print }
+    awk '/^SDK_OWNER_NATIVE_STAGE (decision_received|decision_refused|launch_thread_started|launch_thread_failed|relay_ready|executor_enqueued|executor_connected|executor_verified|runner_spawned|runner_listener_verified|runner_identity_confirmed|runner_identity_unconfirmed|runner_exited_before_listener|relay_peer_verified|descriptor_sent|relay_handoff_failed)$/ { print }
     /^SDK_OWNER_NATIVE_STAGE pre_spawn_(bridge|auth_stage|host_claim|auth_launch|popen)_(timeout|busy|permission|already_exists|not_found|exec_format|storage|os_error|deadline|guard_refused|invalid_state|operation_error)$/ { print }
     /^SDK_OWNER_NATIVE_STAGE (probe_(ok|spawn_error|exit_nonzero|timeout)|(probe|popen)_permission_(cwd|executable|setup|stdio|unknown)_(eacces|eperm))$/ { print }'
 }
@@ -276,6 +276,9 @@ cleanup() {
       if [[ $status == 0 ]]; then status=1; fi
     elif [[ $status == 0 ]] && ! grep -Fxq 'SDK_OWNER_NATIVE_STAGE probe_ok' "$PC01_EVIDENCE_DIR/native-owner-stages.txt"; then
       printf 'SDK_OWNER_NATIVE_OBSERVATION spawn_probe_unconfirmed\n' >> "$PC01_EVIDENCE_DIR/native-owner-stages.txt"
+      status=1
+    elif [[ $status == 0 ]] && ! grep -Fxq 'SDK_OWNER_NATIVE_STAGE runner_identity_confirmed' "$PC01_EVIDENCE_DIR/native-owner-stages.txt"; then
+      printf 'SDK_OWNER_NATIVE_OBSERVATION identity_unconfirmed\n' >> "$PC01_EVIDENCE_DIR/native-owner-stages.txt"
       status=1
     elif [[ $status == 0 ]] && ! grep -Fxq 'SDK_OWNER_NATIVE_STAGE runner_listener_verified' "$PC01_EVIDENCE_DIR/native-owner-stages.txt"; then
       printf 'SDK_OWNER_NATIVE_OBSERVATION listener_unconfirmed\n' >> "$PC01_EVIDENCE_DIR/native-owner-stages.txt"

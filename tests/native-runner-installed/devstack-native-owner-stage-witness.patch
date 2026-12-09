@@ -1,5 +1,5 @@
 diff --git a/daemon/paperclip_native_exec.py b/daemon/paperclip_native_exec.py
-index edc272fc4e42e52d440472556d47e304f35b5af5..af520a97c1cdd043ce67ee307d3ecca29981bed6 100644
+index edc272fc4e42e52d440472556d47e304f35b5af5..ed6b7edd36156d1382ca55289fe8ca73aa1599e1 100644
 --- a/daemon/paperclip_native_exec.py
 +++ b/daemon/paperclip_native_exec.py
 @@ -3,6 +3,7 @@
@@ -150,7 +150,33 @@ index edc272fc4e42e52d440472556d47e304f35b5af5..af520a97c1cdd043ce67ee307d3ecca2
  def spawn_runner(argv, cwd, environment, account):
      return subprocess.Popen(argv, cwd=cwd, env=environment, **account, close_fds=True,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-@@ -392,10 +491,13 @@ def serve_relay(listener, endpoint, host, runner, reservation, app):
+@@ -362,6 +461,25 @@ def relay_arguments(endpoint):
+     return [PYTHON, '-I', '-S', INSTALLED_RELAY, '--receive', str(endpoint)]
+
+
++def observe_runner_identity(runner, host):
++    # Test-only, from the Popen object whose listener was just verified.
++    if runner.pid <= 1 or runner.poll() is not None:
++        return False
++    try:
++        lines = Path(f'/proc/{runner.pid}/status').read_text().splitlines()
++        status = dict(line.split(':', 1) for line in lines if ':' in line)
++        usable_caps = int(status['CapEff'], 16) | int(status['CapPrm'], 16) | int(status['CapAmb'], 16)
++        return (host.uid > 0 and host.gid > 0
++                and tuple(map(int, status['Uid'].split())) == (host.uid,) * 4
++                and tuple(map(int, status['Gid'].split())) == (host.gid,) * 4
++                and not status['Groups'].strip()
++                and not usable_caps & (1 << 7)
++                and status['NoNewPrivs'].strip() == '1'
++                and runner.poll() is None)
++    except (OSError, KeyError, ValueError):
++        return False
++
++
+ def verify_relay_peer(peer, endpoint, host, runner):
+     pid, uid, gid = struct.unpack('3i', peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+     if pid <= 1 or (uid, gid) != (host.uid, host.gid) or runner.poll() is not None:
+@@ -392,10 +510,13 @@ def serve_relay(listener, endpoint, host, runner, reservation, app):
              peer, _ = listener.accept()
              with peer:
                  verify_relay_peer(peer, endpoint, host, runner)
@@ -165,7 +191,7 @@ index edc272fc4e42e52d440472556d47e304f35b5af5..af520a97c1cdd043ce67ee307d3ecca2
              return
 
 diff --git a/daemon/paperclip_native_owner.py b/daemon/paperclip_native_owner.py
-index 2630f84c5694be1beed7914d0301012c19e83a7c..772aeefc28fe18261c4a62825d5344501fc4c9f2 100644
+index 2630f84c5694be1beed7914d0301012c19e83a7c..0a2cf004d67a453324dd67916ecc27fa1911f414 100644
 --- a/daemon/paperclip_native_owner.py
 +++ b/daemon/paperclip_native_owner.py
 @@ -127,6 +127,7 @@ class Allocation:
@@ -216,7 +242,7 @@ index 2630f84c5694be1beed7914d0301012c19e83a7c..772aeefc28fe18261c4a62825d534450
          return None
 
      def observe(self):
-@@ -261,7 +268,16 @@ class Allocation:
+@@ -261,7 +268,18 @@ class Allocation:
              if self.exit_code is not None:
                  result['exitCode'] = self.exit_code
              return result
@@ -226,6 +252,8 @@ index 2630f84c5694be1beed7914d0301012c19e83a7c..772aeefc28fe18261c4a62825d534450
 +        if self.listener_observation is None:
 +            if listening:
 +                self.listener_observation = b'runner_listener_verified'
++                native.report_native_stage(b'runner_identity_confirmed' if native.observe_runner_identity(process, self.host)
++                                           else b'runner_identity_unconfirmed')
 +            elif process is not None and process.returncode is not None:
 +                self.listener_observation = b'runner_exited_before_listener'
 +            if self.listener_observation is not None:

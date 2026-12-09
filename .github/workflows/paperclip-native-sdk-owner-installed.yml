@@ -50,8 +50,8 @@ jobs:
             "$src/devstack-native-owner-stage-witness.patch" \
             tests/fixtures/paperclip-pc01/installed-ci.sh | tar -xf - -C "$assets"
           # The RO fixture and the reviewed #168 product have separate histories.
-          payload=35c4804e7a1adc8cda7532b0752a83324c49b2c4
-          payload_tree=4483192782870d8e14f37845fe05c4b4fd53ae9d
+          payload=3b7ae5c1357f582e9f468db830a254b102452ea6
+          payload_tree=8b31e4e0fd8661bdcc0d67469ccfbcbc627d14cc
           if ! git cat-file -e "$payload^{commit}"; then
             git fetch --no-tags --depth=1 https://github.com/MrSSdev/DevStack.git "$payload"
           fi
@@ -68,9 +68,9 @@ jobs:
           [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted && $EUID != 0 ]]
           [[ $SDK_OWNER_SMOKE_MODE == read-only && $INSTALL_MODE == fresh ]]
           witness="$assets/$src/devstack-native-owner-stage-witness.patch"
-          printf '%s  %s\n' 73ee0eb04e352dae130047ea46ef806b750924e86dd827e1ee3ee6bf373c39c3 "$witness" | sha256sum --check
+          printf '%s  %s\n' cc26528b726b10ab79345a69eca77b48fb876d84d3ba606a6ec4bd42a42ae273 "$witness" | sha256sum --check
           git apply --index "$witness"
-          diagnostic_tree=46306391f40c98df93ac6c07140d8fe49e0e1e68
+          diagnostic_tree=fbb1f0da2fb611f2149188978c6d30a3ea8bfbe6
           test "$(git write-tree)" = "$diagnostic_tree"
           diagnostic=$(
             GIT_AUTHOR_NAME='DevStack CI' GIT_AUTHOR_EMAIL='ci@devstack.invalid' GIT_AUTHOR_DATE='2026-12-09T00:00:00Z' \
@@ -78,7 +78,7 @@ jobs:
               git -c commit.gpgSign=false -c i18n.commitEncoding=UTF-8 commit-tree "$diagnostic_tree" -p "$payload" \
                 -m 'Test-only native SDK owner stage witness'
           )
-          test "$diagnostic" = 8509e409bc3fd3e3eab8ada710395c2d2e496fcd
+          test "$diagnostic" = a8f9e8aec6a885bd6bc59e9379cded8d33c92ead
           git switch --detach "$diagnostic"
           test "$(git rev-parse 'HEAD^')" = "$payload"
           test "$(git rev-parse 'HEAD^{tree}')" = "$diagnostic_tree"
