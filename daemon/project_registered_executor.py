@@ -588,7 +588,7 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
             if mode == NATIVE_EXEC:
                 # Connect only after main releases the registry lock. The
                 # owner can then verify the exact invocation before handoff.
-                return prepare_checkout(resources, session.record, pinned.fds[0], mapping, paperclip, readonly=readonly)
+                return prepare_checkout(resources, pinned.fds[0], mapping, paperclip, readonly=readonly)
             connect_worker_lease(session.record)
         if mode in CODEX_MODES:
             from paperclip_codex_fixture import prepare

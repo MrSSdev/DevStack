@@ -1066,6 +1066,24 @@ def publish_paperclip_settlement(session, pilot):
 NATIVE_HOST_STATE = 'paperclip-native-host.json'
 
 
+def native_lease_path(marker):
+    from paperclip_pc01 import uuid
+
+    return RUNTIME / 'devstack-pc-leases' / uuid(marker['run_id'])
+
+
+def native_lease_socket(marker):
+    path = native_lease_path(marker)
+    try:
+        private_directory(path.parent)
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISSOCK(info.st_mode):
+        raise SessionError('Unexpected native Exec Server lease')
+    return path
+
+
 def native_host_state(record, marker):
     if marker.get('native_host_fence') is not True:
         raise SessionError('Native Runner host drain evidence is unavailable')
@@ -1091,6 +1109,17 @@ def save_native_host_state(record, marker, state):
     replace_private(record / NATIVE_HOST_STATE, encoded({'run_id': marker['run_id'], 'state': state}))
 
 
+def record_native_host_drain(record, marker):
+    if read_paperclip_marker(record) != marker:
+        raise SessionError('Native Runner invocation changed')
+    state = native_host_state(record, marker)
+    if state == 'drained':
+        return
+    if state not in ('launching', 'stopping'):
+        raise SessionError('Unexpected native Runner drain')
+    save_native_host_state(record, marker, 'drained')
+
+
 def fence_native_host(session, marker):
     if marker is None:
         return True
@@ -1098,16 +1127,26 @@ def fence_native_host(session, marker):
 
     if marker.get('mode') != MODE:
         return True
+    # The exact worker lease lives on /run. Withdraw it before updating the
+    # durable host state so a failed journal write cannot authorize a start
+    # or release of an already connected stream. The grant is independent.
+    lease_error = None
+    try:
+        lease = native_lease_socket(marker)
+        if lease is not None:
+            lease.unlink()
+    except ERRORS as exc:
+        lease_error = exc
     state = native_host_state(session.record, marker)
     if state == 'ready':
         save_native_host_state(session.record, marker, 'drained')
-        return True
-    if state == 'launching':
+    elif state == 'launching':
         save_native_host_state(session.record, marker, 'stopping')
+    if lease_error is not None:
+        raise lease_error
     if state == 'drained':
         sync_directory(session.record)
-        return True
-    return False
+    return state in ('ready', 'drained')
 
 
 def read_paperclip_marker(record):
@@ -1161,7 +1200,8 @@ def paperclip_run(session):
     return invocation
 
 
-def stop_paperclip_run(sid, run_id, output_fd=None, *, expected_marker=None, outcome='stopped', proof=None):
+def stop_paperclip_run(sid, run_id, output_fd=None, *, expected_marker=None, outcome='stopped', proof=None,
+                      native_host_reaped=False):
     from paperclip_pc01 import read_settlement, uuid
 
     identifier(sid)
@@ -1191,6 +1231,10 @@ def stop_paperclip_run(sid, run_id, output_fd=None, *, expected_marker=None, out
             if historical is None:
                 raise
             return historical
+        if native_host_reaped:
+            if expected_marker is None:
+                raise SessionError('Native Runner drain requires the exact invocation')
+            record_native_host_drain(record, expected_marker)
         return settle_paperclip(journal, session, run_id, output_fd, outcome=outcome, proof=proof)
 
 
@@ -1221,6 +1265,7 @@ class PendingNativeStart:
         self._native_session = None
         self._runner_launched = False
         self._native_app_sent = False
+        self._native_host_reaped = False
         with update_read_lock(), registry_lock(blocking=False):
             require_current_installation()
             self._admission_revision = require_open()
@@ -1362,6 +1407,7 @@ class PendingNativeStart:
                                 or current.entry['state'] not in {'starting', 'running'}
                                 or current.request()['profile'] != self._assignment.profile
                                 or paperclip_run(current) != marker or not permitted(current)
+                                or native_lease_socket(marker) is None
                                 or current.entry.get('paperclip_binding') != marker['paperclip_binding']
                                 or cap['profile'] != self._assignment.profile
                                 or not allows(cap, self._assignment.profile,
@@ -1407,7 +1453,7 @@ class PendingNativeStart:
         return native_host_state(record, self._native_marker)
 
     def launch_native_runner(self, app, spawn):
-        """Claim one local launch, ordered with controller Stop."""
+        """Create one native Runner process, ordered with controller Stop."""
         from paperclip_pc01 import admission_time_left, require_worker_window
 
         self._require_owner()
@@ -1416,15 +1462,18 @@ class PendingNativeStart:
                     or app.fileno() < 0):
                 raise SessionError('Native Runner launch is no longer available')
             with registry_lock(blocking=False):
-                if self._native_state() != 'ready' or not permitted(self._native_session):
+                if (self._native_state() != 'ready' or native_lease_socket(self._native_marker) is None
+                        or not permitted(self._native_session)):
                     raise SessionError('Native Runner launch is no longer available')
                 admission_time_left(self._deadline)
                 require_worker_window(self._native_marker)
-                # A Stop after this claim cannot confirm until the launched
-                # host and its lineage have drained.
+                # Keep process creation in the same critical section as the
+                # durable claim. The callback only starts Popen; Runner
+                # readiness, relay handoff and cleanup run after unlocking.
                 save_native_host_state(self._native_record(), self._native_marker, 'launching')
+                process = spawn()
                 self._runner_launched = True
-            return spawn()
+                return process
 
     def send_native_app_descriptor(self, app, peer):
         """Release the stream to the verified relay, ordered with exact Stop."""
@@ -1434,7 +1483,8 @@ class PendingNativeStart:
         with self._lock, registry_lock(blocking=False):
             if (self._stopped or not self._runner_launched or self._native_app_sent
                     or app is not self._native_app or app.fileno() < 0
-                    or self._native_state() != 'launching' or not permitted(self._native_session)):
+                    or self._native_state() != 'launching' or native_lease_socket(self._native_marker) is None
+                    or not permitted(self._native_session)):
                 raise SessionError('Native Exec Server stream is unavailable')
             require_worker_window(self._native_marker)
             self._native_app_sent = True
@@ -1445,16 +1495,20 @@ class PendingNativeStart:
     def native_stop_requested(self):
         self._require_owner()
         try:
-            return self._native_state() != 'launching' or not permitted(self._native_session)
+            return (self._native_state() != 'launching' or native_lease_socket(self._native_marker) is None
+                    or not permitted(self._native_session))
         except ERRORS:
             return True
 
     def native_host_drained(self):
         self._require_owner()
-        with self._lock, registry_lock():
-            if not self._runner_launched or self._native_state() not in ('launching', 'stopping'):
+        with self._lock:
+            if not self._runner_launched:
                 raise SessionError('Unexpected native Runner drain')
-            save_native_host_state(self._native_record(), self._native_marker, 'drained')
+            # Only this live owner can retry persistence of its verified reap.
+            self._native_host_reaped = True
+            with registry_lock():
+                record_native_host_drain(self._native_record(), self._native_marker)
 
     def _fence(self):
         from paperclip_native_exec import close_stream
@@ -1480,7 +1534,8 @@ class PendingNativeStart:
             self._fence()
             if self._handed_off:
                 if self._native_marker is not None:
-                    return stop_paperclip_run(self._ending['session_id'], run_id, expected_marker=self._native_marker)
+                    return stop_paperclip_run(self._ending['session_id'], run_id, expected_marker=self._native_marker,
+                                              native_host_reaped=self._native_host_reaped)
                 return stop_paperclip_run(self._ending['session_id'], run_id)
             with registry_lock(blocking=False):
                 require_current_installation()
@@ -2030,12 +2085,21 @@ def enqueue(journal, session, identity, binding, *, listener=None, paperclip=Non
     try:
         if paperclip is not None:
             endpoint = session.record / 'paperclip-lease.sock'
+            native = paperclip.get('native_host_fence') is True
+            if native:
+                # Persist the exact marker first so a partial setup still has
+                # an owner and can be cleaned up without scanning /run.
+                replace_private(session.record / 'paperclip-pc01.json', encoded(paperclip))
+                endpoint = native_lease_path(paperclip)
+                endpoint.parent.mkdir(mode=0o700, exist_ok=True)
+                private_directory(endpoint.parent)
             listener.bind(str(endpoint))
             # The private reservation protects the host name. The trusted
             # pilot launcher attaches before dropping credentials.
             endpoint.chmod(0o600)
             listener.listen(1)
-            replace_private(session.record / 'paperclip-pc01.json', encoded(paperclip))
+            if not native:
+                replace_private(session.record / 'paperclip-pc01.json', encoded(paperclip))
         fd = os.open(session.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
         os.close(fd)
         sync_directory(session.record)

@@ -1,10 +1,13 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 import json
 import os
 from pathlib import Path
 import socket
+import sys
 import tempfile
+from threading import Event
 import time
 from types import SimpleNamespace
 import unittest
@@ -26,7 +29,9 @@ class PendingNativeStartTests(unittest.TestCase):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.base = tmp / 'sessions'
         self.enterContext(patch.object(sessions, 'SESSION_STATE', self.base))
-        self.enterContext(patch.object(sessions, 'RUNTIME', tmp / 'runtime'))
+        runtime = tmp / 'runtime'
+        runtime.mkdir()
+        self.enterContext(patch.object(sessions, 'RUNTIME', runtime))
         self.enterContext(patch.object(sessions, 'PERMITS', tmp / 'permits'))
         self.enterContext(patch.object(sessions, 'update_read_lock', nullcontext))
         self.enterContext(patch.object(sessions, 'private_directory'))
@@ -34,6 +39,7 @@ class PendingNativeStartTests(unittest.TestCase):
         self.enterContext(patch.object(sessions, 'read_control_json', side_effect=lambda path: json.loads(path.read_text())))
         self.enterContext(patch.object(sessions.DurableSession, 'observe', return_value=('absent', None)))
         self.verify = self.enterContext(patch.object(sessions, 'verified_binding'))
+        self.enqueue_impl = sessions.enqueue
         self.enqueue = self.enterContext(patch.object(sessions, 'enqueue'))
         self.drain = self.enterContext(patch.object(sessions, 'drain_known'))
         self.enterContext(patch.object(sessions, 'installed_core', return_value=SimpleNamespace(
@@ -273,18 +279,20 @@ class PendingNativeStartTests(unittest.TestCase):
                 self.assertEqual(profile, self.assignment.profile)
                 entry = session.entry
                 session.record.mkdir(exist_ok=True)
-                target = session.record / 'paperclip-lease.sock'
-                listener.bind(str(target))
-                listener.listen(1)
-                (session.record / 'paperclip-pc01.json').write_text(json.dumps(paperclip))
-                session.output.touch()
-                sessions.Journal(self.base).save(sid, {**entry, 'state': 'starting', 'invocation': 'b' * 32})
+                return self.enqueue_impl(journal, session, entry['identity'], entry['binding'],
+                                         listener=listener, paperclip=paperclip)
+
+            def start_unit(session):
+                paperclip = sessions.paperclip_run(session)
+                target = sessions.native_lease_socket(paperclip)
+                self.assertIsNotNone(target)
+                sessions.Journal(self.base).save(session.session_id, {**session.entry, 'invocation': 'b' * 32})
                 checkout.connect(str(target))
                 cgroup.return_value = ['0::' + session.cgroup] if valid_cgroup else ['0::/other.service']
                 if cap_change:
                     self.cap['revision'] = 'e' * 32
                 dispatched.append(paperclip)
-                return {'state': 'starting'}
+                return SimpleNamespace(returncode=0)
 
             def observe(session):
                 invocation = session.entry['invocation']
@@ -292,15 +300,10 @@ class PendingNativeStartTests(unittest.TestCase):
 
             confirmed = {'run_id': RUN, 'settlement': 'confirmed'}
             stop_fixture = patch.object(sessions, 'stop_paperclip_run', return_value=confirmed) if mock_stop else nullcontext()
-            # The stand-in worker runs as the test user and retains its bound
-            # pathname. Only the kernel ownership/cleanup boundary is replaced.
-            def remove_channel(session):
-                (session.record / 'paperclip-lease.sock').unlink(missing_ok=True)
-
             with (patch.object(sessions.DurableSession, 'observe', observe),
+                  patch.object(sessions.DurableSession, 'enqueue', start_unit),
                   patch.object(native, 'peer_cgroup') as cgroup,
                   patch.object(sessions, 'dispatch', side_effect=dispatch),
-                  patch.object(sessions, 'remove_channel', side_effect=remove_channel),
                   stop_fixture as drain):
                 yield checkout, dispatched, drain
 
@@ -317,7 +320,7 @@ class PendingNativeStartTests(unittest.TestCase):
             self.assertEqual(len(dispatched), 1)
             for call in drain.call_args_list:
                 self.assertEqual(call.args, (SID, RUN))
-                self.assertEqual(call.kwargs, {'expected_marker': dispatched[0]})
+                self.assertEqual(call.kwargs, {'expected_marker': dispatched[0], 'native_host_reaped': False})
 
     def test_stop_during_bridge_startup_never_returns_an_app_descriptor(self):
         pending = self.reserve()
@@ -346,7 +349,7 @@ class PendingNativeStartTests(unittest.TestCase):
                     self.fail('A stopped reservation returned an App descriptor')
             self.assertEqual(checkout.recv(1), b'')
             for call in drain.call_args_list:
-                self.assertEqual(call.kwargs, {'expected_marker': dispatched[0]})
+                self.assertEqual(call.kwargs, {'expected_marker': dispatched[0], 'native_host_reaped': False})
 
     def test_wrong_cgroup_is_never_handed_to_the_app(self):
         pending = self.reserve()
@@ -354,7 +357,7 @@ class PendingNativeStartTests(unittest.TestCase):
             with self.assertRaisesRegex(sessions.SessionError, 'Unexpected native Exec Server invocation'):
                 with pending.exec_server(self.approve):
                     self.fail('Unbound worker stream was exposed')
-            drain.assert_called_once_with(SID, RUN, expected_marker=dispatched[0])
+            drain.assert_called_once_with(SID, RUN, expected_marker=dispatched[0], native_host_reaped=False)
 
     def test_exact_read_only_stream_and_stop(self):
         self.assignment = replace(self.assignment, read_only=True)
@@ -370,7 +373,7 @@ class PendingNativeStartTests(unittest.TestCase):
             self.assertEqual(len(dispatched), 1)
             for call in drain.call_args_list:
                 self.assertEqual(call.args, (SID, RUN))
-                self.assertEqual(call.kwargs, {'expected_marker': dispatched[0]})
+                self.assertEqual(call.kwargs, {'expected_marker': dispatched[0], 'native_host_reaped': False})
 
     def test_cap_revision_between_dispatch_and_stream_attachment_refuses_release(self):
         pending = self.reserve()
@@ -378,7 +381,7 @@ class PendingNativeStartTests(unittest.TestCase):
             with self.assertRaisesRegex(sessions.SessionError, 'Unexpected native Exec Server invocation'):
                 with pending.exec_server(self.approve):
                     self.fail('A changed cap released the worker stream')
-            drain.assert_called_once_with(SID, RUN, expected_marker=dispatched[0])
+            drain.assert_called_once_with(SID, RUN, expected_marker=dispatched[0], native_host_reaped=False)
 
     def test_no_stream_after_stop_wins_against_pending_core_reply(self):
         pending = self.reserve()
@@ -404,17 +407,20 @@ class PendingNativeStartTests(unittest.TestCase):
                 with pending.exec_server(self.approve):
                     pass
             self.assertEqual(checkout.recv(1), b'')
-            drain.assert_called_once_with(SID, RUN, expected_marker=dispatched[0])
+            drain.assert_called_once_with(SID, RUN, expected_marker=dispatched[0], native_host_reaped=False)
 
-    def test_host_spawn_uses_live_app_endpoint_once_and_outside_registry(self):
+    def test_host_spawn_holds_registry_and_uses_live_app_endpoint_once(self):
         pending = self.reserve()
         with self.staged_exec_peer():
             with pending.exec_server(self.approve) as app:
                 def spawn():
-                    with sessions.registry_lock(blocking=False):
-                        return 'fresh-runner'
+                    with self.assertRaises(BlockingIOError), sessions.registry_lock(blocking=False):
+                        self.fail('The launch callback reacquired the registry lock')
+                    return 'fresh-runner'
 
                 self.assertEqual(pending.launch_native_runner(app, spawn), 'fresh-runner')
+                with sessions.registry_lock(blocking=False):
+                    self.assertTrue(app.fileno() >= 0)
                 with self.assertRaisesRegex(sessions.SessionError, 'launch is no longer available'):
                     pending.launch_native_runner(app, spawn)
 
@@ -491,6 +497,66 @@ class PendingNativeStartTests(unittest.TestCase):
                     pending.launch_native_runner(app, lambda: self.fail('Started after admin Stop'))
         self.assertEqual(sessions.read_permit(self.permit), self.grant)
 
+    def test_launch_wins_panel_stop_order_until_process_created(self):
+        pending = self.reserve()
+        spawning, stop_blocked = Event(), Event()
+        registry_lock = sessions.registry_lock
+
+        @contextmanager
+        def observe_lock(*, blocking=True):
+            try:
+                with registry_lock(blocking=blocking):
+                    yield
+            except BlockingIOError:
+                stop_blocked.set()
+                raise
+
+        def press_stop():
+            self.assertTrue(spawning.wait(3))
+            return self.stop_from_admin()
+
+        def spawn():
+            self.assertEqual(pending._native_state(), 'launching')
+            spawning.set()
+            self.assertTrue(stop_blocked.wait(3), 'panel Stop passed the registry lock before process creation')
+            return native.spawn_runner([sys.executable, '-c', 'pass'], self.base, {}, {})
+
+        with self.staged_exec_peer(mock_stop=False), patch.object(sessions, 'wait_for_cleanup'):
+            with pending.exec_server(self.approve) as app:
+                with ThreadPoolExecutor(max_workers=1) as caller, patch.object(sessions, 'registry_lock', observe_lock):
+                    reply = caller.submit(press_stop)
+                    process = pending.launch_native_runner(app, spawn)
+                    self.addCleanup(process.wait, 3)
+                    self.assertEqual(reply.result(timeout=3)['settlement'], 'unconfirmed')
+                self.assertEqual(self.stop_from_admin()['settlement'], 'unconfirmed')
+                self.assertTrue(pending.native_stop_requested())
+                self.assertIsNone(pilot.read_settlement(RUN, SID))
+                with sessions.registry_lock(blocking=False):
+                    self.assertGreater(process.pid, 1)
+                self.assertEqual(process.wait(timeout=3), 0)
+                pending.fence()
+                pending.native_host_drained()
+                self.assertEqual(self.stop_from_admin()['settlement'], 'confirmed')
+
+    def test_spawn_error_unlocks_registry_without_granting_stream_or_claiming_drain(self):
+        pending = self.reserve()
+
+        def spawn():
+            return native.spawn_runner([str(self.base / 'missing-fixture-executable')], self.base, {}, {})
+
+        with self.staged_exec_peer(mock_stop=False), patch.object(sessions, 'wait_for_cleanup'):
+            with self.assertRaisesRegex(sessions.SessionError, 'host drain is unconfirmed'):
+                with pending.exec_server(self.approve) as app:
+                    with self.assertRaises(FileNotFoundError):
+                        pending.launch_native_runner(app, spawn)
+                    with sessions.registry_lock(blocking=False):
+                        self.assertEqual(pending._native_state(), 'launching')
+                    with self.assertRaisesRegex(sessions.SessionError, 'stream is unavailable'):
+                        pending.send_native_app_descriptor(app, None)
+                    self.assertEqual(self.stop_from_admin()['settlement'], 'unconfirmed')
+                    self.assertIsNone(pilot.read_settlement(RUN, SID))
+        self.assertEqual(sessions.read_permit(self.permit), self.grant)
+
     def test_admin_stop_waits_for_host_drain_and_fences_descriptor(self):
         pending = self.reserve()
         with self.staged_exec_peer(mock_stop=False), patch.object(sessions, 'wait_for_cleanup'):
@@ -507,6 +573,71 @@ class PendingNativeStartTests(unittest.TestCase):
                 pending.native_host_drained()
                 self.assertEqual(self.stop_from_admin()['settlement'], 'confirmed')
         self.assertEqual(sessions.read_permit(self.permit), self.grant)
+
+    @contextmanager
+    def fail_host_state_write(self):
+        replace_private = sessions.replace_private
+
+        def fail_before_replace(path, payload, **kwargs):
+            if path.name == sessions.NATIVE_HOST_STATE:
+                raise OSError('host state write failed before rename')
+            return replace_private(path, payload, **kwargs)
+
+        with patch.object(sessions, 'replace_private', side_effect=fail_before_replace):
+            yield
+
+    def test_admin_stop_write_failure_fences_pending_host_and_preserves_grant(self):
+        pending = self.reserve()
+        with self.staged_exec_peer(mock_stop=False), patch.object(sessions, 'wait_for_cleanup'):
+            with pending.exec_server(self.approve) as app:
+                with self.fail_host_state_write():
+                    self.assertEqual(self.stop_from_admin()['settlement'], 'unconfirmed')
+                self.assertEqual(pending._native_state(), 'ready')
+                self.assertIsNone(pilot.read_settlement(RUN, SID))
+                self.assertIsNone(sessions.native_lease_socket(pending._native_marker))
+                with self.assertRaisesRegex(sessions.SessionError, 'launch is no longer available'):
+                    pending.launch_native_runner(app, lambda: self.fail('Stopped run opened a host'))
+                self.assertEqual(sessions.read_permit(self.permit), self.grant)
+        with self.assertRaisesRegex(pilot.Refused, 'already claimed'):
+            self.reserve()
+        self.assignment = replace(self.assignment, run_id=OTHER)
+        with self.reserve().admit(self.approve) as (_, session):
+            self.assertEqual(session.request(), self.grant['request'])
+
+    def test_admin_stop_write_failure_fences_connected_host_stream(self):
+        pending = self.reserve()
+        with self.staged_exec_peer(mock_stop=False), patch.object(sessions, 'wait_for_cleanup'):
+            with pending.exec_server(self.approve) as app:
+                pending.launch_native_runner(app, lambda: 'synthetic Runner')
+                with self.fail_host_state_write():
+                    self.assertEqual(self.stop_from_admin()['settlement'], 'unconfirmed')
+                self.assertEqual(pending._native_state(), 'launching')
+                self.assertIsNone(pilot.read_settlement(RUN, SID))
+                self.assertTrue(pending.native_stop_requested())
+                sender, receiver = (self.enterContext(peer) for peer in socket.socketpair())
+                with self.assertRaisesRegex(sessions.SessionError, 'stream is unavailable'):
+                    pending.send_native_app_descriptor(app, sender)
+                sender.close()
+                with self.assertRaisesRegex(ValueError, 'descriptor'):
+                    native.receive_app_descriptor(receiver)
+                pending.fence()
+                pending.native_host_drained()
+        self.assertEqual(sessions.read_permit(self.permit), self.grant)
+
+    def test_live_owner_retries_verified_host_drain_after_storage_recovers(self):
+        pending = self.reserve()
+        with self.staged_exec_peer(mock_stop=False), patch.object(sessions, 'wait_for_cleanup'):
+            with pending.exec_server(self.approve) as app:
+                pending.launch_native_runner(app, lambda: 'synthetic Runner')
+                self.assertEqual(self.stop_from_admin()['settlement'], 'unconfirmed')
+                pending.fence()
+                with self.fail_host_state_write():
+                    with self.assertRaisesRegex(OSError, 'before rename'):
+                        pending.native_host_drained()
+                    self.assertIsNone(pilot.read_settlement(RUN, SID))
+                self.assertEqual(pending._native_state(), 'stopping')
+                self.assertEqual(self.stop_from_admin()['settlement'], 'unconfirmed')
+                self.assertEqual(pending.stop()['settlement'], 'confirmed')
 
     def test_revoke_waits_for_host_drain_with_grant_already_withdrawn(self):
         pending = self.reserve()

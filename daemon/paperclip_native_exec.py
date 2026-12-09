@@ -423,10 +423,11 @@ def checkout_command(view_fd, filter_fd, *, readonly):
     }, extra_mounts=('--ro-bind', str(CODEX), EXEC_CODEX))
 
 
-def prepare_checkout(resources, record, view_fd, mapping, marker, *, readonly):
+def prepare_checkout(resources, view_fd, mapping, marker, *, readonly):
     from types import SimpleNamespace
     from paperclip_pc01 import require_worker_window
     from project_executor import drop_credentials, socket_filter
+    from project_executor_sessions import native_lease_socket
     from project_mounts import exec_pinned
 
     view = os.dup(view_fd)
@@ -438,7 +439,10 @@ def prepare_checkout(resources, record, view_fd, mapping, marker, *, readonly):
 
     def launch():
         require_worker_window(marker)
-        attach_checkout_stdio(record)
+        endpoint = native_lease_socket(marker)
+        if endpoint is None:
+            raise ValueError('Native Exec Server lease is unavailable')
+        attach_checkout_stdio(endpoint)
         drop_credentials(mapping)
         os.chdir('/')
         exec_pinned(command, pinned)
@@ -457,11 +461,11 @@ def peer_cgroup(stream):
     return Path(f'/proc/{root_peer(stream)}/cgroup').read_text().splitlines()
 
 
-def attach_checkout_stdio(record):
+def attach_checkout_stdio(endpoint):
     # The controller checks the session, marker and systemd invocation before
-    # calling this. The endpoint is inside the root-only session directory.
+    # calling this. The boot-local endpoint is inside a root-only directory.
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
-        stream.connect(str(record / 'paperclip-lease.sock'))
+        stream.connect(str(endpoint))
         root_peer(stream)
         os.dup2(stream.fileno(), 0)
         os.dup2(stream.fileno(), 1)
