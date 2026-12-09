@@ -4,6 +4,78 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
+
+
+# Only retain structured status: raw Vitest messages and service output may
+# include arbitrary application text and must not go into the CI artifact.
+def record_case_status(admin, scenario, report, *, run_exit, client_timeout=False):
+    data = {'scenario': scenario, 'systemd_run_exit': run_exit, 'client_timeout': client_timeout,
+            'vitest_report': 'missing'}
+    evidence = None
+    if report.is_file():
+        try:
+            candidate = json.loads(report.read_bytes())
+            if (isinstance(candidate, dict) and type(candidate.get('success')) is bool
+                    and all(type(candidate.get(key)) is int and candidate[key] >= 0
+                            for key in ('numPassedTests', 'numFailedTests'))
+                    and isinstance(candidate.get('testResults'), list)
+                    and all(isinstance(suite, dict) and isinstance(suite.get('assertionResults'), list)
+                            and all(isinstance(case, dict) and isinstance(case.get('fullName'), str)
+                                    and isinstance(case.get('status'), str)
+                                    for case in suite['assertionResults'])
+                            for suite in candidate['testResults'])):
+                evidence = candidate
+        except (OSError, UnicodeError, ValueError):
+            pass
+        data['vitest_report'] = 'valid' if evidence is not None else 'invalid'
+    if evidence is not None:
+        for key in ('success', 'numPassedTests', 'numFailedTests', 'numPendingTests'):
+            value = evidence.get(key)
+            if (key == 'success' and type(value) is bool) or (key != 'success' and type(value) is int):
+                data[key] = value
+        matches = [case for result in evidence['testResults'] for case in result['assertionResults']
+                   if 'rechecks DevStack task authority' in case['fullName']]
+        data['vitest_selected_count'] = len(matches)
+        if len(matches) == 1:
+            status = matches[0]['status']
+            data['vitest_selected_status'] = status if status in {
+                'passed', 'failed', 'pending', 'skipped', 'todo', 'disabled',
+            } else 'unknown'
+
+    if run_exit != 0 or evidence is None:
+        # Without --collect, systemd retains failed transient units for this
+        # exact-unit read. A collected or unavailable unit is not a success.
+        unit = 'devstack-native-runner-ci-' + scenario + '.service'
+        try:
+            props = admin('systemctl', 'show', '--no-pager', '-p', 'LoadState', '-p', 'Transient',
+                          '-p', 'ActiveState', '-p', 'Result', '-p', 'ExecMainCode',
+                          '-p', 'ExecMainStatus', '--', unit, check=False, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            props = None
+        data['unit_status'] = 'unavailable'
+        if props is not None and props.returncode == 0:
+            pairs = dict(line.split('=', 1) for line in props.stdout.splitlines() if '=' in line)
+            if pairs.get('LoadState') == 'loaded' and pairs.get('Transient') == 'yes':
+                state = pairs.get('ActiveState')
+                # A merely inactive unit can have default zero process fields.
+                main_exited = pairs.get('ExecMainCode') in {'1', '2', '3'}
+                if state != 'failed' and not (state == 'inactive' and main_exited):
+                    data['unit_status'] = 'not-final'
+                else:
+                    if pairs.get('Result') in {'success', 'exit-code', 'signal', 'core-dump', 'timeout',
+                                               'resources', 'protocol', 'watchdog', 'start-limit-hit', 'oom-kill'}:
+                        data['unit_status'] = pairs['Result']
+                    if main_exited:
+                        data['ExecMainCode'] = int(pairs['ExecMainCode'])
+                        status = pairs.get('ExecMainStatus', '')
+                        if status.isascii() and status.isdigit() and len(status) <= 5:
+                            data['ExecMainStatus'] = int(status)
+
+    with (Path(os.environ['PC01_EVIDENCE_DIR']) / 'native-runner-status.jsonl').open('a') as out:
+        out.write(json.dumps(data, sort_keys=True) + '\n')
+    print('Native Runner status: ' + json.dumps(data, sort_keys=True), flush=True)
+    return evidence
 
 
 def run_cases(work, node, local, fixture):
@@ -44,22 +116,28 @@ def run_cases(work, node, local, fixture):
         test_dir.mkdir(mode=0o700)
         report = test_dir / 'vitest.json'
         print(f'Run installed native Runner case {scenario}', flush=True)
-        completed = admin(
-            'systemd-run', '--quiet', '--wait', '--pipe', '--collect', '--unit=devstack-native-runner-ci-' + scenario,
-            '--working-directory=' + str(server), f'--property=User={os.getuid()}', '--property=PrivateNetwork=yes',
-            '--property=KillMode=control-group', '--property=RuntimeMaxSec=110s',
-            '--', '/usr/bin/env', '-i', 'PATH=' + str(Path(node).parent) + ':/usr/bin:/bin',
-            'HOME=' + str(test_dir), 'TMPDIR=' + str(test_dir), 'LANG=C.UTF-8', 'NO_COLOR=1',
-            'PAPERCLIP_TEST_POSTGRES_TEMPLATE=0', f'PAPERCLIP_DEVSTACK_FIXTURE_ROOT={root}',
-            f'PAPERCLIP_DEVSTACK_INSTALLED_CASE={scenario}',
-            node, server / 'node_modules/vitest/vitest.mjs', 'run', '--config', server / 'vitest.config.ts',
-            '--root', server, 'src/services/native-runtime/plugin-runner-release-resume.integration.test.ts',
-            '-t', 'rechecks DevStack task authority', '--reporter=json', '--outputFile', report,
-            check=False, timeout=120,
-        )
-        if completed.returncode != 0 or not report.is_file():
-            raise AssertionError(f'Native Runner {scenario} did not complete its installed test')
-        evidence = json.loads(report.read_bytes())
+        try:
+            completed = admin(
+                'systemd-run', '--quiet', '--wait', '--pipe', '--unit=devstack-native-runner-ci-' + scenario,
+                '--working-directory=' + str(server), f'--property=User={os.getuid()}', '--property=PrivateNetwork=yes',
+                '--property=KillMode=control-group', '--property=RuntimeMaxSec=110s',
+                '--', '/usr/bin/env', '-i', 'PATH=' + str(Path(node).parent) + ':/usr/bin:/bin',
+                'HOME=' + str(test_dir), 'TMPDIR=' + str(test_dir), 'LANG=C.UTF-8', 'NO_COLOR=1',
+                'PAPERCLIP_TEST_POSTGRES_TEMPLATE=0', f'PAPERCLIP_DEVSTACK_FIXTURE_ROOT={root}',
+                f'PAPERCLIP_DEVSTACK_INSTALLED_CASE={scenario}',
+                node, server / 'node_modules/vitest/vitest.mjs', 'run', '--config', server / 'vitest.config.ts',
+                '--root', server, 'src/services/native-runtime/plugin-runner-release-resume.integration.test.ts',
+                '-t', 'rechecks DevStack task authority', '--reporter=json', '--outputFile', report,
+                check=False, timeout=120,
+            )
+        except subprocess.TimeoutExpired:
+            record_case_status(admin, scenario, report, run_exit=None, client_timeout=True)
+            raise AssertionError(f'Native Runner {scenario}: systemd-run client timed out') from None
+        evidence = record_case_status(admin, scenario, report, run_exit=completed.returncode)
+        if completed.returncode != 0:
+            raise AssertionError(f'Native Runner {scenario}: systemd-run exited {completed.returncode}')
+        if evidence is None:
+            raise AssertionError(f'Native Runner {scenario}: Vitest report missing or invalid')
         selected = [case for result in evidence['testResults'] for case in result['assertionResults']
                     if 'rechecks DevStack task authority' in case['fullName']]
         assert evidence['success'] and evidence['numPassedTests'] == 1 and len(selected) == 1
