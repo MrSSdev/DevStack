@@ -30,7 +30,21 @@ cleanup() {
     sudo systemctl daemon-reload || result=1
   fi
   if [[ $account_created == true ]]; then
-    sudo systemctl stop "$unit" || result=1
+    if [[ ${PC01_WORKLOAD_NATIVE_RUNNER:-} == 1 ]]; then
+      # This variant starts only the separately checked native fixture units.
+      local legacy_unit
+      if ! legacy_unit=$(sudo systemctl list-units --all --plain --no-legend -- "$unit.service"); then
+        printf 'FAIL could not verify absence of the legacy fixture unit\n' >&2
+        sudo systemctl stop "$unit" || result=1
+        result=1
+      elif [[ -n $legacy_unit ]]; then
+        printf 'FAIL unexpectedly loaded legacy fixture unit in the native variant\n' >&2
+        sudo systemctl stop "$unit" || result=1
+        result=1
+      fi
+    else
+      sudo systemctl stop "$unit" || result=1
+    fi
     sudo userdel "$account" || result=1
     sudo rm -rf -- "$state"
   fi
