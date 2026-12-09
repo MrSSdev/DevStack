@@ -26,6 +26,16 @@ python3 "$source_root/tests/native-runner-installed/no-local-fallback.py" /opt/d
 [[ ! -e $root && ! -e /etc/devstack/paperclip-pc01.json && ! -e $HOME/projects/$slug ]]
 ! getent passwd "$account"
 
+# Match project-activation-ci.sh prerequisites for the disposable HTTPS panel.
+activation_ca=/usr/local/share/ca-certificates/devstack-activation.crt
+sudo install -m 0644 /var/lib/devstack/ca/rootCA.pem "$activation_ca"
+printf '127.0.0.1 devstack.test %s.test\n' "$slug" | sudo tee -a /etc/hosts >/dev/null
+panel_rc=0
+panel_status=$(curl --silent --noproxy '*' --cacert "$activation_ca" --max-time 12 \
+  --output /dev/null --write-out '%{http_code}' https://devstack.test/api/session) || panel_rc=$?
+printf 'panel_preflight curl_exit=%s http_status=%s\n' "$panel_rc" "${panel_status:-000}"
+[[ $panel_rc == 0 && $panel_status == 200 ]]
+
 # Existing installation runner provisions Node and the signed distro Bubblewrap
 # backport. Use dependencies from the pinned upstream lockfile.
 (
@@ -38,17 +48,20 @@ python3 "$source_root/tests/native-runner-installed/no-local-fallback.py" /opt/d
 binary="$paperclip/packages/paperclip-runner/runner/target/debug/paperclip-runnerd"
 digest="sha256:$(sha256sum "$binary" | cut -d' ' -f1)"
 sudo mkdir -m 0755 -- "$root"
-created_project=false
+project_creation_attempted=false
 created_account=false
 created_workspace=false
 cleanup() {
   local status=$?
   trap - EXIT
-  if [[ $created_project == true ]]; then
+  if [[ $project_creation_attempted == true ]]; then
     python3 - "$source_root/tests/project-activation-smoke.py" "$slug" <<'PY' || status=1
 import runpy
 import sys
-runpy.run_path(sys.argv[1])['delete'](sys.argv[2])
+support = runpy.run_path(sys.argv[1])
+slug = sys.argv[2]
+if slug in support['registry']():
+    support['delete'](slug)
 PY
   fi
   sudo rm -rf -- "$root" || status=1
@@ -68,14 +81,20 @@ created_account=true
 sudo install -d -o "$account" -g "$account" -m 0700 "$root/private" "$root/private/codex" "$root/private/runner"
 sudo install -o root -g root -m 0755 "$binary" "$root/paperclip-runnerd"
 sudo install -o root -g root -m 0644 "$source_root/tests/native-runner-installed/owner.py" "$root/owner.py"
-created_project=true
+python3 - "$source_root/tests/project-activation-smoke.py" "$slug" <<'PY'
+import runpy
+import sys
+support = runpy.run_path(sys.argv[1])
+assert sys.argv[2] not in support['registry'](), 'Disposable project name is already registered'
+support['wait_manager']()
+PY
+project_creation_attempted=true
 project=$(python3 - "$source_root/tests/project-activation-smoke.py" "$slug" <<'PY'
 import runpy
 import sys
 from pathlib import Path
 support = runpy.run_path(sys.argv[1])
 slug = sys.argv[2]
-support['wait_manager']()
 support['create'](slug, laravel=True, starter_kit='none', local_mail=False)
 project = support['wait_installer'](slug)
 assert support['pilot']('activate', slug)['project_id'] == project
