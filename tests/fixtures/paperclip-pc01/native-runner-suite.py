@@ -3,8 +3,60 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import stat
 import subprocess
+
+
+INSTALLED_STAGES = {
+    'activation-setup', 'provider-initialize', 'core-submit', 'current-authority', 'denial-controls',
+    'authority-restore', 'pre-start-stop', 'activation', 'worker-release', 'worker-stop',
+    'worker-settlement', 'native-result',
+}
+INSTALLED_FAILURES = {
+    'assertion', 'filesystem', 'activation-refused', 'worker-exit', 'type-error', 'runtime-error', 'unclassified',
+}
+
+
+def selected_failure(assertion):
+    messages = assertion.get('failureMessages')
+    if not isinstance(messages, list):
+        return 'unmarked', 'unclassified'
+    category = 'unclassified'
+    for message in messages[:8]:
+        if not isinstance(message, str):
+            continue
+        # The marker must be the error title. Stack frames, causes and
+        # assertion diffs can include arbitrary application text.
+        title, separator, _ = message[:257].partition('\n')
+        if not separator and len(title) > 256:
+            continue
+        title = title.strip()
+        marker = re.fullmatch(r'(?:Error: )?PC01_NATIVE_FAILURE ([a-z-]+) ([a-z-]+)', title)
+        if marker and marker[1] in INSTALLED_STAGES and marker[2] in INSTALLED_FAILURES:
+            return marker[1], marker[2]
+        if re.match(r'(?:Error: )?Test timed out in [0-9]+ms\b', title):
+            category = 'test-timeout'
+        elif re.match(r'(?:Error: )?Hook timed out in [0-9]+ms\b', title):
+            category = 'hook-timeout'
+        elif category == 'unclassified' and title.startswith('AssertionError:'):
+            category = 'assertion'
+        elif category == 'unclassified' and title.startswith('TypeError:'):
+            category = 'type-error'
+    return 'unmarked', category
+
+
+def last_observed_stage(report):
+    try:
+        fd = os.open(report.with_name('pc01-native-stage'), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb', buffering=0) as marker:
+            if not stat.S_ISREG(os.fstat(marker.fileno()).st_mode):
+                return None
+            label = marker.read(64).decode('ascii')
+    except (OSError, UnicodeError):
+        return None
+    return label if label in INSTALLED_STAGES else None
 
 
 # Only retain structured status: raw Vitest messages and service output may
@@ -42,6 +94,14 @@ def record_case_status(admin, scenario, report, *, run_exit, client_timeout=Fals
             data['vitest_selected_status'] = status if status in {
                 'passed', 'failed', 'pending', 'skipped', 'todo', 'disabled',
             } else 'unknown'
+            if status == 'failed':
+                data['vitest_failure_stage'], data['vitest_failure_category'] = selected_failure(matches[0])
+
+    if (run_exit != 0 or evidence is None or not evidence['success']
+            or data.get('vitest_selected_status') != 'passed') and data.get('vitest_failure_stage', 'unmarked') == 'unmarked':
+        stage = last_observed_stage(report)
+        if stage is not None:
+            data['vitest_last_observed_stage'] = stage
 
     if run_exit != 0 or evidence is None:
         # Without --collect, systemd retains failed transient units for this

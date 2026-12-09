@@ -19,7 +19,7 @@ fixture_root=/run/devstack-native-runner-ci
   sha256sum --strict -c <<'HASHES'
 c596c92c2d64eb19d06e5db603fa38f167f3d409077b3aed5245d4a47efc340b  native-runner-paperclip.patch
 bacd6fc0a08bdcc2f27f2094d9f521f052c4280768dc76d057166c43d4a4ef0f  native-runner-systemd.patch
-7aba5230bb3cc9389eff69ff46090e24d6c102341b22171f268a5c50b15a121a  native-runner-activation.patch
+26326b069ebf8afcc9ec9c5e8023eb707c124f890c0a2b6be827da3c3f3b6eb5  native-runner-activation.patch
 067d469cc03e9f1a76d81d724e08417cb66d541f7f480b1a8e8aa60d2662064b  native-runner-activation.mts
 0e2b582448557caec6b8dad9692b3ada1199f63807ff799624d01607ba748cd5  native-runner-activation.test.mts
 HASHES
