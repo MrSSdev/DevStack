@@ -140,6 +140,47 @@ printf 'allow-passwordless\n' | sudo tee /etc/devstack/engine-access.mode >/dev/
 sudo test -f /opt/devstack/daemon/paperclip_pc01.py
 sudo test -f /opt/devstack/scripts/devstack-paperclip.socket
 
+install_codex_fixture() {
+  codex_pin=29eb79e9866b3262a777fdf8195c1b9e63684c91
+  codex_integrity='6cCZJaZL17tiTAvhd1Pirt8vsV1dP8CfG94+IHygUO4m24oYLQrIInJJLyKzcMv/uUonbu1dF2JmcXhA/s5bsg=='
+  [[ $(git ls-remote https://github.com/openai/codex.git 'refs/tags/rust-v0.170.0^{}' | cut -f1) == "$codex_pin" ]]
+  curl --fail --silent --show-error --location --proto '=https' --retry 2 \
+    --output "$work/codex.tgz" 'https://registry.npmjs.org/@openai/codex/-/codex-0.170.0-linux-x64.tgz'
+  [[ $(openssl dgst -sha512 -binary "$work/codex.tgz" | openssl base64 -A) == "$codex_integrity" ]]
+  tar -xOzf "$work/codex.tgz" package/vendor/x86_64-unknown-linux-musl/bin/codex > "$work/codex"
+  printf '%s  %s\n' 880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971 "$work/codex" | sha256sum --check
+  ! getent passwd devstack-pc01-codex >/dev/null
+  sudo test ! -e /opt/devstack-pc01-codex
+  sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin devstack-pc01-codex
+  codex_fixture_created=true
+  sudo install -d -o root -g root -m 0755 /opt/devstack-pc01-codex
+  sudo install -o root -g root -m 0755 "$work/codex" /opt/devstack-pc01-codex/codex
+  printf 'codex_source=%s archive_integrity=sha512-%s\n' "$codex_pin" "$codex_integrity" >> "$PC01_EVIDENCE_DIR/upstream.txt"
+}
+
+if [[ ${PC01_NATIVE_RUNNER_STDIO:-} == 1 ]]; then
+  [[ $INSTALL_MODE == fresh && ${PC01_WORKLOAD_CODEX:-} == 1 ]]
+  : "${PAPERCLIP_NATIVE_CHECKOUT:?pinned Paperclip Runner checkout is required}"
+  install_codex_fixture
+  bash tests/native-runner-installed/run.sh "$PAPERCLIP_NATIVE_CHECKOUT"
+  printf 'isolated_checkout_read_only_denied_write_and_stop=PASS\n' > "$PC01_EVIDENCE_DIR/native-runner-result.txt"
+  exit 0
+fi
+
+if [[ ${PC01_NATIVE_SDK_OWNER_CI:-} == 1 ]]; then
+  [[ $INSTALL_MODE == fresh && ${PC01_WORKLOAD_CODEX:-} == 1 ]]
+  : "${PAPERCLIP_NATIVE_CHECKOUT:?pinned Paperclip Runner checkout is required}"
+  : "${SDK_OWNER_RUNNER:?verified harness is required}"
+  : "${SDK_OWNER_SMOKE:?verified synthetic smoke is required}"
+  install_codex_fixture
+  sudo install -m 0644 /var/lib/devstack/ca/rootCA.pem /usr/local/share/ca-certificates/devstack-activation.crt
+  printf '127.0.0.1 devstack.test\n' | sudo tee -a /etc/hosts >/dev/null
+  bash "$SDK_OWNER_RUNNER" --preflight "$PAPERCLIP_NATIVE_CHECKOUT" "$SDK_OWNER_SMOKE"
+  bash "$SDK_OWNER_RUNNER" "$PAPERCLIP_NATIVE_CHECKOUT" "$SDK_OWNER_SMOKE"
+  printf 'sdk_owner_start_stop_credentials_and_release=PASS\n' > "$PC01_EVIDENCE_DIR/native-sdk-owner-result.txt"
+  exit 0
+fi
+
 paperclip_version=2026.1202.0
 paperclip_commit=1ffe1fecb0d2dab06987d89069fe502842f75d9b
 integrity=evjgTTc5wP+mFv+yTuGIBS0J0aeNMefJCkjZec0xvEUxLkdn5UbYqRBpAz2UqG5fW3d4ju/f51QZ5v8v36pdIA==
@@ -171,21 +212,7 @@ units_installed=true
 sudo systemctl daemon-reload
 sudo install -o root -g root -m 0600 tests/fixtures/paperclip-pc01/probe.py /etc/devstack/paperclip-pc01-probe.py
 if [[ ${PC01_WORKLOAD_CODEX:-} == 1 ]]; then
-  codex_pin=29eb79e9866b3262a777fdf8195c1b9e63684c91
-  codex_integrity='6cCZJaZL17tiTAvhd1Pirt8vsV1dP8CfG94+IHygUO4m24oYLQrIInJJLyKzcMv/uUonbu1dF2JmcXhA/s5bsg=='
-  [[ $(git ls-remote https://github.com/openai/codex.git 'refs/tags/rust-v0.170.0^{}' | cut -f1) == "$codex_pin" ]]
-  curl --fail --silent --show-error --location --proto '=https' --retry 2 \
-    --output "$work/codex.tgz" 'https://registry.npmjs.org/@openai/codex/-/codex-0.170.0-linux-x64.tgz'
-  [[ $(openssl dgst -sha512 -binary "$work/codex.tgz" | openssl base64 -A) == "$codex_integrity" ]]
-  tar -xOzf "$work/codex.tgz" package/vendor/x86_64-unknown-linux-musl/bin/codex > "$work/codex"
-  printf '%s  %s\n' 880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971 "$work/codex" | sha256sum --check
-  ! getent passwd devstack-pc01-codex >/dev/null
-  sudo test ! -e /opt/devstack-pc01-codex
-  sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin devstack-pc01-codex
-  codex_fixture_created=true
-  sudo install -d -o root -g root -m 0755 /opt/devstack-pc01-codex
-  sudo install -o root -g root -m 0755 "$work/codex" /opt/devstack-pc01-codex/codex
-  printf 'codex_source=%s archive_integrity=sha512-%s\n' "$codex_pin" "$codex_integrity" >> "$PC01_EVIDENCE_DIR/upstream.txt"
+  install_codex_fixture
 fi
 if [[ ${PC01_WORKLOAD_CODEX_OWNED_TLS:-} == 1 ]]; then
   [[ $codex_fixture_created == true && $INSTALL_MODE == fresh ]]

@@ -1,0 +1,161 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { lstatSync, readFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { PluginEnvironmentTaskOperation } from "@paperclipai/plugin-sdk";
+import type { RunnerProviderLaunchRequirements } from "@paperclipai/paperclip-runner";
+
+const pluginRoot = "/opt/devstack/paperclip-native";
+const selectedAccount = "devstack-offline-fixture-account";
+const credential = {type: "auth-file", provider: "codex", content: JSON.stringify({
+  auth_mode: "chatgpt", OPENAI_API_KEY: null, last_refresh: "2026-12-09T00:00:00Z",
+  tokens: { id_token: "fixture-id", access_token: "fixture-access", refresh_token: "fixture-refresh",
+    account_id: selectedAccount },
+})} as const;
+
+function installedInputs() {
+  assert.equal(process.env.DEVSTACK_INSTALLED_SDK_OWNER_CI, "1", "explicit disposable installation required");
+  assert.equal(process.env.PAPERCLIP_DEVSTACK_NATIVE_OWNER, "1", "private owner must be enabled");
+  assert.notEqual(process.getuid?.(), 0, "Core must have its own unprivileged account");
+  assert.equal(readFileSync("/proc/1/comm", "utf8").trim(), "systemd", "requires installed systemd");
+  assert.ok(lstatSync("/run/devstack-paperclip-native.sock").isSocket(), "private owner socket unavailable");
+  const postgres = new URL(process.env.PAPERCLIP_TEST_DATABASE_URL ?? "");
+  assert.ok(["postgres:", "postgresql:"].includes(postgres.protocol) && postgres.hostname === "127.0.0.1",
+    "requires a disposable loopback PostgreSQL server");
+  const ids = { companyId: process.env.DEVSTACK_FIXTURE_COMPANY_ID!, agentId: process.env.DEVSTACK_FIXTURE_AGENT_ID!,
+    projectId: process.env.DEVSTACK_FIXTURE_PROJECT_ID! };
+  for (const id of Object.values(ids)) assert.ok(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id),
+    "requires the enrolled synthetic Core company, agent and project IDs");
+  return ids;
+}
+
+async function runInstalled() {
+  const { companyId, agentId, projectId } = installedInputs();
+  const [
+    { eq }, { agents, companies, createDb, environmentLeases, environments, heartbeatRuns, issues, plugins, projects },
+    { createHostClientHandlers }, { DurablePrpControlPlane }, { default: manifest },
+    { environmentRuntimeService }, { environmentService }, { createPluginRunnerTaskOwner }, { createPluginEventBus },
+    { buildHostServices }, { createPluginWorkerManager }, { startRecoveryPostgres },
+  ] = await Promise.all([
+    import("drizzle-orm"), import("@paperclipai/db"), import("@paperclipai/plugin-sdk"), import("@paperclipai/paperclip-runner"),
+    import("../../../packages/plugins/sandbox-providers/devstack-native/src/manifest.js"),
+    import("../services/environment-runtime.js"), import("../services/environments.js"),
+    import("../services/native-runtime/plugin-runner-task.js"),
+    import("../services/plugin-event-bus.js"), import("../services/plugin-host-services.js"),
+    import("../services/plugin-worker-manager.js"), import("./helpers/recovery-postgres-fixture.js"),
+  ]);
+  const started = await startRecoveryPostgres("devstack-sdk-owner");
+  const db = createDb(started.connectionString);
+  const workers = createPluginWorkerManager();
+  const runtime = environmentRuntimeService(db, { pluginWorkerManager: workers });
+  const pluginId = randomUUID(), environmentId = randomUUID(), runId = randomUUID(), issueId = randomUUID();
+  const host = buildHostServices(db, pluginId, manifest.id, createPluginEventBus());
+  const root = await mkdtemp(join(tmpdir(), "devstack-sdk-owner-"));
+  let finish: (() => Promise<void>) | undefined;
+  try {
+    await db.insert(companies).values({ id: companyId, name: "Disposable SDK owner fixture", issuePrefix: "SDKCI" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Synthetic Codex", adapterType: "paperclip_runner" });
+    await db.insert(projects).values({ id: projectId, companyId, name: "Disposable local checkout" });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "manual", status: "running" });
+    await db.insert(issues).values({ id: issueId, companyId, projectId, title: "Synthetic SDK assignment",
+      assigneeAgentId: agentId, executionRunId: runId });
+    await db.insert(environments).values({ id: environmentId, name: "DevStack installed",
+      driver: "plugin", status: "active", config: { pluginKey: manifest.id, driverKey: "devstack-native", driverConfig: {} } });
+    const environment = await environmentService(db).getById(environmentId);
+    assert.ok(environment);
+    await db.insert(plugins).values({ id: pluginId, pluginKey: manifest.id, packageName: "@paperclipai/plugin-devstack-native",
+      version: manifest.version, manifestJson: manifest, status: "ready" });
+    await workers.startWorker(pluginId, {
+      entrypointPath: join(pluginRoot, manifest.entrypoints.worker), manifest, config: {},
+      instanceInfo: { instanceId: "devstack-sdk-ci", hostVersion: "2026.1207.0" }, apiVersion: 1,
+      hostHandlers: createHostClientHandlers({ pluginId, capabilities: manifest.capabilities, services: host }),
+    });
+    // startWorker and Unix handle delivery are asynchronous and converge on the
+    // official probe. Allow one bounded readiness wait without acquiring twice.
+    const deadline = Date.now() + 3_000;
+    for (;;) {
+      const probe = await workers.call(pluginId, "environmentProbe", {
+        companyId, environmentId, driverKey: "devstack-native", config: {},
+      });
+      if (probe.ok) break;
+      assert.ok(Date.now() < deadline, "protected SDK owner did not become ready");
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    const { lease } = await runtime.acquireRunLease({ companyId, environment, agentId, issueId,
+      heartbeatRunId: runId, adapterType: "paperclip_runner", persistedExecutionWorkspace: null, runnerTaskProjectIds: [projectId] });
+    const task = (operation: unknown, options?: { expectedTaskId?: string }) => runtime.task({
+      companyId, leaseId: lease.id, operation: operation as PluginEnvironmentTaskOperation,
+      expectedTaskId: options?.expectedTaskId,
+    });
+    finish = async () => {
+      await task({ kind: "stop" });
+      await runtime.releaseRunLeases(runId, "released");
+    };
+    console.log("PASS official SDK acquisition");
+
+    const description = await task({ kind: "describe" });
+    assert.ok(description.kind === "description" && description.runner);
+    const { version, digest } = description.runner;
+    const identity = { runnerInstanceId: randomUUID(), environmentLeaseId: lease.id, runId,
+      normalizedSessionId: randomUUID(), turnId: randomUUID(), itemId: randomUUID() };
+    const requirements: RunnerProviderLaunchRequirements = {
+      schema: "paperclip.runner.launch-requirements.v1", identity, provider: "codex", model: "fixture-only",
+      instructions: "Transport-only smoke. No model request.", runtimeContext: null, settings: {},
+      approvalPolicy: "never", readOnly: false, preparedConversation: false, includeCollaborationModeInstructions: false,
+    };
+    let observedCredential = false;
+    const owner = createPluginRunnerTaskOwner({ taskId: description.taskId, task, projectIds: [projectId], harness: "codex",
+      projectAuthCheckVersion: 1, accountIdentity: selectedAccount, credentialIdentity: "fixture-revision",
+      credential, pollMs: 80, async onCredentials(received) {
+        // Only report equality. Never print a credential body on failure.
+        assert.ok(received.type === "auth-file" && received.provider === "codex" && received.content === credential.content,
+          "the selected subscription snapshot did not round-trip");
+        observedCredential = true;
+      },
+    });
+    await owner.driver.prepareLaunch!(requirements);
+    const authority = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion: version,
+      expectedRunnerDigest: digest });
+    const ingress = await owner.registration(authority, runId);
+    try {
+      owner.launcher({ command: "unused", args: [], cwd: "/", environment: {},
+        nativeRunner: { identity, ticket: authority.issueBootstrapTicket(20_000), connection: ingress.connection,
+          stateDirectory: root, runnerVersion: version, runnerDigest: digest, maxOutboxBytes: 262144,
+          p0ReserveBytes: 65536, maxRuntimeMs: 20_000, lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } } });
+      ingress.activate();
+      await ingress.ready();
+      assert.equal(authority.activeRunnerConnectionCount(), 1);
+      const [active] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id));
+      assert.equal(active?.metadata?.runnerTaskStartConsumed, true);
+      console.log("PASS Core consumed start once and authenticated the stock Runner over private PRP WSS");
+      // No session.open, model request or external network. Exercise the
+      // actual stop, observed drain, SDK credentials hook and complete.
+      await ingress.checkpoint("settled");
+      assert.ok(observedCredential && owner.isRetired(), "exact Stop and credential settlement were not confirmed");
+      const [stopped] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id));
+      assert.equal(stopped?.metadata?.runnerTaskExecutionStopped, true);
+      const released = await runtime.releaseRunLeases(runId, "released");
+      assert.ok(released.some(result => result.lease.id === lease.id), "release did not report the exact lease");
+      const [saved] = await db.select({ status: environmentLeases.status }).from(environmentLeases)
+        .where(eq(environmentLeases.id, lease.id));
+      assert.equal(saved?.status, "released", "PostgreSQL did not record the exact lease as released");
+      finish = undefined;
+      console.log("PASS exact Stop, synthetic subscription snapshot, complete and release");
+    } finally {
+      try { await ingress.release(); } finally { await authority.stop(); }
+    }
+  } finally {
+    try { await finish?.(); }
+    finally {
+      await workers.stopAll();
+      host.dispose();
+      await db.$client.end();
+      await started.cleanup();
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+}
+
+await runInstalled();

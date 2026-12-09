@@ -1,0 +1,59 @@
+diff --git a/packages/paperclip-runner/src/live/devstack-installed-native-runner.test.ts b/packages/paperclip-runner/src/live/devstack-installed-native-runner.test.ts
+index a8a19175685223181009cb9c3a5bdc4b8c57b62a..294900c7be5aeb293649496289a276967ea92027 100644
+--- a/packages/paperclip-runner/src/live/devstack-installed-native-runner.test.ts
++++ b/packages/paperclip-runner/src/live/devstack-installed-native-runner.test.ts
+@@ -14,14 +14,28 @@ import { createCapabilityRunnerdCodexTransport } from "./runnerd-codex-transport
+ const root = "/run/devstack-native-runner-ci";
+ const executable = join(root, "paperclip-runnerd");
+ const home = join(root, "private");
++const readOnly = process.env.DEVSTACK_INSTALLED_NATIVE_PROFILE === "read-only";
++const expected = readOnly ? "before" : "after";
+ const steps = [
+   { command: "cat native-stdio.txt", evidence: "before" },
+-  { command: "printf 'after\\n' > native-stdio.txt", evidence: "" },
+-  { command: "test \"$(cat native-stdio.txt)\" = after && printf 'test passed\\n'", evidence: "test passed" },
++  readOnly ? {
++    command: `python3 -c 'import errno, pathlib
++try:
++    pathlib.Path("native-stdio.txt").write_text("after")
++except OSError as exc:
++    if exc.errno != errno.EROFS:
++        raise
++    print("EROFS: checkout is read-only")
++else:
++    raise SystemExit("checkout unexpectedly writable")'`,
++    evidence: "EROFS: checkout is read-only",
++  } : { command: "printf 'after\\n' > native-stdio.txt", evidence: "" },
++  { command: `test "$(cat native-stdio.txt)" = ${expected} && printf 'test passed\\n'`, evidence: "test passed" },
+ ];
+ 
+ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
+-  "runs an edit and test through native PRP and drains the exact installed worker on Stop", async () => {
++  readOnly ? "reads the installed checkout, refuses a write and drains the exact read-only worker on Stop"
++    : "runs an edit and test through native PRP and drains the exact installed worker on Stop", async () => {
+     const workspace = await mkdtemp(join(tmpdir(), "native-runner-controller-"));
+     const identity = {
+       runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(), runId: randomUUID(),
+@@ -131,16 +145,19 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
+     });
+ 
+     try {
+-      await bundle.transport.request("thread/start", { cwd: "/workspace", dynamicTools: [], model: "gpt-5.4" });
++      await bundle.transport.request("thread/start", { cwd: "/workspace", dynamicTools: [], model: "gpt-5.4",
++        ...(readOnly ? { permissions: "paperclip-runner-workspace-read-only", approvalPolicy: "never" } : {}),
++      });
+       const turn = bundle.transport.request("turn/start", {
+-        input: [{ type: "text", text: "Read native-stdio.txt, replace its content with after, and verify the new content." }],
++        input: [{ type: "text", text: readOnly ? "Read native-stdio.txt and verify the disposable checkout is read-only."
++          : "Read native-stdio.txt, replace its content with after, and verify the new content." }],
+       });
+       await Promise.race([toolsExecuted, turn.then(() => toolsExecuted)]);
+       expect(step).toBe(3);
+       owner?.stdin?.end("stop\n");
+       expect((await ownerDone)?.code).toBe(0);
+       expect(settled).toBe(true);
+-      expect(readFileSync(join(process.env.HOME!, "projects/executor-accept-native-runner-stdio/native-stdio.txt"), "utf8")).toBe("after\n");
++      expect(readFileSync(join(process.env.HOME!, "projects/executor-accept-native-runner-stdio/native-stdio.txt"), "utf8")).toBe(`${expected}\n`);
+       expect(statSync(join(process.env.HOME!, "projects/executor-accept-native-runner-stdio/native-stdio.txt")).uid).toBe(process.getuid!());
+     } finally {
+       owner?.stdin?.end();

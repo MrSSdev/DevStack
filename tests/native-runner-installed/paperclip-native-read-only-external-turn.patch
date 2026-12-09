@@ -1,0 +1,48 @@
+diff --git a/packages/paperclip-runner/runner/crates/runner-core/src/codex_provider.rs b/packages/paperclip-runner/runner/crates/runner-core/src/codex_provider.rs
+index e9cc6c20ff956cc9b3c4455a3f824e73a1b837ba..2581574f3871c3e68a1db4541c0e5d02f435bbdf 100644
+--- a/packages/paperclip-runner/runner/crates/runner-core/src/codex_provider.rs
++++ b/packages/paperclip-runner/runner/crates/runner-core/src/codex_provider.rs
+@@ -2181,10 +2181,26 @@ impl CodexProvider {
+         if let Some(mode) = reasoning_mode {
+             turn_params_object.insert("reasoningMode".to_owned(), json!(mode));
+         }
+-        if self.permission_profile == "paperclip-runner-external-sandbox" {
++        // The DevStack owner sets this only after a verified external read-only
++        // executor is attached. Keep the managed profile for thread start/resume
++        // and the native Plan mode for every read-only turn.
++        let devstack_read_only_executor = self.config.provider == "codex"
++            && self.config.read_only
++            && self.config.externally_sandboxed
++            && self.config.approval_policy == "never"
++            && std::env::var("PAPERCLIP_RUNNER_HOME_MODE").as_deref() == Ok("preconfigured")
++            && std::env::var("PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR").as_deref() == Ok("1");
++        if devstack_read_only_executor
++            || self.permission_profile == "paperclip-runner-external-sandbox"
++        {
++            let network_access = if devstack_read_only_executor {
++                "restricted"
++            } else {
++                "enabled"
++            };
+             turn_params_object.insert(
+                 "sandboxPolicy".to_owned(),
+-                json!({"type": "externalSandbox", "networkAccess": "enabled"}),
++                json!({"type": "externalSandbox", "networkAccess": network_access}),
+             );
+         } else {
+             turn_params_object.insert("permissions".to_owned(), json!(self.permission_profile));
+diff --git a/packages/paperclip-runner/src/live/devstack-installed-native-runner.test.ts b/packages/paperclip-runner/src/live/devstack-installed-native-runner.test.ts
+index 3e5f699e6a55dcb5960a908c039834fcb81e616c..33571ec47b7d298090bbbdbc43d2cce9654d2acd 100644
+--- a/packages/paperclip-runner/src/live/devstack-installed-native-runner.test.ts
++++ b/packages/paperclip-runner/src/live/devstack-installed-native-runner.test.ts
+@@ -19,7 +19,9 @@ const expected = readOnly ? "before" : "after";
+ const steps = [
+   { command: "cat native-stdio.txt", evidence: "before" },
+   readOnly ? {
+-    command: `python3 -c 'import errno, pathlib
++    command: `python3 -c 'import errno, os, pathlib
++if not os.statvfs(".").f_flag & os.ST_RDONLY:
++    raise SystemExit("checkout mount is not read-only")
+ try:
+     pathlib.Path("native-stdio.txt").write_text("after")
+ except OSError as exc:
