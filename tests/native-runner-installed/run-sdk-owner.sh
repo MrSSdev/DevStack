@@ -14,10 +14,21 @@ if [[ ${1:-} == --preflight ]]; then preflight_only=true; shift; fi
 source_root=$(git rev-parse --show-toplevel)
 paperclip=$(realpath "$1")
 smoke=$(realpath "$2")
+sdk_mode=${SDK_OWNER_SMOKE_MODE:-developer}
+case "$sdk_mode" in
+  developer)
+    devstack_tree=bed2e280a2dd5daf7bff57aac3a4af40b5fc59a0
+    paperclip_tree=2e3829cb1d6f4dc8400d7918282534794bc2fafe
+    ;;
+  read-only)
+    devstack_revision=35c4804e7a1adc8cda7532b0752a83324c49b2c4
+    devstack_tree=4483192782870d8e14f37845fe05c4b4fd53ae9d
+    paperclip_tree=8dfd83c4568442a2e6e9961c35c28867a8949945
+    ;;
+  *) fail 'expected developer or read-only fixture mode' ;;
+esac
 installed=/opt/devstack
 bundle=$installed/paperclip-native
-socket_source=devstack-paperclip-native.socket
-template_source=devstack-paperclip-native-instance.service
 unit=devstack-sdk-owner-smoke.service
 runtime=/run/devstack-paperclip-native
 testfile=server/src/__tests__/devstack-native-installed-smoke.ts
@@ -33,16 +44,22 @@ pg_port=55438
 host_line='127.0.0.1 devstack.test # devstack-sdk-owner-ci'
 
 assert_hash() { [[ $(sha256sum "$1" | cut -d' ' -f1) == "$2" ]] || fail "digest mismatch for $1"; }
-[[ $(git -C "$source_root" write-tree) == bed2e280a2dd5daf7bff57aac3a4af40b5fc59a0 ]] || fail 'unexpected DevStack tree'
+[[ $(git -C "$source_root" write-tree) == "$devstack_tree" ]] || fail 'unexpected DevStack product tree'
+if [[ $sdk_mode == read-only ]]; then
+  [[ $(git -C "$source_root" rev-parse HEAD) == "$devstack_revision" &&
+     $(git -C "$source_root" rev-parse 'HEAD^{tree}') == "$devstack_tree" ]] || fail 'unexpected DevStack RO revision'
+  [[ $(jq -er '.revision' "$installed/core-release.json") == "$devstack_revision" ]] ||
+    fail 'installed Core revision differs from RO candidate'
+fi
 [[ $(git -C "$paperclip" rev-parse HEAD) == 89c6e38ad182962d6deb99f58580b822131316f2 &&
-   $(git -C "$paperclip" write-tree) == 2e3829cb1d6f4dc8400d7918282534794bc2fafe ]] || fail 'unexpected Paperclip base or tree'
+   $(git -C "$paperclip" write-tree) == "$paperclip_tree" ]] || fail 'unexpected Paperclip base or tree'
 git -C "$paperclip" diff --quiet || fail 'unstaged Paperclip changes'
 git -C "$source_root" diff --quiet || fail 'unstaged DevStack changes'
 [[ -z $(git -C "$paperclip" ls-files --others --exclude-standard) ]] || fail 'unexpected Paperclip source files'
-assert_hash "$smoke" 39f6e4d137b7fb4c7a082b876a0395f2cb1d08feb477a0614c6f2d4f95cfc8ab
+assert_hash "$smoke" f10b5af1bfc1a1ecf5fb8a4d7642772cc0240153f282ab0711a2c47689926c69
 assert_hash /opt/devstack-pc01-codex/codex 880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971
-for rel in daemon/{paperclip_native_owner,paperclip_native_exec,project_executor_sessions,paperclip_pc01,paperclip_project_cap}.py \
-  scripts/devstack-paperclip-native{.socket,-instance.service,-nginx.conf}; do
+for rel in daemon/{paperclip_native_owner,paperclip_native_exec,project_executor_sessions,paperclip_pc01,paperclip_project_cap,project_registered_executor,project_executor}.py \
+  scripts/apply-update.sh scripts/devstack-paperclip-native{.socket,-instance.service,-nginx.conf}; do
   cmp "$source_root/$rel" "$installed/$rel" || fail "installed $rel differs from candidate"
 done
 for path in "$bundle" "$runtime" "$owner_config" "$policy" /run/devstack-paperclip-native.sock \
@@ -64,6 +81,9 @@ assert_free_units() {
 }
 assert_free_units "$unit" 'devstack-paperclip-native*.socket' 'devstack-paperclip-native*@*.service'
 for account in "$core" "$runner"; do ! getent passwd "$account" || fail "fixture account $account already exists"; done
+[[ -d /opt && ! -L /opt && $(stat -c '%u' -- /opt) == 0 ]] || fail 'unprotected /opt ancestor'
+opt_mode=$(stat -c '%a' -- /opt)
+(( (8#$opt_mode & 8#022) == 0 )) || fail 'use the existing hosted fixture /opt preparation'
 sudo -n test -r "$ca" || fail 'DevStack root CA unavailable'
 for service in devstackd nginx; do systemctl is-active --quiet "$service" || fail "requires $service"; done
 [[ $(grep -Fc '    listen 127.0.0.1:443 ssl;' "$vhost") == 1 ]] || fail 'unexpected DevStack TLS vhost'
@@ -82,10 +102,11 @@ if $preflight_only; then exit 0; fi
 
 stage=$(mktemp -d /tmp/devstack-sdk-owner-ci.XXXXXXXX)
 chmod 0711 "$stage"
-session="devstack-paperclip-native-ci-${stage##*.}"
+session=devstack-paperclip-native
+if [[ $sdk_mode == developer ]]; then session="devstack-paperclip-native-ci-${stage##*.}"; fi
 socket=$session.socket
 template=$session@.service
-smoke_description="DevStack SDK smoke $session"
+smoke_description="DevStack SDK $sdk_mode smoke ${stage##*.}"
 workspace_created=false
 project_requested=false
 project=
@@ -279,7 +300,8 @@ pnpm --dir packages/paperclip-runner exec tsc -p tsconfig.json
 CARGO_PROFILE_DEV_DEBUG=0 cargo +1.97.1 build --locked --manifest-path packages/paperclip-runner/runner/Cargo.toml \
   -p paperclip-runner-core --bin paperclip-runnerd
 binary=$(realpath "${CARGO_TARGET_DIR:-packages/paperclip-runner/runner/target}/debug/paperclip-runnerd")
-digest="sha256:$(sha256sum "$binary" | cut -d' ' -f1)"
+runner_sha=$(sha256sum "$binary" | cut -d' ' -f1)
+digest="sha256:$runner_sha"
 # The provider is a standalone package outside the workspace lockfile.
 plugin=$paperclip/packages/plugins/sandbox-providers/devstack-native
 cp -R "$plugin/src" "$plugin/build.mjs" "$plugin/package.json" "$stage/"
@@ -295,11 +317,17 @@ sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$
 core_created=true
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin "$runner"
 runner_created=true
+assert_runner() {
+  [[ $(stat -c '%a %u %g %h' -- "$bundle/paperclip-runnerd") == '755 0 0 1' ]] ||
+    fail 'installed Runner mode or ownership changed'
+  assert_hash "$bundle/paperclip-runnerd" "$runner_sha"
+}
 sudo install -d -m 0755 -o root -g root "$bundle" "$bundle/dist"
 bundle_created=true
 sudo install -m 0755 "$binary" "$bundle/paperclip-runnerd"
 sudo install -m 0644 "$stage/package.json" "$bundle/package.json"
 sudo install -m 0644 "$stage/dist/"{worker.js,manifest.js} "$bundle/dist/"
+assert_runner
 sudo install -m 0644 "$ca" "$stage/ca.pem"
 
 cd "$source_root"
@@ -316,7 +344,11 @@ jq -n --arg c "$company" --arg a "$agent" --arg remote "$paperclip_project" --ar
   sudo install -m 0600 /dev/stdin "$policy"
 policy_installed=true
 generation=$(tr -d '-' </proc/sys/kernel/random/uuid)
-controller grant developer "$project" "$generation" paperclip-pc01 --services '' >/dev/null
+if [[ $sdk_mode == read-only ]]; then
+  controller grant read-only "$project" "$generation" paperclip-pc01 >/dev/null
+else
+  controller grant developer "$project" "$generation" paperclip-pc01 --services '' >/dev/null
+fi
 # A fresh project normally starts at revision zero. Use its actual revision.
 cap_revision=$(sudo /usr/bin/python3 -I -S - "$project" <<'PY'
 import sys
@@ -327,7 +359,7 @@ with registry_lock():
     print(read(sys.argv[1])['revision'])
 PY
 )
-controller set-paperclip-project-cap "$project" "$cap_revision" developer >/dev/null
+controller set-paperclip-project-cap "$project" "$cap_revision" "$sdk_mode" >/dev/null
 jq -n --arg core "$core" --arg unit "$unit" --arg user "$runner" --arg binary "$bundle/paperclip-runnerd" \
   --arg digest "$digest" '{core_user:$core,core_unit:$unit,runner_user:$user,runner:$binary,digest:$digest,version:"2026.1207.0"}' |
   sudo install -m 0600 /dev/stdin "$owner_config"
@@ -358,11 +390,10 @@ smoke_copied=true
 (cd "$paperclip/server"; sudo -u "$core" "$node_bin" --import tsx -e '') ||
   fail 'fixture Core account cannot load dependencies from Paperclip checkout'
 sudo -u "$core" test -r "$paperclip/$testfile" || fail 'fixture Core account cannot read Paperclip checkout'
-# Refuse collisions again before installing the invocation-specific socket.
 assert_free_units "$unit" 'devstack-paperclip-native*.socket' 'devstack-paperclip-native*@*.service'
-sudo install -m 0644 "$installed/scripts/$template_source" "/etc/systemd/system/$template"
+sudo install -m 0644 "$installed/scripts/devstack-paperclip-native-instance.service" "/etc/systemd/system/$template"
 template_installed=true
-sudo install -m 0644 "$installed/scripts/$socket_source" "/etc/systemd/system/$socket"
+sudo install -m 0644 "$installed/scripts/devstack-paperclip-native.socket" "/etc/systemd/system/$socket"
 socket_installed=true
 sudo systemctl daemon-reload
 sudo systemctl start "$socket"
@@ -378,8 +409,14 @@ sudo systemd-run --unit="$unit" --description="$smoke_description" --wait --pipe
   --working-directory="$paperclip/server" \
   --setenv=PAPERCLIP_HOME=/run/devstack-sdk-owner-smoke \
   --setenv=DEVSTACK_INSTALLED_SDK_OWNER_CI=1 --setenv=PAPERCLIP_DEVSTACK_NATIVE_OWNER=1 \
+  --setenv="DEVSTACK_INSTALLED_SDK_OWNER_MODE=$sdk_mode" \
+  --setenv="DEVSTACK_FIXTURE_RUNNER_DIGEST=$digest" \
   --setenv="NODE_EXTRA_CA_CERTS=$stage/ca.pem" \
   --setenv="PAPERCLIP_TEST_DATABASE_URL=postgresql://sdk_smoke@127.0.0.1:$pg_port/devstack_sdk_test" \
   --setenv="DEVSTACK_FIXTURE_COMPANY_ID=$company" --setenv="DEVSTACK_FIXTURE_AGENT_ID=$agent" \
   --setenv="DEVSTACK_FIXTURE_PROJECT_ID=$paperclip_project" \
   "$node_bin" --import tsx "${testfile#server/}"
+if [[ $sdk_mode == read-only ]]; then
+  assert_runner
+  printf 'PASS exact 0755 Runner after SDK settlement\n'
+fi

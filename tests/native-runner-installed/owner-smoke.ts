@@ -164,6 +164,7 @@ function watchOwnerHandoff(workerPath: string) {
 
 async function runInstalled() {
   const { companyId, agentId, projectId } = installedInputs();
+  const readOnly = process.env.DEVSTACK_INSTALLED_SDK_OWNER_MODE === "read-only";
   const [
     { eq }, { agents, companies, createDb, environmentLeases, environments, heartbeatRuns, issues, plugins, projects },
     { createHostClientHandlers, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES }, { DurablePrpControlPlane }, { default: manifest },
@@ -183,6 +184,21 @@ async function runInstalled() {
   const workers = createPluginWorkerManager();
   const pluginId = randomUUID(), environmentId = randomUUID(), runId = randomUUID(), issueId = randomUUID();
   let afterAcquire = false;
+  // Read the closed worker failure vocabulary before Core deliberately strips
+  // the raw response. Never print the response text or inputs.
+  function submitRpcCategory(error: unknown) {
+    if (!(error instanceof JsonRpcCallError)) return "rpc_unexpected";
+    if (error.code === PLUGIN_RPC_ERROR_CODES.TIMEOUT) return "rpc_timeout";
+    switch (error.message) {
+      case "DevStack start authorization does not match the current Runner task": return "fresh_submit_gate";
+      case "DevStack task does not match the protected allocation": return "task_scope";
+      case "DevStack requires one registered project": return "project_scope";
+      case "DevStack start authorization does not match the prepared task": return "prepared_binding";
+      case "DevStack Core start authorization was not consumed": return "core_start_unconsumed";
+      case "DevStack protected Runner handoff is unavailable": return "owner_handoff";
+      default: return "worker_error_other";
+    }
+  }
   const fixtureWorkers: typeof workers = {
     ...workers,
     call(id, method, params, timeout, ...rest) {
@@ -191,7 +207,14 @@ async function runInstalled() {
       const quickDescribe = method === "environmentTask"
         && (params as { operation?: { kind: string } }).operation?.kind === "describe";
       const budget = quickDescribe ? 5_000 : 14_000;
-      return workers.call(id, method, params, bounded ? Math.min(timeout ?? budget, budget) : timeout, ...rest);
+      const result = workers.call(id, method, params, bounded ? Math.min(timeout ?? budget, budget) : timeout, ...rest);
+      const submit = readOnly && bounded && method === "environmentTask"
+        && (params as { operation?: { kind: string } }).operation?.kind === "submit";
+      if (!submit) return result;
+      return result.catch(error => {
+        console.log("SDK_OWNER_SUBMIT_RPC failed", submitRpcCategory(error));
+        throw error;
+      });
     },
   };
   const runtime = environmentRuntimeService(db, { pluginWorkerManager: fixtureWorkers });
@@ -229,6 +252,20 @@ async function runInstalled() {
     try { await stage(name, action); } catch { cleanupFailed = true; }
   }
   const host = buildHostServices(db, pluginId, manifest.id, createPluginEventBus());
+  const authorizeStart = host.environmentTasks.authorizeStart;
+  if (readOnly && authorizeStart) {
+    host.environmentTasks.authorizeStart = async (...args) => {
+      console.log("SDK_OWNER_CORE_AUTHORIZATION begin");
+      try {
+        const allowed = await authorizeStart(...args);
+        console.log("SDK_OWNER_CORE_AUTHORIZATION", allowed === true ? "allowed" : "refused");
+        return allowed;
+      } catch (error) {
+        console.log("SDK_OWNER_CORE_AUTHORIZATION failed");
+        throw error;
+      }
+    };
+  }
   const root = await mkdtemp(join(tmpdir(), "devstack-sdk-owner-"));
   let finish: (() => Promise<void>) | undefined;
   try {
@@ -236,7 +273,7 @@ async function runInstalled() {
     await db.insert(agents).values({ id: agentId, companyId, name: "Synthetic Codex", adapterType: "paperclip_runner" });
     await db.insert(projects).values({ id: projectId, companyId, name: "Disposable local checkout" });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "manual", status: "running" });
-    await db.insert(issues).values({ id: issueId, companyId, projectId, title: "Synthetic SDK assignment",
+    await db.insert(issues).values({ id: issueId, companyId, projectId, title: "Synthetic SDK assignment", ...(readOnly ? { workMode: "planning" as const } : {}),
       assigneeAgentId: agentId, executionRunId: runId });
     await db.insert(environments).values({ id: environmentId, name: "DevStack installed",
       driver: "plugin", status: "active", config: { pluginKey: manifest.id, driverKey: "devstack-native", driverConfig: {} } });
@@ -273,6 +310,8 @@ async function runInstalled() {
     const { lease } = await runtime.acquireRunLease({ companyId, environment, agentId, issueId,
       heartbeatRunId: runId, adapterType: "paperclip_runner", persistedExecutionWorkspace: null, runnerTaskProjectIds: [projectId] });
     afterAcquire = true;
+    const submitFailure = Promise.withResolvers<never>();
+    void submitFailure.promise.catch(() => undefined);
     const task = async (operation: PluginEnvironmentTaskOperation, options?: { expectedTaskId?: string }) => {
       try {
         const result = await runtime.task({ companyId, leaseId: lease.id, operation, expectedTaskId: options?.expectedTaskId });
@@ -280,13 +319,22 @@ async function runInstalled() {
         return result;
       } catch (error) {
         console.log("SDK_OWNER_TASK", operation.kind, "failed", failureCategory(error));
+        if (readOnly && operation.kind === "submit") submitFailure.reject(error);
         throw error;
       }
     };
     const noteReleaseError = () => console.log("SDK_OWNER_RELEASE refused");
     finish = async () => {
       await stage("fallback_stop", () => task({ kind: "stop" }));
-      await stage("fallback_release", () => runtime.releaseRunLeases(runId, "released", noteReleaseError));
+      await stage("fallback_release", async () => {
+        const released = await runtime.releaseRunLeases(runId, "released", noteReleaseError);
+        if (readOnly) {
+          assert.ok(released.some(result => result.lease.id === lease.id), "fallback release did not report the exact lease");
+          const [saved] = await db.select({ status: environmentLeases.status }).from(environmentLeases)
+            .where(eq(environmentLeases.id, lease.id));
+          assert.equal(saved?.status, "released", "fallback release was not confirmed in PostgreSQL");
+        }
+      });
     };
     console.log("PASS official SDK acquisition");
 
@@ -296,24 +344,39 @@ async function runInstalled() {
       return result;
     });
     const { version, digest } = description.runner;
+    if (readOnly) {
+      assert.equal(description.taskId, lease.providerLeaseId, "SDK acquisition changed the exact task");
+      assert.equal(version, "2026.1207.0");
+      const builtDigest = process.env.DEVSTACK_FIXTURE_RUNNER_DIGEST ?? "";
+      assert.match(builtDigest, /^sha256:[a-f0-9]{64}$/, "missing digest from the pinned source build");
+      assert.equal(digest, builtDigest, "SDK returned a different Runner than the installed build");
+    }
     const identity = { runnerInstanceId: randomUUID(), environmentLeaseId: lease.id, runId,
       normalizedSessionId: randomUUID(), turnId: randomUUID(), itemId: randomUUID() };
     const requirements: RunnerProviderLaunchRequirements = {
       schema: "paperclip.runner.launch-requirements.v1", identity, provider: "codex", model: "fixture-only",
       instructions: "Transport-only smoke. No model request.", runtimeContext: null, settings: {},
-      approvalPolicy: "never", readOnly: false, preparedConversation: false, includeCollaborationModeInstructions: false,
+      approvalPolicy: "never", readOnly, preparedConversation: false, includeCollaborationModeInstructions: false,
     };
-    let observedCredential = false;
+    let observedCredentials = 0;
     const owner = createPluginRunnerTaskOwner({ taskId: description.taskId, task, projectIds: [projectId], harness: "codex",
       projectAuthCheckVersion: 1, accountIdentity: selectedAccount, credentialIdentity: "fixture-revision",
       credential, pollMs: 80, async onCredentials(received) {
         // Only report equality. Never print a credential body on failure.
         assert.ok(received.type === "auth-file" && received.provider === "codex" && received.content === credential.content,
           "the selected subscription snapshot did not round-trip");
-        observedCredential = true;
+        observedCredentials++;
       },
     });
-    await stage("prepare", () => owner.driver.prepareLaunch!(requirements));
+    await stage("prepare", async () => {
+      const prepared = await owner.driver.prepareLaunch!(requirements);
+      if (readOnly) {
+        assert.equal(prepared.configurationId, `${description.taskId}:protected-read-only`);
+        assert.ok(prepared.provider.kind === "codex" && prepared.provider.externallySandboxed === true
+          && prepared.provider.readOnly === true && prepared.provider.collaborationMode === "plan",
+        "SDK did not bind the prepared read-only Codex launch");
+      }
+    });
     const authority = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion: version,
       expectedRunnerDigest: digest });
     const ingress = await stage("registration", () => owner.registration(authority, runId));
@@ -326,23 +389,32 @@ async function runInstalled() {
         ingress.activate();
       });
       await stage("ingress_ready", async () => {
-        await ingress.ready();
+        const ready = ingress.ready();
+        await (readOnly ? Promise.race([ready, submitFailure.promise]) : ready);
         assert.equal(authority.activeRunnerConnectionCount(), 1);
         const [active] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id));
         assert.equal(active?.metadata?.runnerTaskStartConsumed, true);
       });
-      console.log("PASS Core consumed start once and authenticated the stock Runner over private PRP WSS");
+      console.log(readOnly
+        ? "PASS Core consumed read-only start and authenticated one pinned Runner over private PRP WSS"
+        : "PASS Core consumed start once and authenticated the stock Runner over private PRP WSS");
       // No session.open, model request or external network. Exercise the
       // actual stop, observed drain, SDK credentials hook and complete.
       await stage("settlement", async () => {
         await ingress.checkpoint("settled");
-        assert.ok(observedCredential && owner.isRetired(), "exact Stop and credential settlement were not confirmed");
+        assert.ok(observedCredentials && owner.isRetired(), "exact Stop and credential settlement were not confirmed");
+        if (readOnly) assert.equal(observedCredentials, 1, "expected one synthetic snapshot after confirmed Stop");
         const [stopped] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id));
         assert.equal(stopped?.metadata?.runnerTaskExecutionStopped, true);
+        if (readOnly) {
+          assert.equal(stopped?.providerLeaseId, description.taskId, "Stop was recorded against a different task");
+          assert.equal(stopped?.metadata?.runnerTaskPreparationStopped, true);
+        }
       });
       await stage("release", async () => {
         const released = await runtime.releaseRunLeases(runId, "released", noteReleaseError);
         assert.ok(released.some(result => result.lease.id === lease.id), "release did not report the exact lease");
+        if (readOnly) assert.equal(released.length, 1, "release changed more than one lease");
         const [saved] = await db.select({ status: environmentLeases.status }).from(environmentLeases)
           .where(eq(environmentLeases.id, lease.id));
         assert.equal(saved?.status, "released", "PostgreSQL did not record the exact lease as released");

@@ -1,43 +1,42 @@
-# Instalacyjny smoke właściciela SDK
+# Zintegrowana próba RO właściciela SDK
 
-Nałóż ten diff bez stagingu na DevStack po poprawkach z review.
-Indeks zainstalowanego kandydata ma zachować drzewo
-`28d7adea4630a714bfe5b7f077ccda73fc0f8cc6`. Użyj osobnej kopii
-Paperclip z HEAD `89c6e38ad182962d6deb99f58580b822131316f2` i drzewem
-`2e3829cb1d6f4dc8400d7918282534794bc2fafe` w indeksie. Skrypt przyjmuje
-poprawiony plik `devstack-native-installed-smoke-release-check.ts`
-i sprawdza jego SHA-256 przed instalacją pod kanoniczną nazwą.
+Użyj istniejącego joba Ubuntu 26.04 i jego instalatora, Core, CA, PostgreSQL,
+Node 24, pnpm 9.15.4, Rust 1.97.1 i przypiętego stockowego Codexa.
+W tej próbie job buduje Runnera i wtyczkę z tego samego checkoutu
+Paperclip co SDK. Pliki buildu pozostają na maszynie joba.
 
-Na świeżym Ubuntu 26.04 z systemd użyj tego samego etapu instalacji
-DevStack, Node 24, Codex 0.170.0 i backportu Bubblewrap 0.13.1 co #166.
-Wymagane są pnpm 9.15.4, Rust 1.97.1 i binaria lokalnego serwera PostgreSQL
-w katalogu zgłaszanym przez `pg_config --bindir`. Checkout Paperclip ma
-być czytelny dla osobnego konta Core. Zainstalowany vhost musi udostępniać
-TLS wyłącznie na loopback przy użyciu istniejącego CA DevStack.
-Uruchom z katalogu repozytorium DevStack jako użytkownik joba.
+W istniejącym kroku przygotowania zachowaj oddzielne źródła fixture i produktu.
 
-```bash
-bash tests/native-runner-installed/run-sdk-owner.sh --preflight "$PAPERCLIP_CHECKOUT" "$SMOKE_TS"
-bash tests/native-runner-installed/run-sdk-owner.sh "$PAPERCLIP_CHECKOUT" "$SMOKE_TS"
-```
+1. Zarchiwizuj dotychczasowe pliki fixture z dokładnego tematu testowego.
+   Do listy archiwizowanych ścieżek dodaj
+   `tests/native-runner-installed/paperclip-sdk-owner-ro.patch`.
+2. Do świeżej instalacji ustaw payload na opublikowane #168
+   `35c4804e7a1adc8cda7532b0752a83324c49b2c4`, drzewo
+   `4483192782870d8e14f37845fe05c4b4fd53ae9d`.
+   Ten payload i temat fixture mają osobne historie. Dla RO pobierz dokładny
+   commit z tego samego repozytorium i sprawdź jego SHA i drzewo przed
+   odłączeniem HEAD. Dla trybu Developer zachowaj dotychczasową kontrolę
+   przodka.
+3. Po sprawdzeniu oficjalnego tagu Paperclip `v2026.1207.0` i HEAD
+   `89c6e38ad182962d6deb99f58580b822131316f2` nałóż dotychczasowy
+   `paperclip-sdk-owner.patch`. Po potwierdzeniu drzewa pośredniego
+   `2e3829cb1d6f4dc8400d7918282534794bc2fafe` zastosuj tylko w RO:
 
-Harness buduje przypięte zależności Core/SDK i Runnera, zakłada jeden
-prosty projekt przez funkcje instalacyjnej fixture #166, rejestruje
-grant i ogranicza próby do jednego syntetycznego agenta. Uruchamia
-własny Postgres na 127.0.0.1:55438 oraz jedną usługę Core z uwierzytelnieniem
-MainPID. Wykorzystuje istniejącą trasę loopback PRP na 127.0.0.1:43127.
-Test nie otwiera sesji modelu. Używa wyłącznie fikcyjnej subskrypcji.
-Trusted Runner i App Server pozostają w swoim normalnym kontekście
-sieciowym. Executor zachowuje istniejącą izolację i nie dostaje poświadczeń.
+   ```bash
+   ro_patch="$SDK_OWNER_ASSETS/tests/native-runner-installed/paperclip-sdk-owner-ro.patch"
+   printf '%s  %s\n' 851bc515664b2f72bd4e55d5724aa0eb1cf4667cd2e5815915333a8e25938491 "$ro_patch" | sha256sum --check
+   git -C "$pc" apply --index --unidiff-zero "$ro_patch"
+   test "$(git -C "$pc" write-tree)" = 8dfd83c4568442a2e6e9961c35c28867a8949945
+   ```
 
-PASS wymaga nabycia lease, jednorazowego wykorzystania autoryzacji,
-uwierzytelnionego PRP WSS, dokładnego Stop, zwrotu syntetycznego
-poświadczenia i zakończenia przekazania. Wynik `releaseRunLeases()`
-musi zawierać identyfikator tej dzierżawy, a ten sam rekord w PostgreSQL
-musi mieć status `released`.
+Ustaw `SDK_OWNER_SMOKE_MODE=read-only` przed dotychczasowym wywołaniem
+`installed-ci.sh`. Zachowaj istniejące `PAPERCLIP_NATIVE_CHECKOUT`,
+`SDK_OWNER_RUNNER` i `SDK_OWNER_SMOKE`. Skrypt używa dotychczasowego
+builda z lockfile i instalacji fixture. Wiąże wynikowy SHA-256 Runnera
+z konfiguracją właściciela oraz zgłoszeniem tej samej dzierżawy.
+Po rozliczeniu sprawdza ponownie zainstalowane binarium i tryb 0755.
 
-Pułapka EXIT sprząta usługę i socket, grant, projekt, konta, lokalny
-Postgres i konfigurację fixture. Przywraca vhost i usuwa wyłącznie
-dopisany wiersz hosts. W razie niepotwierdzonego rozliczenia zachowuje
-prywatny stan właściciela do sprawdzenia i zgłasza błąd. Zależności
-zbudowane w jednorazowej kopii Paperclip pozostają w niej do końca joba.
+Zakres próby to cap i grant RO bez usług, `acquire → prepare → submit`,
+uwierzytelnione PRP WSS, dokładny Stop, zwrot fikcyjnego snapshotu i
+zwolnienie tej samej dzierżawy w PostgreSQL. Zachowuje diagnostykę etapów
+#167. Odczyt w rzeczywistej dzierżawie należy do osobnego pilota.

@@ -19,6 +19,9 @@ jobs:
       github.head_ref == 'codex/100-native-sdk-owner-installed'
     runs-on: ubuntu-26.04
     timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
     env:
       EVENT_REF: refs/heads/${{ github.base_ref }}
       EVENT_BASE: ${{ github.event.pull_request.base.sha }}
@@ -26,6 +29,7 @@ jobs:
       INSTALL_MODE: fresh
       PC01_WORKLOAD_CODEX: '1'
       PC01_NATIVE_SDK_OWNER_CI: '1'
+      SDK_OWNER_SMOKE_MODE: read-only
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -41,11 +45,21 @@ jobs:
           git switch --detach "$EVENT_TOPIC"
           bash tests/verify-ci-revision.sh topic | tee -a "$evidence/revisions.txt"
           src=tests/native-runner-installed
-          git archive "$EVENT_TOPIC" "$src/run-sdk-owner.sh" "$src/owner-smoke.ts" "$src/paperclip-sdk-owner.patch" tests/fixtures/paperclip-pc01/installed-ci.sh | tar -xf - -C "$assets"
-          payload=31daad2cc16b2da510a6c61d686b079249efc023
-          git merge-base --is-ancestor "$payload" "$EVENT_TOPIC"
-          test "$(git rev-parse "$payload^{tree}")" = 'bed2e280a2dd5daf7bff57aac3a4af40b5fc59a0'
+          git archive "$EVENT_TOPIC" "$src/run-sdk-owner.sh" "$src/owner-smoke.ts" \
+            "$src/paperclip-sdk-owner.patch" "$src/paperclip-sdk-owner-ro.patch" \
+            tests/fixtures/paperclip-pc01/installed-ci.sh | tar -xf - -C "$assets"
+          # The RO fixture and the reviewed #168 product have separate histories.
+          payload=35c4804e7a1adc8cda7532b0752a83324c49b2c4
+          payload_tree=4483192782870d8e14f37845fe05c4b4fd53ae9d
+          if ! git cat-file -e "$payload^{commit}"; then
+            git fetch --no-tags --depth=1 https://github.com/MrSSdev/DevStack.git "$payload"
+          fi
+          test "$(git rev-parse "$payload^{commit}")" = "$payload"
+          test "$(git rev-parse "$payload^{tree}")" = "$payload_tree"
           git switch --detach "$payload"
+          test "$(git rev-parse HEAD)" = "$payload"
+          test "$(git write-tree)" = "$payload_tree"
+          git diff --quiet
           printf 'payload=%s tree=%s\n' "$payload" "$(git rev-parse 'HEAD^{tree}')" | tee "$evidence/payload.txt"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
@@ -72,15 +86,19 @@ jobs:
           chmod 0711 "$checkout_root"
           pc="$checkout_root/checkout"
           patch="$SDK_OWNER_ASSETS/tests/native-runner-installed/paperclip-sdk-owner.patch"
+          ro_patch="$SDK_OWNER_ASSETS/tests/native-runner-installed/paperclip-sdk-owner-ro.patch"
           printf '%s  %s\n' 94b9a120f333a3bef348a3e013f1a29a24117f2b68c7fe7e8a4eb9c3e44e75ac "$patch" | sha256sum --check
+          printf '%s  %s\n' 851bc515664b2f72bd4e55d5724aa0eb1cf4667cd2e5815915333a8e25938491 "$ro_patch" | sha256sum --check
           git clone --quiet --depth 1 --branch v2026.1207.0 https://github.com/paperclipai/paperclip.git "$pc"
           test "$(git -C "$pc" rev-parse HEAD)" = '89c6e38ad182962d6deb99f58580b822131316f2'
           git -C "$pc" apply --index "$patch"
+          test "$(git -C "$pc" write-tree)" = '2e3829cb1d6f4dc8400d7918282534794bc2fafe'
+          git -C "$pc" apply --index --unidiff-zero "$ro_patch"
           tree=$(git -C "$pc" write-tree)
-          test "$tree" = '2e3829cb1d6f4dc8400d7918282534794bc2fafe'
+          test "$tree" = '8dfd83c4568442a2e6e9961c35c28867a8949945'
           printf '%s\n' "$tree" > "$PC01_EVIDENCE_DIR/paperclip-tree.txt"
           printf 'PAPERCLIP_NATIVE_CHECKOUT=%s\n' "$pc" >> "$GITHUB_ENV"
-      - name: Verify the installed private SDK owner with synthetic credentials only
+      - name: Verify the installed read-only SDK owner with synthetic credentials only
         run: |
           # The GitHub Ubuntu image makes /opt writable. Keep Core's ancestor guard.
           [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted && $EUID != 0 ]]

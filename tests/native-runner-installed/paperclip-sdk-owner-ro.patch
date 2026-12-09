@@ -1,0 +1,165 @@
+diff --git a/packages/paperclip-runner/runner/crates/runner-core/src/codex_provider.rs b/packages/paperclip-runner/runner/crates/runner-core/src/codex_provider.rs
+index e9cc6c20ff956cc9b3c4455a3f824e73a1b837ba..2581574f3871c3e68a1db4541c0e5d02f435bbdf 100644
+--- a/packages/paperclip-runner/runner/crates/runner-core/src/codex_provider.rs
++++ b/packages/paperclip-runner/runner/crates/runner-core/src/codex_provider.rs
+@@ -2184 +2184,17 @@ impl CodexProvider {
+-        if self.permission_profile == "paperclip-runner-external-sandbox" {
++        // The DevStack owner sets this only after a verified external read-only
++        // executor is attached. Keep the managed profile for thread start/resume
++        // and the native Plan mode for every read-only turn.
++        let devstack_read_only_executor = self.config.provider == "codex"
++            && self.config.read_only
++            && self.config.externally_sandboxed
++            && self.config.approval_policy == "never"
++            && std::env::var("PAPERCLIP_RUNNER_HOME_MODE").as_deref() == Ok("preconfigured")
++            && std::env::var("PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR").as_deref() == Ok("1");
++        if devstack_read_only_executor
++            || self.permission_profile == "paperclip-runner-external-sandbox"
++        {
++            let network_access = if devstack_read_only_executor {
++                "restricted"
++            } else {
++                "enabled"
++            };
+@@ -2187 +2203 @@ impl CodexProvider {
+-                json!({"type": "externalSandbox", "networkAccess": "enabled"}),
++                json!({"type": "externalSandbox", "networkAccess": network_access}),
+diff --git a/packages/paperclip-runner/src/drivers/codex/codex-security-config.test.ts b/packages/paperclip-runner/src/drivers/codex/codex-security-config.test.ts
+index 8650602a7240e62cfe33489d0ff2d797dbe7d1d6..338e0e21425d755d753335b9909f16a24ec2cefa 100644
+--- a/packages/paperclip-runner/src/drivers/codex/codex-security-config.test.ts
++++ b/packages/paperclip-runner/src/drivers/codex/codex-security-config.test.ts
+@@ -8,0 +9 @@ import { evalProviderTransportOptions } from "../../cli/eval-provider-runtime.js
++import { parse as parseToml } from "smol-toml";
+@@ -274,0 +276,21 @@ describe("Codex security configuration", () => {
++  it("keeps an overlapping protected preconfigured HOME denied in both filesystem profiles", () => {
++    const home = "/runtime/private";
++    const args = createIsolatedCodexAppServerArgs({
++      HOME: home, CODEX_HOME: `${home}/codex`, PAPERCLIP_RUNNER_HOME_MODE: "preconfigured",
++    }, [], undefined, [`${home}/.`]);
++    for (const [profile, workspaceAccess] of [
++      ["paperclip-runner-workspace-only", "write"],
++      ["paperclip-runner-workspace-read-only", "read"],
++    ]) {
++      const prefix = `permissions.${profile}.filesystem=`;
++      const override = args.find(arg => arg.startsWith(prefix));
++      expect(override).toBeDefined();
++      const { filesystem } = parseToml(`filesystem=${override!.slice(prefix.length)}`);
++      expect(filesystem).toMatchObject({
++        [home]: "none",
++        ":root": "none",
++        ":workspace_roots": { ".": workspaceAccess },
++      });
++    }
++  });
++
+diff --git a/packages/paperclip-runner/src/drivers/codex/codex-security-config.ts b/packages/paperclip-runner/src/drivers/codex/codex-security-config.ts
+index 062c9915cb2cd13d321ecebc838a447b75341ca7..c83c0fccbe08d1aff829286f6f87cce673384066 100644
+--- a/packages/paperclip-runner/src/drivers/codex/codex-security-config.ts
++++ b/packages/paperclip-runner/src/drivers/codex/codex-security-config.ts
+@@ -307,0 +308,4 @@ export function createIsolatedCodexAppServerArgs(
++  // A protected runtime directory can also be the preconfigured HOME.
++  // Preserve the deny rule and avoid a duplicate TOML key in that case.
++  const grantedHome = preconfiguredHome && !protectedPaths.some(path => resolve(path) === preconfiguredHome)
++    ? source.HOME : undefined;
+@@ -317 +321 @@ export function createIsolatedCodexAppServerArgs(
+-    ...(usesPreconfiguredHome(source) && source.HOME ? [`${tomlString(source.HOME)}="write"`] : []),
++    ...(grantedHome ? [`${tomlString(grantedHome)}="write"`] : []),
+@@ -337 +341 @@ export function createIsolatedCodexAppServerArgs(
+-    ...(usesPreconfiguredHome(source) && source.HOME ? [`${tomlString(source.HOME)}="read"`] : []),
++    ...(grantedHome ? [`${tomlString(grantedHome)}="read"`] : []),
+diff --git a/packages/plugins/sandbox-providers/devstack-native/src/lifecycle.ts b/packages/plugins/sandbox-providers/devstack-native/src/lifecycle.ts
+index 08b5bbdf25219fb5e07ba337564479692e12fcdb..68a51646982b875523f119c98b5c7cdcac9ac7cd 100644
+--- a/packages/plugins/sandbox-providers/devstack-native/src/lifecycle.ts
++++ b/packages/plugins/sandbox-providers/devstack-native/src/lifecycle.ts
+@@ -36,0 +37 @@ interface Preparation {
++  readOnly: boolean;
+@@ -53 +54 @@ export interface ProtectedRunnerTask {
+-    managed: ManagedCodexSelection },
++    managed: ManagedCodexSelection; readOnly: boolean },
+@@ -234 +235 @@ export function createDevStackNativePlugin(owner?: ProtectedRunnerOwner) {
+-          if (operation.requirements.provider !== "codex" || operation.requirements.readOnly
++          if (operation.requirements.provider !== "codex"
+@@ -238 +239 @@ export function createDevStackNativePlugin(owner?: ProtectedRunnerOwner) {
+-            throw new Error("DevStack requires a fresh assigned Developer task for Codex");
++            throw new Error("DevStack requires a fresh assigned task for Codex");
+@@ -274 +275,2 @@ export function createDevStackNativePlugin(owner?: ProtectedRunnerOwner) {
+-            await task.submit({ gate: currentGate, identity, ticket: operation.bootstrapTicket, launch, managed }, async generation => {
++            await task.submit({ gate: currentGate, identity, ticket: operation.bootstrapTicket, launch,
++              managed, readOnly: prepared.readOnly }, async generation => {
+diff --git a/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts b/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts
+index 24f20050ce47ede044c4885d03e635f940c01058..39de7182417c06936fdb30fd692237fc5e6ae518 100644
+--- a/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts
++++ b/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts
+@@ -120 +120,2 @@ class BoundTask implements ProtectedRunnerTask {
+-    const paths = await this.#call<PreparedPaths>("prepare", { projectId, identity: requirements.identity, accountIdentity });
++    const paths = await this.#call<PreparedPaths>("prepare", { projectId, identity: requirements.identity,
++      accountIdentity, readOnly: requirements.readOnly });
+@@ -124 +125 @@ class BoundTask implements ProtectedRunnerTask {
+-          environment: { HOME: paths.home, CODEX_HOME: paths.codexHome },
++          environment: { HOME: paths.home, CODEX_HOME: paths.codexHome, PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" },
+@@ -129 +130 @@ class BoundTask implements ProtectedRunnerTask {
+-    this.prepared = { projectId, identity: requirements.identity, accountIdentity, launch };
++    this.prepared = { projectId, identity: requirements.identity, accountIdentity, readOnly: requirements.readOnly, launch };
+diff --git a/packages/plugins/sandbox-providers/devstack-native/test/lifecycle.test.mjs b/packages/plugins/sandbox-providers/devstack-native/test/lifecycle.test.mjs
+index a7774dd4ad05e197000197a529dd8d3b84977400..a5297c845f434f92534e4abdd11be3f17a6ef4a4 100644
+--- a/packages/plugins/sandbox-providers/devstack-native/test/lifecycle.test.mjs
++++ b/packages/plugins/sandbox-providers/devstack-native/test/lifecycle.test.mjs
+@@ -17 +17 @@ const managedFile = marker => ({ type: "auth-file", provider: "codex", content:
+-async function installedFixture(t, { authorize = async () => true } = {}) {
++async function installedFixture(t, { authorize = async () => true, readOnly = false } = {}) {
+@@ -51 +51 @@ async function installedFixture(t, { authorize = async () => true } = {}) {
+-      this.prepared = { projectId, identity: requirements.identity, accountIdentity, launch };
++      this.prepared = { projectId, identity: requirements.identity, accountIdentity, readOnly: requirements.readOnly, launch };
+@@ -55 +55,2 @@ async function installedFixture(t, { authorize = async () => true } = {}) {
+-      const keys = ["gate", "identity", "launch", "managed", "ticket"];
++      const keys = ["gate", "identity", "launch", "managed", "readOnly", "ticket"];
++      assert.equal(input.readOnly, readOnly);
+@@ -135 +136 @@ async function installedFixture(t, { authorize = async () => true } = {}) {
+-      readOnly: false, preparedConversation: false, includeCollaborationModeInstructions: false,
++      readOnly, preparedConversation: false, includeCollaborationModeInstructions: false,
+@@ -170,0 +172,8 @@ test("actual SDK worker dispatch binds submit, status, connection, Stop and Comp
++test("actual SDK owner keeps the prepared read-only mode through submit and Stop", { timeout: 15000 }, async t => {
++  const f = await installedFixture(t, { readOnly: true });
++  assert.deepEqual(await f.result(f.submit), { kind: "accepted", taskId: f.taskId });
++  await f.result({ kind: "stop" });
++  assert.equal((await f.result({ kind: "status" })).executionStopped, true);
++  assert.deepEqual(f.calls, { authorize: 1, launches: 1, stops: 1, completes: 0 });
++});
++
+diff --git a/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs b/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs
+index e64147ccce09f5777c7bdf1c5e03b95a971e10c6..a9c2ddb9f3f9fb97f8e50089371d021e196f1787 100644
+--- a/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs
++++ b/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs
+@@ -132,0 +133,5 @@ test("installed worker uses only its Core-supplied private socket", { timeout: 1
++  const projectId = randomUUID();
++  const identity = { runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(),
++    runId: scope.runId, normalizedSessionId: randomUUID(), turnId: randomUUID(), itemId: randomUUID() };
++  const paths = { configurationId: "fixture:protected", home, codexHome: join(home, "codex"),
++    state: join(home, "runner"), cwd: "/workspace", command: "/opt/devstack-pc01-codex/codex" };
+@@ -135,0 +141,6 @@ test("installed worker uses only its Core-supplied private socket", { timeout: 1
++    if (request.op === "prepare") {
++      assert.deepEqual(request.params, { taskId: args.creationOperationId, projectId, identity,
++        accountIdentity: "fixture-selection", readOnly: true });
++      protectedPeer.write(JSON.stringify({ id: request.id, result: paths }) + "\n");
++      return;
++    }
+@@ -152,0 +164,19 @@ test("installed worker uses only its Core-supplied private socket", { timeout: 1
++  const prepared = await call("environmentTask", { ...scope, driverKey: args.driverKey, config: {},
++    taskId: args.creationOperationId, lease: { providerLeaseId: args.creationOperationId }, projectIds: [projectId],
++    operation: { kind: "prepare", projectIds: [projectId], accountIdentity: "fixture-selection",
++      requirements: { schema: "paperclip.runner.launch-requirements.v1", identity, provider: "codex",
++        model: "fixture", instructions: "", runtimeContext: null, settings: {}, approvalPolicy: "never",
++        readOnly: true, preparedConversation: false, includeCollaborationModeInstructions: false } } });
++  assert.equal(prepared.result?.kind, "prepared", prepared.error?.message);
++  const { provider } = prepared.result.launch;
++  assert.equal(provider.externallySandboxed, true);
++  assert.equal(provider.readOnly, true);
++  assert.equal(provider.collaborationMode, "plan");
++  assert.deepEqual(provider.preconfiguredHome, { HOME: home, CODEX_HOME: paths.codexHome });
++  const filesystem = provider.args.filter(arg => arg.startsWith("permissions.") && arg.includes(".filesystem="));
++  assert.equal(filesystem.length, 2);
++  const homeKey = `${JSON.stringify(home)}=`;
++  for (const rules of filesystem) {
++    assert.ok(rules.includes(`${homeKey}"none"`), "the private Runner HOME must stay denied");
++    assert.equal(rules.split(homeKey).length - 1, 1, "the private HOME key must be unique");
++  }
