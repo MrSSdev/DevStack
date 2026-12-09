@@ -39,7 +39,7 @@ assert_hash() { [[ $(sha256sum "$1" | cut -d' ' -f1) == "$2" ]] || fail "digest 
 git -C "$paperclip" diff --quiet || fail 'unstaged Paperclip changes'
 git -C "$source_root" diff --quiet || fail 'unstaged DevStack changes'
 [[ -z $(git -C "$paperclip" ls-files --others --exclude-standard) ]] || fail 'unexpected Paperclip source files'
-assert_hash "$smoke" 99720cf395d1fcc3f957091b5cd0b7702fffcf911bcfc712ba55401592e697c5
+assert_hash "$smoke" 39f6e4d137b7fb4c7a082b876a0395f2cb1d08feb477a0614c6f2d4f95cfc8ab
 assert_hash /opt/devstack-pc01-codex/codex 880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971
 for rel in daemon/{paperclip_native_owner,paperclip_native_exec,project_executor_sessions,paperclip_pc01,paperclip_project_cap}.py \
   scripts/devstack-paperclip-native{.socket,-instance.service,-nginx.conf}; do

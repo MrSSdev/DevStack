@@ -166,9 +166,9 @@ async function runInstalled() {
   const { companyId, agentId, projectId } = installedInputs();
   const [
     { eq }, { agents, companies, createDb, environmentLeases, environments, heartbeatRuns, issues, plugins, projects },
-    { createHostClientHandlers }, { DurablePrpControlPlane }, { default: manifest },
+    { createHostClientHandlers, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES }, { DurablePrpControlPlane }, { default: manifest },
     { environmentRuntimeService }, { environmentService }, { createPluginRunnerTaskOwner }, { createPluginEventBus },
-    { buildHostServices }, { createPluginWorkerManager }, { startRecoveryPostgres },
+    { buildHostServices }, { createPluginWorkerManager }, { startRecoveryPostgres }, { readPluginTaskError },
   ] = await Promise.all([
     import("drizzle-orm"), import("@paperclipai/db"), import("@paperclipai/plugin-sdk"), import("@paperclipai/paperclip-runner"),
     loadFixtureManifest(),
@@ -176,12 +176,58 @@ async function runInstalled() {
     import("../services/native-runtime/plugin-runner-task.js"),
     import("../services/plugin-event-bus.js"), import("../services/plugin-host-services.js"),
     import("../services/plugin-worker-manager.js"), import("./helpers/recovery-postgres-fixture.js"),
+    import("../services/environment-task-runtime.js"),
   ]);
   const started = await startRecoveryPostgres("devstack-sdk-owner");
   const db = createDb(started.connectionString);
   const workers = createPluginWorkerManager();
-  const runtime = environmentRuntimeService(db, { pluginWorkerManager: workers });
   const pluginId = randomUUID(), environmentId = randomUUID(), runId = randomUUID(), issueId = randomUUID();
+  let afterAcquire = false;
+  const fixtureWorkers: typeof workers = {
+    ...workers,
+    call(id, method, params, timeout, ...rest) {
+      const bounded = afterAcquire && id === pluginId
+        && (method === "environmentTask" || method === "environmentReleaseLease" || method === "environmentDestroyLease");
+      const quickDescribe = method === "environmentTask"
+        && (params as { operation?: { kind: string } }).operation?.kind === "describe";
+      const budget = quickDescribe ? 5_000 : 14_000;
+      return workers.call(id, method, params, bounded ? Math.min(timeout ?? budget, budget) : timeout, ...rest);
+    },
+  };
+  const runtime = environmentRuntimeService(db, { pluginWorkerManager: fixtureWorkers });
+  function failureCategory(error: unknown) {
+    const taskError = readPluginTaskError(error);
+    if (taskError?.errorCode || taskError?.rpcErrorCode) return taskError.errorCode ?? taskError.rpcErrorCode;
+    if (error instanceof JsonRpcCallError && error.code === PLUGIN_RPC_ERROR_CODES.TIMEOUT) return "rpc_timeout";
+    if (error instanceof assert.AssertionError) return "assertion";
+    if (!(error instanceof Error)) return "unexpected";
+    switch (error.message) {
+      case "Plugin-provided Runner execution lease unavailable":
+      case "Plugin-provided Runner execution lease is not active": return "lease_unavailable";
+      case "Plugin-provided Runner execution provider unavailable": return "provider_unavailable";
+      case "Plugin Runner physical task changed":
+      case "DevStack task does not match the protected allocation": return "task_scope_changed";
+      case "DevStack protected Runner handoff is unavailable": return "owner_handoff_unavailable";
+      case "Plugin Runner status unavailable; reconcile the saved task": return "runner_status_unconfirmed";
+      case "Plugin Runner termination is unconfirmed; retain the lease for cleanup": return "runner_stop_unconfirmed";
+      default: return "unexpected";
+    }
+  }
+  async function stage<T>(name: string, action: () => T | Promise<T>): Promise<T> {
+    console.log("SDK_OWNER_STAGE", name, "begin");
+    try {
+      const result = await action();
+      console.log("SDK_OWNER_STAGE", name, "ok");
+      return result;
+    } catch (error) {
+      console.log("SDK_OWNER_STAGE", name, "failed", failureCategory(error));
+      throw error;
+    }
+  }
+  let cleanupFailed = false;
+  async function cleanup(name: string, action: () => unknown | Promise<unknown>) {
+    try { await stage(name, action); } catch { cleanupFailed = true; }
+  }
   const host = buildHostServices(db, pluginId, manifest.id, createPluginEventBus());
   const root = await mkdtemp(join(tmpdir(), "devstack-sdk-owner-"));
   let finish: (() => Promise<void>) | undefined;
@@ -226,18 +272,29 @@ async function runInstalled() {
     }
     const { lease } = await runtime.acquireRunLease({ companyId, environment, agentId, issueId,
       heartbeatRunId: runId, adapterType: "paperclip_runner", persistedExecutionWorkspace: null, runnerTaskProjectIds: [projectId] });
-    const task = (operation: unknown, options?: { expectedTaskId?: string }) => runtime.task({
-      companyId, leaseId: lease.id, operation: operation as PluginEnvironmentTaskOperation,
-      expectedTaskId: options?.expectedTaskId,
-    });
+    afterAcquire = true;
+    const task = async (operation: PluginEnvironmentTaskOperation, options?: { expectedTaskId?: string }) => {
+      try {
+        const result = await runtime.task({ companyId, leaseId: lease.id, operation, expectedTaskId: options?.expectedTaskId });
+        if (result.kind === "admission_rejected") console.log("SDK_OWNER_TASK submit rejected", result.reason === "account_binding_mismatch" ? "account_binding_mismatch" : "other_admission_rejection");
+        return result;
+      } catch (error) {
+        console.log("SDK_OWNER_TASK", operation.kind, "failed", failureCategory(error));
+        throw error;
+      }
+    };
+    const noteReleaseError = () => console.log("SDK_OWNER_RELEASE refused");
     finish = async () => {
-      await task({ kind: "stop" });
-      await runtime.releaseRunLeases(runId, "released");
+      await stage("fallback_stop", () => task({ kind: "stop" }));
+      await stage("fallback_release", () => runtime.releaseRunLeases(runId, "released", noteReleaseError));
     };
     console.log("PASS official SDK acquisition");
 
-    const description = await task({ kind: "describe" });
-    assert.ok(description.kind === "description" && description.runner);
+    const description = await stage("describe", async () => {
+      const result = await task({ kind: "describe" });
+      assert.ok(result.kind === "description" && result.runner);
+      return result;
+    });
     const { version, digest } = description.runner;
     const identity = { runnerInstanceId: randomUUID(), environmentLeaseId: lease.id, runId,
       normalizedSessionId: randomUUID(), turnId: randomUUID(), itemId: randomUUID() };
@@ -256,48 +313,67 @@ async function runInstalled() {
         observedCredential = true;
       },
     });
-    await owner.driver.prepareLaunch!(requirements);
+    await stage("prepare", () => owner.driver.prepareLaunch!(requirements));
     const authority = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion: version,
       expectedRunnerDigest: digest });
-    const ingress = await owner.registration(authority, runId);
+    const ingress = await stage("registration", () => owner.registration(authority, runId));
     try {
-      owner.launcher({ command: "unused", args: [], cwd: "/", environment: {},
-        nativeRunner: { identity, ticket: authority.issueBootstrapTicket(20_000), connection: ingress.connection,
-          stateDirectory: root, runnerVersion: version, runnerDigest: digest, maxOutboxBytes: 262144,
-          p0ReserveBytes: 65536, maxRuntimeMs: 20_000, lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } } });
-      ingress.activate();
-      await ingress.ready();
-      assert.equal(authority.activeRunnerConnectionCount(), 1);
-      const [active] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id));
-      assert.equal(active?.metadata?.runnerTaskStartConsumed, true);
+      await stage("launch", () => {
+        owner.launcher({ command: "unused", args: [], cwd: "/", environment: {},
+          nativeRunner: { identity, ticket: authority.issueBootstrapTicket(20_000), connection: ingress.connection,
+            stateDirectory: root, runnerVersion: version, runnerDigest: digest, maxOutboxBytes: 262144,
+            p0ReserveBytes: 65536, maxRuntimeMs: 20_000, lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } } });
+        ingress.activate();
+      });
+      await stage("ingress_ready", async () => {
+        await ingress.ready();
+        assert.equal(authority.activeRunnerConnectionCount(), 1);
+        const [active] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id));
+        assert.equal(active?.metadata?.runnerTaskStartConsumed, true);
+      });
       console.log("PASS Core consumed start once and authenticated the stock Runner over private PRP WSS");
       // No session.open, model request or external network. Exercise the
       // actual stop, observed drain, SDK credentials hook and complete.
-      await ingress.checkpoint("settled");
-      assert.ok(observedCredential && owner.isRetired(), "exact Stop and credential settlement were not confirmed");
-      const [stopped] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id));
-      assert.equal(stopped?.metadata?.runnerTaskExecutionStopped, true);
-      const released = await runtime.releaseRunLeases(runId, "released");
-      assert.ok(released.some(result => result.lease.id === lease.id), "release did not report the exact lease");
-      const [saved] = await db.select({ status: environmentLeases.status }).from(environmentLeases)
-        .where(eq(environmentLeases.id, lease.id));
-      assert.equal(saved?.status, "released", "PostgreSQL did not record the exact lease as released");
+      await stage("settlement", async () => {
+        await ingress.checkpoint("settled");
+        assert.ok(observedCredential && owner.isRetired(), "exact Stop and credential settlement were not confirmed");
+        const [stopped] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, lease.id));
+        assert.equal(stopped?.metadata?.runnerTaskExecutionStopped, true);
+      });
+      await stage("release", async () => {
+        const released = await runtime.releaseRunLeases(runId, "released", noteReleaseError);
+        assert.ok(released.some(result => result.lease.id === lease.id), "release did not report the exact lease");
+        const [saved] = await db.select({ status: environmentLeases.status }).from(environmentLeases)
+          .where(eq(environmentLeases.id, lease.id));
+        assert.equal(saved?.status, "released", "PostgreSQL did not record the exact lease as released");
+      });
       finish = undefined;
       console.log("PASS exact Stop, synthetic subscription snapshot, complete and release");
     } finally {
-      try { await ingress.release(); } finally { await authority.stop(); }
+      await cleanup("ingress_release", () => ingress.release());
+      await cleanup("authority_stop", () => authority.stop());
     }
+  } catch (error) {
+    console.log("SDK_OWNER_STAGE main failed", failureCategory(error));
+    throw error;
   } finally {
-    try { await finish?.(); }
-    finally {
-      await workers.stopAll();
-      host.dispose();
-      await db.$client.end();
-      await started.cleanup();
-      await rm(root, { recursive: true, force: true });
-    }
+    if (finish) await cleanup("fallback", finish);
+    await cleanup("fixture_teardown", async () => {
+      await stage("worker_shutdown", () => workers.stopAll());
+      await stage("host_dispose", () => host.dispose());
+      await stage("database_close", () => db.$client.end());
+      await stage("postgres_cleanup", () => started.cleanup());
+      await stage("fixture_remove", () => rm(root, { recursive: true, force: true }));
+    });
   }
+  if (cleanupFailed) throw new Error("SDK owner smoke cleanup failed");
 }
 
 if (process.argv[2] === "--owner-guard-preflight") await reportOwnerGuard();
-else await runInstalled();
+else {
+  try { await runInstalled(); }
+  catch {
+    console.error("SDK_OWNER_SMOKE_FAILED");
+    process.exitCode = 1;
+  }
+}
