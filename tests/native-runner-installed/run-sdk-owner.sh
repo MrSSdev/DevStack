@@ -273,8 +273,11 @@ project_requested=true
 project=$(project_fixture create)
 company=$(cat /proc/sys/kernel/random/uuid)
 agent=$(cat /proc/sys/kernel/random/uuid)
-jq -n --arg c "$company" --arg a "$agent" --arg p "$project" --arg pin "$(printf '%064d' 0)" \
-  '{api_port:3443,api_cert_sha256:$pin,company_id:$c,agent_id:$a,projects:{($p):$p},late_write_issue_ids:[]}' |
+# The installed controller uses the local checkout ID; Paperclip uses its own project UUID.
+paperclip_project=$(cat /proc/sys/kernel/random/uuid)
+jq -n --arg c "$company" --arg a "$agent" --arg remote "$paperclip_project" --arg p "$project" \
+  --arg pin "$(printf '%064d' 0)" \
+  '{api_port:3443,api_cert_sha256:$pin,company_id:$c,agent_id:$a,projects:{($remote):$p},late_write_issue_ids:[]}' |
   sudo install -m 0600 /dev/stdin "$policy"
 policy_installed=true
 generation=$(tr -d '-' </proc/sys/kernel/random/uuid)
@@ -339,5 +342,5 @@ sudo systemd-run --unit="$unit" --description="$smoke_description" --wait --pipe
   --setenv="NODE_EXTRA_CA_CERTS=$stage/ca.pem" \
   --setenv="PAPERCLIP_TEST_DATABASE_URL=postgresql://sdk_smoke@127.0.0.1:$pg_port/devstack_sdk_test" \
   --setenv="DEVSTACK_FIXTURE_COMPANY_ID=$company" --setenv="DEVSTACK_FIXTURE_AGENT_ID=$agent" \
-  --setenv="DEVSTACK_FIXTURE_PROJECT_ID=$project" \
+  --setenv="DEVSTACK_FIXTURE_PROJECT_ID=$paperclip_project" \
   "$node_bin" --import tsx "${testfile#server/}"
