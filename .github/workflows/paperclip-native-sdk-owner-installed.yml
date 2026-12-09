@@ -42,7 +42,8 @@ jobs:
           bash tests/verify-ci-revision.sh topic | tee -a "$evidence/revisions.txt"
           src=tests/native-runner-installed
           git archive "$EVENT_TOPIC" "$src/run-sdk-owner.sh" "$src/owner-smoke.ts" "$src/paperclip-sdk-owner.patch" tests/fixtures/paperclip-pc01/installed-ci.sh | tar -xf - -C "$assets"
-          payload=$(git rev-parse "$EVENT_TOPIC^")
+          payload=586ebe191218d33700a6dd7b7851cfc795bdb0a1
+          git merge-base --is-ancestor "$payload" "$EVENT_TOPIC"
           test "$(git rev-parse "$payload^{tree}")" = '28d7adea4630a714bfe5b7f077ccda73fc0f8cc6'
           git switch --detach "$payload"
           printf 'payload=%s tree=%s\n' "$payload" "$(git rev-parse 'HEAD^{tree}')" | tee "$evidence/payload.txt"

@@ -112,8 +112,9 @@ if operation == 'check':
     assert slug not in support['registry'](), 'fixture project already registered'
 elif operation == 'create':
     support['wait_manager']()
-    support['create'](slug)
-    project = support['registry']()[slug]['project_id']
+    support['create'](slug, laravel=True, starter_kit='none', local_mail=False)
+    project = support['wait_installer'](slug)
+    assert support['registry']()[slug]['project_id'] == project
     assert support['pilot']('activate', slug)['project_id'] == project
     (support['PROJECTS'] / slug).chmod(0o700)
     print(project)
