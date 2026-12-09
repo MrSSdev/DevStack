@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { PluginEnvironmentTaskOperation } from "@paperclipai/plugin-sdk";
@@ -29,6 +30,78 @@ function installedInputs() {
   for (const id of Object.values(ids)) assert.ok(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id),
     "requires the enrolled synthetic Core company, agent and project IDs");
   return ids;
+}
+
+function watchOwnerHandoff(workerPath: string) {
+  // This observes only the disposable smoke's existing builtin calls. It
+  // supplies no handle, data or readiness signal of its own.
+  const require = createRequire(import.meta.url);
+  const net: { createConnection: typeof import("node:net").createConnection } = require("node:net");
+  const processes: { fork: typeof import("node:child_process").fork } = require("node:child_process");
+  const connect = net.createConnection;
+  const fork = processes.fork;
+  const counts = { connectAttempt: 0, connected: 0, connectDenied: 0, connectMissing: 0,
+    connectRefused: 0, connectTimeout: 0, otherSocketError: 0, ipcSend: 0, ipcWritten: 0, ipcWriteError: 0,
+    ipcHandleAck: 0, ipcHandleNack: 0, probeTrue: 0, probeFalse: 0 };
+  const restore: Array<() => void> = [];
+  net.createConnection = ((...args: unknown[]) => {
+    const socket = Reflect.apply(connect, net, args) as import("node:net").Socket;
+    if (args[0] !== "/run/devstack-paperclip-native.sock") return socket;
+    counts.connectAttempt++;
+    socket.once("connect", () => { counts.connected++; });
+    socket.once("timeout", () => { counts.connectTimeout++; });
+    socket.once("error", (err: NodeJS.ErrnoException) => {
+      if (err.code === "EACCES" || err.code === "EPERM") counts.connectDenied++;
+      else if (err.code === "ENOENT") counts.connectMissing++;
+      else if (err.code === "ECONNREFUSED") counts.connectRefused++;
+      else counts.otherSocketError++;
+    });
+    return socket;
+  }) as typeof connect;
+  processes.fork = ((...args: unknown[]) => {
+    const child = Reflect.apply(fork, processes, args) as import("node:child_process").ChildProcess;
+    if (args[0] !== workerPath) return child;
+    const send = child.send;
+    const onInternal = (message: { cmd?: string }) => {
+      if (message?.cmd === "NODE_HANDLE_ACK") counts.ipcHandleAck++;
+      else if (message?.cmd === "NODE_HANDLE_NACK") counts.ipcHandleNack++;
+    };
+    child.on("internalMessage", onInternal);
+    child.send = ((...sendArgs: unknown[]) => {
+      const [message, , , callback] = sendArgs;
+      if (!message || typeof message !== "object" || !("type" in message)
+          || message.type !== "devstack-native-owner-v1" || typeof callback !== "function") {
+        return Reflect.apply(send, child, sendArgs);
+      }
+      counts.ipcSend++;
+      sendArgs[3] = (error: Error | null) => {
+        if (error) counts.ipcWriteError++;
+        else counts.ipcWritten++;
+        callback(error);
+      };
+      try {
+        return Reflect.apply(send, child, sendArgs);
+      } catch (error) {
+        counts.ipcWriteError++;
+        throw error;
+      }
+    }) as typeof send;
+    restore.push(() => {
+      child.send = send;
+      child.off("internalMessage", onInternal);
+    });
+    return child;
+  }) as typeof fork;
+  syncBuiltinESMExports();
+  return {
+    counts,
+    close() {
+      net.createConnection = connect;
+      processes.fork = fork;
+      syncBuiltinESMExports();
+      for (const close of restore) close();
+    },
+  };
 }
 
 async function runInstalled() {
@@ -67,21 +140,31 @@ async function runInstalled() {
     assert.ok(environment);
     await db.insert(plugins).values({ id: pluginId, pluginKey: manifest.id, packageName: "@paperclipai/plugin-devstack-native",
       version: manifest.version, manifestJson: manifest, status: "ready" });
-    await workers.startWorker(pluginId, {
-      entrypointPath: join(pluginRoot, manifest.entrypoints.worker), manifest, config: {},
-      instanceInfo: { instanceId: "devstack-sdk-ci", hostVersion: "2026.1207.0" }, apiVersion: 1,
-      hostHandlers: createHostClientHandlers({ pluginId, capabilities: manifest.capabilities, services: host }),
-    });
-    // startWorker and Unix handle delivery are asynchronous and converge on the
-    // official probe. Allow one bounded readiness wait without acquiring twice.
-    const deadline = Date.now() + 3_000;
-    for (;;) {
-      const probe = await workers.call(pluginId, "environmentProbe", {
-        companyId, environmentId, driverKey: "devstack-native", config: {},
+    const readiness = watchOwnerHandoff(join(pluginRoot, manifest.entrypoints.worker));
+    try {
+      await workers.startWorker(pluginId, {
+        entrypointPath: join(pluginRoot, manifest.entrypoints.worker), manifest, config: {},
+        instanceInfo: { instanceId: "devstack-sdk-ci", hostVersion: "2026.1207.0" }, apiVersion: 1,
+        hostHandlers: createHostClientHandlers({ pluginId, capabilities: manifest.capabilities, services: host }),
       });
-      if (probe.ok) break;
-      assert.ok(Date.now() < deadline, "protected SDK owner did not become ready");
-      await new Promise(resolve => setTimeout(resolve, 50));
+      // startWorker and Unix handle delivery are asynchronous and converge on the
+      // official probe. Allow one bounded readiness wait without acquiring twice.
+      const deadline = Date.now() + 3_000;
+      for (;;) {
+        const probe = await workers.call(pluginId, "environmentProbe", {
+          companyId, environmentId, driverKey: "devstack-native", config: {},
+        });
+        if (probe.ok) {
+          readiness.counts.probeTrue++;
+          break;
+        }
+        readiness.counts.probeFalse++;
+        assert.ok(Date.now() < deadline, "protected SDK owner did not become ready");
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+    } finally {
+      readiness.close();
+      console.log("SDK_OWNER_HANDOFF " + JSON.stringify(readiness.counts));
     }
     const { lease } = await runtime.acquireRunLease({ companyId, environment, agentId, issueId,
       heartbeatRunId: runId, adapterType: "paperclip_runner", persistedExecutionWorkspace: null, runnerTaskProjectIds: [projectId] });

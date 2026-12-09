@@ -39,7 +39,7 @@ assert_hash() { [[ $(sha256sum "$1" | cut -d' ' -f1) == "$2" ]] || fail "digest 
 git -C "$paperclip" diff --quiet || fail 'unstaged Paperclip changes'
 git -C "$source_root" diff --quiet || fail 'unstaged DevStack changes'
 [[ -z $(git -C "$paperclip" ls-files --others --exclude-standard) ]] || fail 'unexpected Paperclip source files'
-assert_hash "$smoke" 3816306bf292d4cf307eea375180392e8462a78ea234e434f0fa4cf4a3b155f3
+assert_hash "$smoke" fdfafe1b2c85cb975f4c302364e1e8c93b6c39484b368512acb5c04fa5ddc084
 assert_hash /opt/devstack-pc01-codex/codex 880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971
 for rel in daemon/{paperclip_native_owner,paperclip_native_exec,project_executor_sessions,paperclip_pc01,paperclip_project_cap}.py \
   scripts/devstack-paperclip-native{.socket,-instance.service,-nginx.conf}; do
@@ -187,10 +187,45 @@ cleanup_postgres() {
     return 1
   fi
 }
+summarize_native_owner() {
+  local loaded name states entry active result status
+  local instances=0 running=0 failed=0 exited_nonzero=0 unknown=0 refusals
+  if ! loaded=$(list_units "$session@*.service" 2>/dev/null); then
+    printf 'SDK_OWNER_SYSTEMD observation=unavailable\n'
+    return
+  fi
+  while read -r name _; do
+    [[ $name == "$session@"*.service ]] || continue
+    instances=$((instances + 1))
+    active= result= status=
+    if ! states=$(sudo systemctl show --no-pager -p ActiveState -p Result -p ExecMainStatus -- "$name" 2>/dev/null); then
+      unknown=$((unknown + 1))
+      continue
+    fi
+    while IFS= read -r entry; do
+      case "$entry" in
+        ActiveState=*) active=${entry#*=} ;;
+        Result=*) result=${entry#*=} ;;
+        ExecMainStatus=*) status=${entry#*=} ;;
+      esac
+    done <<<"$states"
+    if [[ $active == active || $active == activating ]]; then running=$((running + 1)); fi
+    if [[ $active == failed || ( -n $result && $result != success ) ]]; then failed=$((failed + 1)); fi
+    if [[ $status =~ ^[1-9][0-9]*$ ]]; then exited_nonzero=$((exited_nonzero + 1)); fi
+  done <<<"$loaded"
+  # Count one fixed public refusal only; the raw journal stays on this host.
+  if ! refusals=$(sudo journalctl --no-pager -q --output=cat --unit="$session@*.service" 2>/dev/null |
+      awk '{ if ($0 == "Protected native owner unavailable") n++ } END { print n+0 }'); then
+    refusals=unavailable
+  fi
+  printf 'SDK_OWNER_SYSTEMD instances=%s active=%s failed=%s exited_nonzero=%s unknown=%s protected_refusals=%s\n' \
+    "$instances" "$running" "$failed" "$exited_nonzero" "$unknown" "$refusals"
+}
 cleanup() {
   local status=$? keep_stage=false keep_owner=false
   trap - EXIT
   set +e
+  if [[ "$status" != 0 ]] && $smoke_requested; then summarize_native_owner; fi
   if ! cleanup_native_units; then
     printf 'Native SDK fixture retained after unconfirmed teardown\n' >&2
     keep_owner=true
