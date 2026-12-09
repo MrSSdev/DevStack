@@ -99,7 +99,7 @@ def run_cases(work, node, local, fixture):
     }))
     (checkout / 'pc01-codex-before.txt').write_bytes(b'before\n')
 
-    for scenario in ('completed', 'stopped', 'revoked'):
+    for scenario in ('completed', 'stopped', 'revoked', 'stop-before-start'):
         policy = fixture['POLICY']
         if admin('test', '-e', policy, check=False).returncode == 0:
             controller('grant', 'none', local, fixture['AGENT'])
@@ -116,6 +116,10 @@ def run_cases(work, node, local, fixture):
         test_dir.mkdir(mode=0o700)
         report = test_dir / 'vitest.json'
         print(f'Run installed native Runner case {scenario}', flush=True)
+        stop_first = scenario == 'stop-before-start'
+        if stop_first:
+            cursor = fixture['worker_journal_cursor']()
+            checkpoint = fixture['controller_checkpoint']()
         try:
             completed = admin(
                 'systemd-run', '--quiet', '--wait', '--pipe', '--unit=devstack-native-runner-ci-' + scenario,
@@ -143,6 +147,15 @@ def run_cases(work, node, local, fixture):
         assert evidence['success'] and evidence['numPassedTests'] == 1 and len(selected) == 1
         assert selected[0]['status'] == 'passed', f'Native Runner {scenario} was not exercised'
         assert source_text.read_bytes() == (b'after\n' if scenario == 'completed' else b'before\n')
+        evidence = {'scenario': scenario}
+        if stop_first:
+            assert not fixture['worker_starts_since'](cursor)
+            assert fixture['controller_checkpoint']() == checkpoint
+            assert admin('test', '!', '-e', policy, check=False).returncode == 0
+            evidence.update(workerStarts=0, delayedApprovalRefused=True, controllerUnchanged=True)
+            print('PASS installed native Runner Stop before activation, no worker start', flush=True)
+        else:
+            evidence.update(worker='systemd', cgroupDrained=True)
+            print(f'PASS installed native Runner {scenario}, confirmed cgroup drain', flush=True)
         with (Path(os.environ['PC01_EVIDENCE_DIR']) / 'native-runner.jsonl').open('a') as evidence_file:
-            evidence_file.write(json.dumps({'scenario': scenario, 'worker': 'systemd', 'cgroupDrained': True}) + '\n')
-        print(f'PASS installed native Runner {scenario}, confirmed cgroup drain', flush=True)
+            evidence_file.write(json.dumps(evidence) + '\n')

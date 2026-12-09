@@ -19,6 +19,9 @@ fixture_root=/run/devstack-native-runner-ci
   sha256sum --strict -c <<'HASHES'
 c596c92c2d64eb19d06e5db603fa38f167f3d409077b3aed5245d4a47efc340b  native-runner-paperclip.patch
 bacd6fc0a08bdcc2f27f2094d9f521f052c4280768dc76d057166c43d4a4ef0f  native-runner-systemd.patch
+7aba5230bb3cc9389eff69ff46090e24d6c102341b22171f268a5c50b15a121a  native-runner-activation.patch
+067d469cc03e9f1a76d81d724e08417cb66d541f7f480b1a8e8aa60d2662064b  native-runner-activation.mts
+0e2b582448557caec6b8dad9692b3ada1199f63807ff799624d01607ba748cd5  native-runner-activation.test.mts
 HASHES
 )
 git init -q "$upstream"
@@ -28,6 +31,9 @@ git -C "$upstream" -c advice.detachedHead=false checkout --quiet --detach FETCH_
 mock=server/src/__tests__/helpers/devstack-registry-handoff.py
 git -C "$upstream" apply --index --exclude="$mock" "$fixtures/native-runner-paperclip.patch"
 git -C "$upstream" apply --index "$fixtures/native-runner-systemd.patch"
+git -C "$upstream" apply --index "$fixtures/native-runner-activation.patch"
+install -m 0644 "$fixtures/native-runner-activation.mts" "$upstream/server/src/__tests__/helpers/"
+node --test "$fixtures/native-runner-activation.test.mts"
 [[ ! -e $upstream/$mock ]]
 git -C "$upstream" diff --cached --check
 (
