@@ -5,7 +5,7 @@ After=devstackd.service
 
 [Service]
 Type=exec
-User=root
+# systemd 259 can drop CAP_SETUID on the explicit User= path with seccomp.
 Group=root
 ExecStart=/usr/bin/python3 -I -S /opt/devstack/daemon/paperclip_native_owner.py
 StandardInput=socket
