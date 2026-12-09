@@ -34,9 +34,12 @@ def run_cases(work, node, local, fixture):
             admin('unlink', policy)
         source_text = checkout / 'pc01-codex.txt'
         source_text.write_bytes(b'before\n')
-        fixture['write_config'](root / 'installed.json', json.dumps({
+        # uutils install cannot replace an existing file from a stdin pipe.
+        pending = root / 'installed.next.json'
+        fixture['write_config'](pending, json.dumps({
             'revision': revision, 'project': local, 'scenario': scenario, 'developer_home': str(Path.home()),
         }))
+        admin('/usr/bin/mv', '-T', '--', pending, root / 'installed.json')
         test_dir = work / f'native-{scenario}'
         test_dir.mkdir(mode=0o700)
         report = test_dir / 'vitest.json'
