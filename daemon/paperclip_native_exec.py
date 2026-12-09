@@ -1,0 +1,566 @@
+#!/usr/bin/env python3
+"""One protected stdio stream for the registered native Codex executor."""
+from array import array
+from contextlib import contextmanager
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import select
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import threading
+
+MODE = 'native-exec'
+ENVIRONMENT = 'devstack'
+INSTALLED_RELAY = '/opt/devstack/daemon/paperclip_native_exec.py'
+CODEX = Path('/opt/devstack-pc01-codex/codex')
+CODEX_DIGEST = '880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971'
+EXEC_CODEX = '/opt/pc01-codex'
+RELAY_SOCKET = 'native-exec.sock'
+PYTHON = '/usr/bin/python3'
+# Linux exposes this even on builds of Python that omit the symbolic name.
+PEER_PIDFD = getattr(socket, 'SO_PEERPIDFD', 77)
+AUTH_BYTES = 65_536
+PRIVATE_PRP_PORT = 43127
+
+
+@dataclass(frozen=True)
+class RunnerHost:
+    """Operator-provided immutable binary and private home for a fresh host Runner."""
+    binary: Path
+    digest: str
+    uid: int
+    gid: int
+    home: Path
+    codex_home: Path
+    state: Path
+
+    def verify(self):
+        from project_isolation_preflight import protected_control, protected_parents
+
+        protected_parents(self.binary)
+        protected_control(self.binary, directory=False)
+        with self.binary.open('rb') as binary:
+            if self.digest != 'sha256:' + hashlib.file_digest(binary, 'sha256').hexdigest():
+                raise ValueError('Unverified host Runner binary')
+        protected_parents(self.home)
+        for directory in (self.home, self.codex_home, self.state):
+            info = directory.lstat()
+            if (not self.uid or not self.gid or not stat.S_ISDIR(info.st_mode)
+                    or stat.S_IMODE(info.st_mode) != 0o700
+                    or (info.st_uid, info.st_gid) != (self.uid, self.gid)):
+                raise ValueError('Expected separate private Runner directories')
+        if (self.codex_home != self.home / 'codex' or self.state != self.home / 'runner'
+                or any(self.state.iterdir()) or (self.codex_home / 'environments.toml').exists()):
+            raise ValueError('Native Runner requires a fresh private launch directory')
+
+
+def subscription_account(content):
+    """Recognize the pinned Codex auth-file shape. Core owns account authority."""
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError('Duplicate Codex credential property')
+            result[key] = value
+        return result
+
+    if type(content) is not str or not 0 < len(content.encode()) <= AUTH_BYTES:
+        raise ValueError('Invalid managed Codex credential')
+    try:
+        credential = json.loads(content, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError):
+        raise ValueError('Invalid managed Codex credential') from None
+    if (type(credential) is not dict or set(credential) - {'auth_mode', 'OPENAI_API_KEY', 'tokens', 'last_refresh'}
+            or credential.get('OPENAI_API_KEY') is not None
+            or credential.get('auth_mode', 'chatgpt') != 'chatgpt'):
+        raise ValueError('Managed Codex subscription required')
+    tokens = credential.get('tokens')
+    if (type(tokens) is not dict or set(tokens) != {'id_token', 'access_token', 'refresh_token', 'account_id'}
+            or not all(type(value) is str and value.strip() and '\x00' not in value for value in tokens.values())
+            or len(tokens['account_id']) > 255):
+        raise ValueError('Invalid managed Codex subscription tokens')
+    return tokens['account_id']
+
+
+class ManagedCodexAuth:
+    """The SDK supplies one selected subscription to the existing local owner.
+
+    The model and Exec Server never receive this object or any file from this
+    home. After staging, the stock App Server alone refreshes the credential.
+    """
+    def __init__(self, host, account_identity, credential_identity, content):
+        if not all(type(value) is str and 0 < len(value) <= 1024 and value.strip() and '\x00' not in value
+                   for value in (account_identity, credential_identity)):
+            raise ValueError('Invalid managed Codex account selection')
+        self.host = host
+        self._account_identity = account_identity
+        self._account = subscription_account(content)
+        self._input = content
+        self._staged = False
+        self._launching = False
+
+    @contextmanager
+    def directory(self):
+        fd = os.open(self.host.codex_home, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            info = os.fstat(fd)
+            if ((info.st_uid, info.st_gid) != (self.host.uid, self.host.gid)
+                    or stat.S_IMODE(info.st_mode) != 0o700):
+                raise ValueError('Unprotected managed Codex home')
+            yield fd
+        finally:
+            os.close(fd)
+
+    def stage(self):
+        content, self._input = self._input, None
+        if content is None:
+            raise ValueError('Managed Codex credential was already consumed')
+        with self.directory() as directory:
+            for name, value in (
+                ('config.toml', 'cli_auth_credentials_store = "file"\nforced_login_method = "chatgpt"\n'
+                                'model_provider = "openai"\nweb_search = "disabled"\n'
+                                'check_for_update_on_startup = false\n[analytics]\nenabled = false\n'),
+                ('auth.json', content),
+            ):
+                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                             0o600, dir_fd=directory)
+                try:
+                    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+                        os.fchmod(stream.fileno(), 0o600)
+                        os.fchown(stream.fileno(), self.host.uid, self.host.gid)
+                        stream.write(value)
+                except BaseException:
+                    os.unlink(name, dir_fd=directory)
+                    raise
+            self._staged = True
+
+    def launching(self):
+        if not self._staged:
+            raise ValueError('Managed Codex credential is not staged')
+        # Mark the attempted exec before it can create any child. An ambiguous
+        # spawn cannot discard a credential which an App Server may refresh.
+        self._launching = True
+
+    def snapshot(self, account_identity):
+        if account_identity != self._account_identity or not self._staged or not self._launching:
+            raise ValueError('Managed Codex credential does not match this execution')
+        with self.directory() as directory:
+            fd = os.open('auth.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=directory)
+            with os.fdopen(fd, 'rb') as stream:
+                before = os.fstat(stream.fileno())
+                if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                        or (before.st_uid, before.st_gid) != (self.host.uid, self.host.gid)
+                        or stat.S_IMODE(before.st_mode) != 0o600 or not 0 < before.st_size <= AUTH_BYTES):
+                    raise ValueError('Unprotected managed Codex credential')
+                content = stream.read(AUTH_BYTES + 1).decode('utf-8')
+                after = os.fstat(stream.fileno())
+                if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                        after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                    raise ValueError('Managed Codex credential changed during observation')
+        if subscription_account(content) != self._account:
+            raise ValueError('Managed Codex subscription changed accounts')
+        # Do not apply freshness/merge here. Core's native writeback does it.
+        return {'type': 'auth-file', 'provider': 'codex', 'content': content}
+
+    def forget(self, *, writeback_complete=False):
+        self._input = None
+        if self._launching and not writeback_complete:
+            raise ValueError('Managed Codex writeback is unconfirmed')
+        if self._staged:
+            with self.directory() as directory:
+                os.unlink('auth.json', dir_fd=directory)
+            self._staged = False
+
+
+@contextmanager
+def launch_runner(reservation, authorize_start, host, *, ticket, identity, version,
+                  connect_url=None, managed_auth=None, launch_limits=None):
+    """Launch stock runnerd without inheriting the Exec Server descriptor.
+
+    The inputs come from the trusted process owner, never from checkout code
+    or an environment driver request directly.
+    """
+    import re
+    from urllib.parse import urlsplit
+    from paperclip_pc01 import worker_seconds
+
+    host.verify()
+    if connect_url is None and managed_auth is None:
+        raise ValueError('Native private PRP launch requires a managed Codex subscription')
+    if managed_auth is not None and (type(managed_auth) is not ManagedCodexAuth or managed_auth.host != host):
+        raise ValueError('Managed Codex credential is outside the selected host')
+    task = reservation._assignment
+    binding = reservation._grant_binding[1]
+    if any(host.uid == uid or host.gid == gid for uid, gid in (
+            binding['developer'], binding['pilot'], binding['executor'][1:3])):
+        raise ValueError('Expected a dedicated Runner identity outside the checkout')
+    fields = {'runnerInstanceId': '--runner-id', 'environmentLeaseId': '--environment-lease-id',
+              'runId': '--run-id', 'normalizedSessionId': '--session-id', 'turnId': '--turn-id', 'itemId': '--item-id'}
+    if (set(identity) != set(fields) or (identity['runId'], identity['environmentLeaseId']) != (task.run_id, task.lease_id)
+            or any(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,159}', value) is None for value in identity.values())
+            or not 0 < len(ticket) <= 65536 or '\x00' in ticket
+            or re.fullmatch(r'[A-Za-z0-9._+-]{1,64}', version) is None):
+        raise ValueError('Unbound native Runner launch')
+    if connect_url is None:
+        transport = ['--listen-address', '127.0.0.1', '--listen-port', str(PRIVATE_PRP_PORT),
+                     '--listen-path', private_prp_path(task.run_id)]
+    else:
+        route = urlsplit(connect_url)
+        if (route.scheme != 'ws' or route.hostname != '127.0.0.1' or route.port is None
+                or route.path != '/durableRecovery/connect' or route.username is not None or route.password is not None
+                or route.query or route.fragment or managed_auth is not None):
+            raise ValueError('Nonlocal PRP route or managed credentials on a fixture connection')
+        transport = ['--connect-url', connect_url]
+    argv = [str(host.binary), *transport, '--state-dir', str(host.state),
+            '--runner-version', version, '--runner-digest', host.digest,
+            '--lifecycle-mode', 'per_turn', '--reconnect-grace-ms', '1000']
+    limits = launch_limits or {}
+    runtime_ms = min([worker_seconds(MODE) * 1000] +
+                     [limits[k] for k in ('maxRuntimeMs', 'maxLifetimeMs') if limits.get(k)])
+    argv.extend(('--max-runtime-ms', str(runtime_ms)))
+    for key, flag, ceiling in (('maxOutboxBytes', '--max-outbox-bytes', 16 * 1024 * 1024),
+                               ('p0ReserveBytes', '--p0-reserve-bytes', 1024 * 1024)):
+        if key in limits:
+            number = limits[key]
+            if type(number) is not int or not 0 < number <= ceiling:
+                raise ValueError('Invalid native Runner launch budget')
+            argv.extend((flag, str(number)))
+    for name, flag in fields.items():
+        argv.extend((flag, identity[name]))
+    environment = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'HOME': str(host.home),
+                   'CODEX_HOME': str(host.codex_home), 'PAPERCLIP_RUNNER_HOME_MODE': 'preconfigured',
+                   'PAPERCLIP_RUNNER_BOOTSTRAP_TICKET': ticket}
+    process = None
+    account = {'user': host.uid, 'group': host.gid, 'extra_groups': ()}
+    try:
+        with relay_listener(host) as (listener, relay_path):
+            path = host.codex_home / 'environments.toml'
+            config = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(config, 'w', encoding='utf-8') as stream:
+                stream.write(app_environment(relay_path))
+                stream.flush()
+                os.fchown(stream.fileno(), host.uid, host.gid)
+            with reservation.exec_server(authorize_start) as app:
+                if task.read_only:
+                    # exec_server has confirmed this exact RO invocation and grant.
+                    environment['PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR'] = '1'
+                if managed_auth is not None:
+                    managed_auth.stage()
+
+                def spawn():
+                    if managed_auth is not None:
+                        managed_auth.launching()
+                    return spawn_runner(argv, host.home, environment, account)
+
+                process = reservation.launch_native_runner(app, spawn)
+                with serve_relay(listener, relay_path, host, process, reservation, app):
+                    yield process
+    finally:
+        if managed_auth is not None and not managed_auth._launching:
+            managed_auth.forget()
+        if process is not None:
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=2)
+            # Preserve Runner's own lineage proof for the trusted App Server.
+            # The DevStack context already settled its separate executor.
+            subprocess.run([str(host.binary), 'reap-lineage', '--state-dir', str(host.state),
+                            '--runner-pid', str(process.pid)], cwd=host.home, **account,
+                           env={'PATH': '/usr/bin:/bin', 'HOME': str(host.home)},
+                           check=True, timeout=12, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+
+
+def private_prp_path(run_id):
+    from paperclip_pc01 import uuid
+
+    return '/api/runner/v1/connect/' + uuid(run_id)
+
+
+def private_prp_endpoint(runner, run_id, generation):
+    """Use native PRP authentication on the preconfigured private TLS route."""
+    from paperclip_pc01 import uuid
+
+    if not owns_prp_listener(runner):
+        raise ValueError('Exact private Runner listener is unavailable')
+    require_local_prp_name()
+    return {'kind': 'authenticated_websocket', 'websocketUrl': 'wss://devstack.test' + private_prp_path(run_id),
+            'generation': uuid(generation), 'secretHeaders': []}
+
+
+def require_local_prp_name():
+    addresses = socket.getaddrinfo('devstack.test', 443, type=socket.SOCK_STREAM)
+    if not addresses or any(family != socket.AF_INET or address[0] != '127.0.0.1'
+                            for family, _, _, _, address in addresses):
+        raise ValueError('DevStack PRP ingress did not resolve only to loopback')
+
+
+def owns_prp_listener(runner):
+    if runner.poll() is not None:
+        return False
+    fd_dir = Path(f'/proc/{runner.pid}/fd')
+    address = f'0100007F:{PRIVATE_PRP_PORT:04X}'
+    try:
+        sockets = {os.readlink(fd) for fd in fd_dir.iterdir() if fd.is_symlink()}
+        with Path(f'/proc/{runner.pid}/net/tcp').open(encoding='ascii') as net:
+            next(net)
+            listening = any(row[1] == address and row[3] == '0A' and f'socket:[{row[9]}]' in sockets
+                            for row in map(str.split, net))
+        return listening and runner.poll() is None
+    except (OSError, StopIteration):
+        return False
+
+
+def spawn_runner(argv, cwd, environment, account):
+    return subprocess.Popen(argv, cwd=cwd, env=environment, **account, close_fds=True,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+@contextmanager
+def relay_listener(host):
+    # The launch profile's parent is root-owned and dedicated to this task.
+    endpoint = host.home.parent / RELAY_SOCKET
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(endpoint))
+        try:
+            os.chown(endpoint, host.uid, host.gid)
+            endpoint.chmod(0o600)
+            listener.listen(1)
+            yield listener, endpoint
+        finally:
+            endpoint.unlink(missing_ok=True)
+
+
+def process_parent(pid):
+    with Path(f'/proc/{pid}/status').open(encoding='ascii') as status:
+        for line in status:
+            if line.startswith('PPid:'):
+                return int(line.split()[1])
+    raise ValueError('Missing native relay parent identity')
+
+
+def relay_arguments(endpoint):
+    return [PYTHON, '-I', '-S', INSTALLED_RELAY, '--receive', str(endpoint)]
+
+
+def verify_relay_peer(peer, endpoint, host, runner):
+    pid, uid, gid = struct.unpack('3i', peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    if pid <= 1 or (uid, gid) != (host.uid, host.gid) or runner.poll() is not None:
+        raise ValueError('Unexpected native relay identity')
+    peer_fd = peer.getsockopt(socket.SOL_SOCKET, PEER_PIDFD)
+    try:
+        live = select.poll()
+        live.register(peer_fd, select.POLLIN)
+        process = Path(f'/proc/{pid}')
+        parent = process_parent(pid)
+        app = Path(f'/proc/{parent}')
+        argv = (process / 'cmdline').read_bytes().split(b'\0')
+        if (live.poll(0) or parent <= 1 or process_parent(parent) != runner.pid
+                or not os.path.samefile(process / 'exe', PYTHON)
+                or not os.path.samefile(app / 'exe', CODEX)
+                or b'app-server' not in (app / 'cmdline').read_bytes().split(b'\0')
+                or argv != [*map(os.fsencode, relay_arguments(endpoint)), b'']
+                or runner.poll() is not None or live.poll(0)):
+            raise ValueError('Native relay is not the pinned App Server child')
+    finally:
+        os.close(peer_fd)
+
+
+@contextmanager
+def serve_relay(listener, endpoint, host, runner, reservation, app):
+    def handoff():
+        try:
+            peer, _ = listener.accept()
+            with peer:
+                verify_relay_peer(peer, endpoint, host, runner)
+                # No pathname remains for a second attach.
+                endpoint.unlink()
+                reservation.send_native_app_descriptor(app, peer)
+        except (OSError, ValueError, RuntimeError):
+            # An unbound or stopped peer receives no descriptor.
+            return
+
+    accept = threading.Thread(target=handoff, daemon=True)
+    accept.start()
+    try:
+        yield
+    finally:
+        close_stream(listener)
+        accept.join()
+
+
+def checkout_command(view_fd, filter_fd, *, readonly):
+    from project_executor import sandbox_argv
+    from project_isolation_preflight import protected_control, protected_parents
+
+    protected_parents(CODEX)
+    protected_control(CODEX, directory=False)
+    with CODEX.open('rb') as binary:
+        if hashlib.file_digest(binary, 'sha256').hexdigest() != CODEX_DIGEST:
+            raise ValueError('Unverified stock Codex executable')
+    return sandbox_argv(view_fd, None, None, filter_fd, {
+        'profile': 'read' if readonly else 'write-cli',
+        'argv': [EXEC_CODEX, 'exec-server', '--listen', 'stdio'],
+    }, extra_mounts=('--ro-bind', str(CODEX), EXEC_CODEX))
+
+
+def prepare_checkout(resources, record, view_fd, mapping, marker, *, readonly):
+    from types import SimpleNamespace
+    from paperclip_pc01 import require_worker_window
+    from project_executor import drop_credentials, socket_filter
+    from project_mounts import exec_pinned
+
+    view = os.dup(view_fd)
+    resources.callback(os.close, view)
+    filter_fd = socket_filter()
+    resources.callback(os.close, filter_fd)
+    pinned = SimpleNamespace(fds=[view, filter_fd])
+    command = checkout_command(view, filter_fd, readonly=readonly)
+
+    def launch():
+        require_worker_window(marker)
+        attach_checkout_stdio(record)
+        drop_credentials(mapping)
+        os.chdir('/')
+        exec_pinned(command, pinned)
+
+    return launch
+
+
+def root_peer(stream):
+    pid, uid, _ = struct.unpack('3i', stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    if uid != 0 or pid <= 1:
+        raise ValueError('Unverified native Exec Server peer')
+    return pid
+
+
+def peer_cgroup(stream):
+    return Path(f'/proc/{root_peer(stream)}/cgroup').read_text().splitlines()
+
+
+def attach_checkout_stdio(record):
+    # The controller checks the session, marker and systemd invocation before
+    # calling this. The endpoint is inside the root-only session directory.
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+        stream.connect(str(record / 'paperclip-lease.sock'))
+        root_peer(stream)
+        os.dup2(stream.fileno(), 0)
+        os.dup2(stream.fileno(), 1)
+
+
+def close_stream(stream, direction=socket.SHUT_RDWR):
+    try:
+        stream.shutdown(direction)
+    except OSError:
+        pass
+
+
+@contextmanager
+def app_stream(worker, owner):
+    """Bridge two preopened streams. The app owns only the peer of owner."""
+    def copy(origin, target):
+        try:
+            while data := origin.recv(65536):
+                target.sendall(data)
+        except OSError:
+            pass
+        finally:
+            close_stream(target, socket.SHUT_WR)
+
+    threads = []
+    try:
+        for origin, target in ((worker, owner), (owner, worker)):
+            thread = threading.Thread(target=copy, args=(origin, target), daemon=True)
+            thread.start()
+            threads.append(thread)
+        yield
+    finally:
+        close_stream(worker)
+        close_stream(owner)
+        for thread in threads:
+            thread.join()
+
+
+def app_environment(endpoint):
+    """Stock environments.toml fragment for the one task-only relay."""
+    if not isinstance(endpoint, Path) or not endpoint.is_absolute() or endpoint.name != RELAY_SOCKET:
+        raise ValueError('Missing native Exec Server relay endpoint')
+    args = relay_arguments(endpoint)[1:]
+    return (f'default = "{ENVIRONMENT}"\ninclude_local = false\n[[environments]]\n'
+            f'id = "{ENVIRONMENT}"\nprogram = "/usr/bin/python3"\nargs = {json.dumps(args)}\n')
+
+
+def relay(stream, source, destination):
+    """Pass only stock stdio bytes. EOF on input closes the executor's stdin."""
+    def send():
+        try:
+            while data := source.read1(65536):
+                stream.sendall(data)
+        except OSError:
+            pass
+        finally:
+            close_stream(stream, socket.SHUT_WR)
+
+    sender = threading.Thread(target=send, daemon=True)
+    sender.start()
+    try:
+        with stream.makefile('rb') as reader:
+            # read1 returns a protocol frame as soon as its bytes are available.
+            while data := reader.read1(65536):
+                destination.write(data)
+                destination.flush()
+    except BrokenPipeError:
+        pass
+    finally:
+        close_stream(stream)
+
+
+def receive_app_descriptor(peer):
+    received = array('i')
+    payload, control, flags, _ = peer.recvmsg(1, socket.CMSG_SPACE(received.itemsize), socket.MSG_CMSG_CLOEXEC)
+    for level, kind, data in control:
+        if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+            received.frombytes(data[:len(data) - len(data) % received.itemsize])
+    if payload != b'S' or len(received) != 1 or flags & socket.MSG_CTRUNC:
+        for fd in received:
+            os.close(fd)
+        raise ValueError('Unconfirmed native Exec Server descriptor')
+    return received[0]
+
+
+def main(argv):
+    if (os.geteuid() == 0 or not sys.flags.isolated or not sys.flags.no_site
+            or len(argv) != 2 or argv[0] != '--receive'):
+        raise ValueError('Expected a trusted App Server stdio invocation')
+    endpoint = Path(argv[1])
+    app_environment(endpoint)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.settimeout(3)
+        peer.connect(str(endpoint))
+        root_peer(peer)
+        fd = receive_app_descriptor(peer)
+    with socket.socket(fileno=fd) as stream:
+        if stream.family != socket.AF_UNIX or stream.type != socket.SOCK_STREAM:
+            raise ValueError('Expected a protected Unix stream')
+        stream.getpeername()
+        root_peer(stream)
+        relay(stream, sys.stdin.buffer, sys.stdout.buffer)
+
+
+if __name__ == '__main__':
+    try:
+        main(sys.argv[1:])
+    except (OSError, ValueError):
+        sys.exit('Native Exec Server stdio unavailable')

@@ -5,6 +5,7 @@ import fcntl
 import grp
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import pwd
@@ -17,6 +18,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 INSTALLED = Path('/opt/devstack/daemon/project_executor_sessions.py')
@@ -27,7 +29,7 @@ MODULES = (
     'project_idmap.py', 'project_mounts.py', 'project_access.py', 'project_data_views.py',
     'project_runtime.py', 'project_http.py', 'project_lifecycle.py', 'devstackd.py',
     'managed_services.py', 'ai_project_tools.py', 'paperclip_pc01.py', 'paperclip_project_cap.py', 'paperclip_maintenance.py',
-    'paperclip_codex_fixture.py',
+    'paperclip_codex_fixture.py', 'paperclip_native_exec.py', 'paperclip_native_owner.py',
 )
 
 
@@ -264,8 +266,9 @@ def replace_private(path, payload, *, scratch=None):
 class Journal:
     """The registry lock serializes the hot journal and immutable retirement receipts."""
 
-    def __init__(self, base=SESSION_STATE):
+    def __init__(self, base=SESSION_STATE, *, recover=True):
         self.base = base
+        self.recover = recover
         self.path = base / 'journal.json'
         self.records = {}
         self.hot = {}
@@ -354,10 +357,14 @@ class Journal:
                         self.ambiguous_dirs = True
                 elif self.indexed and re.fullmatch(r'retired-[0-9a-f]{64}\.json', child.name):
                     self.park(child)
+            if not recover and self.ambiguous_dirs:
+                raise SessionError('Untracked executor resources require administrator recovery')
         except ERRORS:
             raise SessionError('Executor journal requires administrator recovery') from None
 
     def park(self, path):
+        if not self.recover:
+            raise SessionError('Retirement evidence requires recovery')
         directory = self.base / 'retained'
         directory.mkdir(mode=0o700, exist_ok=True)
         private_directory(directory)
@@ -369,6 +376,8 @@ class Journal:
         sync_directory(self.base)
 
     def publish_index(self):
+        if not self.recover:
+            raise SessionError('Retirement index requires recovery')
         os.close(private_file(self.prepared, 2**63 - 1))
         self.prepared.rename(self.index)
         sync_directory(self.base)
@@ -385,7 +394,8 @@ class Journal:
                 os.close(parent)
         finally:
             os.close(fd)
-        with closing(sqlite3.connect(self.index.as_uri() + '?mode=rw', uri=True)) as db:
+        mode = 'rw' if self.recover else 'ro'
+        with closing(sqlite3.connect(self.index.as_uri() + '?mode=' + mode, uri=True)) as db:
             db.execute('PRAGMA trusted_schema=OFF')
             with db:
                 yield db
@@ -434,7 +444,7 @@ class Journal:
             if tip != self.archive:
                 # A crash can leave exactly one prepared terminal receipt ahead
                 # of the checkpoint. Only discard a byte-exact duplicate still hot.
-                if (row is None or row[3] != self.archive or row[1] not in self.hot
+                if (not self.recover or row is None or row[3] != self.archive or row[1] not in self.hot
                         or self.hot[row[1]]['state'] not in TERMINAL or encoded(self.hot[row[1]]) != row[2]
                         or hashlib.sha256(row[3].encode('ascii') + row[2]).hexdigest() != tip):
                     raise SessionError('Retirement checkpoint mismatch')
@@ -1056,13 +1066,14 @@ def read_paperclip_marker(record):
     except FileNotFoundError:
         return None
     from paperclip_pc01 import CODEX_MODES, CODEX_SUBSCRIPTION, SERVICE_WORKLOADS, SCOPE, uuid
+    from paperclip_native_exec import MODE as NATIVE_EXEC
 
     with os.fdopen(fd, 'rb') as stream:
         invocation = json.load(stream)
     if (not isinstance(invocation, dict)
             or set(invocation) - {'cap_revision', 'paperclip_binding', 'account_sha256',
                                   'business_prolite_workspace_id'} != {'run_id', 'mode', 'deadline'}
-            or invocation['mode'] not in ('probe', 'late-write', *CODEX_MODES, *SERVICE_WORKLOADS)
+            or invocation['mode'] not in ('probe', 'late-write', *CODEX_MODES, *SERVICE_WORKLOADS, NATIVE_EXEC)
             or type(invocation['deadline']) is not int or invocation['deadline'] <= 0):
         raise SessionError('Invalid Paperclip invocation')
     account = invocation.get('account_sha256')
@@ -1080,7 +1091,7 @@ def read_paperclip_marker(record):
         binding = invocation['paperclip_binding']
         if 'cap_revision' not in invocation or not isinstance(binding, str) or not SCOPE.fullmatch(binding):
             raise SessionError('Invalid Paperclip invocation binding')
-    if invocation['mode'] in (*SERVICE_WORKLOADS, *CODEX_MODES) and 'paperclip_binding' not in invocation:
+    if invocation['mode'] in (*SERVICE_WORKLOADS, *CODEX_MODES, NATIVE_EXEC) and 'paperclip_binding' not in invocation:
         raise SessionError('Service workload requires a bound Paperclip revision')
     return invocation
 
@@ -1127,6 +1138,262 @@ def stop_paperclip_run(sid, run_id, output_fd=None, *, expected_marker=None, out
                 raise
             return historical
         return settle_paperclip(journal, session, run_id, output_fd, outcome=outcome, proof=proof)
+
+
+class PendingNativeStart:
+    """Private reservation owned by the trusted provider's local lifecycle.
+
+    The installed transport must route exact pending Stop to this same live
+    owner and fence owner loss. The ledger survives it, so a restart cannot
+    reconstruct start authority. No existing Process or CLI route uses this.
+    """
+
+    def __init__(self, assignment, core_generation, *, deadline, prepared_grant=None):
+        from paperclip_maintenance import require_open
+        from paperclip_pc01 import NativeTaskAssignment, RUN_ADMISSION_SECONDS, claim_run, uuid
+
+        if (type(assignment) is not NativeTaskAssignment or type(deadline) not in (int, float)
+                or not math.isfinite(deadline)):
+            raise SessionError('Invalid native Runner reservation')
+        self._assignment = assignment
+        self._core_generation = uuid(core_generation)
+        self._deadline = min(deadline, time.monotonic() + RUN_ADMISSION_SECONDS)
+        self._owner = os.getpid()
+        self._lock = threading.Lock()
+        self._requested = self._stopped = self._handed_off = False
+        self._native_stream = None
+        self._native_app = None
+        self._native_marker = None
+        self._runner_launched = False
+        self._native_app_sent = False
+        with update_read_lock(), registry_lock(blocking=False):
+            require_current_installation()
+            self._admission_revision = require_open()
+            _, session, self._cap_revision = self._current_grant()
+            if prepared_grant is not None and prepared_grant != self.grant_identity(session, self._cap_revision):
+                raise SessionError('Prepared native Runner project session changed before reservation')
+            self._ending = result(session.entry)
+            self._grant_binding = (session.entry['nonce'], session.entry['binding'])
+            claim_run(assignment.run_id, deadline=self._deadline)
+
+    def _require_owner(self):
+        if self._owner != os.getpid():
+            raise SessionError('Native Runner reservation owner changed')
+
+    def _current_grant(self, *, expected_revision=None):
+        return self.project_grant(self._assignment, expected_revision=expected_revision)
+
+    @staticmethod
+    def grant_identity(session, revision):
+        return (session.session_id, session.request()['generation'], session.entry['nonce'], revision)
+
+    @staticmethod
+    def project_grant(task, *, expected_revision=None):
+        from paperclip_pc01 import AGENT as PAPERCLIP_AGENT, load_policy
+        from paperclip_project_cap import allows, project_binding, read
+
+        policy = load_policy()
+        project = policy['projects'].get(task.project_id)
+        if (project is None or 'codex_subscription' in policy
+                or (task.company_id, task.agent_id) != (policy['company_id'], policy['agent_id'])):
+            raise SessionError('Native Runner task is outside the approved mapping')
+        approval = project_binding(project, policy)
+        cap = read(project)
+        if cap['profile'] != task.profile or not allows(cap, task.profile, binding=approval, revision=expected_revision):
+            raise SessionError('Native Runner project cap does not allow the requested access')
+        permit = read_permit(permit_path(project, PAPERCLIP_AGENT))
+        if permit is None:
+            raise SessionError('Native Runner project grant is unavailable')
+        journal = Journal(SESSION_STATE, recover=False)
+        session = lookup(journal, permit['request']['session_id'])
+        if (session.entry['state'] != 'authorized' or session.request()['profile'] != task.profile
+                or session.entry.get('paperclip_binding') != approval or not permitted(session)
+                or session.entry['binding'].get('services', [] if task.read_only else None) != []
+                or paperclip_run(session) is not None
+                or session.observe()[0] != 'absent'
+                or os.path.lexists(RUNTIME / session.runtime_directory)):
+            raise SessionError('Native Runner project grant is unavailable')
+        return journal, session, cap['revision']
+
+    @contextmanager
+    def admit(self, authorize_start):
+        """Use the active SDK invocation, then hold the lock through local enqueue.
+
+        authorize_start must call the authenticated Core SDK for this reservation's
+        generation and honor the supplied monotonic deadline. The caller may use
+        the yielded grant only for the existing protected executor launch.
+        """
+        from paperclip_maintenance import require_open
+        from paperclip_pc01 import admission_time_left, ledger_path
+
+        self._require_owner()
+        with self._lock:
+            if self._stopped or self._requested:
+                raise SessionError('Native Runner start is no longer pending')
+            admission_time_left(self._deadline)
+            self._requested = True
+        if authorize_start(self._core_generation, deadline=self._deadline) is not True:
+            raise SessionError('Core refused the native Runner start')
+        with self._lock:
+            if self._stopped:
+                raise SessionError('Native Runner start is no longer pending')
+            with update_read_lock(), registry_lock(blocking=False):
+                require_current_installation()
+                require_open(self._admission_revision)
+                journal, session, _ = self._current_grant(expected_revision=self._cap_revision)
+                if (result(session.entry) != self._ending
+                        or (session.entry['nonce'], session.entry['binding']) != self._grant_binding):
+                    raise SessionError('Native Runner project session changed before start')
+                if installed_core().managed_services.action_pending():
+                    raise SessionError('A managed service operation is pending')
+                verified_binding(session, expected_binding=session.entry['binding'])
+                if writer_conflict(journal, session, session.entry['binding'], True) is not None:
+                    raise SessionError('A developer worker already occupies the project checkout')
+                path = ledger_path(self._assignment.run_id)
+                private_directory(path.parent)
+                fd = private_file(path, 4096)
+                try:
+                    if os.fstat(fd).st_size:
+                        raise SessionError('Native Runner reservation was already settled')
+                finally:
+                    os.close(fd)
+                if not permitted(session):
+                    raise SessionError('Native Runner project grant was withdrawn')
+                admission_time_left(self._deadline)
+                # Beyond this point only the normal exact invocation Stop can
+                # confirm cleanup, even if the local launcher reports an error.
+                self._handed_off = True
+                yield journal, session
+
+    @contextmanager
+    def exec_server(self, authorize_start):
+        """Own one raw exec stream for the lifetime of the trusted Runner task.
+
+        The authorized native provider is the only intended caller. It must
+        retain this context and pass a duplicate solely to its App Server.
+        """
+        from paperclip_maintenance import require_open
+        from paperclip_native_exec import MODE, app_stream, close_stream, peer_cgroup
+        from paperclip_pc01 import admission_time_left, require_worker_window, worker_seconds
+        from paperclip_project_cap import allows, read
+
+        marker = None
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            try:
+                with self.admit(authorize_start) as (journal, session):
+                    marker = {'run_id': self._assignment.run_id, 'mode': MODE,
+                              'paperclip_binding': session.entry['paperclip_binding'],
+                              'cap_revision': self._cap_revision,
+                              'deadline': time.clock_gettime_ns(time.CLOCK_BOOTTIME) + worker_seconds(MODE) * 10**9}
+                    self._native_marker = marker
+                    req = session.request()
+                    started = dispatch(journal, req['session_id'], req['project_id'], req['generation'],
+                                       req['agent_id'], req['profile'], listener=listener, paperclip=marker)
+                    if started['state'] != 'starting':
+                        raise SessionError('Native Exec Server launch was not confirmed')
+                listener.settimeout(admission_time_left(self._deadline))
+                stream, _ = listener.accept()
+                with stream, ExitStack() as channels:
+                    listener.close()
+                    with self._lock, registry_lock(blocking=False):
+                        if self._stopped:
+                            raise SessionError('Native Exec Server reservation was stopped')
+                        require_current_installation()
+                        require_open(self._admission_revision)
+                        current = lookup(Journal(SESSION_STATE, recover=False), self._ending['session_id'])
+                        state, invocation = current.observe()
+                        cap = read(current.request()['project_id'])
+                        if ((current.entry['nonce'], current.entry['binding']) != self._grant_binding
+                                or current.entry['state'] not in {'starting', 'running'}
+                                or current.request()['profile'] != self._assignment.profile
+                                or paperclip_run(current) != marker or not permitted(current)
+                                or current.entry.get('paperclip_binding') != marker['paperclip_binding']
+                                or cap['profile'] != self._assignment.profile
+                                or not allows(cap, self._assignment.profile,
+                                              binding=marker['paperclip_binding'], revision=self._cap_revision)
+                                or state != 'active' or invocation is None or invocation != current.entry['invocation']
+                                or peer_cgroup(stream) != ['0::' + current.cgroup]):
+                            raise SessionError('Unexpected native Exec Server invocation')
+                        require_worker_window(marker)
+                        admission_time_left(self._deadline)
+                        stream.setblocking(True)
+                        # Pair creation and publication order with Stop. No
+                        # socket wait or Core call occurs under either lock.
+                        app, owner = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+                        channels.enter_context(app)
+                        channels.enter_context(owner)
+                        self._native_stream = stream
+                        self._native_app = app
+                    try:
+                        with app_stream(stream, owner):
+                            with self._lock:
+                                if self._stopped:
+                                    raise SessionError('Native Exec Server reservation was stopped')
+                            yield app
+                    finally:
+                        with self._lock:
+                            close_stream(stream)
+                            self._native_stream = None
+                            self._native_app = None
+            finally:
+                if marker is not None:
+                    receipt = self.stop()
+                    if receipt.get('settlement') != 'confirmed' or receipt.get('run_id') != marker['run_id']:
+                        raise SessionError('Native Exec Server cleanup was not confirmed')
+
+    def launch_native_runner(self, app, spawn):
+        """Use the issued stream once, ordered with exact Stop."""
+        from paperclip_pc01 import admission_time_left, require_worker_window
+
+        self._require_owner()
+        with self._lock:
+            if (self._stopped or self._runner_launched or app is not self._native_app
+                    or app.fileno() < 0):
+                raise SessionError('Native Runner launch is no longer available')
+            admission_time_left(self._deadline)
+            require_worker_window(self._native_marker)
+            self._runner_launched = True
+            # Local process creation only. The caller already prepared its
+            # immutable launch inputs. No RPC or registry lock here.
+            return spawn()
+
+    def send_native_app_descriptor(self, app, peer):
+        """Release the stream to the verified relay, ordered with exact Stop."""
+        from paperclip_pc01 import require_worker_window
+
+        self._require_owner()
+        with self._lock:
+            if (self._stopped or not self._runner_launched or self._native_app_sent
+                    or app is not self._native_app or app.fileno() < 0):
+                raise SessionError('Native Exec Server stream is unavailable')
+            require_worker_window(self._native_marker)
+            self._native_app_sent = True
+            peer.setblocking(False)
+            if socket.send_fds(peer, [b'S'], [app.fileno()]) != 1:
+                raise SessionError('Native Exec Server stream handoff was not confirmed')
+
+    def stop(self):
+        from paperclip_native_exec import close_stream
+        from paperclip_pc01 import prepare_settlement, record_settlement
+
+        self._require_owner()
+        run_id = self._assignment.run_id
+        with self._lock:
+            # Fence a late reply even if locking the registry or writing the
+            # receipt fails. The stop must be retried by this owner to confirm.
+            self._stopped = True
+            if self._native_stream is not None:
+                close_stream(self._native_stream)
+            if self._native_app is not None:
+                self._native_app.close()
+            if self._handed_off:
+                if self._native_marker is not None:
+                    return stop_paperclip_run(self._ending['session_id'], run_id, expected_marker=self._native_marker)
+                return stop_paperclip_run(self._ending['session_id'], run_id)
+            with registry_lock(blocking=False):
+                require_current_installation()
+                prepare_settlement(run_id, self._ending, 'stopped')
+                return record_settlement(run_id, self._ending)
 
 
 def paperclip_cap_stop_reason(session, invocation):

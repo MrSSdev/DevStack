@@ -239,9 +239,24 @@ else
   stage_args=(stage "$stage_dir")
   if [[ -n "$expected_sha" ]]; then stage_args+=("$expected_sha"); fi
   /usr/bin/python3 -I -S "$src/scripts/core-release.py" "${stage_args[@]}"
+  # An already staged optional Runner is outside the Core payload inventory.
+  # Preserve its execute bit only for the exact protected executable carried
+  # forward from the current installation. The offline native stager performs
+  # first installation, pin verification and passive unit registration.
+  previous_runner=/opt/devstack/paperclip-native/paperclip-runnerd
+  staged_runner="$stage_dir/paperclip-native/paperclip-runnerd"
+  keep_native_runner_executable=0
+  if protected_code_file "$previous_runner" &&
+      [[ "$(stat -c '%a %g' -- "$previous_runner")" == '755 0' ]] &&
+      [[ ! -L "${staged_runner%/*}" && ! -L "$staged_runner" && -f "$staged_runner" ]] &&
+      [[ "$(stat -c '%h' -- "$staged_runner")" == 1 ]] &&
+      cmp -s -- "$previous_runner" "$staged_runner"; then
+    keep_native_runner_executable=1
+  fi
   chown -R root:root "$stage_dir"
   find "$stage_dir" -type d -exec chmod 0755 {} +
   find "$stage_dir" -type f -exec chmod 0644 {} +
+  if [[ "$keep_native_runner_executable" -eq 1 ]]; then chmod 0755 -- "$staged_runner"; fi
 fi
 
 # Check even a legacy installation using the protected staged verifier
@@ -272,7 +287,7 @@ if not sys.argv[2]:
     files += ('daemon/windows_widgets_version.py', 'scripts/core-release.py')
     files += ('daemon/project_executor.py', 'daemon/project_registered_executor.py',
               'daemon/project_executor_sessions.py', 'daemon/paperclip_pc01.py', 'daemon/paperclip_admin.py',
-              'daemon/paperclip_project_cap.py', 'daemon/paperclip_maintenance.py', 'daemon/paperclip_codex_fixture.py',
+              'daemon/paperclip_project_cap.py', 'daemon/paperclip_maintenance.py', 'daemon/paperclip_codex_fixture.py', 'daemon/paperclip_native_exec.py', 'daemon/paperclip_native_owner.py',
               'scripts/devstack-baseline.py')
 for rel in files:
     path = root / rel
