@@ -1,0 +1,280 @@
+import json
+import os
+from pathlib import Path
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+import paperclip_native_exec as native
+import paperclip_native_owner as installed
+
+
+def synthetic_auth(account='fixture-seat', segment='fixture-original'):
+    return json.dumps({'auth_mode': 'chatgpt', 'OPENAI_API_KEY': None,
+                       'tokens': {'id_token': 'fixture-id', 'access_token': segment,
+                                  'refresh_token': 'fixture-refresh', 'account_id': account},
+                       'last_refresh': '2026-12-09T00:00:00Z'})
+
+
+class NativeOwnerTests(unittest.TestCase):
+    def test_private_prp_launch_has_no_credential_free_path(self):
+        with self.assertRaisesRegex(ValueError, 'requires a managed Codex subscription'):
+            with native.launch_runner(None, None, SimpleNamespace(verify=lambda: None),
+                                      ticket='fixture-ticket', identity={}, version='fixture'):
+                self.fail('Credential-free private PRP launch unexpectedly started')
+
+    def test_private_owner_refuses_missing_and_incomplete_subscription_before_reservation(self):
+        import hashlib
+
+        target = object.__new__(installed.Allocation)
+        task = SimpleNamespace(lease_id=str(uuid4()), project_id=str(uuid4()))
+        account = 'fixture-selection'
+        config = 'fixture-protected'
+        proof = hashlib.sha256(json.dumps({'configurationId': config, 'projectIds': [task.project_id],
+                                           'provider': 'openai'}, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        target.stopped = threading.Event()
+        target.reservation = None
+        target.host = None
+        target.prepared = task, {'runId': str(uuid4())}, account, config
+        target.expiry = int(time.time() * 1000) + 10_000
+        target.settings = {'version': 'fixture-runner', 'digest': 'fixture-digest'}
+        request = {'identity': target.prepared[1], 'ticket': 'fixture-ticket',
+                   'gate': {'leaseId': task.lease_id, 'projectId': task.project_id, 'projectAuthDigest': proof,
+                            'generation': str(uuid4()), 'deadlineAtMs': target.expiry},
+                   'launch': {'runnerVersion': 'fixture-runner', 'runnerDigest': 'fixture-digest',
+                              'lifecyclePolicy': {'mode': 'per_turn', 'idleTimeoutMs': None},
+                              'maxOutboxBytes': 2, 'p0ReserveBytes': 1}}
+        with patch.object(installed, 'PendingNativeStart') as reserve:
+            with self.assertRaisesRegex(ValueError, 'Missing selected'):
+                target.request_start(request)
+            request['managed'] = {'accountIdentity': account, 'credentialIdentity': 'fixture-revision',
+                                  'credential': {'type': 'auth-file', 'provider': 'codex',
+                                                 'content': '{"auth_mode":"chatgpt","tokens":{"id_token":"fixture"}}'}}
+            with self.assertRaisesRegex(ValueError, 'Invalid managed Codex subscription tokens'):
+                target.request_start(request)
+            reserve.assert_not_called()
+
+    def test_confirmed_stop_avails_exact_snapshot_but_retirement_waits_for_complete(self):
+        target = object.__new__(installed.Allocation)
+        target.stopped, target.drained = threading.Event(), threading.Event()
+        target.completed = target.credential_observed = False
+        target.worker = None
+        target.scope = {'runId': str(uuid4())}
+        target.prepared = None, None, 'selected-account', None
+        target.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        private = target.root / 'codex'
+        private.mkdir(mode=0o700)
+        target.managed = native.ManagedCodexAuth(SimpleNamespace(codex_home=private, uid=os.getuid(), gid=os.getgid()),
+                                                'selected-account', 'fixture-revision', synthetic_auth())
+        target.managed.stage()
+        target.managed.launching()
+        target.reservation = SimpleNamespace(stop=lambda: {'settlement': 'confirmed', 'run_id': target.scope['runId']})
+        auth_file = private / 'auth.json'
+        rotated = synthetic_auth(segment='fixture-rotated')
+        auth_file.write_text(rotated)
+        with self.assertRaisesRegex(ValueError, 'requires an exact drained task'):
+            target.credentials('selected-account')
+        target.stop()
+        with self.assertRaisesRegex(ValueError, 'writeback is unconfirmed'):
+            target.retire()
+        with self.assertRaisesRegex(ValueError, 'writeback is unconfirmed'):
+            target.complete()
+        with self.assertRaisesRegex(ValueError, 'requires an exact drained task'):
+            target.credentials('different-selection')
+        self.assertTrue(auth_file.exists())
+        self.assertEqual(target.credentials('selected-account')['content'], rotated)
+        target.complete()
+        target.retire()
+        self.assertIsNone(target.credentials('selected-account'))
+        self.assertFalse(auth_file.exists())
+
+    def test_new_owner_cannot_allocate_or_read_after_unreconciled_channel_loss(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        abandoned = root / 'task-disconnected'
+        abandoned.mkdir(mode=0o700)
+        saved = abandoned / 'auth.json'
+        saved.write_text(synthetic_auth())
+        scope = {key: str(uuid4()) for key in installed.SCOPE}
+        policy = {'company_id': scope['companyId'], 'agent_id': scope['agentId']}
+        settings = {'runner_user': 'fixture-runner', 'core_user': 'fixture-core'}
+        accounts = {'fixture-runner': SimpleNamespace(pw_uid=1200), 'fixture-core': SimpleNamespace(pw_uid=1201)}
+        with (patch.object(installed, 'RUNTIME', root), patch.object(installed, 'load_policy', return_value=policy),
+              patch.object(installed, 'verify_local_profile'), patch.object(installed, 'protected_parents'),
+              patch.object(installed, 'protected_control'), patch.object(installed.pwd, 'getpwnam', side_effect=accounts.get)):
+            with self.assertRaisesRegex(ValueError, 'requires reconciliation'):
+                installed.Allocation(settings, scope, str(uuid4()), None)
+        self.assertEqual(list(root.iterdir()), [abandoned])
+        self.assertEqual(saved.read_text(), synthetic_auth())
+
+    def test_isolated_service_entrypoint_refuses_a_source_checkout(self):
+        result = subprocess.run([sys.executable, '-I', '-S', installed.__file__],
+                                capture_output=True, text=True, timeout=2)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stderr, 'Protected native owner unavailable\n')
+
+    def test_subscription_is_staged_in_private_home_and_core_can_read_rotation(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        home = directory / 'codex'
+        home.mkdir(mode=0o700)
+        host = SimpleNamespace(codex_home=home, uid=os.getuid(), gid=os.getgid())
+        auth = native.ManagedCodexAuth(host, 'managed-account', 'version-one', synthetic_auth())
+        self.assertFalse((home / 'auth.json').exists())
+        with self.assertRaisesRegex(ValueError, 'does not match'):
+            auth.snapshot('managed-account')
+        auth.stage()
+        source = home / 'auth.json'
+        self.assertEqual(stat.S_IMODE(source.stat().st_mode), 0o600)
+        self.assertEqual(source.read_text(), synthetic_auth())
+        self.assertIn('forced_login_method = "chatgpt"', (home / 'config.toml').read_text())
+        with self.assertRaisesRegex(ValueError, 'already consumed'):
+            auth.stage()
+        auth.launching()
+        with self.assertRaisesRegex(ValueError, 'writeback is unconfirmed'):
+            auth.forget()
+        self.assertTrue(source.exists())
+        with self.assertRaisesRegex(ValueError, 'does not match'):
+            auth.snapshot('other-account')
+        rotated = synthetic_auth(segment='fixture-rotated')
+        source.write_text(rotated)
+        snapshot = auth.snapshot('managed-account')
+        self.assertEqual(snapshot, {'type': 'auth-file', 'provider': 'codex', 'content': rotated})
+        source.write_text(synthetic_auth(account='other-seat'))
+        with self.assertRaisesRegex(ValueError, 'changed accounts'):
+            auth.snapshot('managed-account')
+        auth.forget(writeback_complete=True)
+        self.assertFalse(source.exists())
+
+    def test_api_key_and_mixed_auth_are_refused_by_privileged_owner(self):
+        for content in ('{"OPENAI_API_KEY":"synthetic-key"}',
+                        synthetic_auth().replace('null', '"synthetic-key"'),
+                        synthetic_auth().replace('"chatgpt"', '"apikey"'),
+                        '{"tokens":{},"tokens":{}}'):
+            with self.subTest(case=len(content)), self.assertRaises(ValueError):
+                native.ManagedCodexAuth(None, 'managed', 'revision', content)
+
+    def test_snapshot_refuses_symlink_and_aborted_launch_unlinks_only_its_file(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        home = directory / 'codex'
+        home.mkdir(mode=0o700)
+        auth = native.ManagedCodexAuth(SimpleNamespace(codex_home=home, uid=os.getuid(), gid=os.getgid()),
+                                       'managed', 'revision', synthetic_auth())
+        auth.stage()
+        unrelated = directory / 'other.json'
+        unrelated.write_text('disposable')
+        (home / 'auth.json').unlink()
+        (home / 'auth.json').symlink_to(unrelated)
+        auth.launching()
+        with self.assertRaises(OSError):
+            auth.snapshot('managed')
+        auth.forget(writeback_complete=True)
+        self.assertEqual(unrelated.read_text(), 'disposable')
+
+    def test_exact_runner_pid_owns_the_private_loopback_listener(self):
+        parent = socket.socket()
+        with parent:
+            parent.bind(('127.0.0.1', 0))
+            port = parent.getsockname()[1]
+        code = """import socket, sys
+with socket.socket() as listener:
+    listener.bind(('127.0.0.1', int(sys.argv[1])))
+    listener.listen()
+    print('ready', flush=True)
+    sys.stdin.readline()
+"""
+        with subprocess.Popen([sys.executable, '-c', code, str(port)], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, text=True) as runner:
+            try:
+                self.assertEqual(runner.stdout.readline(), 'ready\n')
+                with (patch.object(native, 'PRIVATE_PRP_PORT', port),
+                      patch.object(socket, 'getaddrinfo', return_value=[(socket.AF_INET, 1, 6, '', ('127.0.0.1', 443))])):
+                    run, generation = str(uuid4()), str(uuid4())
+                    endpoint = native.private_prp_endpoint(runner, run, generation)
+                    self.assertEqual(endpoint, {'kind': 'authenticated_websocket',
+                                     'websocketUrl': f'wss://devstack.test/api/runner/v1/connect/{run}',
+                                     'generation': generation, 'secretHeaders': []})
+                    with self.assertRaisesRegex(ValueError, 'listener is unavailable'):
+                        native.private_prp_endpoint(SimpleNamespace(pid=os.getpid(), poll=lambda: None), run, generation)
+            finally:
+                runner.stdin.close()
+                runner.wait(timeout=3)
+
+    @unittest.skipIf(os.getuid() == 0, 'requires an unprivileged synthetic Core peer')
+    def test_socket_peer_must_be_the_exact_enrolled_core_pid(self):
+        sock, peer = socket.socketpair()
+        settings = {'core_user': __import__('pwd').getpwuid(os.getuid()).pw_name, 'core_unit': 'fixture.service'}
+        with sock, peer:
+            with patch.object(installed.subprocess, 'check_output', return_value=b'1\n'):
+                with self.assertRaisesRegex(ValueError, 'not the enrolled Core'):
+                    installed.expected_core(sock, settings)
+            with patch.object(installed.subprocess, 'check_output', return_value=str(os.getpid()).encode()):
+                installed.expected_core(sock, settings)
+
+    def test_private_channel_has_no_shell_or_unknown_task_operation(self):
+        server, client = socket.socketpair()
+        with server, client, patch.object(installed, 'expected_core'):
+            def run():
+                installed.serve(server, {})
+            thread = threading.Thread(target=run)
+            thread.start()
+            try:
+                with client.makefile('rb') as replies:
+                    for method in ('exec', 'credentials', 'connection'):
+                        client.sendall(json.dumps({'id': 1, 'op': method, 'params': {'taskId': str(uuid4())}}).encode() + b'\n')
+                        self.assertIn('error', json.loads(replies.readline()))
+            finally:
+                client.shutdown(socket.SHUT_WR)
+                thread.join(2)
+            self.assertFalse(thread.is_alive())
+
+    def test_stopped_prelaunch_allocation_retires_without_reopening(self):
+        run = str(uuid4())
+        first_id, next_id = str(uuid4()), str(uuid4())
+        scope = {'runId': run}
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        server, client = socket.socketpair()
+        allocation_type = installed.Allocation
+
+        def fresh(settings, scope, creation, expiry):
+            allocation = object.__new__(allocation_type)
+            allocation.id, allocation.scope, allocation.expiry = creation, scope, expiry
+            allocation.root = root / creation
+            allocation.root.mkdir()
+            allocation.stopped = threading.Event()
+            allocation.drained = threading.Event()
+            allocation.managed = allocation.reservation = allocation.process = None
+            allocation.exit_code = None
+            allocation.completed = False
+            return allocation
+
+        settings = {'digest': 'fixture-artifact', 'version': 'fixture-version'}
+        with server, client, patch.object(installed, 'expected_core'), patch.object(installed, 'Allocation', fresh):
+            thread = threading.Thread(target=installed.serve, args=(server, settings))
+            thread.start()
+            try:
+                with client.makefile('rb') as replies:
+                    def call(operation, parameters):
+                        client.sendall(json.dumps({'id': 1, 'op': operation, 'params': parameters}).encode() + b'\n')
+                        return json.loads(replies.readline())
+
+                    acquired = {'creationId': first_id, 'scope': scope, 'expiresAt': 123}
+                    self.assertEqual(call('acquire', acquired)['result']['taskId'], first_id)
+                    self.assertIsNone(call('stop', {'taskId': first_id})['result'])
+                    self.assertIn('error', call('acquire', acquired))
+                    self.assertIn('error', call('decide_start', {'taskId': first_id,
+                                                               'generation': str(uuid4()), 'allowed': True}))
+                    self.assertEqual(call('acquire', {**acquired, 'creationId': next_id})['result']['taskId'], next_id)
+                    self.assertFalse((root / first_id).exists())
+                    self.assertEqual(call('status', {'taskId': first_id})['result']['phase'], 'cancelled')
+                    self.assertEqual(call('status', {'taskId': next_id})['result']['phase'], 'preparing')
+            finally:
+                client.shutdown(socket.SHUT_WR)
+                thread.join(2)
+            self.assertFalse(thread.is_alive())

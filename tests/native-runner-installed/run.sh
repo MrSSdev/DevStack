@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+[[ $# == 1 && ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted && $EUID != 0 ]]
+[[ $(ps -p 1 -o comm=) == systemd && $(. /etc/os-release && printf '%s %s' "$ID" "$VERSION_ID") == 'ubuntu 26.04' ]]
+[[ $(/usr/bin/bwrap --version) == 'bubblewrap 0.13.1' ]]
+source_root=$(git rev-parse --show-toplevel)
+paperclip=$(realpath "$1")
+root=/run/devstack-native-runner-ci
+account=devstack-native-runner-ci
+slug=executor-accept-native-runner-stdio
+testfile=src/live/devstack-installed-native-runner.test.ts
+revision=$(git rev-parse HEAD)
+
+[[ $(git -C "$paperclip" rev-parse v2026.1207.0) == 89c6e38ad182962d6deb99f58580b822131316f2 ]]
+[[ $(jq -er '.revision' /opt/devstack/core-release.json) == "$revision" ]]
+cmp "$source_root/daemon/project_executor_sessions.py" /opt/devstack/daemon/project_executor_sessions.py
+cmp "$source_root/daemon/paperclip_native_exec.py" /opt/devstack/daemon/paperclip_native_exec.py
+[[ $(sha256sum /opt/devstack-pc01-codex/codex | cut -d' ' -f1) == 880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971 ]]
+python3 "$source_root/tests/native-runner-installed/no-local-fallback.py" /opt/devstack-pc01-codex/codex
+[[ ! -e $root && ! -e /etc/devstack/paperclip-pc01.json && ! -e $HOME/projects/$slug ]]
+! getent passwd "$account"
+
+# Existing installation runner provisions Node and the signed distro Bubblewrap
+# backport. Use dependencies from the pinned upstream lockfile.
+(
+  cd "$paperclip"
+  corepack pnpm --filter '@paperclipai/paperclip-runner...' install --frozen-lockfile --ignore-scripts
+  rustup toolchain install 1.97.1 --profile minimal
+  CARGO_PROFILE_DEV_DEBUG=0 cargo +1.97.1 build --locked \
+    --manifest-path packages/paperclip-runner/runner/Cargo.toml -p paperclip-runner-core --bin paperclip-runnerd
+)
+binary="$paperclip/packages/paperclip-runner/runner/target/debug/paperclip-runnerd"
+digest="sha256:$(sha256sum "$binary" | cut -d' ' -f1)"
+sudo mkdir -m 0755 -- "$root"
+created_project=false
+created_account=false
+created_workspace=false
+cleanup() {
+  local status=$?
+  trap - EXIT
+  if [[ $created_project == true ]]; then
+    python3 - "$source_root/tests/project-activation-smoke.py" "$slug" <<'PY' || status=1
+import runpy
+import sys
+runpy.run_path(sys.argv[1])['delete'](sys.argv[2])
+PY
+  fi
+  sudo rm -rf -- "$root" || status=1
+  if [[ $created_account == true ]]; then sudo userdel "$account" || status=1; fi
+  if [[ $created_workspace == true ]]; then sudo rmdir /workspace || status=1; fi
+  exit "$status"
+}
+trap cleanup EXIT
+
+if [[ ! -e /workspace ]]; then
+  sudo mkdir -m 0755 /workspace
+  created_workspace=true
+fi
+[[ -d /workspace && ! -L /workspace && $(stat -c '%u %a' /workspace) == '0 755' && -z $(ls -A /workspace) ]]
+sudo useradd --system --user-group --no-create-home --home-dir "$root/private" --shell /usr/sbin/nologin "$account"
+created_account=true
+sudo install -d -o "$account" -g "$account" -m 0700 "$root/private" "$root/private/codex" "$root/private/runner"
+sudo install -o root -g root -m 0755 "$binary" "$root/paperclip-runnerd"
+sudo install -o root -g root -m 0644 "$source_root/tests/native-runner-installed/owner.py" "$root/owner.py"
+created_project=true
+project=$(python3 - "$source_root/tests/project-activation-smoke.py" "$slug" <<'PY'
+import runpy
+import sys
+from pathlib import Path
+support = runpy.run_path(sys.argv[1])
+slug = sys.argv[2]
+support['wait_manager']()
+support['create'](slug, laravel=True, starter_kit='none', local_mail=False)
+project = support['wait_installer'](slug)
+assert support['pilot']('activate', slug)['project_id'] == project
+checkout = support['PROJECTS'] / slug
+(checkout / 'native-stdio.txt').write_text('before\n')
+checkout.chmod(0o700)
+print(project)
+PY
+)
+jq -n --arg revision "$revision" --arg project "$project" --arg digest "$digest" --argjson developer_uid "$UID" \
+  '{revision:$revision,project:$project,digest:$digest,developer_uid:$developer_uid}' \
+  | sudo install -o root -g root -m 0600 /dev/stdin "$root/installed.json"
+(
+  cd "$paperclip/packages/paperclip-runner"
+  corepack pnpm run ensure:eval-build-deps
+  DEVSTACK_INSTALLED_NATIVE_CI=1 corepack pnpm exec vitest run "$testfile"
+)
