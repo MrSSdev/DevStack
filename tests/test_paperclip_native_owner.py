@@ -440,6 +440,98 @@ with socket.socket() as listener:
                 thread.join(2)
             self.assertFalse(thread.is_alive())
 
+    def test_owner_admission_journal_distinguishes_refusals_and_preserves_reservation(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        receiver = self.journal_receiver(root / 'journal.sock')
+        receiver.settimeout(2)
+        target = object.__new__(installed.Allocation)
+        target.root = root / 'allocation'
+        target.root.mkdir()
+        target.host = SimpleNamespace(home=target.root, codex_home=target.root, state=target.root)
+        target.id = str(uuid4())
+        target.scope = {key: str(uuid4()) for key in installed.SCOPE}
+        target.expiry = int(time.time() * 1000) + 10_000
+        target.settings = {'version': 'fixture-runner', 'digest': 'fixture-digest'}
+        target.stopped, target.drained = threading.Event(), threading.Event()
+        target.completed = False
+        target.prepared = target.reservation = target.managed = target.worker = target.startup = None
+        identity = {key: str(uuid4()) for key in installed.IDENTITY}
+        identity['runId'] = target.scope['runId']
+        project, account = str(uuid4()), 'synthetic-private-account'
+        config = target.id + ':protected-read-only'
+        proof = hashlib.sha256(json.dumps({'configurationId': config, 'projectIds': [project], 'provider': 'openai'},
+                                           sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        prepare = {'taskId': target.id, 'projectId': project, 'identity': identity, 'accountIdentity': account,
+                   'readOnly': False}
+        start = {'taskId': target.id, 'identity': identity, 'ticket': 'synthetic-private-ticket', 'readOnly': False,
+                 'gate': {'leaseId': identity['environmentLeaseId'], 'projectId': project,
+                          'projectAuthDigest': proof, 'generation': str(uuid4()), 'deadlineAtMs': target.expiry},
+                 'launch': {'runnerVersion': 'fixture-runner', 'runnerDigest': 'fixture-digest',
+                            'lifecyclePolicy': {'mode': 'per_turn', 'idleTimeoutMs': None},
+                            'maxOutboxBytes': 2, 'p0ReserveBytes': 1},
+                 'managed': {'accountIdentity': account, 'credentialIdentity': 'fixture-revision',
+                             'credential': {'type': 'auth-file', 'provider': 'codex',
+                                            'content': '{"tokens":{"id_token":"synthetic-private-malformed"}}'}}}
+        session = SimpleNamespace(request=lambda: {'profile': 'read-only'})
+        grant = object()
+        error = {'id': 1, 'error': 'DevStack native owner could not confirm the requested operation'}
+        server, client = socket.socketpair()
+        client.settimeout(2)
+        with (server, client, patch.object(installed, 'expected_core') as expected_core,
+              patch.object(installed, 'Allocation', return_value=target),
+              patch.object(installed, 'PendingNativeStart') as reserve,
+              patch.object(installed, 'registry_lock', side_effect=[BlockingIOError('synthetic-private-lock'),
+                                                                  nullcontext()])):
+            reserve.project_grant.return_value = None, session, 'fixture-cap'
+            reserve.grant_identity.return_value = grant
+            reserve.return_value.stop.return_value = {'settlement': 'confirmed', 'run_id': identity['runId']}
+            thread = threading.Thread(target=installed.serve, args=(server, target.settings))
+            thread.start()
+            try:
+                with client.makefile('rb') as replies:
+                    def call(op, params):
+                        client.sendall(json.dumps({'id': 1, 'op': op, 'params': params}).encode() + b'\n')
+                        return json.loads(replies.readline())
+
+                    def event(op, phase, outcome):
+                        data = json.loads(self.journal_message(receiver))
+                        self.assertIs(type(data['elapsedMs']), int)
+                        self.assertLessEqual(data['elapsedMs'], 180_000)
+                        self.assertLessEqual(0, data.pop('elapsedMs'))
+                        self.assertEqual(data, {'event': 'devstack.native-runner-admission', 'operation': op,
+                                                'entered': True, 'phase': phase, 'outcome': outcome})
+
+                    acquired = call('acquire', {'creationId': target.id, 'scope': target.scope,
+                                                'expiresAt': target.expiry})
+                    self.assertEqual(acquired['result']['taskId'], target.id)
+                    self.assertEqual(call('prepare', prepare), error)
+                    event('prepare', 'prepare_registry', 'busy')
+                    self.assertEqual(call('prepare', prepare)['result']['configurationId'], config)
+                    event('prepare', 'prepare_checkpoint', 'accepted')
+                    self.assertEqual(call('request_start', start), error)
+                    event('request_start', 'start_managed_shape', 'refused')
+                    reserve.assert_not_called()
+                    start['managed']['credential']['content'] = synthetic_auth()
+                    reserve.side_effect = BlockingIOError('synthetic-private-reservation-lock')
+                    self.assertEqual(call('request_start', start), error)
+                    event('request_start', 'start_reservation', 'busy')
+                    self.assertIsNone(target.reservation)
+                    reserve.reset_mock(side_effect=True)
+                    self.assertEqual(call('request_start', start), {'id': 1, 'result': {
+                        'generation': start['gate']['generation'],
+                    }})
+                    event('request_start', 'start_reservation', 'accepted')
+                    reserve.assert_called_once()
+                    self.assertIs(reserve.call_args.kwargs['prepared_grant'], grant)
+                    self.assertTrue(reserve.call_args.args[0].read_only)
+                    self.assertIsNone(call('stop', {'taskId': target.id})['result'])
+            finally:
+                client.shutdown(socket.SHUT_WR)
+                thread.join(2)
+            self.assertFalse(thread.is_alive())
+            expected_core.assert_called_once_with(server, target.settings)
+        self.assertFalse(target.root.exists())
+
     def test_stopped_prelaunch_allocation_retires_without_reopening(self):
         self.check_retire_with_journal()
 
@@ -498,6 +590,8 @@ with socket.socket() as listener:
 
                     acquired = {'creationId': first_id, 'scope': scope, 'expiresAt': 123}
                     self.assertEqual(call('acquire', acquired)['result']['taskId'], first_id)
+                    if saturated:
+                        self.assertIn('error', call('request_start', {'taskId': next_id}))
                     self.assertIsNone(call('stop', {'taskId': first_id})['result'])
                     self.assertIn('error', call('acquire', acquired))
                     self.assertIn('error', call('decide_start', {'taskId': first_id,

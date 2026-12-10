@@ -107,6 +107,16 @@ def verify_local_profile():
                 raise ValueError('Native local PRP TLS is unavailable')
 
 
+def journal_event(record):
+    message = json.dumps(record, separators=(',', ':')).encode('ascii')
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as journal:
+            journal.sendto(b'PRIORITY=6\nMESSAGE=' + message + b'\n', JOURNAL_SOCKET)
+    except OSError:
+        # Drop this event when the journal cannot accept it immediately.
+        pass
+
+
 class RunnerStartupObservation:
     """Best-effort systemd journal record, independent of task settlement."""
 
@@ -143,13 +153,7 @@ class RunnerStartupObservation:
                   'processDrain': 'confirmed' if drained else 'unknown', 'runnerExit': runner_exit}
         for phase in ('preSpawn', 'spawn', 'prpEndpoint', 'execHandoff', 'firstStop'):
             record[phase] = self.phases.get(phase, {'outcome': 'unknown'})
-        message = json.dumps(record, separators=(',', ':')).encode('ascii')
-        try:
-            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as journal:
-                journal.sendto(b'PRIORITY=6\nMESSAGE=' + message + b'\n', JOURNAL_SOCKET)
-        except OSError:
-            # Drop this event when the journal cannot accept it immediately.
-            pass
+        journal_event(record)
 
 
 class Allocation:
@@ -204,7 +208,11 @@ class Allocation:
             raise
 
     def prepare(self, project_id, identity, account_identity, read_only):
-        if self.stopped.is_set() or self.reservation is not None or set(identity) != IDENTITY:
+        self.admission_phase = 'prepare_state'
+        if self.stopped.is_set() or self.reservation is not None:
+            raise ValueError('Protected preparation is unavailable')
+        self.admission_phase = 'prepare_identity'
+        if set(identity) != IDENTITY:
             raise ValueError('Protected preparation is unavailable')
         if (identity['runId'] != self.scope['runId']
                 or any(not isinstance(v, str) or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,159}', v) is None
@@ -213,15 +221,19 @@ class Allocation:
         row = NativeTaskAssignment(self.scope['companyId'], self.scope['environmentId'], identity['environmentLeaseId'],
                                    self.id, self.scope['runId'], self.scope['issueId'], self.scope['agentId'], project_id,
                                    read_only=read_only)
+        self.admission_phase = 'prepare_registry'
         with registry_lock(blocking=False):
+            self.admission_phase = 'prepare_grant'
             _, session, revision = PendingNativeStart.project_grant(row, allow_read_only=True)
             row = replace(row, read_only=session.request()['profile'] == 'read-only')
             grant = PendingNativeStart.grant_identity(session, revision)
+        self.admission_phase = 'prepare_account'
         if (not isinstance(account_identity, str) or not account_identity.strip()
                 or len(account_identity) > 1024 or '\x00' in account_identity):
             raise ValueError('Invalid managed account binding')
         config_id = self.id + (':protected-read-only' if row.read_only else ':protected')
         attempt = (row, identity.copy(), account_identity, config_id, grant, read_only)
+        self.admission_phase = 'prepare_checkpoint'
         if self.prepared is not None and self.prepared != attempt:
             raise ValueError('Protected preparation changed')
         self.prepared = attempt
@@ -229,8 +241,10 @@ class Allocation:
                 'state': str(self.host.state), 'cwd': '/workspace', 'command': CODEX}
 
     def request_start(self, request):
+        self.admission_phase = 'start_state'
         if self.stopped.is_set() or self.reservation is not None or self.prepared is None:
             raise ValueError('Protected start is unavailable')
+        self.admission_phase = 'start_scope'
         assignment, identity, account, config_id, grant, requested_read_only = self.prepared
         gate, launch = request['gate'], request['launch']
         now = int(time.time() * 1000)
@@ -238,19 +252,26 @@ class Allocation:
                            separators=(',', ':'), sort_keys=True).encode()
         if (request['identity'] != identity or request.get('readOnly') is not requested_read_only
                 or gate['leaseId'] != assignment.lease_id
-                or gate['projectId'] != assignment.project_id or gate['projectAuthDigest'] != hashlib.sha256(proof).hexdigest()
-                or type(gate['deadlineAtMs']) is not int or not now < gate['deadlineAtMs'] <= min(self.expiry, now + 15_000)
-                or launch['runnerVersion'] != self.settings['version'] or launch['runnerDigest'] != self.settings['digest']
+                or gate['projectId'] != assignment.project_id or gate['projectAuthDigest'] != hashlib.sha256(proof).hexdigest()):
+            raise ValueError('Native launch scope changed')
+        self.admission_phase = 'start_deadline'
+        if type(gate['deadlineAtMs']) is not int or not now < gate['deadlineAtMs'] <= min(self.expiry, now + 15_000):
+            raise ValueError('Native launch scope changed')
+        self.admission_phase = 'start_runner'
+        if (launch['runnerVersion'] != self.settings['version'] or launch['runnerDigest'] != self.settings['digest']
                 or launch['lifecyclePolicy'] != {'mode': 'per_turn', 'idleTimeoutMs': None}):
             raise ValueError('Native launch scope changed')
+        self.admission_phase = 'start_bootstrap'
         ticket = request['ticket']
         if not isinstance(ticket, str) or not 0 < len(ticket) <= 65_536 or '\x00' in ticket:
             raise ValueError('Invalid PRP bootstrap input')
+        self.admission_phase = 'start_budget'
         for key in ('maxRuntimeMs', 'maxLifetimeMs', 'maxOutboxBytes', 'p0ReserveBytes'):
             if key in launch and (type(launch[key]) is not int or launch[key] < 0):
                 raise ValueError('Invalid native launch limit')
         if not 0 < launch['p0ReserveBytes'] < launch['maxOutboxBytes'] <= 16 * 1024 * 1024 or launch['p0ReserveBytes'] > 1024 * 1024:
             raise ValueError('Invalid native PRP budget')
+        self.admission_phase = 'start_managed_binding'
         managed = request.get('managed')
         if managed is None:
             raise ValueError('Missing selected managed subscription')
@@ -258,9 +279,12 @@ class Allocation:
         if (managed['accountIdentity'] != account
                 or (credential['type'], credential['provider']) != ('auth-file', 'codex')):
             raise ValueError('Managed Codex credential belongs to another selection')
+        self.admission_phase = 'start_managed_shape'
         self.managed = native.ManagedCodexAuth(self.host, account, managed['credentialIdentity'], credential['content'])
+        self.admission_phase = 'start_generation'
         self.generation = uuid(gate['generation'])
         self.deadline = time.monotonic() + (gate['deadlineAtMs'] - now) / 1000
+        self.admission_phase = 'start_reservation'
         self.reservation = PendingNativeStart(assignment, self.generation, deadline=self.deadline, prepared_grant=grant)
         self.launch_spec = ticket, launch
         return {'generation': self.generation}
@@ -740,6 +764,10 @@ def serve(conn, settings):
                 response = {'id': frame['id']}
                 report_startup = False
                 operation, params = frame['op'], frame['params']
+                entered = time.monotonic_ns() if operation in ('prepare', 'request_start') else None
+                admission_allocation = None
+                admission_phase = 'task_binding'
+                admission_outcome = 'accepted'
                 try:
                     if operation == 'check_readiness':
                         policy = load_policy()
@@ -829,13 +857,18 @@ def serve(conn, settings):
                     elif allocation is None or params.pop('taskId', None) != allocation.id:
                         raise ValueError('Unknown protected native task')
                     elif allocation_cleaned:
+                        admission_phase = 'task_retired'
                         if operation not in ('status', 'stop', 'complete', 'retire'):
                             raise ValueError('Native task was already cleaned')
                         value = allocation.observe() if operation == 'status' else None
                     elif operation == 'prepare':
+                        admission_allocation = allocation
+                        allocation.admission_phase = 'prepare_parameters'
                         value = allocation.prepare(params['projectId'], params['identity'], params.get('accountIdentity'),
                                                    params['readOnly'])
                     elif operation == 'request_start':
+                        admission_allocation = allocation
+                        allocation.admission_phase = 'start_scope'
                         value = allocation.request_start(params)
                     elif operation == 'decide_start':
                         value = allocation.decide_start(params['generation'], params['allowed'])
@@ -859,11 +892,22 @@ def serve(conn, settings):
                     else:
                         raise ValueError('Unsupported private SDK method')
                     response['result'] = value
-                except (KeyError, TypeError, ValueError, RuntimeError, OSError, subprocess.SubprocessError):
+                except (KeyError, TypeError, ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
                     # Do not serialize opaque startup arguments, credentials or
                     # child error details into the parent worker's logs.
                     response['error'] = 'DevStack native owner could not confirm the requested operation'
-                conn.sendall(json.dumps(response, separators=(',', ':')).encode() + b'\n')
+                    admission_outcome = 'busy' if isinstance(exc, BlockingIOError) else 'refused'
+                try:
+                    conn.sendall(json.dumps(response, separators=(',', ':')).encode() + b'\n')
+                finally:
+                    if entered is not None:
+                        # The entry and result are recorded together after the reply.
+                        # The trusted journal envelope identifies this owner instance.
+                        journal_event({'event': 'devstack.native-runner-admission', 'operation': operation,
+                                       'entered': True, 'outcome': admission_outcome,
+                                       'phase': (admission_allocation.admission_phase if admission_allocation is not None
+                                                 else admission_phase),
+                                       'elapsedMs': min(180_000, (time.monotonic_ns() - entered) // 1_000_000)})
                 if report_startup:
                     # Core can retain the channel after release. Record the
                     # observed drain after acknowledging it, before the next task.
