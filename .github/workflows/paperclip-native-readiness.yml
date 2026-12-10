@@ -109,12 +109,12 @@ jobs:
           done
           test -S "$XDG_RUNTIME_DIR/bus"
           cd "$RUNNER_TEMP/paperclip/server"
-          pnpm exec vitest run src/__tests__/devstack-projectless-qualification.test.ts src/__tests__/environment-task-runtime.test.ts \
+          pnpm exec vitest run src/__tests__/devstack-projectless-qualification.test.ts src/__tests__/environment-task-runtime.test.ts src/__tests__/task-admission-deadline.test.ts \
             --maxWorkers 1 --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/native-readiness-tests.json"
           node --input-type=module - "$RUNNER_TEMP/native-readiness-tests.json" <<'JS'
           import fs from "node:fs";
           const { testResults } = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
           const cases = testResults.find(file => file.name.endsWith("/devstack-projectless-qualification.test.ts"))?.assertionResults ?? [];
-          if (cases.length !== 18 || cases.some(test => test.status !== "passed")) throw new Error("All 18 readiness scenarios must run and pass");
+          if (cases.length !== 21 || cases.some(test => test.status !== "passed")) throw new Error("All 21 readiness scenarios must run and pass");
           JS
           test -z "$(systemctl --user list-units 'pc01-qual-test-*.service' --state=running --no-legend --plain)"
