@@ -51,6 +51,7 @@ PROVIDER = 'devstack-native'
 IDENTITY = {'runnerInstanceId', 'environmentLeaseId', 'runId', 'normalizedSessionId', 'turnId', 'itemId'}
 SCOPE = {'companyId', 'environmentId', 'issueId', 'agentId', 'runId'}
 TLS_CA = Path('/var/lib/devstack/ca/rootCA.pem')
+JOURNAL_SOCKET = '/run/systemd/journal/socket'
 
 
 def expected_core(conn, settings):
@@ -142,10 +143,12 @@ class RunnerStartupObservation:
                   'processDrain': 'confirmed' if drained else 'unknown', 'runnerExit': runner_exit}
         for phase in ('spawn', 'prpEndpoint', 'execHandoff', 'firstStop'):
             record[phase] = self.phases.get(phase, {'outcome': 'unknown'})
+        message = json.dumps(record, separators=(',', ':')).encode('ascii')
         try:
-            print(json.dumps(record, separators=(',', ':')), file=sys.stderr, flush=True)
-        except (OSError, ValueError):
-            # Losing diagnostics never changes the cleanup or SDK result.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as journal:
+                journal.sendto(b'PRIORITY=6\nMESSAGE=' + message + b'\n', JOURNAL_SOCKET)
+        except OSError:
+            # Drop this event when the journal cannot accept it immediately.
             pass
 
 

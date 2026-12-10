@@ -1,6 +1,5 @@
 import errno
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -11,7 +10,7 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import contextmanager, nullcontext, redirect_stderr
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -29,9 +28,21 @@ def synthetic_auth(account='fixture-seat', segment='fixture-original'):
 
 
 class NativeOwnerTests(unittest.TestCase):
+    def journal_receiver(self, path):
+        receiver = self.enterContext(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK))
+        receiver.bind(str(path))
+        self.enterContext(patch.object(installed, 'JOURNAL_SOCKET', str(path)))
+        return receiver
+
+    def journal_message(self, receiver):
+        packet = receiver.recv(2048)
+        self.assertTrue(packet.startswith(b'PRIORITY=6\nMESSAGE='))
+        return packet.removeprefix(b'PRIORITY=6\nMESSAGE=')
+
     def test_startup_journal_records_an_early_exit_without_child_output(self):
         private_value = 'private-fixture-value'
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        receiver = self.journal_receiver(root / 'journal.sock')
         for scenario, child_code, expected_exit in (
                 ('exit', 'raise SystemExit(23)', {'outcome': 'exit', 'code': 23}),
                 ('signal', 'os.kill(os.getpid(), 15)', {'outcome': 'signal', 'number': 15}),
@@ -67,20 +78,21 @@ class NativeOwnerTests(unittest.TestCase):
                         child.wait(timeout=3)
                         yield child
 
-                output = io.StringIO()
-                with patch.object(native, 'launch_runner', launch), redirect_stderr(output):
+                with patch.object(native, 'launch_runner', launch):
                     target.decide_start(target.generation, True)
                     target.worker.join(4)
                     self.assertFalse(target.worker.is_alive())
                     self.assertEqual(target.drained.is_set(), cleaned)
-                    self.assertEqual(output.getvalue(), '')
+                    with self.assertRaises(BlockingIOError):
+                        receiver.recv(2048)
                     cleanup = nullcontext() if cleaned else self.assertRaisesRegex(ValueError, 'stop is unconfirmed')
                     with cleanup:
                         target.cleanup()
                 self.assertEqual(target.root.exists(), not cleaned)
-                self.assertNotIn(private_value, output.getvalue())
-                self.assertNotIn(target.scope['runId'], output.getvalue())
-                event = json.loads(output.getvalue())
+                message = self.journal_message(receiver)
+                self.assertNotIn(private_value.encode(), message)
+                self.assertNotIn(target.scope['runId'].encode(), message)
+                event = json.loads(message)
                 self.assertEqual(set(event), {'event', 'elapsedMs', 'processDrain', 'runnerExit',
                                               'spawn', 'prpEndpoint', 'execHandoff', 'firstStop'})
                 self.assertEqual(event['event'], 'devstack.native-runner-startup')
@@ -415,11 +427,32 @@ with socket.socket() as listener:
             self.assertFalse(thread.is_alive())
 
     def test_stopped_prelaunch_allocation_retires_without_reopening(self):
+        self.check_retire_with_journal()
+
+    def test_saturated_journal_does_not_block_the_next_rpc_or_cleanup(self):
+        self.check_retire_with_journal(saturated=True)
+
+    def check_retire_with_journal(self, *, saturated=False):
         run = str(uuid4())
         first_id, next_id = str(uuid4()), str(uuid4())
         scope = {'runId': run}
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        journal_path = root / 'journal.sock'
+        receiver = self.journal_receiver(journal_path)
+        fillers = 0
+        if saturated:
+            # Use fresh senders so their send buffers cannot be the bottleneck.
+            for fillers in range(4096):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as sender:
+                    try:
+                        sender.sendto(b'fixture-fill', str(journal_path))
+                    except BlockingIOError:
+                        break
+            else:
+                self.fail('fixture journal queue did not become full')
+            self.assertGreater(fillers, 0)
         server, client = socket.socketpair()
+        client.settimeout(2)
         allocation_type = installed.Allocation
 
         def fresh(settings, scope, creation, expiry):
@@ -436,12 +469,11 @@ with socket.socket() as listener:
             if creation == next_id:
                 allocation.startup = installed.RunnerStartupObservation()
                 allocation.startup.spawned(SimpleNamespace(returncode=23))
+                self.addCleanup(lambda: self.assertTrue(allocation.startup.reported))
             return allocation
 
         settings = {'digest': 'fixture-artifact', 'version': 'fixture-version'}
-        output = io.StringIO()
-        with (server, client, patch.object(installed, 'expected_core'),
-              patch.object(installed, 'Allocation', fresh), redirect_stderr(output)):
+        with server, client, patch.object(installed, 'expected_core'), patch.object(installed, 'Allocation', fresh):
             thread = threading.Thread(target=installed.serve, args=(server, settings))
             thread.start()
             try:
@@ -460,16 +492,20 @@ with socket.socket() as listener:
                     self.assertFalse((root / first_id).exists())
                     self.assertEqual(call('status', {'taskId': first_id})['result']['phase'], 'cancelled')
                     self.assertEqual(call('status', {'taskId': next_id})['result']['phase'], 'preparing')
-                    self.assertEqual(output.getvalue(), '')
                     self.assertIsNone(call('retire', {'taskId': next_id})['result'])
                     self.assertEqual(call('status', {'taskId': next_id})['result']['phase'], 'cancelled')
                     self.assertTrue((root / next_id).is_dir())
-                    event = json.loads(output.getvalue())
-                    self.assertEqual(event['firstStop']['outcome'], 'core_request')
-                    self.assertEqual(event['runnerExit'], {'outcome': 'exit', 'code': 23})
-                    self.assertEqual(event['processDrain'], 'confirmed')
+                    if not saturated:
+                        event = json.loads(self.journal_message(receiver))
+                        self.assertEqual(event['firstStop']['outcome'], 'core_request')
+                        self.assertEqual(event['runnerExit'], {'outcome': 'exit', 'code': 23})
+                        self.assertEqual(event['processDrain'], 'confirmed')
             finally:
                 client.shutdown(socket.SHUT_WR)
                 thread.join(2)
             self.assertFalse(thread.is_alive())
-        self.assertEqual(len(output.getvalue().splitlines()), 1)
+        self.assertFalse((root / next_id).exists())
+        for _ in range(fillers):
+            self.assertEqual(receiver.recv(2048), b'fixture-fill')
+        with self.assertRaises(BlockingIOError):
+            receiver.recv(2048)
