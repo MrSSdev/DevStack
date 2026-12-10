@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 
 MODE = 'native-exec'
 ENVIRONMENT = 'devstack'
@@ -22,6 +23,7 @@ CODEX = Path('/opt/devstack-pc01-codex/codex')
 CODEX_DIGEST = '880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971'
 EXEC_CODEX = '/opt/pc01-codex'
 RELAY_SOCKET = 'native-exec.sock'
+RELAY_RECEIVE_SECONDS = 3
 PYTHON = '/usr/bin/python3'
 # Linux exposes this even on builds of Python that omit the symbolic name.
 PEER_PIDFD = getattr(socket, 'SO_PEERPIDFD', 77)
@@ -446,14 +448,19 @@ def verify_relay_peer(peer, endpoint, host, runner):
 
 @contextmanager
 def serve_relay(listener, endpoint, host, runner, reservation, app, observe_handoff=None):
+    closed = threading.Event()
+
     def handoff():
         try:
             peer, _ = listener.accept()
+            deadline = time.monotonic() + RELAY_RECEIVE_SECONDS
             with peer:
                 verify_relay_peer(peer, endpoint, host, runner)
                 # No pathname remains for a second attach.
                 endpoint.unlink()
-                reservation.send_native_app_descriptor(app, peer)
+                reservation.send_native_app_descriptor(
+                    app, peer, relay_closed=closed, relay_deadline=deadline,
+                    verify_peer=lambda: verify_relay_peer(peer, endpoint, host, runner))
                 if observe_handoff is not None:
                     observe_handoff()
         except (OSError, ValueError, RuntimeError):
@@ -465,6 +472,7 @@ def serve_relay(listener, endpoint, host, runner, reservation, app, observe_hand
     try:
         yield
     finally:
+        closed.set()
         close_stream(listener)
         accept.join()
 
@@ -619,7 +627,7 @@ def main(argv):
     endpoint = Path(argv[1])
     app_environment(endpoint)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
-        peer.settimeout(3)
+        peer.settimeout(RELAY_RECEIVE_SECONDS)
         peer.connect(str(endpoint))
         root_peer(peer)
         fd = receive_app_descriptor(peer)
