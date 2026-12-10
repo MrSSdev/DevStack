@@ -28,6 +28,39 @@ PEER_PIDFD = getattr(socket, 'SO_PEERPIDFD', 77)
 AUTH_BYTES = 65_536
 PRIVATE_PRP_PORT = 43127
 
+MANAGED_CODEX_DEFAULTS = '''cli_auth_credentials_store = "file"
+forced_login_method = "chatgpt"
+model_provider = "openai"
+web_search = "disabled"
+check_for_update_on_startup = false
+'''
+MANAGED_CODEX_ANALYTICS = '[analytics]\nenabled = false\n'
+MANAGED_CODEX_CONFIG = MANAGED_CODEX_DEFAULTS + MANAGED_CODEX_ANALYTICS
+
+# The selected Exec Server still enforces the task's filesystem and network profile.
+MANAGED_NATIVE_CODEX_CONFIG = MANAGED_CODEX_DEFAULTS + 'mcp_servers = {}\n' + MANAGED_CODEX_ANALYTICS + '''
+[agents]
+enabled = false
+
+[features]
+code_mode = { enabled = false, direct_only_tool_namespaces = ["functions"] }
+code_mode_host = { enabled = false, disable_in_process_fallback = true }
+apps = false
+plugins = false
+hooks = false
+shell_snapshot = false
+goals = false
+view_image = false
+image_generation = false
+multi_agent_v2 = false
+sleep_tool = false
+memories = false
+request_permissions_tool = false
+exec_permission_approvals = false
+browser_use = false
+computer_use = false
+'''
+
 
 @dataclass(frozen=True)
 class RunnerHost:
@@ -118,15 +151,14 @@ class ManagedCodexAuth:
         finally:
             os.close(fd)
 
-    def stage(self):
+    def stage(self, *, native_executor=False):
         content, self._input = self._input, None
         if content is None:
             raise ValueError('Managed Codex credential was already consumed')
+        config = MANAGED_NATIVE_CODEX_CONFIG if native_executor else MANAGED_CODEX_CONFIG
         with self.directory(self.host) as directory:
             for name, value in (
-                ('config.toml', 'cli_auth_credentials_store = "file"\nforced_login_method = "chatgpt"\n'
-                                'model_provider = "openai"\nweb_search = "disabled"\n'
-                                'check_for_update_on_startup = false\n[analytics]\nenabled = false\n'),
+                ('config.toml', config),
                 ('auth.json', content),
             ):
                 fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -258,7 +290,7 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
                     environment['PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR'] = '1'
                 if managed_auth is not None:
                     try:
-                        managed_auth.stage()
+                        managed_auth.stage(native_executor=True)
                     except (OSError, ValueError, RuntimeError):
                         if observe_pre_spawn is not None:
                             observe_pre_spawn('credential_stage')

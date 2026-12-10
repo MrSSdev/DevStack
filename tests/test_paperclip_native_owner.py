@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 import unittest
@@ -334,7 +335,11 @@ class NativeOwnerTests(unittest.TestCase):
         source = home / 'auth.json'
         self.assertEqual(stat.S_IMODE(source.stat().st_mode), 0o600)
         self.assertEqual(source.read_text(), synthetic_auth())
-        self.assertIn('forced_login_method = "chatgpt"', (home / 'config.toml').read_text())
+        self.assertEqual(tomllib.loads((home / 'config.toml').read_text()), {
+            'cli_auth_credentials_store': 'file', 'forced_login_method': 'chatgpt',
+            'model_provider': 'openai', 'web_search': 'disabled',
+            'check_for_update_on_startup': False, 'analytics': {'enabled': False},
+        })
         with self.assertRaisesRegex(ValueError, 'already consumed'):
             auth.stage()
         auth.launching()
