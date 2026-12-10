@@ -2784,10 +2784,10 @@ index 1fe5ce2c..67c9d5b7 100644
  
        case "environmentProbe":
 diff --git a/packages/shared/src/types/agent-lifecycle.ts b/packages/shared/src/types/agent-lifecycle.ts
-index dcc5105d..f972d23e 100644
+index dcc5105d..5381f0e3 100644
 --- a/packages/shared/src/types/agent-lifecycle.ts
 +++ b/packages/shared/src/types/agent-lifecycle.ts
-@@ -25,6 +25,16 @@ export interface AgentLifecycleOperation {
+@@ -25,6 +25,21 @@ export interface AgentLifecycleOperation {
    verificationFailures?: number;
    attempts: number;
    responsibleUserId?: string | null;
@@ -2800,6 +2800,11 @@ index dcc5105d..f972d23e 100644
 +    grantId: string;
 +    responsibleUserId: string | null;
 +    drainGeneration: string;
++  };
++  /** Evidence permitting replacement of this operation after its drain ends. */
++  devstackRequalificationTerminal?: {
++    operationId: string;
++    outcome: "not_dispatched" | "settled";
 +  };
    /** Why a pause started: its holds and the company's pause reason at that moment. Runs the
     * pause stops record it, so a budget resume continues only work its own budget stopped. */
@@ -2973,10 +2978,10 @@ index 74b839f3..f2f79290 100644
      await expect(verify()).rejects.toMatchObject({ code: "ai_connection_required", message: expect.stringContaining("Choose an AI connection") });
 diff --git a/server/src/__tests__/devstack-projectless-qualification.test.ts b/server/src/__tests__/devstack-projectless-qualification.test.ts
 new file mode 100644
-index 00000000..c6706ae2
+index 00000000..cd6658cc
 --- /dev/null
 +++ b/server/src/__tests__/devstack-projectless-qualification.test.ts
-@@ -0,0 +1,437 @@
+@@ -0,0 +1,477 @@
 +import { spawn } from "node:child_process";
 +import { createHash, randomUUID } from "node:crypto";
 +import { once } from "node:events";
@@ -3049,7 +3054,7 @@ index 00000000..c6706ae2
 +  it.each(["current", "wrong-scope", "revoked", "failed-model", "shutdown-frame", "timeout", "spawn-refused", "spawn-eagain",
 +    "writeback-retry", "writeback-exhausted", "lost-stopped", "lost-stopped-revoked", "lost-settle",
 +    "selection-switched", "selection-denied", "cleanup-unconfirmed", "post-drain-unconfirmed", "new-runner-generation",
-+    "drain-before-dispatch", "drain-after-dispatch", "drain-before-ready"])("handles Runner readiness for %s", async mode => {
++    "drain-before-dispatch", "drain-after-dispatch", "drain-before-ready", "drain-unresolved-dispatch"])("handles Runner readiness for %s", async mode => {
 +    const requalification = mode === "new-runner-generation" || mode.startsWith("drain-");
 +    const companyId = randomUUID(), person = randomUUID(), viewer = randomUUID(), lifecycleId = randomUUID(), environmentId = randomUUID();
 +    await db.insert(companies).values({ id: companyId, name: "Qualification fixture", issuePrefix: companyId.slice(0, 7),
@@ -3114,6 +3119,7 @@ index 00000000..c6706ae2
 +    let replacementOperation: string | undefined;
 +    let operatorDrainStarted = false;
 +    let drainChanged = false;
++    let retryingCurrentDrain = false;
 +    let restoreBeforeDispatch: (() => void) | undefined;
 +    const manager = { isRunning: () => true, getWorker: () => ({ supportedMethods: ["environmentProbe"] }),
 +      call: async (target: string, method: string, params: PluginEnvironmentProbeParams) => {
@@ -3124,7 +3130,7 @@ index 00000000..c6706ae2
 +        const q = params.qualification!;
 +        if (replacementDigest) {
 +          expect(resolveHeartbeatSchedulingSuppression({})).toEqual(
-+            mode === "drain-after-dispatch" && q.kind !== "start" ? { suppressed: false, reason: null }
++            mode === "drain-after-dispatch" && drainChanged && !retryingCurrentDrain ? { suppressed: false, reason: null }
 +              : { suppressed: true, reason: "task_drain" });
 +          expect(q.admission.runnerDigest).toBe(replacementDigest);
 +          expect(q.admission.lifecycleOperationId).not.toBe(lifecycleId);
@@ -3140,10 +3146,16 @@ index 00000000..c6706ae2
 +            admission: { ...q.admission, runnerDigest: `sha256:${"f".repeat(64)}` } })).rejects.toThrow();
 +        }
 +        const result = await plugin.definition.onEnvironmentProbe!(params);
-+        if (mode === "drain-after-dispatch" && replacementDigest && q.kind === "start") {
++        if (replacementDigest && q.kind === "start" && !drainChanged && mode === "drain-after-dispatch") {
 +          expect(result.qualification?.kind).toBe("drained");
 +          stopTaskDrain();
 +          drainChanged = true;
++        }
++        if (replacementDigest && q.kind === "start" && !drainChanged && mode === "drain-unresolved-dispatch") {
++          expect(result.qualification?.kind).toBe("drained");
++          startTaskDrain();
++          drainChanged = true;
++          throw new Error("Synthetic lost dispatch acknowledgement");
 +        }
 +        if (q.kind === "start" && refused) {
 +          expect(result.ok).toBe(false);
@@ -3194,7 +3206,7 @@ index 00000000..c6706ae2
 +      ...driver,
 +      async runHost(snapshot) {
 +        const result = await driver.runHost(snapshot);
-+        if (mode === "drain-before-ready" && snapshot.lifecycleOperation?.devstackRequalification && result === "complete") {
++        if (mode === "drain-before-ready" && !drainChanged && snapshot.lifecycleOperation?.devstackRequalification && result === "complete") {
 +          startTaskDrain();
 +          drainChanged = true;
 +        }
@@ -3364,8 +3376,9 @@ index 00000000..c6706ae2
 +        const attempts = await Promise.all([request(app).post(endpoint).send(input), request(app).post(endpoint).send(input)]);
 +        expect(attempts.map(result => result.status).sort()).toEqual([200, 409]);
 +        await worker.process(agent.id);
-+        const expectedPhases = mode === "drain-before-dispatch" ? ["start", "recover", "settle"]
-+          : ["start", "recover", "settle", "start", "recover", "settle"];
++        const qualificationPhases = ["start", "recover", "settle"];
++        const expectedPhases = [...qualificationPhases, ...(
++          mode === "drain-before-dispatch" ? [] : mode === "drain-unresolved-dispatch" ? ["start"] : qualificationPhases)];
 +        expect(phases).toEqual(expectedPhases);
 +        const [requalified] = await db.select().from(agents).where(eq(agents.id, agent.id));
 +        const admitted = mode === "new-runner-generation";
@@ -3377,16 +3390,47 @@ index 00000000..c6706ae2
 +          expect(requalified).toMatchObject({ status: "paused", lifecycleOperation: {
 +            retryRequired: true, hostComplete: mode === "drain-before-ready",
 +          } });
-+          expect(requalified.lifecycleError).toContain("The operator task drain changed");
-+          if (mode !== "drain-before-ready") expect(requalified.lifecycleOperation).not.toHaveProperty("devstackQualificationPending");
++          const recoverInput = { ...input, expectedLifecycleVersion: requalified.lifecycleVersion };
++          const previousOperationId = requalified.lifecycleOperation!.id;
++          const previousTerminal = {
++            operationId: previousOperationId, outcome: mode === "drain-before-dispatch" ? "not_dispatched" : "settled",
++          };
++          if (mode === "drain-unresolved-dispatch") {
++            expect(requalified.lifecycleOperation).toHaveProperty("devstackQualificationPending");
++            expect(requalified.lifecycleOperation).not.toHaveProperty("devstackRequalificationTerminal");
++            await request(app).post(endpoint).send(recoverInput).expect(409);
++            expect(phases).toEqual(expectedPhases);
++            expect((await readdir(join(root, "runtime"), { withFileTypes: true })).filter(file => file.isDirectory())).toHaveLength(1);
++            expectedPhases.push("recover", "settle");
++          } else {
++            expect(requalified.lifecycleError).toContain("The operator task drain changed");
++            expect(requalified.lifecycleOperation?.devstackRequalificationTerminal).toEqual(previousTerminal);
++            if (mode !== "drain-before-ready") expect(requalified.lifecycleOperation).not.toHaveProperty("devstackQualificationPending");
++          }
 +          if (mode === "drain-before-dispatch") expect(requalified.lifecycleOperation).not.toHaveProperty("devstackQualificationConsumed");
 +          if (mode === "drain-after-dispatch") startTaskDrain();
++          retryingCurrentDrain = true;
 +          await retry();
 +          await worker.process(agent.id);
 +          const [stillPaused] = await db.select().from(agents).where(eq(agents.id, agent.id));
 +          expect(stillPaused).toMatchObject({ lifecycleState: "verifying", status: "paused",
-+            lifecycleOperation: { id: requalified.lifecycleOperation!.id, retryRequired: true } });
++            lifecycleOperation: { id: previousOperationId, retryRequired: true, devstackRequalificationTerminal: previousTerminal } });
 +          expect(phases).toEqual(expectedPhases);
++          await request(app).post(endpoint).set("x-fixture-viewer", "true").send(recoverInput).expect(403);
++          await request(app).post(endpoint).send({ ...recoverInput, expectedRunnerDigest: previous.runnerDigest }).expect(409);
++          expect(phases).toEqual(expectedPhases);
++          replacementOperation = undefined;
++          const retries = await Promise.all([request(app).post(endpoint).send(recoverInput), request(app).post(endpoint).send(recoverInput)]);
++          expect(retries.map(result => result.status).sort()).toEqual([200, 409]);
++          await worker.process(agent.id);
++          expect(replacementOperation).toBeDefined();
++          expect(replacementOperation).not.toBe(previousOperationId);
++          expect(phases).toEqual([...expectedPhases, ...qualificationPhases]);
++          const [recovered] = await db.select().from(agents).where(eq(agents.id, agent.id));
++          expect(recovered).toMatchObject({ lifecycleState: "ready", lifecycleVersion: requalified.lifecycleVersion + 2,
++            defaultEnvironmentId: environmentId, runtimeConfig: final.runtimeConfig, adapterConfig: final.adapterConfig,
++            harnessVerifiedDigest: null });
++          await request(app).post(endpoint).send(recoverInput).expect(409);
 +        }
 +        await request(app).post(endpoint).send(input).expect(409);
 +        expect(await db.select().from(environmentLeases).where(eq(environmentLeases.companyId, companyId))).toEqual([]);
@@ -3394,12 +3438,13 @@ index 00000000..c6706ae2
 +        expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId))).toEqual([]);
 +        expect(resolveHeartbeatSchedulingSuppression({})).toEqual({ suppressed: true, reason: "task_drain" });
 +        const receipt = JSON.parse(await readFile(journal, "utf8"));
-+        if (mode === "drain-before-dispatch") expect(receipt).toEqual(previous);
-+        else expect(receipt).toMatchObject({ state: "settled", runnerDigest: replacementDigest,
-+            admission: { agentId: agent.id, companyId, environmentId, connectionId: account.connectionId, model: "fixture-model" },
-+            receipt: { lifecycleOperationId: replacementOperation, observedModel: "fixture-model", appServerStopped: true } });
++        expect(receipt).toMatchObject({ state: "settled", runnerDigest: replacementDigest,
++          admission: { agentId: agent.id, companyId, environmentId, connectionId: account.connectionId, model: "fixture-model" },
++          receipt: { lifecycleOperationId: replacementOperation, observedModel: "fixture-model", appServerStopped: true } });
 +        channel.close();
-+        expect(JSON.parse((await lines.next()).value!)).toEqual({ processes: mode === "drain-before-dispatch" ? 0 : 2, resources: 0 });
++        expect(JSON.parse((await lines.next()).value!)).toEqual({
++          processes: admitted || mode === "drain-before-dispatch" ? 2 : 4, resources: 0,
++        });
 +        expect((await closed)[0]).toBe(0);
 +      }
 +    } finally {
@@ -3820,7 +3865,7 @@ index 23dfeb30..b562c851 100644
      const userId = randomUUID();
      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active" });
 diff --git a/server/src/modules/agent-lifecycle/adapters/postgres.ts b/server/src/modules/agent-lifecycle/adapters/postgres.ts
-index 99871678..e7b21303 100644
+index 99871678..df414d21 100644
 --- a/server/src/modules/agent-lifecycle/adapters/postgres.ts
 +++ b/server/src/modules/agent-lifecycle/adapters/postgres.ts
 @@ -1,10 +1,12 @@
@@ -3830,7 +3875,8 @@ index 99871678..e7b21303 100644
 +import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 +import { agents, agentApiKeys, agentWakeupRequests, companies, budgetPolicies, environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
  import type { AgentLifecycleOperation } from "@paperclipai/shared";
- import { AgentLifecycleConflict, canConfigureAgentConnection, compatibilityStatus, isLifecycleWorkPending, transition, type LifecycleCommand } from "../domain/policy.js";
+-import { AgentLifecycleConflict, canConfigureAgentConnection, compatibilityStatus, isLifecycleWorkPending, transition, type LifecycleCommand } from "../domain/policy.js";
++import { AgentLifecycleConflict, canConfigureAgentConnection, canReplaceDevStackRequalification, compatibilityStatus, isLifecycleWorkPending, transition, type LifecycleCommand } from "../domain/policy.js";
  import type { LifecycleEffects } from "./effects.js";
  import type { LifecycleStore } from "../application/ports.js";
 +import { agentConfigurationRevision } from "../../../lib/agent-configuration-revision.js";
@@ -3855,7 +3901,7 @@ index 99871678..e7b21303 100644
 +    transition(agent.lifecycleState, command);
 +    const target = options.requalification;
 +    if (!target || options.version === undefined || agent.lifecycleHolds.length || agent.lifecycleOperation?.leaseOwner
-+        || !["idle", "active"].includes(agent.status) || agent.defaultEnvironmentId !== target.environmentId
++        || !canReplaceDevStackRequalification(agent, target) || agent.defaultEnvironmentId !== target.environmentId
 +        || agentConfigurationRevision(agent) !== target.configurationRevision) {
 +      throw new AgentLifecycleConflict("The agent is busy or its configuration changed");
 +    }
@@ -3880,6 +3926,15 @@ index 99871678..e7b21303 100644
    if (command === "resume" && agent.lifecycleHolds.includes("setup")) throw new AgentLifecycleConflict("Finish agent setup before resuming");
    if (command === "complete" && (!options.owner || !agent.lifecycleOperation?.leaseUntil || agent.lifecycleOperation?.leaseOwner !== options.owner ||
      Date.parse(agent.lifecycleOperation?.leaseUntil ?? "") <= Date.now() ||
+@@ -159,7 +187,7 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
+   if (command === "complete" && next === "paused" && !holds.length) next = "resuming";
+   if (["complete", "reconcile"].includes(command) && next === "paused" && holds.length === 1 && holds[0] === "setup"
+     && await effects.setupRequiresPreparation(tx, agent.companyId, agent.defaultEnvironmentId, agent)) next = "preparing";
+-  if (next === agent.lifecycleState) {
++  if (next === agent.lifecycleState && command !== "requalify") {
+     if (JSON.stringify(holds) !== JSON.stringify(agent.lifecycleHolds) || agent.pauseReason !== (holds[0] ?? null)) {
+       const [updated] = await tx.update(agents).set({ lifecycleHolds: holds, pauseReason: holds[0] ?? null }).where(eq(agents.id, agent.id)).returning();
+       return updated;
 @@ -173,6 +201,8 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
        ? agent.lifecycleState === "preparing" || agent.lifecycleState === "verifying" ? agent.lifecycleState : agent.lifecycleOperation?.resumeState ?? "ready"
        : agent.lifecycleOperation?.resumeState,
@@ -3903,7 +3958,7 @@ index 99871678..e7b21303 100644
        next === "resuming" ? "paused" : "idle",
        next === "resuming" ? "idle" : next === "pausing" ? "paused" : "terminated");
    }
-+  if (command === "requalify") await effects.recordStatus(tx, agent.companyId, agent.id, agent.status, status);
++  if (command === "requalify" && status !== agent.status) await effects.recordStatus(tx, agent.companyId, agent.id, agent.status, status);
    return updated;
  }
 
@@ -3977,23 +4032,48 @@ index a7e99599..e3b93ade 100644
    renew(agent: LifecycleAgent, owner: string, now: Date): Promise<boolean>;
    setRequiredPlugins(agent: LifecycleAgent, owner: string, pluginIds: string[]): Promise<boolean>;
 diff --git a/server/src/modules/agent-lifecycle/domain/policy.ts b/server/src/modules/agent-lifecycle/domain/policy.ts
-index 04320647..2cdcf5b1 100644
+index 04320647..81a71691 100644
 --- a/server/src/modules/agent-lifecycle/domain/policy.ts
 +++ b/server/src/modules/agent-lifecycle/domain/policy.ts
 @@ -1,6 +1,6 @@
- import type { AgentLifecycleState } from "@paperclipai/shared";
+-import type { AgentLifecycleState } from "@paperclipai/shared";
++import type { AgentLifecycleOperation, AgentLifecycleState } from "@paperclipai/shared";
 
 -export type LifecycleCommand = "reconcile" | "approve" | "reject" | "pause" | "resume" | "terminate" | "complete" | "retry";
 +export type LifecycleCommand = "reconcile" | "approve" | "reject" | "pause" | "resume" | "terminate" | "complete" | "retry" | "requalify";
  export class AgentLifecycleConflict extends Error {
    constructor(message: string) { super(message); this.name = "AgentLifecycleConflict"; }
  }
-@@ -22,6 +22,8 @@ export function transition(state: AgentLifecycleState, command: LifecycleCommand
+@@ -18,10 +18,32 @@ export function isAgentAwaitingSetup(agent: { lifecycleState: string; lifecycleH
+   return ["preparing", "verifying", "resuming"].includes(agent.lifecycleState) && agent.lifecycleHolds.length === 0;
+ }
+
++export function canReplaceDevStackRequalification(agent: {
++  lifecycleState: string;
++  status: string;
++  lifecycleOperation: AgentLifecycleOperation | null;
++}, target: NonNullable<AgentLifecycleOperation["devstackRequalification"]>) {
++  if (agent.lifecycleState === "ready") return ["idle", "active"].includes(agent.status);
++  const operation = agent.lifecycleOperation;
++  const previous = operation?.devstackRequalification;
++  const terminal = operation?.devstackRequalificationTerminal;
++  return agent.lifecycleState === "verifying" && agent.status === "paused"
++    && operation?.retryRequired === true && !operation.leaseOwner && terminal?.operationId === operation.id
++    && (terminal.outcome === "not_dispatched" || terminal.outcome === "settled") && !!previous
++    && previous.drainGeneration !== target.drainGeneration
++    && previous.runnerDigest === target.runnerDigest
++    && previous.configurationRevision === target.configurationRevision
++    && previous.environmentId === target.environmentId && previous.environmentRevision === target.environmentRevision
++    && previous.connectionId === target.connectionId && previous.grantId === target.grantId
++    && previous.responsibleUserId === target.responsibleUserId;
++}
++
+ export function transition(state: AgentLifecycleState, command: LifecycleCommand,
    resumeState: "preparing" | "verifying" | "ready" = "ready"): AgentLifecycleState {
    if (command === "retry") {
      if (["preparing", "verifying", "pausing", "resuming", "terminating", "cleaning_up"].includes(state)) return state;
 +  } else if (command === "requalify") {
-+    if (state === "ready") return "verifying";
++    if (state === "ready" || state === "verifying") return "verifying";
    } else if (command === "terminate") {
      if (["terminated", "rejected", "terminating", "cleaning_up"].includes(state)) return state;
      return "terminating";
@@ -4091,7 +4171,7 @@ index 260d5072..127ac56f 100644
    db: Db,
    pluginWorkers?: PluginWorkerManager,
 diff --git a/server/src/routes/openapi.ts b/server/src/routes/openapi.ts
-index 3d135aac..0ccb8dbb 100644
+index 3d135aac..74c75486 100644
 --- a/server/src/routes/openapi.ts
 +++ b/server/src/routes/openapi.ts
 @@ -22,6 +22,7 @@ import { catalogTeamInstallSchema, catalogTeamPreviewSchema, updateWorkspacePref
@@ -4110,7 +4190,7 @@ index 3d135aac..0ccb8dbb 100644
 -  request: { params: z.object({ id: z.string() }) },
 -  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 +  summary: "Retry an incomplete lifecycle step or request a new protected DevStack Runner qualification",
-+  description: "An empty request retries the current operation. Requalify starts fresh projectless verification for an idle ready agent under an active operator task drain. It requires the expected configuration and protected Runner digest.",
++  description: "An empty request retries the current operation. Requalify starts fresh projectless verification under an active operator task drain for an idle ready agent, or for the same scope after a previous drain ended and its verification was never dispatched or has fully settled. It requires the expected configuration and protected Runner digest.",
 +  request: { params: z.object({ id: z.string() }), body: { ...jsonBody(z.union([z.object({}).strict(), devStackRequalificationSchema])), required: false } },
 +  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
  });
@@ -4322,10 +4402,10 @@ index 00000000..adfb7ae9
 +}
 diff --git a/server/src/services/devstack-runner-qualification.ts b/server/src/services/devstack-runner-qualification.ts
 new file mode 100644
-index 00000000..b3ceddee
+index 00000000..46f9a903
 --- /dev/null
 +++ b/server/src/services/devstack-runner-qualification.ts
-@@ -0,0 +1,271 @@
+@@ -0,0 +1,296 @@
 +import { join } from "node:path";
 +import { and, eq, sql } from "drizzle-orm";
 +import { z } from "zod";
@@ -4334,6 +4414,7 @@ index 00000000..b3ceddee
 +import { aiRuntimeConnectionBindingSchema, type PluginEnvironmentConfig } from "@paperclipai/shared";
 +import { conflict } from "../errors.js";
 +import { agentConfigurationRevision } from "../lib/agent-configuration-revision.js";
++import { canReplaceDevStackRequalification } from "../modules/agent-lifecycle/domain/policy.js";
 +import type { LifecycleAgent } from "../modules/agent-lifecycle/index.js";
 +import { prepareManagedAiRuntime } from "./ai-connection-runtime.js";
 +import { aiConnectionService } from "./ai-connections.js";
@@ -4391,7 +4472,7 @@ index 00000000..b3ceddee
 +  const drainGeneration = readOperatorTaskDrainGeneration();
 +  if (!drainGeneration) throw conflict("Keep the instance task drain active while requalifying the protected Runner.");
 +  const [agent] = await db.select().from(agents).where(and(eq(agents.id, scope.id), eq(agents.companyId, scope.companyId)));
-+  if (!workerManager || !agent || agent.lifecycleState !== "ready" || !["idle", "active"].includes(agent.status)
++  if (!workerManager || !agent || !["ready", "verifying"].includes(agent.lifecycleState)
 +      || agent.lifecycleVersion !== request.expectedLifecycleVersion || agent.defaultEnvironmentId !== request.expectedEnvironmentId
 +      || agentConfigurationRevision(agent) !== request.expectedConfigurationRevision || agent.adapterType !== "paperclip_runner"
 +      || agent.adapterConfig.provider !== "codex" || agent.adapterConfig.homeMode === "preconfigured"
@@ -4416,19 +4497,21 @@ index 00000000..b3ceddee
 +    .catch(() => { throw unavailable(); });
 +  if (driver.supportsTasks !== true || driver.taskReadinessVersion !== 1 || driver.taskStartAuthorizationVersion !== 1
 +      || account.attribution.provider !== "openai" || account.attribution.method !== "subscription") throw unavailable();
-+  const probe: PluginEnvironmentProbeResult = await workerManager.call(plugin.id, "environmentProbe", {
-+    companyId: agent.companyId, environmentId: environment.id, driverKey: parsed.config.driverKey, config: parsed.config.driverConfig,
-+    qualificationTarget: { agentId: agent.id, runnerDigest: request.expectedRunnerDigest },
-+  }, 13_000).catch(() => { throw unavailable(); });
-+  if (probe.ok !== true || probe.metadata?.runnerDigest !== request.expectedRunnerDigest) throw unavailable();
-+  if (readOperatorTaskDrainGeneration() !== drainGeneration) throw unavailable();
-+  return {
++  const target = {
 +    runnerDigest: request.expectedRunnerDigest, configurationRevision: request.expectedConfigurationRevision,
 +    environmentId: environment.id, environmentRevision: environment.updatedAt.toISOString(),
 +    connectionId: account.attribution.connectionId, grantId: account.attribution.grantId,
 +    responsibleUserId,
 +    drainGeneration,
 +  };
++  if (!canReplaceDevStackRequalification(agent, target)) throw unavailable();
++  const probe: PluginEnvironmentProbeResult = await workerManager.call(plugin.id, "environmentProbe", {
++    companyId: agent.companyId, environmentId: environment.id, driverKey: parsed.config.driverKey, config: parsed.config.driverConfig,
++    qualificationTarget: { agentId: agent.id, runnerDigest: request.expectedRunnerDigest },
++  }, 13_000).catch(() => { throw unavailable(); });
++  if (probe.ok !== true || probe.metadata?.runnerDigest !== request.expectedRunnerDigest) throw unavailable();
++  if (readOperatorTaskDrainGeneration() !== drainGeneration) throw unavailable();
++  return target;
 +}
 +
 +export async function qualifyDevStackRunner(input: {
@@ -4464,6 +4547,9 @@ index 00000000..b3ceddee
 +  };
 +  const pendingClaim = (pending: Pending) => and(stillOwned,
 +    sql`${agents.lifecycleOperation}->${PENDING} = ${JSON.stringify(pending)}::jsonb`);
++  const terminal = (outcome: "not_dispatched" | "settled") => JSON.stringify({
++    devstackRequalificationTerminal: { operationId: lifecycle.id, outcome },
++  });
 +  const call = (qualification: PluginRunnerQualification) => workerManager.call(owner.id, "environmentProbe", {
 +    driverKey: plugin.driverKey, companyId: snapshot.companyId, environmentId,
 +    config: plugin.driverConfig, qualification,
@@ -4523,15 +4609,26 @@ index 00000000..b3ceddee
 +      settled = response.qualification;
 +    }
 +    const receipt = settled.receipt;
-+    if (discard || receipt?.protocol !== "paperclip.runner.qualification.v1" ||
-+        receipt.lifecycleOperationId !== admission.lifecycleOperationId || receipt.observedModel !== admission.model ||
-+        receipt.appServerStopped !== true) {
++    const confirmed = !discard && receipt?.protocol === "paperclip.runner.qualification.v1"
++      && receipt.lifecycleOperationId === admission.lifecycleOperationId && receipt.observedModel === admission.model
++      && receipt.appServerStopped === true;
++    const recordSettlement = !discard && drainGeneration !== undefined;
++    if ((confirmed || recordSettlement) && (!await currentClaim() || await input.checkSelection(selection) !== "current")) {
++      throw unavailable();
++    }
++    if (recordSettlement) {
++      // Teardown permits replacement under a new drain even without a readiness receipt.
++      const [recorded] = await db.update(agents).set({
++        lifecycleOperation: sql`${agents.lifecycleOperation} || ${terminal("settled")}::jsonb`,
++      }).where(claim).returning({ id: agents.id });
++      if (!recorded) throw unavailable();
++    }
++    if (!confirmed) {
 +      await db.update(agents).set({ lifecycleOperation: sql`${agents.lifecycleOperation} - ${PENDING}` }).where(claim);
 +      throw unavailable();
 +    }
 +    // Keep the claim until the lifecycle commits completion. If that commit is
 +    // interrupted, Retry can recover the same durable owner receipt.
-+    if (!await currentClaim() || await input.checkSelection(selection) !== "current") throw unavailable();
 +    try {
 +      requireCurrentDrain();
 +    } catch (error) {
@@ -4548,7 +4645,14 @@ index 00000000..b3ceddee
 +    await finish(parsed.data).catch(error => { throw error instanceof OperatorTaskDrainChanged ? error : unavailable(); });
 +    return;
 +  }
-+  requireCurrentDrain();
++  try {
++    requireCurrentDrain();
++  } catch (error) {
++    if (error instanceof OperatorTaskDrainChanged) await db.update(agents).set({
++      lifecycleOperation: sql`${agents.lifecycleOperation} || ${terminal("not_dispatched")}::jsonb`,
++    }).where(and(stillOwned, sql`not (${agents.lifecycleOperation} ? ${PENDING} or ${agents.lifecycleOperation} ? ${CONSUMED})`));
++    throw error;
++  }
 +  if (CONSUMED in lifecycle || !input.managed || !input.selected || await input.checkSelection(input.selected) !== "current") throw unavailable();
 +
 +  const runtime = await prepareManagedAiRuntime(db, input.managed);
@@ -4586,7 +4690,8 @@ index 00000000..b3ceddee
 +      await finish(pending);
 +    } catch (error) {
 +      if (!mayHaveDispatched) await db.update(agents).set({
-+        lifecycleOperation: sql`${agents.lifecycleOperation} - ${PENDING} - ${CONSUMED}`,
++        lifecycleOperation: sql`(${agents.lifecycleOperation} - ${PENDING} - ${CONSUMED})
++          || ${error instanceof OperatorTaskDrainChanged ? terminal("not_dispatched") : "{}"}::jsonb`,
 +      }).where(and(pendingClaim(pending),
 +        sql`${agents.lifecycleOperation}->${CONSUMED} = ${JSON.stringify(admission.expiresAtUnixMs)}::jsonb`));
 +      throw error;
