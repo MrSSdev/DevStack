@@ -366,6 +366,35 @@ QUALIFICATION_SCOPE = {
     'lifecycleOperationId', 'companyId', 'agentId', 'environmentId',
     'connectionId', 'model', 'expiresAtUnixMs',
 }
+# Fixed exit statuses from the pinned one-shot Runner's QualificationFailure.
+# Read only from its private child process. No App Server frames enter this record.
+QUALIFICATION_FAILURES = {
+    20: ('start', 'unknown'),
+    21: ('initialize', 'confirmed'),
+    22: ('initialize', 'unconfirmed'),
+    23: ('thread_start', 'confirmed'),
+    24: ('thread_start', 'unconfirmed'),
+    25: ('shutdown', 'unconfirmed'),
+    26: ('receipt', 'confirmed'),
+}
+
+
+def qualification_outcome(admission, returncode, output, deadline):
+    expected = {'protocol': QUALIFICATION, 'lifecycleOperationId': admission['lifecycleOperationId'],
+                'observedModel': admission['model'], 'appServerStopped': True}
+    if returncode == 0 and output and len(output) <= 4096 and time.monotonic() < deadline:
+        try:
+            row = json_object(output)
+            if row == expected and row['appServerStopped'] is True:
+                return expected, None
+        except ValueError:
+            pass  # Still settle a possible refresh after confirmed drain.
+    # None denotes an interrupted read. Only a completed, empty stdout can
+    # accompany one of the pinned child's failure statuses.
+    phase, shutdown = ('receipt', 'unknown')
+    if output == b'':
+        phase, shutdown = QUALIFICATION_FAILURES.get(returncode, (phase, shutdown))
+    return None, {'phase': phase, 'appServerShutdown': shutdown}
 
 
 def load_qualification_record():
@@ -436,7 +465,8 @@ def qualification_settlement(settings, params):
     if any(path.name != QUALIFICATION_RECORD for path in RUNTIME.iterdir()):
         raise ValueError('Native qualification resources still exist')
     save_qualification_record({key: record[key] for key in ('admission', 'accountIdentity', 'runnerDigest')}
-                              | {'state': 'settled', 'receipt': record.get('receipt')})
+                              | {'state': 'settled', 'receipt': record.get('receipt'),
+                                 'failure': record.get('failure')})
     return {'kind': 'settled', 'receipt': record.get('receipt')}
 
 
@@ -580,21 +610,13 @@ class Qualification:
                 process.stdout.close()
             if process.stdin is not None:
                 process.stdin.close()
-        receipt = None
-        expected = {'protocol': QUALIFICATION, 'lifecycleOperationId': self.admission['lifecycleOperationId'],
-                    'observedModel': self.admission['model'], 'appServerStopped': True}
-        if process.returncode == 0 and output and len(output) <= 4096 and time.monotonic() < self.deadline:
-            try:
-                row = json_object(output)
-                if row == expected and row['appServerStopped'] is True:
-                    receipt = expected
-            except ValueError:
-                pass  # Still settle a possible refresh after confirmed drain.
+        receipt, failure = qualification_outcome(self.admission, process.returncode, output, self.deadline)
         # The Runner and its recorded lineage have exited. Persist that fact
         # before checking the cgroup so a failed scan can be retried in place.
         record = {'state': 'drain_pending', 'admission': self.admission, 'root': self.root.name,
                   'accountIdentity': self.account_identity, 'runnerDigest': self.runner_digest,
-                  'receipt': receipt, 'accountDigest': hashlib.sha256(self.auth._account.encode()).hexdigest()}
+                  'receipt': receipt, 'failure': failure,
+                  'accountDigest': hashlib.sha256(self.auth._account.encode()).hexdigest()}
         save_qualification_record(record)
         assert_qualification_cgroup_idle()
         credential = self.auth.snapshot(self.account_identity)

@@ -27,6 +27,32 @@ def synthetic_auth(account='fixture-seat', segment='fixture-original'):
 
 
 class NativeOwnerTests(unittest.TestCase):
+    def test_qualification_outcome_accepts_only_bound_receipt_or_fixed_status(self):
+        admission = {'lifecycleOperationId': str(uuid4()), 'model': 'fixture-model'}
+        deadline = time.monotonic() + 10
+        receipt = {'protocol': installed.QUALIFICATION, 'lifecycleOperationId': admission['lifecycleOperationId'],
+                   'observedModel': admission['model'], 'appServerStopped': True}
+        output = json.dumps(receipt).encode()
+
+        def outcome(status, data):
+            return installed.qualification_outcome(admission, status, data, deadline)
+
+        self.assertEqual(outcome(0, output), (receipt, None))
+        for status, phase, shutdown in (
+                (20, 'start', 'unknown'), (21, 'initialize', 'confirmed'),
+                (22, 'initialize', 'unconfirmed'), (23, 'thread_start', 'confirmed'),
+                (24, 'thread_start', 'unconfirmed'), (25, 'shutdown', 'unconfirmed'),
+                (26, 'receipt', 'confirmed')):
+            with self.subTest(status=status):
+                self.assertEqual(outcome(status, b''), (None, {'phase': phase, 'appServerShutdown': shutdown}))
+        unknown = (None, {'phase': 'receipt', 'appServerShutdown': 'unknown'})
+        foreign = json.dumps(receipt | {'lifecycleOperationId': str(uuid4())}).encode()
+        for status, data in ((99, b''), (-9, b''), (22, None), (23, output), (0, foreign),
+                             (0, b'{"phase":"thread_start","appServerShutdown":"confirmed"}')):
+            with self.subTest(status=status):
+                self.assertEqual(outcome(status, data), unknown)
+        self.assertEqual(installed.qualification_outcome(admission, 0, output, time.monotonic()), unknown)
+
     def test_qualification_preserves_launch_fence_without_conclusive_refusal_and_drain(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         binary = root / 'fixture-codex'
