@@ -112,9 +112,9 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                                   'normalizedSessionId', 'turnId', 'itemId'), 'fixture')
         task = SimpleNamespace(run_id='fixture', lease_id='fixture', read_only=True)
         binding = {'developer': [1200, 1201], 'pilot': [1202, 1203], 'executor': [None, 1204, 1205]}
-        for reaper_fails in (False, True):
-            with self.subTest(reaper_fails=reaper_fails):
-                home = root / str(reaper_fails)
+        for outcome in ('success', 'reap_failed', 'spawn_failed'):
+            with self.subTest(outcome=outcome):
+                home = root / outcome
                 home.mkdir()
                 host = SimpleNamespace(binary=home / 'runner', digest='fixture', home=home, codex_home=home,
                                        state=home, uid=os.getuid(), gid=os.getgid(), verify=lambda: None)
@@ -131,7 +131,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                     self.assertEqual(argv[1:], ['reap-lineage', '--state-dir', str(home), '--runner-pid', '234'])
                     self.assertTrue(kwargs['check'])
                     events.append('lineage reap')
-                    if reaper_fails:
+                    if outcome == 'reap_failed':
                         raise subprocess.CalledProcessError(1, 'fixture-reap')
 
                 reservation = SimpleNamespace(_assignment=task, _grant_binding=(None, binding), exec_server=exec_server,
@@ -139,17 +139,22 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                                               fence=lambda: events.append('fence'),
                                               native_host_drained=lambda: events.append('host proof'))
                 runner = SimpleNamespace(pid=234, wait=lambda **_: events.append('runner wait'))
-                failure = self.assertRaises(subprocess.CalledProcessError) if reaper_fails else nullcontext()
+                spawn_error = FileNotFoundError('private fixture path') if outcome == 'spawn_failed' else None
+                error = {'reap_failed': subprocess.CalledProcessError, 'spawn_failed': FileNotFoundError}.get(outcome)
+                failure = self.assertRaises(error) if error else nullcontext()
+                spawn_observations = []
                 relay = nullcontext((None, Path('/run/fixture') / native.RELAY_SOCKET))
                 with (patch.object(native, 'relay_listener', return_value=relay),
                       patch.object(native, 'serve_relay', return_value=nullcontext()),
-                      patch.object(native, 'spawn_runner', return_value=runner),
+                      patch.object(native, 'spawn_runner', return_value=runner, side_effect=spawn_error),
                       patch.object(native.subprocess, 'run', side_effect=reap), failure):
                     with native.launch_runner(reservation, None, host, ticket='fixture', identity=identity,
-                                              version='fixture', connect_url='ws://127.0.0.1:1/durableRecovery/connect'):
+                                              version='fixture', connect_url='ws://127.0.0.1:1/durableRecovery/connect',
+                                              observe_spawn=spawn_observations.append):
                         self.assertEqual(events, [])
-                expected = ['fence', 'runner wait', 'lineage reap']
-                if not reaper_fails:
+                self.assertEqual(spawn_observations, [None if spawn_error else runner])
+                expected = [] if spawn_error else ['fence', 'runner wait', 'lineage reap']
+                if outcome == 'success':
                     expected.append('host proof')
                 self.assertEqual(events, [*expected, 'executor settlement'])
 

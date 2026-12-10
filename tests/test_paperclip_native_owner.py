@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -27,6 +28,84 @@ def synthetic_auth(account='fixture-seat', segment='fixture-original'):
 
 
 class NativeOwnerTests(unittest.TestCase):
+    def journal_receiver(self, path):
+        receiver = self.enterContext(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK))
+        receiver.bind(str(path))
+        self.enterContext(patch.object(installed, 'JOURNAL_SOCKET', str(path)))
+        return receiver
+
+    def journal_message(self, receiver):
+        packet = receiver.recv(2048)
+        self.assertTrue(packet.startswith(b'PRIORITY=6\nMESSAGE='))
+        return packet.removeprefix(b'PRIORITY=6\nMESSAGE=')
+
+    def test_startup_journal_records_an_early_exit_without_child_output(self):
+        private_value = 'private-fixture-value'
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        receiver = self.journal_receiver(root / 'journal.sock')
+        for scenario, child_code, expected_exit in (
+                ('exit', 'raise SystemExit(23)', {'outcome': 'exit', 'code': 23}),
+                ('signal', 'os.kill(os.getpid(), 15)', {'outcome': 'signal', 'number': 15}),
+                ('spawn_failed', None, {'outcome': 'unknown'}),
+                ('cleanup_unknown', None, {'outcome': 'unknown'})):
+            with self.subTest(scenario=scenario):
+                target = object.__new__(installed.Allocation)
+                target.root = root / scenario
+                target.root.mkdir()
+                (target.root / 'private-input').write_text(private_value)
+                target.stopped, target.drained = threading.Event(), threading.Event()
+                target.process = target.worker = target.startup = target.managed = target.exit_code = None
+                target.completed = False
+                target.host, target.settings = object(), {'version': 'fixture'}
+                target.generation, target.prepared = 'fixture', (None, {}, private_value)
+                target.scope = {'runId': str(uuid4())}
+                target.launch_spec = private_value, {}
+                target.deadline = time.monotonic() + 10
+                cleaned = scenario != 'cleanup_unknown'
+                target.reservation = SimpleNamespace(
+                    native_stop_requested=lambda: False, fence=lambda: None,
+                    stop=lambda: {'settlement': 'confirmed' if cleaned else 'prepared', 'run_id': target.scope['runId']})
+
+                @contextmanager
+                def launch(*args, observe_spawn, observe_handoff, **kwargs):
+                    if child_code is None:
+                        observe_spawn(None)
+                        raise OSError(errno.ENOENT, private_value)
+                    script = 'import os, sys; print(sys.argv[1], file=sys.stderr, flush=True); ' + child_code
+                    with native.spawn_runner([sys.executable, '-I', '-S', '-B', '-c', script, private_value],
+                                             root, {'PATH': '/usr/bin:/bin'}, {}) as child:
+                        observe_spawn(child)
+                        child.wait(timeout=3)
+                        yield child
+
+                with patch.object(native, 'launch_runner', launch):
+                    target.decide_start(target.generation, True)
+                    target.worker.join(4)
+                    self.assertFalse(target.worker.is_alive())
+                    self.assertEqual(target.drained.is_set(), cleaned)
+                    with self.assertRaises(BlockingIOError):
+                        receiver.recv(2048)
+                    cleanup = nullcontext() if cleaned else self.assertRaisesRegex(ValueError, 'stop is unconfirmed')
+                    with cleanup:
+                        target.cleanup()
+                self.assertEqual(target.root.exists(), not cleaned)
+                message = self.journal_message(receiver)
+                self.assertNotIn(private_value.encode(), message)
+                self.assertNotIn(target.scope['runId'].encode(), message)
+                event = json.loads(message)
+                self.assertEqual(set(event), {'event', 'elapsedMs', 'processDrain', 'runnerExit',
+                                              'spawn', 'prpEndpoint', 'execHandoff', 'firstStop'})
+                self.assertEqual(event['event'], 'devstack.native-runner-startup')
+                self.assertEqual(event['processDrain'], 'confirmed' if cleaned else 'unknown')
+                self.assertEqual(event['runnerExit'], expected_exit)
+                self.assertEqual(event['spawn']['outcome'], 'failed' if child_code is None else 'started')
+                self.assertEqual(event['firstStop']['outcome'], 'owner_failure' if child_code is None else 'runner_exit')
+                self.assertEqual(event['prpEndpoint'], {'outcome': 'unknown'})
+                self.assertEqual(event['execHandoff'], {'outcome': 'unknown'})
+                self.assertLessEqual(event['spawn']['elapsedMs'], event['firstStop']['elapsedMs'])
+                self.assertLessEqual(event['firstStop']['elapsedMs'], event['elapsedMs'])
+                self.assertLessEqual(event['elapsedMs'], 180_000)
+
     def test_qualification_outcome_accepts_only_bound_receipt_or_fixed_status(self):
         admission = {'lifecycleOperationId': str(uuid4()), 'model': 'fixture-model'}
         deadline = time.monotonic() + 10
@@ -178,6 +257,7 @@ class NativeOwnerTests(unittest.TestCase):
         target.stopped, target.drained = threading.Event(), threading.Event()
         target.completed = target.credential_observed = False
         target.worker = None
+        target.startup = None
         target.scope = {'runId': str(uuid4())}
         target.prepared = None, None, 'selected-account', None, None, False
         target.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -347,11 +427,32 @@ with socket.socket() as listener:
             self.assertFalse(thread.is_alive())
 
     def test_stopped_prelaunch_allocation_retires_without_reopening(self):
+        self.check_retire_with_journal()
+
+    def test_saturated_journal_does_not_block_the_next_rpc_or_cleanup(self):
+        self.check_retire_with_journal(saturated=True)
+
+    def check_retire_with_journal(self, *, saturated=False):
         run = str(uuid4())
         first_id, next_id = str(uuid4()), str(uuid4())
         scope = {'runId': run}
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        journal_path = root / 'journal.sock'
+        receiver = self.journal_receiver(journal_path)
+        fillers = 0
+        if saturated:
+            # Use fresh senders so their send buffers cannot be the bottleneck.
+            for fillers in range(4096):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as sender:
+                    try:
+                        sender.sendto(b'fixture-fill', str(journal_path))
+                    except BlockingIOError:
+                        break
+            else:
+                self.fail('fixture journal queue did not become full')
+            self.assertGreater(fillers, 0)
         server, client = socket.socketpair()
+        client.settimeout(2)
         allocation_type = installed.Allocation
 
         def fresh(settings, scope, creation, expiry):
@@ -364,6 +465,11 @@ with socket.socket() as listener:
             allocation.managed = allocation.reservation = allocation.process = None
             allocation.exit_code = None
             allocation.completed = False
+            allocation.startup = None
+            if creation == next_id:
+                allocation.startup = installed.RunnerStartupObservation()
+                allocation.startup.spawned(SimpleNamespace(returncode=23))
+                self.addCleanup(lambda: self.assertTrue(allocation.startup.reported))
             return allocation
 
         settings = {'digest': 'fixture-artifact', 'version': 'fixture-version'}
@@ -386,7 +492,20 @@ with socket.socket() as listener:
                     self.assertFalse((root / first_id).exists())
                     self.assertEqual(call('status', {'taskId': first_id})['result']['phase'], 'cancelled')
                     self.assertEqual(call('status', {'taskId': next_id})['result']['phase'], 'preparing')
+                    self.assertIsNone(call('retire', {'taskId': next_id})['result'])
+                    self.assertEqual(call('status', {'taskId': next_id})['result']['phase'], 'cancelled')
+                    self.assertTrue((root / next_id).is_dir())
+                    if not saturated:
+                        event = json.loads(self.journal_message(receiver))
+                        self.assertEqual(event['firstStop']['outcome'], 'core_request')
+                        self.assertEqual(event['runnerExit'], {'outcome': 'exit', 'code': 23})
+                        self.assertEqual(event['processDrain'], 'confirmed')
             finally:
                 client.shutdown(socket.SHUT_WR)
                 thread.join(2)
             self.assertFalse(thread.is_alive())
+        self.assertFalse((root / next_id).exists())
+        for _ in range(fillers):
+            self.assertEqual(receiver.recv(2048), b'fixture-fill')
+        with self.assertRaises(BlockingIOError):
+            receiver.recv(2048)

@@ -186,7 +186,8 @@ class ManagedCodexAuth:
 
 @contextmanager
 def launch_runner(reservation, authorize_start, host, *, ticket, identity, version,
-                  connect_url=None, managed_auth=None, launch_limits=None):
+                  connect_url=None, managed_auth=None, launch_limits=None,
+                  observe_spawn=None, observe_handoff=None):
     """Launch stock runnerd without inheriting the Exec Server descriptor.
 
     The inputs come from the trusted process owner, never from checkout code
@@ -261,11 +262,19 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
                 def spawn():
                     if managed_auth is not None:
                         managed_auth.launching()
-                    return spawn_runner(argv, host.home, environment, account)
+                    try:
+                        process = spawn_runner(argv, host.home, environment, account)
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        if observe_spawn is not None:
+                            observe_spawn(None)
+                        raise
+                    if observe_spawn is not None:
+                        observe_spawn(process)
+                    return process
 
                 process = reservation.launch_native_runner(app, spawn)
                 try:
-                    with serve_relay(listener, relay_path, host, process, reservation, app):
+                    with serve_relay(listener, relay_path, host, process, reservation, app, observe_handoff):
                         yield process
                 finally:
                     try:
@@ -392,7 +401,7 @@ def verify_relay_peer(peer, endpoint, host, runner):
 
 
 @contextmanager
-def serve_relay(listener, endpoint, host, runner, reservation, app):
+def serve_relay(listener, endpoint, host, runner, reservation, app, observe_handoff=None):
     def handoff():
         try:
             peer, _ = listener.accept()
@@ -401,6 +410,8 @@ def serve_relay(listener, endpoint, host, runner, reservation, app):
                 # No pathname remains for a second attach.
                 endpoint.unlink()
                 reservation.send_native_app_descriptor(app, peer)
+                if observe_handoff is not None:
+                    observe_handoff()
         except (OSError, ValueError, RuntimeError):
             # An unbound or stopped peer receives no descriptor.
             return
