@@ -369,13 +369,29 @@ QUALIFICATION_SCOPE = {
 # Fixed exit statuses from the pinned one-shot Runner's QualificationFailure.
 # Read only from its private child process. No App Server frames enter this record.
 QUALIFICATION_FAILURES = {
-    20: ('start', 'unknown'),
-    21: ('initialize', 'confirmed'),
-    22: ('initialize', 'unconfirmed'),
-    23: ('thread_start', 'confirmed'),
-    24: ('thread_start', 'unconfirmed'),
-    25: ('shutdown', 'unconfirmed'),
-    26: ('receipt', 'confirmed'),
+    20: ('start', 'unknown', None),
+    21: ('initialize', 'confirmed', None),
+    22: ('initialize', 'unconfirmed', None),
+    23: ('thread_start', 'confirmed', None),
+    24: ('thread_start', 'unconfirmed', None),
+    25: ('shutdown', 'unconfirmed', None),
+    26: ('receipt', 'confirmed', None),
+    27: ('shutdown', 'unconfirmed', 'stdout_read_or_drain'),
+    28: ('shutdown', 'unconfirmed', 'malformed_frame'),
+    29: ('shutdown', 'unconfirmed', 'unexpected_request'),
+    30: ('shutdown', 'unconfirmed', 'unexpected_notification'),
+    31: ('shutdown', 'unconfirmed', 'unexpected_response'),
+    32: ('shutdown', 'unconfirmed', 'process_wait'),
+    33: ('shutdown', 'unconfirmed', 'process_exit'),
+    34: ('shutdown', 'unconfirmed', 'deadline'),
+    35: ('shutdown', 'unconfirmed', 'process_reap'),
+    36: ('shutdown', 'unconfirmed', 'request_auth_refresh'),
+    37: ('shutdown', 'unconfirmed', 'notification_app_list'),
+    38: ('shutdown', 'unconfirmed', 'notification_mcp_startup'),
+    39: ('shutdown', 'unconfirmed', 'notification_skills_changed'),
+    40: ('shutdown', 'unconfirmed', 'notification_remote_control'),
+    41: ('shutdown', 'unconfirmed', 'notification_warning'),
+    42: ('shutdown', 'unconfirmed', 'process_signal'),
 }
 
 
@@ -389,12 +405,19 @@ def qualification_outcome(admission, returncode, output, deadline):
                 return expected, None
         except ValueError:
             pass  # Still settle a possible refresh after confirmed drain.
-    # None denotes an interrupted read. Only a completed, empty stdout can
-    # accompany one of the pinned child's failure statuses.
-    phase, shutdown = ('receipt', 'unknown')
-    if output == b'':
-        phase, shutdown = QUALIFICATION_FAILURES.get(returncode, (phase, shutdown))
-    return None, {'phase': phase, 'appServerShutdown': shutdown}
+    # None denotes communicate() timing out. Only a completed, empty stdout
+    # can accompany one of the pinned child's failure statuses.
+    phase, shutdown, detail = ('receipt', 'unknown', None)
+    if output is None:
+        detail = 'runner_output_deadline'
+    elif returncode is not None and returncode < 0:
+        detail = 'runner_signal'
+    elif output == b'':
+        phase, shutdown, detail = QUALIFICATION_FAILURES.get(returncode, (phase, shutdown, detail))
+    failure = {'phase': phase, 'appServerShutdown': shutdown}
+    if detail is not None:
+        failure['detail'] = detail
+    return None, failure
 
 
 def load_qualification_record():
