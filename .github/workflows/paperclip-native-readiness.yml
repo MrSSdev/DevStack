@@ -87,8 +87,9 @@ jobs:
           fixture="$runner/crates/runner-core/tests/standard_ro.rs"
           test ! -e "$fixture"
           cp tests/fixtures/paperclip-pc01/standard_ro.rs "$fixture"
-          DEVSTACK_TEST_SOURCE="$PWD" PAPERCLIP_RUNNER_HOME_MODE=preconfigured PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR=1 \
-            cargo test --locked --manifest-path "$runner/Cargo.toml" -p paperclip-runner-core --test standard_ro
+          export DEVSTACK_TEST_SOURCE="$PWD"
+          (cd "$runner/.." && PAPERCLIP_RUNNER_HOME_MODE=preconfigured PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR=1 \
+            cargo test --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --test standard_ro)
       - name: Verify Retry, process drain, and normal task authorization
         run: |
           PYTHONPATH="$PWD/daemon" python3 -B -m unittest discover -s tests -p 'test_paperclip_native_*.py'
