@@ -1,5 +1,6 @@
 import errno
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager, nullcontext, redirect_stderr
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -27,6 +29,69 @@ def synthetic_auth(account='fixture-seat', segment='fixture-original'):
 
 
 class NativeOwnerTests(unittest.TestCase):
+    def test_startup_journal_records_an_early_exit_without_child_output(self):
+        private_value = 'private-fixture-value'
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for scenario, child_code, expected_exit in (
+                ('exit', 'raise SystemExit(23)', {'outcome': 'exit', 'code': 23}),
+                ('signal', 'os.kill(os.getpid(), 15)', {'outcome': 'signal', 'number': 15}),
+                ('spawn_failed', None, {'outcome': 'unknown'}),
+                ('cleanup_unknown', 'raise SystemExit(0)', {'outcome': 'exit', 'code': 0})):
+            with self.subTest(scenario=scenario):
+                target = object.__new__(installed.Allocation)
+                target.root = root / scenario
+                target.root.mkdir()
+                (target.root / 'private-input').write_text(private_value)
+                target.stopped, target.drained = threading.Event(), threading.Event()
+                target.process = target.worker = target.startup = target.managed = target.exit_code = None
+                target.completed = False
+                target.host, target.settings = object(), {'version': 'fixture'}
+                target.generation, target.prepared = 'fixture', (None, {}, private_value)
+                target.scope = {'runId': str(uuid4())}
+                target.launch_spec = private_value, {}
+                target.deadline = time.monotonic() + 10
+                cleaned = scenario != 'cleanup_unknown'
+                target.reservation = SimpleNamespace(
+                    native_stop_requested=lambda: False, fence=lambda: None,
+                    stop=lambda: {'settlement': 'confirmed' if cleaned else 'prepared', 'run_id': target.scope['runId']})
+
+                @contextmanager
+                def launch(*args, observe_spawn, observe_handoff, **kwargs):
+                    if child_code is None:
+                        observe_spawn(None)
+                        raise OSError(errno.ENOENT, private_value)
+                    script = 'import os, sys; print(sys.argv[1], file=sys.stderr, flush=True); ' + child_code
+                    with native.spawn_runner([sys.executable, '-I', '-S', '-B', '-c', script, private_value],
+                                             root, {'PATH': '/usr/bin:/bin'}, {}) as child:
+                        observe_spawn(child)
+                        child.wait(timeout=3)
+                        yield child
+
+                output = io.StringIO()
+                with patch.object(native, 'launch_runner', launch), redirect_stderr(output):
+                    target.decide_start(target.generation, True)
+                    self.assertTrue(target.drained.wait(4))
+                    self.assertEqual(output.getvalue(), '')
+                    cleanup = nullcontext() if cleaned else self.assertRaisesRegex(ValueError, 'stop is unconfirmed')
+                    with cleanup:
+                        target.cleanup()
+                self.assertEqual(target.root.exists(), not cleaned)
+                self.assertNotIn(private_value, output.getvalue())
+                self.assertNotIn(target.scope['runId'], output.getvalue())
+                event = json.loads(output.getvalue())
+                self.assertEqual(set(event), {'event', 'elapsedMs', 'cleanup', 'runnerExit',
+                                              'spawn', 'prpEndpoint', 'execHandoff', 'firstStop'})
+                self.assertEqual(event['event'], 'devstack.native-runner-startup')
+                self.assertEqual(event['cleanup'], 'confirmed' if cleaned else 'unknown')
+                self.assertEqual(event['runnerExit'], expected_exit)
+                self.assertEqual(event['spawn']['outcome'], 'failed' if child_code is None else 'started')
+                self.assertEqual(event['firstStop']['outcome'], 'owner_failure' if child_code is None else 'runner_exit')
+                self.assertEqual(event['prpEndpoint'], {'outcome': 'unknown'})
+                self.assertEqual(event['execHandoff'], {'outcome': 'unknown'})
+                self.assertLessEqual(event['spawn']['elapsedMs'], event['firstStop']['elapsedMs'])
+                self.assertLessEqual(event['firstStop']['elapsedMs'], event['elapsedMs'])
+                self.assertLessEqual(event['elapsedMs'], 180_000)
+
     def test_qualification_outcome_accepts_only_bound_receipt_or_fixed_status(self):
         admission = {'lifecycleOperationId': str(uuid4()), 'model': 'fixture-model'}
         deadline = time.monotonic() + 10
@@ -178,6 +243,7 @@ class NativeOwnerTests(unittest.TestCase):
         target.stopped, target.drained = threading.Event(), threading.Event()
         target.completed = target.credential_observed = False
         target.worker = None
+        target.startup = None
         target.scope = {'runId': str(uuid4())}
         target.prepared = None, None, 'selected-account', None, None, False
         target.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -364,6 +430,7 @@ with socket.socket() as listener:
             allocation.managed = allocation.reservation = allocation.process = None
             allocation.exit_code = None
             allocation.completed = False
+            allocation.startup = None
             return allocation
 
         settings = {'digest': 'fixture-artifact', 'version': 'fixture-version'}

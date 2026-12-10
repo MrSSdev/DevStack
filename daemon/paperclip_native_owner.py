@@ -106,6 +106,49 @@ def verify_local_profile():
                 raise ValueError('Native local PRP TLS is unavailable')
 
 
+class RunnerStartupObservation:
+    """Best-effort systemd journal record, independent of task settlement."""
+
+    def __init__(self):
+        self.started_ns = time.monotonic_ns()
+        self.phases = {}
+        self.process = None
+        self.reported = False
+
+    def elapsed_ms(self):
+        return min(180_000, (time.monotonic_ns() - self.started_ns) // 1_000_000)
+
+    def note(self, phase, outcome):
+        # Only the first observation of each phase is kept, including stops
+        # racing between the owner, the worker and executor revocation.
+        self.phases.setdefault(phase, {'outcome': outcome, 'elapsedMs': self.elapsed_ms()})
+
+    def spawned(self, process):
+        self.process = process
+        self.note('spawn', 'started' if process is not None else 'failed')
+
+    def journal(self, cleaned):
+        if self.reported:
+            return
+        self.reported = True
+        status = self.process.returncode if self.process is not None else None
+        runner_exit = {'outcome': 'unknown'}
+        if type(status) is int:
+            if 0 <= status <= 255:
+                runner_exit = {'outcome': 'exit', 'code': status}
+            elif -64 <= status < 0:
+                runner_exit = {'outcome': 'signal', 'number': -status}
+        record = {'event': 'devstack.native-runner-startup', 'elapsedMs': self.elapsed_ms(),
+                  'cleanup': 'confirmed' if cleaned else 'unknown', 'runnerExit': runner_exit}
+        for phase in ('spawn', 'prpEndpoint', 'execHandoff', 'firstStop'):
+            record[phase] = self.phases.get(phase, {'outcome': 'unknown'})
+        try:
+            print(json.dumps(record, separators=(',', ':')), file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            # Losing diagnostics never changes the cleanup or SDK result.
+            pass
+
+
 class Allocation:
     def __init__(self, settings, scope, creation, expiry):
         if set(scope) != SCOPE:
@@ -134,6 +177,7 @@ class Allocation:
         self.completed = False
         self.credential_observed = False
         self.exit_code = None
+        self.startup = None
         account = pwd.getpwnam(settings['runner_user'])
         if not account.pw_uid or account.pw_uid == pwd.getpwnam(settings['core_user']).pw_uid:
             raise ValueError('Native Runner requires its own non-Core account')
@@ -228,6 +272,7 @@ class Allocation:
             self.stop()
             raise ValueError('Core did not authorize this native launch')
         _, identity, *_ = self.prepared
+        startup = self.startup = RunnerStartupObservation()
 
         def execute():
             try:
@@ -235,15 +280,20 @@ class Allocation:
                     self.reservation, lambda current, *, deadline: current == generation and time.monotonic() < deadline,
                     self.host, ticket=ticket, identity=identity, version=self.settings['version'],
                     managed_auth=self.managed, launch_limits=launch,
+                    observe_spawn=startup.spawned, observe_handoff=lambda: startup.note('execHandoff', 'sent'),
                 ) as runner:
                     self.process = runner
                     while runner.poll() is None and not self.stopped.wait(0.05):
                         if self.reservation.native_stop_requested():
+                            startup.note('firstStop', 'executor_fence')
                             self.stopped.set()
                             break
                     self.exit_code = runner.poll()
+                    if self.exit_code is not None:
+                        startup.note('firstStop', 'runner_exit')
                 self.drained.set()
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                startup.note('firstStop', 'owner_failure')
                 self.stopped.set()
                 # A controller Stop can win before host launch. Accept only
                 # its exact receipt (or finish settling this same run).
@@ -269,7 +319,10 @@ class Allocation:
     def connection(self):
         if self.stopped.is_set() or self.process is None:
             raise ValueError('Native private connection is unavailable')
-        return native.private_prp_endpoint(self.process, self.scope['runId'], self.generation)
+        endpoint = native.private_prp_endpoint(self.process, self.scope['runId'], self.generation)
+        # This confirms only the protected listener and endpoint, not PRP authentication.
+        self.startup.note('prpEndpoint', 'available')
+        return endpoint
 
     def state(self):
         _, identity, *_ = self.prepared
@@ -311,7 +364,9 @@ class Allocation:
             raise ValueError('DevStack stop is unconfirmed')
         self.drained.set()
 
-    def stop(self):
+    def stop(self, *, initiator='core_request'):
+        if self.startup is not None:
+            self.startup.note('firstStop', initiator)
         self.stopped.set()
         self.launch_spec = None
         if self.reservation is None:
@@ -345,9 +400,15 @@ class Allocation:
         return self.drained.is_set() and (self.completed or self.managed is None or not self.managed._launching)
 
     def cleanup(self):
-        self.stop()
-        if self.can_retire():
-            shutil.rmtree(self.root)
+        cleaned = False
+        try:
+            self.stop(initiator='owner_cleanup')
+            if self.can_retire():
+                shutil.rmtree(self.root)
+                cleaned = True
+        finally:
+            if self.startup is not None:
+                self.startup.journal(cleaned)
 
 
 def decode(stream):
