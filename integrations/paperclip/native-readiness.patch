@@ -297,10 +297,10 @@ index bdc3b030..c2136e75 100644
          timeout: Duration,
 diff --git a/packages/paperclip-runner/runner/crates/runner-core/src/qualification.rs b/packages/paperclip-runner/runner/crates/runner-core/src/qualification.rs
 new file mode 100644
-index 00000000..0a7ba5b5
+index 00000000..2906d5fb
 --- /dev/null
 +++ b/packages/paperclip-runner/runner/crates/runner-core/src/qualification.rs
-@@ -0,0 +1,297 @@
+@@ -0,0 +1,365 @@
 +//! One-shot projectless App Server admission for a trusted Runner caller.
 +//!
 +//! The caller owns authorization, replay protection, managed credential custody
@@ -359,8 +359,24 @@ index 00000000..0a7ba5b5
 +    InitializeUnconfirmed = 22,
 +    ThreadStartClosed = 23,
 +    ThreadStartUnconfirmed = 24,
-+    Shutdown = 25,
++    // Status 25 previously meant an undifferentiated shutdown failure.
 +    Receipt = 26,
++    ShutdownRead = 27,
++    ShutdownMalformed = 28,
++    ShutdownRequest = 29,
++    ShutdownNotification = 30,
++    ShutdownResponse = 31,
++    ShutdownWait = 32,
++    ShutdownExit = 33,
++    ShutdownDeadline = 34,
++    ShutdownReap = 35,
++    ShutdownAuthRefresh = 36,
++    ShutdownAppList = 37,
++    ShutdownMcpStartup = 38,
++    ShutdownSkillsChanged = 39,
++    ShutdownRemoteControl = 40,
++    ShutdownWarning = 41,
++    ShutdownSignal = 42,
 +}
 +
 +/// Run the fixed projectless admission exchange. The launch callback
@@ -418,16 +434,21 @@ index 00000000..0a7ba5b5
 +    };
 +    // Always perform checked teardown, including when initialize or model
 +    // validation failed. A forced fence can contain failure but never qualifies.
-+    let closed = finish(&mut process, deadline).is_ok();
-+    if !closed {
++    let shutdown = finish(&mut process, deadline);
++    if shutdown.is_err() {
 +        // The owner still verifies the lineage and cgroup independently.
 +        let _ = process.terminate_group_immediately();
 +    }
-+    let observed_model =
-+        result.map_err(|(clean, unconfirmed)| if closed { clean } else { unconfirmed })?;
-+    if !closed {
-+        return Err(Failure::Shutdown);
-+    }
++    let observed_model = result.map_err(
++        |(clean, unconfirmed)| {
++            if shutdown.is_ok() {
++                clean
++            } else {
++                unconfirmed
++            }
++        },
++    )?;
++    shutdown?;
 +    before_deadline(deadline).map_err(|_| Failure::Receipt)?;
 +    Ok(QualificationReceipt {
 +        protocol: PROTOCOL,
@@ -452,12 +473,16 @@ index 00000000..0a7ba5b5
 +        .receive_stdout_line(before_deadline(deadline)?)
 +        .map_err(|_| LocalRunnerError::invalid("qualification App Server transport failed"))?
 +        .map(|line| {
-+            serde_json::from_str::<Value>(&line)
-+                .ok()
-+                .filter(Value::is_object)
++            parse_message(&line)
 +                .ok_or_else(|| LocalRunnerError::invalid("invalid qualification App Server frame"))
 +        })
 +        .transpose()
++}
++
++fn parse_message(line: &str) -> Option<Value> {
++    serde_json::from_str::<Value>(line)
++        .ok()
++        .filter(Value::is_object)
 +}
 +
 +fn is_admission_notification(message: &Value) -> bool {
@@ -572,38 +597,81 @@ index 00000000..0a7ba5b5
 +    Ok(model.to_owned())
 +}
 +
-+fn finish(process: &mut SupervisedProcess, deadline: Instant) -> Result<(), LocalRunnerError> {
++// Classify already-rejected frames. Exact names from the pinned Codex
++// protocol may refine the class, but no method or payload is forwarded.
++fn shutdown_frame_failure(message: &Value) -> QualificationFailure {
++    use QualificationFailure as Failure;
++    let valid_id = |id: &Value| id.is_string() || id.as_i64().is_some();
++    let result = message.get("result").is_some();
++    let error = message.get("error").is_some();
++    match (message.get("method"), message.get("id"), result, error) {
++        (Some(Value::String(method)), Some(id), false, false) if valid_id(id) => {
++            if method == "account/chatgptAuthTokens/refresh" {
++                Failure::ShutdownAuthRefresh
++            } else {
++                Failure::ShutdownRequest
++            }
++        }
++        (Some(Value::String(method)), None, false, false) => match method.as_str() {
++            "app/list/updated" => Failure::ShutdownAppList,
++            "mcpServer/startupStatus/updated" => Failure::ShutdownMcpStartup,
++            "skills/changed" => Failure::ShutdownSkillsChanged,
++            "remoteControl/status/changed" => Failure::ShutdownRemoteControl,
++            "warning" => Failure::ShutdownWarning,
++            _ => Failure::ShutdownNotification,
++        },
++        (None, Some(id), true, false) | (None, Some(id), false, true) if valid_id(id) => {
++            Failure::ShutdownResponse
++        }
++        _ => Failure::ShutdownMalformed,
++    }
++}
++
++fn finish(process: &mut SupervisedProcess, deadline: Instant) -> Result<(), QualificationFailure> {
++    use QualificationFailure as Failure;
++    let remaining = || before_deadline(deadline).map_err(|_| Failure::ShutdownDeadline);
 +    process.close_stdin();
-+    while let Some(message) = read_message(process, deadline)? {
++    while let Some(line) = process
++        .receive_stdout_line(remaining()?)
++        .map_err(|_| Failure::ShutdownRead)?
++    {
++        let message = parse_message(&line).ok_or(Failure::ShutdownMalformed)?;
 +        if !is_admission_notification(&message) {
-+            return Err(LocalRunnerError::invalid(
-+                "unexpected qualification teardown frame",
-+            ));
++            return Err(shutdown_frame_failure(&message));
 +        }
 +    }
 +    if !process.stdout_drained() {
-+        return Err(LocalRunnerError::invalid(
-+            "qualification stdout did not drain",
-+        ));
++        return Err(if !process.stdout_failed() && remaining().is_err() {
++            Failure::ShutdownDeadline
++        } else {
++            Failure::ShutdownRead
++        });
 +    }
 +    loop {
-+        if process.try_wait()?.is_some() {
-+            if process.wait()?.success {
++        if process
++            .try_wait()
++            .map_err(|_| Failure::ShutdownWait)?
++            .is_some()
++        {
++            let exit = process.wait().map_err(|_| Failure::ShutdownReap)?;
++            if exit.success {
 +                return Ok(());
 +            }
-+            return Err(LocalRunnerError::invalid(
-+                "qualification App Server exit failed",
-+            ));
++            return Err(if exit.signal.is_some() {
++                Failure::ShutdownSignal
++            } else {
++                Failure::ShutdownExit
++            });
 +        }
-+        thread::sleep(before_deadline(deadline)?.min(Duration::from_millis(5)));
++        thread::sleep(remaining()?.min(Duration::from_millis(5)));
 +    }
 +}
 diff --git a/packages/paperclip-runner/runner/crates/runner-core/tests/projectless_qualification.rs b/packages/paperclip-runner/runner/crates/runner-core/tests/projectless_qualification.rs
 new file mode 100644
-index 00000000..1535b2f2
+index 00000000..13fb3a73
 --- /dev/null
 +++ b/packages/paperclip-runner/runner/crates/runner-core/tests/projectless_qualification.rs
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,318 @@
 +#![cfg(target_os = "linux")]
 +
 +use std::cell::Cell;
@@ -621,7 +689,7 @@ index 00000000..1535b2f2
 +const MODEL: &str = "synthetic-admission-model";
 +const PROTOCOL: &str = "paperclip.runner.qualification.v1";
 +const APP_SERVER: &str = r#"
-+import json, sys, time
++import json, os, signal, sys, time
 +mode = sys.argv[1]
 +def receive(expected):
 +    request = json.loads(sys.stdin.readline())
@@ -656,6 +724,23 @@ index 00000000..1535b2f2
 +    reply({"id": 2, "result": {}})
 +if mode == "unexpected-turn":
 +    reply({"method": "turn/started", "params": {}})
++if mode == "shutdown-request":
++    reply({"id": "test", "method": "unexpected-fixture-method"})
++if mode == "shutdown-refresh":
++    reply({"id": 8, "method": "account/chatgptAuthTokens/refresh", "params": {}})
++if mode == "shutdown-app-list":
++    reply({"method": "app/list/updated", "params": {"apps": []}})
++if mode == "shutdown-hybrid":
++    reply({"id": 2, "method": "app/list/updated", "result": {}})
++if mode == "shutdown-malformed":
++    print("synthetic-non-json", flush=True)
++if mode == "shutdown-oversized":
++    print("x" * 5000, flush=True)
++if mode == "shutdown-signal":
++    os.kill(os.getpid(), signal.SIGTERM)
++if mode == "stalled-after-eof":
++    os.close(1)
++    time.sleep(20)
 +if mode == "stalled-cleanup":
 +    time.sleep(20)
 +sys.exit(2 if mode in ("failed-cleanup", "thread-and-cleanup") else 0)
@@ -880,17 +965,29 @@ index 00000000..1535b2f2
 +
 +#[test]
 +fn clean_model_ack_cannot_override_failed_cleanup() {
-+    for mode in ["failed-cleanup", "extra-reply", "unexpected-turn"] {
-+        assert_eq!(
-+            run_app(mode, 5000).unwrap_err(),
-+            QualificationFailure::Shutdown
-+        );
++    use QualificationFailure as Failure;
++    for (mode, code) in [
++        ("failed-cleanup", Failure::ShutdownExit),
++        ("shutdown-signal", Failure::ShutdownSignal),
++        ("extra-reply", Failure::ShutdownResponse),
++        ("unexpected-turn", Failure::ShutdownNotification),
++        ("shutdown-request", Failure::ShutdownRequest),
++        ("shutdown-refresh", Failure::ShutdownAuthRefresh),
++        ("shutdown-app-list", Failure::ShutdownAppList),
++        ("shutdown-hybrid", Failure::ShutdownMalformed),
++        ("shutdown-malformed", Failure::ShutdownMalformed),
++        ("shutdown-oversized", Failure::ShutdownRead),
++    ] {
++        assert_eq!(run_app(mode, 5000).unwrap_err(), code, "{mode}");
 +    }
 +    let started = std::time::Instant::now();
-+    assert_eq!(
-+        run_app("stalled-cleanup", 1000).unwrap_err(),
-+        QualificationFailure::Shutdown
-+    );
++    for mode in ["stalled-cleanup", "stalled-after-eof"] {
++        assert_eq!(
++            run_app(mode, 1000).unwrap_err(),
++            Failure::ShutdownDeadline,
++            "{mode}"
++        );
++    }
 +    assert!(started.elapsed() < Duration::from_secs(8));
 +}
 diff --git a/packages/paperclip-runner/src/drivers/codex/codex-security-config.test.ts b/packages/paperclip-runner/src/drivers/codex/codex-security-config.test.ts
@@ -2682,7 +2779,7 @@ index 74b839f3..f2f79290 100644
      await expect(verify()).rejects.toMatchObject({ code: "ai_connection_required", message: expect.stringContaining("Choose an AI connection") });
 diff --git a/server/src/__tests__/devstack-projectless-qualification.test.ts b/server/src/__tests__/devstack-projectless-qualification.test.ts
 new file mode 100644
-index 00000000..baa56b3f
+index 00000000..4002a069
 --- /dev/null
 +++ b/server/src/__tests__/devstack-projectless-qualification.test.ts
 @@ -0,0 +1,285 @@
@@ -2752,7 +2849,7 @@ index 00000000..baa56b3f
 +    vi.unstubAllEnvs();
 +  });
 +
-+  it.each(["current", "wrong-scope", "revoked", "failed-model", "timeout", "spawn-refused", "spawn-eagain",
++  it.each(["current", "wrong-scope", "revoked", "failed-model", "shutdown-frame", "timeout", "spawn-refused", "spawn-eagain",
 +    "writeback-retry", "writeback-exhausted", "lost-stopped", "lost-stopped-revoked", "lost-settle",
 +    "selection-switched", "selection-denied", "cleanup-unconfirmed", "post-drain-unconfirmed"])("handles Runner readiness for %s", async mode => {
 +    const companyId = randomUUID(), person = randomUUID(), lifecycleId = randomUUID(), environmentId = randomUUID();
@@ -2838,7 +2935,7 @@ index 00000000..baa56b3f
 +          channel.close();
 +        } else if (q.kind === "start" && mode !== "wrong-scope" && !refused) {
 +          expect(result.qualification).toMatchObject({ kind: "drained", receipt:
-+            mode === "failed-model" || mode === "timeout" ? null : {
++            ["failed-model", "shutdown-frame", "timeout"].includes(mode) ? null : {
 +              lifecycleOperationId: lifecycleId, observedModel: "fixture-model", appServerStopped: true,
 +            } });
 +        }

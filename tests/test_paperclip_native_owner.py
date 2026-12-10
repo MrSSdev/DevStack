@@ -45,9 +45,21 @@ class NativeOwnerTests(unittest.TestCase):
                 (26, 'receipt', 'confirmed')):
             with self.subTest(status=status):
                 self.assertEqual(outcome(status, b''), (None, {'phase': phase, 'appServerShutdown': shutdown}))
+        details = ('stdout_read_or_drain', 'malformed_frame', 'unexpected_request',
+                   'unexpected_notification', 'unexpected_response', 'process_wait', 'process_exit',
+                   'deadline', 'process_reap', 'request_auth_refresh', 'notification_app_list',
+                   'notification_mcp_startup', 'notification_skills_changed', 'notification_remote_control',
+                   'notification_warning', 'process_signal')
+        for status, detail in enumerate(details, 27):
+            with self.subTest(status=status):
+                self.assertEqual(outcome(status, b''), (None, {'phase': 'shutdown',
+                                                             'appServerShutdown': 'unconfirmed', 'detail': detail}))
         unknown = (None, {'phase': 'receipt', 'appServerShutdown': 'unknown'})
+        for status, data, detail in ((-9, b'', 'runner_signal'), (34, None, 'runner_output_deadline')):
+            with self.subTest(status=status):
+                self.assertEqual(outcome(status, data), (None, unknown[1] | {'detail': detail}))
         foreign = json.dumps(receipt | {'lifecycleOperationId': str(uuid4())}).encode()
-        for status, data in ((99, b''), (-9, b''), (22, None), (23, output), (0, foreign),
+        for status, data in ((99, b''), (43, b''), (37, output), (23, output), (0, foreign),
                              (0, b'{"phase":"thread_start","appServerShutdown":"confirmed"}')):
             with self.subTest(status=status):
                 self.assertEqual(outcome(status, data), unknown)

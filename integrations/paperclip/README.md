@@ -15,10 +15,12 @@ without launching another Runner.
 For a failed check, the protected settlement record can retain a fixed
 `failure.phase` (`start`, `initialize`, `thread_start`, `shutdown`, or
 `receipt`) and `failure.appServerShutdown` (`confirmed`, `unconfirmed`, or
-`unknown`). The phase is the first observed failure. `receipt` with
-`unknown` also covers missing or unrecognized Runner output. The record's
-state separately tracks owner cleanup. Only the existing valid success receipt
-and completed settlement can qualify the agent.
+`unknown`). The phase is the first observed failure. The optional fixed
+`failure.detail` distinguishes shutdown read/drain, rejected frame class,
+process wait/reap/exit, and elapsed deadline. It also distinguishes a Runner
+signal and the owner's output deadline from an unexplained missing receipt.
+The record's state separately tracks owner cleanup. Only the existing valid
+success receipt and completed settlement can qualify the agent.
 
 The **Paperclip native Runner readiness** workflow exercises the panel Retry
 route against a synthetic App Server and disposable cgroups. It also checks the
