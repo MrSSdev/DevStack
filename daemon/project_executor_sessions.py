@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Durable administrator-only lifecycle for disposable registered executors."""
 from contextlib import ExitStack, closing, contextmanager, nullcontext
+import errno
 import fcntl
 import grp
 import hashlib
@@ -1306,6 +1307,7 @@ class PendingNativeStart:
         self._native_marker = None
         self._native_session = None
         self._runner_launched = False
+        self._native_app_claim = None
         self._native_app_sent = False
         self._native_host_reaped = False
         with native_registry_lock(self._deadline, check=check_start, check_wait=check_wait, update=True,
@@ -1550,7 +1552,7 @@ class PendingNativeStart:
 
     def launch_native_runner(self, app, spawn, *, observe_pre_spawn=None):
         """Create one native Runner process, ordered with controller Stop."""
-        from paperclip_pc01 import admission_time_left, require_worker_window
+        from paperclip_pc01 import Refused, admission_time_left, require_worker_window
 
         message = 'Native Runner launch is no longer available'
 
@@ -1575,6 +1577,15 @@ class PendingNativeStart:
                 # durable claim. Runner readiness and cleanup run after unlocking.
                 phase = 'launch_checkpoint'
                 save_native_host_state(self._native_record(), self._native_marker, 'launching')
+                phase = 'launch_deadline'
+                try:
+                    require_worker_window(self._native_marker)
+                    admission_time_left(self._deadline)
+                except Refused:
+                    # The exact Stop can clear the durable fence: this owner
+                    # knows the spawn callback was never entered.
+                    self._native_host_reaped = True
+                    raise
                 phase = None
                 process = spawn()
                 self._runner_launched = True
@@ -1596,10 +1607,12 @@ class PendingNativeStart:
         from paperclip_pc01 import admission_time_left, require_worker_window
 
         message = 'Native Exec Server stream is unavailable'
+        claim = object()
 
         def check_relay():
             if (self._stopped or (relay_closed is not None and relay_closed.is_set())
                     or not self._runner_launched or self._native_app_sent
+                    or self._native_app_claim not in (None, claim)
                     or app is not self._native_app or app.fileno() < 0):
                 raise SessionError(message)
 
@@ -1613,18 +1626,48 @@ class PendingNativeStart:
         deadline = time.monotonic() + remaining
         if relay_deadline is not None:
             deadline = min(deadline, relay_deadline)
-        with native_registry_lock(deadline, check=check_relay, owner_lock=self._lock):
-            if verify_peer is not None:
-                verify_peer()
-            self._require_native_channel('launching', message)
-            check_relay()
-            require_worker_window(marker)
-            admission_time_left(deadline)
-            # Even an ambiguous send is terminal for this one-shot handoff.
-            self._native_app_sent = True
-            peer.setblocking(False)
-            if socket.send_fds(peer, [b'S'], [app.fileno()]) != 1:
-                raise SessionError('Native Exec Server stream handoff was not confirmed')
+        while True:
+            with native_registry_lock(deadline, check=check_relay, owner_lock=self._lock):
+                if verify_peer is not None:
+                    verify_peer()
+                self._require_native_channel('launching', message)
+                if (not isinstance(peer, socket.socket) or peer.family != socket.AF_UNIX
+                        or peer.type != socket.SOCK_STREAM):
+                    raise SessionError(message)
+                # Exclusively reserve this handoff across an unlocked wait.
+                self._native_app_claim = claim
+                peer.setblocking(False)
+                check_relay()
+                require_worker_window(marker)
+                admission_time_left(deadline)
+                try:
+                    count = socket.send_fds(peer, [b'S'], [app.fileno()])
+                except BlockingIOError as error:
+                    # Linux AF_UNIX sendmsg returns EAGAIN only before
+                    # queuing this single byte and its SCM_RIGHTS. Do not
+                    # repeat any other error or unconfirmed send.
+                    if error.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        raise
+                else:
+                    if count != 1:
+                        raise SessionError('Native Exec Server stream handoff was not confirmed')
+                    self._native_app_sent = True
+                    return
+
+            writable = select.poll()
+            writable.register(peer, select.POLLOUT | select.POLLRDHUP)
+            while True:
+                check_relay()
+                if self.native_stop_requested():
+                    raise SessionError(message)
+                milliseconds = min(25, math.ceil(admission_time_left(deadline) * 1000))
+                events = writable.poll(milliseconds)
+                if events:
+                    _, flags = events[0]
+                    if flags & (select.POLLERR | select.POLLHUP | select.POLLNVAL | select.POLLRDHUP):
+                        raise SessionError(message)
+                    if flags & select.POLLOUT:
+                        break
 
     def native_stop_requested(self):
         self._require_owner()

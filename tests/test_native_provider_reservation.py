@@ -1,10 +1,12 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import replace
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import socket
 import sys
 import tempfile
@@ -12,7 +14,7 @@ from threading import Event
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from test_paperclip_pc01 import AGENT, COMPANY, ISSUE, LOCAL, OTHER, POLICY, PROJECT, RUN, SID, GENERATION
@@ -792,6 +794,141 @@ class PendingNativeStartTests(unittest.TestCase):
                                                        relay_deadline=relay_deadline)
                 send.assert_not_called()
 
+    def saturated_relay(self):
+        sender, receiver = (self.enterContext(peer) for peer in socket.socketpair())
+        sender.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        sender.setblocking(False)
+        receiver.settimeout(3)
+        queued = 0
+        while True:
+            try:
+                queued += sender.send(b'.' * 512)
+            except BlockingIOError as error:
+                self.assertIn(error.errno, (errno.EAGAIN, errno.EWOULDBLOCK))
+                self.assertGreater(queued, 0)
+                return sender, receiver, queued
+
+    def drain_fixture_bytes(self, receiver, queued):
+        while queued:
+            chunk = receiver.recv(min(queued, 4096))
+            self.assertTrue(chunk)
+            self.assertEqual(chunk, b'.' * len(chunk))
+            queued -= len(chunk)
+
+    def assert_relay_queue_empty(self, receiver):
+        receiver.setblocking(False)
+        with self.assertRaises(BlockingIOError):
+            receiver.recvmsg(1, socket.CMSG_SPACE(8))
+
+    @contextmanager
+    def track_blocked_descriptor(self):
+        blocked = Event()
+        real_send = socket.send_fds
+
+        def send_fds(*args):
+            try:
+                return real_send(*args)
+            except BlockingIOError as error:
+                self.assertIn(error.errno, (errno.EAGAIN, errno.EWOULDBLOCK))
+                blocked.set()
+                raise
+
+        with patch.object(socket, 'send_fds', side_effect=send_fds) as send:
+            yield blocked, send
+
+    def test_real_eagain_delivers_one_descriptor_to_the_same_peer(self):
+        pending = self.reserve()
+        sender, receiver, queued = self.saturated_relay()
+        with self.staged_exec_peer() as (checkout, _, drain):
+            with pending.exec_server(self.approve) as app:
+                pending.launch_native_runner(app, lambda: 'fixture-runner')
+                verify = Mock()
+                with ThreadPoolExecutor(max_workers=1) as pool, self.track_blocked_descriptor() as (blocked, send):
+                    future = pool.submit(pending.send_native_app_descriptor, app, sender, verify_peer=verify)
+                    self.assertTrue(blocked.wait(2))
+                    # Taking both locks proves the backpressure wait releases
+                    # the existing Stop and registry locks.
+                    self.assertTrue(pending._lock.acquire(timeout=1))
+                    try:
+                        with sessions.registry_lock(blocking=False):
+                            self.assertFalse(pending._native_app_sent)
+                    finally:
+                        pending._lock.release()
+                    other, stranger = socket.socketpair()
+                    with other, stranger, self.assertRaisesRegex(sessions.SessionError, 'stream is unavailable'):
+                        pending.send_native_app_descriptor(app, other)
+                    self.drain_fixture_bytes(receiver, queued)
+                    future.result(timeout=3)
+                self.assertEqual(send.call_count, 2)
+                self.assertEqual(verify.call_count, 2)
+                self.assertTrue(all(call.args[0] is sender for call in send.call_args_list))
+                with socket.socket(fileno=native.receive_app_descriptor(receiver)) as relay:
+                    relay.sendall(b'fixture')
+                    self.assertEqual(checkout.recv(7), b'fixture')
+                self.assert_relay_queue_empty(receiver)
+            drain.assert_called_once()
+
+    def test_persistent_real_eagain_expires_without_a_descriptor(self):
+        pending = self.reserve()
+        sender, receiver, queued = self.saturated_relay()
+        with self.staged_exec_peer() as (_, _, drain):
+            with pending.exec_server(self.approve) as app:
+                pending.launch_native_runner(app, lambda: 'fixture-runner')
+                clock = [time.monotonic()]
+                relay_deadline = clock[0] + native.RELAY_RECEIVE_SECONDS
+                real_poll = select.poll()
+
+                def wait_without_writability(timeout):
+                    self.assertGreater(timeout, 0)
+                    self.assertEqual(real_poll.poll(0), [])
+                    clock[0] = relay_deadline
+                    return []
+
+                poller = SimpleNamespace(register=real_poll.register, poll=wait_without_writability)
+                with (patch.object(socket, 'send_fds', wraps=socket.send_fds) as send,
+                      patch.object(select, 'poll', return_value=poller),
+                      patch.object(sessions.time, 'monotonic', side_effect=lambda: clock[0]),
+                      self.assertRaisesRegex(pilot.Refused, 'deadline expired')):
+                    pending.send_native_app_descriptor(app, sender, relay_deadline=relay_deadline)
+                send.assert_called_once()
+                self.assertFalse(pending._native_app_sent)
+                self.drain_fixture_bytes(receiver, queued)
+                self.assert_relay_queue_empty(receiver)
+            drain.assert_called_once()
+
+    def test_descriptor_backpressure_observes_revoke_before_retry(self):
+        pending = self.reserve()
+        sender, receiver, queued = self.saturated_relay()
+        with self.staged_exec_peer() as (_, _, drain):
+            with pending.exec_server(self.approve) as app:
+                pending.launch_native_runner(app, lambda: 'fixture-runner')
+                with ThreadPoolExecutor(max_workers=1) as pool, self.track_blocked_descriptor() as (blocked, send):
+                    future = pool.submit(pending.send_native_app_descriptor, app, sender)
+                    self.assertTrue(blocked.wait(2))
+                    with sessions.registry_lock():
+                        sessions.withdraw(self.permit, self.grant, revoked=True)
+                    self.drain_fixture_bytes(receiver, queued)
+                    with self.assertRaisesRegex(sessions.SessionError, 'stream is unavailable'):
+                        future.result(timeout=3)
+                send.assert_called_once()
+                self.assert_relay_queue_empty(receiver)
+            drain.assert_called_once()
+
+    def test_descriptor_backpressure_observes_peer_disconnect_before_retry(self):
+        pending = self.reserve()
+        sender, receiver, _ = self.saturated_relay()
+        with self.staged_exec_peer() as (_, _, drain):
+            with pending.exec_server(self.approve) as app:
+                pending.launch_native_runner(app, lambda: 'fixture-runner')
+                with ThreadPoolExecutor(max_workers=1) as pool, self.track_blocked_descriptor() as (blocked, send):
+                    future = pool.submit(pending.send_native_app_descriptor, app, sender)
+                    self.assertTrue(blocked.wait(2))
+                    receiver.close()
+                    with self.assertRaisesRegex(sessions.SessionError, 'stream is unavailable'):
+                        future.result(timeout=3)
+                send.assert_called_once()
+            drain.assert_called_once()
+
     def test_ambiguous_descriptor_send_is_never_retried(self):
         pending = self.reserve()
         with self.staged_exec_peer() as (_, _, drain):
@@ -805,6 +942,50 @@ class PendingNativeStartTests(unittest.TestCase):
                         pending.send_native_app_descriptor(app, peer)
                 send.assert_called_once()
             drain.assert_called_once()
+
+    def test_unconfirmed_descriptor_byte_count_is_never_retried(self):
+        pending = self.reserve()
+        sender, receiver = (self.enterContext(peer) for peer in socket.socketpair())
+        with self.staged_exec_peer() as (_, _, drain):
+            with pending.exec_server(self.approve) as app:
+                pending.launch_native_runner(app, lambda: 'fixture-runner')
+                with patch.object(socket, 'send_fds', return_value=0) as send:
+                    with self.assertRaisesRegex(sessions.SessionError, 'handoff was not confirmed'):
+                        pending.send_native_app_descriptor(app, sender)
+                    with self.assertRaisesRegex(sessions.SessionError, 'stream is unavailable'):
+                        pending.send_native_app_descriptor(app, sender)
+                send.assert_called_once()
+                self.assert_relay_queue_empty(receiver)
+            drain.assert_called_once()
+
+    def test_checkpoint_spending_last_start_budget_settles_without_spawning(self):
+        pending = self.reserve()
+        save = sessions.save_native_host_state
+        clock = [time.monotonic()]
+        pending._deadline = clock[0] + 5
+        observed = []
+
+        def save_with_delay(record, marker, state):
+            save(record, marker, state)
+            if state == 'launching':
+                clock[0] = pending._deadline
+
+        with (self.staged_exec_peer(mock_stop=False) as (checkout, markers, _),
+              patch.object(sessions, 'wait_for_cleanup')):
+            with pending.exec_server(self.approve) as app:
+                with (patch.object(sessions.time, 'monotonic', side_effect=lambda: clock[0]),
+                      patch.object(sessions, 'save_native_host_state', side_effect=save_with_delay),
+                      self.assertRaisesRegex(pilot.Refused, 'deadline expired')):
+                    pending.launch_native_runner(app, lambda: self.fail('Spawned after the durable write ran out of time'),
+                                                 observe_pre_spawn=observed.append)
+                self.assertEqual(pending._native_state(), 'launching')
+                self.assertTrue(pending._native_host_reaped)
+                self.assertFalse(pending._runner_launched)
+            self.assertEqual(observed, ['launch_deadline'])
+            self.assertEqual(checkout.recv(1), b'')
+            self.assertIsNone(sessions.native_lease_socket(markers[0]))
+            self.assertEqual(pilot.read_settlement(RUN, SID)['settlement'], 'confirmed')
+            self.assertIsNone(sessions.read_paperclip_marker(pending._native_record()))
 
     def test_host_spawn_holds_registry_and_uses_live_app_endpoint_once(self):
         pending = self.reserve()
