@@ -14,7 +14,7 @@ from types import SimpleNamespace
 FAKE_APP = r'''#!/usr/bin/python3 -I
 import json, os, sys, time
 from pathlib import Path
-assert sys.argv[1:] == ["app-server"]
+assert sys.argv[1:] == ["app-server", "--disable", "apps"]
 assert list(Path.cwd().iterdir()) == []
 home = Path(os.environ["CODEX_HOME"])
 assert not (home / "environments.toml").exists()
@@ -36,13 +36,16 @@ if mode in ('writeback-retry', 'writeback-exhausted'):
     auth['last_refresh'] = '2021-01-01T00:00:00Z'
     auth['tokens']['refresh_token'] = 'fixture-rotated'
     auth_file.write_text(json.dumps(auth))
+thread_id = "00000000-0000-4000-8000-000000000001"
 reply = {"model": "fixture-other-model" if mode == 'failed-model' else "fixture-model", "approvalPolicy": "never",
          "sandbox": {"type": "readOnly", "networkAccess": False},
-         "thread": {"id": "fixture", "projectId": None, "ephemeral": True, "turns": []}}
+         "thread": {"id": thread_id, "projectId": None, "ephemeral": True, "turns": []}}
 print(json.dumps({"id": req["id"], "result": reply}), flush=True)
 assert sys.stdin.read() == ""
 if mode == "shutdown-frame":
-    print(json.dumps({"method": "app/list/updated", "params": {"apps": []}}), flush=True)
+    print(json.dumps({"method": "mcpServer/startupStatus/updated", "params": {
+        "threadId": thread_id, "name": "codex_apps", "status": "cancelled",
+        "error": None, "failureReason": None}}), flush=True)
 '''
 
 
@@ -162,7 +165,7 @@ def main():
         'current': None,
         'failed-model': {'phase': 'thread_start', 'appServerShutdown': 'confirmed'},
         'shutdown-frame': {'phase': 'shutdown', 'appServerShutdown': 'unconfirmed',
-                           'detail': 'notification_app_list'},
+                           'detail': 'notification_mcp_startup'},
     }
     if mode in expected_failures:
         record = owner.load_qualification_record()
