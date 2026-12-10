@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import replace
 import json
 import os
@@ -388,9 +388,44 @@ class PendingNativeStartTests(unittest.TestCase):
     def test_wrong_cgroup_is_never_handed_to_the_app(self):
         pending = self.reserve()
         with self.staged_exec_peer(valid_cgroup=False) as (_, dispatched, drain):
+            observed = []
+
+            def observe(phase):
+                drain.assert_not_called()
+                observed.append(phase)
+
             with self.assertRaisesRegex(sessions.SessionError, 'Unexpected native Exec Server invocation'):
-                with pending.exec_server(self.approve):
+                with pending.exec_server(self.approve, observe_pre_spawn=observe):
                     self.fail('Unbound worker stream was exposed')
+            self.assertEqual(observed, ['exec_peer_cgroup'])
+            drain.assert_called_once_with(SID, RUN, expected_marker=dispatched[0], native_host_reaped=False)
+
+    def test_accept_timeout_is_observed_before_failed_settlement(self):
+        pending = self.reserve()
+        observed = []
+        with self.staged_exec_peer() as (checkout, dispatched, drain):
+            def fail_settlement(*args, **kwargs):
+                self.assertEqual(observed, ['exec_accept_timeout'])
+                return {'settlement': 'unconfirmed'}
+
+            drain.side_effect = fail_settlement
+            with (patch.object(socket.socket, 'accept', side_effect=TimeoutError('private fixture detail')),
+                  self.assertRaisesRegex(sessions.SessionError, 'cleanup was not confirmed')):
+                with pending.exec_server(self.approve, observe_pre_spawn=observed.append):
+                    self.fail('Timed-out accept returned a stream')
+            drain.assert_called_once_with(SID, RUN, expected_marker=dispatched[0], native_host_reaped=False)
+            with suppress(ConnectionResetError):
+                self.assertEqual(checkout.recv(1), b'')
+
+    def test_accept_connection_error_is_distinct_from_timeout(self):
+        pending = self.reserve()
+        observed = []
+        with self.staged_exec_peer() as (_, dispatched, drain):
+            with (patch.object(socket.socket, 'accept', side_effect=ConnectionAbortedError('private fixture detail')),
+                  self.assertRaises(ConnectionAbortedError)):
+                with pending.exec_server(self.approve, observe_pre_spawn=observed.append):
+                    self.fail('Failed accept returned a stream')
+            self.assertEqual(observed, ['exec_accept'])
             drain.assert_called_once_with(SID, RUN, expected_marker=dispatched[0], native_host_reaped=False)
 
     def test_exact_read_only_stream_and_stop(self):
@@ -413,10 +448,12 @@ class PendingNativeStartTests(unittest.TestCase):
 
     def test_cap_revision_between_dispatch_and_stream_attachment_refuses_release(self):
         pending = self.reserve()
+        observed = []
         with self.staged_exec_peer(cap_change=True) as (_, dispatched, drain):
             with self.assertRaisesRegex(sessions.SessionError, 'Unexpected native Exec Server invocation'):
-                with pending.exec_server(self.approve):
+                with pending.exec_server(self.approve, observe_pre_spawn=observed.append):
                     self.fail('A changed cap released the worker stream')
+            self.assertEqual(observed, ['exec_validation'])
             drain.assert_called_once_with(SID, RUN, expected_marker=dispatched[0], native_host_reaped=False)
 
     def test_no_stream_after_stop_wins_against_pending_core_reply(self):
@@ -437,11 +474,13 @@ class PendingNativeStartTests(unittest.TestCase):
 
     def test_unconfirmed_cleanup_cannot_return_normally_on_context_exit(self):
         pending = self.reserve()
+        observed = []
         with self.staged_exec_peer() as (checkout, dispatched, drain):
             drain.return_value = {'state': 'recovery_required'}
             with self.assertRaisesRegex(sessions.SessionError, 'cleanup was not confirmed'):
-                with pending.exec_server(self.approve):
+                with pending.exec_server(self.approve, observe_pre_spawn=observed.append):
                     pass
+            self.assertEqual(observed, [])
             self.assertEqual(checkout.recv(1), b'')
             drain.assert_called_once_with(SID, RUN, expected_marker=dispatched[0], native_host_reaped=False)
 
@@ -462,12 +501,40 @@ class PendingNativeStartTests(unittest.TestCase):
 
     def test_stop_after_stream_staging_prevents_actual_runner_spawn(self):
         pending = self.reserve()
+        observed = []
         with self.staged_exec_peer():
             with pending.exec_server(self.approve) as app:
                 self.assertEqual(pending.stop()['settlement'], 'confirmed')
                 self.assertEqual(app.fileno(), -1)
                 with self.assertRaisesRegex(sessions.SessionError, 'launch is no longer available'):
-                    pending.launch_native_runner(app, lambda: self.fail('Spawned a stopped Runner'))
+                    pending.launch_native_runner(app, lambda: self.fail('Spawned a stopped Runner'),
+                                                 observe_pre_spawn=observed.append)
+        self.assertEqual(observed, ['launch_gate'])
+
+    def test_pre_spawn_gate_failures_have_distinct_observations(self):
+        pending = self.reserve()
+        observed = []
+
+        def spawn():
+            self.fail('A denied launch reached spawn')
+
+        with self.staged_exec_peer() as (_, dispatched, drain):
+            with pending.exec_server(self.approve, observe_pre_spawn=observed.append) as app:
+                with sessions.registry_lock(blocking=False), self.assertRaises(BlockingIOError):
+                    pending.launch_native_runner(app, spawn, observe_pre_spawn=observed.append)
+                self.assertEqual(observed, ['launch_registry_busy'])
+                with (patch.object(pilot.time, 'monotonic', return_value=pending._deadline + 1),
+                      self.assertRaisesRegex(pilot.Refused, 'deadline expired')):
+                    pending.launch_native_runner(app, spawn, observe_pre_spawn=observed.append)
+                with patch.object(sessions, 'native_lease_socket', return_value=None):
+                    with self.assertRaisesRegex(sessions.SessionError, 'launch is no longer available'):
+                        pending.launch_native_runner(app, spawn, observe_pre_spawn=observed.append)
+                with (patch.object(sessions, 'save_native_host_state', side_effect=OSError('private fixture detail')),
+                      self.assertRaises(OSError)):
+                    pending.launch_native_runner(app, spawn, observe_pre_spawn=observed.append)
+                self.assertEqual(observed, ['launch_registry_busy', 'launch_deadline', 'launch_gate', 'launch_checkpoint'])
+                self.assertEqual(pending._native_state(), 'ready')
+            drain.assert_called_once_with(SID, RUN, expected_marker=dispatched[0], native_host_reaped=False)
 
     def test_dedicated_relay_can_receive_the_descriptor_only_once(self):
         pending = self.reserve()

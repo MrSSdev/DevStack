@@ -47,6 +47,7 @@ class NativeOwnerTests(unittest.TestCase):
                 ('exit', 'raise SystemExit(23)', {'outcome': 'exit', 'code': 23}),
                 ('signal', 'os.kill(os.getpid(), 15)', {'outcome': 'signal', 'number': 15}),
                 ('spawn_failed', None, {'outcome': 'unknown'}),
+                ('peer_refused', None, {'outcome': 'unknown'}),
                 ('cleanup_unknown', None, {'outcome': 'unknown'})):
             with self.subTest(scenario=scenario):
                 target = object.__new__(installed.Allocation)
@@ -67,7 +68,12 @@ class NativeOwnerTests(unittest.TestCase):
                     stop=lambda: {'settlement': 'confirmed' if cleaned else 'prepared', 'run_id': target.scope['runId']})
 
                 @contextmanager
-                def launch(*args, observe_spawn, observe_handoff, **kwargs):
+                def launch(*args, observe_spawn, observe_pre_spawn, **kwargs):
+                    if scenario == 'peer_refused':
+                        observe_pre_spawn('exec_peer_cgroup')
+                        observe_pre_spawn('credential_stage')
+                        raise ValueError(private_value)
+                    observe_pre_spawn('spawn_entered')
                     if child_code is None:
                         observe_spawn(None)
                         raise OSError(errno.ENOENT, private_value)
@@ -94,15 +100,18 @@ class NativeOwnerTests(unittest.TestCase):
                 self.assertNotIn(target.scope['runId'].encode(), message)
                 event = json.loads(message)
                 self.assertEqual(set(event), {'event', 'elapsedMs', 'processDrain', 'runnerExit',
-                                              'spawn', 'prpEndpoint', 'execHandoff', 'firstStop'})
+                                              'preSpawn', 'spawn', 'prpEndpoint', 'execHandoff', 'firstStop'})
                 self.assertEqual(event['event'], 'devstack.native-runner-startup')
                 self.assertEqual(event['processDrain'], 'confirmed' if cleaned else 'unknown')
                 self.assertEqual(event['runnerExit'], expected_exit)
-                self.assertEqual(event['spawn']['outcome'], 'failed' if child_code is None else 'started')
+                self.assertEqual(event['preSpawn']['outcome'],
+                                 'exec_peer_cgroup' if scenario == 'peer_refused' else 'spawn_entered')
+                self.assertEqual(event['spawn']['outcome'], 'unknown' if scenario == 'peer_refused'
+                                 else 'failed' if child_code is None else 'started')
                 self.assertEqual(event['firstStop']['outcome'], 'owner_failure' if child_code is None else 'runner_exit')
                 self.assertEqual(event['prpEndpoint'], {'outcome': 'unknown'})
                 self.assertEqual(event['execHandoff'], {'outcome': 'unknown'})
-                self.assertLessEqual(event['spawn']['elapsedMs'], event['firstStop']['elapsedMs'])
+                self.assertLessEqual(event['preSpawn']['elapsedMs'], event['firstStop']['elapsedMs'])
                 self.assertLessEqual(event['firstStop']['elapsedMs'], event['elapsedMs'])
                 self.assertLessEqual(event['elapsedMs'], 180_000)
 

@@ -141,7 +141,7 @@ class RunnerStartupObservation:
                 runner_exit = {'outcome': 'signal', 'number': -status}
         record = {'event': 'devstack.native-runner-startup', 'elapsedMs': self.elapsed_ms(),
                   'processDrain': 'confirmed' if drained else 'unknown', 'runnerExit': runner_exit}
-        for phase in ('spawn', 'prpEndpoint', 'execHandoff', 'firstStop'):
+        for phase in ('preSpawn', 'spawn', 'prpEndpoint', 'execHandoff', 'firstStop'):
             record[phase] = self.phases.get(phase, {'outcome': 'unknown'})
         message = json.dumps(record, separators=(',', ':')).encode('ascii')
         try:
@@ -284,6 +284,7 @@ class Allocation:
                     self.host, ticket=ticket, identity=identity, version=self.settings['version'],
                     managed_auth=self.managed, launch_limits=launch,
                     observe_spawn=startup.spawned, observe_handoff=lambda: startup.note('execHandoff', 'sent'),
+                    observe_pre_spawn=lambda outcome: startup.note('preSpawn', outcome),
                 ) as runner:
                     self.process = runner
                     while runner.poll() is None and not self.stopped.wait(0.05):
