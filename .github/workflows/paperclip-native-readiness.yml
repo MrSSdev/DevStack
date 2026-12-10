@@ -47,6 +47,12 @@ jobs:
           done
           node scripts/ensure-plugin-build-deps.mjs
           pnpm --filter @paperclipai/paperclip-runner build:typescript
+          # Standalone providers are excluded from the pnpm workspace. The
+          # fixture imports this one from source against the pinned SDK build.
+          provider_modules=packages/plugins/sandbox-providers/devstack-native/node_modules/@paperclipai
+          mkdir -p "$provider_modules"
+          ln -s "$PWD/packages/plugins/sdk" "$provider_modules/plugin-sdk"
+          ln -s "$PWD/packages/paperclip-runner" "$provider_modules/paperclip-runner"
           (cd packages/paperclip-runner && cargo test --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --test projectless_qualification)
       - name: Verify Retry, process drain, and normal task authorization
         run: |
