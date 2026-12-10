@@ -79,6 +79,8 @@ jobs:
           test -z "$(getcap /usr/bin/bwrap)"
           test "$(/usr/bin/bwrap --version)" = 'bubblewrap 0.13.1'
           fetch_ci_stock_codex "$work"
+          # Match installed PC-01: the hosted image leaves /opt group-writable.
+          sudo chmod go-w /opt
           test ! -e /opt/devstack-pc01-codex && test ! -L /opt/devstack-pc01-codex
           sudo install -d -o root -g root -m 0755 /opt/devstack-pc01-codex
           trap 'sudo unlink /opt/devstack-pc01-codex/codex; sudo rmdir /opt/devstack-pc01-codex' EXIT
