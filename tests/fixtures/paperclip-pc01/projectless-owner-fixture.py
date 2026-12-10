@@ -156,6 +156,12 @@ def main():
     resources = sum(path.name != owner.QUALIFICATION_RECORD for path in owner.RUNTIME.iterdir())
     if resources:
         raise RuntimeError('Fixture owner did not preserve the expected settlement state')
+    if mode in ('current', 'failed-model'):
+        record = owner.load_qualification_record()
+        failure = {'phase': 'thread_start', 'appServerShutdown': 'confirmed'} if mode == 'failed-model' else None
+        if (record['state'] != 'settled' or record['failure'] != failure
+                or (record['receipt'] is None) != (mode == 'failed-model')):
+            raise RuntimeError('Fixture owner did not retain the expected qualification outcome')
     print(json.dumps({'processes': len(children), 'resources': resources}), flush=True)
 
 
