@@ -1,4 +1,5 @@
 """Private SDK lifecycle endpoint for the installed native Paperclip driver."""
+from dataclasses import replace
 import errno
 import hashlib
 import json
@@ -166,13 +167,14 @@ class Allocation:
                                    self.id, self.scope['runId'], self.scope['issueId'], self.scope['agentId'], project_id,
                                    read_only=read_only)
         with registry_lock(blocking=False):
-            _, session, revision = PendingNativeStart.project_grant(row)
+            _, session, revision = PendingNativeStart.project_grant(row, allow_read_only=True)
+            row = replace(row, read_only=session.request()['profile'] == 'read-only')
             grant = PendingNativeStart.grant_identity(session, revision)
         if (not isinstance(account_identity, str) or not account_identity.strip()
                 or len(account_identity) > 1024 or '\x00' in account_identity):
             raise ValueError('Invalid managed account binding')
         config_id = self.id + (':protected-read-only' if row.read_only else ':protected')
-        attempt = (row, identity.copy(), account_identity, config_id, grant)
+        attempt = (row, identity.copy(), account_identity, config_id, grant, read_only)
         if self.prepared is not None and self.prepared != attempt:
             raise ValueError('Protected preparation changed')
         self.prepared = attempt
@@ -182,12 +184,12 @@ class Allocation:
     def request_start(self, request):
         if self.stopped.is_set() or self.reservation is not None or self.prepared is None:
             raise ValueError('Protected start is unavailable')
-        assignment, identity, account, config_id, grant = self.prepared
+        assignment, identity, account, config_id, grant, requested_read_only = self.prepared
         gate, launch = request['gate'], request['launch']
         now = int(time.time() * 1000)
         proof = json.dumps({'configurationId': config_id, 'projectIds': [assignment.project_id], 'provider': 'openai'},
                            separators=(',', ':'), sort_keys=True).encode()
-        if (request['identity'] != identity or request.get('readOnly') is not assignment.read_only
+        if (request['identity'] != identity or request.get('readOnly') is not requested_read_only
                 or gate['leaseId'] != assignment.lease_id
                 or gate['projectId'] != assignment.project_id or gate['projectAuthDigest'] != hashlib.sha256(proof).hexdigest()
                 or type(gate['deadlineAtMs']) is not int or not now < gate['deadlineAtMs'] <= min(self.expiry, now + 15_000)
@@ -225,7 +227,7 @@ class Allocation:
         if allowed is not True or time.monotonic() >= self.deadline:
             self.stop()
             raise ValueError('Core did not authorize this native launch')
-        _, identity, _, _, _ = self.prepared
+        _, identity, *_ = self.prepared
 
         def execute():
             try:
@@ -270,7 +272,7 @@ class Allocation:
         return native.private_prp_endpoint(self.process, self.scope['runId'], self.generation)
 
     def state(self):
-        _, identity, _, _, _ = self.prepared
+        _, identity, *_ = self.prepared
         directory = os.open(self.host.state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
             parent = os.fstat(directory)

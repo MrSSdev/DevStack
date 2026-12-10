@@ -19,6 +19,7 @@ from test_paperclip_pc01 import authorized, use_disposable_registry
 import paperclip_admin as admin
 import paperclip_maintenance as maintenance
 import paperclip_native_exec as native
+import paperclip_native_owner as owner
 import paperclip_pc01 as pilot
 import paperclip_project_cap as caps
 import project_executor_sessions as sessions
@@ -182,25 +183,58 @@ class PendingNativeStartTests(unittest.TestCase):
         self.enqueue.assert_not_called()
 
     def test_read_only_prepared_revision_cannot_be_rebound_before_claim(self):
-        self.assignment = replace(self.assignment, read_only=True)
         self.cap['profile'] = 'read-only'
         self.read_only_grant()
-        _, session, revision = sessions.PendingNativeStart.project_grant(self.assignment)
-        prepared = sessions.PendingNativeStart.grant_identity(session, revision)
+        task, prepared = self.prepare_standard()
         self.cap['revision'] = 'e' * 32
         with self.assertRaisesRegex(sessions.SessionError, 'changed before reservation'):
-            sessions.PendingNativeStart(self.assignment, self.generation, deadline=time.monotonic() + 10,
+            sessions.PendingNativeStart(task, self.generation, deadline=time.monotonic() + 10,
                                         prepared_grant=prepared)
         self.assertFalse(pilot.ledger_path(RUN).exists())
         self.assert_no_worker()
 
+    def prepare_standard(self):
+        target = object.__new__(owner.Allocation)
+        target.stopped, target.reservation, target.prepared = Event(), None, None
+        task = self.assignment
+        target.scope = dict(companyId=task.company_id, environmentId=task.environment_id,
+                            issueId=task.issue_id, agentId=task.agent_id, runId=task.run_id)
+        target.id = task.task_id
+        target.host = SimpleNamespace(home='/fixture/home', codex_home='/fixture/codex', state='/fixture/state')
+        identity = {key: str(uuid4()) for key in owner.IDENTITY}
+        identity.update(environmentLeaseId=task.lease_id, runId=task.run_id)
+        request = task.project_id, identity, 'fixture-account'
+        launch = target.prepare(*request, False)
+        effective, _, _, _, grant, requested_ro = target.prepared
+        self.assertIs(requested_ro, False)
+        expected_profile = self.cap['profile']
+        self.assertEqual(effective.profile, expected_profile)
+        self.assertEqual(launch['configurationId'],
+                         task.task_id + (':protected-read-only' if effective.read_only else ':protected'))
+        if effective.read_only:
+            with self.assertRaisesRegex(ValueError, 'Protected preparation changed'):
+                target.prepare(*request, True)
+        return effective, grant
+
+    def test_standard_keeps_developer_only_with_matching_developer_grant(self):
+        task, grant = self.prepare_standard()
+        self.assertEqual(task.profile, 'developer')
+        self.assertEqual(grant[3], self.cap['revision'])
+        self.cap['profile'] = 'read-only'
+        with self.assertRaisesRegex(sessions.SessionError, 'grant is unavailable'):
+            self.prepare_standard()
+
     def test_rechecks_cap_and_withdrawal_after_core_reply(self):
+        self.cap['profile'] = 'read-only'
+        self.read_only_grant()
         for cause in ('cap revision', 'withdrawn permit'):
             with self.subTest(cause=cause):
                 task = self.assignment
                 self.assignment = pilot.NativeTaskAssignment(COMPANY, task.environment_id, str(uuid4()),
                                                              task.task_id, str(uuid4()), ISSUE, AGENT, PROJECT)
-                pending = self.reserve()
+                effective, grant = self.prepare_standard()
+                pending = sessions.PendingNativeStart(effective, self.generation, deadline=time.monotonic() + 10,
+                                                      prepared_grant=grant)
 
                 def delayed(generation, *, deadline):
                     self.approve(generation, deadline=deadline)
@@ -360,10 +394,12 @@ class PendingNativeStartTests(unittest.TestCase):
             drain.assert_called_once_with(SID, RUN, expected_marker=dispatched[0], native_host_reaped=False)
 
     def test_exact_read_only_stream_and_stop(self):
-        self.assignment = replace(self.assignment, read_only=True)
         self.cap['profile'] = 'read-only'
         self.read_only_grant()
-        pending = self.reserve()
+        task, grant = self.prepare_standard()
+        pending = sessions.PendingNativeStart(task, self.generation, deadline=time.monotonic() + 10,
+                                              prepared_grant=grant)
+        self.assignment = task
         with self.staged_exec_peer() as (checkout, dispatched, drain):
             with pending.exec_server(self.approve) as app:
                 app.sendall(b'ordinary read test message')

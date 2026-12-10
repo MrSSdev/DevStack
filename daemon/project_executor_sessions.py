@@ -1288,7 +1288,7 @@ class PendingNativeStart:
         return (session.session_id, session.request()['generation'], session.entry['nonce'], revision)
 
     @staticmethod
-    def project_grant(task, *, expected_revision=None):
+    def project_grant(task, *, expected_revision=None, allow_read_only=False):
         from paperclip_pc01 import AGENT as PAPERCLIP_AGENT, load_policy
         from paperclip_project_cap import allows, project_binding, read
 
@@ -1299,16 +1299,19 @@ class PendingNativeStart:
             raise SessionError('Native Runner task is outside the approved mapping')
         approval = project_binding(project, policy)
         cap = read(project)
-        if cap['profile'] != task.profile or not allows(cap, task.profile, binding=approval, revision=expected_revision):
+        # Only preparation may narrow a Standard task to a matching RO cap
+        # and permit. Reservation and launch require that exact chosen profile.
+        profile = 'read-only' if allow_read_only and cap['profile'] == 'read-only' else task.profile
+        if cap['profile'] != profile or not allows(cap, profile, binding=approval, revision=expected_revision):
             raise SessionError('Native Runner project cap does not allow the requested access')
         permit = read_permit(permit_path(project, PAPERCLIP_AGENT))
         if permit is None:
             raise SessionError('Native Runner project grant is unavailable')
         journal = Journal(SESSION_STATE, recover=False)
         session = lookup(journal, permit['request']['session_id'])
-        if (session.entry['state'] != 'authorized' or session.request()['profile'] != task.profile
+        if (session.entry['state'] != 'authorized' or session.request()['profile'] != profile
                 or session.entry.get('paperclip_binding') != approval or not permitted(session)
-                or session.entry['binding'].get('services', [] if task.read_only else None) != []
+                or session.entry['binding'].get('services', [] if profile == 'read-only' else None) != []
                 or paperclip_run(session) is not None
                 or session.observe()[0] != 'absent'
                 or os.path.lexists(RUNTIME / session.runtime_directory)):

@@ -1,0 +1,121 @@
+"""Deterministic App Server peer for a turn against the real stock Exec Server."""
+import base64
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(sys.argv[1]) / 'daemon'))
+from paperclip_native_exec import checkout_command
+from project_executor import socket_filter
+
+WORKSPACE = Path(sys.argv[2])
+THREAD = 'fixture-thread'
+TURN = 'fixture-turn'
+
+
+def send(stream, message):
+    stream.write(json.dumps(message) + '\n')
+    stream.flush()
+
+
+def run_checkout():
+    with ExitStack() as cleanup:
+        view = os.open(WORKSPACE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        cleanup.callback(os.close, view)
+        seccomp = socket_filter()
+        cleanup.callback(os.close, seccomp)
+        argv = checkout_command(view, seccomp, readonly=True)
+        with subprocess.Popen(argv, pass_fds=(view, seccomp), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              env={'PATH': '/usr/bin:/bin'}, text=True) as peer:
+            try:
+                result = run_processes(peer)
+                peer.stdin.close()
+                assert peer.wait(timeout=5) == 0, 'stock Exec Server did not exit cleanly'
+                peer.stdout.read()  # Drain to EOF after the namespace leader has exited.
+                assert not Path(f'/proc/{peer.pid}').exists(), 'executor process was not reaped'
+                return result
+            finally:
+                if peer.poll() is None:
+                    peer.kill()
+                    peer.wait(timeout=5)
+
+
+def run_processes(peer):
+    request_id = 0
+
+    def call(method, params):
+        nonlocal request_id
+        request_id += 1
+        send(peer.stdin, {'id': request_id, 'method': method, 'params': params})
+        for line in peer.stdout:
+            message = json.loads(line)
+            if message.get('id') == request_id:
+                assert 'error' not in message, f'stock Exec Server rejected {method}'
+                return message['result']
+        raise AssertionError(f'no stock Exec Server response for {method}')
+
+    assert call('initialize', {'clientName': 'standard-ro-fixture'})['sessionId']
+    send(peer.stdin, {'method': 'initialized'})
+
+    def run(process_id, argv):
+        started = call('process/start', {'processId': process_id, 'argv': argv, 'cwd': 'file:///workspace',
+                                       'env': {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C.UTF-8'},
+                                       'tty': False, 'pipeStdin': False})
+        assert started['processId'] == process_id
+        seq = 0
+        output = bytearray()
+        for _ in range(12):
+            result = call('process/read', {'processId': process_id, 'afterSeq': seq, 'maxBytes': 4096, 'waitMs': 500})
+            seq = result['nextSeq']
+            for chunk in result['chunks']:
+                output.extend(base64.b64decode(chunk['chunk'], validate=True))
+            if result['exited']:
+                assert type(result['exitCode']) is int
+                return result['exitCode'], bytes(output)
+        raise AssertionError('stock Exec Server did not confirm process exit')
+
+    read_status, observed = run('read-marker', ['/usr/bin/cat', '/workspace/marker.txt'])
+    denied_status, denied = run('denied-write', ['/usr/bin/touch', '/workspace/never-created.txt'])
+    assert read_status == 0 and observed, 'no marker bytes from the executor'
+    assert denied_status != 0 and b'Read-only file system' in denied, 'checkout write was not denied by its RO mount'
+    assert not (WORKSPACE / 'never-created.txt').exists()
+    return observed.decode()
+
+
+def main():
+    signal.alarm(25)
+    for line in sys.stdin:
+        message = json.loads(line)
+        method = message['method']
+        if method == 'initialize':
+            result = {'userAgent': 'isolated-codex-fixture'}
+        elif method == 'initialized':
+            continue
+        elif method == 'thread/start':
+            assert message['params']['permissions'] == 'paperclip-runner-workspace-read-only'
+            assert 'sandbox' not in message['params']
+            result = {'thread': {'id': THREAD}, 'model': 'test-model'}
+        elif method == 'turn/start':
+            params = message['params']
+            assert params['threadId'] == THREAD and 'collaborationMode' not in params
+            assert params['sandboxPolicy'] == {'type': 'externalSandbox', 'networkAccess': 'restricted'}
+            send(sys.stdout, {'id': message['id'], 'result': {'turn': {'id': TURN}}})
+            send(sys.stdout, {'method': 'turn/started', 'params': {'threadId': THREAD, 'turn': {'id': TURN}}})
+            observed = run_checkout()
+            send(sys.stdout, {'method': 'item/completed', 'params': {'threadId': THREAD, 'turnId': TURN,
+                 'item': {'id': 'fixture-result', 'type': 'agentMessage', 'text': observed}}})
+            send(sys.stdout, {'method': 'turn/completed', 'params': {'threadId': THREAD,
+                 'turn': {'id': TURN, 'status': 'completed'}}})
+            return  # Natural exit after the actual Exec Server has drained and been reaped.
+        else:
+            raise AssertionError('unexpected App Server method')
+        send(sys.stdout, {'id': message['id'], 'result': result})
+    raise AssertionError('App Server stream ended before the Standard turn')
+
+
+if __name__ == '__main__':
+    main()
