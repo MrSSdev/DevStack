@@ -105,12 +105,13 @@ class ManagedCodexAuth:
         self._staged = False
         self._launching = False
 
+    @staticmethod
     @contextmanager
-    def directory(self):
-        fd = os.open(self.host.codex_home, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC)
+    def directory(host):
+        fd = os.open(host.codex_home, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
             info = os.fstat(fd)
-            if ((info.st_uid, info.st_gid) != (self.host.uid, self.host.gid)
+            if ((info.st_uid, info.st_gid) != (host.uid, host.gid)
                     or stat.S_IMODE(info.st_mode) != 0o700):
                 raise ValueError('Unprotected managed Codex home')
             yield fd
@@ -121,7 +122,7 @@ class ManagedCodexAuth:
         content, self._input = self._input, None
         if content is None:
             raise ValueError('Managed Codex credential was already consumed')
-        with self.directory() as directory:
+        with self.directory(self.host) as directory:
             for name, value in (
                 ('config.toml', 'cli_auth_credentials_store = "file"\nforced_login_method = "chatgpt"\n'
                                 'model_provider = "openai"\nweb_search = "disabled"\n'
@@ -147,15 +148,14 @@ class ManagedCodexAuth:
         # spawn cannot discard a credential which an App Server may refresh.
         self._launching = True
 
-    def snapshot(self, account_identity):
-        if account_identity != self._account_identity or not self._staged or not self._launching:
-            raise ValueError('Managed Codex credential does not match this execution')
-        with self.directory() as directory:
+    @classmethod
+    def read_staged(cls, host):
+        with cls.directory(host) as directory:
             fd = os.open('auth.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=directory)
             with os.fdopen(fd, 'rb') as stream:
                 before = os.fstat(stream.fileno())
                 if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
-                        or (before.st_uid, before.st_gid) != (self.host.uid, self.host.gid)
+                        or (before.st_uid, before.st_gid) != (host.uid, host.gid)
                         or stat.S_IMODE(before.st_mode) != 0o600 or not 0 < before.st_size <= AUTH_BYTES):
                     raise ValueError('Unprotected managed Codex credential')
                 content = stream.read(AUTH_BYTES + 1).decode('utf-8')
@@ -163,6 +163,12 @@ class ManagedCodexAuth:
                 if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
                         after.st_size, after.st_mtime_ns, after.st_ctime_ns):
                     raise ValueError('Managed Codex credential changed during observation')
+        return content
+
+    def snapshot(self, account_identity):
+        if account_identity != self._account_identity or not self._staged or not self._launching:
+            raise ValueError('Managed Codex credential does not match this execution')
+        content = self.read_staged(self.host)
         if subscription_account(content) != self._account:
             raise ValueError('Managed Codex subscription changed accounts')
         # Do not apply freshness/merge here. Core's native writeback does it.
@@ -173,7 +179,7 @@ class ManagedCodexAuth:
         if self._launching and not writeback_complete:
             raise ValueError('Managed Codex writeback is unconfirmed')
         if self._staged:
-            with self.directory() as directory:
+            with self.directory(self.host) as directory:
                 os.unlink('auth.json', dir_fd=directory)
             self._staged = False
 
