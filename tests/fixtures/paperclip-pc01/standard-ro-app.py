@@ -70,11 +70,12 @@ def run_processes(peer):
         output = bytearray()
         for _ in range(12):
             result = call('process/read', {'processId': process_id, 'afterSeq': seq, 'maxBytes': 4096, 'waitMs': 500})
-            seq = result['nextSeq']
+            seq = result['nextSeq'] - 1
             for chunk in result['chunks']:
                 output.extend(base64.b64decode(chunk['chunk'], validate=True))
-            if result['exited']:
-                assert type(result['exitCode']) is int
+            # The exit status can arrive before the last stdout or stderr chunk.
+            if result['closed']:
+                assert result['exited'] and type(result['exitCode']) is int
                 return result['exitCode'], bytes(output)
         raise AssertionError('stock Exec Server did not confirm process exit')
 

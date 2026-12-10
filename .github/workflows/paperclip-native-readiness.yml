@@ -44,6 +44,7 @@ jobs:
           git show -s --format='DevStack commit %H tree %T'
           bash integrations/paperclip/prepare-native-source.sh "$RUNNER_TEMP/paperclip"
       - name: Build the isolated test dependencies
+        id: build
         working-directory: ${{ runner.temp }}/paperclip
         run: |
           pnpm install --frozen-lockfile --ignore-scripts
@@ -93,6 +94,7 @@ jobs:
           (cd "$runner/.." && PAPERCLIP_RUNNER_HOME_MODE=preconfigured PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR=1 \
             cargo test --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --test standard_ro)
       - name: Verify Retry, process drain, and normal task authorization
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           PYTHONPATH="$PWD/daemon" python3 -B -m unittest discover -s tests -p 'test_paperclip_native_*.py'
           PYTHONPATH="$PWD/daemon" python3 -B -m unittest discover -s tests -p 'test_native_provider_reservation.py'
