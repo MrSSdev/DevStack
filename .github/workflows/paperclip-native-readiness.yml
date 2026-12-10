@@ -74,6 +74,6 @@ jobs:
           import fs from "node:fs";
           const { testResults } = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
           const cases = testResults.find(file => file.name.endsWith("/devstack-projectless-qualification.test.ts"))?.assertionResults ?? [];
-          if (cases.length !== 15 || cases.some(test => test.status !== "passed")) throw new Error("All 15 readiness scenarios must run and pass");
+          if (cases.length !== 16 || cases.some(test => test.status !== "passed")) throw new Error("All 16 readiness scenarios must run and pass");
           JS
           test -z "$(systemctl --user list-units 'pc01-qual-test-*.service' --state=running --no-legend --plain)"

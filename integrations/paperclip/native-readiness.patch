@@ -2650,10 +2650,10 @@ index 74b839f3..f2f79290 100644
      await expect(verify()).rejects.toMatchObject({ code: "ai_connection_required", message: expect.stringContaining("Choose an AI connection") });
 diff --git a/server/src/__tests__/devstack-projectless-qualification.test.ts b/server/src/__tests__/devstack-projectless-qualification.test.ts
 new file mode 100644
-index 00000000..bed46539
+index 00000000..baa56b3f
 --- /dev/null
 +++ b/server/src/__tests__/devstack-projectless-qualification.test.ts
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,285 @@
 +import { spawn } from "node:child_process";
 +import { randomUUID } from "node:crypto";
 +import { once } from "node:events";
@@ -2722,7 +2722,7 @@ index 00000000..bed46539
 +
 +  it.each(["current", "wrong-scope", "revoked", "failed-model", "timeout", "spawn-refused", "spawn-eagain",
 +    "writeback-retry", "writeback-exhausted", "lost-stopped", "lost-stopped-revoked", "lost-settle",
-+    "selection-switched", "selection-denied", "cleanup-unconfirmed"])("handles Runner readiness for %s", async mode => {
++    "selection-switched", "selection-denied", "cleanup-unconfirmed", "post-drain-unconfirmed"])("handles Runner readiness for %s", async mode => {
 +    const companyId = randomUUID(), person = randomUUID(), lifecycleId = randomUUID(), environmentId = randomUUID();
 +    await db.insert(companies).values({ id: companyId, name: "Qualification fixture", issuePrefix: companyId.slice(0, 7),
 +      defaultResponsibleUserId: person });
@@ -2800,7 +2800,11 @@ index 00000000..bed46539
 +              lifecycleOperationId: next.lifecycleOperationId, observedModel: "fixture-model", appServerStopped: true,
 +            } });
 +        }
-+        if (q.kind === "start" && mode !== "wrong-scope" && !refused) {
++        if (q.kind === "start" && mode === "post-drain-unconfirmed") {
++          expect(result.ok).toBe(false);
++          expect(result).not.toHaveProperty("qualification");
++          channel.close();
++        } else if (q.kind === "start" && mode !== "wrong-scope" && !refused) {
 +          expect(result.qualification).toMatchObject({ kind: "drained", receipt:
 +            mode === "failed-model" || mode === "timeout" ? null : {
 +              lifecycleOperationId: lifecycleId, observedModel: "fixture-model", appServerStopped: true,
@@ -2859,9 +2863,9 @@ index 00000000..bed46539
 +        expect(saved.lifecycleError).toContain("complete cleanup");
 +      }
 +      expect(calledWithCurrentBinding).toBe(true);
-+      if (mode.startsWith("lost-") || mode === "writeback-exhausted" || mode === "cleanup-unconfirmed") {
++      if (mode.startsWith("lost-") || mode === "writeback-exhausted" || mode.endsWith("-unconfirmed")) {
 +        expect(saved.lifecycleOperation).toHaveProperty("devstackQualificationPending");
-+        if (mode === "cleanup-unconfirmed") {
++        if (mode.endsWith("-unconfirmed")) {
 +          expect((await readdir(join(root, "runtime"), { withFileTypes: true })).filter(file => file.isDirectory())).toHaveLength(1);
 +        }
 +        if (mode === "lost-stopped-revoked") await db.update(connectionGrants).set({ status: "revoked" })
@@ -2918,7 +2922,8 @@ index 00000000..bed46539
 +      expect(await db.select().from(environmentLeases).where(eq(environmentLeases.companyId, companyId))).toEqual([]);
 +      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toEqual([]);
 +      const [final] = await db.select().from(agents).where(eq(agents.id, agent.id));
-+      const ready = immediate || ["lost-settle", "lost-stopped", "writeback-exhausted", "selection-denied", "cleanup-unconfirmed"].includes(mode);
++      const ready = immediate || ["lost-settle", "lost-stopped", "writeback-exhausted", "selection-denied",
++        "cleanup-unconfirmed", "post-drain-unconfirmed"].includes(mode);
 +      expect(final.lifecycleState).toBe(ready ? "ready" : "verifying");
 +      expect(final.harnessVerifiedDigest).toBeNull();
 +      channel.close();

@@ -15,3 +15,10 @@ without launching another Runner.
 The **Paperclip native Runner readiness** workflow exercises the panel Retry
 route against a synthetic App Server and disposable cgroups. It also checks the
 existing task authorization path.
+
+For the staged bundle smoke, keep project task admission closed and use the
+panel's Retry action through the installed Core, provider, and protected owner.
+Check the installed artifacts against the staged bundle digests before running
+the check. The same operation must report the configured model and confirmed
+release, with no project lease or project worker. Use this readiness check as
+the smoke for that bundle after its version change.

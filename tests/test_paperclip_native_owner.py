@@ -69,6 +69,25 @@ class NativeOwnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'has running processes'):
             installed.assert_cgroup_members(root, '100')
 
+    def test_qualification_fails_closed_on_unreadable_or_missing_cgroup(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / 'cgroup.procs').write_text('100\n')
+        nested = root / 'child'
+        nested.mkdir()
+        with self.assertRaises(FileNotFoundError):
+            installed.assert_cgroup_members(root, '100')
+        (nested / 'cgroup.procs').write_text('')
+        scandir = os.scandir
+
+        def denied(path):
+            if path == nested:
+                raise PermissionError(errno.EACCES, 'fixture cgroup traversal denied')
+            return scandir(path)
+
+        with patch.object(installed.os, 'scandir', side_effect=denied):
+            with self.assertRaises(PermissionError):
+                installed.assert_cgroup_members(root, '100')
+
     def test_private_prp_launch_has_no_credential_free_path(self):
         with self.assertRaisesRegex(ValueError, 'requires a managed Codex subscription'):
             with native.launch_runner(None, None, SimpleNamespace(verify=lambda: None),

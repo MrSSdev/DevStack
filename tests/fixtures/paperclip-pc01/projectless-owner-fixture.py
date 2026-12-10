@@ -106,9 +106,17 @@ def main():
         children.append(child)
         return child
 
+    denied_post_drain = False
+
     def processes_drained():
+        nonlocal denied_post_drain
         if any(child.poll() is None for child in children):
             raise ValueError('Fixture Runner is still alive')
+        if mode == 'post-drain-unconfirmed' and not denied_post_drain:
+            record = owner.load_qualification_record()
+            if record and record['state'] == 'drain_pending':
+                denied_post_drain = True
+                raise PermissionError(errno.EACCES, 'Synthetic first post-Runner cgroup check denied')
         if evidence == 'kernel-cgroup':
             path = Path('/proc/self/cgroup').read_text(encoding='ascii').strip()
             if not path.startswith('0::/') or 'pc01-qual-test-' not in Path(path[4:]).name:
@@ -139,7 +147,7 @@ def main():
         server.bind(str(scratch / 'owner.sock'))
         server.listen(1)
         print('ready', flush=True)
-        connections = 2 if mode in ('lost-stopped', 'lost-stopped-revoked', 'lost-settle') else 1
+        connections = 2 if mode in ('lost-stopped', 'lost-stopped-revoked', 'lost-settle', 'post-drain-unconfirmed') else 1
         for _ in range(connections):
             peer, _ = server.accept()
             with peer:

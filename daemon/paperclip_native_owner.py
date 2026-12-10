@@ -403,7 +403,7 @@ def qualification_settlement(settings, params):
     if re.fullmatch(r'qualification-[a-z0-9_]{8}', root_name) is None:
         raise ValueError('Invalid native qualification record')
     root = RUNTIME / root_name
-    if params['kind'] == 'recover' and record['state'] == 'stopped':
+    if params['kind'] == 'recover' and record['state'] in ('drain_pending', 'stopped'):
         policy = load_policy()
         admission = record['admission']
         if (admission['companyId'], admission['agentId']) != (policy['company_id'], policy['agent_id']):
@@ -414,11 +414,19 @@ def qualification_settlement(settings, params):
                                  home, home / 'codex', home / 'runner')
         protected_parents(host.home)
         content = native.ManagedCodexAuth.read_staged(host)
-        if hashlib.sha256(content.encode()).hexdigest() != record['credentialDigest']:
+        digest = hashlib.sha256(content.encode()).hexdigest()
+        if record['state'] == 'drain_pending':
+            account_digest = hashlib.sha256(native.subscription_account(content).encode()).hexdigest()
+            if account_digest != record['accountDigest']:
+                raise ValueError('Protected qualification subscription changed')
+            record.update(state='stopped', credentialDigest=digest)
+            save_qualification_record(record)
+        elif digest != record['credentialDigest']:
             raise ValueError('Protected qualification snapshot changed')
         return {'kind': 'stopped', 'receipt': record['receipt'],
                 'credential': {'type': 'auth-file', 'provider': 'codex', 'content': content}}
-    if record['state'] == 'stopped' and params['kind'] in ('settle', 'discard'):
+    if ((record['state'] == 'stopped' and params['kind'] in ('settle', 'discard'))
+            or (record['state'] == 'drain_pending' and params['kind'] == 'discard')):
         record['state'] = 'retiring'
         save_qualification_record(record)
     if record['state'] != 'retiring':
@@ -447,9 +455,15 @@ def assert_qualification_cgroup_idle():
 def assert_cgroup_members(group, owner):
     if (group / 'cgroup.procs').read_text(encoding='ascii').split() != [owner]:
         raise ValueError('Native qualification owner still has running processes')
-    for member in group.rglob('cgroup.procs'):
-        if member.parent != group and member.read_text(encoding='ascii').strip():
-            raise ValueError('Native qualification descendant cgroup is populated')
+    pending = [group]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                if stat.S_ISDIR(entry.stat(follow_symlinks=False).st_mode):
+                    child = Path(entry.path)
+                    if (child / 'cgroup.procs').read_text(encoding='ascii').strip():
+                        raise ValueError('Native qualification descendant cgroup is populated')
+                    pending.append(child)
 
 
 def assert_no_qualification_mounts(root, cwd):
@@ -566,7 +580,6 @@ class Qualification:
                 process.stdout.close()
             if process.stdin is not None:
                 process.stdin.close()
-            assert_qualification_cgroup_idle()
         receipt = None
         expected = {'protocol': QUALIFICATION, 'lifecycleOperationId': self.admission['lifecycleOperationId'],
                     'observedModel': self.admission['model'], 'appServerStopped': True}
@@ -577,10 +590,16 @@ class Qualification:
                     receipt = expected
             except ValueError:
                 pass  # Still settle a possible refresh after confirmed drain.
+        # The Runner and its recorded lineage have exited. Persist that fact
+        # before checking the cgroup so a failed scan can be retried in place.
+        record = {'state': 'drain_pending', 'admission': self.admission, 'root': self.root.name,
+                  'accountIdentity': self.account_identity, 'runnerDigest': self.runner_digest,
+                  'receipt': receipt, 'accountDigest': hashlib.sha256(self.auth._account.encode()).hexdigest()}
+        save_qualification_record(record)
+        assert_qualification_cgroup_idle()
         credential = self.auth.snapshot(self.account_identity)
-        save_qualification_record({'state': 'stopped', 'admission': self.admission, 'root': self.root.name,
-                                   'accountIdentity': self.account_identity, 'runnerDigest': self.runner_digest,
-                                   'receipt': receipt, 'credentialDigest': hashlib.sha256(credential['content'].encode()).hexdigest()})
+        record.update(state='stopped', credentialDigest=hashlib.sha256(credential['content'].encode()).hexdigest())
+        save_qualification_record(record)
         return {'kind': 'drained', 'receipt': receipt}
 
     def close_unstarted(self):
