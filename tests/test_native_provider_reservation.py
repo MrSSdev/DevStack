@@ -544,16 +544,11 @@ class PendingNativeStartTests(unittest.TestCase):
               patch.object(admin, 'observe_projects'), patch.object(sessions, 'resource_units', return_value=set())):
             admin.snapshot({})
 
-    def test_single_standard_ro_start_and_one_relay_with_reconcile_and_panel_contention(self):
-        self.cap['profile'] = 'read-only'
-        self.read_only_grant()
-        target, (project, identity, account) = self.standard_allocation()
-        with self.contend_registry(self.contend_reconcile):
-            paths = target.prepare(project, identity, account, False)
+    def native_start_request(self, target, project, identity, account, paths):
         proof = hashlib.sha256(json.dumps({'configurationId': paths['configurationId'],
                                            'projectIds': [project], 'provider': 'openai'},
                                           sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-        request = {'identity': identity, 'readOnly': False, 'ticket': 'synthetic-ticket',
+        return {'identity': identity, 'readOnly': False, 'ticket': 'synthetic-ticket',
                    'gate': {'leaseId': identity['environmentLeaseId'], 'projectId': project,
                             'projectAuthDigest': proof, 'generation': self.generation, 'deadlineAtMs': target.expiry},
                    'launch': {'runnerVersion': target.settings['version'], 'runnerDigest': target.settings['digest'],
@@ -561,6 +556,14 @@ class PendingNativeStartTests(unittest.TestCase):
                               'maxOutboxBytes': 2, 'p0ReserveBytes': 1},
                    'managed': {'accountIdentity': account, 'credentialIdentity': 'fixture-revision',
                                'credential': {'type': 'auth-file', 'provider': 'codex', 'content': synthetic_auth()}}}
+
+    def test_single_standard_ro_start_and_one_relay_with_reconcile_and_panel_contention(self):
+        self.cap['profile'] = 'read-only'
+        self.read_only_grant()
+        target, (project, identity, account) = self.standard_allocation()
+        with self.contend_registry(self.contend_reconcile):
+            paths = target.prepare(project, identity, account, False)
+        request = self.native_start_request(target, project, identity, account, paths)
         with self.contend_registry(self.contend_panel_snapshot):
             self.assertEqual(target.request_start(request), {'generation': self.generation})
         pending = target.reservation
@@ -627,6 +630,76 @@ class PendingNativeStartTests(unittest.TestCase):
             self.assertEqual(server.recv(16), b'stop frame')
             self.assertFalse(pilot.ledger_path(RUN).exists())
         self.assert_no_worker()
+
+    @contextmanager
+    def owner_channel(self, target):
+        target.root = self.base.parent / 'allocation'
+        target.root.mkdir()
+        target.drained, target.completed = Event(), False
+        target.worker = target.startup = target.managed = None
+
+        def frame(number, operation, parameters):
+            return json.dumps({'id': number, 'op': operation, 'params': parameters}).encode() + b'\n'
+
+        server, client = socket.socketpair()
+        client.settimeout(3)
+        with (server, client, client.makefile('rb') as replies, ThreadPoolExecutor(max_workers=1) as pool,
+              patch.object(owner, 'expected_core'), patch.object(owner, 'Allocation', return_value=target),
+              patch.object(owner, 'journal_event'), patch.object(native, 'launch_runner') as launch):
+            worker = pool.submit(owner.serve, server, target.settings)
+
+            def receive(number):
+                reply = json.loads(replies.readline())
+                self.assertEqual(reply['id'], number)
+                return reply
+
+            try:
+                client.sendall(frame(1, 'acquire', {'creationId': target.id, 'scope': target.scope, 'expiresAt': target.expiry}))
+                self.assertEqual(receive(1)['result']['taskId'], target.id)
+                yield client, frame, receive
+            finally:
+                client.shutdown(socket.SHUT_WR)
+                worker.result(timeout=3)
+            launch.assert_not_called()
+        self.assert_no_worker()
+        self.assertFalse(target.root.exists())
+
+    def test_buffered_owner_stop_refuses_start_before_claim_without_losing_stop(self):
+        target, args = self.standard_allocation()
+        paths = target.prepare(*args, False)
+        start = self.native_start_request(target, *args, paths)
+        task = {'taskId': target.id}
+        with self.owner_channel(target) as (client, frame, receive):
+            with self.contend_registry(self.contend_panel_snapshot):
+                client.sendall(frame(2, 'request_start', {**task, **start}) + frame(3, 'stop', task))
+                start_reply, stop_reply = receive(2), receive(3)
+            self.assertFalse(pilot.ledger_path(RUN).exists(), 'queued Stop allowed a durable claim')
+            self.assertIn('error', start_reply)
+            self.assertEqual(stop_reply, {'id': 3, 'result': None})
+            self.assertTrue(target.stopped.is_set() and target.drained.is_set())
+            client.sendall(frame(4, 'request_start', {**task, **start})
+                           + frame(5, 'decide_start', {**task, 'generation': self.generation, 'allowed': True}))
+            self.assertIn('error', receive(4))
+            self.assertIn('error', receive(5))
+
+    def test_large_owner_start_does_not_wait_for_more_input_or_duplicate_claim(self):
+        target, args = self.standard_allocation()
+        paths = target.prepare(*args, False)
+        start = self.native_start_request(target, *args, paths)
+        parameters = {**start, 'taskId': target.id, 'ticket': 'x' * 65536}
+        with self.owner_channel(target) as (client, frame, receive):
+            with self.contend_registry(self.contend_panel_snapshot):
+                client.sendall(frame(2, 'request_start', parameters))
+                self.assertEqual(receive(2)['result'], {'generation': self.generation})
+            claim = pilot.ledger_path(RUN)
+            inode = claim.stat().st_ino
+            client.sendall(frame(3, 'request_start', parameters))
+            self.assertIn('error', receive(3))
+            self.assertEqual(claim.stat().st_ino, inode)
+            client.sendall(frame(4, 'stop', {'taskId': target.id}))
+            self.assertIsNone(receive(4)['result'])
+            self.assertEqual(pilot.read_settlement(RUN, SID)['settlement'], 'confirmed')
+            self.assertEqual(sessions.read_permit(self.permit), self.grant)
 
     def test_stop_while_spawn_waits_fences_before_registry_is_released(self):
         pending = self.reserve()

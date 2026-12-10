@@ -463,16 +463,34 @@ class Allocation:
             self.journal_startup()
 
 
-def decode(stream):
-    row = stream.readline(FRAME_BYTES + 1)
-    if not row:
-        return None
-    if len(row) > FRAME_BYTES or not row.endswith(b'\n'):
-        raise ValueError('Invalid private SDK frame')
-    frame = json_object(row)
-    if set(frame) != {'id', 'op', 'params'} or type(frame['id']) is not int or type(frame['params']) is not dict:
-        raise ValueError('Invalid private SDK request')
-    return frame
+class OwnerFrames:
+    """Bounded newline framing with visible, unconsumed input."""
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.buffer = bytearray()
+
+    def has_buffered_input(self):
+        return bool(self.buffer)
+
+    def read(self):
+        scanned = 0
+        while (end := self.buffer.find(b'\n', scanned)) < 0:
+            scanned = len(self.buffer)
+            if scanned == FRAME_BYTES:
+                raise ValueError('Invalid private SDK frame')
+            data = self.stream.read(min(8192, FRAME_BYTES - scanned))
+            if not data:
+                if scanned:
+                    raise ValueError('Invalid private SDK frame')
+                return None
+            self.buffer.extend(data)
+        row = self.buffer[:end + 1]
+        del self.buffer[:end + 1]
+        frame = json_object(row)
+        if set(frame) != {'id', 'op', 'params'} or type(frame['id']) is not int or type(frame['params']) is not dict:
+            raise ValueError('Invalid private SDK request')
+        return frame
 
 
 QUALIFICATION = 'paperclip.runner.qualification.v1'
@@ -782,16 +800,17 @@ def serve(conn, settings):
     consumed = {}
     retired = None
 
-    def check_channel():
-        # Leave a pending frame to the serial parser, including a possible
-        # Stop. A buffered frame is still ordered before any Core decision
-        # that could authorize actual launch.
-        if peer_gone(conn):
-            raise ValueError('Native owner channel has pending input or closed')
+    with conn.makefile('rb', buffering=0) as stream:
+        frames = OwnerFrames(stream)
 
-    with conn.makefile('rb') as stream:
+        def check_channel():
+            # Detect queued input without consuming any part of the next
+            # frame. Even a fragment can be the beginning of Stop.
+            if frames.has_buffered_input() or peer_gone(conn):
+                raise ValueError('Native owner channel has pending input or closed')
+
         try:
-            while (frame := decode(stream)) is not None:
+            while (frame := frames.read()) is not None:
                 response = {'id': frame['id']}
                 report_startup = False
                 operation, params = frame['op'], frame['params']

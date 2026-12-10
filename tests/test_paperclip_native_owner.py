@@ -1,5 +1,6 @@
 import errno
 import hashlib
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -29,6 +30,28 @@ def synthetic_auth(account='fixture-seat', segment='fixture-original'):
 
 
 class NativeOwnerTests(unittest.TestCase):
+    def test_owner_framing_keeps_partial_pending_input_and_reports_truncated_eof(self):
+        first = b'{"id":1,"op":"status","params":{}}\n'
+        trailing = b'{"id":2,"op":"stop"'
+        frames = installed.OwnerFrames(BytesIO(first + trailing))
+        self.assertEqual(frames.read(), {'id': 1, 'op': 'status', 'params': {}})
+        self.assertTrue(frames.has_buffered_input())
+        self.assertTrue(frames.has_buffered_input())
+        with self.assertRaisesRegex(ValueError, 'Invalid private SDK frame'):
+            frames.read()
+
+    def test_owner_framing_counts_newline_at_exact_limit(self):
+        prefix = b'{"id":1,"op":"status","params":{"padding":"'
+        suffix = b'"}}\n'
+        size = installed.FRAME_BYTES - len(prefix) - len(suffix)
+        frames = installed.OwnerFrames(BytesIO(prefix + b'x' * size + suffix))
+        self.assertEqual(len(frames.read()['params']['padding']), size)
+        self.assertFalse(frames.has_buffered_input())
+        self.assertIsNone(frames.read())
+        frames = installed.OwnerFrames(BytesIO(prefix + b'x' * (size + 1) + suffix))
+        with self.assertRaisesRegex(ValueError, 'Invalid private SDK frame'):
+            frames.read()
+
     def journal_receiver(self, path):
         receiver = self.enterContext(socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK))
         receiver.bind(str(path))
