@@ -1,0 +1,79 @@
+name: Paperclip native Runner readiness
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/paperclip-native-readiness.yml'
+      - 'integrations/paperclip/**'
+      - 'daemon/paperclip_native_*.py'
+      - 'tests/test_paperclip_native_*.py'
+      - 'tests/fixtures/paperclip-pc01/projectless-owner-fixture.py'
+
+permissions:
+  contents: read
+
+jobs:
+  readiness:
+    if: github.repository == 'MrSSdev/DevStack' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    env:
+      TOPIC_SHA: ${{ github.event.pull_request.head.sha }}
+      CARGO_BUILD_JOBS: '2'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.21.0'
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86
+        with:
+          version: 9.15.4
+      - name: Verify the topic and reconstruct the pinned Paperclip source
+        run: |
+          test "$(git rev-parse HEAD)" = "$TOPIC_SHA"
+          git show -s --format='DevStack commit %H tree %T'
+          bash integrations/paperclip/prepare-native-source.sh "$RUNNER_TEMP/paperclip"
+      - name: Build the isolated test dependencies
+        working-directory: ${{ runner.temp }}/paperclip
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts
+          for hydrate in node_modules/.pnpm/@embedded-postgres+linux-x64@*/node_modules/@embedded-postgres/linux-x64/scripts/hydrate-symlinks.js; do
+            (cd "$(dirname "$hydrate")/.." && node scripts/hydrate-symlinks.js)
+          done
+          node scripts/ensure-plugin-build-deps.mjs
+          pnpm --filter @paperclipai/paperclip-runner build:typescript
+          # Standalone providers are excluded from the pnpm workspace. The
+          # fixture imports this one from source against the pinned SDK build.
+          provider_modules=packages/plugins/sandbox-providers/devstack-native/node_modules/@paperclipai
+          mkdir -p "$provider_modules"
+          ln -s "$PWD/packages/plugins/sdk" "$provider_modules/plugin-sdk"
+          ln -s "$PWD/packages/paperclip-runner" "$provider_modules/paperclip-runner"
+          (cd packages/paperclip-runner && cargo test --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --test projectless_qualification)
+      - name: Verify Retry, process drain, and normal task authorization
+        run: |
+          PYTHONPATH="$PWD/daemon" python3 -B -m unittest discover -s tests -p 'test_paperclip_native_*.py'
+          export PAPERCLIP_TEST_QUALIFICATION_OWNER="$PWD/tests/fixtures/paperclip-pc01/projectless-owner-fixture.py"
+          export PAPERCLIP_TEST_QUALIFICATION_RUNNER="$RUNNER_TEMP/paperclip/packages/paperclip-runner/runner/target/debug/paperclip-runnerd"
+          export PAPERCLIP_TEST_QUALIFICATION_SYSTEMD=1
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          sudo loginctl enable-linger "$(id -un)"
+          for attempt in {1..20}; do
+            [[ -S "$XDG_RUNTIME_DIR/bus" ]] && break
+            sleep 1
+          done
+          test -S "$XDG_RUNTIME_DIR/bus"
+          cd "$RUNNER_TEMP/paperclip/server"
+          pnpm exec vitest run src/__tests__/devstack-projectless-qualification.test.ts src/__tests__/environment-task-runtime.test.ts \
+            --maxWorkers 1 --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/native-readiness-tests.json"
+          node --input-type=module - "$RUNNER_TEMP/native-readiness-tests.json" <<'JS'
+          import fs from "node:fs";
+          const { testResults } = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+          const cases = testResults.find(file => file.name.endsWith("/devstack-projectless-qualification.test.ts"))?.assertionResults ?? [];
+          if (cases.length !== 16 || cases.some(test => test.status !== "passed")) throw new Error("All 16 readiness scenarios must run and pass");
+          JS
+          test -z "$(systemctl --user list-units 'pc01-qual-test-*.service' --state=running --no-legend --plain)"

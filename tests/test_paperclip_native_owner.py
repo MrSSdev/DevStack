@@ -1,3 +1,5 @@
+import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -25,6 +27,67 @@ def synthetic_auth(account='fixture-seat', segment='fixture-original'):
 
 
 class NativeOwnerTests(unittest.TestCase):
+    def test_qualification_preserves_launch_fence_without_conclusive_refusal_and_drain(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        binary = root / 'fixture-codex'
+        binary.write_bytes(b'fixture executable')
+        digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+        for error, drain in ((OSError(errno.EIO, 'ambiguous'), None),
+                             (PermissionError(errno.EPERM, 'setup denied'), ValueError('cgroup still populated'))):
+            target = object.__new__(installed.Qualification)
+            target.admission, target.root, target.cwd = {}, root, root
+            target.host = SimpleNamespace(binary=binary, state=root, home=root, codex_home=root)
+            target.account = {}
+            target.deadline = time.monotonic() + 10
+            target.auth = installed.native.ManagedCodexAuth.__new__(installed.native.ManagedCodexAuth)
+            target.auth._input, target.auth._staged, target.auth._launching = None, True, False
+            with (patch.object(native, 'CODEX', binary), patch.object(native, 'CODEX_DIGEST', digest),
+                  patch.object(installed, 'protected_parents'), patch.object(installed, 'protected_control'),
+                  patch.object(installed, 'assert_no_qualification_mounts'),
+                  patch.object(installed, 'qualification_deadline'),
+                  patch.object(installed, 'assert_qualification_cgroup_idle', side_effect=[None, drain]),
+                  patch.object(installed.subprocess, 'Popen', side_effect=error)):
+                with self.assertRaises((OSError, ValueError)):
+                    target.start(lambda: None)
+            self.assertTrue(target.auth._launching)
+            target.close_unstarted()
+            self.assertTrue(binary.exists())
+
+    def test_qualification_requires_empty_descendant_cgroups(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        top = root / 'cgroup.procs'
+        top.write_text('100\n')
+        nested = root / 'child'
+        nested.mkdir()
+        child = nested / 'cgroup.procs'
+        child.write_text('')
+        installed.assert_cgroup_members(root, '100')
+        child.write_text('101\n')
+        with self.assertRaisesRegex(ValueError, 'descendant cgroup'):
+            installed.assert_cgroup_members(root, '100')
+        top.write_text('100\n102\n')
+        with self.assertRaisesRegex(ValueError, 'has running processes'):
+            installed.assert_cgroup_members(root, '100')
+
+    def test_qualification_fails_closed_on_unreadable_or_missing_cgroup(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / 'cgroup.procs').write_text('100\n')
+        nested = root / 'child'
+        nested.mkdir()
+        with self.assertRaises(FileNotFoundError):
+            installed.assert_cgroup_members(root, '100')
+        (nested / 'cgroup.procs').write_text('')
+        scandir = os.scandir
+
+        def denied(path):
+            if path == nested:
+                raise PermissionError(errno.EACCES, 'fixture cgroup traversal denied')
+            return scandir(path)
+
+        with patch.object(installed.os, 'scandir', side_effect=denied):
+            with self.assertRaises(PermissionError):
+                installed.assert_cgroup_members(root, '100')
+
     def test_private_prp_launch_has_no_credential_free_path(self):
         with self.assertRaisesRegex(ValueError, 'requires a managed Codex subscription'):
             with native.launch_runner(None, None, SimpleNamespace(verify=lambda: None),

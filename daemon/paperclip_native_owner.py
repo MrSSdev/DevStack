@@ -1,4 +1,5 @@
 """Private SDK lifecycle endpoint for the installed native Paperclip driver."""
+import errno
 import hashlib
 import json
 import os
@@ -37,7 +38,7 @@ if __name__ == '__main__':
 
 import paperclip_native_exec as native
 from paperclip_pc01 import NativeTaskAssignment, json_object, load_policy, uuid
-from project_executor_sessions import ERRORS, PendingNativeStart, private_file, registry_lock
+from project_executor_sessions import ERRORS, PendingNativeStart, encoded, private_file, registry_lock, replace_private
 from project_isolation_preflight import protected_control, protected_parents
 
 
@@ -139,7 +140,7 @@ class Allocation:
         protected_control(RUNTIME, directory=True)
         # The socket admits one Core channel. A prior private directory left
         # by an interrupted owner is not an authority to read or start anew.
-        if any(RUNTIME.iterdir()):
+        if native_resources_present():
             raise ValueError('Prior native allocation requires reconciliation')
         self.root = Path(tempfile.mkdtemp(prefix='task-', dir=RUNTIME))
         self.root.chmod(0o711)
@@ -359,9 +360,261 @@ def decode(stream):
     return frame
 
 
+QUALIFICATION = 'paperclip.runner.qualification.v1'
+QUALIFICATION_RECORD = 'qualification-settlement.json'
+QUALIFICATION_SCOPE = {
+    'lifecycleOperationId', 'companyId', 'agentId', 'environmentId',
+    'connectionId', 'model', 'expiresAtUnixMs',
+}
+
+
+def load_qualification_record():
+    try:
+        fd = private_file(RUNTIME / QUALIFICATION_RECORD, 8192)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, 'rb') as stream:
+        return json_object(stream.read(8192))
+
+
+def save_qualification_record(record):
+    replace_private(RUNTIME / QUALIFICATION_RECORD, encoded(record))
+
+
+def native_resources_present():
+    record = load_qualification_record()
+    return ((record is not None and record.get('state') != 'settled')
+            or any(path.name != QUALIFICATION_RECORD for path in RUNTIME.iterdir()))
+
+
+def qualification_settlement(settings, params):
+    record = load_qualification_record()
+    if (record is None or params['admission'] != record['admission']
+            or params['accountIdentity'] != record['accountIdentity']
+            or settings['digest'] != record['runnerDigest']):
+        raise ValueError('Native qualification settlement does not match the protected scope')
+    assert_qualification_cgroup_idle()
+    if params['kind'] == 'discard' and record.get('receipt') is not None:
+        record['receipt'] = None
+        save_qualification_record(record)
+    if record['state'] == 'settled':
+        return {'kind': 'settled', 'receipt': record.get('receipt')}
+    root_name = record['root']
+    if re.fullmatch(r'qualification-[a-z0-9_]{8}', root_name) is None:
+        raise ValueError('Invalid native qualification record')
+    root = RUNTIME / root_name
+    if params['kind'] == 'recover' and record['state'] in ('drain_pending', 'stopped'):
+        policy = load_policy()
+        admission = record['admission']
+        if (admission['companyId'], admission['agentId']) != (policy['company_id'], policy['agent_id']):
+            raise ValueError('Native qualification scope is no longer enrolled')
+        account = pwd.getpwnam(settings['runner_user'])
+        home = root / 'private'
+        host = native.RunnerHost(Path(settings['runner']), settings['digest'], account.pw_uid, account.pw_gid,
+                                 home, home / 'codex', home / 'runner')
+        protected_parents(host.home)
+        content = native.ManagedCodexAuth.read_staged(host)
+        digest = hashlib.sha256(content.encode()).hexdigest()
+        if record['state'] == 'drain_pending':
+            account_digest = hashlib.sha256(native.subscription_account(content).encode()).hexdigest()
+            if account_digest != record['accountDigest']:
+                raise ValueError('Protected qualification subscription changed')
+            record.update(state='stopped', credentialDigest=digest)
+            save_qualification_record(record)
+        elif digest != record['credentialDigest']:
+            raise ValueError('Protected qualification snapshot changed')
+        return {'kind': 'stopped', 'receipt': record['receipt'],
+                'credential': {'type': 'auth-file', 'provider': 'codex', 'content': content}}
+    if ((record['state'] == 'stopped' and params['kind'] in ('settle', 'discard'))
+            or (record['state'] == 'drain_pending' and params['kind'] == 'discard')):
+        record['state'] = 'retiring'
+        save_qualification_record(record)
+    if record['state'] != 'retiring':
+        raise ValueError('Native qualification teardown unconfirmed')
+    if root.exists():
+        shutil.rmtree(root)
+    if any(path.name != QUALIFICATION_RECORD for path in RUNTIME.iterdir()):
+        raise ValueError('Native qualification resources still exist')
+    save_qualification_record({key: record[key] for key in ('admission', 'accountIdentity', 'runnerDigest')}
+                              | {'state': 'settled', 'receipt': record.get('receipt')})
+    return {'kind': 'settled', 'receipt': record.get('receipt')}
+
+
+def assert_qualification_cgroup_idle():
+    # The protected socket instance is the only persistent member. Check
+    # recursively so a stopped Runner PID cannot hide a surviving descendant.
+    entries = Path('/proc/self/cgroup').read_text(encoding='ascii').splitlines()
+    if len(entries) != 1 or not entries[0].startswith('0::/system.slice/'):
+        raise ValueError('Native qualification owner cgroup is unconfirmed')
+    group = Path('/sys/fs/cgroup') / entries[0][len('0::/'):]
+    if re.fullmatch(r'devstack-paperclip-native@[^/]+\.service', group.name) is None:
+        raise ValueError('Native qualification owner cgroup is unconfirmed')
+    assert_cgroup_members(group, str(os.getpid()))
+
+
+def assert_cgroup_members(group, owner):
+    if (group / 'cgroup.procs').read_text(encoding='ascii').split() != [owner]:
+        raise ValueError('Native qualification owner still has running processes')
+    pending = [group]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                if stat.S_ISDIR(entry.stat(follow_symlinks=False).st_mode):
+                    child = Path(entry.path)
+                    if (child / 'cgroup.procs').read_text(encoding='ascii').strip():
+                        raise ValueError('Native qualification descendant cgroup is populated')
+                    pending.append(child)
+
+
+def assert_no_qualification_mounts(root, cwd):
+    protected_parents(cwd)
+    protected_control(cwd, directory=True)
+    if any(cwd.iterdir()):
+        raise ValueError('Native qualification workspace is not empty')
+    path = os.fsencode(root)
+    with open('/proc/self/mountinfo', 'rb') as stream:
+        for line in stream:
+            mount = line.split()[4]
+            if mount == path or mount.startswith(path + b'/'):
+                raise ValueError('Native qualification workspace has a mounted resource')
+
+
+def qualification_deadline(admission):
+    if (type(admission) is not dict or admission.keys() != QUALIFICATION_SCOPE
+            or type(admission['model']) is not str
+            or re.fullmatch(r'[A-Za-z0-9._:/-]{1,240}', admission['model']) is None
+            or type(admission['expiresAtUnixMs']) is not int):
+        raise ValueError('Invalid native qualification scope')
+    for field in QUALIFICATION_SCOPE - {'model', 'expiresAtUnixMs'}:
+        uuid(admission[field])
+    policy = load_policy()
+    if (admission['companyId'], admission['agentId']) != (policy['company_id'], policy['agent_id']):
+        raise ValueError('Native qualification scope is not enrolled')
+    now = time.time_ns() // 1_000_000
+    if not now < admission['expiresAtUnixMs'] <= now + 30_000:
+        raise ValueError('Native qualification scope expired')
+    return time.monotonic() + (admission['expiresAtUnixMs'] - now) / 1000
+
+
+class Qualification:
+    """One projectless protected Runner and its managed credential until settlement."""
+
+    def __init__(self, settings, admission, managed):
+        self.admission = admission.copy()
+        self.deadline = qualification_deadline(admission)
+        if (type(managed) is not dict or set(managed) != {'accountIdentity', 'credentialIdentity', 'credential'}
+                or type(managed['credential']) is not dict
+                or set(managed['credential']) != {'type', 'provider', 'content'}
+                or (managed['credential']['type'], managed['credential']['provider']) != ('auth-file', 'codex')):
+            raise ValueError('Native qualification requires a selected subscription')
+        account = pwd.getpwnam(settings['runner_user'])
+        if not account.pw_uid or account.pw_uid == pwd.getpwnam(settings['core_user']).pw_uid:
+            raise ValueError('Native qualification requires the enrolled Runner account')
+        if native_resources_present():
+            raise ValueError('Unsettled native allocation')
+        self.root = Path(tempfile.mkdtemp(prefix='qualification-', dir=RUNTIME))
+        self.root.chmod(0o711)
+        home = self.root / 'private'
+        self.cwd = self.root / 'empty'
+        self.host = native.RunnerHost(Path(settings['runner']), settings['digest'], account.pw_uid, account.pw_gid,
+                                     home, home / 'codex', home / 'runner')
+        self.account = {'user': account.pw_uid, 'group': account.pw_gid, 'extra_groups': ()}
+        self.account_identity = managed['accountIdentity']
+        self.runner_digest = settings['digest']
+        try:
+            self.cwd.mkdir(mode=0o700)
+            self.cwd.chmod(0o555)
+            for path in (home, self.host.codex_home, self.host.state):
+                path.mkdir(mode=0o700)
+                os.chown(path, account.pw_uid, account.pw_gid)
+            self.host.verify()
+            self.auth = native.ManagedCodexAuth(self.host, self.account_identity,
+                                                managed['credentialIdentity'], managed['credential']['content'])
+            self.auth.stage()
+        except BaseException:
+            shutil.rmtree(self.root)
+            raise
+
+    def start(self, confirm_core):
+        assert_qualification_cgroup_idle()
+        assert_no_qualification_mounts(self.root, self.cwd)
+        protected_parents(native.CODEX)
+        protected_control(native.CODEX, directory=False)
+        with native.CODEX.open('rb') as binary:
+            if hashlib.file_digest(binary, 'sha256').hexdigest() != native.CODEX_DIGEST:
+                raise ValueError('Wrong protected qualification App Server')
+        # No checkout, environments.toml, Exec listener or task reservation.
+        # The approved native Core promotion and protected owner channel supply
+        # both values; the separate pipe has no access to the project executor.
+        payload = json.dumps(self.admission, separators=(',', ':')).encode() + b'\n'
+        payload += json.dumps({'protocol': QUALIFICATION, 'admission': self.admission},
+                              separators=(',', ':')).encode()
+        confirm_core()
+        qualification_deadline(self.admission)
+        if time.monotonic() >= self.deadline:
+            raise ValueError('Native qualification scope expired')
+        self.auth.launching()
+        try:
+            process = subprocess.Popen(
+                [str(self.host.binary), '--projectless-qualification', str(native.CODEX), str(self.host.state)],
+                cwd=self.cwd, env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'HOME': str(self.host.home),
+                                   'CODEX_HOME': str(self.host.codex_home)},
+                **self.account, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                close_fds=True, start_new_session=True)
+        except OSError as error:
+            # Popen reports these synchronous setup/exec failures before the
+            # Runner can execute. A populated or unreadable cgroup retains the
+            # original launch fence and private state.
+            if error.errno in (errno.EACCES, errno.EAGAIN, errno.ENOENT, errno.ENOEXEC, errno.EPERM):
+                assert_qualification_cgroup_idle()
+                self.auth._launching = False
+            raise
+        output = None
+        try:
+            output, _ = process.communicate(payload, timeout=max(0.001, self.deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            native.drain_native_runner(process, self.host, self.account)
+            if process.stdout is not None:
+                process.stdout.close()
+            if process.stdin is not None:
+                process.stdin.close()
+        receipt = None
+        expected = {'protocol': QUALIFICATION, 'lifecycleOperationId': self.admission['lifecycleOperationId'],
+                    'observedModel': self.admission['model'], 'appServerStopped': True}
+        if process.returncode == 0 and output and len(output) <= 4096 and time.monotonic() < self.deadline:
+            try:
+                row = json_object(output)
+                if row == expected and row['appServerStopped'] is True:
+                    receipt = expected
+            except ValueError:
+                pass  # Still settle a possible refresh after confirmed drain.
+        # The Runner and its recorded lineage have exited. Persist that fact
+        # before checking the cgroup so a failed scan can be retried in place.
+        record = {'state': 'drain_pending', 'admission': self.admission, 'root': self.root.name,
+                  'accountIdentity': self.account_identity, 'runnerDigest': self.runner_digest,
+                  'receipt': receipt, 'accountDigest': hashlib.sha256(self.auth._account.encode()).hexdigest()}
+        save_qualification_record(record)
+        assert_qualification_cgroup_idle()
+        credential = self.auth.snapshot(self.account_identity)
+        record.update(state='stopped', credentialDigest=hashlib.sha256(credential['content'].encode()).hexdigest())
+        save_qualification_record(record)
+        return {'kind': 'drained', 'receipt': receipt}
+
+    def close_unstarted(self):
+        # Never destroy the only refreshed copy after a lost owner response.
+        if not self.auth._launching:
+            self.auth.forget()
+            shutil.rmtree(self.root)
+
+
 def serve(conn, settings):
     expected_core(conn, settings)
     allocation = None
+    allocation_cleaned = False
+    qualification = None
+    consumed = {}
     retired = None
     with conn.makefile('rb') as stream:
         try:
@@ -369,13 +622,72 @@ def serve(conn, settings):
                 response = {'id': frame['id']}
                 operation, params = frame['op'], frame['params']
                 try:
-                    if operation == 'acquire':
+                    if operation == 'check_readiness':
+                        if (set(params) != {'companyId'}
+                                or uuid(params['companyId']) != load_policy()['company_id']):
+                            raise ValueError('Native readiness scope is unavailable')
+                        expected_core(conn, settings)
+                        if load_settings() != settings:
+                            raise ValueError('Native readiness owner configuration changed')
+                        verify_local_profile()
+                        protected_parents(RUNTIME)
+                        protected_control(RUNTIME, directory=True)
+                        if allocation is not None and not allocation_cleaned:
+                            if not allocation.can_retire():
+                                raise ValueError('Native readiness requires a drained allocation')
+                            allocation.cleanup()
+                            allocation_cleaned = True
+                            # Keep both the current identity and previous receipt.
+                            # Readiness must not advance the replay window.
+                        if native_resources_present():
+                            raise ValueError('Native readiness requires an idle protected owner')
+                        value = {'ready': True}
+                    elif operation == 'qualify':
+                        expected_core(conn, settings)
+                        if load_settings() != settings:
+                            raise ValueError('Native qualification owner configuration changed')
+                        if params.get('kind') == 'start' and params.keys() == {'kind', 'admission', 'managed'}:
+                            admission = params['admission']
+                            qualification_deadline(admission)
+                            operation_id = admission['lifecycleOperationId']
+                            now = time.time_ns() // 1_000_000
+                            consumed = {key: expiry for key, expiry in consumed.items() if expiry > now}
+                            saved = load_qualification_record()
+                            if (qualification is not None or operation_id in consumed or len(consumed) >= 128
+                                    or saved is not None and saved['admission']['lifecycleOperationId'] == operation_id):
+                                raise ValueError('Native qualification already admitted')
+                            if allocation is not None and not allocation_cleaned:
+                                if not allocation.can_retire():
+                                    raise ValueError('Native qualification requires a drained allocation')
+                                allocation.cleanup()
+                                allocation_cleaned = True
+                            verify_local_profile()
+                            assert_qualification_cgroup_idle()
+                            consumed[operation_id] = admission['expiresAtUnixMs']
+                            qualification = Qualification(settings, admission, params['managed'])
+                            try:
+                                value = qualification.start(lambda: expected_core(conn, settings))
+                            except BaseException:
+                                if not qualification.auth._launching:
+                                    qualification.close_unstarted()
+                                    qualification = None
+                                raise
+                        elif (params.get('kind') in ('recover', 'settle', 'discard')
+                              and params.keys() == {'kind', 'admission', 'accountIdentity'}):
+                            value = qualification_settlement(settings, params)
+                            if value['kind'] == 'settled':
+                                qualification = None
+                        else:
+                            raise ValueError('Unsupported native qualification phase')
+                    elif operation == 'acquire':
                         if retired and retired['taskId'] == params['creationId']:
                             raise ValueError('Native acquisition was already retired')
                         if allocation is not None and allocation.can_retire() and allocation.id != params['creationId']:
                             retired = allocation.observe()
-                            allocation.cleanup()
+                            if not allocation_cleaned:
+                                allocation.cleanup()
                             allocation = None
+                            allocation_cleaned = False
                         if allocation is None:
                             allocation = Allocation(settings, params['scope'], params['creationId'], params['expiresAt'])
                         if (allocation.id != params['creationId'] or allocation.scope != params['scope']
@@ -387,6 +699,10 @@ def serve(conn, settings):
                         value = retired if operation == 'status' else None
                     elif allocation is None or params.pop('taskId', None) != allocation.id:
                         raise ValueError('Unknown protected native task')
+                    elif allocation_cleaned:
+                        if operation not in ('status', 'stop', 'complete', 'retire'):
+                            raise ValueError('Native task was already cleaned')
+                        value = allocation.observe() if operation == 'status' else None
                     elif operation == 'prepare':
                         value = allocation.prepare(params['projectId'], params['identity'], params.get('accountIdentity'),
                                                    params['readOnly'])
@@ -417,7 +733,9 @@ def serve(conn, settings):
                     response['error'] = 'DevStack native owner could not confirm the requested operation'
                 conn.sendall(json.dumps(response, separators=(',', ':')).encode() + b'\n')
         finally:
-            if allocation is not None:
+            if qualification is not None:
+                qualification.close_unstarted()
+            if allocation is not None and not allocation_cleaned:
                 allocation.cleanup()
 
 
