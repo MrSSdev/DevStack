@@ -106,6 +106,29 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         self.assertEqual(survivor.recv(1), b'')
         self.assertEqual(checkout.recv(1), b'')
 
+    def test_runner_cannot_start_without_the_private_environment_file(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        run = '00000000-0000-4000-8000-000000000001'
+        identity = dict.fromkeys(('runnerInstanceId', 'environmentLeaseId', 'runId',
+                                  'normalizedSessionId', 'turnId', 'itemId'), 'fixture')
+        identity['runId'] = run
+        host = SimpleNamespace(verify=lambda: None, binary=home / 'runner', digest='fixture',
+                               home=home, codex_home=home, state=home, uid=1206, gid=1207)
+        task = SimpleNamespace(run_id=run, lease_id='fixture', read_only=True)
+        binding = {'developer': [1200, 1201], 'pilot': [1202, 1203], 'executor': [None, 1204, 1205]}
+        reservation = SimpleNamespace(_assignment=task, _grant_binding=(None, binding))
+        relay = nullcontext((None, home / native.RELAY_SOCKET))
+        with (patch.object(native, 'relay_listener', return_value=relay),
+              patch.object(native.os, 'open', side_effect=PermissionError('fixture file denied')) as open_file,
+              patch.object(native, 'spawn_runner') as spawn,
+              self.assertRaises(PermissionError)):
+            with native.launch_runner(reservation, None, host, ticket='fixture', identity=identity, version='fixture',
+                                      connect_url='ws://127.0.0.1:1/durableRecovery/connect'):
+                self.fail('unexpected Runner launch')
+        self.assertEqual(open_file.call_args.args[0], home / 'environments.toml')
+        self.assertFalse((home / 'environments.toml').exists())
+        spawn.assert_not_called()
+
     def test_launch_records_host_drain_before_executor_settlement_only_after_reap(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         identity = dict.fromkeys(('runnerInstanceId', 'environmentLeaseId', 'runId',
