@@ -535,7 +535,9 @@ def assert_no_qualification_mounts(root, cwd):
 
 
 def qualification_deadline(admission):
-    if (type(admission) is not dict or admission.keys() != QUALIFICATION_SCOPE
+    if (type(admission) is not dict or admission.keys() not in (QUALIFICATION_SCOPE, QUALIFICATION_SCOPE | {'runnerDigest'})
+            or ('runnerDigest' in admission and (type(admission['runnerDigest']) is not str
+                or re.fullmatch(r'sha256:[a-f0-9]{64}', admission['runnerDigest']) is None))
             or type(admission['model']) is not str
             or re.fullmatch(r'[A-Za-z0-9._:/-]{1,240}', admission['model']) is None
             or type(admission['expiresAtUnixMs']) is not int):
@@ -601,8 +603,11 @@ class Qualification:
         # No checkout, environments.toml, Exec listener or task reservation.
         # The approved native Core promotion and protected owner channel supply
         # both values; the separate pipe has no access to the project executor.
-        payload = json.dumps(self.admission, separators=(',', ':')).encode() + b'\n'
-        payload += json.dumps({'protocol': QUALIFICATION, 'admission': self.admission},
+        # The digest binds the Core/owner exchange; the pinned Runner still
+        # receives the original projectless qualification protocol.
+        runner_admission = {key: value for key, value in self.admission.items() if key != 'runnerDigest'}
+        payload = json.dumps(runner_admission, separators=(',', ':')).encode() + b'\n'
+        payload += json.dumps({'protocol': QUALIFICATION, 'admission': runner_admission},
                               separators=(',', ':')).encode()
         confirm_core()
         qualification_deadline(self.admission)
@@ -670,8 +675,12 @@ def serve(conn, settings):
                 operation, params = frame['op'], frame['params']
                 try:
                     if operation == 'check_readiness':
-                        if (set(params) != {'companyId'}
-                                or uuid(params['companyId']) != load_policy()['company_id']):
+                        policy = load_policy()
+                        target = set(params) == {'companyId', 'agentId', 'runnerDigest'}
+                        if ((not target and set(params) != {'companyId'})
+                                or uuid(params['companyId']) != policy['company_id']
+                                or (target and (uuid(params['agentId']) != policy['agent_id']
+                                    or params['runnerDigest'] != settings['digest']))):
                             raise ValueError('Native readiness scope is unavailable')
                         expected_core(conn, settings)
                         if load_settings() != settings:
@@ -680,6 +689,8 @@ def serve(conn, settings):
                         protected_parents(RUNTIME)
                         protected_control(RUNTIME, directory=True)
                         if allocation is not None and not allocation_cleaned:
+                            if target:
+                                raise ValueError('Native requalification requires an idle protected owner')
                             if not allocation.can_retire():
                                 raise ValueError('Native readiness requires a drained allocation')
                             allocation.cleanup()
@@ -688,7 +699,9 @@ def serve(conn, settings):
                             # Readiness must not advance the replay window.
                         if native_resources_present():
                             raise ValueError('Native readiness requires an idle protected owner')
-                        value = {'ready': True}
+                        if target:
+                            assert_qualification_cgroup_idle()
+                        value = {'ready': True, 'runnerDigest': settings['digest']} if target else {'ready': True}
                     elif operation == 'qualify':
                         expected_core(conn, settings)
                         if load_settings() != settings:
@@ -696,6 +709,8 @@ def serve(conn, settings):
                         if params.get('kind') == 'start' and params.keys() == {'kind', 'admission', 'managed'}:
                             admission = params['admission']
                             qualification_deadline(admission)
+                            if admission.get('runnerDigest', settings['digest']) != settings['digest']:
+                                raise ValueError('Native qualification Runner artifact changed')
                             operation_id = admission['lifecycleOperationId']
                             now = time.time_ns() // 1_000_000
                             consumed = {key: expiry for key, expiry in consumed.items() if expiry > now}
