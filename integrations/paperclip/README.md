@@ -5,6 +5,8 @@ Reconstruct the Paperclip source in a new directory with
 The script checks the upstream commit, overlay SHA-256, and resulting Git tree.
 The overlay includes the native SDK task adapter and its projectless readiness
 path. It uses the managed Codex subscription already selected by Paperclip.
+The one-shot App Server disables the implicit ChatGPT Apps MCP client with
+`--disable apps`. MCP startup notifications still fail the check.
 
 The lifecycle check confirms Runner communication, the model configured in the
 App Server, and complete resource release for the same operation. The first
