@@ -190,27 +190,53 @@ index 63fdfc7c..b14954a9 100644
          mixed.extend([
              "--connect-url".to_owned(),
 diff --git a/packages/paperclip-runner/runner/crates/runner-core/src/codex_provider.rs b/packages/paperclip-runner/runner/crates/runner-core/src/codex_provider.rs
-index e9cc6c20..2581574f 100644
+index e9cc6c20..e26cb69b 100644
 --- a/packages/paperclip-runner/runner/crates/runner-core/src/codex_provider.rs
 +++ b/packages/paperclip-runner/runner/crates/runner-core/src/codex_provider.rs
-@@ -2181,10 +2181,26 @@ impl CodexProvider {
+@@ -1039,6 +1039,16 @@ fn is_false(value: &bool) -> bool {
+     !*value
+ }
+
++// The protected DevStack launcher sets this only after attaching the exact
++// read-only executor. It constrains the sandbox independently of Plan mode.
++fn devstack_read_only_executor(config: &CodexProviderConfig) -> bool {
++    config.provider == "codex"
++        && config.externally_sandboxed
++        && config.approval_policy == "never"
++        && std::env::var("PAPERCLIP_RUNNER_HOME_MODE").as_deref() == Ok("preconfigured")
++        && std::env::var("PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR").as_deref() == Ok("1")
++}
++
+ impl CodexProvider {
+     pub fn start(
+         config: &CodexProviderConfig,
+@@ -1119,7 +1129,8 @@ impl CodexProvider {
+             ));
+         }
+         let authorized_tools = authorized_tools.into_iter().collect::<Vec<_>>();
+-        let permission_profile = if config.read_only {
++        let protected_read_only = devstack_read_only_executor(config);
++        let permission_profile = if config.read_only || protected_read_only {
+             "paperclip-runner-workspace-read-only"
+         } else {
+             codex_permission_profile(
+@@ -1162,7 +1173,7 @@ impl CodexProvider {
+             .chain(github_environment_keys.iter().copied())
+             .collect::<Vec<_>>();
+         let runtime_request_scope = new_runtime_request_scope()?;
+-        let stdio_mcp = if config.provider == "codex" && !config.read_only {
++        let stdio_mcp = if config.provider == "codex" && !config.read_only && !protected_read_only {
+             crate::stdio_mcp::StdioMcpSession::create()
+                 .map_err(|e| LocalRunnerError::invalid(e.to_string()))?
+         } else {
+@@ -2181,10 +2192,16 @@ impl CodexProvider {
          if let Some(mode) = reasoning_mode {
              turn_params_object.insert("reasoningMode".to_owned(), json!(mode));
          }
 -        if self.permission_profile == "paperclip-runner-external-sandbox" {
-+        // The DevStack owner sets this only after a verified external read-only
-+        // executor is attached. Keep the managed profile for thread start/resume
-+        // and the native Plan mode for every read-only turn.
-+        let devstack_read_only_executor = self.config.provider == "codex"
-+            && self.config.read_only
-+            && self.config.externally_sandboxed
-+            && self.config.approval_policy == "never"
-+            && std::env::var("PAPERCLIP_RUNNER_HOME_MODE").as_deref() == Ok("preconfigured")
-+            && std::env::var("PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR").as_deref() == Ok("1");
-+        if devstack_read_only_executor
-+            || self.permission_profile == "paperclip-runner-external-sandbox"
-+        {
-+            let network_access = if devstack_read_only_executor {
++        let protected_read_only = devstack_read_only_executor(&self.config);
++        if protected_read_only || self.permission_profile == "paperclip-runner-external-sandbox" {
++            let network_access = if protected_read_only {
 +                "restricted"
 +            } else {
 +                "enabled"
@@ -703,6 +729,84 @@ index 00000000..6b6d40f3
 +        }
 +    }
 +}
+diff --git a/packages/paperclip-runner/runner/crates/runner-core/tests/codex_provider.rs b/packages/paperclip-runner/runner/crates/runner-core/tests/codex_provider.rs
+index c812a48f..ff2c52f7 100644
+--- a/packages/paperclip-runner/runner/crates/runner-core/tests/codex_provider.rs
++++ b/packages/paperclip-runner/runner/crates/runner-core/tests/codex_provider.rs
+@@ -804,6 +804,73 @@ fn planning_in_an_external_sandbox_keeps_the_read_only_profile_on_thread_and_tur
+     fs::remove_dir_all(directory).expect("remove external sandbox planning test directory");
+ }
+
++#[test]
++fn standard_external_sandbox_uses_a_confirmed_devstack_ro_executor_without_planning() {
++    let executable = std::env::current_exe().expect("resolve current test binary");
++    let status = std::process::Command::new(executable)
++        .args([
++            "standard_with_devstack_ro_subprocess",
++            "--exact",
++            "--ignored",
++        ])
++        .env("PAPERCLIP_RUNNER_HOME_MODE", "preconfigured")
++        .env("PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR", "1")
++        // A protected RO turn must never try to load assigned stdio MCP bindings.
++        .env("PAPERCLIP_NATIVE_MCP_STDIO", "invalid fixture binding")
++        .status()
++        .expect("run with the isolated protected Runner environment");
++    assert!(status.success());
++}
++
++#[test]
++#[ignore = "subprocess helper for confirmed external read-only execution"]
++fn standard_with_devstack_ro_subprocess() {
++    let directory = temporary_directory("standard-devstack-ro");
++    let log = directory.join("requests.ndjson");
++    let mut config = provider_config(
++        &directory,
++        &[
++            "--request-log",
++            log.to_str().unwrap(),
++            "--forbid-plan-collaboration",
++        ],
++    );
++    config.externally_sandboxed = true;
++    config.cwd = directory.to_str().unwrap().to_owned();
++
++    let mut provider = CodexProvider::start(&config, None).expect("start Standard Codex session");
++    let started = provider
++        .start_turn("Read a workspace marker.", &config.cwd)
++        .expect("start Standard turn");
++    let completed = wait_for_notification(&mut provider, "turn/completed");
++    assert_eq!(completed["turn"]["id"], started["turn"]["id"]);
++    assert_eq!(completed["turn"]["status"], "completed");
++    provider.shutdown().expect("stop fake Codex provider");
++
++    let frames = skill_wire_requests(&directory);
++    let thread = frames
++        .iter()
++        .find(|frame| frame["method"] == "thread/start")
++        .unwrap();
++    assert_eq!(
++        thread["params"]["permissions"],
++        "paperclip-runner-workspace-read-only"
++    );
++    assert!(thread["params"].get("sandbox").is_none());
++    let turn = frames
++        .iter()
++        .find(|frame| frame["method"] == "turn/start")
++        .unwrap();
++    assert_eq!(
++        turn["params"]["sandboxPolicy"],
++        json!({
++            "type": "externalSandbox", "networkAccess": "restricted",
++        })
++    );
++    assert!(turn["params"].get("collaborationMode").is_none());
++    fs::remove_dir_all(directory).expect("remove Codex integration-test directory");
++}
++
+ #[test]
+ fn provider_receives_the_isolated_codex_auth_home() {
+     let directory = temporary_directory("isolated-auth-home");
 diff --git a/packages/paperclip-runner/runner/crates/runner-core/tests/projectless_qualification.rs b/packages/paperclip-runner/runner/crates/runner-core/tests/projectless_qualification.rs
 new file mode 100644
 index 00000000..48e9f451
@@ -2236,10 +2340,10 @@ index 00000000..49e86b34
 +});
 diff --git a/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs b/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs
 new file mode 100644
-index 00000000..1a9563b3
+index 00000000..2df2a6ca
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,211 @@
 +import assert from "node:assert/strict";
 +import { spawn } from "node:child_process";
 +import { randomUUID } from "node:crypto";
@@ -2319,7 +2423,13 @@ index 00000000..1a9563b3
 +  }
 +});
 +
-+test("installed worker uses only its Core-supplied private socket", { timeout: 10_000 }, async t => {
++for (const readOnly of [true, false]) {
++  const mode = readOnly ? "Planning" : "Standard";
++  test(`installed worker preserves ${mode} on the Core-supplied private socket`, { timeout: 10_000 },
++    t => checkProtectedWorker(t, readOnly));
++}
++
++async function checkProtectedWorker(t, readOnly) {
 +  const { fork } = await import("node:child_process");
 +  const { mkdtemp, rm } = await import("node:fs/promises");
 +  const { createConnection, createServer } = await import("node:net");
@@ -2375,7 +2485,7 @@ index 00000000..1a9563b3
 +  const projectId = randomUUID();
 +  const identity = { runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(),
 +    runId: scope.runId, normalizedSessionId: randomUUID(), turnId: randomUUID(), itemId: randomUUID() };
-+  const paths = { configurationId: "fixture:protected", home, codexHome: join(home, "codex"),
++  const paths = { configurationId: `${args.creationOperationId}:protected-read-only`, home, codexHome: join(home, "codex"),
 +    state: join(home, "runner"), cwd: "/workspace", command: "/opt/devstack-pc01-codex/codex" };
 +  const admission = { lifecycleOperationId: randomUUID(), companyId: scope.companyId,
 +    environmentId: scope.environmentId, agentId: scope.agentId, connectionId: randomUUID(),
@@ -2397,7 +2507,7 @@ index 00000000..1a9563b3
 +    }
 +    if (request.op === "prepare") {
 +      assert.deepEqual(request.params, { taskId: args.creationOperationId, projectId, identity,
-+        accountIdentity: "fixture-selection", readOnly: true });
++        accountIdentity: "fixture-selection", readOnly });
 +      protectedPeer.write(JSON.stringify({ id: request.id, result: paths }) + "\n");
 +      return;
 +    }
@@ -2429,12 +2539,13 @@ index 00000000..1a9563b3
 +    operation: { kind: "prepare", projectIds: [projectId], accountIdentity: "fixture-selection",
 +      requirements: { schema: "paperclip.runner.launch-requirements.v1", identity, provider: "codex",
 +        model: "fixture", instructions: "", runtimeContext: null, settings: {}, approvalPolicy: "never",
-+        readOnly: true, preparedConversation: false, includeCollaborationModeInstructions: false } } });
++        readOnly, preparedConversation: false, includeCollaborationModeInstructions: false } } });
 +  assert.equal(prepared.result?.kind, "prepared", prepared.error?.message);
++  assert.equal(prepared.result.launch.configurationId, paths.configurationId);
 +  const { provider } = prepared.result.launch;
 +  assert.equal(provider.externallySandboxed, true);
-+  assert.equal(provider.readOnly, true);
-+  assert.equal(provider.collaborationMode, "plan");
++  assert.equal(provider.readOnly === true, readOnly);
++  assert.equal(provider.collaborationMode, readOnly ? "plan" : "default");
 +  assert.deepEqual(provider.preconfiguredHome, { HOME: home, CODEX_HOME: paths.codexHome });
 +  const filesystem = provider.args.filter(arg => arg.startsWith("permissions.") && arg.includes(".filesystem="));
 +  assert.equal(filesystem.length, 2);
@@ -2443,7 +2554,7 @@ index 00000000..1a9563b3
 +    assert.ok(rules.includes(`${homeKey}"none"`), "the private Runner HOME must stay denied");
 +    assert.equal(rules.split(homeKey).length - 1, 1, "the private HOME key must be unique");
 +  }
-+});
++}
 diff --git a/packages/plugins/sdk/src/environment-tasks.ts b/packages/plugins/sdk/src/environment-tasks.ts
 index 19aab0df..1b744935 100644
 --- a/packages/plugins/sdk/src/environment-tasks.ts

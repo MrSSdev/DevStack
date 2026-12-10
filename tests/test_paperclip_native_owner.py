@@ -144,10 +144,10 @@ class NativeOwnerTests(unittest.TestCase):
         target.stopped = threading.Event()
         target.reservation = None
         target.host = None
-        target.prepared = task, {'runId': str(uuid4())}, account, config, object()
+        target.prepared = task, {'runId': str(uuid4())}, account, config, object(), False
         target.expiry = int(time.time() * 1000) + 10_000
         target.settings = {'version': 'fixture-runner', 'digest': 'fixture-digest'}
-        request = {'identity': target.prepared[1], 'ticket': 'fixture-ticket', 'readOnly': False,
+        request = {'identity': target.prepared[1], 'ticket': 'fixture-ticket', 'readOnly': True,
                    'gate': {'leaseId': task.lease_id, 'projectId': task.project_id, 'projectAuthDigest': proof,
                             'generation': str(uuid4()), 'deadlineAtMs': target.expiry},
                    'launch': {'runnerVersion': 'fixture-runner', 'runnerDigest': 'fixture-digest',
@@ -156,7 +156,9 @@ class NativeOwnerTests(unittest.TestCase):
         with patch.object(installed, 'PendingNativeStart') as reserve:
             with self.assertRaisesRegex(ValueError, 'Native launch scope changed'):
                 target.request_start(request)
-            request['readOnly'] = True
+            request['readOnly'] = False
+            with self.assertRaisesRegex(ValueError, 'Native launch scope changed'):
+                target.request_start({**request, 'identity': {'runId': str(uuid4())}})
             with self.assertRaisesRegex(ValueError, 'Missing selected'):
                 target.request_start(request)
             request['managed'] = {'accountIdentity': account, 'credentialIdentity': 'fixture-revision',
@@ -165,6 +167,11 @@ class NativeOwnerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Invalid managed Codex subscription tokens'):
                 target.request_start(request)
             reserve.assert_not_called()
+            request['managed']['credential']['content'] = synthetic_auth()
+            self.assertEqual(target.request_start(request), {'generation': request['gate']['generation']})
+            self.assertIs(reserve.call_args.args[0], task)
+            self.assertTrue(reserve.call_args.args[0].read_only)
+            self.assertIs(reserve.call_args.kwargs['prepared_grant'], target.prepared[4])
 
     def test_confirmed_stop_avails_exact_snapshot_but_retirement_waits_for_complete(self):
         target = object.__new__(installed.Allocation)
@@ -172,7 +179,7 @@ class NativeOwnerTests(unittest.TestCase):
         target.completed = target.credential_observed = False
         target.worker = None
         target.scope = {'runId': str(uuid4())}
-        target.prepared = None, None, 'selected-account', None, None
+        target.prepared = None, None, 'selected-account', None, None, False
         target.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         private = target.root / 'codex'
         private.mkdir(mode=0o700)
