@@ -28,6 +28,31 @@ PEER_PIDFD = getattr(socket, 'SO_PEERPIDFD', 77)
 AUTH_BYTES = 65_536
 PRIVATE_PRP_PORT = 43127
 
+# The selected Exec Server still enforces the task's filesystem and network profile.
+MANAGED_CODEX_CONFIG = '''mcp_servers = {}
+
+[agents]
+enabled = false
+
+[features]
+code_mode = { enabled = false, direct_only_tool_namespaces = ["functions"] }
+code_mode_host = { enabled = false, disable_in_process_fallback = true }
+apps = false
+plugins = false
+hooks = false
+shell_snapshot = false
+goals = false
+view_image = false
+image_generation = false
+multi_agent_v2 = false
+sleep_tool = false
+memories = false
+request_permissions_tool = false
+exec_permission_approvals = false
+browser_use = false
+computer_use = false
+'''
+
 
 @dataclass(frozen=True)
 class RunnerHost:
@@ -246,17 +271,13 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
     account = {'user': host.uid, 'group': host.gid, 'extra_groups': ()}
     try:
         with relay_listener(host) as (listener, relay_path):
-            path = host.codex_home / 'environments.toml'
-            config = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            with os.fdopen(config, 'w', encoding='utf-8') as stream:
-                stream.write(app_environment(relay_path))
-                stream.flush()
-                os.fchown(stream.fileno(), host.uid, host.gid)
+            write_launch_config(host, 'environments.toml', app_environment(relay_path))
             with reservation.exec_server(authorize_start, observe_pre_spawn=observe_pre_spawn) as app:
                 if task.read_only:
                     # exec_server has confirmed this exact RO invocation and grant.
                     environment['PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR'] = '1'
                 if managed_auth is not None:
+                    write_launch_config(host, 'config.toml', MANAGED_CODEX_CONFIG)
                     try:
                         managed_auth.stage()
                     except (OSError, ValueError, RuntimeError):
@@ -540,6 +561,14 @@ def app_environment(endpoint):
     args = relay_arguments(endpoint)[1:]
     return (f'default = "{ENVIRONMENT}"\ninclude_local = false\n[[environments]]\n'
             f'id = "{ENVIRONMENT}"\nprogram = "/usr/bin/python3"\nargs = {json.dumps(args)}\n')
+
+
+def write_launch_config(host, name, content):
+    fd = os.open(host.codex_home / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+        stream.write(content)
+        stream.flush()
+        os.fchown(stream.fileno(), host.uid, host.gid)
 
 
 def relay(stream, source, destination):

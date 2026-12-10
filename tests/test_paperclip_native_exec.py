@@ -1,5 +1,6 @@
 import os
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -136,7 +137,8 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         task = SimpleNamespace(run_id='00000000-0000-4000-8000-000000000001', lease_id='fixture', read_only=True)
         identity['runId'] = task.run_id
         binding = {'developer': [1200, 1201], 'pilot': [1202, 1203], 'executor': [None, 1204, 1205]}
-        for outcome in ('success', 'reap_failed', 'spawn_failed', 'credential_stage_failed'):
+        for outcome in ('success', 'reap_failed', 'spawn_failed', 'credential_stage_failed_ro',
+                        'credential_stage_failed_rw', 'config_unavailable'):
             with self.subTest(outcome=outcome):
                 home = root / outcome
                 home.mkdir()
@@ -150,7 +152,9 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                     try:
                         yield object()
                     finally:
-                        self.assertEqual(pre_spawn, ['credential_stage' if auth is not None else 'spawn_entered'])
+                        expected_phase = [] if outcome == 'config_unavailable' else [
+                            'credential_stage' if auth is not None else 'spawn_entered']
+                        self.assertEqual(pre_spawn, expected_phase)
                         events.append('executor settlement')
 
                 def reap(argv, **kwargs):
@@ -167,17 +171,34 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                 runner = SimpleNamespace(pid=234, wait=lambda **_: events.append('runner wait'))
                 spawn_error = FileNotFoundError('private fixture path') if outcome == 'spawn_failed' else None
                 auth = None
-                if outcome == 'credential_stage_failed':
+                config = home / 'config.toml'
+                task.read_only = outcome != 'credential_stage_failed_rw'
+                if outcome.startswith('credential_stage_failed') or outcome == 'config_unavailable':
                     auth = object.__new__(native.ManagedCodexAuth)
                     auth.host, auth._launching = host, False
                     auth._input, auth._staged = 'private fixture value', False
 
                     def refused():
+                        self.assertNotEqual(outcome, 'config_unavailable')
+                        self.assertFalse(tomllib.loads((home / 'environments.toml').read_text())['include_local'])
+                        self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o600)
+                        settings = tomllib.loads(config.read_text())
+                        self.assertEqual(settings['features']['code_mode'], {
+                            'enabled': False, 'direct_only_tool_namespaces': ['functions'],
+                        })
+                        self.assertEqual(settings['features']['code_mode_host'], {
+                            'enabled': False, 'disable_in_process_fallback': True,
+                        })
+                        self.assertEqual(settings['mcp_servers'], {})
+                        self.assertNotIn('tools', settings)
                         raise PermissionError('private fixture path')
 
                     auth.stage = refused
+                if outcome == 'config_unavailable':
+                    config.write_text('# already present')
                 error = {'reap_failed': subprocess.CalledProcessError, 'spawn_failed': FileNotFoundError,
-                         'credential_stage_failed': PermissionError}.get(outcome)
+                         'credential_stage_failed_ro': PermissionError, 'credential_stage_failed_rw': PermissionError,
+                         'config_unavailable': FileExistsError}.get(outcome)
                 failure = self.assertRaises(error) if error else nullcontext()
                 spawn_observations = []
                 relay = nullcontext((None, Path('/run/fixture') / native.RELAY_SOCKET))
@@ -194,6 +215,10 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                 expected = [] if spawn_error or auth else ['fence', 'runner wait', 'lineage reap']
                 if auth:
                     self.assertIsNone(auth._input)
+                else:
+                    self.assertFalse(config.exists())
+                if outcome == 'config_unavailable':
+                    self.assertEqual(config.read_text(), '# already present')
                 if outcome == 'success':
                     expected.append('host proof')
                 self.assertEqual(events, [*expected, 'executor settlement'])
