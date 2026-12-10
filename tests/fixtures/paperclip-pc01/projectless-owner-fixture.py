@@ -59,15 +59,16 @@ def main():
     import paperclip_native_owner as owner
     import project_isolation_preflight as isolation
     owner.RUNTIME = scratch / 'runtime'
-    owner.RUNTIME.mkdir(mode=0o700)
+    owner.RUNTIME.mkdir(mode=0o700, exist_ok=mode == 'requalify')
     # The synthetic App Server sees this fixture-only control alongside its
     # isolated per-attempt directory. Production gets no mode parameter.
     (scratch / 'mode').write_text(mode)
     owner.native.CODEX = scratch / 'fake-app'
-    owner.native.CODEX.write_text(FAKE_APP)
-    owner.native.CODEX.chmod(0o500)
+    if mode != 'requalify':
+        owner.native.CODEX.write_text(FAKE_APP)
+        owner.native.CODEX.chmod(0o500)
     owner.native.CODEX_DIGEST = hashlib.sha256(owner.native.CODEX.read_bytes()).hexdigest()
-    settings = {'runner_user': 'runner', 'core_user': 'core', 'runner': str(runner),
+    settings = {'runner_user': 'runner', 'core_user': 'core', 'runner': str(runner), 'version': 'fixture',
                 'digest': 'sha256:' + hashlib.sha256(runner.read_bytes()).hexdigest()}
     owner.load_settings = lambda: settings
     owner.load_policy = lambda: {'company_id': company, 'agent_id': agent}
@@ -149,6 +150,8 @@ def main():
 
         owner.qualification_settlement = refuse_once
     with socket.socket(socket.AF_UNIX) as server:
+        if mode == 'requalify':
+            (scratch / 'owner.sock').unlink()
         server.bind(str(scratch / 'owner.sock'))
         server.listen(1)
         print('ready', flush=True)
@@ -163,6 +166,7 @@ def main():
         raise RuntimeError('Fixture owner did not preserve the expected settlement state')
     expected_failures = {
         'current': None,
+        'requalify': None,
         'failed-model': {'phase': 'thread_start', 'appServerShutdown': 'confirmed'},
         'shutdown-frame': {'phase': 'shutdown', 'appServerShutdown': 'unconfirmed',
                            'detail': 'notification_mcp_startup'},
@@ -170,7 +174,7 @@ def main():
     if mode in expected_failures:
         record = owner.load_qualification_record()
         if (record['state'] != 'settled' or record['failure'] != expected_failures[mode]
-                or (record['receipt'] is None) != (mode != 'current')):
+                or (record['receipt'] is None) != (mode not in ('current', 'requalify'))):
             raise RuntimeError('Fixture owner did not retain the expected qualification outcome')
     print(json.dumps({'processes': len(children), 'resources': resources}), flush=True)
 
