@@ -110,21 +110,24 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         identity = dict.fromkeys(('runnerInstanceId', 'environmentLeaseId', 'runId',
                                   'normalizedSessionId', 'turnId', 'itemId'), 'fixture')
-        task = SimpleNamespace(run_id='fixture', lease_id='fixture', read_only=True)
+        task = SimpleNamespace(run_id='00000000-0000-4000-8000-000000000001', lease_id='fixture', read_only=True)
+        identity['runId'] = task.run_id
         binding = {'developer': [1200, 1201], 'pilot': [1202, 1203], 'executor': [None, 1204, 1205]}
-        for outcome in ('success', 'reap_failed', 'spawn_failed'):
+        for outcome in ('success', 'reap_failed', 'spawn_failed', 'credential_stage_failed'):
             with self.subTest(outcome=outcome):
                 home = root / outcome
                 home.mkdir()
                 host = SimpleNamespace(binary=home / 'runner', digest='fixture', home=home, codex_home=home,
                                        state=home, uid=os.getuid(), gid=os.getgid(), verify=lambda: None)
                 events = []
+                pre_spawn = []
 
                 @contextmanager
-                def exec_server(_authorize):
+                def exec_server(_authorize, *, observe_pre_spawn):
                     try:
                         yield object()
                     finally:
+                        self.assertEqual(pre_spawn, ['credential_stage' if auth is not None else 'spawn_entered'])
                         events.append('executor settlement')
 
                 def reap(argv, **kwargs):
@@ -135,12 +138,23 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                         raise subprocess.CalledProcessError(1, 'fixture-reap')
 
                 reservation = SimpleNamespace(_assignment=task, _grant_binding=(None, binding), exec_server=exec_server,
-                                              launch_native_runner=lambda _app, spawn: spawn(),
+                                              launch_native_runner=lambda _app, spawn, **_: spawn(),
                                               fence=lambda: events.append('fence'),
                                               native_host_drained=lambda: events.append('host proof'))
                 runner = SimpleNamespace(pid=234, wait=lambda **_: events.append('runner wait'))
                 spawn_error = FileNotFoundError('private fixture path') if outcome == 'spawn_failed' else None
-                error = {'reap_failed': subprocess.CalledProcessError, 'spawn_failed': FileNotFoundError}.get(outcome)
+                auth = None
+                if outcome == 'credential_stage_failed':
+                    auth = object.__new__(native.ManagedCodexAuth)
+                    auth.host, auth._launching = host, False
+                    auth._input, auth._staged = 'private fixture value', False
+
+                    def refused():
+                        raise PermissionError('private fixture path')
+
+                    auth.stage = refused
+                error = {'reap_failed': subprocess.CalledProcessError, 'spawn_failed': FileNotFoundError,
+                         'credential_stage_failed': PermissionError}.get(outcome)
                 failure = self.assertRaises(error) if error else nullcontext()
                 spawn_observations = []
                 relay = nullcontext((None, Path('/run/fixture') / native.RELAY_SOCKET))
@@ -149,11 +163,14 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                       patch.object(native, 'spawn_runner', return_value=runner, side_effect=spawn_error),
                       patch.object(native.subprocess, 'run', side_effect=reap), failure):
                     with native.launch_runner(reservation, None, host, ticket='fixture', identity=identity,
-                                              version='fixture', connect_url='ws://127.0.0.1:1/durableRecovery/connect',
-                                              observe_spawn=spawn_observations.append):
+                                              version='fixture', managed_auth=auth,
+                                              connect_url=None if auth else 'ws://127.0.0.1:1/durableRecovery/connect',
+                                              observe_spawn=spawn_observations.append, observe_pre_spawn=pre_spawn.append):
                         self.assertEqual(events, [])
-                self.assertEqual(spawn_observations, [None if spawn_error else runner])
-                expected = [] if spawn_error else ['fence', 'runner wait', 'lineage reap']
+                self.assertEqual(spawn_observations, [] if auth else [None if spawn_error else runner])
+                expected = [] if spawn_error or auth else ['fence', 'runner wait', 'lineage reap']
+                if auth:
+                    self.assertIsNone(auth._input)
                 if outcome == 'success':
                     expected.append('host proof')
                 self.assertEqual(events, [*expected, 'executor settlement'])

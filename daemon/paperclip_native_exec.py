@@ -187,7 +187,7 @@ class ManagedCodexAuth:
 @contextmanager
 def launch_runner(reservation, authorize_start, host, *, ticket, identity, version,
                   connect_url=None, managed_auth=None, launch_limits=None,
-                  observe_spawn=None, observe_handoff=None):
+                  observe_spawn=None, observe_handoff=None, observe_pre_spawn=None):
     """Launch stock runnerd without inheriting the Exec Server descriptor.
 
     The inputs come from the trusted process owner, never from checkout code
@@ -252,16 +252,28 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
                 stream.write(app_environment(relay_path))
                 stream.flush()
                 os.fchown(stream.fileno(), host.uid, host.gid)
-            with reservation.exec_server(authorize_start) as app:
+            with reservation.exec_server(authorize_start, observe_pre_spawn=observe_pre_spawn) as app:
                 if task.read_only:
                     # exec_server has confirmed this exact RO invocation and grant.
                     environment['PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR'] = '1'
                 if managed_auth is not None:
-                    managed_auth.stage()
+                    try:
+                        managed_auth.stage()
+                    except (OSError, ValueError, RuntimeError):
+                        if observe_pre_spawn is not None:
+                            observe_pre_spawn('credential_stage')
+                        raise
 
                 def spawn():
                     if managed_auth is not None:
-                        managed_auth.launching()
+                        try:
+                            managed_auth.launching()
+                        except ValueError:
+                            if observe_pre_spawn is not None:
+                                observe_pre_spawn('credential_stage')
+                            raise
+                    if observe_pre_spawn is not None:
+                        observe_pre_spawn('spawn_entered')
                     try:
                         process = spawn_runner(argv, host.home, environment, account)
                     except (OSError, ValueError, subprocess.SubprocessError):
@@ -272,7 +284,7 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
                         observe_spawn(process)
                     return process
 
-                process = reservation.launch_native_runner(app, spawn)
+                process = reservation.launch_native_runner(app, spawn, observe_pre_spawn=observe_pre_spawn)
                 try:
                     with serve_relay(listener, relay_path, host, process, reservation, app, observe_handoff):
                         yield process

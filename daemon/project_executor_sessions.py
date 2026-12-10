@@ -1369,7 +1369,7 @@ class PendingNativeStart:
                 yield journal, session
 
     @contextmanager
-    def exec_server(self, authorize_start):
+    def exec_server(self, authorize_start, *, observe_pre_spawn=None):
         """Own one raw exec stream for the lifetime of the trusted Runner task.
 
         The authorized native provider is the only intended caller. It must
@@ -1382,6 +1382,7 @@ class PendingNativeStart:
 
         marker = None
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            phase = 'exec_setup'
             try:
                 with self.admit(authorize_start) as (journal, session):
                     marker = {'run_id': self._assignment.run_id, 'mode': MODE, 'native_host_fence': True,
@@ -1394,8 +1395,15 @@ class PendingNativeStart:
                                        req['agent_id'], req['profile'], listener=listener, paperclip=marker)
                     if started['state'] != 'starting':
                         raise SessionError('Native Exec Server launch was not confirmed')
+                phase = 'exec_deadline'
                 listener.settimeout(admission_time_left(self._deadline))
-                stream, _ = listener.accept()
+                phase = 'exec_accept'
+                try:
+                    stream, _ = listener.accept()
+                except TimeoutError:
+                    phase = 'exec_accept_timeout'
+                    raise
+                phase = 'exec_validation'
                 with stream, ExitStack() as channels:
                     listener.close()
                     with self._lock, registry_lock(blocking=False):
@@ -1415,9 +1423,12 @@ class PendingNativeStart:
                                 or cap['profile'] != self._assignment.profile
                                 or not allows(cap, self._assignment.profile,
                                               binding=marker['paperclip_binding'], revision=self._cap_revision)
-                                or state != 'active' or invocation is None or invocation != current.entry['invocation']
-                                or peer_cgroup(stream) != ['0::' + current.cgroup]):
+                                or state != 'active' or invocation is None or invocation != current.entry['invocation']):
                             raise SessionError('Unexpected native Exec Server invocation')
+                        phase = 'exec_peer_cgroup'
+                        if peer_cgroup(stream) != ['0::' + current.cgroup]:
+                            raise SessionError('Unexpected native Exec Server invocation')
+                        phase = 'exec_validation'
                         require_worker_window(marker)
                         admission_time_left(self._deadline)
                         stream.setblocking(True)
@@ -1434,12 +1445,18 @@ class PendingNativeStart:
                             with self._lock:
                                 if self._stopped:
                                     raise SessionError('Native Exec Server reservation was stopped')
+                            # The caller owns diagnostics for errors after handoff.
+                            phase = None
                             yield app
                     finally:
                         with self._lock:
                             close_stream(stream)
                             self._native_stream = None
                             self._native_app = None
+            except ERRORS:
+                if phase is not None and observe_pre_spawn is not None:
+                    observe_pre_spawn(phase)
+                raise
             finally:
                 if marker is not None:
                     receipt = self.stop()
@@ -1455,28 +1472,39 @@ class PendingNativeStart:
             raise SessionError('Native Runner invocation changed')
         return native_host_state(record, self._native_marker)
 
-    def launch_native_runner(self, app, spawn):
+    def launch_native_runner(self, app, spawn, *, observe_pre_spawn=None):
         """Create one native Runner process, ordered with controller Stop."""
         from paperclip_pc01 import admission_time_left, require_worker_window
 
-        self._require_owner()
-        with self._lock:
-            if (self._stopped or self._runner_launched or app is not self._native_app
-                    or app.fileno() < 0):
-                raise SessionError('Native Runner launch is no longer available')
-            with registry_lock(blocking=False):
-                if (self._native_state() != 'ready' or native_lease_socket(self._native_marker) is None
-                        or not permitted(self._native_session)):
+        phase = 'launch_gate'
+        try:
+            self._require_owner()
+            with self._lock:
+                if (self._stopped or self._runner_launched or app is not self._native_app
+                        or app.fileno() < 0):
                     raise SessionError('Native Runner launch is no longer available')
-                admission_time_left(self._deadline)
-                require_worker_window(self._native_marker)
-                # Keep process creation in the same critical section as the
-                # durable claim. The callback only starts Popen; Runner
-                # readiness, relay handoff and cleanup run after unlocking.
-                save_native_host_state(self._native_record(), self._native_marker, 'launching')
-                process = spawn()
-                self._runner_launched = True
-                return process
+                phase = 'launch_registry'
+                with registry_lock(blocking=False):
+                    phase = 'launch_gate'
+                    if (self._native_state() != 'ready' or native_lease_socket(self._native_marker) is None
+                            or not permitted(self._native_session)):
+                        raise SessionError('Native Runner launch is no longer available')
+                    phase = 'launch_deadline'
+                    admission_time_left(self._deadline)
+                    require_worker_window(self._native_marker)
+                    # Keep process creation in the same critical section as the
+                    # durable claim. Runner readiness and cleanup run after unlocking.
+                    phase = 'launch_checkpoint'
+                    save_native_host_state(self._native_record(), self._native_marker, 'launching')
+                    phase = None
+                    process = spawn()
+                    self._runner_launched = True
+                    return process
+        except ERRORS as error:
+            if phase is not None and observe_pre_spawn is not None:
+                observe_pre_spawn('launch_registry_busy' if phase == 'launch_registry'
+                                  and isinstance(error, BlockingIOError) else phase)
+            raise
 
     def send_native_app_descriptor(self, app, peer):
         """Release the stream to the verified relay, ordered with exact Stop."""
