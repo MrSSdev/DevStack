@@ -480,7 +480,7 @@ with socket.socket() as listener:
         with (server, client, patch.object(installed, 'expected_core') as expected_core,
               patch.object(installed, 'Allocation', return_value=target),
               patch.object(installed, 'PendingNativeStart') as reserve,
-              patch.object(installed, 'registry_lock', side_effect=[BlockingIOError('synthetic-private-lock'),
+              patch.object(installed, 'native_registry_lock', side_effect=[BlockingIOError('synthetic-private-lock'),
                                                                   nullcontext()])):
             reserve.project_grant.return_value = None, session, 'fixture-cap'
             reserve.grant_identity.return_value = grant

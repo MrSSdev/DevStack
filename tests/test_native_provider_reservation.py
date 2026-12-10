@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import replace
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ from uuid import uuid4
 
 from test_paperclip_pc01 import AGENT, COMPANY, ISSUE, LOCAL, OTHER, POLICY, PROJECT, RUN, SID, GENERATION
 from test_paperclip_pc01 import authorized, use_disposable_registry
+from test_paperclip_native_owner import synthetic_auth
 import paperclip_admin as admin
 import paperclip_maintenance as maintenance
 import paperclip_native_exec as native
@@ -40,6 +42,7 @@ class PendingNativeStartTests(unittest.TestCase):
         self.enterContext(patch.object(sessions, 'read_control_json', side_effect=lambda path: json.loads(path.read_text())))
         self.enterContext(patch.object(sessions.DurableSession, 'observe', return_value=('absent', None)))
         self.verify = self.enterContext(patch.object(sessions, 'verified_binding'))
+        self.dispatch_impl = sessions.dispatch
         self.enqueue_impl = sessions.enqueue
         self.enqueue = self.enterContext(patch.object(sessions, 'enqueue'))
         self.drain = self.enterContext(patch.object(sessions, 'drain_known'))
@@ -193,9 +196,10 @@ class PendingNativeStartTests(unittest.TestCase):
         self.assertFalse(pilot.ledger_path(RUN).exists())
         self.assert_no_worker()
 
-    def prepare_standard(self):
+    def standard_allocation(self):
         target = object.__new__(owner.Allocation)
         target.stopped, target.reservation, target.prepared = Event(), None, None
+        target.expiry = int(time.time() * 1000) + 10_000
         task = self.assignment
         target.scope = dict(companyId=task.company_id, environmentId=task.environment_id,
                             issueId=task.issue_id, agentId=task.agent_id, runId=task.run_id)
@@ -203,8 +207,13 @@ class PendingNativeStartTests(unittest.TestCase):
         target.host = SimpleNamespace(home='/fixture/home', codex_home='/fixture/codex', state='/fixture/state')
         identity = {key: str(uuid4()) for key in owner.IDENTITY}
         identity.update(environmentLeaseId=task.lease_id, runId=task.run_id)
-        request = task.project_id, identity, 'fixture-account'
+        target.settings = {'version': 'fixture-runner', 'digest': 'fixture-digest'}
+        return target, (task.project_id, identity, 'fixture-account')
+
+    def prepare_standard(self):
+        target, request = self.standard_allocation()
         launch = target.prepare(*request, False)
+        task = self.assignment
         effective, _, _, _, grant, requested_ro = target.prepared
         self.assertIs(requested_ro, False)
         expected_profile = self.cap['profile']
@@ -308,13 +317,11 @@ class PendingNativeStartTests(unittest.TestCase):
             checkout.settimeout(2)
             dispatched = []
 
-            def dispatch(journal, sid, project, generation, agent, profile, *, listener, paperclip):
+            def dispatch(journal, sid, project, generation, agent, profile, **options):
                 session = sessions.lookup(journal, sid)
                 self.assertEqual(profile, self.assignment.profile)
-                entry = session.entry
                 session.record.mkdir(exist_ok=True)
-                return self.enqueue_impl(journal, session, entry['identity'], entry['binding'],
-                                         listener=listener, paperclip=paperclip)
+                return self.dispatch_impl(journal, sid, project, generation, agent, profile, **options)
 
             def start_unit(session):
                 paperclip = sessions.paperclip_run(session)
@@ -338,6 +345,7 @@ class PendingNativeStartTests(unittest.TestCase):
                   patch.object(sessions.DurableSession, 'enqueue', start_unit),
                   patch.object(native, 'peer_cgroup') as cgroup,
                   patch.object(sessions, 'dispatch', side_effect=dispatch),
+                  patch.object(sessions, 'enqueue', side_effect=self.enqueue_impl),
                   stop_fixture as drain):
                 yield checkout, dispatched, drain
 
@@ -484,6 +492,320 @@ class PendingNativeStartTests(unittest.TestCase):
             self.assertEqual(checkout.recv(1), b'')
             drain.assert_called_once_with(SID, RUN, expected_marker=dispatched[0], native_host_reaped=False)
 
+    @contextmanager
+    def contend_registry(self, controller):
+        held, collided = Event(), Event()
+        registry = sessions.registry_lock
+
+        def hold():
+            held.set()
+            self.assertTrue(collided.wait(2), 'startup did not try the held registry')
+
+        @contextmanager
+        def observed_registry(*, blocking=True):
+            with ExitStack() as stack:
+                try:
+                    stack.enter_context(registry(blocking=blocking))
+                except BlockingIOError:
+                    collided.set()
+                    raise
+                yield
+
+        with ThreadPoolExecutor(max_workers=1) as pool, patch.object(sessions, 'registry_lock', observed_registry):
+            future = pool.submit(controller, hold)
+            try:
+                self.assertTrue(held.wait(2), 'controller did not reach the registry')
+                yield
+            finally:
+                future.result(timeout=3)
+                self.assertTrue(collided.is_set())
+
+    def contend_reconcile(self, hold):
+        refresh = sessions.refresh
+
+        def refresh_during_start(journal, session):
+            hold()
+            return refresh(journal, session)
+
+        with (self.disposable_controller(), sessions.recovery_registry_lock(blocking=False),
+              patch.object(sessions, 'refresh', side_effect=refresh_during_start)):
+            sessions.reconcile()
+
+    def contend_panel_snapshot(self, hold):
+        def read_records():
+            hold()
+            return {}, {}
+
+        with (patch.object(admin, 'require_admin_mode'), patch.object(admin, 'cap_controller', return_value=None),
+              patch.object(admin, 'pilot_policy', return_value=POLICY),
+              patch.object(admin, 'pilot_records', side_effect=read_records),
+              patch.object(admin, 'observe_projects'), patch.object(sessions, 'resource_units', return_value=set())):
+            admin.snapshot({})
+
+    def test_single_standard_ro_start_and_one_relay_with_reconcile_and_panel_contention(self):
+        self.cap['profile'] = 'read-only'
+        self.read_only_grant()
+        target, (project, identity, account) = self.standard_allocation()
+        with self.contend_registry(self.contend_reconcile):
+            paths = target.prepare(project, identity, account, False)
+        proof = hashlib.sha256(json.dumps({'configurationId': paths['configurationId'],
+                                           'projectIds': [project], 'provider': 'openai'},
+                                          sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        request = {'identity': identity, 'readOnly': False, 'ticket': 'synthetic-ticket',
+                   'gate': {'leaseId': identity['environmentLeaseId'], 'projectId': project,
+                            'projectAuthDigest': proof, 'generation': self.generation, 'deadlineAtMs': target.expiry},
+                   'launch': {'runnerVersion': target.settings['version'], 'runnerDigest': target.settings['digest'],
+                              'lifecyclePolicy': {'mode': 'per_turn', 'idleTimeoutMs': None},
+                              'maxOutboxBytes': 2, 'p0ReserveBytes': 1},
+                   'managed': {'accountIdentity': account, 'credentialIdentity': 'fixture-revision',
+                               'credential': {'type': 'auth-file', 'provider': 'codex', 'content': synthetic_auth()}}}
+        with self.contend_registry(self.contend_panel_snapshot):
+            self.assertEqual(target.request_start(request), {'generation': self.generation})
+        pending = target.reservation
+        self.assertTrue(pilot.ledger_path(RUN).exists())
+        self.assertEqual(pending._assignment.profile, 'read-only')
+        self.assignment = pending._assignment
+        registry_wait = sessions.native_registry_lock
+        waits = []
+
+        @contextmanager
+        def wait_during_panel_read(deadline, **options):
+            waits.append(options.get('update', False))
+            with self.contend_registry(self.contend_panel_snapshot), registry_wait(deadline, **options):
+                yield
+
+        endpoint = self.base.parent / native.RELAY_SOCKET
+        with (self.staged_exec_peer() as (checkout, dispatched, drain),
+              patch.object(sessions, 'native_registry_lock', wait_during_panel_read),
+              socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener,
+              socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer):
+            listener.bind(str(endpoint))
+            listener.listen(1)
+            peer.settimeout(3)
+            with pending.exec_server(self.approve) as app:
+                runner = object()
+                self.assertIs(pending.launch_native_runner(app, lambda: runner), runner)
+                # The tool starts lazily after admission, while the worker is live.
+                pending._deadline = time.monotonic() - 1
+                pilot.require_worker_window(dispatched[0])
+                handed_off = Event()
+                with (patch.object(native, 'verify_relay_peer') as verify,
+                      native.serve_relay(listener, endpoint, None, runner, pending, app, handed_off.set)):
+                    peer.connect(str(endpoint))
+                    with socket.socket(fileno=native.receive_app_descriptor(peer)) as relay:
+                        self.assertTrue(handed_off.wait(2))
+                        relay.sendall(b'fixture')
+                        self.assertEqual(checkout.recv(7), b'fixture')
+                    self.assertFalse(endpoint.exists())
+                    self.assertEqual(verify.call_count, 2)
+                    self.assertIs(verify.call_args_list[0].args[0], verify.call_args_list[1].args[0])
+            self.assertEqual(len(dispatched), 1)
+            drain.assert_called_once_with(SID, RUN, expected_marker=dispatched[0], native_host_reaped=False)
+        self.assertEqual(waits, [True, False, False, False])  # dispatch, accept, Popen, FD
+
+    def test_pending_owner_stop_input_prevents_reservation_after_registry_wait(self):
+        target, args = self.standard_allocation()
+        target.prepare(*args, False)
+        task, _, _, _, grant, _ = target.prepared
+        server, peer = socket.socketpair()
+        with server, peer:
+            def queued_input_during_contention(hold):
+                with sessions.registry_lock():
+                    hold()
+                    peer.sendall(b'stop frame')
+
+            def check_channel():
+                if pilot.peer_gone(server):
+                    raise ValueError('pending owner input')
+
+            with (self.contend_registry(queued_input_during_contention),
+                  self.assertRaisesRegex(ValueError, 'pending owner input')):
+                sessions.PendingNativeStart(task, self.generation, deadline=time.monotonic() + 5,
+                                            prepared_grant=grant, check_wait=check_channel)
+            self.assertEqual(server.recv(16), b'stop frame')
+            self.assertFalse(pilot.ledger_path(RUN).exists())
+        self.assert_no_worker()
+
+    def test_stop_while_spawn_waits_fences_before_registry_is_released(self):
+        pending = self.reserve()
+
+        def stop_during_contention(hold):
+            with sessions.registry_lock():
+                hold()
+                pending.fence()  # A waiter must not hold its owner lock across the sleep.
+
+        with self.staged_exec_peer() as (_, _, drain):
+            with pending.exec_server(self.approve) as app:
+                with (self.contend_registry(stop_during_contention),
+                      self.assertRaisesRegex(sessions.SessionError, 'launch is no longer available')):
+                    pending.launch_native_runner(app, lambda: self.fail('Stopped reservation spawned a Runner'))
+                self.assertFalse(pending._runner_launched)
+            drain.assert_called_once()
+
+    def test_revoked_grant_while_relay_waits_never_releases_descriptor(self):
+        pending = self.reserve()
+
+        def revoke_during_contention(hold):
+            with sessions.registry_lock():
+                hold()
+                sessions.withdraw(self.permit, self.grant, revoked=True)
+
+        with self.staged_exec_peer() as (_, _, drain):
+            with pending.exec_server(self.approve) as app:
+                pending.launch_native_runner(app, lambda: 'fixture-runner')
+                with (socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer, patch.object(socket, 'send_fds') as send,
+                      self.contend_registry(revoke_during_contention),
+                      self.assertRaisesRegex(sessions.SessionError, 'stream is unavailable')):
+                    pending.send_native_app_descriptor(app, peer)
+                send.assert_not_called()
+                self.assertFalse(pending._native_app_sent)
+            drain.assert_called_once()
+
+    def test_start_deadline_expiring_during_contention_never_spawns(self):
+        pending = self.reserve()
+        clock = [time.monotonic()]
+        pending._deadline = clock[0] + 5
+
+        def expire_during_contention(hold):
+            with sessions.registry_lock():
+                hold()
+                clock[0] = pending._deadline
+
+        with self.staged_exec_peer() as (_, _, drain):
+            with pending.exec_server(self.approve) as app:
+                observed = []
+                with (patch.object(sessions.time, 'monotonic', side_effect=lambda: clock[0]),
+                      self.contend_registry(expire_during_contention),
+                      self.assertRaisesRegex(pilot.Refused, 'deadline expired')):
+                    pending.launch_native_runner(app, lambda: self.fail('Expired reservation spawned a Runner'),
+                                                 observe_pre_spawn=observed.append)
+                self.assertEqual(observed, ['launch_deadline'])
+                self.assertEqual(pending._native_state(), 'ready')
+            drain.assert_called_once()
+
+    def test_deadline_rechecked_after_dispatch_validation_before_permit_or_enqueue(self):
+        pending = self.reserve()
+        clock = [time.monotonic()]
+        pending._deadline = clock[0] + 5
+
+        def validate_binding(*_args, **_kwargs):
+            if self.verify.call_count == 2:
+                clock[0] = pending._deadline
+
+        self.verify.side_effect = validate_binding
+        with (self.staged_exec_peer() as (_, dispatched, drain),
+              patch.object(sessions.time, 'monotonic', side_effect=lambda: clock[0]),
+              patch.object(sessions, 'publish_permit', wraps=sessions.publish_permit) as publish,
+              self.assertRaisesRegex(pilot.Refused, 'deadline expired')):
+            with pending.exec_server(self.approve):
+                self.fail('Late checkout validation led to enqueue')
+        self.assertEqual(dispatched, [])
+        self.assertFalse(pending._handed_off)
+        publish.assert_not_called()
+        drain.assert_not_called()
+        self.assertEqual(pending.stop()['settlement'], 'confirmed')
+        self.assert_no_worker()
+
+    def test_relay_close_interrupts_wait_before_the_registry_is_released(self):
+        pending = self.reserve()
+        endpoint = self.base.parent / native.RELAY_SOCKET
+        held, collided, release = Event(), Event(), Event()
+        registry = sessions.registry_lock
+
+        def hold_registry():
+            with registry():
+                held.set()
+                return release.wait(3)
+
+        @contextmanager
+        def observed_registry(*, blocking=True):
+            with ExitStack() as stack:
+                try:
+                    stack.enter_context(registry(blocking=blocking))
+                except BlockingIOError:
+                    collided.set()
+                    raise
+                yield
+
+        with (self.staged_exec_peer(), socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener,
+              socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer):
+            listener.bind(str(endpoint))
+            listener.listen(1)
+            peer.settimeout(3)
+            with pending.exec_server(self.approve) as app:
+                runner = object()
+                pending.launch_native_runner(app, lambda: runner)
+                with (ThreadPoolExecutor(max_workers=1) as pool, patch.object(native, 'verify_relay_peer'),
+                      patch.object(socket, 'send_fds') as send,
+                      patch.object(pilot, 'REGISTRY_WAIT_SECONDS', 5),
+                      patch.object(sessions, 'registry_lock', observed_registry)):
+                    holder = pool.submit(hold_registry)
+                    try:
+                        self.assertTrue(held.wait(2))
+                        with native.serve_relay(listener, endpoint, None, runner, pending, app):
+                            peer.connect(str(endpoint))
+                            self.assertTrue(collided.wait(2))
+                        self.assertFalse(holder.done(), 'joining the relay waited for the registry holder')
+                        self.assertEqual(peer.recv(1), b'')
+                        send.assert_not_called()
+                    finally:
+                        release.set()
+                    self.assertTrue(holder.result(timeout=2))
+
+    def test_relay_losing_pinned_identity_during_contention_stays_one_shot(self):
+        pending = self.reserve()
+        endpoint = self.base.parent / native.RELAY_SOCKET
+        with (self.staged_exec_peer(), socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener,
+              socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer):
+            listener.bind(str(endpoint))
+            listener.listen(1)
+            peer.settimeout(3)
+            with pending.exec_server(self.approve) as app:
+                runner = object()
+                pending.launch_native_runner(app, lambda: runner)
+                with (patch.object(native, 'verify_relay_peer', side_effect=[None, ValueError('peer exited')]) as verify,
+                      patch.object(socket, 'send_fds') as send,
+                      self.contend_registry(self.contend_panel_snapshot),
+                      native.serve_relay(listener, endpoint, None, runner, pending, app)):
+                    peer.connect(str(endpoint))
+                    self.assertEqual(peer.recv(1), b'')
+                    self.assertFalse(endpoint.exists())
+                    self.assertEqual(verify.call_count, 2)
+                    send.assert_not_called()
+
+    def test_relay_deadline_expiring_at_peer_recheck_never_sends(self):
+        pending = self.reserve()
+        with self.staged_exec_peer():
+            with pending.exec_server(self.approve) as app:
+                pending.launch_native_runner(app, lambda: 'fixture-runner')
+                clock = [time.monotonic()]
+                relay_deadline = clock[0] + native.RELAY_RECEIVE_SECONDS
+
+                def recheck_after_deadline():
+                    clock[0] = relay_deadline
+
+                with (socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer,
+                      patch.object(sessions.time, 'monotonic', side_effect=lambda: clock[0]),
+                      patch.object(socket, 'send_fds') as send,
+                      self.assertRaisesRegex(pilot.Refused, 'deadline expired')):
+                    pending.send_native_app_descriptor(app, peer, verify_peer=recheck_after_deadline,
+                                                       relay_deadline=relay_deadline)
+                send.assert_not_called()
+
+    def test_ambiguous_descriptor_send_is_never_retried(self):
+        pending = self.reserve()
+        with self.staged_exec_peer() as (_, _, drain):
+            with pending.exec_server(self.approve) as app:
+                pending.launch_native_runner(app, lambda: 'fixture-runner')
+                with (socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer,
+                      patch.object(socket, 'send_fds', side_effect=BlockingIOError) as send):
+                    with self.assertRaises(BlockingIOError):
+                        pending.send_native_app_descriptor(app, peer)
+                    with self.assertRaisesRegex(sessions.SessionError, 'stream is unavailable'):
+                        pending.send_native_app_descriptor(app, peer)
+                send.assert_called_once()
+            drain.assert_called_once()
+
     def test_host_spawn_holds_registry_and_uses_live_app_endpoint_once(self):
         pending = self.reserve()
         with self.staged_exec_peer():
@@ -520,7 +842,8 @@ class PendingNativeStartTests(unittest.TestCase):
 
         with self.staged_exec_peer() as (_, dispatched, drain):
             with pending.exec_server(self.approve, observe_pre_spawn=observed.append) as app:
-                with sessions.registry_lock(blocking=False), self.assertRaises(BlockingIOError):
+                with (patch.object(pilot, 'REGISTRY_WAIT_SECONDS', 0), sessions.registry_lock(blocking=False),
+                      self.assertRaises(BlockingIOError)):
                     pending.launch_native_runner(app, spawn, observe_pre_spawn=observed.append)
                 self.assertEqual(observed, ['launch_registry_busy'])
                 with (patch.object(pilot.time, 'monotonic', return_value=pending._deadline + 1),

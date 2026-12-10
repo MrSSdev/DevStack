@@ -38,8 +38,9 @@ if __name__ == '__main__':
     sys.path.append(str(entrypoint.parent))
 
 import paperclip_native_exec as native
-from paperclip_pc01 import NativeTaskAssignment, json_object, load_policy, uuid
-from project_executor_sessions import ERRORS, PendingNativeStart, encoded, private_file, registry_lock, replace_private
+from paperclip_pc01 import NativeTaskAssignment, admission_time_left, json_object, load_policy, peer_gone, uuid
+from project_executor_sessions import (ERRORS, PendingNativeStart, encoded, native_registry_lock,
+                                       private_file, replace_private)
 from project_isolation_preflight import protected_control, protected_parents
 
 
@@ -52,6 +53,9 @@ IDENTITY = {'runnerInstanceId', 'environmentLeaseId', 'runId', 'normalizedSessio
 SCOPE = {'companyId', 'environmentId', 'issueId', 'agentId', 'runId'}
 TLS_CA = Path('/var/lib/devstack/ca/rootCA.pem')
 JOURNAL_SOCKET = '/run/systemd/journal/socket'
+# These two calls run on the same connection as Stop. Do not retain the
+# parser for the executor worker's longer registry wait.
+OWNER_REGISTRY_WAIT_SECONDS = 0.25
 
 
 def expected_core(conn, settings):
@@ -207,7 +211,7 @@ class Allocation:
             shutil.rmtree(self.root)
             raise
 
-    def prepare(self, project_id, identity, account_identity, read_only):
+    def prepare(self, project_id, identity, account_identity, read_only, *, check_channel=None):
         self.admission_phase = 'prepare_state'
         if self.stopped.is_set() or self.reservation is not None:
             raise ValueError('Protected preparation is unavailable')
@@ -221,8 +225,15 @@ class Allocation:
         row = NativeTaskAssignment(self.scope['companyId'], self.scope['environmentId'], identity['environmentLeaseId'],
                                    self.id, self.scope['runId'], self.scope['issueId'], self.scope['agentId'], project_id,
                                    read_only=read_only)
+        deadline = time.monotonic() + (self.expiry - time.time_ns() // 1_000_000) / 1000
+
+        def check_prepare():
+            if self.stopped.is_set() or self.reservation is not None:
+                raise ValueError('Protected preparation is unavailable')
+
         self.admission_phase = 'prepare_registry'
-        with registry_lock(blocking=False):
+        with native_registry_lock(deadline, check=check_prepare, check_wait=check_channel,
+                                  wait_seconds=OWNER_REGISTRY_WAIT_SECONDS) as waited:
             self.admission_phase = 'prepare_grant'
             _, session, revision = PendingNativeStart.project_grant(row, allow_read_only=True)
             row = replace(row, read_only=session.request()['profile'] == 'read-only')
@@ -236,17 +247,22 @@ class Allocation:
         self.admission_phase = 'prepare_checkpoint'
         if self.prepared is not None and self.prepared != attempt:
             raise ValueError('Protected preparation changed')
+        check_prepare()
+        if waited and check_channel is not None:
+            check_channel()
+        admission_time_left(deadline)
         self.prepared = attempt
         return {'configurationId': config_id, 'home': str(self.host.home), 'codexHome': str(self.host.codex_home),
                 'state': str(self.host.state), 'cwd': '/workspace', 'command': CODEX}
 
-    def request_start(self, request):
+    def request_start(self, request, *, check_channel=None):
         self.admission_phase = 'start_state'
         if self.stopped.is_set() or self.reservation is not None or self.prepared is None:
             raise ValueError('Protected start is unavailable')
         self.admission_phase = 'start_scope'
         assignment, identity, account, config_id, grant, requested_read_only = self.prepared
         gate, launch = request['gate'], request['launch']
+        clock = time.monotonic()
         now = int(time.time() * 1000)
         proof = json.dumps({'configurationId': config_id, 'projectIds': [assignment.project_id], 'provider': 'openai'},
                            separators=(',', ':'), sort_keys=True).encode()
@@ -283,9 +299,16 @@ class Allocation:
         self.managed = native.ManagedCodexAuth(self.host, account, managed['credentialIdentity'], credential['content'])
         self.admission_phase = 'start_generation'
         self.generation = uuid(gate['generation'])
-        self.deadline = time.monotonic() + (gate['deadlineAtMs'] - now) / 1000
+        self.deadline = clock + (gate['deadlineAtMs'] - now) / 1000
+
+        def check_start():
+            if self.stopped.is_set() or self.reservation is not None:
+                raise ValueError('Protected start is unavailable')
+
         self.admission_phase = 'start_reservation'
-        self.reservation = PendingNativeStart(assignment, self.generation, deadline=self.deadline, prepared_grant=grant)
+        self.reservation = PendingNativeStart(assignment, self.generation, deadline=self.deadline, prepared_grant=grant,
+                                              check_start=check_start, check_wait=check_channel,
+                                              wait_seconds=OWNER_REGISTRY_WAIT_SECONDS)
         self.launch_spec = ticket, launch
         return {'generation': self.generation}
 
@@ -758,6 +781,14 @@ def serve(conn, settings):
     qualification = None
     consumed = {}
     retired = None
+
+    def check_channel():
+        # Leave a pending frame to the serial parser, including a possible
+        # Stop. A buffered frame is still ordered before any Core decision
+        # that could authorize actual launch.
+        if peer_gone(conn):
+            raise ValueError('Native owner channel has pending input or closed')
+
     with conn.makefile('rb') as stream:
         try:
             while (frame := decode(stream)) is not None:
@@ -865,11 +896,11 @@ def serve(conn, settings):
                         admission_allocation = allocation
                         allocation.admission_phase = 'prepare_parameters'
                         value = allocation.prepare(params['projectId'], params['identity'], params.get('accountIdentity'),
-                                                   params['readOnly'])
+                                                   params['readOnly'], check_channel=check_channel)
                     elif operation == 'request_start':
                         admission_allocation = allocation
                         allocation.admission_phase = 'start_scope'
-                        value = allocation.request_start(params)
+                        value = allocation.request_start(params, check_channel=check_channel)
                     elif operation == 'decide_start':
                         value = allocation.decide_start(params['generation'], params['allowed'])
                     elif operation == 'status':
