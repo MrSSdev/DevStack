@@ -28,9 +28,17 @@ PEER_PIDFD = getattr(socket, 'SO_PEERPIDFD', 77)
 AUTH_BYTES = 65_536
 PRIVATE_PRP_PORT = 43127
 
-# The selected Exec Server still enforces the task's filesystem and network profile.
-MANAGED_CODEX_CONFIG = '''mcp_servers = {}
+MANAGED_CODEX_DEFAULTS = '''cli_auth_credentials_store = "file"
+forced_login_method = "chatgpt"
+model_provider = "openai"
+web_search = "disabled"
+check_for_update_on_startup = false
+'''
+MANAGED_CODEX_ANALYTICS = '[analytics]\nenabled = false\n'
+MANAGED_CODEX_CONFIG = MANAGED_CODEX_DEFAULTS + MANAGED_CODEX_ANALYTICS
 
+# The selected Exec Server still enforces the task's filesystem and network profile.
+MANAGED_NATIVE_CODEX_CONFIG = MANAGED_CODEX_DEFAULTS + 'mcp_servers = {}\n' + MANAGED_CODEX_ANALYTICS + '''
 [agents]
 enabled = false
 
@@ -143,15 +151,14 @@ class ManagedCodexAuth:
         finally:
             os.close(fd)
 
-    def stage(self):
+    def stage(self, *, native_executor=False):
         content, self._input = self._input, None
         if content is None:
             raise ValueError('Managed Codex credential was already consumed')
+        config = MANAGED_NATIVE_CODEX_CONFIG if native_executor else MANAGED_CODEX_CONFIG
         with self.directory(self.host) as directory:
             for name, value in (
-                ('config.toml', 'cli_auth_credentials_store = "file"\nforced_login_method = "chatgpt"\n'
-                                'model_provider = "openai"\nweb_search = "disabled"\n'
-                                'check_for_update_on_startup = false\n[analytics]\nenabled = false\n'),
+                ('config.toml', config),
                 ('auth.json', content),
             ):
                 fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -271,15 +278,19 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
     account = {'user': host.uid, 'group': host.gid, 'extra_groups': ()}
     try:
         with relay_listener(host) as (listener, relay_path):
-            write_launch_config(host, 'environments.toml', app_environment(relay_path))
+            path = host.codex_home / 'environments.toml'
+            config = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(config, 'w', encoding='utf-8') as stream:
+                stream.write(app_environment(relay_path))
+                stream.flush()
+                os.fchown(stream.fileno(), host.uid, host.gid)
             with reservation.exec_server(authorize_start, observe_pre_spawn=observe_pre_spawn) as app:
                 if task.read_only:
                     # exec_server has confirmed this exact RO invocation and grant.
                     environment['PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR'] = '1'
                 if managed_auth is not None:
-                    write_launch_config(host, 'config.toml', MANAGED_CODEX_CONFIG)
                     try:
-                        managed_auth.stage()
+                        managed_auth.stage(native_executor=True)
                     except (OSError, ValueError, RuntimeError):
                         if observe_pre_spawn is not None:
                             observe_pre_spawn('credential_stage')
@@ -561,14 +572,6 @@ def app_environment(endpoint):
     args = relay_arguments(endpoint)[1:]
     return (f'default = "{ENVIRONMENT}"\ninclude_local = false\n[[environments]]\n'
             f'id = "{ENVIRONMENT}"\nprogram = "/usr/bin/python3"\nargs = {json.dumps(args)}\n')
-
-
-def write_launch_config(host, name, content):
-    fd = os.open(host.codex_home / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, 'w', encoding='utf-8') as stream:
-        stream.write(content)
-        stream.flush()
-        os.fchown(stream.fileno(), host.uid, host.gid)
 
 
 def relay(stream, source, destination):

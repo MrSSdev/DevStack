@@ -1,3 +1,4 @@
+import json
 import os
 import socket
 import stat
@@ -130,6 +131,82 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         self.assertFalse((home / 'environments.toml').exists())
         spawn.assert_not_called()
 
+    def test_managed_launch_stages_one_complete_config_after_executor_verification(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        run = '00000000-0000-4000-8000-000000000001'
+        identity = dict.fromkeys(('runnerInstanceId', 'environmentLeaseId', 'runId',
+                                  'normalizedSessionId', 'turnId', 'itemId'), 'fixture')
+        identity['runId'] = run
+        binding = {'developer': [1200, 1201], 'pilot': [1202, 1203], 'executor': [None, 1204, 1205]}
+        content = json.dumps({'auth_mode': 'chatgpt', 'tokens': {
+            'id_token': 'fixture', 'access_token': 'fixture', 'refresh_token': 'fixture', 'account_id': 'fixture',
+        }})
+        for case, read_only in (('ro', True), ('rw', False), ('existing_config', True)):
+            with self.subTest(case=case):
+                home = root / case
+                home.mkdir(mode=0o700)
+                host = SimpleNamespace(verify=lambda: None, binary=home / 'runner', digest='fixture',
+                                       home=home, codex_home=home, state=home, uid=os.getuid(), gid=os.getgid())
+                auth = native.ManagedCodexAuth(host, 'fixture-account', 'fixture-version', content)
+                config = home / 'config.toml'
+                if case == 'existing_config':
+                    config.write_text('# fixture conflict\n')
+                task = SimpleNamespace(run_id=run, lease_id='fixture', read_only=read_only)
+                phases = []
+
+                @contextmanager
+                def exec_server(_authorize, *, observe_pre_spawn):
+                    self.assertFalse((home / 'auth.json').exists())
+                    self.assertEqual(config.exists(), case == 'existing_config')
+                    self.assertFalse(tomllib.loads((home / 'environments.toml').read_text())['include_local'])
+                    yield object()
+
+                reservation = SimpleNamespace(_assignment=task, _grant_binding=(None, binding), exec_server=exec_server,
+                                              launch_native_runner=lambda _app, spawn, **_: spawn(),
+                                              fence=lambda: None, native_host_drained=lambda: None)
+                relay = nullcontext((None, home / native.RELAY_SOCKET))
+                with (patch.object(native, 'relay_listener', return_value=relay),
+                      patch.object(native, 'serve_relay', return_value=nullcontext()),
+                      patch.object(native, 'spawn_runner') as spawn,
+                      patch.object(native, 'drain_native_runner') as drain):
+                    launch = native.launch_runner(reservation, None, host, ticket='fixture', identity=identity,
+                                                  version='fixture', managed_auth=auth, observe_pre_spawn=phases.append)
+                    if case == 'existing_config':
+                        with self.assertRaises(FileExistsError), launch:
+                            self.fail('unexpected Runner launch')
+                        spawn.assert_not_called()
+                        drain.assert_not_called()
+                        self.assertEqual(phases, ['credential_stage'])
+                        self.assertEqual(config.read_text(), '# fixture conflict\n')
+                    else:
+                        with launch:
+                            spawn.assert_called_once()
+                            self.assertEqual(spawn.call_args.args[2].get('PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR'),
+                                             '1' if read_only else None)
+                            self.assertEqual(set(p.name for p in home.iterdir()),
+                                             {'environments.toml', 'config.toml', 'auth.json'})
+                            info = config.stat()
+                            self.assertEqual((info.st_uid, info.st_gid), (host.uid, host.gid))
+                            self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
+                            settings = tomllib.loads(config.read_text())
+                            self.assertEqual({key: value for key, value in settings.items() if key != 'features'}, {
+                                'cli_auth_credentials_store': 'file', 'forced_login_method': 'chatgpt',
+                                'model_provider': 'openai', 'web_search': 'disabled',
+                                'check_for_update_on_startup': False, 'mcp_servers': {},
+                                'analytics': {'enabled': False}, 'agents': {'enabled': False},
+                            })
+                            self.assertEqual(settings['features']['code_mode'], {
+                                'enabled': False, 'direct_only_tool_namespaces': ['functions'],
+                            })
+                            self.assertEqual(settings['features']['code_mode_host'], {
+                                'enabled': False, 'disable_in_process_fallback': True,
+                            })
+                        drain.assert_called_once()
+                        self.assertEqual(phases, ['spawn_entered'])
+                        auth.forget(writeback_complete=True)
+                    self.assertIsNone(auth._input)
+                    self.assertFalse((home / 'auth.json').exists())
+
     def test_launch_records_host_drain_before_executor_settlement_only_after_reap(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         identity = dict.fromkeys(('runnerInstanceId', 'environmentLeaseId', 'runId',
@@ -137,8 +214,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         task = SimpleNamespace(run_id='00000000-0000-4000-8000-000000000001', lease_id='fixture', read_only=True)
         identity['runId'] = task.run_id
         binding = {'developer': [1200, 1201], 'pilot': [1202, 1203], 'executor': [None, 1204, 1205]}
-        for outcome in ('success', 'reap_failed', 'spawn_failed', 'credential_stage_failed_ro',
-                        'credential_stage_failed_rw', 'config_unavailable'):
+        for outcome in ('success', 'reap_failed', 'spawn_failed', 'credential_stage_failed'):
             with self.subTest(outcome=outcome):
                 home = root / outcome
                 home.mkdir()
@@ -152,9 +228,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                     try:
                         yield object()
                     finally:
-                        expected_phase = [] if outcome == 'config_unavailable' else [
-                            'credential_stage' if auth is not None else 'spawn_entered']
-                        self.assertEqual(pre_spawn, expected_phase)
+                        self.assertEqual(pre_spawn, ['credential_stage' if auth is not None else 'spawn_entered'])
                         events.append('executor settlement')
 
                 def reap(argv, **kwargs):
@@ -171,34 +245,18 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                 runner = SimpleNamespace(pid=234, wait=lambda **_: events.append('runner wait'))
                 spawn_error = FileNotFoundError('private fixture path') if outcome == 'spawn_failed' else None
                 auth = None
-                config = home / 'config.toml'
-                task.read_only = outcome != 'credential_stage_failed_rw'
-                if outcome.startswith('credential_stage_failed') or outcome == 'config_unavailable':
+                if outcome == 'credential_stage_failed':
                     auth = object.__new__(native.ManagedCodexAuth)
                     auth.host, auth._launching = host, False
                     auth._input, auth._staged = 'private fixture value', False
 
-                    def refused():
-                        self.assertNotEqual(outcome, 'config_unavailable')
-                        self.assertFalse(tomllib.loads((home / 'environments.toml').read_text())['include_local'])
-                        self.assertEqual(stat.S_IMODE(config.stat().st_mode), 0o600)
-                        settings = tomllib.loads(config.read_text())
-                        self.assertEqual(settings['features']['code_mode'], {
-                            'enabled': False, 'direct_only_tool_namespaces': ['functions'],
-                        })
-                        self.assertEqual(settings['features']['code_mode_host'], {
-                            'enabled': False, 'disable_in_process_fallback': True,
-                        })
-                        self.assertEqual(settings['mcp_servers'], {})
-                        self.assertNotIn('tools', settings)
+                    def refused(*, native_executor):
+                        self.assertTrue(native_executor)
                         raise PermissionError('private fixture path')
 
                     auth.stage = refused
-                if outcome == 'config_unavailable':
-                    config.write_text('# already present')
                 error = {'reap_failed': subprocess.CalledProcessError, 'spawn_failed': FileNotFoundError,
-                         'credential_stage_failed_ro': PermissionError, 'credential_stage_failed_rw': PermissionError,
-                         'config_unavailable': FileExistsError}.get(outcome)
+                         'credential_stage_failed': PermissionError}.get(outcome)
                 failure = self.assertRaises(error) if error else nullcontext()
                 spawn_observations = []
                 relay = nullcontext((None, Path('/run/fixture') / native.RELAY_SOCKET))
@@ -215,10 +273,6 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                 expected = [] if spawn_error or auth else ['fence', 'runner wait', 'lineage reap']
                 if auth:
                     self.assertIsNone(auth._input)
-                else:
-                    self.assertFalse(config.exists())
-                if outcome == 'config_unavailable':
-                    self.assertEqual(config.read_text(), '# already present')
                 if outcome == 'success':
                     expected.append('host proof')
                 self.assertEqual(events, [*expected, 'executor settlement'])
