@@ -297,10 +297,10 @@ index bdc3b030..c2136e75 100644
          timeout: Duration,
 diff --git a/packages/paperclip-runner/runner/crates/runner-core/src/qualification.rs b/packages/paperclip-runner/runner/crates/runner-core/src/qualification.rs
 new file mode 100644
-index 00000000..2906d5fb
+index 00000000..6b6d40f3
 --- /dev/null
 +++ b/packages/paperclip-runner/runner/crates/runner-core/src/qualification.rs
-@@ -0,0 +1,365 @@
+@@ -0,0 +1,397 @@
 +//! One-shot projectless App Server admission for a trusted Runner caller.
 +//!
 +//! The caller owns authorization, replay protection, managed credential custody
@@ -313,7 +313,7 @@ index 00000000..2906d5fb
 +use serde_json::{json, Value};
 +
 +use crate::local_runner::LocalRunnerError;
-+use crate::process_supervisor::SupervisedProcess;
++use crate::process_supervisor::{ProcessExitFact, SupervisedProcess};
 +
 +const PROTOCOL: &str = "paperclip.runner.qualification.v1";
 +const MAX_REQUEST_BYTES: usize = 4096;
@@ -648,22 +648,54 @@ index 00000000..2906d5fb
 +        });
 +    }
 +    loop {
-+        if process
-+            .try_wait()
-+            .map_err(|_| Failure::ShutdownWait)?
-+            .is_some()
-+        {
-+            let exit = process.wait().map_err(|_| Failure::ShutdownReap)?;
-+            if exit.success {
-+                return Ok(());
-+            }
-+            return Err(if exit.signal.is_some() {
-+                Failure::ShutdownSignal
-+            } else {
-+                Failure::ShutdownExit
-+            });
++        if let Some(exit) = process.try_wait().map_err(|_| Failure::ShutdownWait)? {
++            return finish_exited(exit, process.wait());
 +        }
 +        thread::sleep(remaining()?.min(Duration::from_millis(5)));
++    }
++}
++
++fn finish_exited(
++    observed: ProcessExitFact,
++    reaped: Result<ProcessExitFact, LocalRunnerError>,
++) -> Result<(), QualificationFailure> {
++    use QualificationFailure as Failure;
++    // wait() still runs to clean up descendants. Its failure only takes
++    // precedence when the already observed exit was successful.
++    let exit = if observed.success {
++        reaped.map_err(|_| Failure::ShutdownReap)?
++    } else {
++        observed
++    };
++    if exit.success {
++        Ok(())
++    } else if exit.signal.is_some() {
++        Err(Failure::ShutdownSignal)
++    } else {
++        Err(Failure::ShutdownExit)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn preserves_observed_exit_failure_when_reap_fails() {
++        use QualificationFailure as Failure;
++        for (exit_code, signal, success, failure) in [
++            (Some(7), None, false, Failure::ShutdownExit),
++            (None, Some(15), false, Failure::ShutdownSignal),
++            (Some(0), None, true, Failure::ShutdownReap),
++        ] {
++            let observed = ProcessExitFact {
++                exit_code,
++                signal,
++                success,
++            };
++            let reaped = Err(LocalRunnerError::invalid("synthetic reap error"));
++            assert_eq!(finish_exited(observed, reaped), Err(failure));
++        }
 +    }
 +}
 diff --git a/packages/paperclip-runner/runner/crates/runner-core/tests/projectless_qualification.rs b/packages/paperclip-runner/runner/crates/runner-core/tests/projectless_qualification.rs
