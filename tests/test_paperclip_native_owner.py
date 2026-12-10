@@ -36,7 +36,7 @@ class NativeOwnerTests(unittest.TestCase):
                 ('exit', 'raise SystemExit(23)', {'outcome': 'exit', 'code': 23}),
                 ('signal', 'os.kill(os.getpid(), 15)', {'outcome': 'signal', 'number': 15}),
                 ('spawn_failed', None, {'outcome': 'unknown'}),
-                ('cleanup_unknown', 'raise SystemExit(0)', {'outcome': 'exit', 'code': 0})):
+                ('cleanup_unknown', None, {'outcome': 'unknown'})):
             with self.subTest(scenario=scenario):
                 target = object.__new__(installed.Allocation)
                 target.root = root / scenario
@@ -70,7 +70,9 @@ class NativeOwnerTests(unittest.TestCase):
                 output = io.StringIO()
                 with patch.object(native, 'launch_runner', launch), redirect_stderr(output):
                     target.decide_start(target.generation, True)
-                    self.assertTrue(target.drained.wait(4))
+                    target.worker.join(4)
+                    self.assertFalse(target.worker.is_alive())
+                    self.assertEqual(target.drained.is_set(), cleaned)
                     self.assertEqual(output.getvalue(), '')
                     cleanup = nullcontext() if cleaned else self.assertRaisesRegex(ValueError, 'stop is unconfirmed')
                     with cleanup:
@@ -79,10 +81,10 @@ class NativeOwnerTests(unittest.TestCase):
                 self.assertNotIn(private_value, output.getvalue())
                 self.assertNotIn(target.scope['runId'], output.getvalue())
                 event = json.loads(output.getvalue())
-                self.assertEqual(set(event), {'event', 'elapsedMs', 'cleanup', 'runnerExit',
+                self.assertEqual(set(event), {'event', 'elapsedMs', 'processDrain', 'runnerExit',
                                               'spawn', 'prpEndpoint', 'execHandoff', 'firstStop'})
                 self.assertEqual(event['event'], 'devstack.native-runner-startup')
-                self.assertEqual(event['cleanup'], 'confirmed' if cleaned else 'unknown')
+                self.assertEqual(event['processDrain'], 'confirmed' if cleaned else 'unknown')
                 self.assertEqual(event['runnerExit'], expected_exit)
                 self.assertEqual(event['spawn']['outcome'], 'failed' if child_code is None else 'started')
                 self.assertEqual(event['firstStop']['outcome'], 'owner_failure' if child_code is None else 'runner_exit')
@@ -431,10 +433,15 @@ with socket.socket() as listener:
             allocation.exit_code = None
             allocation.completed = False
             allocation.startup = None
+            if creation == next_id:
+                allocation.startup = installed.RunnerStartupObservation()
+                allocation.startup.spawned(SimpleNamespace(returncode=23))
             return allocation
 
         settings = {'digest': 'fixture-artifact', 'version': 'fixture-version'}
-        with server, client, patch.object(installed, 'expected_core'), patch.object(installed, 'Allocation', fresh):
+        output = io.StringIO()
+        with (server, client, patch.object(installed, 'expected_core'),
+              patch.object(installed, 'Allocation', fresh), redirect_stderr(output)):
             thread = threading.Thread(target=installed.serve, args=(server, settings))
             thread.start()
             try:
@@ -453,7 +460,16 @@ with socket.socket() as listener:
                     self.assertFalse((root / first_id).exists())
                     self.assertEqual(call('status', {'taskId': first_id})['result']['phase'], 'cancelled')
                     self.assertEqual(call('status', {'taskId': next_id})['result']['phase'], 'preparing')
+                    self.assertEqual(output.getvalue(), '')
+                    self.assertIsNone(call('retire', {'taskId': next_id})['result'])
+                    self.assertEqual(call('status', {'taskId': next_id})['result']['phase'], 'cancelled')
+                    self.assertTrue((root / next_id).is_dir())
+                    event = json.loads(output.getvalue())
+                    self.assertEqual(event['firstStop']['outcome'], 'core_request')
+                    self.assertEqual(event['runnerExit'], {'outcome': 'exit', 'code': 23})
+                    self.assertEqual(event['processDrain'], 'confirmed')
             finally:
                 client.shutdown(socket.SHUT_WR)
                 thread.join(2)
             self.assertFalse(thread.is_alive())
+        self.assertEqual(len(output.getvalue().splitlines()), 1)

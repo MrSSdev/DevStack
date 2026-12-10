@@ -127,7 +127,7 @@ class RunnerStartupObservation:
         self.process = process
         self.note('spawn', 'started' if process is not None else 'failed')
 
-    def journal(self, cleaned):
+    def journal(self, drained):
         if self.reported:
             return
         self.reported = True
@@ -139,7 +139,7 @@ class RunnerStartupObservation:
             elif -64 <= status < 0:
                 runner_exit = {'outcome': 'signal', 'number': -status}
         record = {'event': 'devstack.native-runner-startup', 'elapsedMs': self.elapsed_ms(),
-                  'cleanup': 'confirmed' if cleaned else 'unknown', 'runnerExit': runner_exit}
+                  'processDrain': 'confirmed' if drained else 'unknown', 'runnerExit': runner_exit}
         for phase in ('spawn', 'prpEndpoint', 'execHandoff', 'firstStop'):
             record[phase] = self.phases.get(phase, {'outcome': 'unknown'})
         try:
@@ -399,16 +399,17 @@ class Allocation:
     def can_retire(self):
         return self.drained.is_set() and (self.completed or self.managed is None or not self.managed._launching)
 
+    def journal_startup(self):
+        if self.startup is not None:
+            self.startup.journal(self.drained.is_set())
+
     def cleanup(self):
-        cleaned = False
         try:
             self.stop(initiator='owner_cleanup')
             if self.can_retire():
                 shutil.rmtree(self.root)
-                cleaned = True
         finally:
-            if self.startup is not None:
-                self.startup.journal(cleaned)
+            self.journal_startup()
 
 
 def decode(stream):
@@ -733,6 +734,7 @@ def serve(conn, settings):
         try:
             while (frame := decode(stream)) is not None:
                 response = {'id': frame['id']}
+                report_startup = False
                 operation, params = frame['op'], frame['params']
                 try:
                     if operation == 'check_readiness':
@@ -843,10 +845,13 @@ def serve(conn, settings):
                         value = allocation.credentials(params['accountIdentity'])
                     elif operation == 'stop':
                         value = allocation.stop()
+                        report_startup = True
                     elif operation == 'complete':
                         value = allocation.complete()
+                        report_startup = True
                     elif operation == 'retire':
                         value = allocation.retire()
+                        report_startup = True
                     else:
                         raise ValueError('Unsupported private SDK method')
                     response['result'] = value
@@ -855,6 +860,10 @@ def serve(conn, settings):
                     # child error details into the parent worker's logs.
                     response['error'] = 'DevStack native owner could not confirm the requested operation'
                 conn.sendall(json.dumps(response, separators=(',', ':')).encode() + b'\n')
+                if report_startup:
+                    # Core can retain the channel after release. Record the
+                    # observed drain after acknowledging it, before the next task.
+                    allocation.journal_startup()
         finally:
             if qualification is not None:
                 qualification.close_unstarted()
