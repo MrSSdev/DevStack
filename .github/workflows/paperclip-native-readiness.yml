@@ -11,6 +11,9 @@ on:
       - 'tests/test_paperclip_native_*.py'
       - 'tests/test_native_provider_reservation.py'
       - 'tests/fixtures/paperclip-pc01/projectless-owner-fixture.py'
+      - 'tests/fixtures/paperclip-pc01/executor-ci-dependencies.sh'
+      - 'tests/fixtures/paperclip-pc01/standard-ro-app.py'
+      - 'tests/fixtures/paperclip-pc01/standard_ro.rs'
 
 permissions:
   contents: read
@@ -58,6 +61,34 @@ jobs:
           (cd packages/paperclip-runner && cargo test --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --test projectless_qualification)
           (cd packages/paperclip-runner && cargo test --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --test codex_provider external_sandbox)
           (cd packages/paperclip-runner && cargo test --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --lib qualification::tests::preserves_observed_exit_failure_when_reap_fails -- --exact)
+      - name: Run a Standard turn through stock Codex with a read-only checkout
+        run: |
+          set -Eeuo pipefail
+          source tests/fixtures/paperclip-pc01/executor-ci-dependencies.sh
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ubuntu-keyring debian-keyring distro-info-data libdistro-info-perl \
+            build-essential debhelper devscripts fakeroot bash-completion docbook-xml \
+            docbook-xsl libcap-dev libcap2-bin libipc-run-perl libselinux-dev \
+            meson perl pkgconf xsltproc libseccomp2 nodejs npm php8.5-cli \
+            php8.5-intl php8.5-mbstring php8.5-sqlite3 php8.5-xml
+          work=$(mktemp -d "$RUNNER_TEMP/pc01-ro-executor.XXXXXXXX")
+          build_ci_bwrap "$work"
+          sudo apt-get -y --no-remove install "$work/bubblewrap_${ci_bwrap_version}_amd64.deb"
+          test "$(stat -c '%a %u %g' /usr/bin/bwrap)" = '755 0 0'
+          test -z "$(getcap /usr/bin/bwrap)"
+          test "$(/usr/bin/bwrap --version)" = 'bubblewrap 0.13.1'
+          fetch_ci_stock_codex "$work"
+          test ! -e /opt/devstack-pc01-codex && test ! -L /opt/devstack-pc01-codex
+          sudo install -d -o root -g root -m 0755 /opt/devstack-pc01-codex
+          trap 'sudo unlink /opt/devstack-pc01-codex/codex; sudo rmdir /opt/devstack-pc01-codex' EXIT
+          sudo install -o root -g root -m 0555 "$work/codex" /opt/devstack-pc01-codex/codex
+          runner="$RUNNER_TEMP/paperclip/packages/paperclip-runner/runner"
+          fixture="$runner/crates/runner-core/tests/standard_ro.rs"
+          test ! -e "$fixture"
+          cp tests/fixtures/paperclip-pc01/standard_ro.rs "$fixture"
+          DEVSTACK_TEST_SOURCE="$PWD" PAPERCLIP_RUNNER_HOME_MODE=preconfigured PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR=1 \
+            cargo test --locked --manifest-path "$runner/Cargo.toml" -p paperclip-runner-core --test standard_ro
       - name: Verify Retry, process drain, and normal task authorization
         run: |
           PYTHONPATH="$PWD/daemon" python3 -B -m unittest discover -s tests -p 'test_paperclip_native_*.py'

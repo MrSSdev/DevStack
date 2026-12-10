@@ -4,6 +4,7 @@ set -Eeuo pipefail
 [[ $(ps -p 1 -o comm=) == systemd && $(dpkg --print-architecture) == amd64 ]]
 [[ $(. /etc/os-release && printf '%s %s' "$ID" "$VERSION_ID") == 'ubuntu 26.04' ]]
 umask 022
+source tests/fixtures/paperclip-pc01/executor-ci-dependencies.sh
 
 account=devstack-paperclip
 state=/var/lib/devstack-paperclip
@@ -63,7 +64,7 @@ cleanup() {
 trap cleanup EXIT
 
 chmod 0755 "$work"
-install -d "$work"/{backport,rollback,paperclip}
+install -d "$work"/{rollback,paperclip}
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
   ubuntu-keyring debian-keyring distro-info-data libdistro-info-perl \
@@ -77,26 +78,11 @@ sudo apt-get install -y --no-install-recommends \
 old_version=$(dpkg-query -W -f='${Version}' bubblewrap)
 old_bwrap=$(cd "$work/rollback" && apt-get download "bubblewrap=$old_version" >&2 && printf '%s\n' "$PWD"/bubblewrap_*.deb)
 [[ $(dpkg-deb -f "$old_bwrap" Package) == bubblewrap && $(dpkg-deb -f "$old_bwrap" Version) == "$old_version" ]]
-source_version=0.13.1-1
-backport_version=0.13.1-1~ubuntu26.04.1+devstack1
+backport_version=$ci_bwrap_version
 dpkg --compare-versions "$backport_version" gt "$old_version"
-dpkg --compare-versions "$backport_version" lt "$source_version"
-compat="$PWD/tests/bubblewrap_backport_compat.py"
-python3 -I tests/bubblewrap_backport_source.py "$work/backport" "$source_version"
-(
-  cd "$work/backport/source"
-  printf '%s  %s\n' 0e85c8702248b8dd64144f594147553650cdd0e4c951690345faace79c217c4d \
-    bubblewrap_0.13.1.orig.tar.xz | sha256sum --check
-  dpkg-source -x bubblewrap_0.13.1-1.dsc "$work/build"
-  cd "$work/build"
-  python3 -I "$compat"
-  DEBFULLNAME='DevStack CI' DEBEMAIL='ci@example.invalid' dch --force-bad-version \
-    --distribution resolute --newversion "$backport_version" 'Rebuild signed source for disposable PC-01.'
-  dpkg-checkbuilddeps
-  DEB_BUILD_OPTIONS=parallel=2 dpkg-buildpackage -us -uc -b -j2
-)
+dpkg --compare-versions "$backport_version" lt "$ci_bwrap_source_version"
+build_ci_bwrap "$work"
 candidate="$work/bubblewrap_${backport_version}_amd64.deb"
-[[ $(dpkg-deb -f "$candidate" Package) == bubblewrap && $(dpkg-deb -f "$candidate" Version) == "$backport_version" ]]
 sudo apt-get --simulate --no-remove install "$candidate"
 sudo apt-get -y --no-remove install "$candidate"
 backport_installed=true
@@ -171,21 +157,14 @@ units_installed=true
 sudo systemctl daemon-reload
 sudo install -o root -g root -m 0600 tests/fixtures/paperclip-pc01/probe.py /etc/devstack/paperclip-pc01-probe.py
 if [[ ${PC01_WORKLOAD_CODEX:-} == 1 ]]; then
-  codex_pin=29eb79e9866b3262a777fdf8195c1b9e63684c91
-  codex_integrity='6cCZJaZL17tiTAvhd1Pirt8vsV1dP8CfG94+IHygUO4m24oYLQrIInJJLyKzcMv/uUonbu1dF2JmcXhA/s5bsg=='
-  [[ $(git ls-remote https://github.com/openai/codex.git 'refs/tags/rust-v0.170.0^{}' | cut -f1) == "$codex_pin" ]]
-  curl --fail --silent --show-error --location --proto '=https' --retry 2 \
-    --output "$work/codex.tgz" 'https://registry.npmjs.org/@openai/codex/-/codex-0.170.0-linux-x64.tgz'
-  [[ $(openssl dgst -sha512 -binary "$work/codex.tgz" | openssl base64 -A) == "$codex_integrity" ]]
-  tar -xOzf "$work/codex.tgz" package/vendor/x86_64-unknown-linux-musl/bin/codex > "$work/codex"
-  printf '%s  %s\n' 880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971 "$work/codex" | sha256sum --check
+  fetch_ci_stock_codex "$work"
   ! getent passwd devstack-pc01-codex >/dev/null
   sudo test ! -e /opt/devstack-pc01-codex
   sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin devstack-pc01-codex
   codex_fixture_created=true
   sudo install -d -o root -g root -m 0755 /opt/devstack-pc01-codex
   sudo install -o root -g root -m 0755 "$work/codex" /opt/devstack-pc01-codex/codex
-  printf 'codex_source=%s archive_integrity=sha512-%s\n' "$codex_pin" "$codex_integrity" >> "$PC01_EVIDENCE_DIR/upstream.txt"
+  printf 'codex_source=%s archive_integrity=sha512-%s\n' "$ci_codex_pin" "$ci_codex_integrity" >> "$PC01_EVIDENCE_DIR/upstream.txt"
 fi
 if [[ ${PC01_WORKLOAD_CODEX_OWNED_TLS:-} == 1 ]]; then
   [[ $codex_fixture_created == true && $INSTALL_MODE == fresh ]]
