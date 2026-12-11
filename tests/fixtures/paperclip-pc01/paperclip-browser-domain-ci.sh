@@ -4,6 +4,8 @@ set -Eeuo pipefail
 
 browser_host=paperclip.local
 private_host=paperclip-machine.fixture.test
+script_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)
+browser_renderer="$script_root/integrations/paperclip/render-browser-domain.py"
 
 emit_vhost() {
   local host=$1 port=$2 backend=$3
@@ -54,7 +56,7 @@ assert_vhost_config() {
 }
 
 if [[ ${1:-} == --check-config && $# == 1 ]]; then
-  assert_vhost_config "$browser_host" 18443 17310
+  python3 -B "$script_root/tests/test_paperclip_browser_route.py"
   assert_vhost_config "$private_host" 17443 17310
   echo 'Paperclip disposable nginx configuration contract PASS'
   exit 0
@@ -138,18 +140,24 @@ new_origin="https://$browser_host:$browser_port"
 
 stage=tls-config
 openssl req -x509 -nodes -newkey rsa:2048 -days 1 -subj '/CN=Disposable Paperclip fixture CA' \
-  -addext 'basicConstraints=critical,CA:TRUE' -keyout "$work/ca.key" -out "$work/ca.pem" >/dev/null 2>&1
+  -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+  -keyout "$work/ca.key" -out "$work/ca.pem" >/dev/null 2>&1
 for host in "$private_host" "$browser_host"; do
   openssl req -nodes -newkey rsa:2048 -subj "/CN=$host" -keyout "$work/$host.key" \
     -out "$work/$host.csr" >/dev/null 2>&1
   printf 'subjectAltName=DNS:%s\n' "$host" >"$work/$host.ext"
   openssl x509 -req -in "$work/$host.csr" -CA "$work/ca.pem" -CAkey "$work/ca.key" \
     -CAcreateserial -days 1 -extfile "$work/$host.ext" -out "$work/$host.pem" >/dev/null 2>&1
+  # Newer Python ssl defaults include strict verification; prove both leaves
+  # before starting nginx or beginning the authenticated browser phases.
+  openssl verify -x509_strict -purpose sslserver -verify_hostname "$host" \
+    -CAfile "$work/ca.pem" "$work/$host.pem" >/dev/null 2>&1
 done
 certutil -d "sql:$work/home/.pki/nssdb" -N --empty-password >/dev/null 2>&1
 certutil -d "sql:$work/home/.pki/nssdb" -A -n paperclip-fixture-ca -t 'C,,' -i "$work/ca.pem" >/dev/null 2>&1
 assert_vhost_config "$private_host" "$private_port" "$backend"
-assert_vhost_config "$browser_host" "$browser_port" "$backend"
+"$python" -B "$browser_renderer" --backend-port "$backend" --fixture-tls-port "$browser_port" \
+  --certificate "$work/$browser_host.pem" --certificate-key "$work/$browser_host.key" >"$work/browser-site.conf"
 {
   cat <<NGINX
 worker_processes 1;
@@ -167,7 +175,7 @@ http {
   map \$http_upgrade \$fixture_connection { default upgrade; '' close; }
 NGINX
   emit_vhost "$private_host" "$private_port" "$backend"
-  emit_vhost "$browser_host" "$browser_port" "$backend"
+  cat "$work/browser-site.conf"
   echo '}'
 } >"$work/nginx.conf"
 "$nginx" -p "$work/" -c "$work/nginx.conf" -t >/dev/null 2>&1

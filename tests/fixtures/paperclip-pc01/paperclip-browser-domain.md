@@ -35,9 +35,10 @@ Both phases must pass:
    its old cookie is not copied into Chromium.
 
 Each entrance uses actual certificate validation, loopback-only nginx with strict
-SNI/Host and fixed forwarded headers. The browser live-events route has a separate
-exact Origin configuration assertion; the runtime browser sends only normal
-same-origin WebSocket requests. Browser sandboxing remains enabled. No system hosts
+SNI/Host and fixed forwarded headers. The new browser entrance is rendered from the
+[production template](../../../integrations/paperclip/browser-domain.nginx.in), using
+its disposable TLS-port option. The exact browser upgrade-Origin check is verified in
+configuration; the runtime browser sends only normal same-origin WebSockets. Browser sandboxing remains enabled. No system hosts
 changes or changes to a system nginx service are needed. Ports are fixture-specific,
 not installation defaults.
 
