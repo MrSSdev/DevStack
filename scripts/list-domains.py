@@ -8,30 +8,15 @@ import sys
 # Reuse Core's installed descriptor-based reader for root-owned control state.
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
-from project_isolation_preflight import read_control_json
+from panel_domains import INVENTORY_FILE, read_inventory
 
 STATE_DIR = Path('/var/lib/devstack')
-PANEL_INVENTORY = 'panel-domains.json'
 V2_ARGUMENT = '--panel-domains-v2'
 PROJECT_DOMAIN = re.compile(r'[a-z][a-z0-9-]{0,39}\.test')
 
 
-def read_panel_inventory(path):
-    try:
-        inventory = read_control_json(path)
-    except FileNotFoundError:
-        return ['devstack.test']
-
-    domains = inventory.get('domains')
-    if set(inventory) != {'domains'} or domains not in (
-        ['devstack.local'], ['devstack.local', 'paperclip.local'],
-    ):
-        raise ValueError('Invalid DevStack panel domains inventory.')
-    return domains
-
-
 def export_domains(state_dir, *, panels_v2=False):
-    panels = read_panel_inventory(state_dir / PANEL_INVENTORY) if panels_v2 else ['devstack.test']
+    panels = (read_inventory(state_dir / INVENTORY_FILE) if panels_v2 else None) or ['devstack.test']
     path = state_dir / 'projects.json'
     if not path.exists():
         return panels

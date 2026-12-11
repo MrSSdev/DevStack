@@ -73,6 +73,17 @@ When DevStack is installed, installation and update automatically trust its exis
 
 No routine core update, frontend build or service restart. An identical build is a no-op; pass --with-deps if new libraries are needed, or --force for repair. Close active Playwright tests and CLI sessions before updating; an active launcher or detected browser/CLI process blocks replacement. The previous installation remains active if the candidate fails. The active release and one previously verified release are retained. Staging temporarily uses additional disk space.
 
+### Windows panel names (staged support)
+
+On compatible Core, a normal install or update, even with an unchanged Tools build,
+can refresh the local panel inventory through the existing DevStack Hosts Event
+Sync task. It does not configure Nginx, change Paperclip authentication or set
+up new Windows components. Only HTTPS endpoints already configured and verified
+through the existing local CA can be published. Paperclip also must report an
+authenticated, private deployment. If Paperclip is configured later, rerun the
+normal Tools update. Legacy Core and unconfigured panel addresses remain
+unchanged. A Hosts synchronization failure is reported separately from the Tools update.
+
 ## Layout
 
 ~~~text

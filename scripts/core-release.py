@@ -29,7 +29,7 @@ DAEMON = ('devstackd.py', 'llama_cpp_protocol.py', 'llama_cpp_transport.py', 'lo
           'programmer_browser.cjs', 'programmer_browser_client.cjs', 'project_runtime_identity.py', 'project_idmap.py',
           'project_mounts.py', 'project_access.py', 'project_data_views.py', 'project_runtime.py',
           'project_http.py', 'project_lifecycle.py', 'managed_services.py', 'service-catalog.json',
-          'windows_widgets_version.py')
+          'windows_widgets_version.py', 'panel_domains.py')
 SCRIPTS = ('notifications-worker.php', 'devstack-notifications.service', 'devstack-notifications.timer',
            'devstackd.service', 'devstack-paperclip.socket', 'devstack-paperclip-instance.service',
            'devstack-paperclip-native.socket', 'devstack-paperclip-native-instance.service', 'devstack-paperclip-native-nginx.conf',

@@ -11,6 +11,12 @@ spec = importlib.util.spec_from_file_location(
 exporter = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(exporter)
 
+import panel_domains
+
+
+RELEASE = b'fixture current Core'
+DIGEST = panel_domains.release_digest(RELEASE)
+
 
 class PanelDomainExportTests(unittest.TestCase):
     def setUp(self):
@@ -25,32 +31,43 @@ class PanelDomainExportTests(unittest.TestCase):
         }))
 
     def test_legacy_clients_never_read_the_new_inventory(self):
-        with patch.object(exporter, 'read_control_json') as reader:
+        with patch.object(exporter, 'read_inventory') as reader:
             self.assertEqual(exporter.export_domains(self.state), ['devstack.test', 'ordinary.test'])
             reader.assert_not_called()
 
     def test_new_clients_preserve_legacy_when_no_inventory_exists(self):
-        with patch.object(exporter, 'read_control_json', side_effect=FileNotFoundError) as reader:
+        with patch.object(panel_domains, 'read_control_json', side_effect=FileNotFoundError) as reader:
             self.assertEqual(exporter.export_domains(self.state, panels_v2=True),
                              ['devstack.test', 'ordinary.test'])
             reader.assert_called_once_with(self.state / 'panel-domains.json')
 
     def test_new_clients_get_the_exact_confirmed_panel_names(self):
         for panels in ['devstack.local'], ['devstack.local', 'paperclip.local']:
-            with patch.object(exporter, 'read_control_json', return_value={'domains': panels}):
+            with (patch.object(panel_domains, 'read_control_json',
+                               return_value={'domains': panels, 'coreReleaseSha256': DIGEST}),
+                  patch.object(panel_domains, 'protected_release', return_value=RELEASE)):
                 self.assertEqual(exporter.export_domains(self.state, panels_v2=True),
                                  [*panels, 'ordinary.test'])
 
+    def test_inventory_from_a_replaced_core_is_not_replayed(self):
+        with (patch.object(panel_domains, 'read_control_json',
+                           return_value={'domains': ['devstack.local', 'paperclip.local'],
+                                         'coreReleaseSha256': DIGEST}),
+              patch.object(panel_domains, 'protected_release', return_value=b'different installed Core')):
+            self.assertEqual(exporter.export_domains(self.state, panels_v2=True),
+                             ['devstack.test', 'ordinary.test'])
+
     def test_invalid_or_unverified_inventory_aborts_the_new_export(self):
-        for inventory in ({}, {'domains': ['paperclip.local']},
-                          {'domains': ['devstack.local', 'evil.local']},
-                          {'domains': ['devstack.local', 'devstack.local']},
-                          {'domains': ['devstack.local'], 'extra': True}):
+        for inventory in ({}, {'domains': ['paperclip.local'], 'coreReleaseSha256': DIGEST},
+                          {'domains': ['devstack.local', 'evil.local'], 'coreReleaseSha256': DIGEST},
+                          {'domains': ['devstack.local', 'devstack.local'], 'coreReleaseSha256': DIGEST},
+                          {'domains': ['devstack.local'], 'coreReleaseSha256': 'unknown'},
+                          {'domains': ['devstack.local'], 'coreReleaseSha256': DIGEST, 'extra': True}):
             with self.subTest(inventory=inventory):
-                with patch.object(exporter, 'read_control_json', return_value=inventory):
+                with patch.object(panel_domains, 'read_control_json', return_value=inventory):
                     with self.assertRaises(ValueError):
                         exporter.export_domains(self.state, panels_v2=True)
-        with patch.object(exporter, 'read_control_json', side_effect=PermissionError):
+        with patch.object(panel_domains, 'read_control_json', side_effect=PermissionError):
             with self.assertRaises(PermissionError):
                 exporter.export_domains(self.state, panels_v2=True)
 

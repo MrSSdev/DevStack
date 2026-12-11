@@ -2435,6 +2435,23 @@ if __name__ == '__main__':
             print(install_wsl_ca({})['message'])
         except (RuntimeError, InputError, OSError) as exc:
             sys.exit(str(exc))
+    elif sys.argv[1:] == ['--refresh-panel-domains']:
+        if os.environ.get('SUDO_USER') != config()['dev_user']:
+            sys.exit('Run as the configured developer via sudo.')
+        from panel_domains import INVENTORY_FILE, publish
+        from project_pilot import registry_lock
+
+        try:
+            reconcile, message = publish(STATE_FILE.parent / INVENTORY_FILE, write_json_atomic,
+                                         lambda: registry_lock(blocking=False))
+            print(message)
+            if reconcile:
+                warning = request_windows_hosts_sync()
+                if warning:
+                    print(warning.strip(), file=sys.stderr)
+        except (RuntimeError, ValueError, OSError) as exc:
+            sys.exit(str(exc))
+
     elif len(sys.argv) == 1:
         serve()
     else:
