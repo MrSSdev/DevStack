@@ -14,6 +14,7 @@ on:
       - 'tests/fixtures/paperclip-pc01/executor-ci-dependencies.sh'
       - 'tests/fixtures/paperclip-pc01/standard-ro-app.py'
       - 'tests/fixtures/paperclip-pc01/standard_ro.rs'
+      - 'tests/fixtures/paperclip-pc01/native-php-login*'
 
 permissions:
   contents: read
@@ -63,7 +64,7 @@ jobs:
           (cd packages/paperclip-runner && cargo test --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --test projectless_qualification)
           (cd packages/paperclip-runner && cargo test --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --test codex_provider external_sandbox)
           (cd packages/paperclip-runner && cargo test --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --lib qualification::tests::preserves_observed_exit_failure_when_reap_fails -- --exact)
-      - name: Run a Standard turn through stock Codex with a read-only checkout
+      - name: Run stock StdIO RO and installed native PHP login-shell regressions
         run: |
           set -Eeuo pipefail
           source tests/fixtures/paperclip-pc01/executor-ci-dependencies.sh
@@ -72,8 +73,8 @@ jobs:
             ubuntu-keyring debian-keyring distro-info-data libdistro-info-perl \
             build-essential debhelper devscripts fakeroot bash-completion docbook-xml \
             docbook-xsl libcap-dev libcap2-bin libipc-run-perl libselinux-dev \
-            meson perl pkgconf xsltproc libseccomp2 nodejs npm php8.5-cli \
-            php8.5-intl php8.5-mbstring php8.5-sqlite3 php8.5-xml
+            meson perl pkgconf xsltproc libseccomp2 nodejs npm composer jq php8.5-cli \
+            php8.5-bcmath php8.5-curl php8.5-intl php8.5-mbstring php8.5-sqlite3 php8.5-xml php8.5-zip
           work=$(mktemp -d "$RUNNER_TEMP/pc01-ro-executor.XXXXXXXX")
           build_ci_bwrap "$work"
           sudo apt-get -y --no-remove install "$work/bubblewrap_${ci_bwrap_version}_amd64.deb"
@@ -94,6 +95,7 @@ jobs:
           export DEVSTACK_TEST_SOURCE="$PWD"
           (cd "$runner/.." && PAPERCLIP_RUNNER_HOME_MODE=preconfigured PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR=1 \
             cargo test --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --test standard_ro)
+          bash tests/fixtures/paperclip-pc01/native-php-login-ci.sh "$RUNNER_TEMP/paperclip"
       - name: Verify Retry, process drain, and normal task authorization
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |

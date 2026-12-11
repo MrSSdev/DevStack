@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Run only in the same disposable hosted job that provisioned the pinned Codex/Bubblewrap.
+set -Eeuo pipefail
+[[ $# == 1 && $GITHUB_ACTIONS == true && $RUNNER_ENVIRONMENT == github-hosted && $EUID != 0 ]]
+[[ $(ps -p 1 -o comm=) == systemd && $(. /etc/os-release && printf '%s %s' "$ID" "$VERSION_ID") == 'ubuntu 26.04' ]]
+[[ $(/usr/bin/bwrap --version) == 'bubblewrap 0.13.1' && -z $(getcap /usr/bin/bwrap) ]]
+source_root=$(git rev-parse --show-toplevel)
+revision=$(git rev-parse HEAD)
+[[ $revision == "$TOPIC_SHA" ]]
+paperclip=$(realpath "$1")
+[[ $(git -C "$paperclip" rev-parse HEAD) == 89c6e38ad182962d6deb99f58580b822131316f2 ]]
+expected_tree=$(awk '$1 == "tree" { print $2 }' integrations/paperclip/native-readiness.pin)
+[[ $(git -C "$paperclip" write-tree) == "$expected_tree" ]]
+runner="$paperclip/packages/paperclip-runner/runner/target/debug/paperclip-runnerd"
+[[ -x $runner && $(sha256sum /opt/devstack-pc01-codex/codex | cut -d' ' -f1) == 880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971 ]]
+
+root=/run/devstack-native-php-ci
+account=devstack-native-php-ci
+slug=executor-accept-paperclip-a
+fixture="$paperclip/packages/paperclip-runner/src/live/devstack-installed-php-login.test.ts"
+ca=/usr/local/share/ca-certificates/devstack-activation.crt
+[[ ! -e $root && ! -e /etc/devstack/paperclip-pc01.json && ! -e $HOME/projects/$slug && ! -e $fixture && ! -e $ca ]]
+! getent passwd "$account" >/dev/null
+old_hosts=$(mktemp "$RUNNER_TEMP/devstack-native-hosts.XXXXXXXX")
+cp /etc/hosts "$old_hosts"
+root_created=false
+user_created=false
+workspace_created=false
+project_attempted=false
+ca_created=false
+fixture_created=false
+cleanup() {
+  local result=$?
+  trap - EXIT
+  if [[ $project_attempted == true ]]; then
+    python3 - "$source_root/tests/project-activation-smoke.py" "$slug" <<'PY' || result=1
+import runpy
+import sys
+support = runpy.run_path(sys.argv[1])
+if sys.argv[2] in support['registry']():
+    support['delete'](sys.argv[2])
+PY
+  fi
+  if [[ $fixture_created == true ]]; then rm -- "$fixture" || result=1; fi
+  if [[ $root_created == true ]]; then sudo rm -rf -- "$root" || result=1; fi
+  if [[ $user_created == true ]]; then sudo userdel "$account" || result=1; fi
+  if [[ $workspace_created == true ]]; then sudo rmdir /workspace || result=1; fi
+  if [[ $ca_created == true ]]; then sudo rm -- "$ca" || result=1; fi
+  sudo cp -- "$old_hosts" /etc/hosts || result=1
+  rm -- "$old_hosts" || result=1
+  sudo test ! -e /etc/devstack/paperclip-pc01.json || result=1
+  exit "$result"
+}
+trap cleanup EXIT
+
+mkdir -p "$HOME/projects" "$HOME/.local/bin"
+ln -sf "$(command -v node)" "$HOME/.local/bin/node"
+ln -sf "$(command -v npm)" "$HOME/.local/bin/npm"
+composer global require laravel/installer --no-interaction --no-ansi --no-progress --prefer-dist
+bash scripts/build-frontend.sh
+printf '2\nDISABLE\n' | sudo bash scripts/install.sh --core-only
+[[ $(jq -er '.revision' /opt/devstack/core-release.json) == "$revision" ]]
+for module in project_executor paperclip_native_exec project_executor_sessions paperclip_pc01; do
+  cmp "$source_root/daemon/$module.py" "/opt/devstack/daemon/$module.py"
+done
+printf 'allow-passwordless\n' | sudo tee /etc/devstack/engine-access.mode >/dev/null
+sudo install -m 0644 /var/lib/devstack/ca/rootCA.pem "$ca"
+ca_created=true
+printf '127.0.0.1 devstack.test %s.test\n' "$slug" | sudo tee -a /etc/hosts >/dev/null
+if [[ ! -e /workspace ]]; then
+  sudo mkdir -m 0755 /workspace
+  workspace_created=true
+fi
+[[ -d /workspace && ! -L /workspace && $(stat -c '%u %a' /workspace) == '0 755' && -z $(ls -A /workspace) ]]
+
+sudo mkdir -m 0755 -- "$root"
+root_created=true
+sudo useradd --system --user-group --no-create-home --home-dir "$root/private" --shell /usr/sbin/nologin "$account"
+user_created=true
+sudo install -d -o "$account" -g "$account" -m 0700 "$root/private" "$root/private/codex" "$root/private/runner"
+sudo install -o root -g root -m 0755 "$runner" "$root/paperclip-runnerd"
+sudo install -o root -g root -m 0644 tests/fixtures/paperclip-pc01/native-php-login-owner.py "$root/owner.py"
+project_attempted=true
+project=$(python3 - "$source_root/tests/project-activation-smoke.py" "$slug" <<'PY'
+import runpy
+import sys
+
+support = runpy.run_path(sys.argv[1])
+slug = sys.argv[2]
+assert slug not in support['registry']()
+support['wait_manager']()
+support['create'](slug, laravel=True, starter_kit='none', local_mail=False)
+project = support['wait_installer'](slug)
+assert support['pilot']('activate', slug)['project_id'] == project
+checkout = support['PROJECTS'] / slug
+checkout.chmod(0o700)
+# Exercise the standard Laravel Artisan/Collision PHPUnit subprocess, not a stub.
+with (checkout / 'tests/Unit/DevStackNativePhpEnvironmentTest.php').open('x') as fixture:
+    fixture.write('''<?php
+namespace Tests\\Unit;
+
+use PHPUnit\\Framework\\TestCase;
+
+final class DevStackNativePhpEnvironmentTest extends TestCase
+{
+    public function test_exec_server_php_runtime(): void
+    {
+        $this->assertNotSame('', PHP_BINARY);
+        $this->assertSame('/etc/php/devstack-cli', getenv('PHP_INI_SCAN_DIR'));
+        $this->assertTrue(extension_loaded('iconv'));
+    }
+}
+''')
+print(project)
+PY
+)
+digest="sha256:$(sha256sum "$runner" | cut -d' ' -f1)"
+jq -n --arg revision "$revision" --arg project "$project" --arg digest "$digest" --argjson developer_uid "$UID" \
+  '{revision:$revision,project:$project,digest:$digest,developer_uid:$developer_uid}' \
+  | sudo install -o root -g root -m 0600 /dev/stdin "$root/installed.json"
+cp tests/fixtures/paperclip-pc01/native-php-login.test.ts "$fixture"
+fixture_created=true
+cmp tests/fixtures/paperclip-pc01/native-php-login.test.ts "$fixture"
+(
+  cd "$paperclip/packages/paperclip-runner"
+  pnpm --filter @paperclipai/paperclip-eval-kernel build
+  DEVSTACK_INSTALLED_NATIVE_CI=1 pnpm exec vitest run src/live/devstack-installed-php-login.test.ts --maxWorkers 1
+)
