@@ -56,9 +56,12 @@ jobs:
           trap 'git restore -- scripts/devstackd.service' EXIT
           printf '2\nDISABLE\n' | sudo bash tests/noble-fixture-apt.sh bash -c '
             mkcert() {
-              cmp scripts/devstackd.service /opt/devstack/scripts/devstackd.service
-              printf "\n# CI: checkout unit modified after staging\n" |
-                runuser -u "$SUDO_USER" -- tee -a scripts/devstackd.service >/dev/null
+              # The second certificate also invokes mkcert; mutate the checkout only once.
+              if ! grep -Fxq "# CI: checkout unit modified after staging" scripts/devstackd.service; then
+                cmp scripts/devstackd.service /opt/devstack/scripts/devstackd.service || return 1
+                printf "\n# CI: checkout unit modified after staging\n" |
+                  runuser -u "$SUDO_USER" -- tee -a scripts/devstackd.service >/dev/null || return 1
+              fi
               command mkcert "$@"
             }
             export -f mkcert

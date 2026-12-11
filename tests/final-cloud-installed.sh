@@ -40,6 +40,7 @@ printf '127.0.0.1 devstack.test core-baseline.test\n' | sudo tee -a /etc/hosts
 # Disposable Linux DNS fixture only. It cannot certify WSL/Windows resolution.
 if [[ $1 == fresh ]]; then
   printf '127.0.0.1 devstack.local\n' | sudo tee -a /etc/hosts
+  sudo /usr/bin/python3 -I -B /opt/devstack/daemon/devstackd.py --refresh-panel-domains
   sudo /usr/bin/python3 -I -B /opt/devstack/scripts/list-domains.py --panel-domains-v2 \
     | diff -u <(printf 'devstack.local\ndevstack.test\n') -
   sudo /usr/bin/python3 -I -B /opt/devstack/scripts/list-domains.py \
