@@ -42,7 +42,7 @@ bash scripts/bootstrap-ubuntu.sh
 
 Follow the authentication prompt. Review privileged installation scripts before running them.
 
-Complete the [Windows integration](docs/INSTALL-WINDOWS-WSL.md#3-windows-integration) to configure local certificate trust and domain synchronization. With Ubuntu running, open **https://devstack.test** in your browser.
+Complete the [Windows integration](docs/INSTALL-WINDOWS-WSL.md#3-windows-integration) to configure local certificate trust and domain synchronization. On a fresh installation, open **https://devstack.local** with Ubuntu running. Existing installations remain on their previously configured address until migration.
 
 For existing installations, follow the [update guide](docs/UPGRADING.md).
 
@@ -67,7 +67,7 @@ Create a project in the dashboard. The folder identifier follows the project nam
 
 ## Installable app and notifications
 
-DevStack is installable as a PWA from Edge at https://devstack.test. It uses
+On a fresh installation, DevStack is installable as a PWA from Edge at https://devstack.local. It uses
 the same authenticated panel, with its own Start/taskbar icon and window.
 The header bell opens the local event history. Read, delete individual
 entries or clear all without touching projects or Mailpit. Toasts continue

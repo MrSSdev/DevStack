@@ -17,7 +17,7 @@ function devstack_paperclip_read(callable $respond): never
 
 function devstack_paperclip_stop(array $body, ?string $origin, callable $respond): never
 {
-    if (!devstack_ai_admin() || $origin !== 'https://devstack.test') {
+    if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
         $respond(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem i żądanie z panelu DevStack.']);
     }
     $project = $body['project_id'] ?? null;
@@ -55,7 +55,7 @@ function devstack_paperclip_stop(array $body, ?string $origin, callable $respond
 
 function devstack_paperclip_access(array $body, ?string $origin, callable $respond): never
 {
-    if (!devstack_ai_admin() || $origin !== 'https://devstack.test') {
+    if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
         $respond(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem i żądanie z panelu DevStack.']);
     }
     $project = $body['project_id'] ?? null;
@@ -104,7 +104,7 @@ function devstack_paperclip_access(array $body, ?string $origin, callable $respo
 
 function devstack_paperclip_maintenance(array $body, ?string $origin, callable $respond): never
 {
-    if (!devstack_ai_admin() || $origin !== 'https://devstack.test') {
+    if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
         $respond(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem i żądanie z panelu DevStack.']);
     }
     $action = $body['action'] ?? null;

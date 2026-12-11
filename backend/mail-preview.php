@@ -3,12 +3,12 @@ declare(strict_types=1);
 
 // A separate opaque-origin document, not HTML injected into the dashboard.
 // Keep this response policy independent of the normal panel's strict CSP.
-function devstack_mail_preview_policy(bool $externalImages): string
+function devstack_mail_preview_policy(bool $externalImages, string $panelOrigin): string
 {
     return "default-src 'none'; sandbox allow-popups allow-popups-to-escape-sandbox; script-src 'none'; style-src 'unsafe-inline'; img-src data:" .
         ($externalImages ? " https:" : "") .
         "; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; " .
-        "form-action 'none'; base-uri 'none'; frame-ancestors https://devstack.test";
+        "form-action 'none'; base-uri 'none'; frame-ancestors {$panelOrigin}";
 }
 
 function devstack_preview_escape(string $value): string

@@ -5,6 +5,20 @@ require_once __DIR__ . '/../backend/security.php';
 function check(bool $ok, string $message): void {
     if (!$ok) { fwrite(STDERR, "FAIL: {$message}\n"); exit(1); }
 }
+foreach (['devstack.test', 'devstack.local'] as $host) {
+    $_SERVER['HTTP_HOST'] = $host;
+    $_SERVER['SERVER_NAME'] = $host;
+    check(devstack_is_panel_origin('https://' . $host), 'Exact browser origin matches its panel vhost');
+    check(!devstack_is_panel_origin('http://' . $host), 'HTTP origin rejected');
+    check(!devstack_is_panel_origin('https://' . $host . ':444'), 'Unexpected port rejected');
+    check(!devstack_is_panel_origin('https://' . ($host === 'devstack.test' ? 'devstack.local' : 'devstack.test')),
+        'Other panel origin rejected');
+}
+$_SERVER['SERVER_NAME'] = 'devstack.test';
+check(devstack_panel_origin() === null, '.local Host must match the server-selected vhost');
+$_SERVER['HTTP_HOST'] = 'paperclip.local';
+check(!devstack_is_panel_origin(null) && devstack_panel_origin() === null, 'Paperclip host and absent origin denied');
+unset($_SERVER['HTTP_HOST'], $_SERVER['SERVER_NAME']);
 $_SESSION = ['csrf' => str_repeat('a', 64)];
 check(devstack_csrf_valid(str_repeat('a', 64)), 'Valid token');
 check(!devstack_csrf_valid(str_repeat('b', 64)), 'Incorrect token');

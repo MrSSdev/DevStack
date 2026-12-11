@@ -29,13 +29,13 @@ DAEMON = ('devstackd.py', 'llama_cpp_protocol.py', 'llama_cpp_transport.py', 'lo
           'programmer_browser.cjs', 'programmer_browser_client.cjs', 'project_runtime_identity.py', 'project_idmap.py',
           'project_mounts.py', 'project_access.py', 'project_data_views.py', 'project_runtime.py',
           'project_http.py', 'project_lifecycle.py', 'managed_services.py', 'service-catalog.json',
-          'windows_widgets_version.py')
+          'windows_widgets_version.py', 'panel_domains.py')
 SCRIPTS = ('notifications-worker.php', 'devstack-notifications.service', 'devstack-notifications.timer',
            'devstackd.service', 'devstack-paperclip.socket', 'devstack-paperclip-instance.service',
            'devstack-paperclip-native.socket', 'devstack-paperclip-native-instance.service', 'devstack-paperclip-native-nginx.conf',
            'apply-update.sh', 'devstack-baseline.py', 'list-domains.py',
            'watch-domains.py', 'set-password.php', 'configure-auth.php', 'core-release.py',
-           'read-windows-widgets.ps1')
+           'read-windows-widgets.ps1', 'devstack-browser-local-nginx.conf', 'install-browser-local.sh')
 INSTALLERS = ('README.md', 'catalog.json', 'common.py', 'registry.py', 'runner.py',
               'laravel/README.md', 'laravel/__init__.py', 'laravel/adapter.py')
 STATIC = ('index.html', 'sw.js', 'manifest.webmanifest', 'pwa/icon-192.png',

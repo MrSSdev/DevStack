@@ -157,5 +157,8 @@ if [[ "$project_services" -eq 1 ]]; then
     systemctl --no-pager is-active "$service"
   done
 fi
-printf '\nDevStack installed on WSL. Run windows/sync-hosts.ps1 as Windows Administrator.\n'
+printf '[browser] Provisioning the default local HTTPS panel with the existing CA...\n'
+/bin/bash /opt/devstack/scripts/install-browser-local.sh
+printf '\nDevStack browser: https://devstack.local (after normal Windows setup).\n'
+printf 'Run windows/setup-windows.ps1 as Windows Administrator. The protected Runner retains devstack.test.\n'
 printf 'Protect /var/lib/devstack/ca/rootCA-key.pem and all secret/state files.\n'

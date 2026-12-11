@@ -79,9 +79,21 @@ def installed(phase, revision):
             assert dashboard.headers['x-devstack-core'] == expected['core-release.json']
             footer.get_by_text(f'DevStack {version} · {revision[:7]}', exact=True).click()
             expect(footer.get_by_text(revision, exact=True)).to_be_visible()
+        browser_panel = {}
+        if phase in ('fresh', 'fresh-updated', 'upgraded', 'later'):
+            local = page.goto('https://devstack.local/')
+            assert local.status == 200 and local.security_details()['protocol'].startswith('TLS')
+            assert local.headers['x-devstack-core'] == expected['core-release.json']
+            expect(footer.get_by_text(f'DevStack {version} · {revision[:7]}', exact=True)).to_be_visible()
+            # This reserved browser hostname must not proxy the native Runner path.
+            runner_path = '/api/runner/v1/connect/12345678-1234-1234-1234-123456789abc'
+            assert page.request.get('https://devstack.local' + runner_path).status == 404
+            browser_panel = {'browserPanel': 'https://devstack.local',
+                             'browserTls': local.security_details()['protocol'],
+                             'legacyCoreStillTrusted': True, 'browserRunnerRouteRejected': True}
         evidence(phase + '.json', {'installedRevision': revision, 'version': version, 'payloadFingerprint': fingerprint,
                                    'services': services, 'tls': dashboard.security_details()['protocol'],
-                                   'dashboardStatus': dashboard.status, 'versionsStatus': api.status})
+                                   'dashboardStatus': dashboard.status, 'versionsStatus': api.status, **browser_panel})
         browser.close()
 
 

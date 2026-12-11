@@ -18,12 +18,12 @@ const id='mail-'+mailId
 const route='/#/mail/'+mailId
 const source=readFileSync(new URL('../public/sw.js',import.meta.url),'utf8')
 
-function worker(existing=false){
+function worker(existing=false, origin=base){
   const listeners=new Map()
   const calls=[]
-  const client={url:base+'/#/dashboard',navigate:async url=>{calls.push(['navigate',url]);return client},focus:async()=>calls.push(['focus'])}
+  const client={url:origin+'/#/dashboard',navigate:async url=>{calls.push(['navigate',url]);return client},focus:async()=>calls.push(['focus'])}
   const self={
-    location:{origin:base},navigator:{},
+    location:{origin},navigator:{},
     registration:{showNotification:async(title,options)=>calls.push(['show',title,options])},
     clients:{matchAll:async()=>existing?[client]:[],openWindow:async url=>calls.push(['open',url])},
     addEventListener:(type,handler)=>listeners.set(type,handler)
@@ -49,6 +49,13 @@ test('existing window is focused and older notifications recover the ID from the
   const w=worker(true)
   await w.dispatch('notificationclick',{notification:{tag:'devstack-'+id,data:{route},close(){}}})
   assert.deepEqual(w.calls,[['navigate',base+route+'?notice='+id],['focus']])
+})
+
+test('a .local PWA opens its own HTTPS origin without targeting the private legacy host',async()=>{
+  const origin='https://devstack.local'
+  const w=worker(true,origin)
+  await w.dispatch('notificationclick',{notification:{data:{route,id},close(){}}})
+  assert.deepEqual(w.calls,[['navigate',origin+route+'?notice='+id],['focus']])
 })
 
 test('invalid routes and IDs never navigate outside DevStack or create a read marker',async()=>{

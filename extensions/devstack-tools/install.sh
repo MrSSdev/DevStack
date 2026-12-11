@@ -35,6 +35,13 @@ if [[ -f /opt/devstack/daemon/devstackd.py ]]; then
   fi
   sudo -- /usr/bin/python3 -I /opt/devstack/daemon/devstackd.py --trust-wsl-ca
 fi
+# Older Core builds do not publish a versioned panel inventory.
+refresh_panel_hosts() {
+  [[ -f /opt/devstack/daemon/panel_domains.py ]] || return 0
+  if ! sudo -- /usr/bin/python3 -I -B /opt/devstack/daemon/devstackd.py --refresh-panel-domains; then
+    echo 'DevStack Hosts reconciliation failed; rerun the Tools update after checking Core.' >&2
+  fi
+}
 # Hash the actual distribution files, not the DevStack commit or project tree.
 mail_files=(mail/cli.py mail/contract.py mail/mailpit.py mail/message.py)
 skill_files=(skills/devstack-tools/SKILL.md skills/devstack-tools/references/mail.md
@@ -46,6 +53,7 @@ for file in "${files[@]}"; do
 done
 build="$(cd "$src" && sha256sum -- "${files[@]}" | sha256sum | cut -d' ' -f1)"
 if ! $force && ! $deps && [[ -f "$base/current/BUILD" ]] && [[ "$(cat "$base/current/BUILD")" == "$build" ]]; then
+  refresh_panel_hosts
   echo 'DevStack Tools is already at this build. Use --force to repair.'
   exit 0
 fi
@@ -105,4 +113,5 @@ JS
 rm -rf -- "$payload/browsers/.links"
 cd "$src"
 sudo -- /bin/bash "$src/publish.sh" publish "$stage" "$node_bin"
+refresh_panel_hosts
 echo "DevStack Tools installed in $base/bin: playwright, playwright-cli, devstack-mail"

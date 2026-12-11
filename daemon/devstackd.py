@@ -2435,6 +2435,29 @@ if __name__ == '__main__':
             print(install_wsl_ca({})['message'])
         except (RuntimeError, InputError, OSError) as exc:
             sys.exit(str(exc))
+    elif sys.argv[1:] in (['--refresh-panel-domains'], ['--require-core-browser-domain']):
+        if os.environ.get('SUDO_USER') != config()['dev_user']:
+            sys.exit('Run as the configured developer via sudo.')
+        from panel_domains import INVENTORY_FILE, publish
+        from project_executor_sessions import update_read_lock
+        from project_pilot import registry_lock
+
+        required = sys.argv[1:] == ['--require-core-browser-domain']
+        try:
+            with update_read_lock():
+                reconcile, message = publish(STATE_FILE.parent / INVENTORY_FILE, write_json_atomic,
+                                             lambda: registry_lock(blocking=False),
+                                             core_attempts=4 if required else 1)
+            print(message)
+            if not reconcile and required:
+                sys.exit(1)
+            if reconcile:
+                warning = request_windows_hosts_sync()
+                if warning:
+                    print(warning.strip(), file=sys.stderr)
+        except (RuntimeError, ValueError, OSError) as exc:
+            sys.exit(str(exc))
+
     elif len(sys.argv) == 1:
         serve()
     else:
