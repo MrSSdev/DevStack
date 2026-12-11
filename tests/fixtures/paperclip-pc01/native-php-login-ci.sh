@@ -94,12 +94,14 @@ project = support['wait_installer'](slug)
 assert support['pilot']('activate', slug)['project_id'] == project
 checkout = support['PROJECTS'] / slug
 checkout.chmod(0o700)
-# Exercise the standard Laravel Artisan/Collision PHPUnit subprocess, not a stub.
-with (checkout / 'tests/Unit/DevStackNativePhpEnvironmentTest.php').open('x') as fixture:
-    fixture.write('''<?php
-namespace Tests\\Unit;
+# Exercise standard Artisan/Collision and stock Laravel Blade compilation.
+with (checkout / 'resources/views/devstack-native-large.blade.php').open('x') as view:
+    view.write('<p>DevStack native Blade fixture row</p>\n' * 1800 + '{{ $proof }}')
+with (checkout / 'tests/Feature/DevStackNativePhpEnvironmentTest.php').open('x') as fixture:
+    fixture.write(r'''<?php
+namespace Tests\Feature;
 
-use PHPUnit\\Framework\\TestCase;
+use Tests\TestCase;
 
 final class DevStackNativePhpEnvironmentTest extends TestCase
 {
@@ -109,6 +111,17 @@ final class DevStackNativePhpEnvironmentTest extends TestCase
             && realpath(PHP_BINARY) === realpath('/usr/bin/php'));
         $this->assertSame('/etc/php/devstack-cli', getenv('PHP_INI_SCAN_DIR'));
         $this->assertTrue(extension_loaded('iconv'));
+
+        $source = resource_path('views/devstack-native-large.blade.php');
+        $compiled = app('blade.compiler')->getCompiledPath($source);
+        $rows = str_repeat("<p>DevStack native Blade fixture row</p>\n", 1800);
+        $this->assertFileDoesNotExist($compiled);
+        $html = view()->file($source, ['proof' => '<native-writer-ok>'])->render();
+        $this->assertSame(hash('sha256', $rows . '&lt;native-writer-ok&gt;'), hash('sha256', $html));
+        $this->assertFileExists($compiled);
+        $this->assertGreaterThan(64 * 1024, filesize($compiled));
+        $this->assertSame(hash('sha256', $rows),
+            hash('sha256', substr(file_get_contents($compiled), 0, strlen($rows))));
     }
 }
 ''')

@@ -1,5 +1,7 @@
+import fcntl
 import json
 import os
+import resource
 import socket
 import stat
 import subprocess
@@ -7,7 +9,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -296,6 +298,68 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         worker, _ = self.pair()
         with self.assertRaisesRegex(ValueError, 'Unverified native Exec Server peer'):
             native.root_peer(worker)
+
+    def test_only_writable_checkout_adopts_developer_limit_without_inherited_log(self):
+        from project_executor import DEVELOPER_FILE_BYTES as developer, EXECUTOR_FILE_BYTES as small
+
+        for readonly, limits, allowed in (
+                (True, (small, small), True),
+                (False, (small, developer), True),
+                (True, (small, developer), False),
+                (False, (small, small), False),
+                (False, (developer, developer), False)):
+            with self.subTest(readonly=readonly, limits=limits), ExitStack() as stack:
+                events = []
+                descriptor = stack.enter_context(open(os.devnull, 'rb')).fileno()
+                expected_exec = ['/usr/bin/bwrap']
+                endpoint = Path('/run/test-native-socket')
+                mapping, marker = object(), {'run_id': 'fixture'}
+                endpoint_seen = stack.enter_context(patch.object(
+                    native, 'attach_checkout_stdio', side_effect=lambda _: events.append('attach')))
+                drop = stack.enter_context(patch(
+                    'project_executor.drop_credentials', side_effect=lambda _: events.append('drop')))
+                stack.enter_context(patch(
+                    'project_executor.socket_filter', return_value=os.dup(descriptor)))
+                stack.enter_context(patch('paperclip_pc01.require_worker_window'))
+                stack.enter_context(patch('project_executor_sessions.native_lease_socket', return_value=endpoint))
+                stack.enter_context(patch.object(native, 'checkout_command', return_value=expected_exec))
+                inherited = stack.enter_context(
+                    patch.object(resource, 'getrlimit', return_value=limits, side_effect=lambda _: (
+                        events.append('bounds') or limits)))
+
+                def detach(fd, target):
+                    self.assertEqual(target, 2)
+                    self.assertTrue(os.path.samestat(os.fstat(fd), os.stat(os.devnull)))
+                    self.assertEqual(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE, os.O_WRONLY)
+                    events.append('detach')
+
+                redirect = stack.enter_context(patch.object(native.os, 'dup2', side_effect=detach))
+                promote = stack.enter_context(patch.object(
+                    resource, 'setrlimit', side_effect=lambda *_: events.append('promote')))
+                stack.enter_context(patch.object(native.os, 'chdir'))
+                execute = stack.enter_context(patch(
+                    'project_mounts.exec_pinned', side_effect=lambda *_: events.append('exec')))
+                launch = native.prepare_checkout(stack, descriptor, mapping, marker, readonly=readonly)
+                self.assertEqual(events, [])
+                if not allowed:
+                    with self.assertRaisesRegex(ValueError, 'unexpected file bounds'):
+                        launch()
+                    execute.assert_not_called()
+                else:
+                    launch()
+                    self.assertEqual(execute.call_args.args[0], expected_exec)
+                inherited.assert_called_once_with(resource.RLIMIT_FSIZE)
+                endpoint_seen.assert_called_once_with(endpoint)
+                drop.assert_called_once_with(mapping)
+                expected = ['attach', 'drop', 'bounds']
+                if allowed and not readonly:
+                    redirect.assert_called_once()
+                    promote.assert_called_once_with(resource.RLIMIT_FSIZE, (developer, developer))
+                    expected += ['detach', 'promote']
+                else:
+                    redirect.assert_not_called()
+                    promote.assert_not_called()
+                self.assertEqual(events, expected + (['exec'] if allowed else []))
 
     def test_stock_exec_argv_uses_the_required_checkout_mount(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

@@ -356,6 +356,37 @@ class JournalTests(unittest.TestCase):
                 stop.assert_not_called()
                 restore.assert_not_called()
 
+    def test_file_size_unit_bounds_keep_outer_cap_and_only_extend_native_developer(self):
+        from paperclip_codex_fixture import APP_FILE_BYTES
+        from paperclip_native_exec import MODE
+        from paperclip_pc01 import AGENT, CODEX_MODE, CODEX_SUBSCRIPTION
+
+        small = str(sessions.EXECUTOR_FILE_BYTES)
+        developer = str(sessions.DEVELOPER_FILE_BYTES)
+        for mode, profile, terminal, expected in (
+                (MODE, 'developer', False, f'{small}:{developer}'),
+                (MODE, 'read-only', False, small),
+                ('probe', 'developer', False, small),
+                ('late-write', 'developer', False, small),
+                (CODEX_MODE, 'developer', False, f'{small}:{developer}'),
+                (CODEX_SUBSCRIPTION, 'read-only', False, f'{small}:{APP_FILE_BYTES}'),
+                (None, 'developer', False, small),
+                (None, 'developer', True, developer)):
+            with self.subTest(mode=mode, profile=profile, terminal=terminal):
+                entry = authorized(agent=AGENT if mode else 'test-developer')
+                entry['request']['profile'] = profile
+                session = sessions.DurableSession(self.base, SID, entry)
+                marker = None if mode is None else {
+                    'mode': mode, 'deadline': sessions.time.clock_gettime_ns(sessions.time.CLOCK_BOOTTIME) + 10**9,
+                }
+                with (patch.object(sessions, 'paperclip_run', return_value=marker),
+                      patch.object(sessions.os.path, 'lexists', return_value=terminal),
+                      patch.object(sessions, 'run') as invoke):
+                    session.enqueue()
+                args = invoke.call_args.args[0]
+                self.assertEqual([arg for arg in args if arg.startswith('--property=LimitFSIZE=')],
+                                 ['--property=LimitFSIZE=' + expected])
+
     def test_schema_checks_launch_evidence_and_foreign_ids(self):
         for changes in ({'invocation': INVOCATION}, {'identity': [False, 123]},
                         {'state': 'starting'}, {'state': 'failed', 'reason': 'invented'},

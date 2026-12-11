@@ -613,10 +613,10 @@ class DurableSession(RegisteredSession):
 
             runtime = (f'{worker_runtime_ms(paperclip)}ms' if paperclip['mode'] == NATIVE_EXEC
                        else f"{worker_seconds(paperclip['mode'])}s")
-            if paperclip['mode'] == CODEX_MODE:
-                # The trusted launcher retains the baseline soft limit. It
-                # sets distinct hard limits for the App Server, fake provider,
-                # and exact Developer checkout before running their programs.
+            if (paperclip['mode'] == CODEX_MODE
+                    or paperclip['mode'] == NATIVE_EXEC and self.request()['profile'] == 'developer'):
+                # The trusted launcher keeps the baseline soft limit. Only the
+                # exact Developer checkout adopts the existing write bound.
                 file_limit += ':' + str(DEVELOPER_FILE_BYTES)
             elif paperclip['mode'] == CODEX_SUBSCRIPTION:
                 from paperclip_codex_fixture import APP_FILE_BYTES

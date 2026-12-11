@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import resource
 import select
 import socket
 import stat
@@ -496,7 +497,7 @@ def checkout_command(view_fd, filter_fd, *, readonly):
 def prepare_checkout(resources, view_fd, mapping, marker, *, readonly):
     from types import SimpleNamespace
     from paperclip_pc01 import require_worker_window
-    from project_executor import drop_credentials, socket_filter
+    from project_executor import DEVELOPER_FILE_BYTES, EXECUTOR_FILE_BYTES, drop_credentials, socket_filter
     from project_executor_sessions import native_lease_socket
     from project_mounts import exec_pinned
 
@@ -514,6 +515,15 @@ def prepare_checkout(resources, view_fd, mapping, marker, *, readonly):
             raise ValueError('Native Exec Server lease is unavailable')
         attach_checkout_stdio(endpoint)
         drop_credentials(mapping)
+        hard_limit = EXECUTOR_FILE_BYTES if readonly else DEVELOPER_FILE_BYTES
+        if resource.getrlimit(resource.RLIMIT_FSIZE) != (EXECUTOR_FILE_BYTES, hard_limit):
+            raise ValueError('Native Exec Server inherited unexpected file bounds')
+        if not readonly:
+            # fd 2 still leads to the protected unit output file. Keep that
+            # file bounded; stock Exec Server delivers tool stderr over stdio.
+            with open(os.devnull, 'wb', buffering=0) as sink:
+                os.dup2(sink.fileno(), 2)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (hard_limit, hard_limit))
         os.chdir('/')
         exec_pinned(command, pinned)
 

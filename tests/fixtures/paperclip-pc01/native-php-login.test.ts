@@ -20,9 +20,14 @@ const code = 'if (getenv("PATH") !== "/usr/bin:/bin" '
   + '|| !is_executable(PHP_BINARY) || realpath(PHP_BINARY) !== realpath("/usr/bin/php") '
   + '|| !str_contains(php_ini_scanned_files() ?: "", "/etc/php/devstack-cli/") || !function_exists("iconv") '
   + '|| getenv("DEVSTACK_TEST_UNRELATED") !== false || getenv("OPENAI_API_KEY") !== false '
-  + '|| getenv("CODEX_API_KEY") !== false) { exit(17); } echo "php-runtime-ok\n";';
+  + '|| getenv("CODEX_API_KEY") !== false) { exit(17); } '
+  + '$limits = posix_getrlimit(); if (($limits["soft filesize"] ?? null) !== 1073741824 '
+  + '|| ($limits["hard filesize"] ?? null) !== 1073741824) { exit(18); } echo "php-runtime-ok\n";';
 const probe = "shopt -q login_shell && php -r '" + code + "'";
-const steps = [probe, probe + " && php artisan test --filter=test_exec_server_php_runtime --no-ansi"];
+const steps = [
+  probe + " && printf '%s%s\\n' 'native-command-' 'stderr-ok' >&2",
+  probe + " && php artisan test --filter=test_exec_server_php_runtime --no-ansi",
+];
 
 it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
   "runs normal login-shell PHP and Artisan through the installed native Codex path and settles", async () => {
@@ -60,13 +65,14 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
           expect(typeof previous?.output).toBe("string");
           const output = String(previous?.output).replace(/\x1b\[[0-9;]*m/g, "");
           expect(output).toContain("php-runtime-ok");
+          if (step === 1) expect(output.split(/\r?\n/)).toContain("native-command-stderr-ok");
           if (step === 2) {
             // Artisan runs Pest non-interactively in this fixture. Require
             // exactly one real machine report, not prose echoed by a tool.
             const reports = output.split(/\r?\n/).map(line => line.trim()).filter(line => line.startsWith("{"));
             expect(reports).toHaveLength(1);
             const summary: unknown = JSON.parse(reports[0]!);
-            expect(summary).toEqual({ tool: "pest", result: "passed", tests: 1, passed: 1, assertions: 3,
+            expect(summary).toEqual({ tool: "pest", result: "passed", tests: 1, passed: 1, assertions: 8,
               duration_ms: expect.any(Number) });
           }
           expect(observed.has(step - 1)).toBe(false);
@@ -185,7 +191,7 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
       owner?.stdin?.end("stop\n");
       expect((await ownerDone)?.code).toBe(0);
       expect(settled).toBe(true);
-      console.info("PASS two native login-shell calls, PHP runtime and real Artisan child (1 test / 3 assertions), exact settlement");
+      console.info("PASS two native login-shell calls, command stderr, PHP runtime, real Artisan child and >64 KiB Blade compile (1 test / 8 assertions), exact settlement");
     } finally {
       owner?.stdin?.end();
       model.closeAllConnections();
