@@ -17,7 +17,9 @@ $hosts = Join-Path $env:WINDIR 'System32\drivers\etc\hosts'
 $backup = 'C:\DevStack\Hosts\hosts-before-last-sync.bak'
 
 function Invoke-DevStackHostsSync {
-    $rawDomains = @(& $wsl -d Ubuntu-26.04 -u root -- python3 /opt/devstack/scripts/list-domains.py)
+    # Older Core ignores the capability flag and emits the same legacy list.
+    # Older Windows bundles do not send the flag and never receive .local rows.
+    $rawDomains = @(& $wsl -d Ubuntu-26.04 -u root -- /usr/bin/python3 -I -B /opt/devstack/scripts/list-domains.py --panel-domains-v2)
     if ($LASTEXITCODE -ne 0) { throw 'Cannot read WSL DevStack domains.' }
     $domains = @($rawDomains | ForEach-Object { [string]$_ } | Where-Object { $_.Trim() -ne '' } | ForEach-Object { $_.Trim() })
     if ($domains.Count -eq 0) { throw 'Empty domain list.' }

@@ -1,5 +1,7 @@
+import fcntl
 import json
 import os
+import resource
 import socket
 import stat
 import subprocess
@@ -7,7 +9,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -141,7 +143,14 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         content = json.dumps({'auth_mode': 'chatgpt', 'tokens': {
             'id_token': 'fixture', 'access_token': 'fixture', 'refresh_token': 'fixture', 'account_id': 'fixture',
         }})
-        for case, read_only in (('ro', True), ('rw', False), ('existing_config', True)):
+        for case, read_only, limits, lease_ms, runtime_ms in (
+            ('ro', True, {}, 120_000, '120000'),
+            ('rw', False, {'maxRuntimeMs': 180_000, 'maxLifetimeMs': 180_000}, 120_000, '120000'),
+            ('short_runtime', False, {'maxRuntimeMs': 45_000, 'maxLifetimeMs': 90_000}, 120_000, '45000'),
+            ('short_lifetime', False, {'maxRuntimeMs': 90_000, 'maxLifetimeMs': 45_000}, 120_000, '45000'),
+            ('short_lease', False, {'maxRuntimeMs': 90_000, 'maxLifetimeMs': 45_000}, 30_999, '30999'),
+            ('existing_config', True, {}, 120_000, '120000'),
+        ):
             with self.subTest(case=case):
                 home = root / case
                 home.mkdir(mode=0o700)
@@ -161,8 +170,12 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                     self.assertFalse(tomllib.loads((home / 'environments.toml').read_text())['include_local'])
                     yield object()
 
+                def launch_native_runner(_app, spawn, **_):
+                    self.assertTrue((home / 'auth.json').is_file(), 'runtime computed before credential staging')
+                    return spawn(lease_ms)
+
                 reservation = SimpleNamespace(_assignment=task, _grant_binding=(None, binding), exec_server=exec_server,
-                                              launch_native_runner=lambda _app, spawn, **_: spawn(),
+                                              launch_native_runner=launch_native_runner,
                                               fence=lambda: None, native_host_drained=lambda: None)
                 relay = nullcontext((None, home / native.RELAY_SOCKET))
                 with (patch.object(native, 'relay_listener', return_value=relay),
@@ -170,7 +183,8 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                       patch.object(native, 'spawn_runner') as spawn,
                       patch.object(native, 'drain_native_runner') as drain):
                     launch = native.launch_runner(reservation, None, host, ticket='fixture', identity=identity,
-                                                  version='fixture', managed_auth=auth, observe_pre_spawn=phases.append)
+                                                  version='fixture', managed_auth=auth, launch_limits=limits,
+                                                  observe_pre_spawn=phases.append)
                     if case == 'existing_config':
                         with self.assertRaises(FileExistsError), launch:
                             self.fail('unexpected Runner launch')
@@ -181,6 +195,8 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                     else:
                         with launch:
                             spawn.assert_called_once()
+                            argv = spawn.call_args.args[0]
+                            self.assertEqual(argv[argv.index('--max-runtime-ms') + 1], runtime_ms)
                             self.assertEqual(spawn.call_args.args[2].get('PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR'),
                                              '1' if read_only else None)
                             self.assertEqual(set(p.name for p in home.iterdir()),
@@ -239,7 +255,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                         raise subprocess.CalledProcessError(1, 'fixture-reap')
 
                 reservation = SimpleNamespace(_assignment=task, _grant_binding=(None, binding), exec_server=exec_server,
-                                              launch_native_runner=lambda _app, spawn, **_: spawn(),
+                                              launch_native_runner=lambda _app, spawn, **_: spawn(120_000),
                                               fence=lambda: events.append('fence'),
                                               native_host_drained=lambda: events.append('host proof'))
                 runner = SimpleNamespace(pid=234, wait=lambda **_: events.append('runner wait'))
@@ -282,6 +298,68 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         worker, _ = self.pair()
         with self.assertRaisesRegex(ValueError, 'Unverified native Exec Server peer'):
             native.root_peer(worker)
+
+    def test_only_writable_checkout_adopts_developer_limit_without_inherited_log(self):
+        from project_executor import DEVELOPER_FILE_BYTES as developer, EXECUTOR_FILE_BYTES as small
+
+        for readonly, limits, allowed in (
+                (True, (small, small), True),
+                (False, (small, developer), True),
+                (True, (small, developer), False),
+                (False, (small, small), False),
+                (False, (developer, developer), False)):
+            with self.subTest(readonly=readonly, limits=limits), ExitStack() as stack:
+                events = []
+                descriptor = stack.enter_context(open(os.devnull, 'rb')).fileno()
+                expected_exec = ['/usr/bin/bwrap']
+                endpoint = Path('/run/test-native-socket')
+                mapping, marker = object(), {'run_id': 'fixture'}
+                endpoint_seen = stack.enter_context(patch.object(
+                    native, 'attach_checkout_stdio', side_effect=lambda _: events.append('attach')))
+                drop = stack.enter_context(patch(
+                    'project_executor.drop_credentials', side_effect=lambda _: events.append('drop')))
+                stack.enter_context(patch(
+                    'project_executor.socket_filter', return_value=os.dup(descriptor)))
+                stack.enter_context(patch('paperclip_pc01.require_worker_window'))
+                stack.enter_context(patch('project_executor_sessions.native_lease_socket', return_value=endpoint))
+                stack.enter_context(patch.object(native, 'checkout_command', return_value=expected_exec))
+                inherited = stack.enter_context(
+                    patch.object(resource, 'getrlimit', return_value=limits, side_effect=lambda _: (
+                        events.append('bounds') or limits)))
+
+                def detach(fd, target):
+                    self.assertEqual(target, 2)
+                    self.assertTrue(os.path.samestat(os.fstat(fd), os.stat(os.devnull)))
+                    self.assertEqual(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE, os.O_WRONLY)
+                    events.append('detach')
+
+                redirect = stack.enter_context(patch.object(native.os, 'dup2', side_effect=detach))
+                promote = stack.enter_context(patch.object(
+                    resource, 'setrlimit', side_effect=lambda *_: events.append('promote')))
+                stack.enter_context(patch.object(native.os, 'chdir'))
+                execute = stack.enter_context(patch(
+                    'project_mounts.exec_pinned', side_effect=lambda *_: events.append('exec')))
+                launch = native.prepare_checkout(stack, descriptor, mapping, marker, readonly=readonly)
+                self.assertEqual(events, [])
+                if not allowed:
+                    with self.assertRaisesRegex(ValueError, 'unexpected file bounds'):
+                        launch()
+                    execute.assert_not_called()
+                else:
+                    launch()
+                    self.assertEqual(execute.call_args.args[0], expected_exec)
+                inherited.assert_called_once_with(resource.RLIMIT_FSIZE)
+                endpoint_seen.assert_called_once_with(endpoint)
+                drop.assert_called_once_with(mapping)
+                expected = ['attach', 'drop', 'bounds']
+                if allowed and not readonly:
+                    redirect.assert_called_once()
+                    promote.assert_called_once_with(resource.RLIMIT_FSIZE, (developer, developer))
+                    expected += ['detach', 'promote']
+                else:
+                    redirect.assert_not_called()
+                    promote.assert_not_called()
+                self.assertEqual(events, expected + (['exec'] if allowed else []))
 
     def test_stock_exec_argv_uses_the_required_checkout_mount(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

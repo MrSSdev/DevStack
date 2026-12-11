@@ -244,6 +244,32 @@ class NativeOwnerTests(unittest.TestCase):
                                       ticket='fixture-ticket', identity={}, version='fixture'):
                 self.fail('Credential-free private PRP launch unexpectedly started')
 
+    def test_acquire_captures_the_exact_short_lease_once_in_boottime(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        scope = {key: str(uuid4()) for key in installed.SCOPE}
+        settings = {'version': 'fixture', 'digest': 'fixture', 'runner': '/fixture/runner',
+                    'runner_user': 'fixture-agent', 'core_user': 'fixture-core'}
+        accounts = {'fixture-agent': SimpleNamespace(pw_uid=1200, pw_gid=1200),
+                    'fixture-core': SimpleNamespace(pw_uid=1201, pw_gid=1201)}
+        expiry = 1_045_000
+        with (patch.object(installed, 'RUNTIME', root),
+              patch.object(installed, 'load_policy', return_value={
+                  'company_id': scope['companyId'], 'agent_id': scope['agentId']}),
+              patch.object(installed, 'verify_local_profile'), patch.object(installed, 'protected_parents'),
+              patch.object(installed, 'protected_control'), patch.object(installed, 'native_resources_present', return_value=False),
+              patch.object(installed.pwd, 'getpwnam', side_effect=accounts.__getitem__),
+              patch.object(installed.os, 'chown'),
+              patch.object(installed.time, 'time_ns', return_value=1_000_000_500_000) as wall,
+              patch.object(installed.time, 'clock_gettime_ns', return_value=500_000_000_000) as boot):
+            allocation = installed.Allocation(settings, scope, str(uuid4()), expiry)
+            self.assertEqual(allocation.expiry, expiry)
+            self.assertEqual(allocation.lease_deadline_ns, 544_999_500_000)
+            # Later wall time can move backward while the remaining lease shrinks.
+            wall.return_value -= 30_000_000_000
+            boot.return_value += 14_000_000_000
+            self.assertEqual(allocation.lease_deadline_ns - boot.return_value, 30_999_500_000)
+            boot.assert_called_once_with(time.CLOCK_BOOTTIME)
+
     def test_private_owner_refuses_missing_and_incomplete_subscription_before_reservation(self):
         import hashlib
 
@@ -258,6 +284,7 @@ class NativeOwnerTests(unittest.TestCase):
         target.host = None
         target.prepared = task, {'runId': str(uuid4())}, account, config, object(), False
         target.expiry = int(time.time() * 1000) + 10_000
+        target.lease_deadline_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) + 10**10
         target.settings = {'version': 'fixture-runner', 'digest': 'fixture-digest'}
         request = {'identity': target.prepared[1], 'ticket': 'fixture-ticket', 'readOnly': True,
                    'gate': {'leaseId': task.lease_id, 'projectId': task.project_id, 'projectAuthDigest': proof,
@@ -284,6 +311,7 @@ class NativeOwnerTests(unittest.TestCase):
             self.assertIs(reserve.call_args.args[0], task)
             self.assertTrue(reserve.call_args.args[0].read_only)
             self.assertIs(reserve.call_args.kwargs['prepared_grant'], target.prepared[4])
+            self.assertEqual(reserve.call_args.kwargs['lease_deadline_ns'], target.lease_deadline_ns)
 
     def test_confirmed_stop_avails_exact_snapshot_but_retirement_waits_for_complete(self):
         target = object.__new__(installed.Allocation)
@@ -474,6 +502,7 @@ with socket.socket() as listener:
         target.id = str(uuid4())
         target.scope = {key: str(uuid4()) for key in installed.SCOPE}
         target.expiry = int(time.time() * 1000) + 10_000
+        target.lease_deadline_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) + 10**10
         target.settings = {'version': 'fixture-runner', 'digest': 'fixture-digest'}
         target.stopped, target.drained = threading.Event(), threading.Event()
         target.completed = False

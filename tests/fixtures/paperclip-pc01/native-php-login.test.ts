@@ -1,0 +1,203 @@
+import { spawn, type ChildProcessByStdio } from "node:child_process";
+import type { Readable, Writable } from "node:stream";
+import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { createInterface } from "node:readline";
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it } from "vitest";
+import { OwnerChannel } from "../../../plugins/sandbox-providers/devstack-native/src/owner-channel.js";
+import { createCapabilityRunnerdCodexTransport } from "./runnerd-codex-transport.js";
+
+const root = "/run/devstack-native-php-ci";
+const executable = join(root, "paperclip-runnerd");
+const home = join(root, "private");
+const code = 'if (getenv("PATH") !== "/usr/bin:/bin" '
+  + '|| getenv("PHP_INI_SCAN_DIR") !== "/etc/php/devstack-cli" || PHP_BINARY === "" '
+  + '|| !is_executable(PHP_BINARY) || realpath(PHP_BINARY) !== realpath("/usr/bin/php") '
+  + '|| !str_contains(php_ini_scanned_files() ?: "", "/etc/php/devstack-cli/") || !function_exists("iconv") '
+  + '|| getenv("DEVSTACK_TEST_UNRELATED") !== false || getenv("OPENAI_API_KEY") !== false '
+  + '|| getenv("CODEX_API_KEY") !== false) { exit(17); } '
+  + '$limits = posix_getrlimit(); if (($limits["soft filesize"] ?? null) !== 1073741824 '
+  + '|| ($limits["hard filesize"] ?? null) !== 1073741824) { exit(18); } echo "php-runtime-ok\n";';
+const probe = "shopt -q login_shell && php -r '" + code + "'";
+const steps = [
+  probe + " && printf '%s%s\\n' 'native-command-' 'stderr-ok' >&2",
+  probe + " && php artisan test --filter=test_exec_server_php_runtime --no-ansi",
+];
+
+it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
+  "runs normal login-shell PHP and Artisan through the installed native Codex path and settles", async () => {
+    const workspace = await mkdtemp(join(tmpdir(), "native-runner-controller-"));
+    const identity = {
+      runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(), runId: randomUUID(),
+      normalizedSessionId: randomUUID(), turnId: randomUUID(), itemId: randomUUID(),
+    };
+    let step = 0;
+    const observed = new Set<number>();
+    let finished!: () => void;
+    let fail!: (error: unknown) => void;
+    const toolsExecuted = new Promise<void>((resolve, reject) => { finished = resolve; fail = reject; });
+    void toolsExecuted.catch(() => undefined);
+    const model = createServer(async (req, res) => {
+      try {
+        if (req.method === "GET" && req.url === "/v1/models") {
+          res.setHeader("Content-Type", "application/json");
+          res.end('{"models":[]}');
+          return;
+        }
+        expect(req.method).toBe("POST");
+        expect(req.url?.split("?")[0]).toBe("/v1/responses");
+        expect(req.headers.authorization).toBeUndefined();
+        let body = "";
+        for await (const chunk of req) {
+          body += chunk;
+          if (body.length > 256_000) throw new Error("Unexpected local model request size");
+        }
+        const message = JSON.parse(body);
+        if (step > 0) {
+          const previous = message.input.find((item: Record<string, unknown>) =>
+            item.type === "function_call_output" && item.call_id === `installed-native-${step - 1}`);
+          expect(previous?.output).toContain("Process exited with code 0");
+          expect(typeof previous?.output).toBe("string");
+          const output = String(previous?.output).replace(/\x1b\[[0-9;]*m/g, "");
+          expect(output).toContain("php-runtime-ok");
+          if (step === 1) expect(output.split(/\r?\n/)).toContain("native-command-stderr-ok");
+          if (step === 2) {
+            // Artisan runs Pest non-interactively in this fixture. Require
+            // exactly one real machine report, not prose echoed by a tool.
+            const reports = output.split(/\r?\n/).map(line => line.trim()).filter(line => line.startsWith("{"));
+            expect(reports).toHaveLength(1);
+            const summary: unknown = JSON.parse(reports[0]!);
+            expect(summary).toEqual({ tool: "pest", result: "passed", tests: 1, passed: 1, assertions: 8,
+              duration_ms: expect.any(Number) });
+          }
+          expect(observed.has(step - 1)).toBe(false);
+          observed.add(step - 1);
+        }
+        if (step === steps.length) {
+          // Keep the real turn active until its exact reservation is stopped.
+          finished();
+          return;
+        }
+        const command = steps[step]!;
+        const response = { id: `installed-native-response-${step}` };
+        const item = {
+          type: "function_call", name: "exec_command", call_id: `installed-native-${step}`,
+          arguments: JSON.stringify({ cmd: command, workdir: "/workspace", login: true }),
+        };
+        step += 1;
+        const events = [
+          { type: "response.created", response },
+          { type: "response.output_item.done", item },
+          { type: "response.completed", response: { ...response, usage: {
+            input_tokens: 0, input_tokens_details: null, output_tokens: 0,
+            output_tokens_details: null, total_tokens: 0,
+          } } },
+        ];
+        res.setHeader("Content-Type", "text/event-stream");
+        res.end(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""));
+      } catch (error) {
+        fail(error);
+        res.destroy();
+      }
+    });
+    model.listen(0, "127.0.0.1");
+    await once(model, "listening");
+    const origin = model.address();
+    if (!origin || typeof origin === "string") throw new Error("No local model socket");
+
+    let owner: ChildProcessByStdio<Writable, Readable, null> | undefined;
+    let ownerDone: Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }> | undefined;
+    let settled = false;
+    const digest = "sha256:" + createHash("sha256").update(readFileSync(executable)).digest("hex");
+    const scope = { companyId: randomUUID(), environmentId: randomUUID(), issueId: randomUUID(),
+      runId: identity.runId, agentId: randomUUID() };
+    const placement = { configurationId: "native-login-fixture", home, codexHome: join(home, "codex"),
+      state: join(home, "runner"), cwd: "/workspace", command: "/opt/devstack-pc01-codex/codex" };
+    const channel = new OwnerChannel();
+    // Insert only fixture placement metadata at the protected owner boundary.
+    // The production BoundTask.prepare builds the exact provider arguments.
+    channel.request = async <Result>(op: string): Promise<Result> => {
+      if (op === "acquire") return { taskId: identity.normalizedSessionId, expiresAt: Date.now() + 60_000,
+        runner: { version: "0.0.0-devstack-ci", digest } } as unknown as Result;
+      if (op === "prepare") return placement as unknown as Result;
+      throw new Error("Unexpected test owner request");
+    };
+    const bound = await channel.acquire(scope, identity.normalizedSessionId, null);
+    const prepared = await bound.prepare(randomUUID(), {
+      schema: "paperclip.runner.launch-requirements.v1", identity, provider: "codex",
+      model: "gpt-5.4", instructions: "", runtimeContext: null, settings: { disableCodexWebSearch: true },
+      approvalPolicy: "never", readOnly: false, preparedConversation: false,
+      includeCollaborationModeInstructions: false,
+    }, "fixture-no-credential");
+    const providerArgs = prepared.provider.args;
+    if (!Array.isArray(providerArgs) || providerArgs.some(arg => typeof arg !== "string")) {
+      throw new Error("No prepared Codex arguments");
+    }
+    const bundle = createCapabilityRunnerdCodexTransport({
+      provider: "codex",
+      runnerBinary: executable,
+      runnerArtifact: { version: "0.0.0-devstack-ci", digest },
+      prpIdentity: identity,
+      codexCommand: placement.command,
+      codexArgs: providerArgs,
+      stateDirectory: workspace,
+      runnerFilesystemRoot: home,
+      runnerStateDirectory: join(home, "runner"),
+      lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null },
+      homeMode: "preconfigured",
+      environment: { HOME: home, CODEX_HOME: placement.codexHome, PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" },
+      externallySandboxed: true,
+      runnerProcessLauncher: spec => {
+        if (owner || spec.command !== executable || spec.nativeRunner?.connection?.mode !== "connect") {
+          throw new Error("Expected a single local native Runner launch");
+        }
+        const child = spawn("sudo", ["-n", "/usr/bin/python3", "-I", "-S", join(root, "owner.py")],
+          { stdio: ["pipe", "pipe", "inherit"] });
+        owner = child;
+        const receipt = createInterface({ input: child.stdout });
+        receipt.on("line", line => {
+          const event = JSON.parse(line);
+          if (event.kind === "settled") settled = true;
+        });
+        ownerDone = new Promise((resolve, reject) => {
+          child.once("error", reject);
+          child.once("close", (code, signal) => {
+            resolve({ code, signal, stdout: "", stderr: "" });
+            if (code !== 0) fail(new Error("Installed Runner owner failed"));
+          });
+        });
+        child.stdin.write(JSON.stringify({
+          identity: spec.nativeRunner.identity, ticket: spec.nativeRunner.ticket,
+          connectUrl: spec.nativeRunner.connection.connectUrl, runnerVersion: spec.nativeRunner.runnerVersion,
+          originPort: origin.port, leaseExpiresAt: bound.expiresAt,
+        }) + "\n");
+        return { child, completion: ownerDone, restart: null };
+      },
+    });
+
+    try {
+      await bundle.transport.request("thread/start", { cwd: "/workspace", dynamicTools: [], model: "gpt-5.4" });
+      const turn = bundle.transport.request("turn/start", {
+        input: [{ type: "text", text: "Run the two local PHP environment and Laravel checks." }],
+      });
+      await Promise.race([toolsExecuted, turn.then(() => toolsExecuted)]);
+      expect(step).toBe(2);
+      expect([...observed]).toEqual([0, 1]);
+      owner?.stdin?.end("stop\n");
+      expect((await ownerDone)?.code).toBe(0);
+      expect(settled).toBe(true);
+      console.info("PASS two native login-shell calls, command stderr, PHP runtime, real Artisan child and >64 KiB Blade compile (1 test / 8 assertions), exact settlement");
+    } finally {
+      owner?.stdin?.end();
+      model.closeAllConnections();
+      model.close();
+      await ownerDone?.catch(() => undefined);
+      await bundle.transport.close().catch(() => undefined);
+      await rm(workspace, { recursive: true, force: true });
+    }
+  }, 55_000);

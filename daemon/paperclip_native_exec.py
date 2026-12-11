@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import resource
 import select
 import socket
 import stat
@@ -229,7 +230,6 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
     """
     import re
     from urllib.parse import urlsplit
-    from paperclip_pc01 import worker_seconds
 
     host.verify()
     if connect_url is None and managed_auth is None:
@@ -262,9 +262,7 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
             '--runner-version', version, '--runner-digest', host.digest,
             '--lifecycle-mode', 'per_turn', '--reconnect-grace-ms', '1000']
     limits = launch_limits or {}
-    runtime_ms = min([worker_seconds(MODE) * 1000] +
-                     [limits[k] for k in ('maxRuntimeMs', 'maxLifetimeMs') if limits.get(k)])
-    argv.extend(('--max-runtime-ms', str(runtime_ms)))
+    runtime_caps = [limits[k] for k in ('maxRuntimeMs', 'maxLifetimeMs') if limits.get(k)]
     for key, flag, ceiling in (('maxOutboxBytes', '--max-outbox-bytes', 16 * 1024 * 1024),
                                ('p0ReserveBytes', '--p0-reserve-bytes', 1024 * 1024)):
         if key in limits:
@@ -298,7 +296,10 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
                             observe_pre_spawn('credential_stage')
                         raise
 
-                def spawn():
+                def spawn(remaining_ms):
+                    # The protected launch gate supplies the remaining worker
+                    # budget after credential staging and its durable claim.
+                    runtime_ms = min([remaining_ms, *runtime_caps])
                     if managed_auth is not None:
                         try:
                             managed_auth.launching()
@@ -309,7 +310,8 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
                     if observe_pre_spawn is not None:
                         observe_pre_spawn('spawn_entered')
                     try:
-                        process = spawn_runner(argv, host.home, environment, account)
+                        process = spawn_runner([*argv, '--max-runtime-ms', str(runtime_ms)],
+                                               host.home, environment, account)
                     except (OSError, ValueError, subprocess.SubprocessError):
                         if observe_spawn is not None:
                             observe_spawn(None)
@@ -495,7 +497,7 @@ def checkout_command(view_fd, filter_fd, *, readonly):
 def prepare_checkout(resources, view_fd, mapping, marker, *, readonly):
     from types import SimpleNamespace
     from paperclip_pc01 import require_worker_window
-    from project_executor import drop_credentials, socket_filter
+    from project_executor import DEVELOPER_FILE_BYTES, EXECUTOR_FILE_BYTES, drop_credentials, socket_filter
     from project_executor_sessions import native_lease_socket
     from project_mounts import exec_pinned
 
@@ -513,6 +515,15 @@ def prepare_checkout(resources, view_fd, mapping, marker, *, readonly):
             raise ValueError('Native Exec Server lease is unavailable')
         attach_checkout_stdio(endpoint)
         drop_credentials(mapping)
+        hard_limit = EXECUTOR_FILE_BYTES if readonly else DEVELOPER_FILE_BYTES
+        if resource.getrlimit(resource.RLIMIT_FSIZE) != (EXECUTOR_FILE_BYTES, hard_limit):
+            raise ValueError('Native Exec Server inherited unexpected file bounds')
+        if not readonly:
+            # fd 2 still leads to the protected unit output file. Keep that
+            # file bounded; stock Exec Server delivers tool stderr over stdio.
+            with open(os.devnull, 'wb', buffering=0) as sink:
+                os.dup2(sink.fileno(), 2)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (hard_limit, hard_limit))
         os.chdir('/')
         exec_pinned(command, pinned)
 

@@ -29,8 +29,13 @@ def run_checkout():
         seccomp = socket_filter()
         cleanup.callback(os.close, seccomp)
         argv = checkout_command(view, seccomp, readonly=True)
+        # Fixture-only synthetic environment declaration inside Bubblewrap.
+        # Parent-only sentinels still exercise the existing --clearenv boundary.
+        command_start = argv.index('--')
+        argv[command_start:command_start] = ['--setenv', 'DEVSTACK_TEST_EXECUTOR_ONLY', 'fixture-executor']
         with subprocess.Popen(argv, pass_fds=(view, seccomp), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              env={'PATH': '/usr/bin:/bin'}, text=True) as peer:
+                              env={'PATH': '/usr/bin:/bin', 'DEVSTACK_TEST_UNRELATED': 'fixture-environment',
+                                   'OPENAI_API_KEY': 'fixture-openai', 'CODEX_API_KEY': 'fixture-codex'}, text=True) as peer:
             try:
                 result = run_processes(peer)
                 peer.stdin.close()
@@ -61,10 +66,13 @@ def run_processes(peer):
     assert call('initialize', {'clientName': 'standard-ro-fixture'})['sessionId']
     send(peer.stdin, {'method': 'initialized'})
 
-    def run(process_id, argv):
-        started = call('process/start', {'processId': process_id, 'argv': argv, 'cwd': 'file:///workspace',
-                                       'env': {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C.UTF-8'},
-                                       'tty': False, 'pipeStdin': False})
+    def run(process_id, argv, *, env_policy=None):
+        params = {'processId': process_id, 'argv': argv, 'cwd': 'file:///workspace',
+                  'env': {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C.UTF-8'},
+                  'tty': False, 'pipeStdin': False}
+        if env_policy is not None:
+            params.update(env={}, envPolicy=env_policy)
+        started = call('process/start', params)
         assert started['processId'] == process_id
         seq = 0
         output = bytearray()
@@ -84,6 +92,28 @@ def run_processes(peer):
     assert read_status == 0 and observed, 'no marker bytes from the executor'
     assert denied_status != 0 and b'Read-only file system' in denied, 'checkout write was not denied by its RO mount'
     assert not (WORKSPACE / 'never-created.txt').exists()
+
+    executor_policy = {'inherit': 'all', 'ignoreDefaultExcludes': True, 'exclude': [],
+                       'set': {}, 'includeOnly': []}
+    baseline_status, baseline_output = run('php-env-baseline',
+                                           ['/usr/bin/printenv', 'DEVSTACK_TEST_EXECUTOR_ONLY'],
+                                           env_policy=executor_policy)
+    assert baseline_status == 0 and baseline_output == b'fixture-executor\n', 'missing in-executor fixture sentinel'
+
+    # Real stdio Exec Server filters its own sandbox environment. Use the
+    # native policy request, never a per-command export or environment override.
+    php = (
+        'if (getenv("PATH") !== "/usr/bin:/bin" || PHP_BINARY === "" '
+        '|| getenv("PHP_INI_SCAN_DIR") !== "/etc/php/devstack-cli" '
+        '|| !str_contains(php_ini_scanned_files() ?: "", "/etc/php/devstack-cli/") '
+        '|| !function_exists("iconv") || getenv("DEVSTACK_TEST_EXECUTOR_ONLY") !== false '
+        '|| getenv("DEVSTACK_TEST_UNRELATED") !== false '
+        '|| getenv("OPENAI_API_KEY") !== false || getenv("CODEX_API_KEY") !== false) { exit(17); } '
+        'echo "php-runtime-ok\n";'
+    )
+    php_status, php_output = run('php-runtime', ['/bin/sh', '-c', 'exec php -r "$1"', 'php-runtime', php],
+                                 env_policy=dict(executor_policy, includeOnly=['PATH', 'PHP_INI_SCAN_DIR']))
+    assert php_status == 0 and php_output == b'php-runtime-ok\n', 'isolated unprefixed PHP runtime not preserved'
     return observed.decode()
 
 
