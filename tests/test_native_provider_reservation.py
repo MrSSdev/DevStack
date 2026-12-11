@@ -29,6 +29,10 @@ import paperclip_project_cap as caps
 import project_executor_sessions as sessions
 
 
+def fixture_lease_deadline(seconds=120):
+    return time.clock_gettime_ns(time.CLOCK_BOOTTIME) + seconds * 10**9
+
+
 class PendingNativeStartTests(unittest.TestCase):
     def setUp(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -77,8 +81,10 @@ class PendingNativeStartTests(unittest.TestCase):
             raise ValueError('Unexpected test file size')
         return fd
 
-    def reserve(self):
-        return sessions.PendingNativeStart(self.assignment, self.generation, deadline=time.monotonic() + 10)
+    def reserve(self, *, lease_deadline_ns=None):
+        return sessions.PendingNativeStart(
+            self.assignment, self.generation, deadline=time.monotonic() + 10,
+            lease_deadline_ns=fixture_lease_deadline() if lease_deadline_ns is None else lease_deadline_ns)
 
     def approve(self, generation, *, deadline):
         self.assertEqual(generation, self.generation)
@@ -194,7 +200,7 @@ class PendingNativeStartTests(unittest.TestCase):
         self.cap['revision'] = 'e' * 32
         with self.assertRaisesRegex(sessions.SessionError, 'changed before reservation'):
             sessions.PendingNativeStart(task, self.generation, deadline=time.monotonic() + 10,
-                                        prepared_grant=prepared)
+                                        lease_deadline_ns=fixture_lease_deadline(), prepared_grant=prepared)
         self.assertFalse(pilot.ledger_path(RUN).exists())
         self.assert_no_worker()
 
@@ -202,6 +208,7 @@ class PendingNativeStartTests(unittest.TestCase):
         target = object.__new__(owner.Allocation)
         target.stopped, target.reservation, target.prepared = Event(), None, None
         target.expiry = int(time.time() * 1000) + 10_000
+        target.lease_deadline_ns = fixture_lease_deadline(10)
         task = self.assignment
         target.scope = dict(companyId=task.company_id, environmentId=task.environment_id,
                             issueId=task.issue_id, agentId=task.agent_id, runId=task.run_id)
@@ -245,7 +252,7 @@ class PendingNativeStartTests(unittest.TestCase):
                                                              task.task_id, str(uuid4()), ISSUE, AGENT, PROJECT)
                 effective, grant = self.prepare_standard()
                 pending = sessions.PendingNativeStart(effective, self.generation, deadline=time.monotonic() + 10,
-                                                      prepared_grant=grant)
+                                                      lease_deadline_ns=fixture_lease_deadline(), prepared_grant=grant)
 
                 def delayed(generation, *, deadline):
                     self.approve(generation, deadline=deadline)
@@ -351,18 +358,71 @@ class PendingNativeStartTests(unittest.TestCase):
                   stop_fixture as drain):
                 yield checkout, dispatched, drain
 
-    def test_native_dispatch_uses_absolute_worker_budget(self):
-        pending = self.reserve()
+    def test_native_dispatch_does_not_restart_a_partly_elapsed_lease(self):
+        lease_deadline = 47_000_000_000
         with (patch.object(sessions.socket, 'socket') as listener,
-              patch.object(sessions.time, 'clock_gettime_ns', return_value=2_000_000_000),
-              patch.object(sessions, 'dispatch', return_value={'state': 'failed'}) as dispatch,
-              self.assertRaisesRegex(sessions.SessionError, 'launch was not confirmed')):
-            with pending.exec_server(self.approve):
-                self.fail('Unconfirmed dispatch returned a stream')
-        dispatch.assert_called_once()
-        marker = dispatch.call_args.kwargs['paperclip']
-        self.assertEqual((marker['mode'], marker['deadline']), (native.MODE, 122_000_000_000))
-        listener.return_value.__enter__.return_value.accept.assert_not_called()
+              patch.object(sessions.time, 'clock_gettime_ns', return_value=2_000_000_000) as clock,
+              patch.object(sessions, 'dispatch', return_value={'state': 'failed'}) as dispatch):
+            pending = self.reserve(lease_deadline_ns=lease_deadline)
+            clock.return_value = 16_000_000_000
+            with self.assertRaisesRegex(sessions.SessionError, 'launch was not confirmed'):
+                with pending.exec_server(self.approve):
+                    self.fail('Unconfirmed dispatch returned a stream')
+            dispatch.assert_called_once()
+            marker = dispatch.call_args.kwargs['paperclip']
+            self.assertEqual((marker['mode'], marker['deadline']), (native.MODE, lease_deadline))
+            listener.return_value.__enter__.return_value.accept.assert_not_called()
+
+            # An otherwise live owner follows the same exact dispatch marker.
+            pending._native_marker = marker
+            with (patch.object(pending, '_native_state', return_value='launching'),
+                  patch.object(sessions, 'native_lease_socket', return_value=Path('/fixture')),
+                  patch.object(sessions, 'permitted', return_value=True)):
+                self.assertEqual(pilot.worker_runtime_ms(marker), 31_000)
+                self.assertFalse(pending.native_stop_requested())
+                clock.return_value = lease_deadline
+                self.assertTrue(pending.native_stop_requested())
+
+    def test_expired_lease_is_refused_before_claim_or_late_dispatch(self):
+        lease_deadline = 47_000_000_000
+        with (patch.object(sessions.socket, 'socket'),
+              patch.object(sessions.time, 'clock_gettime_ns', return_value=lease_deadline) as clock,
+              patch.object(sessions, 'dispatch') as dispatch):
+            with self.assertRaisesRegex(sessions.SessionError, 'execution lease expired'):
+                self.reserve(lease_deadline_ns=lease_deadline)
+            self.assertFalse(pilot.ledger_path(RUN).exists())
+            clock.return_value -= 5_000_000_000
+            pending = self.reserve(lease_deadline_ns=lease_deadline)
+
+            def late_reply(generation, *, deadline):
+                self.approve(generation, deadline=deadline)
+                clock.return_value = lease_deadline
+                return True
+
+            with self.assertRaisesRegex(sessions.SessionError, 'execution lease expired'):
+                with pending.exec_server(late_reply):
+                    self.fail('Expired authorization exposed worker stdio')
+            dispatch.assert_not_called()
+            self.assert_no_worker()
+
+    def test_lease_spent_in_spawn_checkpoint_does_not_claim_ambiguous_host_state(self):
+        lease_deadline = 47_000_000_000
+        with patch.object(sessions.time, 'clock_gettime_ns', return_value=2_000_000_000) as clock:
+            pending = self.reserve(lease_deadline_ns=lease_deadline)
+            app = pending._native_app = SimpleNamespace(fileno=lambda: 7)
+            pending._native_marker = {'mode': native.MODE, 'deadline': lease_deadline}
+            spawn = Mock()
+
+            def save_without_enough_time(*_):
+                clock.return_value = lease_deadline - 1
+
+            with (patch.object(pending, '_require_native_channel'),
+                  patch.object(sessions, 'save_native_host_state', side_effect=save_without_enough_time),
+                  self.assertRaisesRegex(pilot.Refused, 'worker deadline elapsed')):
+                pending.launch_native_runner(app, spawn)
+            spawn.assert_not_called()
+            self.assertTrue(pending._native_host_reaped)
+            self.assertFalse(pending._runner_launched)
 
     def test_exact_stop_fences_a_live_exposed_stream_and_targets_only_its_marker(self):
         pending = self.reserve()
@@ -456,7 +516,7 @@ class PendingNativeStartTests(unittest.TestCase):
         self.read_only_grant()
         task, grant = self.prepare_standard()
         pending = sessions.PendingNativeStart(task, self.generation, deadline=time.monotonic() + 10,
-                                              prepared_grant=grant)
+                                              lease_deadline_ns=fixture_lease_deadline(), prepared_grant=grant)
         self.assignment = task
         with self.staged_exec_peer() as (checkout, dispatched, drain):
             with pending.exec_server(self.approve) as app:
@@ -602,7 +662,7 @@ class PendingNativeStartTests(unittest.TestCase):
             peer.settimeout(3)
             with pending.exec_server(self.approve) as app:
                 runner = object()
-                self.assertIs(pending.launch_native_runner(app, lambda: runner), runner)
+                self.assertIs(pending.launch_native_runner(app, lambda _runtime: runner), runner)
                 # The tool starts lazily after admission, while the worker is live.
                 pending._deadline = time.monotonic() - 1
                 pilot.require_worker_window(dispatched[0])
@@ -639,7 +699,7 @@ class PendingNativeStartTests(unittest.TestCase):
             with (self.contend_registry(queued_input_during_contention),
                   self.assertRaisesRegex(ValueError, 'pending owner input')):
                 sessions.PendingNativeStart(task, self.generation, deadline=time.monotonic() + 5,
-                                            prepared_grant=grant, check_wait=check_channel)
+                                            lease_deadline_ns=fixture_lease_deadline(), prepared_grant=grant, check_wait=check_channel)
             self.assertEqual(server.recv(16), b'stop frame')
             self.assertFalse(pilot.ledger_path(RUN).exists())
         self.assert_no_worker()
@@ -726,7 +786,7 @@ class PendingNativeStartTests(unittest.TestCase):
             with pending.exec_server(self.approve) as app:
                 with (self.contend_registry(stop_during_contention),
                       self.assertRaisesRegex(sessions.SessionError, 'launch is no longer available')):
-                    pending.launch_native_runner(app, lambda: self.fail('Stopped reservation spawned a Runner'))
+                    pending.launch_native_runner(app, lambda _runtime: self.fail('Stopped reservation spawned a Runner'))
                 self.assertFalse(pending._runner_launched)
             drain.assert_called_once()
 
@@ -740,7 +800,7 @@ class PendingNativeStartTests(unittest.TestCase):
 
         with self.staged_exec_peer() as (_, _, drain):
             with pending.exec_server(self.approve) as app:
-                pending.launch_native_runner(app, lambda: 'fixture-runner')
+                pending.launch_native_runner(app, lambda _runtime: 'fixture-runner')
                 with (socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer, patch.object(socket, 'send_fds') as send,
                       self.contend_registry(revoke_during_contention),
                       self.assertRaisesRegex(sessions.SessionError, 'stream is unavailable')):
@@ -765,7 +825,7 @@ class PendingNativeStartTests(unittest.TestCase):
                 with (patch.object(sessions.time, 'monotonic', side_effect=lambda: clock[0]),
                       self.contend_registry(expire_during_contention),
                       self.assertRaisesRegex(pilot.Refused, 'deadline expired')):
-                    pending.launch_native_runner(app, lambda: self.fail('Expired reservation spawned a Runner'),
+                    pending.launch_native_runner(app, lambda _runtime: self.fail('Expired reservation spawned a Runner'),
                                                  observe_pre_spawn=observed.append)
                 self.assertEqual(observed, ['launch_deadline'])
                 self.assertEqual(pending._native_state(), 'ready')
@@ -822,7 +882,7 @@ class PendingNativeStartTests(unittest.TestCase):
             peer.settimeout(3)
             with pending.exec_server(self.approve) as app:
                 runner = object()
-                pending.launch_native_runner(app, lambda: runner)
+                pending.launch_native_runner(app, lambda _runtime: runner)
                 with (ThreadPoolExecutor(max_workers=1) as pool, patch.object(native, 'verify_relay_peer'),
                       patch.object(socket, 'send_fds') as send,
                       patch.object(pilot, 'REGISTRY_WAIT_SECONDS', 5),
@@ -850,7 +910,7 @@ class PendingNativeStartTests(unittest.TestCase):
             peer.settimeout(3)
             with pending.exec_server(self.approve) as app:
                 runner = object()
-                pending.launch_native_runner(app, lambda: runner)
+                pending.launch_native_runner(app, lambda _runtime: runner)
                 with (patch.object(native, 'verify_relay_peer', side_effect=[None, ValueError('peer exited')]) as verify,
                       patch.object(socket, 'send_fds') as send,
                       self.contend_registry(self.contend_panel_snapshot),
@@ -865,7 +925,7 @@ class PendingNativeStartTests(unittest.TestCase):
         pending = self.reserve()
         with self.staged_exec_peer():
             with pending.exec_server(self.approve) as app:
-                pending.launch_native_runner(app, lambda: 'fixture-runner')
+                pending.launch_native_runner(app, lambda _runtime: 'fixture-runner')
                 clock = [time.monotonic()]
                 relay_deadline = clock[0] + native.RELAY_RECEIVE_SECONDS
 
@@ -927,7 +987,7 @@ class PendingNativeStartTests(unittest.TestCase):
         sender, receiver, queued = self.saturated_relay()
         with self.staged_exec_peer() as (checkout, _, drain):
             with pending.exec_server(self.approve) as app:
-                pending.launch_native_runner(app, lambda: 'fixture-runner')
+                pending.launch_native_runner(app, lambda _runtime: 'fixture-runner')
                 verify = Mock()
                 with ThreadPoolExecutor(max_workers=1) as pool, self.track_blocked_descriptor() as (blocked, send):
                     future = pool.submit(pending.send_native_app_descriptor, app, sender, verify_peer=verify)
@@ -959,7 +1019,7 @@ class PendingNativeStartTests(unittest.TestCase):
         sender, receiver, queued = self.saturated_relay()
         with self.staged_exec_peer() as (_, _, drain):
             with pending.exec_server(self.approve) as app:
-                pending.launch_native_runner(app, lambda: 'fixture-runner')
+                pending.launch_native_runner(app, lambda _runtime: 'fixture-runner')
                 clock = [time.monotonic()]
                 relay_deadline = clock[0] + native.RELAY_RECEIVE_SECONDS
                 real_poll = select.poll()
@@ -987,7 +1047,7 @@ class PendingNativeStartTests(unittest.TestCase):
         sender, receiver, queued = self.saturated_relay()
         with self.staged_exec_peer() as (_, _, drain):
             with pending.exec_server(self.approve) as app:
-                pending.launch_native_runner(app, lambda: 'fixture-runner')
+                pending.launch_native_runner(app, lambda _runtime: 'fixture-runner')
                 with ThreadPoolExecutor(max_workers=1) as pool, self.track_blocked_descriptor() as (blocked, send):
                     future = pool.submit(pending.send_native_app_descriptor, app, sender)
                     self.assertTrue(blocked.wait(2))
@@ -1005,7 +1065,7 @@ class PendingNativeStartTests(unittest.TestCase):
         sender, receiver, _ = self.saturated_relay()
         with self.staged_exec_peer() as (_, _, drain):
             with pending.exec_server(self.approve) as app:
-                pending.launch_native_runner(app, lambda: 'fixture-runner')
+                pending.launch_native_runner(app, lambda _runtime: 'fixture-runner')
                 with ThreadPoolExecutor(max_workers=1) as pool, self.track_blocked_descriptor() as (blocked, send):
                     future = pool.submit(pending.send_native_app_descriptor, app, sender)
                     self.assertTrue(blocked.wait(2))
@@ -1019,7 +1079,7 @@ class PendingNativeStartTests(unittest.TestCase):
         pending = self.reserve()
         with self.staged_exec_peer() as (_, _, drain):
             with pending.exec_server(self.approve) as app:
-                pending.launch_native_runner(app, lambda: 'fixture-runner')
+                pending.launch_native_runner(app, lambda _runtime: 'fixture-runner')
                 with (socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer,
                       patch.object(socket, 'send_fds', side_effect=BlockingIOError) as send):
                     with self.assertRaises(BlockingIOError):
@@ -1034,7 +1094,7 @@ class PendingNativeStartTests(unittest.TestCase):
         sender, receiver = (self.enterContext(peer) for peer in socket.socketpair())
         with self.staged_exec_peer() as (_, _, drain):
             with pending.exec_server(self.approve) as app:
-                pending.launch_native_runner(app, lambda: 'fixture-runner')
+                pending.launch_native_runner(app, lambda _runtime: 'fixture-runner')
                 with patch.object(socket, 'send_fds', return_value=0) as send:
                     with self.assertRaisesRegex(sessions.SessionError, 'handoff was not confirmed'):
                         pending.send_native_app_descriptor(app, sender)
@@ -1062,7 +1122,7 @@ class PendingNativeStartTests(unittest.TestCase):
                 with (patch.object(sessions.time, 'monotonic', side_effect=lambda: clock[0]),
                       patch.object(sessions, 'save_native_host_state', side_effect=save_with_delay),
                       self.assertRaisesRegex(pilot.Refused, 'deadline expired')):
-                    pending.launch_native_runner(app, lambda: self.fail('Spawned after the durable write ran out of time'),
+                    pending.launch_native_runner(app, lambda _runtime: self.fail('Spawned after the durable write ran out of time'),
                                                  observe_pre_spawn=observed.append)
                 self.assertEqual(pending._native_state(), 'launching')
                 self.assertTrue(pending._native_host_reaped)
@@ -1077,7 +1137,7 @@ class PendingNativeStartTests(unittest.TestCase):
         pending = self.reserve()
         with self.staged_exec_peer():
             with pending.exec_server(self.approve) as app:
-                def spawn():
+                def spawn(_runtime_ms):
                     with self.assertRaises(BlockingIOError), sessions.registry_lock(blocking=False):
                         self.fail('The launch callback reacquired the registry lock')
                     return 'fresh-runner'
@@ -1096,7 +1156,7 @@ class PendingNativeStartTests(unittest.TestCase):
                 self.assertEqual(pending.stop()['settlement'], 'confirmed')
                 self.assertEqual(app.fileno(), -1)
                 with self.assertRaisesRegex(sessions.SessionError, 'launch is no longer available'):
-                    pending.launch_native_runner(app, lambda: self.fail('Spawned a stopped Runner'),
+                    pending.launch_native_runner(app, lambda _runtime: self.fail('Spawned a stopped Runner'),
                                                  observe_pre_spawn=observed.append)
         self.assertEqual(observed, ['launch_gate'])
 
@@ -1104,7 +1164,7 @@ class PendingNativeStartTests(unittest.TestCase):
         pending = self.reserve()
         observed = []
 
-        def spawn():
+        def spawn(_runtime_ms):
             self.fail('A denied launch reached spawn')
 
         with self.staged_exec_peer() as (_, dispatched, drain):
@@ -1130,7 +1190,7 @@ class PendingNativeStartTests(unittest.TestCase):
         pending = self.reserve()
         with self.staged_exec_peer() as (checkout, _, _):
             with pending.exec_server(self.approve) as app:
-                pending.launch_native_runner(app, lambda: 'fresh-runner')
+                pending.launch_native_runner(app, lambda _runtime: 'fresh-runner')
                 sender, receiver = (self.enterContext(peer) for peer in socket.socketpair())
                 pending.send_native_app_descriptor(app, sender)
                 with socket.socket(fileno=native.receive_app_descriptor(receiver)) as dedicated:
@@ -1146,7 +1206,7 @@ class PendingNativeStartTests(unittest.TestCase):
         pending = self.reserve()
         with self.staged_exec_peer():
             with pending.exec_server(self.approve) as app:
-                pending.launch_native_runner(app, lambda: 'fresh-runner')
+                pending.launch_native_runner(app, lambda _runtime: 'fresh-runner')
                 self.assertEqual(pending.stop()['settlement'], 'confirmed')
                 sender, receiver = (self.enterContext(peer) for peer in socket.socketpair())
                 with self.assertRaisesRegex(sessions.SessionError, 'stream is unavailable'):
@@ -1187,7 +1247,7 @@ class PendingNativeStartTests(unittest.TestCase):
             with pending.exec_server(self.approve) as app:
                 self.assertEqual(self.stop_from_admin()['settlement'], 'confirmed')
                 with self.assertRaises(sessions.SessionError):
-                    pending.launch_native_runner(app, lambda: self.fail('Started after admin Stop'))
+                    pending.launch_native_runner(app, lambda _runtime: self.fail('Started after admin Stop'))
         self.assertEqual(sessions.read_permit(self.permit), self.grant)
 
     def test_launch_wins_panel_stop_order_until_process_created(self):
@@ -1208,7 +1268,7 @@ class PendingNativeStartTests(unittest.TestCase):
             self.assertTrue(spawning.wait(3))
             return self.stop_from_admin()
 
-        def spawn():
+        def spawn(_runtime_ms):
             self.assertEqual(pending._native_state(), 'launching')
             spawning.set()
             self.assertTrue(stop_blocked.wait(3), 'panel Stop passed the registry lock before process creation')
@@ -1234,7 +1294,7 @@ class PendingNativeStartTests(unittest.TestCase):
     def test_spawn_error_unlocks_registry_without_granting_stream_or_claiming_drain(self):
         pending = self.reserve()
 
-        def spawn():
+        def spawn(_runtime_ms):
             return native.spawn_runner([str(self.base / 'missing-fixture-executable')], self.base, {}, {})
 
         with self.staged_exec_peer(mock_stop=False), patch.object(sessions, 'wait_for_cleanup'):
@@ -1254,7 +1314,7 @@ class PendingNativeStartTests(unittest.TestCase):
         pending = self.reserve()
         with self.staged_exec_peer(mock_stop=False), patch.object(sessions, 'wait_for_cleanup'):
             with pending.exec_server(self.approve) as app:
-                pending.launch_native_runner(app, lambda: 'synthetic Runner')
+                pending.launch_native_runner(app, lambda _runtime: 'synthetic Runner')
                 refused = self.stop_from_admin()
                 self.assertEqual((refused['settlement'], refused['reason']), ('unconfirmed', 'unavailable'))
                 self.assertIsNone(pilot.read_settlement(RUN, SID))
@@ -1289,7 +1349,7 @@ class PendingNativeStartTests(unittest.TestCase):
                 self.assertIsNone(pilot.read_settlement(RUN, SID))
                 self.assertIsNone(sessions.native_lease_socket(pending._native_marker))
                 with self.assertRaisesRegex(sessions.SessionError, 'launch is no longer available'):
-                    pending.launch_native_runner(app, lambda: self.fail('Stopped run opened a host'))
+                    pending.launch_native_runner(app, lambda _runtime: self.fail('Stopped run opened a host'))
                 self.assertEqual(sessions.read_permit(self.permit), self.grant)
         with self.assertRaisesRegex(pilot.Refused, 'already claimed'):
             self.reserve()
@@ -1301,7 +1361,7 @@ class PendingNativeStartTests(unittest.TestCase):
         pending = self.reserve()
         with self.staged_exec_peer(mock_stop=False), patch.object(sessions, 'wait_for_cleanup'):
             with pending.exec_server(self.approve) as app:
-                pending.launch_native_runner(app, lambda: 'synthetic Runner')
+                pending.launch_native_runner(app, lambda _runtime: 'synthetic Runner')
                 with self.fail_host_state_write():
                     self.assertEqual(self.stop_from_admin()['settlement'], 'unconfirmed')
                 self.assertEqual(pending._native_state(), 'launching')
@@ -1321,7 +1381,7 @@ class PendingNativeStartTests(unittest.TestCase):
         pending = self.reserve()
         with self.staged_exec_peer(mock_stop=False), patch.object(sessions, 'wait_for_cleanup'):
             with pending.exec_server(self.approve) as app:
-                pending.launch_native_runner(app, lambda: 'synthetic Runner')
+                pending.launch_native_runner(app, lambda _runtime: 'synthetic Runner')
                 self.assertEqual(self.stop_from_admin()['settlement'], 'unconfirmed')
                 pending.fence()
                 with self.fail_host_state_write():
@@ -1336,7 +1396,7 @@ class PendingNativeStartTests(unittest.TestCase):
         pending = self.reserve()
         with self.staged_exec_peer(mock_stop=False), self.disposable_controller():
             with pending.exec_server(self.approve) as app:
-                pending.launch_native_runner(app, lambda: 'synthetic Runner')
+                pending.launch_native_runner(app, lambda _runtime: 'synthetic Runner')
                 with self.assertRaisesRegex(sessions.SessionError, 'host drain is unconfirmed'):
                     sessions.main(['grant', 'none', LOCAL, pilot.AGENT])
                 self.assertIsNone(sessions.read_permit(self.permit))
@@ -1373,5 +1433,5 @@ class PendingNativeStartTests(unittest.TestCase):
                 self.assertIsNone(pilot.read_settlement(RUN, SID))
                 self.assertIsNone(sessions.read_permit(self.permit))
                 with self.assertRaisesRegex(sessions.SessionError, 'launch is no longer available'):
-                    pending.launch_native_runner(app, lambda: self.fail('Revoked grant allowed host launch'))
+                    pending.launch_native_runner(app, lambda _runtime: self.fail('Revoked grant allowed host launch'))
         self.assertEqual(pilot.read_settlement(RUN, SID)['outcome'], 'revoked')

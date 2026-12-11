@@ -604,13 +604,15 @@ class DurableSession(RegisteredSession):
 
     def enqueue(self):
         terminal = self.request()['profile'] == 'developer' and os.path.lexists(self.record / 'terminal.sock')
-        seconds = RUNTIME_SECONDS
+        runtime = f'{RUNTIME_SECONDS}s'
         file_limit = str(EXECUTOR_FILE_BYTES)
         paperclip = paperclip_run(self)
         if paperclip is not None:
-            from paperclip_pc01 import CODEX_MODE, CODEX_SUBSCRIPTION, worker_seconds
+            from paperclip_native_exec import MODE as NATIVE_EXEC
+            from paperclip_pc01 import CODEX_MODE, CODEX_SUBSCRIPTION, worker_runtime_ms, worker_seconds
 
-            seconds = worker_seconds(paperclip['mode'])
+            runtime = (f'{worker_runtime_ms(paperclip)}ms' if paperclip['mode'] == NATIVE_EXEC
+                       else f"{worker_seconds(paperclip['mode'])}s")
             if paperclip['mode'] == CODEX_MODE:
                 # The trusted launcher retains the baseline soft limit. It
                 # sets distinct hard limits for the App Server, fake provider,
@@ -623,7 +625,7 @@ class DurableSession(RegisteredSession):
         limits = (['--property=RuntimeMaxSec=1800s', '--property=MemoryMax=3G',
                    '--property=LimitFSIZE=' + str(DEVELOPER_FILE_BYTES), '--property=TasksMax=512',
                    '--property=CPUQuota=200%']
-                  if terminal else [f'--property=RuntimeMaxSec={seconds}s',
+                  if terminal else [f'--property=RuntimeMaxSec={runtime}',
                                     '--property=MemoryMax=256M', '--property=LimitFSIZE=' + file_limit,
                                     '--property=CPUQuota=100%'])
         if terminal:
@@ -1288,14 +1290,16 @@ class PendingNativeStart:
     reconstruct start authority. No existing Process or CLI route uses this.
     """
 
-    def __init__(self, assignment, core_generation, *, deadline, prepared_grant=None,
+    def __init__(self, assignment, core_generation, *, deadline, lease_deadline_ns, prepared_grant=None,
                  check_start=None, check_wait=None, wait_seconds=None):
         from paperclip_maintenance import require_open
         from paperclip_pc01 import NativeTaskAssignment, RUN_ADMISSION_SECONDS, admission_time_left, claim_run, uuid
 
         if (type(assignment) is not NativeTaskAssignment or type(deadline) not in (int, float)
-                or not math.isfinite(deadline)):
+                or not math.isfinite(deadline) or type(lease_deadline_ns) is not int):
             raise SessionError('Invalid native Runner reservation')
+        self._lease_deadline_ns = lease_deadline_ns
+        self._require_lease()
         self._assignment = assignment
         self._core_generation = uuid(core_generation)
         self._deadline = min(deadline, time.monotonic() + RUN_ADMISSION_SECONDS)
@@ -1324,15 +1328,21 @@ class PendingNativeStart:
             if waited and check_wait is not None:
                 check_wait()
             admission_time_left(self._deadline)
+            self._require_lease()
             claim_run(assignment.run_id, deadline=self._deadline)
 
     def _require_owner(self):
         if self._owner != os.getpid():
             raise SessionError('Native Runner reservation owner changed')
 
+    def _require_lease(self):
+        if time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= self._lease_deadline_ns:
+            raise SessionError('Native Runner execution lease expired')
+
     def _require_pending(self):
         if self._stopped:
             raise SessionError('Native Runner start is no longer pending')
+        self._require_lease()
 
     def _current_grant(self, *, expected_revision=None):
         return self.project_grant(self._assignment, expected_revision=expected_revision)
@@ -1385,8 +1395,9 @@ class PendingNativeStart:
 
         self._require_owner()
         with self._lock:
-            if self._stopped or self._requested:
+            if self._requested:
                 raise SessionError('Native Runner start is no longer pending')
+            self._require_pending()
             admission_time_left(self._deadline)
             self._requested = True
         if authorize_start(self._core_generation, deadline=self._deadline) is not True:
@@ -1436,10 +1447,11 @@ class PendingNativeStart:
             phase = 'exec_setup'
             try:
                 with self.admit(authorize_start, mark_handoff=False) as (journal, session):
+                    deadline = min(self._lease_deadline_ns,
+                                   time.clock_gettime_ns(time.CLOCK_BOOTTIME) + worker_seconds(MODE) * 10**9)
                     marker = {'run_id': self._assignment.run_id, 'mode': MODE, 'native_host_fence': True,
                               'paperclip_binding': session.entry['paperclip_binding'],
-                              'cap_revision': self._cap_revision,
-                              'deadline': time.clock_gettime_ns(time.CLOCK_BOOTTIME) + worker_seconds(MODE) * 10**9}
+                              'cap_revision': self._cap_revision, 'deadline': deadline}
                     def check_dispatch(*, commit=False):
                         nonlocal committed
                         self._require_pending()
@@ -1552,7 +1564,7 @@ class PendingNativeStart:
 
     def launch_native_runner(self, app, spawn, *, observe_pre_spawn=None):
         """Create one native Runner process, ordered with controller Stop."""
-        from paperclip_pc01 import Refused, admission_time_left, require_worker_window
+        from paperclip_pc01 import Refused, admission_time_left, require_worker_window, worker_runtime_ms
 
         message = 'Native Runner launch is no longer available'
 
@@ -1579,15 +1591,15 @@ class PendingNativeStart:
                 save_native_host_state(self._native_record(), self._native_marker, 'launching')
                 phase = 'launch_deadline'
                 try:
-                    require_worker_window(self._native_marker)
                     admission_time_left(self._deadline)
+                    runtime_ms = worker_runtime_ms(self._native_marker)
                 except Refused:
                     # The exact Stop can clear the durable fence: this owner
                     # knows the spawn callback was never entered.
                     self._native_host_reaped = True
                     raise
                 phase = None
-                process = spawn()
+                process = spawn(runtime_ms)
                 self._runner_launched = True
                 return process
         except ERRORS as error:
@@ -1670,8 +1682,13 @@ class PendingNativeStart:
                         break
 
     def native_stop_requested(self):
+        from paperclip_pc01 import require_worker_window
+
         self._require_owner()
         try:
+            if self._native_marker is None:
+                return True
+            require_worker_window(self._native_marker)
             return (self._native_state() != 'launching' or native_lease_socket(self._native_marker) is None
                     or not permitted(self._native_session))
         except ERRORS:

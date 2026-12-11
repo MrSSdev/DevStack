@@ -141,12 +141,13 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         content = json.dumps({'auth_mode': 'chatgpt', 'tokens': {
             'id_token': 'fixture', 'access_token': 'fixture', 'refresh_token': 'fixture', 'account_id': 'fixture',
         }})
-        for case, read_only, limits, runtime_ms in (
-            ('ro', True, {}, '120000'),
-            ('rw', False, {'maxRuntimeMs': 180_000, 'maxLifetimeMs': 180_000}, '120000'),
-            ('short_runtime', False, {'maxRuntimeMs': 45_000, 'maxLifetimeMs': 90_000}, '45000'),
-            ('short_lifetime', False, {'maxRuntimeMs': 90_000, 'maxLifetimeMs': 45_000}, '45000'),
-            ('existing_config', True, {}, '120000'),
+        for case, read_only, limits, lease_ms, runtime_ms in (
+            ('ro', True, {}, 120_000, '120000'),
+            ('rw', False, {'maxRuntimeMs': 180_000, 'maxLifetimeMs': 180_000}, 120_000, '120000'),
+            ('short_runtime', False, {'maxRuntimeMs': 45_000, 'maxLifetimeMs': 90_000}, 120_000, '45000'),
+            ('short_lifetime', False, {'maxRuntimeMs': 90_000, 'maxLifetimeMs': 45_000}, 120_000, '45000'),
+            ('short_lease', False, {'maxRuntimeMs': 90_000, 'maxLifetimeMs': 45_000}, 30_999, '30999'),
+            ('existing_config', True, {}, 120_000, '120000'),
         ):
             with self.subTest(case=case):
                 home = root / case
@@ -167,8 +168,12 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                     self.assertFalse(tomllib.loads((home / 'environments.toml').read_text())['include_local'])
                     yield object()
 
+                def launch_native_runner(_app, spawn, **_):
+                    self.assertTrue((home / 'auth.json').is_file(), 'runtime computed before credential staging')
+                    return spawn(lease_ms)
+
                 reservation = SimpleNamespace(_assignment=task, _grant_binding=(None, binding), exec_server=exec_server,
-                                              launch_native_runner=lambda _app, spawn, **_: spawn(),
+                                              launch_native_runner=launch_native_runner,
                                               fence=lambda: None, native_host_drained=lambda: None)
                 relay = nullcontext((None, home / native.RELAY_SOCKET))
                 with (patch.object(native, 'relay_listener', return_value=relay),
@@ -248,7 +253,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                         raise subprocess.CalledProcessError(1, 'fixture-reap')
 
                 reservation = SimpleNamespace(_assignment=task, _grant_binding=(None, binding), exec_server=exec_server,
-                                              launch_native_runner=lambda _app, spawn, **_: spawn(),
+                                              launch_native_runner=lambda _app, spawn, **_: spawn(120_000),
                                               fence=lambda: events.append('fence'),
                                               native_host_drained=lambda: events.append('host proof'))
                 runner = SimpleNamespace(pid=234, wait=lambda **_: events.append('runner wait'))

@@ -464,21 +464,39 @@ class PaperclipDispatch(unittest.TestCase):
                     claim.assert_called_once_with(RUN, deadline=123)
 
     def test_paperclip_worker_budget_preserves_wsl_network_and_fixture_isolated_loopback(self):
-        for mode, private, seconds in ((pilot.CODEX_SUBSCRIPTION, False, 120), (native.MODE, False, 120),
-                                       (pilot.CODEX_MODE, True, 25), ('probe', False, 25)):
+        cases = ((pilot.CODEX_SUBSCRIPTION, False, '120s', 122_000_000_000),
+                 (native.MODE, False, '120000ms', 122_000_000_000),
+                 (native.MODE, False, '30999ms', 32_999_900_000),
+                 (pilot.CODEX_MODE, True, '25s', 27_000_000_000),
+                 ('probe', False, '25s', 27_000_000_000))
+        for mode, private, runtime, deadline in cases:
             profile = 'developer' if mode == native.MODE else 'read-only'
             session = sessions.DurableSession(Path('/unused'), SID, {'request': {'profile': profile}, 'nonce': 'fixture'})
-            with self.subTest(mode=mode), patch.object(sessions, 'paperclip_run', return_value={'mode': mode}), \
-                    patch.object(sessions, 'run') as command:
+            with (self.subTest(mode=mode, runtime=runtime),
+                  patch.object(sessions, 'paperclip_run', return_value={'mode': mode, 'deadline': deadline}),
+                  patch.object(sessions.time, 'clock_gettime_ns', return_value=2_000_000_000),
+                  patch.object(sessions, 'run') as command):
                 session.enqueue()
                 argv = command.call_args.args[0]
                 self.assertEqual('--property=PrivateNetwork=yes' in argv, private)
                 self.assertIn('--property=KillMode=control-group', argv)
-                self.assertIn(f'--property=RuntimeMaxSec={seconds}s', argv)
+                self.assertIn(f'--property=RuntimeMaxSec={runtime}', argv)
                 self.assertIn('--property=TimeoutStopSec=3s', argv)
                 if mode == pilot.CODEX_SUBSCRIPTION:
                     from paperclip_codex_fixture import APP_FILE_BYTES
                     self.assertIn(f'--property=LimitFSIZE={sessions.EXECUTOR_FILE_BYTES}:{APP_FILE_BYTES}', argv)
+
+    def test_native_enqueue_refuses_expired_or_submillisecond_budget(self):
+        session = sessions.DurableSession(Path('/unused'), SID,
+                                          {'request': {'profile': 'developer'}, 'nonce': 'fixture'})
+        for deadline in (2_000_000_000, 2_000_999_999):
+            marker = {'mode': native.MODE, 'deadline': deadline}
+            with (self.subTest(deadline=deadline), patch.object(sessions, 'paperclip_run', return_value=marker),
+                  patch.object(sessions.time, 'clock_gettime_ns', return_value=2_000_000_000),
+                  patch.object(sessions, 'run') as command,
+                  self.assertRaisesRegex(pilot.Refused, 'worker deadline elapsed')):
+                session.enqueue()
+            command.assert_not_called()
 
     def test_no_grant_never_dispatches(self):
         conn, wrapper = socket.socketpair()

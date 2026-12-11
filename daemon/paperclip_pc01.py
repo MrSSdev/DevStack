@@ -432,8 +432,17 @@ print('complete', completed, flush=True)
 
 
 def require_worker_window(invocation):
-    if time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= invocation['deadline']:
+    remaining_ns = invocation['deadline'] - time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    if remaining_ns <= 0:
         raise Refused('Paperclip worker deadline elapsed')
+    return remaining_ns
+
+
+def worker_runtime_ms(invocation):
+    remaining_ms = require_worker_window(invocation) // 1_000_000
+    if not remaining_ms:
+        raise Refused('Paperclip worker deadline elapsed')
+    return remaining_ms
 
 
 def connect_worker_lease(record):
