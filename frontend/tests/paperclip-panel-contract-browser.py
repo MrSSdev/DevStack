@@ -37,6 +37,7 @@ def check_panel(browser, origin, width):
         project = {"project_id": PROJECT, "name": "Projekt " + "długanazwafikstury" * 8,
                    "cap": None, "access": {"state": "unknown"}, "set_cap_profiles": []}
         snapshot = {"integration": {"state": "blocked", "reason": "disabled"}, "projects": [project],
+                    "admission": {"mode": "off", "revision": "c" * 32, "action": None},
                     "active": {"state": "confirmed", "runs": []}, "default_project_access": "none",
                     "executors": {"model_free": {"state": "unknown"}, "qwen": {"state": "unknown"},
                                   "codex": {"state": "unknown"}}}
@@ -97,34 +98,38 @@ def check_panel(browser, origin, width):
         confirmed = access.get_by_role("status").filter(has_text="Potwierdzony profil")
         stop = sessions.get_by_role("button", name="Zatrzymaj sesję", exact=True)
         confirm_stop = dialog.get_by_role("button", name="Potwierdź zatrzymanie", exact=True)
-        expect(integration.get_by_text("Stan nieznany", exact=True)).to_be_visible()
+        expect(integration.get_by_text("Stan połączenia i blokady niedostępny.", exact=True)).to_be_visible()
         expect(confirmed).to_have_count(0)
         expect(stop).to_have_count(0)
         with page.expect_response(lambda response: urlparse(response.url).path == STATE and response.status == 200):
             read_mode = "invalid"
-        expect(integration.get_by_text("Stan nieznany", exact=True)).to_be_visible()
-        expect(integration.get_by_text("Zweryfikowana", exact=True)).to_have_count(0)
+        expect(integration.get_by_text("Stan połączenia i blokady niedostępny.", exact=True)).to_be_visible()
+        expect(integration.get_by_text("Wykonanie potwierdzone", exact=True)).to_have_count(0)
         with page.expect_response(lambda response: urlparse(response.url).path == STATE and response.status == 200):
             read_mode = "fake_envelope"
         # This poll is scheduled only after the prior response has been parsed.
         with page.expect_request(lambda request: urlparse(request.url).path == STATE):
             pass
-        expect(integration.get_by_text("Stan nieznany", exact=True)).to_be_visible()
-        expect(integration.get_by_text("Zweryfikowana", exact=True)).to_have_count(0)
+        expect(integration.get_by_text("Stan połączenia i blokady niedostępny.", exact=True)).to_be_visible()
+        expect(integration.get_by_text("Wykonanie potwierdzone", exact=True)).to_have_count(0)
         expect(stop).to_have_count(0)
         read_mode = "snapshot"
-        expect(integration.get_by_text("Zablokowana", exact=True)).to_be_visible()
+        expect(integration.get_by_text("Niepotwierdzone", exact=True)).to_be_visible()
+        expect(integration.get_by_text("Wstrzymane, zatrzymanie potwierdzone", exact=True)).to_be_visible()
+        expect(sessions.get_by_text("Brak sesji agentów.", exact=True)).to_be_visible()
         access.get_by_label("Projekt", exact=True).select_option(PROJECT)
         expect(access.get_by_role("status").filter(has_text="Zapisany limit")).to_contain_text("Stan nieznany")
         expect(confirmed).to_have_count(0)
         expect(apply.and_(page.locator(":enabled"))).to_have_count(0)
         expect(stop).to_have_count(0)
 
-        snapshot["integration"]["state"] = "unknown"
+        snapshot["integration"] = {"state": "unknown"}
+        snapshot["admission"]["mode"] = "open"
         snapshot["active"] = {"state": "unknown"}
         project["cap"] = {"profile": "developer", "revision": "stored-rw"}
         project["access"] = {"state": "unknown"}
-        expect(integration.get_by_text("Stan nieznany", exact=True)).to_be_visible()
+        expect(integration.get_by_text("Bez blokady administracyjnej", exact=True)).to_be_visible()
+        expect(integration.get_by_text("Niepotwierdzone", exact=True)).to_be_visible()
         expect(access.get_by_role("status").filter(has_text="Zapisany limit")).to_contain_text("Odczyt i zapis")
         expect(confirmed).to_have_count(0)
         expect(sessions.get_by_text("Stan nieznany", exact=True)).to_be_visible()
@@ -132,10 +137,16 @@ def check_panel(browser, origin, width):
         expect(apply.and_(page.locator(":enabled"))).to_have_count(0)
         expect(stop).to_have_count(0)
 
-        snapshot["integration"]["state"] = "verified"
-        snapshot["active"] = {"state": "confirmed", "runs": [active_run(RUNS[0], can_stop=False)]}
+        snapshot["integration"] = {"state": "verified"}
+        snapshot["active"] = {"state": "confirmed", "runs": []}
+        expect(sessions.get_by_text("Brak sesji agentów.", exact=True)).to_be_visible()
+        expect(integration.get_by_text("Wykonanie potwierdzone", exact=True)).to_have_count(0)
+
+        snapshot["admission"]["mode"] = "draining"
+        snapshot["active"]["runs"] = [active_run(RUNS[0], can_stop=False)]
         project["cap"] = None
-        expect(integration.get_by_text("Zweryfikowana", exact=True)).to_be_visible()
+        expect(integration.get_by_text("Wykonanie potwierdzone", exact=True)).to_be_visible()
+        expect(integration.get_by_text("Wstrzymane, zatrzymanie niepotwierdzone", exact=True)).to_be_visible()
         expect(access.get_by_role("status").filter(has_text="Zapisany limit")).to_contain_text("Stan nieznany")
         expect(confirmed).to_have_count(0)
         expect(apply.and_(page.locator(":enabled"))).to_have_count(0)
@@ -305,12 +316,15 @@ def check_browser_consent(browser, origin, width):
         observe("developer", 0, effective="active", action=("on",))
         assert_browser_refused()
         snapshot["integration"] = {"state": "blocked", "reason": "disabled"}
+        snapshot["admission"] = {"mode": "off", "revision": "c" * 32, "action": None}
         observe("developer", 0, action=("on",))
-        expect(integration.get_by_text("Zablokowana", exact=True)).to_be_visible()
+        expect(integration.get_by_text("Wstrzymane, zatrzymanie potwierdzone", exact=True)).to_be_visible()
+        expect(integration.get_by_text("Niepotwierdzone", exact=True)).to_be_visible()
         assert_browser_refused()
 
         # Even a server-advertised action cannot make a read-only cap eligible.
         snapshot["integration"] = {"state": "unknown"}
+        snapshot["admission"]["mode"] = "open"
         observe("read-only", 0, action=("on",))
         expect(saved_cap).to_contain_text("Tylko odczyt")
         rw.press("Space")
@@ -482,7 +496,7 @@ def check_stalled_refresh(browser, origin):
         stalled_request = held[0].request
         page.clock.fast_forward(5000)
         assert stalled_request.failure is None
-        expect(integration.get_by_text("Stan nieznany", exact=True)).to_be_visible()
+        expect(integration.get_by_text("Stan połączenia i blokady niedostępny.", exact=True)).to_be_visible()
         expect(dialog).to_have_count(0)
         expect(stop).to_have_count(0)
         expect(checkbox).to_have_count(0)
@@ -501,7 +515,7 @@ def check_stalled_refresh(browser, origin):
         stall = False
         with page.expect_response(lambda response: urlparse(response.url).path == STATE and response.ok):
             page.clock.resume()
-        expect(integration.get_by_text("Zweryfikowana", exact=True)).to_be_visible()
+        expect(integration.get_by_text("Wykonanie potwierdzone", exact=True)).to_be_visible()
         expect(stop).to_be_visible()
         expect(dialog).to_have_count(0)
         expect(checkbox).to_be_visible()
