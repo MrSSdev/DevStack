@@ -1490,7 +1490,7 @@ index 00000000..cdd725e8
 +}
 diff --git a/packages/plugins/sandbox-providers/devstack-native/src/lifecycle.ts b/packages/plugins/sandbox-providers/devstack-native/src/lifecycle.ts
 new file mode 100644
-index 00000000..5b0ee4c0
+index 0000000000000000000000000000000000000000..e631d0ceacd3fe61a49b96be88352b01d084d835
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/devstack-native/src/lifecycle.ts
 @@ -0,0 +1,356 @@
@@ -1719,7 +1719,7 @@ index 00000000..5b0ee4c0
 +          const result = await owner.qualify(qualification);
 +          return { ok: true, qualification: result };
 +        }
-+        return owner.ready?.() && owner.checkReadiness && await owner.checkReadiness(companyId) && owner.ready()
++        return owner.checkReadiness && await owner.checkReadiness(companyId) && owner.ready?.()
 +          ? { ok: true }
 +          : { ok: false, summary: UNAVAILABLE };
 +      } catch {
@@ -1884,10 +1884,10 @@ index 00000000..d44a0ca1
 +export default manifest;
 diff --git a/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts b/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts
 new file mode 100644
-index 00000000..0abcfed5
+index 0000000000000000000000000000000000000000..755916cfcb547e412ae56f2280cf7c32f6b03d5e
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts
-@@ -0,0 +1,209 @@
+@@ -0,0 +1,262 @@
 +import { Socket } from "node:net";
 +import type { PluginEnvironmentPreparedLaunch, PluginEnvironmentRunnerLaunchRequirements, PluginRunnerQualification,
 +  PluginRunnerQualificationResult } from "@paperclipai/plugin-sdk";
@@ -1897,6 +1897,8 @@ index 00000000..0abcfed5
 +
 +const FRAME_BYTES = 256 * 1024;
 +const TIMEOUT_MS = 13_000;
++const REPLACEMENT_MS = 1_500;
++const RECONNECT_ATTEMPTS = 8;
 +type Handler = { finish(value: unknown, error?: Error): void };
 +type Scope = ProtectedRunnerTask["scope"];
 +type Artifact = ProtectedRunnerOwner["runner"];
@@ -1931,7 +1933,11 @@ index 00000000..0abcfed5
 +export class OwnerChannel implements ProtectedRunnerOwner {
 +  #socket: Socket | undefined;
 +  #installed = false;
-+  #replacement?: () => void;
++  #replacement?: { promise: Promise<void>; finish(): void };
++  #closed = false;
++  #reconnectEnabled = false;
++  #reconnecting = false;
++  #reconnectAttempts = 0;
 +  #pending = new Map<number, Handler>();
 +  #buffer = Buffer.alloc(0);
 +  #sequence = 0;
@@ -1942,11 +1948,51 @@ index 00000000..0abcfed5
 +  constructor(private readonly requestReplacement?: () => void) {}
 +
 +  get runner() { return this.#artifact; }
-+  ready() { return this.#socket !== undefined && !this.#socket.destroyed; }
++  ready() { return !this.#closed && this.#socket !== undefined && !this.#socket.destroyed; }
++
++  #waitForReplacement() {
++    if (this.#closed || this.ready() || !this.requestReplacement) return;
++    if (this.#replacement) return this.#replacement.promise;
++    let finish!: () => void;
++    const promise = new Promise<void>(resolve => {
++      const timer = setTimeout(() => finish(), REPLACEMENT_MS);
++      finish = () => { clearTimeout(timer); this.#replacement = undefined; resolve(); };
++    });
++    this.#replacement = { promise, finish };
++    try { this.requestReplacement(); } catch { /* bounded wait; Core IPC may already be closing */ }
++    return promise;
++  }
++
++  enableReconnect() {
++    this.#reconnectEnabled = true;
++    // Core initiates the original handoff. Give it its existing connection
++    // window before requesting replacement on a cold start.
++    const timer = setTimeout(() => this.#reconnect(), REPLACEMENT_MS);
++    timer.unref();
++  }
++
++  async #reconnect() {
++    if (!this.#reconnectEnabled || this.#reconnecting || !this.requestReplacement) return;
++    this.#reconnecting = true;
++    try {
++      while (this.#reconnectAttempts < RECONNECT_ATTEMPTS && !this.#closed && !this.ready()) {
++        // A listener can accept then immediately close while its previous
++        // owner drains. Rate-limit that case as well as a failed connect.
++        await new Promise(resolve => setTimeout(resolve, 300));
++        if (this.#closed || this.ready()) return;
++        this.#reconnectAttempts++;
++        await this.#waitForReplacement();
++      }
++    } finally {
++      this.#reconnecting = false;
++    }
++  }
 +
 +  async checkReadiness(companyId: string) {
++    await this.#waitForReplacement();
++    const socket = this.#socket;
 +    const result = await this.request<{ ready: boolean }>("check_readiness", { companyId });
-+    return result?.ready === true;
++    return result?.ready === true && this.#socket === socket && this.ready();
 +  }
 +
 +  async checkQualificationTarget(companyId: string, agentId: string, runnerDigest: string) {
@@ -1955,35 +2001,38 @@ index 00000000..0abcfed5
 +  }
 +
 +  async qualify(input: PluginRunnerQualification) {
-+    if (!this.ready() && input.kind !== "start" && this.requestReplacement && !this.#replacement) {
-+      await new Promise<void>(resolve => {
-+        const done = () => { clearTimeout(timer); this.#replacement = undefined; resolve(); };
-+        const timer = setTimeout(done, 1500);
-+        this.#replacement = done;
-+        this.requestReplacement!();
-+      });
-+    }
++    if (input.kind !== "start") await this.#waitForReplacement();
 +    return this.request<PluginRunnerQualificationResult>("qualify", input, 45_000);
 +  }
 +
-+  close() { this.#socket?.destroy(); }
++  close() {
++    this.#closed = true;
++    this.#replacement?.finish();
++    this.#socket?.destroy();
++  }
 +
 +  attach(socket: Socket) {
-+    if (this.ready() || this.#installed && !this.#replacement) return socket.destroy();
++    if (this.#closed || this.#socket !== undefined || this.#installed && !this.#replacement) return socket.destroy();
 +    this.#installed = true;
 +    this.#socket = socket;
++    const attachedAt = performance.now();
 +    const lost = () => {
 +      if (this.#socket !== socket) return;
 +      this.#socket = undefined;
 +      this.#buffer = Buffer.alloc(0);
 +      this.#current = this.#previous = undefined;
++      this.#artifact = { version: "", digest: "" };
 +      socket.destroy();
 +      for (const pending of this.#pending.values()) pending.finish(undefined, unavailable());
++      // Restore only the transport. Pending RPCs fail and are never resent.
++      if (performance.now() - attachedAt >= 5_000) this.#reconnectAttempts = 0;
++      void this.#reconnect();
 +    };
 +    socket.on("error", lost);
 +    socket.on("end", lost);
 +    socket.on("close", lost);
 +    socket.on("data", data => {
++      if (this.#socket !== socket || socket.destroyed) return;
 +      this.#buffer = Buffer.concat([this.#buffer, data]);
 +      try {
 +        let newline: number;
@@ -1993,6 +2042,7 @@ index 00000000..0abcfed5
 +          this.#buffer = this.#buffer.subarray(newline + 1);
 +          const pending = this.#pending.get(frame.id);
 +          if (!pending) return lost();
++          this.#reconnectAttempts = 0;
 +          pending.finish(frame.result, Object.hasOwn(frame, "error") ? unavailable() : undefined);
 +        }
 +        if (this.#buffer.length > FRAME_BYTES) lost();
@@ -2001,12 +2051,12 @@ index 00000000..0abcfed5
 +      }
 +    });
 +    socket.resume();
-+    this.#replacement?.();
++    this.#replacement?.finish();
 +  }
 +
-+  request<Result>(op: string, params: object = {}, timeoutMs = TIMEOUT_MS): Promise<Result> {
++  request<Result>(op: string, params: object = {}, timeoutMs = TIMEOUT_MS, expectedSocket = this.#socket): Promise<Result> {
 +    const socket = this.#socket;
-+    if (!socket || socket.destroyed) return Promise.reject(unavailable());
++    if (this.#closed || !socket || socket !== expectedSocket || socket.destroyed) return Promise.reject(unavailable());
 +    const id = ++this.#sequence;
 +    const encoded = JSON.stringify({ id, op, params }) + "\n";
 +    if (Buffer.byteLength(encoded) > FRAME_BYTES) return Promise.reject(unavailable());
@@ -2026,14 +2076,16 @@ index 00000000..0abcfed5
 +  }
 +
 +  async acquire(scope: Scope, creationId: string, expiresAt: number | null) {
++    const socket = this.#socket;
++    if (!socket) throw unavailable();
 +    const accepted = await this.request<{ taskId: string; expiresAt: number; runner: Artifact }>(
 +      "acquire", { scope, creationId, expiresAt });
-+    if (accepted.taskId !== creationId || !/^sha256:[0-9a-f]{64}$/.test(accepted.runner.digest)
++    if (this.#socket !== socket || socket.destroyed || accepted.taskId !== creationId || !/^sha256:[0-9a-f]{64}$/.test(accepted.runner.digest)
 +        || !accepted.runner.version || !Number.isSafeInteger(accepted.expiresAt)) throw unavailable();
 +    if (this.#current?.id === creationId) return this.#current;
 +    this.#artifact = accepted.runner;
 +    this.#previous = this.#current;
-+    return this.#current = new BoundTask(this, accepted.taskId, Object.freeze({ ...scope }), accepted.expiresAt);
++    return this.#current = new BoundTask(this, socket, accepted.taskId, Object.freeze({ ...scope }), accepted.expiresAt);
 +  }
 +
 +  find(taskId: string) {
@@ -2044,10 +2096,11 @@ index 00000000..0abcfed5
 +class BoundTask implements ProtectedRunnerTask {
 +  prepared: ProtectedRunnerTask["prepared"] = null;
 +
-+  constructor(readonly owner: OwnerChannel, readonly id: string, readonly scope: Scope, readonly expiresAt: number) {}
++  constructor(readonly owner: OwnerChannel, private readonly socket: Socket, readonly id: string,
++    readonly scope: Scope, readonly expiresAt: number) {}
 +
 +  #call<Result>(op: string, params: object = {}) {
-+    return this.owner.request<Result>(op, { ...params, taskId: this.id });
++    return this.owner.request<Result>(op, { ...params, taskId: this.id }, TIMEOUT_MS, this.socket);
 +  }
 +
 +  async prepare(projectId: string, requirements: PluginEnvironmentRunnerLaunchRequirements, accountIdentity: string): Promise<PluginEnvironmentPreparedLaunch> {
@@ -2099,21 +2152,24 @@ index 00000000..0abcfed5
 +}
 diff --git a/packages/plugins/sandbox-providers/devstack-native/src/worker.ts b/packages/plugins/sandbox-providers/devstack-native/src/worker.ts
 new file mode 100644
-index 00000000..df340f49
+index 0000000000000000000000000000000000000000..a75b6f2b3b3ae0e4abf0648cdbc1a8fd33357fc4
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/devstack-native/src/worker.ts
-@@ -0,0 +1,12 @@
+@@ -0,0 +1,15 @@
 +import { Socket } from "node:net";
 +import { runWorker } from "@paperclipai/plugin-sdk";
 +import { createDevStackNativePlugin } from "./lifecycle.js";
 +import { OwnerChannel } from "./owner-channel.js";
 +
-+const owner = new OwnerChannel(() => process.send?.({ type: "devstack-native-settlement-reconnect-v1" }));
++const owner = new OwnerChannel(process.send && (() => {
++  if (process.connected) process.send?.({ type: "devstack-native-settlement-reconnect-v1" }, () => {});
++}));
 +process.once("disconnect", () => owner.close());
 +process.on("message", (message, handle) => {
 +  if (message && typeof message === "object" && "type" in message
 +      && message.type === "devstack-native-owner-v1" && handle instanceof Socket) owner.attach(handle);
 +});
++if (process.send) owner.enableReconnect();
 +runWorker(createDevStackNativePlugin(owner), import.meta.url);
 diff --git a/packages/plugins/sandbox-providers/devstack-native/test/lifecycle.test.mjs b/packages/plugins/sandbox-providers/devstack-native/test/lifecycle.test.mjs
 new file mode 100644
@@ -2378,10 +2434,10 @@ index 00000000..49e86b34
 +});
 diff --git a/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs b/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs
 new file mode 100644
-index 00000000..6b29bece
+index 0000000000000000000000000000000000000000..545bfb4df612b334a5e5d23a1bf0634b902fed74
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,365 @@
 +import assert from "node:assert/strict";
 +import { createRunnerProviderLaunch } from "@paperclipai/paperclip-runner";
 +import { spawn } from "node:child_process";
@@ -2624,6 +2680,129 @@ index 00000000..6b29bece
 +    assert.equal(rules.split(homeKey).length - 1, 1, "the private HOME key must be unique");
 +  }
 +}
++
++test("installed worker reconnects after an idle listener restart without replaying a lost task RPC", { timeout: 12_000 }, async t => {
++  const { fork } = await import("node:child_process");
++  const { mkdtemp, rm } = await import("node:fs/promises");
++  const { createConnection, createServer } = await import("node:net");
++  const { tmpdir } = await import("node:os");
++  const { join } = await import("node:path");
++  const home = await mkdtemp(join(tmpdir(), "devstack-native-reconnect-fixture-"));
++  const root = new URL("../", import.meta.url);
++  const manifest = (await import(new URL("./dist/manifest.js", root))).default;
++  const worker = fork(fileURLToPath(new URL("./dist/worker.js", root)), [],
++    { stdio: ["pipe", "pipe", "inherit", "ipc"] });
++  const sockets = new Set();
++  const servers = [];
++  t.after(async () => {
++    sockets.forEach(socket => socket.destroy());
++    if (worker.exitCode === null && worker.signalCode === null) {
++      const closed = once(worker, "close");
++      worker.kill();
++      await closed;
++    }
++    await Promise.all(servers.filter(server => server.listening).map(server =>
++      new Promise(resolve => server.close(resolve))));
++    await rm(home, { recursive: true, force: true });
++  });
++
++  async function listener(onRequest) {
++    const path = join(home, "owner.sock");
++    const server = createServer(socket => {
++      sockets.add(socket);
++      const lines = createInterface({ input: socket });
++      lines.on("line", line => {
++        const { id, op, params } = JSON.parse(line);
++        const result = onRequest(op, params);
++        if (result !== undefined) socket.write(JSON.stringify({ id, result }) + "\n");
++      });
++    });
++    servers.push(server);
++    server.listen(path);
++    await once(server, "listening");
++    return { server, async passSocket() {
++      const connected = once(server, "connection");
++      const channel = createConnection(path);
++      sockets.add(channel);
++      await once(channel, "connect");
++      const [peer] = await connected;
++      await new Promise((resolve, reject) => worker.send({ type: "devstack-native-owner-v1" }, channel,
++        { keepOpen: false }, error => error ? reject(error) : resolve()));
++      return peer;
++    } };
++  }
++
++  const stdout = createInterface({ input: worker.stdout })[Symbol.asyncIterator]();
++  let next = 0;
++  async function call(method, params) {
++    const id = ++next;
++    worker.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
++    for (;;) {
++      const line = await stdout.next();
++      assert.equal(line.done, false);
++      const reply = JSON.parse(line.value);
++      assert.notEqual(reply.method, "environmentTasks.authorizeStart", "reconnect must not authorize work");
++      if (reply.id === id) return reply;
++    }
++  }
++
++  const scope = { companyId: randomUUID(), environmentId: randomUUID(),
++    issueId: randomUUID(), runId: randomUUID(), agentId: randomUUID() };
++  const lease = { ...scope, driverKey: "devstack-native", config: {}, adapterType: "paperclip_runner",
++    creationOperationId: randomUUID() };
++  const interrupted = { ...lease, creationOperationId: randomUUID(), runId: randomUUID() };
++  const probe = { companyId: scope.companyId, environmentId: scope.environmentId, config: {}, driverKey: lease.driverKey };
++  const gotInterrupted = Promise.withResolvers();
++  let reacquisitions = 0;
++  const first = await listener((op, params) => {
++    if (op === "check_readiness") {
++      assert.deepEqual(params, { companyId: scope.companyId });
++      return { ready: true };
++    }
++    assert.equal(op, "acquire");
++    if (params.creationId === interrupted.creationOperationId) {
++      gotInterrupted.resolve();
++      return;
++    }
++    assert.equal(params.creationId, lease.creationOperationId);
++    return { taskId: lease.creationOperationId, expiresAt: Date.now() + 8_000,
++      runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` } };
++  });
++  assert.ok((await call("initialize", { manifest, config: {},
++    instanceInfo: { instanceId: "fixture", hostVersion: "1.0.0" }, apiVersion: 1 })).result);
++  const peer = await first.passSocket();
++  assert.equal((await call("environmentProbe", probe)).result?.ok, true);
++  assert.equal((await call("environmentAcquireLease", lease)).result?.providerLeaseId, lease.creationOperationId);
++  const failed = call("environmentAcquireLease", interrupted);
++  await gotInterrupted.promise;
++  const requests = [];
++  let onRequest = Promise.withResolvers();
++  worker.on("message", request => {
++    assert.deepEqual(request, { type: "devstack-native-settlement-reconnect-v1" });
++    requests.push(request);
++    onRequest.resolve();
++  });
++  peer.destroy();
++  await new Promise(resolve => first.server.close(resolve));
++  assert.match((await failed).error?.message, /protected Runner handoff is unavailable/);
++  if (!requests.length) await onRequest.promise;
++  // The first reconnect observes an unavailable listener. Do not send an
++  // acknowledgement or replay any request; hand over a socket on the retry.
++  const second = await listener((op, params) => {
++    if (op === "acquire") reacquisitions++;
++    assert.equal(op, "check_readiness", "only a new readiness RPC may cross the replacement socket");
++    assert.deepEqual(params, { companyId: scope.companyId });
++    return { ready: true };
++  });
++  if (requests.length < 2) { onRequest = Promise.withResolvers(); await onRequest.promise; }
++  await second.passSocket();
++  assert.equal((await call("environmentProbe", probe)).result?.ok, true);
++  assert.match((await call("environmentTask", { ...lease, taskId: lease.creationOperationId,
++    lease: { providerLeaseId: lease.creationOperationId }, operation: { kind: "status" } })).error?.message,
++    /does not match the protected allocation/);
++  assert.equal(reacquisitions, 0);
++  assert.equal(requests.length, 2);
++});
 diff --git a/packages/plugins/sdk/src/environment-tasks.ts b/packages/plugins/sdk/src/environment-tasks.ts
 index 19aab0df..1b744935 100644
 --- a/packages/plugins/sdk/src/environment-tasks.ts
@@ -3030,6 +3209,91 @@ index 74b839f3..f2f79290 100644
    it("refuses a plugin Runner-task agent without a managed AI connection before allocating a target", async () => {
      await useRunnerTaskEnvironment({});
      await expect(verify()).rejects.toMatchObject({ code: "ai_connection_required", message: expect.stringContaining("Choose an AI connection") });
+diff --git a/server/src/__tests__/devstack-native-worker-channel.test.ts b/server/src/__tests__/devstack-native-worker-channel.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c987a117cc542c7092b6115d310453bcf87cbdf4
+--- /dev/null
++++ b/server/src/__tests__/devstack-native-worker-channel.test.ts
+@@ -0,0 +1,79 @@
++import { EventEmitter } from "node:events";
++import type { ChildProcess } from "node:child_process";
++import { afterEach, describe, expect, it, vi } from "vitest";
++import { attachDevStackNativeOwner, isTrustedDevStackNativeWorker } from "../services/devstack-native-worker-channel.js";
++
++const { fixture } = vi.hoisted(() => ({ fixture: {
++  socket: false, trustedWorker: true,
++  worker: "/opt/devstack/paperclip-native/dist/worker.js",
++  path: "/run/devstack-paperclip-native.sock",
++  connect: vi.fn(),
++} }));
++vi.mock("node:fs", () => ({
++  realpathSync: (path: string) => path,
++  lstatSync: (path: string) => {
++    if (path === fixture.path && !fixture.socket) throw new Error("Missing test listener");
++    return { uid: 0, mode: path === fixture.worker && !fixture.trustedWorker ? 0o666 : 0o640,
++      isFile: () => path === fixture.worker, isSocket: () => path === fixture.path,
++      isDirectory: () => path !== fixture.path && path !== fixture.worker };
++  },
++}));
++vi.mock("node:net", () => ({ createConnection: fixture.connect }));
++
++const manifest = "devstack.native-environment";
++const reconnect = { type: "devstack-native-settlement-reconnect-v1" };
++
++function childFixture() {
++  return Object.assign(new EventEmitter(), { connected: true, send: vi.fn() });
++}
++
++describe("DevStack protected native listener handoff", () => {
++  afterEach(() => {
++    fixture.socket = false;
++    fixture.trustedWorker = true;
++    fixture.connect.mockReset();
++    vi.unstubAllEnvs();
++  });
++
++  it("observes only the trusted worker during listener outage and rechecks both endpoints", () => {
++    vi.stubEnv("PAPERCLIP_DEVSTACK_NATIVE_OWNER", "1");
++    const child = childFixture();
++    const first = Object.assign(new EventEmitter(), { setTimeout: vi.fn(), destroy: vi.fn() });
++    const second = Object.assign(new EventEmitter(), { setTimeout: vi.fn(), destroy: vi.fn() });
++    fixture.connect.mockReturnValueOnce(first).mockReturnValueOnce(second);
++    attachDevStackNativeOwner(child as unknown as ChildProcess, manifest, fixture.worker);
++    expect(isTrustedDevStackNativeWorker(manifest, fixture.worker)).toBe(false);
++    child.emit("message", reconnect);
++    expect(fixture.connect).not.toHaveBeenCalled();
++
++    fixture.socket = true;
++    child.emit("message", reconnect);
++    expect(fixture.connect).toHaveBeenCalledExactlyOnceWith(fixture.path);
++    fixture.socket = false;
++    first.emit("connect");
++    expect(first.destroy).toHaveBeenCalledTimes(1);
++    expect(child.send).not.toHaveBeenCalled();
++
++    fixture.socket = true;
++    child.emit("message", reconnect);
++    child.emit("message", reconnect); // one Core handoff in flight
++    expect(fixture.connect).toHaveBeenCalledTimes(2);
++    second.emit("connect");
++    expect(child.send).toHaveBeenCalledExactlyOnceWith(
++      { type: "devstack-native-owner-v1" }, second, { keepOpen: false }, expect.any(Function),
++    );
++  });
++
++  it("will not register an untrusted worker for later delivery", () => {
++    vi.stubEnv("PAPERCLIP_DEVSTACK_NATIVE_OWNER", "1");
++    fixture.trustedWorker = false;
++    const child = childFixture();
++    attachDevStackNativeOwner(child as unknown as ChildProcess, manifest, fixture.worker);
++    expect(child.listenerCount("message")).toBe(0);
++    fixture.trustedWorker = true;
++    fixture.socket = true;
++    child.emit("message", reconnect);
++    expect(fixture.connect).not.toHaveBeenCalled();
++    expect(child.send).not.toHaveBeenCalled();
++  });
++});
 diff --git a/server/src/__tests__/devstack-projectless-qualification.test.ts b/server/src/__tests__/devstack-projectless-qualification.test.ts
 new file mode 100644
 index 00000000..cd6658cc
@@ -4384,10 +4648,10 @@ index 58883d98..a1448449 100644
      if (binding?.mode === "router") {
 diff --git a/server/src/services/devstack-native-worker-channel.ts b/server/src/services/devstack-native-worker-channel.ts
 new file mode 100644
-index 00000000..adfb7ae9
+index 0000000000000000000000000000000000000000..3dae0e3862948d6c0dacd5ef31c0b08dc205db4f
 --- /dev/null
 +++ b/server/src/services/devstack-native-worker-channel.ts
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,77 @@
 +import type { ChildProcess } from "node:child_process";
 +import { lstatSync, realpathSync } from "node:fs";
 +import { createConnection } from "node:net";
@@ -4407,20 +4671,31 @@ index 00000000..adfb7ae9
 +/** Give only the operator-installed native driver an existing local owner channel.
 + * Core is the verified Unix peer. The worker and its SDK receive one socket
 + * through the usual Node worker IPC, never an endpoint selected by the plugin. */
-+export function isTrustedDevStackNativeWorker(manifestId: string, entrypoint: string) {
++function isTrustedDevStackNativeEntrypoint(manifestId: string, entrypoint: string) {
 +  if (process.env.PAPERCLIP_DEVSTACK_NATIVE_OWNER !== "1" || manifestId !== "devstack.native-environment") return false;
 +  try {
-+    if (!isAbsolute(entrypoint) || realpathSync(entrypoint) !== WORKER || !ownedParents(WORKER) || !ownedParents(SOCKET)) return false;
-+    const worker = lstatSync(WORKER), socket = lstatSync(SOCKET);
-+    return worker.isFile() && worker.uid === 0 && (worker.mode & 0o022) === 0
-+        && socket.isSocket() && socket.uid === 0 && (socket.mode & 0o007) === 0;
++    if (!isAbsolute(entrypoint) || realpathSync(entrypoint) !== WORKER || !ownedParents(WORKER)) return false;
++    const worker = lstatSync(WORKER);
++    return worker.isFile() && worker.uid === 0 && (worker.mode & 0o022) === 0;
++  } catch {
++    return false;
++  }
++}
++
++export function isTrustedDevStackNativeWorker(manifestId: string, entrypoint: string) {
++  if (!isTrustedDevStackNativeEntrypoint(manifestId, entrypoint)) return false;
++  try {
++    const socket = lstatSync(SOCKET);
++    return ownedParents(SOCKET) && socket.isSocket() && socket.uid === 0 && (socket.mode & 0o007) === 0;
 +  } catch {
 +    return false;
 +  }
 +}
 +
 +export function attachDevStackNativeOwner(child: ChildProcess, manifestId: string, entrypoint: string) {
-+  if (!isTrustedDevStackNativeWorker(manifestId, entrypoint)) return;
++  // Register only this protected worker, even if a Core update has removed
++  // the listener for now. No connection or capability is granted by this.
++  if (!isTrustedDevStackNativeEntrypoint(manifestId, entrypoint)) return;
 +  let connecting = false;
 +  const connect = () => {
 +    if (connecting || !child.connected || !isTrustedDevStackNativeWorker(manifestId, entrypoint)) return;
@@ -4436,7 +4711,7 @@ index 00000000..adfb7ae9
 +    channel.once("error", close);
 +    channel.once("connect", () => {
 +      channel.setTimeout(0);
-+      if (!child.connected) return close();
++      if (!child.connected || !isTrustedDevStackNativeWorker(manifestId, entrypoint)) return close();
 +      try {
 +        child.send({ type: "devstack-native-owner-v1" }, channel, { keepOpen: false }, error => {
 +          connecting = false;

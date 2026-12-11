@@ -155,8 +155,35 @@ if [[ -f /opt/devstack/scripts/devstack-paperclip-instance.service ]]; then
   later="$(git -C "$GITHUB_WORKSPACE" -c user.name='Core acceptance' -c user.email='fixture@example.invalid' \
     commit-tree "$CORE_TARGET^{tree}" -p "$CORE_TARGET" -m 'Fixture later Core revision')"
   git -C "$GITHUB_WORKSPACE" update-ref refs/heads/final-acceptance-upstream "$later" "$CORE_TARGET"
+  # The first update above must not activate a socket that was absent.
+  native_socket=devstack-paperclip-native.socket
+  native_unit=/etc/systemd/system
+  ! systemctl is-active --quiet "$native_socket"
+  test ! -S /run/devstack-paperclip-native.sock
+  if ! getent group devstack-paperclip >/dev/null; then sudo groupadd --system devstack-paperclip; fi
+  sudo install -m 0644 "/opt/devstack/scripts/$native_socket" "$native_unit/$native_socket"
+  sudo install -m 0644 /opt/devstack/scripts/devstack-paperclip-native-instance.service \
+    "$native_unit/devstack-paperclip-native@.service"
+  sudo systemctl daemon-reload
+  sudo systemctl start "$native_socket"
+  test "$(systemctl is-enabled "$native_socket")" = static
+  before_socket="$(systemctl show -p ActiveEnterTimestampMonotonic --value "$native_socket")"
+  [[ "$before_socket" =~ ^[1-9][0-9]*$ ]]
   (cd "$checkout" && bash scripts/update.sh --expected-sha "$later" && check_pin_cleanup) |
     tee "$evidence/pc01-later-update.log"
+  systemctl is-active --quiet "$native_socket"
+  test -S /run/devstack-paperclip-native.sock
+  test "$(systemctl is-enabled "$native_socket")" = static
+  after_socket="$(systemctl show -p ActiveEnterTimestampMonotonic --value "$native_socket")"
+  [[ "$after_socket" =~ ^[1-9][0-9]*$ ]]
+  (( after_socket > before_socket ))
+  native_owners=$(systemctl list-units 'devstack-paperclip-native@*.service' --state=running --no-legend --plain)
+  test -z "$native_owners"
+  sudo systemctl stop "$native_socket"
+  sudo rm -- "$native_unit/$native_socket" "$native_unit/devstack-paperclip-native@.service"
+  sudo systemctl daemon-reload
+  printf '%s\n' 'PASS: Core update restored only the previously active native socket; no owner or Runner was launched' |
+    tee "$evidence/paperclip-native-socket-update.txt"
   previous_backup="$(sed -nE 's|^Previous-code backup kept at: /var/backups/devstack/(update-[A-Za-z0-9]{8})/installed$|\1|p' \
     "$evidence/pc01-later-update.log")"
   CORE_TARGET="$later" "$py" "$fixture" installed later "$later"

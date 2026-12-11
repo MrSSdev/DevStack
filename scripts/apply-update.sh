@@ -132,6 +132,17 @@ restart_helper() {
   check_helper_launch && systemctl restart devstackd
 }
 
+# The owner socket is BindsTo=devstackd.service, so the code swap stops it.
+# Restore only an already active optional listener; never install/enable it or
+# start the Paperclip app, an agent, or a Runner from the Core updater.
+restore_native_socket() {
+  if [[ "$native_socket_was_active" -eq 1 ]]; then
+    protected_code_file /opt/devstack/daemon/paperclip_native_owner.py &&
+      systemctl start devstack-paperclip-native.socket &&
+      systemctl is-active --quiet devstack-paperclip-native.socket
+  fi
+}
+
 if [[ -n "$baseline_id" ]]; then
   protected_code_file "$controller"
   protected_code_file "$baseline_tool"
@@ -159,7 +170,9 @@ notice_units_created=0
 core_unit_changed=0
 unit_tmp=''
 notice_timer_was_active=0
+native_socket_was_active=0
 if systemctl is-active --quiet devstack-notifications.timer; then notice_timer_was_active=1; fi
+if systemctl is-active --quiet devstack-paperclip-native.socket; then native_socket_was_active=1; fi
 
 rollback() {
   local status="$1"
@@ -198,8 +211,12 @@ rollback() {
       echo 'CRITICAL: automatic rollback failed; restore from protected backup!' >&2
     fi
   fi
-  if [[ "$helper_stopped" -eq 1 ]] && { ! restart_helper || ! systemctl reload php8.5-fpm; }; then
-    echo 'CRITICAL: previous-code service restart failed; inspect the protected backup.' >&2
+  if [[ "$helper_stopped" -eq 1 ]]; then
+    if ! restart_helper || ! systemctl reload php8.5-fpm; then
+      echo 'CRITICAL: previous-code service restart failed; inspect the protected backup.' >&2
+    elif ! restore_native_socket; then
+      echo 'The previously active native Paperclip socket could not be restored after rollback.' >&2
+    fi
   fi
   if [[ "$notice_timer_was_active" -eq 1 ]]; then systemctl start devstack-notifications.timer; fi
   if [[ -d "$stage_dir" ]]; then rm -rf -- "$stage_dir"; fi
@@ -377,6 +394,11 @@ mv -T -- /opt/devstack "$prior_dir"
 mv -T -- "$stage_dir" /opt/devstack
 flock -u "$project_lock_fd"
 restart_helper
+# The historical Core-only baseline does not provide the native owner.
+if [[ -z "$baseline_id" ]] && ! restore_native_socket; then
+  echo 'The previously active native Paperclip socket could not be restored after update.' >&2
+  false
+fi
 helper_stopped=0
 systemctl reload php8.5-fpm
 
