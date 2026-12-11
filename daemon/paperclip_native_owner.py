@@ -170,10 +170,16 @@ class Allocation:
         if (scope['companyId'], scope['agentId']) != (policy['company_id'], policy['agent_id']):
             raise ValueError('Native scope is not enrolled')
         verify_local_profile()
-        now = int(time.time() * 1000)
+        # Translate the accepted expiry once, conservatively sampling
+        # BOOTTIME before wall time. Neither retries, a wall-clock rollback,
+        # nor suspend can extend the owner-local execution window.
+        boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        now_ns = time.time_ns()
+        now = now_ns // 1_000_000
         if expiry is not None and (type(expiry) is not int or expiry <= now):
             raise ValueError('The SDK lease expired')
         self.expiry = min(expiry or now + 120_000, now + 120_000)
+        self.lease_deadline_ns = boot_ns + (self.expiry * 1_000_000 - now_ns)
         self.scope = scope.copy()
         self.id = creation
         self.settings = settings
@@ -306,7 +312,8 @@ class Allocation:
                 raise ValueError('Protected start is unavailable')
 
         self.admission_phase = 'start_reservation'
-        self.reservation = PendingNativeStart(assignment, self.generation, deadline=self.deadline, prepared_grant=grant,
+        self.reservation = PendingNativeStart(assignment, self.generation, deadline=self.deadline,
+                                              lease_deadline_ns=self.lease_deadline_ns, prepared_grant=grant,
                                               check_start=check_start, check_wait=check_channel,
                                               wait_seconds=OWNER_REGISTRY_WAIT_SECONDS)
         self.launch_spec = ticket, launch

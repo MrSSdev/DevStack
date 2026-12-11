@@ -229,7 +229,6 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
     """
     import re
     from urllib.parse import urlsplit
-    from paperclip_pc01 import worker_seconds
 
     host.verify()
     if connect_url is None and managed_auth is None:
@@ -262,9 +261,7 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
             '--runner-version', version, '--runner-digest', host.digest,
             '--lifecycle-mode', 'per_turn', '--reconnect-grace-ms', '1000']
     limits = launch_limits or {}
-    runtime_ms = min([worker_seconds(MODE) * 1000] +
-                     [limits[k] for k in ('maxRuntimeMs', 'maxLifetimeMs') if limits.get(k)])
-    argv.extend(('--max-runtime-ms', str(runtime_ms)))
+    runtime_caps = [limits[k] for k in ('maxRuntimeMs', 'maxLifetimeMs') if limits.get(k)]
     for key, flag, ceiling in (('maxOutboxBytes', '--max-outbox-bytes', 16 * 1024 * 1024),
                                ('p0ReserveBytes', '--p0-reserve-bytes', 1024 * 1024)):
         if key in limits:
@@ -298,7 +295,10 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
                             observe_pre_spawn('credential_stage')
                         raise
 
-                def spawn():
+                def spawn(remaining_ms):
+                    # The protected launch gate supplies the remaining worker
+                    # budget after credential staging and its durable claim.
+                    runtime_ms = min([remaining_ms, *runtime_caps])
                     if managed_auth is not None:
                         try:
                             managed_auth.launching()
@@ -309,7 +309,8 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
                     if observe_pre_spawn is not None:
                         observe_pre_spawn('spawn_entered')
                     try:
-                        process = spawn_runner(argv, host.home, environment, account)
+                        process = spawn_runner([*argv, '--max-runtime-ms', str(runtime_ms)],
+                                               host.home, environment, account)
                     except (OSError, ValueError, subprocess.SubprocessError):
                         if observe_spawn is not None:
                             observe_spawn(None)
