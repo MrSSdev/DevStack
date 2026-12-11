@@ -1884,10 +1884,10 @@ index 00000000..d44a0ca1
 +export default manifest;
 diff --git a/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts b/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts
 new file mode 100644
-index 00000000..c75261d2
+index 00000000..0abcfed5
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts
-@@ -0,0 +1,186 @@
+@@ -0,0 +1,209 @@
 +import { Socket } from "node:net";
 +import type { PluginEnvironmentPreparedLaunch, PluginEnvironmentRunnerLaunchRequirements, PluginRunnerQualification,
 +  PluginRunnerQualificationResult } from "@paperclipai/plugin-sdk";
@@ -1904,6 +1904,27 @@ index 00000000..c75261d2
 +
 +function unavailable() {
 +  return new Error("DevStack protected Runner handoff is unavailable");
++}
++
++/** Keep the executor-owned PHP runtime values, not the App Server's environment. */
++function keepExecutorShellNames(rawArgs: unknown): string[] {
++  if (!Array.isArray(rawArgs) || rawArgs.some(arg => typeof arg !== "string")) throw unavailable();
++  const args: string[] = rawArgs;
++  const prefix = "shell_environment_policy.include_only=";
++  const positions = args.flatMap((arg, index) => arg.startsWith(prefix) ? [index] : []);
++  if (positions.length !== 1 || args[positions[0]! - 1] !== "-c") throw unavailable();
++  const index = positions[0]!;
++  let names: unknown;
++  try { names = JSON.parse(args[index]!.slice(prefix.length)); } catch { throw unavailable(); }
++  if (!Array.isArray(names) || names.length < 1 || names.length > 126
++      || names.some(name => typeof name !== "string" || name !== name.trim()
++        || !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(name))
++      || new Set(names).size !== names.length) throw unavailable();
++
++  const projected = Array.from(new Set([...names, "PATH", "PHP_INI_SCAN_DIR"])).sort();
++  const result = [...args];
++  result[index] = prefix + JSON.stringify(projected);
++  return result;
 +}
 +
 +/** Private channel inherited through trusted Core's Node worker IPC. */
@@ -2039,14 +2060,16 @@ index 00000000..c75261d2
 +    };
 +    const paths = await this.#call<PreparedPaths>("prepare", { projectId, identity: requirements.identity,
 +      accountIdentity, readOnly: requirements.readOnly });
-+    const launch = { configurationId: paths.configurationId, requirementsDigest: runnerLaunchRequirementsDigest(nativeRequirements),
-+      provider: createRunnerProviderLaunch(nativeRequirements, {
-+        options: { homeMode: "preconfigured", externallySandboxed: true, runnerFilesystemRoot: paths.home,
-+          environment: { HOME: paths.home, CODEX_HOME: paths.codexHome, PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" },
-+          disableCodexProjectInstructions: true },
-+        root: paths.home, cwd: paths.cwd, codexHome: paths.codexHome, codexCommand: paths.command,
-+        providerNodeCommand: "", opencodeProxyPath: "", acpxSidecarPath: "",
-+      }) };
++    const provider = createRunnerProviderLaunch(nativeRequirements, {
++      options: { homeMode: "preconfigured", externallySandboxed: true, runnerFilesystemRoot: paths.home,
++        environment: { HOME: paths.home, CODEX_HOME: paths.codexHome, PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" },
++        disableCodexProjectInstructions: true },
++      root: paths.home, cwd: paths.cwd, codexHome: paths.codexHome, codexCommand: paths.command,
++      providerNodeCommand: "", opencodeProxyPath: "", acpxSidecarPath: "",
++    });
++    provider.args = keepExecutorShellNames(provider.args);
++    const launch = { configurationId: paths.configurationId,
++      requirementsDigest: runnerLaunchRequirementsDigest(nativeRequirements), provider };
 +    this.prepared = { projectId, identity: requirements.identity, accountIdentity, readOnly: requirements.readOnly, launch };
 +    return launch;
 +  }
@@ -2355,11 +2378,12 @@ index 00000000..49e86b34
 +});
 diff --git a/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs b/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs
 new file mode 100644
-index 00000000..2df2a6ca
+index 00000000..6b29bece
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,242 @@
 +import assert from "node:assert/strict";
++import { createRunnerProviderLaunch } from "@paperclipai/paperclip-runner";
 +import { spawn } from "node:child_process";
 +import { randomUUID } from "node:crypto";
 +import { once } from "node:events";
@@ -2465,8 +2489,10 @@ index 00000000..2df2a6ca
 +
 +  const root = new URL("../", import.meta.url);
 +  const manifest = (await import(new URL("./dist/manifest.js", root))).default;
++  const ambient = { PATH: "/fixture/ambient", PHP_INI_SCAN_DIR: "/fixture/ambient/php",
++    DEVSTACK_TEST_UNRELATED: "fixture-environment", OPENAI_API_KEY: "fixture-openai", CODEX_API_KEY: "fixture-codex" };
 +  const worker = fork(fileURLToPath(new URL("./dist/worker.js", root)), [], {
-+    stdio: ["pipe", "pipe", "inherit", "ipc"],
++    stdio: ["pipe", "pipe", "inherit", "ipc"], env: ambient,
 +  });
 +  t.after(async () => {
 +    if (worker.exitCode !== null) return;
@@ -2549,12 +2575,12 @@ index 00000000..2df2a6ca
 +  assert.equal(acquires, 0);
 +  assert.equal((await call("environmentAcquireLease", args)).result.providerLeaseId, args.creationOperationId);
 +  assert.equal(acquires, 1);
++  const requirements = { schema: "paperclip.runner.launch-requirements.v1", identity, provider: "codex",
++    model: "fixture", instructions: "", runtimeContext: null, settings: {}, approvalPolicy: "never",
++    readOnly, preparedConversation: false, includeCollaborationModeInstructions: false };
 +  const prepared = await call("environmentTask", { ...scope, driverKey: args.driverKey, config: {},
 +    taskId: args.creationOperationId, lease: { providerLeaseId: args.creationOperationId }, projectIds: [projectId],
-+    operation: { kind: "prepare", projectIds: [projectId], accountIdentity: "fixture-selection",
-+      requirements: { schema: "paperclip.runner.launch-requirements.v1", identity, provider: "codex",
-+        model: "fixture", instructions: "", runtimeContext: null, settings: {}, approvalPolicy: "never",
-+        readOnly, preparedConversation: false, includeCollaborationModeInstructions: false } } });
++    operation: { kind: "prepare", projectIds: [projectId], accountIdentity: "fixture-selection", requirements } });
 +  assert.equal(prepared.result?.kind, "prepared", prepared.error?.message);
 +  assert.equal(prepared.result.launch.configurationId, paths.configurationId);
 +  const { provider } = prepared.result.launch;
@@ -2562,6 +2588,34 @@ index 00000000..2df2a6ca
 +  assert.equal(provider.readOnly === true, readOnly);
 +  assert.equal(provider.collaborationMode, readOnly ? "plan" : "default");
 +  assert.deepEqual(provider.preconfiguredHome, { HOME: home, CODEX_HOME: paths.codexHome });
++
++  const baseline = createRunnerProviderLaunch(requirements, {
++    options: { homeMode: "preconfigured", externallySandboxed: true, runnerFilesystemRoot: paths.home,
++      environment: { HOME: paths.home, CODEX_HOME: paths.codexHome, PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" },
++      disableCodexProjectInstructions: true },
++    root: paths.home, cwd: paths.cwd, codexHome: paths.codexHome, codexCommand: paths.command,
++    providerNodeCommand: "", opencodeProxyPath: "", acpxSidecarPath: "",
++  });
++  const shellPrefix = "shell_environment_policy.include_only=";
++  const baselineShell = baseline.args.filter(arg => arg.startsWith(shellPrefix));
++  const preparedShell = provider.args.filter(arg => arg.startsWith(shellPrefix));
++  assert.equal(baselineShell.length, 1);
++  assert.equal(preparedShell.length, 1);
++  const added = ["PATH", "PHP_INI_SCAN_DIR"];
++  const before = JSON.parse(baselineShell[0].slice(shellPrefix.length));
++  const after = JSON.parse(preparedShell[0].slice(shellPrefix.length));
++  assert.deepEqual(after, [...new Set([...before, ...added])].sort(), "only two executor environment names may be added");
++  assert.deepEqual(provider.args.filter(arg => !arg.startsWith(shellPrefix)), baseline.args.filter(arg => !arg.startsWith(shellPrefix)),
++    "the remainder of the pinned launch policy must not change");
++  for (const arg of provider.args) {
++    if (arg.startsWith("shell_environment_policy.set=")) {
++      assert.doesNotMatch(arg, /(?:[,{])(?:PATH|PHP_INI_SCAN_DIR)=/, "only the executor sets these values");
++    }
++    for (const value of Object.values(ambient)) assert.ok(!arg.includes(value), "ambient value must not enter the launch");
++  }
++  for (const key of ["DEVSTACK_TEST_UNRELATED", "OPENAI_API_KEY", "CODEX_API_KEY"]) {
++    assert.ok(!after.includes(key), "ambient names must not enter the shell allowlist");
++  }
 +  const filesystem = provider.args.filter(arg => arg.startsWith("permissions.") && arg.includes(".filesystem="));
 +  assert.equal(filesystem.length, 2);
 +  const homeKey = `${JSON.stringify(home)}=`;
