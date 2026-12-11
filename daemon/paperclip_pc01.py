@@ -58,7 +58,9 @@ OPERATIONS = {'late write verified', 'write denied (EROFS)', 'create, edit and d
 
 
 def worker_seconds(mode):
-    return SUBSCRIPTION_WORKER_SECONDS if mode == CODEX_SUBSCRIPTION else WORKER_SECONDS
+    # Native Runner tasks share the subscription execution budget, not the
+    # short budget for synthetic probes and fixtures.
+    return SUBSCRIPTION_WORKER_SECONDS if mode in (CODEX_SUBSCRIPTION, 'native-exec') else WORKER_SECONDS
 
 
 class Refused(ValueError):

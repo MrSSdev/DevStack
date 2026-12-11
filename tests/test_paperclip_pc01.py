@@ -21,6 +21,7 @@ from unittest.mock import ANY, Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'daemon'))
 import paperclip_maintenance as maintenance
+import paperclip_native_exec as native
 import paperclip_pc01 as pilot
 import paperclip_project_cap as caps
 import project_executor_sessions as sessions
@@ -462,10 +463,11 @@ class PaperclipDispatch(unittest.TestCase):
                     dispatch.assert_not_called()
                     claim.assert_called_once_with(RUN, deadline=123)
 
-    def test_subscription_session_preserves_normal_wsl_network_and_fixture_isolated_loopback(self):
-        for mode, private, seconds in ((pilot.CODEX_SUBSCRIPTION, False, 120), (pilot.CODEX_MODE, True, 25),
-                                       ('probe', False, 25)):
-            session = sessions.DurableSession(Path('/unused'), SID, {'request': {'profile': 'read-only'}, 'nonce': 'fixture'})
+    def test_paperclip_worker_budget_preserves_wsl_network_and_fixture_isolated_loopback(self):
+        for mode, private, seconds in ((pilot.CODEX_SUBSCRIPTION, False, 120), (native.MODE, False, 120),
+                                       (pilot.CODEX_MODE, True, 25), ('probe', False, 25)):
+            profile = 'developer' if mode == native.MODE else 'read-only'
+            session = sessions.DurableSession(Path('/unused'), SID, {'request': {'profile': profile}, 'nonce': 'fixture'})
             with self.subTest(mode=mode), patch.object(sessions, 'paperclip_run', return_value={'mode': mode}), \
                     patch.object(sessions, 'run') as command:
                 session.enqueue()

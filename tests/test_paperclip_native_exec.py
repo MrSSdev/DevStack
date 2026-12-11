@@ -141,7 +141,13 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         content = json.dumps({'auth_mode': 'chatgpt', 'tokens': {
             'id_token': 'fixture', 'access_token': 'fixture', 'refresh_token': 'fixture', 'account_id': 'fixture',
         }})
-        for case, read_only in (('ro', True), ('rw', False), ('existing_config', True)):
+        for case, read_only, limits, runtime_ms in (
+            ('ro', True, {}, '120000'),
+            ('rw', False, {'maxRuntimeMs': 180_000, 'maxLifetimeMs': 180_000}, '120000'),
+            ('short_runtime', False, {'maxRuntimeMs': 45_000, 'maxLifetimeMs': 90_000}, '45000'),
+            ('short_lifetime', False, {'maxRuntimeMs': 90_000, 'maxLifetimeMs': 45_000}, '45000'),
+            ('existing_config', True, {}, '120000'),
+        ):
             with self.subTest(case=case):
                 home = root / case
                 home.mkdir(mode=0o700)
@@ -170,7 +176,8 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                       patch.object(native, 'spawn_runner') as spawn,
                       patch.object(native, 'drain_native_runner') as drain):
                     launch = native.launch_runner(reservation, None, host, ticket='fixture', identity=identity,
-                                                  version='fixture', managed_auth=auth, observe_pre_spawn=phases.append)
+                                                  version='fixture', managed_auth=auth, launch_limits=limits,
+                                                  observe_pre_spawn=phases.append)
                     if case == 'existing_config':
                         with self.assertRaises(FileExistsError), launch:
                             self.fail('unexpected Runner launch')
@@ -181,6 +188,8 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                     else:
                         with launch:
                             spawn.assert_called_once()
+                            argv = spawn.call_args.args[0]
+                            self.assertEqual(argv[argv.index('--max-runtime-ms') + 1], runtime_ms)
                             self.assertEqual(spawn.call_args.args[2].get('PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR'),
                                              '1' if read_only else None)
                             self.assertEqual(set(p.name for p in home.iterdir()),

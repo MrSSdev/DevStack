@@ -351,6 +351,19 @@ class PendingNativeStartTests(unittest.TestCase):
                   stop_fixture as drain):
                 yield checkout, dispatched, drain
 
+    def test_native_dispatch_uses_absolute_worker_budget(self):
+        pending = self.reserve()
+        with (patch.object(sessions.socket, 'socket') as listener,
+              patch.object(sessions.time, 'clock_gettime_ns', return_value=2_000_000_000),
+              patch.object(sessions, 'dispatch', return_value={'state': 'failed'}) as dispatch,
+              self.assertRaisesRegex(sessions.SessionError, 'launch was not confirmed')):
+            with pending.exec_server(self.approve):
+                self.fail('Unconfirmed dispatch returned a stream')
+        dispatch.assert_called_once()
+        marker = dispatch.call_args.kwargs['paperclip']
+        self.assertEqual((marker['mode'], marker['deadline']), (native.MODE, 122_000_000_000))
+        listener.return_value.__enter__.return_value.accept.assert_not_called()
+
     def test_exact_stop_fences_a_live_exposed_stream_and_targets_only_its_marker(self):
         pending = self.reserve()
         with self.staged_exec_peer() as (checkout, dispatched, drain):
