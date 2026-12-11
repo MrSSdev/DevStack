@@ -3,21 +3,31 @@ Set-StrictMode -Version Latest
 $DevStackBegin = '# BEGIN DevStack managed domains'
 $DevStackEnd = '# END DevStack managed domains'
 $DevStackLegacy = '# DevStack local domains'
-$DevStackLocalPanelDomains = @('devstack.local', 'paperclip.local')
+function Test-DevStackLocalPanelDomain([string]$Domain) {
+    $ordinal = [System.StringComparison]::Ordinal
+    return ([string]::Equals($Domain, 'devstack.local', $ordinal) -or
+        [string]::Equals($Domain, 'paperclip.local', $ordinal))
+}
 
 function Test-DevStackHostsDomain([string]$Domain) {
     return ($Domain -cmatch '^[a-z][a-z0-9-]{0,39}\.test\z' -or
-        $DevStackLocalPanelDomains -ccontains $Domain)
+        (Test-DevStackLocalPanelDomain $Domain))
 }
 
 function Test-DevStackManualHostMapping([string]$Line, [string]$Domain) {
     # Ignore comments and recognize the target in any hostname field, including
     # a custom IPv6 mapping. Do not copy the address into the managed block.
-    $fields = @(($Line -split '#', 2)[0].Trim() -split '[ \t]+')
+    $fields = @(($Line -split '#', 2)[0].Trim([char[]]@(' ', [char]9)) -split '[ \t]+')
     if ($fields.Count -lt 2) { return $false }
     $address = $null
     if (-not [System.Net.IPAddress]::TryParse($fields[0], [ref]$address)) { return $false }
-    return ($fields[1..($fields.Count - 1)] -icontains $Domain)
+    foreach ($alias in $fields[1..($fields.Count - 1)]) {
+        if ($alias -cmatch '\A[A-Za-z0-9.-]+\z' -and
+            [string]::Equals($alias, $Domain, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+    return $false
 }
 
 function Get-DevStackManagedHostsContent {
@@ -27,18 +37,18 @@ function Get-DevStackManagedHostsContent {
         [Parameter(Mandatory=$true)][string[]]$Domains
     )
 
-    $valid = @()
+    # Do not let the current PowerShell culture choose which exact names are written.
+    $valid = [System.Collections.Generic.SortedSet[string]]::new([System.StringComparer]::Ordinal)
     foreach ($domain in $Domains) {
         if (-not (Test-DevStackHostsDomain $domain)) {
             throw "Invalid DevStack domain: $domain"
         }
-        $valid += $domain
+        [void]$valid.Add($domain)
     }
-    $valid = @($valid | Sort-Object -Unique)
-    if ($valid -cnotcontains 'devstack.test' -and $valid -cnotcontains 'devstack.local') {
+    if (-not $valid.Contains('devstack.test') -and -not $valid.Contains('devstack.local')) {
         throw 'Missing devstack.test or devstack.local.'
     }
-    if ($valid -ccontains 'paperclip.local' -and $valid -cnotcontains 'devstack.local') {
+    if ($valid.Contains('paperclip.local') -and -not $valid.Contains('devstack.local')) {
         throw 'paperclip.local requires the devstack.local panel inventory.'
     }
 
@@ -93,7 +103,7 @@ function Get-DevStackManagedHostsContent {
     # handling is unchanged; only the managed block may be replaced.
     $valid = @($valid | Where-Object {
         $domain = $_
-        if ($DevStackLocalPanelDomains -cnotcontains $domain) { return $true }
+        if (-not (Test-DevStackLocalPanelDomain $domain)) { return $true }
         foreach ($line in $remaining) {
             if (Test-DevStackManualHostMapping $line $domain) { return $false }
         }

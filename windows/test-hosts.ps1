@@ -74,7 +74,16 @@ $migratedManual = Get-DevStackManagedHostsContent -Original $legacy -Domains @('
 Assert (-not $migratedManual.Contains('127.0.0.1 old.test')) 'historic legacy .test section still migrates'
 Assert ($migratedManual.Contains('# another unrelated note')) 'legacy surrounding content retained'
 
-foreach ($domain in @('other.local','*.local','devstack.local.example','DEVSTACK.LOCAL','192.0.2.7 paperclip.local', ('paperclip.local' + [char]10))) {
+$nonAscii = 'paperclip.local' + [char]0x00E9
+$control = 'paperclip.local' + [char]0x001F
+$manualInvalid = $original + '::1 ' + $nonAscii + [Environment]::NewLine + '::1 ' + $control + [Environment]::NewLine
+$withInvalidManual = Get-DevStackManagedHostsContent -Original $manualInvalid -Domains @('devstack.local','paperclip.local')
+Assert ($withInvalidManual.Contains($nonAscii)) 'unmanaged non-ASCII text is preserved'
+Assert ($withInvalidManual.Contains($control)) 'unmanaged control character is preserved'
+Assert ($withInvalidManual.Contains('127.0.0.1 paperclip.local')) 'only a valid ASCII alias can suppress the managed alias'
+
+foreach ($domain in @('other.local','*.local','devstack.local.example','DEVSTACK.LOCAL','192.0.2.7 paperclip.local',
+                      ('paperclip.local' + [char]10),$nonAscii,$control)) {
     try {
         Get-DevStackManagedHostsContent -Original $original -Domains @('devstack.local',$domain) | Out-Null
         throw 'Invalid domain accepted'
