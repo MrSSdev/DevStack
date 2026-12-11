@@ -42,7 +42,7 @@ class InstalledPanel:
         self.sessions = self.page.get_by_role('region', name='Sesje agentów', exact=True)
         self.dialog = self.page.get_by_role('alertdialog', name='Zatrzymać tę sesję?', exact=True)
         self.stop = self.sessions.get_by_role('button', name='Zatrzymaj sesję', exact=True)
-        expect(self.integration.get_by_text('Zablokowana', exact=True)).to_be_visible()
+        expect(self.integration.get_by_text('Niepotwierdzone', exact=True)).to_be_visible()
         self.csrf = self.context.request.get(ORIGIN + '/api/session').json()['csrf']
         self.events = []
 
@@ -61,7 +61,7 @@ class InstalledPanel:
 
     def active(self, target):
         expect(self.sessions.get_by_text(target['run_id'], exact=True)).to_be_visible()
-        expect(self.integration.get_by_text('Zweryfikowana', exact=True)).to_be_visible()
+        expect(self.integration.get_by_text('Wykonanie potwierdzone', exact=True)).to_be_visible()
         self.access.get_by_label('Projekt', exact=True).select_option(target['project_id'])
         expect(self.access.get_by_role('status').filter(has_text='Potwierdzony profil')).to_contain_text(
             PROFILE_LABELS['developer'])
@@ -301,8 +301,8 @@ class InstalledPanel:
     def mapping_unknown(self):
         saved = self.access.get_by_role('status').filter(has_text='Zapisany limit')
         expect(saved).to_contain_text(PROFILE_LABELS['none'])
-        expect(self.integration.get_by_text('Stan nieznany', exact=True)).to_be_visible()
-        expect(self.integration.get_by_text('Zweryfikowana', exact=True)).to_have_count(0)
+        expect(self.integration.get_by_text('Niepotwierdzone', exact=True)).to_be_visible()
+        expect(self.integration.get_by_text('Wykonanie potwierdzone', exact=True)).to_have_count(0)
         expect(self.access.get_by_role('status').filter(has_text='Potwierdzony profil')).to_have_count(0)
         self.record({'case': 'replacement-policy', 'verification': 'unknown'})
 

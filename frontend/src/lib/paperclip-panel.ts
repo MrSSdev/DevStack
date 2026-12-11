@@ -90,6 +90,12 @@ export function isPaperclipSnapshot(value: unknown): value is PaperclipSnapshot 
     active.runs.every(run) && distinct(active.runs.map(item => item.session_id)) && distinct(active.runs.map(item => item.run_id)))
 }
 
+// The snapshot can attest a running executor, not an idle Paperclip connection.
+export function paperclipExecutionObserved(snapshot: PaperclipSnapshot | undefined): boolean {
+  return snapshot?.integration.state === 'verified' && snapshot.integration.reason !== 'disabled' &&
+    snapshot.active.state === 'confirmed' && snapshot.active.runs.some(run => run.state === 'running')
+}
+
 export function paperclipAdmission(snapshot: PaperclipSnapshot | undefined):
   { mode: 'open' | 'draining' | 'off'; change?: AdmissionChange } | undefined {
   const state = snapshot?.admission

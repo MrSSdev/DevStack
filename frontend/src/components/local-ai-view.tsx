@@ -6,10 +6,9 @@ import { PanelMessage, ReadNotice, StateBadge, type UnavailableRead } from './ai
 import { PaperclipAccess } from './ai-panel/paperclip-access'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { request, runOperation } from '@/lib/api'
-import { paperclipAdmission, confirmsAdmission, selectedServiceChange, capChangeNeedsDrain, confirmsCapChange, confirmedStopOutcome, isPaperclipSnapshot, paperclipRoutes, samePaperclipRun,
+import { paperclipAdmission, paperclipExecutionObserved, confirmsAdmission, selectedServiceChange, capChangeNeedsDrain, confirmsCapChange, confirmedStopOutcome, isPaperclipSnapshot, paperclipRoutes, samePaperclipRun,
   type AdmissionChange, type PaperclipSnapshot, type ProjectCapChange, type RunTarget } from '@/lib/paperclip-panel'
 
-const integrationLabels = { blocked: 'Zablokowana', unknown: 'Stan nieznany', verified: 'Zweryfikowana' }
 const admissionLabels = { open: 'Bez blokady administracyjnej', draining: 'Wstrzymane, zatrzymanie niepotwierdzone',
   off: 'Wstrzymane, zatrzymanie potwierdzone' }
 const readTimeoutMs = 10000
@@ -130,6 +129,7 @@ export function LocalAiView({ csrf }: { csrf: string }) {
     }), failure)
   }
 
+  const executionObserved = paperclipExecutionObserved(state.state === 'ready' ? state.value : undefined)
   const admission = paperclipAdmission(freshSnapshot())
   const admissionChange = admission?.change
   const currentSelection = admissionSelection && admissionChange?.action === admissionSelection.action &&
@@ -167,14 +167,23 @@ export function LocalAiView({ csrf }: { csrf: string }) {
     <Card>
       <CardHeader><CardTitle id={title} aria-level={2}>Integracja Paperclip</CardTitle></CardHeader>
       <CardContent className="space-y-3">
-        {state.state === 'ready' ? <div role="status"><StateBadge ready={state.value.integration.state === 'verified'}>
-          {integrationLabels[state.value.integration.state]}
-        </StateBadge></div> : <ReadNotice read={state} />}
-        {state.state === 'ready' && <div role="status" className="flex flex-wrap items-center gap-2 text-sm">
-          <span>Blokada uruchomień</span><StateBadge ready={admission?.mode === 'off'}>
-            {admission ? admissionLabels[admission.mode] : 'Stan nieznany'}
-          </StateBadge>
-        </div>}
+        {state.state === 'ready' ? <>
+          <div role="status" className="flex flex-wrap items-center gap-2 text-sm">
+            <span>Połączenie wykonawcze</span>
+            <StateBadge ready={executionObserved}>
+              {executionObserved ? 'Wykonanie potwierdzone' : 'Niepotwierdzone'}
+            </StateBadge>
+          </div>
+          {!executionObserved && <p className="wrap-anywhere text-sm text-muted-foreground">
+            DevStack potwierdza wykonanie na podstawie aktywnej sesji. Brak potwierdzenia nie oznacza rozłączenia Paperclip.
+          </p>}
+          <div role="status" className="flex flex-wrap items-center gap-2 text-sm">
+            <span>Blokada lokalna (DevStack)</span><StateBadge ready={admission?.mode === 'off'}>
+              {admission ? admissionLabels[admission.mode] : 'Stan blokady niedostępny'}
+            </StateBadge>
+          </div>
+        </> : state.state === 'loading' ? <ReadNotice read={state} /> :
+          <PanelMessage>Stan połączenia i blokady niedostępny.</PanelMessage>}
         {admissionChange && <Button type="button" variant="outline" size="sm" disabled={pending}
           className="h-auto min-h-8 max-w-full whitespace-normal py-1" onClick={() => setAdmissionSelection(admissionChange)}>
           {admissionChange.action === 'enable' ? 'Zdejmij blokadę Paperclip' : admission?.mode === 'draining' ?
