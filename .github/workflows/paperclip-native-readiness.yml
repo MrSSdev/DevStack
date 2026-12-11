@@ -112,7 +112,7 @@ jobs:
           done
           test -S "$XDG_RUNTIME_DIR/bus"
           cd "$RUNNER_TEMP/paperclip/server"
-          pnpm exec vitest run src/__tests__/devstack-projectless-qualification.test.ts src/__tests__/environment-task-runtime.test.ts src/__tests__/task-admission-deadline.test.ts \
+          pnpm exec vitest run src/__tests__/devstack-native-worker-channel.test.ts src/__tests__/devstack-projectless-qualification.test.ts src/__tests__/environment-task-runtime.test.ts src/__tests__/task-admission-deadline.test.ts \
             --maxWorkers 1 --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/native-readiness-tests.json"
           node --input-type=module - "$RUNNER_TEMP/native-readiness-tests.json" <<'JS'
           import fs from "node:fs";

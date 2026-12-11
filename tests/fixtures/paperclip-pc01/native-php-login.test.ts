@@ -3,6 +3,7 @@ import type { Readable, Writable } from "node:stream";
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { createConnection, createServer as createUnixServer } from "node:net";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -118,22 +119,75 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
       runId: identity.runId, agentId: randomUUID() };
     const placement = { configurationId: "native-login-fixture", home, codexHome: join(home, "codex"),
       state: join(home, "runner"), cwd: "/workspace", command: "/opt/devstack-pc01-codex/codex" };
-    const channel = new OwnerChannel();
-    // Insert only fixture placement metadata at the protected owner boundary.
-    // The production BoundTask.prepare builds the exact provider arguments.
-    channel.request = async <Result>(op: string): Promise<Result> => {
-      if (op === "acquire") return { taskId: identity.normalizedSessionId, expiresAt: Date.now() + 60_000,
-        runner: { version: "0.0.0-devstack-ci", digest } } as unknown as Result;
-      if (op === "prepare") return placement as unknown as Result;
-      throw new Error("Unexpected test owner request");
-    };
-    const bound = await channel.acquire(scope, identity.normalizedSessionId, null);
-    const prepared = await bound.prepare(randomUUID(), {
-      schema: "paperclip.runner.launch-requirements.v1", identity, provider: "codex",
-      model: "gpt-5.4", instructions: "", runtimeContext: null, settings: { disableCodexWebSearch: true },
-      approvalPolicy: "never", readOnly: false, preparedConversation: false,
-      includeCollaborationModeInstructions: false,
-    }, "fixture-no-credential");
+    const projectId = randomUUID();
+    const { bound, prepared } = await (async () => {
+      // Supply only synthetic placement metadata over an actual private Unix
+      // socket. OwnerChannel and BoundTask still execute the production RPC
+      // and provider-argument paths without bypassing the channel fence.
+      const channel = new OwnerChannel();
+      const listener = createUnixServer();
+      const path = join(workspace, "placement.sock");
+      listener.listen(path);
+      let peer: ReturnType<typeof createConnection> | undefined;
+      try {
+        await once(listener, "listening");
+        const accepted = once(listener, "connection");
+        const client = createConnection(path);
+        try {
+          const [[socket]] = await Promise.all([
+            accepted as Promise<[ReturnType<typeof createConnection>]>, once(client, "connect"),
+          ]);
+          peer = socket;
+          channel.attach(client);
+        } catch (error) {
+          client.destroy();
+          throw error;
+        }
+        const metadata = createInterface({ input: peer });
+        const calls: string[] = [];
+        metadata.on("line", line => {
+          const { id, op, params } = JSON.parse(line);
+          try {
+            calls.push(op);
+            let result;
+            if (op === "acquire") {
+              expect(params).toEqual({ scope, creationId: identity.normalizedSessionId, expiresAt: null });
+              result = { taskId: identity.normalizedSessionId, expiresAt: Date.now() + 60_000,
+                runner: { version: "0.0.0-devstack-ci", digest } };
+            } else if (op === "prepare") {
+              expect(params).toEqual({ taskId: identity.normalizedSessionId, projectId, identity,
+                accountIdentity: "fixture-no-credential", readOnly: false });
+              result = placement;
+            } else {
+              throw new Error("Unexpected test owner request");
+            }
+            peer?.write(JSON.stringify({ id, result }) + "\n");
+          } catch (error) {
+            fail(error);
+            peer?.write(JSON.stringify({ id, error: "Unexpected fixture metadata request" }) + "\n");
+          }
+        });
+        const bound = await channel.acquire(scope, identity.normalizedSessionId, null);
+        const prepared = await bound.prepare(projectId, {
+          schema: "paperclip.runner.launch-requirements.v1", identity, provider: "codex",
+          model: "gpt-5.4", instructions: "", runtimeContext: null, settings: { disableCodexWebSearch: true },
+          approvalPolicy: "never", readOnly: false, preparedConversation: false,
+          includeCollaborationModeInstructions: false,
+        }, "fixture-no-credential");
+        expect(calls).toEqual(["acquire", "prepare"]);
+        return { bound, prepared };
+      } finally {
+        channel.close();
+        peer?.destroy();
+        if (listener.listening) await new Promise<void>((resolve, reject) =>
+          listener.close(error => error ? reject(error) : resolve()));
+      }
+    })().catch(async error => {
+      model.closeAllConnections();
+      model.close();
+      await rm(workspace, { recursive: true, force: true });
+      throw error;
+    });
     const providerArgs = prepared.provider.args;
     if (!Array.isArray(providerArgs) || providerArgs.some(arg => typeof arg !== "string")) {
       throw new Error("No prepared Codex arguments");

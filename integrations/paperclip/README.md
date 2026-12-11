@@ -34,3 +34,17 @@ Check the installed artifacts against the staged bundle digests before running
 the check. The same operation must report the configured model and confirmed
 release, with no project lease or project worker. Use this readiness check as
 the smoke for that bundle after its version change.
+
+## After an ordinary Core update
+
+Core restores the already-active optional native listener after restarting
+`devstackd`; an inactive or absent listener stays inactive. The native worker
+can receive a fresh socket through the existing trusted Core IPC without a
+plugin restart. Only the transport is retried. The worker refuses stale
+allocations and never resends interrupted operations. Project task admission
+and grants are untouched. A protected readiness probe, not the mere presence
+of the listener, is the check that the replacement channel works. A bound on
+automatic attempts avoids reconnect churn; a later projectless readiness
+probe can request the trusted channel again. This does not requalify a new
+provider or Runner artifact; the existing credential-bearing qualification
+checks stay separate.
