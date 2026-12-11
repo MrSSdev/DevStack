@@ -105,7 +105,8 @@ final class DevStackNativePhpEnvironmentTest extends TestCase
 {
     public function test_exec_server_php_runtime(): void
     {
-        $this->assertNotSame('', PHP_BINARY);
+        $this->assertTrue(PHP_BINARY !== '' && is_executable(PHP_BINARY)
+            && realpath(PHP_BINARY) === realpath('/usr/bin/php'));
         $this->assertSame('/etc/php/devstack-cli', getenv('PHP_INI_SCAN_DIR'));
         $this->assertTrue(extension_loaded('iconv'));
     }

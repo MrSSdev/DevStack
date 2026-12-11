@@ -15,8 +15,9 @@ import { createCapabilityRunnerdCodexTransport } from "./runnerd-codex-transport
 const root = "/run/devstack-native-php-ci";
 const executable = join(root, "paperclip-runnerd");
 const home = join(root, "private");
-const code = 'if (getenv("PATH") !== "/opt/devstack-tools/bin:/usr/bin:/bin" '
+const code = 'if (getenv("PATH") !== "/usr/bin:/bin" '
   + '|| getenv("PHP_INI_SCAN_DIR") !== "/etc/php/devstack-cli" || PHP_BINARY === "" '
+  + '|| !is_executable(PHP_BINARY) || realpath(PHP_BINARY) !== realpath("/usr/bin/php") '
   + '|| !str_contains(php_ini_scanned_files() ?: "", "/etc/php/devstack-cli/") || !function_exists("iconv") '
   + '|| getenv("DEVSTACK_TEST_UNRELATED") !== false || getenv("OPENAI_API_KEY") !== false '
   + '|| getenv("CODEX_API_KEY") !== false) { exit(17); } echo "php-runtime-ok\n";';

@@ -6,6 +6,8 @@ import pwd
 import subprocess
 import sys
 import time
+from threading import Event
+from unittest.mock import patch
 from uuid import uuid4
 
 ROOT = Path('/run/devstack-native-php-ci')
@@ -21,7 +23,7 @@ def main():
     assert 'VERSION_ID="26.04"' in Path('/etc/os-release').read_text()
     sys.path.insert(0, str(INSTALLED / 'daemon'))
     import paperclip_pc01 as pilot
-    from paperclip_native_exec import RunnerHost, launch_runner
+    import paperclip_native_exec as native
     from paperclip_project_cap import read as read_cap
     from project_executor_sessions import Journal, PendingNativeStart, SESSION_STATE, identifier, lookup, paperclip_run, registry_lock
 
@@ -43,7 +45,7 @@ def main():
     port = requested['originPort']
     assert type(port) is int and 1024 < port < 65536
     account = pwd.getpwnam('devstack-native-php-ci')
-    host = RunnerHost(ROOT / 'paperclip-runnerd', fixture['digest'], account.pw_uid, account.pw_gid,
+    host = native.RunnerHost(ROOT / 'paperclip-runnerd', fixture['digest'], account.pw_uid, account.pw_gid,
                       ROOT / 'private', ROOT / 'private/codex', ROOT / 'private/runner')
     assert not (host.codex_home / 'auth.json').exists()
     config = ('model_provider = "native-ci"\nmodel = "gpt-5.4"\nweb_search = "disabled"\n'
@@ -82,19 +84,58 @@ def main():
             count += 1
             return count == 1 and current == generation and time.monotonic() < deadline
 
+        # One synthetic value reaches the trusted App Server via the existing
+        # bounded configured-environment projection. Never record or log other
+        # values. This fixture does not change the executor's launch policy.
+        sentinel = 'DEVSTACK_TEST_UNRELATED'
+        sentinel_value = 'devstack-native-php-fixture'
+        witnessed = Event()
+        spawn = native.spawn_runner
+        runner_pid = None
+
+        def spawn_fixture(argv, cwd, environment, runner_account):
+            nonlocal runner_pid
+            assert 'PAPERCLIP_CONFIGURED_ENV_KEYS' not in environment and sentinel not in environment
+            child = spawn(argv, cwd, {**environment, sentinel: sentinel_value,
+                                    'PAPERCLIP_CONFIGURED_ENV_KEYS': json.dumps([sentinel])}, runner_account)
+            runner_pid = child.pid
+            return child
+
+        def confirm_app_environment():
+            assert runner_pid is not None
+            # The launcher has verified the connected relay is an exact stock
+            # App Server child before invoking this observation.
+            pids = set()
+            for children in Path(f'/proc/{runner_pid}/task').glob('*/children'):
+                try:
+                    pids.update(children.read_text().split())
+                except FileNotFoundError:
+                    pass
+            for pid in pids:
+                try:
+                    app = Path('/proc') / pid
+                    if (os.path.samefile(app / 'exe', native.CODEX)
+                            and b'app-server' in (app / 'cmdline').read_bytes().split(b'\0')
+                            and native.process_parent(pid) == runner_pid):
+                        if f'{sentinel}={sentinel_value}'.encode() in (app / 'environ').read_bytes().split(b'\0'):
+                            witnessed.set()
+                except FileNotFoundError:
+                    pass
+
         # No managed auth: the existing synthetic transport only accepts the
         # exact loopback PRP connect route.
-        with launch_runner(reservation, synthetic_start, host, ticket=requested['ticket'],
-                           connect_url=requested['connectUrl'], identity=identity,
-                           version=requested['runnerVersion']) as runner:
-            with registry_lock():
-                session = lookup(Journal(), sid)
-                marker = paperclip_run(session)
-                assert marker is not None and marker['run_id'] == task.run_id
-                cgroup = Path('/sys/fs/cgroup' + session.cgroup)
-            print(json.dumps({'kind': 'runner', 'pid': runner.pid}), flush=True)
-            assert sys.stdin.buffer.readline(16) in (b'stop\n', b'')
-            assert 'populated 1' in (cgroup / 'cgroup.events').read_text().splitlines()
+        with patch.object(native, 'spawn_runner', spawn_fixture):
+            with native.launch_runner(reservation, synthetic_start, host, ticket=requested['ticket'],
+                                      connect_url=requested['connectUrl'], identity=identity,
+                                      version=requested['runnerVersion'], observe_handoff=confirm_app_environment) as runner:
+                with registry_lock():
+                    session = lookup(Journal(), sid)
+                    marker = paperclip_run(session)
+                    assert marker is not None and marker['run_id'] == task.run_id
+                    cgroup = Path('/sys/fs/cgroup' + session.cgroup)
+                print(json.dumps({'kind': 'runner', 'pid': runner.pid}), flush=True)
+                assert sys.stdin.buffer.readline(16) in (b'stop\n', b'')
+                assert 'populated 1' in (cgroup / 'cgroup.events').read_text().splitlines()
 
         # The production launcher reaps its exact App Server and fences the
         # executor first. Only then may the owner acknowledge settlement.
@@ -105,6 +146,7 @@ def main():
         with registry_lock():
             assert paperclip_run(lookup(Journal(), sid)) is None
         assert runner.poll() is not None and count == 1
+        assert witnessed.is_set(), 'synthetic input was not confirmed in the stock App Server'
         assert not (host.codex_home / 'auth.json').exists()
         print(json.dumps({'kind': 'settled'}), flush=True)
     finally:
