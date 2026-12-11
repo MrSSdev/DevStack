@@ -36,7 +36,14 @@ def main():
     assert next(Path('/workspace').iterdir(), None) is None
 
     requested = pilot.json_object(sys.stdin.buffer.readline(16_385))
-    assert set(requested) == {'identity', 'ticket', 'connectUrl', 'runnerVersion', 'originPort'}
+    assert set(requested) == {'identity', 'ticket', 'connectUrl', 'runnerVersion', 'originPort', 'leaseExpiresAt'}
+    # Preserve the already acquired fixture lease, including time spent preparing.
+    expiry = requested['leaseExpiresAt']
+    assert type(expiry) is int
+    boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    remaining_ns = expiry * 1_000_000 - time.time_ns()
+    assert 0 < remaining_ns <= 60 * 10**9
+    lease_deadline_ns = boot_ns + remaining_ns
     identity = requested['identity']
     task = pilot.NativeTaskAssignment(str(uuid4()), str(uuid4()), identity['environmentLeaseId'],
                                       'installed-native-php', identity['runId'], str(uuid4()),
@@ -76,7 +83,8 @@ def main():
         with registry_lock():
             revision = read_cap(project)['revision']
         controller('set-paperclip-project-cap', project, revision, 'developer')
-        reservation = PendingNativeStart(task, generation, deadline=time.monotonic() + 15)
+        reservation = PendingNativeStart(task, generation, deadline=time.monotonic() + 15,
+                                         lease_deadline_ns=lease_deadline_ns)
         count = 0
 
         def synthetic_start(current, *, deadline):
@@ -132,6 +140,7 @@ def main():
                     session = lookup(Journal(), sid)
                     marker = paperclip_run(session)
                     assert marker is not None and marker['run_id'] == task.run_id
+                    assert marker['deadline'] == lease_deadline_ns
                     cgroup = Path('/sys/fs/cgroup' + session.cgroup)
                 print(json.dumps({'kind': 'runner', 'pid': runner.pid}), flush=True)
                 assert sys.stdin.buffer.readline(16) in (b'stop\n', b'')

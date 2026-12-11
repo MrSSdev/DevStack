@@ -168,7 +168,7 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
         child.stdin.write(JSON.stringify({
           identity: spec.nativeRunner.identity, ticket: spec.nativeRunner.ticket,
           connectUrl: spec.nativeRunner.connection.connectUrl, runnerVersion: spec.nativeRunner.runnerVersion,
-          originPort: origin.port,
+          originPort: origin.port, leaseExpiresAt: bound.expiresAt,
         }) + "\n");
         return { child, completion: ownerDone, restart: null };
       },
