@@ -3,6 +3,22 @@ Set-StrictMode -Version Latest
 $DevStackBegin = '# BEGIN DevStack managed domains'
 $DevStackEnd = '# END DevStack managed domains'
 $DevStackLegacy = '# DevStack local domains'
+$DevStackLocalPanelDomains = @('devstack.local', 'paperclip.local')
+
+function Test-DevStackHostsDomain([string]$Domain) {
+    return ($Domain -cmatch '^[a-z][a-z0-9-]{0,39}\.test\z' -or
+        $DevStackLocalPanelDomains -ccontains $Domain)
+}
+
+function Test-DevStackManualHostMapping([string]$Line, [string]$Domain) {
+    # Ignore comments and recognize the target in any hostname field, including
+    # a custom IPv6 mapping. Do not copy the address into the managed block.
+    $fields = @(($Line -split '#', 2)[0].Trim() -split '[ \t]+')
+    if ($fields.Count -lt 2) { return $false }
+    $address = $null
+    if (-not [System.Net.IPAddress]::TryParse($fields[0], [ref]$address)) { return $false }
+    return ($fields[1..($fields.Count - 1)] -icontains $Domain)
+}
 
 function Get-DevStackManagedHostsContent {
     [CmdletBinding()]
@@ -13,13 +29,18 @@ function Get-DevStackManagedHostsContent {
 
     $valid = @()
     foreach ($domain in $Domains) {
-        if ($domain -cnotmatch '^[a-z][a-z0-9-]{0,39}\.test$') {
+        if (-not (Test-DevStackHostsDomain $domain)) {
             throw "Invalid DevStack domain: $domain"
         }
         $valid += $domain
     }
     $valid = @($valid | Sort-Object -Unique)
-    if ($valid -notcontains 'devstack.test') { throw 'Missing devstack.test.' }
+    if ($valid -cnotcontains 'devstack.test' -and $valid -cnotcontains 'devstack.local') {
+        throw 'Missing devstack.test or devstack.local.'
+    }
+    if ($valid -ccontains 'paperclip.local' -and $valid -cnotcontains 'devstack.local') {
+        throw 'paperclip.local requires the devstack.local panel inventory.'
+    }
 
     $remaining = New-Object 'System.Collections.Generic.List[string]'
     $inManaged = $false
@@ -33,8 +54,11 @@ function Get-DevStackManagedHostsContent {
             } else {
                 if ($line.Trim() -eq $DevStackBegin) { throw 'Nested DevStack hosts block.' }
                 # Strictly guard the managed region against unrelated entries.
-                if ($line.Trim() -and $line -cnotmatch '^127\.0\.0\.1 [a-z][a-z0-9-]{0,39}\.test$') {
-                    throw 'Unexpected content in the managed DevStack hosts block.'
+                if ($line.Trim()) {
+                    $entry = [regex]::Match($line, '^127\.0\.0\.1 ([^ \t]+)\z')
+                    if (-not $entry.Success -or -not (Test-DevStackHostsDomain $entry.Groups[1].Value)) {
+                        throw 'Unexpected content in the managed DevStack hosts block.'
+                    }
                 }
             }
             continue
@@ -65,7 +89,16 @@ function Get-DevStackManagedHostsContent {
     }
     if ($inManaged) { throw 'Unterminated DevStack hosts block.' }
 
-    # Preserve all other entries. Windows hosts requires only ASCII for local .test.
+    # Manual mappings of the two panel names take precedence. Existing project
+    # handling is unchanged; only the managed block may be replaced.
+    $valid = @($valid | Where-Object {
+        $domain = $_
+        if ($DevStackLocalPanelDomains -cnotcontains $domain) { return $true }
+        foreach ($line in $remaining) {
+            if (Test-DevStackManualHostMapping $line $domain) { return $false }
+        }
+        return $true
+    })
     $base = ($remaining -join "`r`n").TrimEnd("`r", "`n")
     $managed = @($DevStackBegin) + @($valid | ForEach-Object { "127.0.0.1 $_" }) + @($DevStackEnd)
     if ($base.Length -eq 0) { return ($managed -join "`r`n") + "`r`n" }
