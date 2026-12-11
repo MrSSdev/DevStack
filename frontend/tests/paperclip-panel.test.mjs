@@ -4,7 +4,8 @@ import { createServer } from 'vite'
 
 const server = await createServer({ server: { middlewareMode: true, ws: false } })
 after(() => server.close())
-const { paperclipServiceState, selectedServiceChange, isPaperclipSnapshot, confirmsCapChange, confirmedStopOutcome } =
+const { paperclipServiceState, selectedServiceChange, isPaperclipSnapshot, paperclipExecutionObserved,
+  confirmsCapChange, confirmedStopOutcome } =
   await server.ssrLoadModule('/src/lib/paperclip-panel.ts')
 
 const browserConsentControl = (candidate, integration) => {
@@ -27,6 +28,22 @@ test('accepts the current read/Stop subset and rejects ambiguous or unsupported 
   assert.equal(isPaperclipSnapshot({ ...snapshot, projects: [project, project] }), false)
   const successor = { ...run, run_id: '40000000-0000-4000-8000-000000000002' }
   assert.equal(isPaperclipSnapshot({ ...snapshot, active: { state: 'confirmed', runs: [run, successor] } }), false)
+})
+
+test('shows observed execution only for a verified running session, independent of the local block', () => {
+  assert.equal(paperclipExecutionObserved(snapshot), true)
+  assert.equal(paperclipExecutionObserved({ ...snapshot,
+    admission: { mode: 'draining', revision: 'd'.repeat(32), action: 'disable' } }), true)
+  assert.equal(paperclipExecutionObserved(undefined), false)
+  assert.equal(paperclipExecutionObserved({ ...snapshot, active: { state: 'unknown' } }), false)
+  assert.equal(paperclipExecutionObserved({ ...snapshot, active: { state: 'confirmed', runs: [] } }), false)
+  for (const state of ['starting', 'stopping', 'recovery_required']) {
+    assert.equal(paperclipExecutionObserved({ ...snapshot, active: { state: 'confirmed', runs: [{ ...run, state }] } }), false)
+  }
+  for (const integration of [{ state: 'unknown' }, { state: 'blocked', reason: 'disabled' },
+    { state: 'verified', reason: 'disabled' }]) {
+    assert.equal(paperclipExecutionObserved({ ...snapshot, integration }), false)
+  }
 })
 
 test('requires the new exact cap and verified drain before confirming withdrawal', () => {

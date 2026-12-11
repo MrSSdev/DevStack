@@ -3296,10 +3296,10 @@ index 0000000000000000000000000000000000000000..c987a117cc542c7092b6115d310453bc
 +});
 diff --git a/server/src/__tests__/devstack-projectless-qualification.test.ts b/server/src/__tests__/devstack-projectless-qualification.test.ts
 new file mode 100644
-index 00000000..cd6658cc
+index 0000000000000000000000000000000000000000..17c0d6a13591e8851d195307218e11430727e3f7
 --- /dev/null
 +++ b/server/src/__tests__/devstack-projectless-qualification.test.ts
-@@ -0,0 +1,477 @@
+@@ -0,0 +1,490 @@
 +import { spawn } from "node:child_process";
 +import { createHash, randomUUID } from "node:crypto";
 +import { once } from "node:events";
@@ -3411,11 +3411,23 @@ index 00000000..cd6658cc
 +      return { child, closed: once(child, "close"), lines: createInterface({ input: child.stdout })[Symbol.asyncIterator]() };
 +    }
 +    let { child, closed, lines } = launchOwner(runner!, requalification ? "current" : mode);
++    let ownerSocket: ReturnType<typeof createConnection> | undefined;
 +    let channel = new OwnerChannel(() => {
 +      const replacement = createConnection(join(root, "owner.sock"));
-+      replacement.once("connect", () => channel.attach(replacement));
++      replacement.once("connect", () => {
++        channel.attach(replacement);
++        if (!replacement.destroyed) ownerSocket = replacement;
++      });
 +      replacement.once("error", () => replacement.destroy());
 +    });
++    async function disconnectOwnerSocket() {
++      // Model a lost transport; close() is deliberate worker shutdown.
++      const current = ownerSocket;
++      if (!current || current.destroyed) throw new Error("Missing test owner connection");
++      const closed = once(current, "close");
++      current.destroy();
++      await closed;
++    }
 +    const phases: string[] = [];
 +    let responseLost = false;
 +    const refused = mode === "spawn-refused" || mode === "spawn-eagain";
@@ -3490,7 +3502,7 @@ index 00000000..cd6658cc
 +        if (q.kind === "start" && mode === "post-drain-unconfirmed") {
 +          expect(result.ok).toBe(false);
 +          expect(result).not.toHaveProperty("qualification");
-+          channel.close();
++          await disconnectOwnerSocket();
 +        } else if (q.kind === "start" && mode !== "wrong-scope" && !refused) {
 +          expect(result.qualification).toMatchObject({ kind: "drained", receipt:
 +            ["failed-model", "shutdown-frame", "timeout"].includes(mode) ? null : {
@@ -3511,7 +3523,7 @@ index 00000000..cd6658cc
 +            (mode === "lost-settle" && q.kind === "settle"))) {
 +          expect(result.qualification?.kind).toBe(q.kind === "recover" ? "stopped" : "settled");
 +          responseLost = true;
-+          channel.close();
++          await disconnectOwnerSocket();
 +          throw new Error("Synthetic lost owner response");
 +        }
 +        if (mode === "revoked" && q.kind === "start") await db.update(connectionGrants).set({ status: "revoked" })
@@ -3549,6 +3561,7 @@ index 00000000..cd6658cc
 +      const socket = createConnection(join(root, "owner.sock"));
 +      await once(socket, "connect");
 +      channel.attach(socket);
++      ownerSocket = socket;
 +      const retried = await retry();
 +      expect(retried.body).not.toHaveProperty("lifecycleOperation");
 +      await worker.process(agent.id);
