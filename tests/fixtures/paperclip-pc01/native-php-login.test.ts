@@ -60,7 +60,15 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
           expect(typeof previous?.output).toBe("string");
           const output = String(previous?.output).replace(/\x1b\[[0-9;]*m/g, "");
           expect(output).toContain("php-runtime-ok");
-          if (step === 2) expect(output).toMatch(/Tests:\s+1 passed \(3 assertions\)/);
+          if (step === 2) {
+            // Artisan runs Pest non-interactively in this fixture. Require
+            // exactly one real machine report, not prose echoed by a tool.
+            const reports = output.split(/\r?\n/).map(line => line.trim()).filter(line => line.startsWith("{"));
+            expect(reports).toHaveLength(1);
+            const summary: unknown = JSON.parse(reports[0]!);
+            expect(summary).toEqual({ tool: "pest", result: "passed", tests: 1, passed: 1, assertions: 3,
+              duration_ms: expect.any(Number) });
+          }
           expect(observed.has(step - 1)).toBe(false);
           observed.add(step - 1);
         }
