@@ -32,7 +32,9 @@ def evidence(name, data):
 
 
 def installed(phase, revision):
-    smoke['wait_manager']()
+    assert revision in (PREVIOUS, TARGET), revision
+    legacy = revision == PREVIOUS
+    smoke['wait_manager'](legacy=legacy)
     services = ['devstackd', 'nginx', 'php8.5-fpm', 'mariadb', 'redis-server', 'devstack-notifications.timer']
     for unit in services:
         assert output('systemctl', 'is-active', unit) == 'active', unit
@@ -63,7 +65,7 @@ def installed(phase, revision):
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=shutil.which('google-chrome'), chromium_sandbox=True)
         page = browser.new_page()
-        origin = 'https://devstack.test' if revision == PREVIOUS else 'https://devstack.local'
+        origin = smoke['panel_origin'](legacy=legacy)
         dashboard = page.goto(origin + '/')
         assert dashboard.status == 200 and dashboard.security_details()['protocol'].startswith('TLS')
         footer = page.locator('main footer')
@@ -100,7 +102,8 @@ def installed(phase, revision):
 
 
 def state(phase):
-    smoke['wait_manager']()
+    assert phase in ('before', 'mismatch', 'restored', 'upgraded', 'later'), phase
+    smoke['wait_manager'](legacy=phase in ('before', 'mismatch', 'restored'))
     project = Path.home() / 'projects' / SLUG
     db_file = project / 'baseline.sqlite'
     assert smoke['wait_http']('/proof.txt', slug=SLUG).strip() == 'core-baseline'
@@ -131,7 +134,7 @@ if __name__ == '__main__':
         case ['installed', phase, revision]:
             installed(phase, revision)
         case ['seed']:
-            baseline['fixture']('seed', ROOT)
+            baseline['fixture']('seed', ROOT, wait_manager=lambda: smoke['wait_manager'](legacy=True))
         case ['state', phase]:
             state(phase)
         case ['backups', count]:

@@ -37,7 +37,10 @@ class BrowserMigrationTests(unittest.TestCase):
         for path, data in self.prior_files.items():
             path.write_bytes(data)
         (self.ca / 'rootCA-key.pem').chmod(0o600)
-        (self.core / 'devstack-browser-local-nginx.conf').write_text('disposable browser site\n')
+        template = self.core / 'devstack-browser-local-nginx.conf'
+        template.write_text('disposable browser site\n')
+        # Mirror the installed package mode regardless of the CI runner's umask.
+        template.chmod(0o644)
 
         self.exe('mkcert', '''
 [[ "$CAROOT" == "$EXPECTED_CA" && "$1" == -cert-file && "$3" == -key-file && "$5" == devstack.local ]]
@@ -118,7 +121,8 @@ echo witness >> "$TRACE"
         old_identities = [path.lstat().st_ino for path in self.files]
         # An existing certificate or config alone cannot publish the panel.
         denied = self.phase('--prepare-update', HTTPS_WITNESS_FAIL='1')
-        self.assertNotEqual(denied.returncode, 0)
+        self.assertEqual(denied.returncode, 1, denied.stderr)
+        self.assertEqual(self.trace.read_text().splitlines(), ['witness'])
         self.assertFalse(self.receipt.exists())
         self.trace.unlink()
         accepted = self.phase('--prepare-update')

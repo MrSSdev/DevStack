@@ -66,7 +66,9 @@ done
 printf 'allow-passwordless\n' | sudo tee /etc/devstack/engine-access.mode >/dev/null
 sudo install -m 0644 /var/lib/devstack/ca/rootCA.pem "$ca"
 ca_created=true
-printf '127.0.0.1 devstack.test %s.test\n' "$slug" | sudo tee -a /etc/hosts >/dev/null
+# The browser readiness probe uses the canonical panel. Core provides its
+# own private Runner transport name independently.
+printf '127.0.0.1 devstack.local %s.test\n' "$slug" | sudo tee -a /etc/hosts >/dev/null
 if [[ ! -e /workspace ]]; then
   sudo mkdir -m 0755 /workspace
   workspace_created=true

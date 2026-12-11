@@ -13,6 +13,7 @@ import time
 from playwright.sync_api import expect, sync_playwright
 
 ORIGIN = 'https://devstack.local'
+EXTERNAL_HTTP = re.compile(rf'^(?!{re.escape(ORIGIN)}(?:[/?#]|$))https?://', re.I)
 EXTENSION = '/#/extensions/devstack-tools'
 TOOLS = Path('/opt/devstack-tools')
 SRC = Path(__file__).resolve().parents[1] / 'extensions/devstack-tools'
@@ -101,7 +102,7 @@ def exercise(browser):
     page = context.new_page()
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
-    context.route(re.compile(r'^https?://(?!devstack\.test(?:/|$))'), lambda route: route.abort())
+    context.route(EXTERNAL_HTTP, lambda route: route.abort())
 
     def post(path, data):
         response = context.request.post(ORIGIN + '/api/' + path, data=data, headers=headers)
