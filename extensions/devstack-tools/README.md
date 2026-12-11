@@ -6,7 +6,7 @@ Optional, independently managed tools for local development. Version 0.3.1 provi
 
 After updating DevStack Core once, install or update Tools from the terminal
 and open **Rozszerzenia → Tools**, or go to
-`https://devstack.test/#/extensions/devstack-tools`. The view shows the
+`https://devstack.local/#/extensions/devstack-tools`. The view shows the
 currently installed releases, tools, read-only instructions, project
 synchronization and automation settings. Routine updates to Tools and its
 catalogue do not need a Core upgrade or frontend rebuild.

@@ -76,7 +76,13 @@ WidgetProvider.Stop();Console.WriteLine($"PASS: {checks} real provider policy ch
 StateProbe.Running=true;
 var serviceContext=new WidgetContext("test-devstack",WidgetCards.ServicesId);
 WidgetProvider.Start();provider.CreateWidget(serviceContext);
-string serviceUrl=JsonDocument.Parse(WidgetManager.Templates[serviceContext.Id]).RootElement.GetProperty("metadata").GetProperty("webUrl").GetString()!;
+var installedTemplate = WidgetManager.Templates[serviceContext.Id];
+var previousTemplate = installedTemplate.Replace("?v=0.5.4", "?v=0.5.0", StringComparison.Ordinal);
+var currentTemplate = DevStackWebContent.Resume(installedTemplate);
+var previousServices = DevStackWebContent.Resume(previousTemplate);
+Assert(currentTemplate.Current&&currentTemplate.Nonce is not null,"new MSIX publishes current services resource URL");
+Assert(!previousServices.Current&&previousServices.Nonce==currentTemplate.Nonce,"pinned previous MSIX service page must refresh without changing widget identity");
+string serviceUrl=JsonDocument.Parse(installedTemplate).RootElement.GetProperty("metadata").GetProperty("webUrl").GetString()!;
 serviceUrl=serviceUrl.Replace("${$host.hostTheme}","dark").Replace("${$host.isUserContextAuthenticated}","true");
 string serviceNonce=DevStackWebContent.Query(new Uri(serviceUrl))["session"];
 long serviceSeq=0;
@@ -112,6 +118,16 @@ var notice=ServiceState().GetProperty("restartStatus");Assert(notice.GetProperty
 var expires=notice.GetProperty("expiresAt").GetInt64();Assert(expires>DateTimeOffset.UtcNow.AddSeconds(25).ToUnixTimeMilliseconds()&&expires<=DateTimeOffset.UtcNow.AddSeconds(30).ToUnixTimeMilliseconds(),"success deadline is absolute and bounded to 30 seconds");
 ServiceMessage("action","restart-confirm","nginx",proof);Assert(DevStackData.Restarts==1,"used confirmation cannot replay");
 ServiceMessage("action","open-projects");Assert(DevStackNavigation.Opens==1,"project route is delegated to system browser");
+DevStackData.ObservedPanelHost="devstack.test";ServiceMessage("action","refresh");
+await Wait(()=>ServiceState().GetProperty("panelHost").GetString()=="devstack.test","old-only panel detection snapshot");
+ServiceMessage("action","open-projects");
+Assert(!ServiceState().GetProperty("canNavigate").GetBoolean()&&DevStackNavigation.Opens==1,"old origin cannot authorize native navigation");
+DevStackData.ObservedPanelHost="devstack.local";DevStackData.UnreachableService="nginx";ServiceMessage("action","refresh");
+await Wait(()=>ServiceState().GetProperty("panelHost").GetString()=="devstack.local"&&!ServiceState().GetProperty("canNavigate").GetBoolean(),"canonical HTTPS unavailable");
+ServiceMessage("action","open-new");Assert(DevStackNavigation.Opens==1,"failed canonical HTTPS cannot authorize native navigation");
+DevStackData.UnreachableService=null;ServiceMessage("action","refresh");
+await Wait(()=>ServiceState().GetProperty("canNavigate").GetBoolean(),"healthy canonical panel restores navigation");
+
 await ServiceResource(true,true);
 ServiceMessage("action","restart-ask","nginx");proof=ServiceState().GetProperty("confirmation").GetString();provider.Deactivate(serviceContext.Id);
 ServiceMessage("action","restart-confirm","nginx",proof);await Task.Delay(100);Assert(DevStackData.Restarts==1,"hidden service restart denied");

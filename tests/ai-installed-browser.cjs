@@ -6,7 +6,7 @@ const path = require('node:path');
 const { chromium } = require(process.env.AI_FIXTURE_PLAYWRIGHT ?? '/opt/devstack-tools/current/playwright/node_modules/playwright');
 
 const [mode, project] = process.argv.slice(2);
-const origin = 'https://devstack.test';
+const origin = 'https://devstack.local';
 const paperclipState = '/api/paperclip/admin/state';
 const localAgent = 'local-llama-cpp';
 const allServices = ['dependencies', 'browser', 'private_mail'];

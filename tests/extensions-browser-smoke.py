@@ -12,7 +12,7 @@ import time
 
 from playwright.sync_api import expect, sync_playwright
 
-ORIGIN = 'https://devstack.test'
+ORIGIN = 'https://devstack.local'
 EXTENSION = '/#/extensions/devstack-tools'
 TOOLS = Path('/opt/devstack-tools')
 SRC = Path(__file__).resolve().parents[1] / 'extensions/devstack-tools'

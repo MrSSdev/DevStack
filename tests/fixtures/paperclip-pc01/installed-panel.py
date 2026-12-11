@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import Error as PlaywrightError, expect, sync_playwright
 
-ORIGIN = 'https://devstack.test'
+ORIGIN = 'https://devstack.local'
 STATE = '/api/paperclip/admin/state'
 STOP = '/api/paperclip/admin/stop'
 ACCESS = '/api/paperclip/admin/access'

@@ -45,12 +45,13 @@ function Get-DevStackManagedHostsContent {
         }
         [void]$valid.Add($domain)
     }
-    if (-not $valid.Contains('devstack.test') -and -not $valid.Contains('devstack.local')) {
-        throw 'Missing devstack.test or devstack.local.'
+    if (-not $valid.Contains('devstack.local')) {
+        throw 'Missing verified devstack.local; existing Windows hosts left unchanged.'
     }
-    if ($valid.Contains('paperclip.local') -and -not $valid.Contains('devstack.local')) {
-        throw 'paperclip.local requires the devstack.local panel inventory.'
-    }
+    # Accept earlier managed-file contents for replacement, but never export
+    # the reserved private Runner name to Windows again. A genuine registered
+    # project .test name remains untouched, even if it is named paperclip.test.
+    [void]$valid.Remove('devstack.test')
 
     $remaining = New-Object 'System.Collections.Generic.List[string]'
     $inManaged = $false

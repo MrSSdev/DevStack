@@ -15,11 +15,11 @@ V2_ARGUMENT = '--panel-domains-v2'
 PROJECT_DOMAIN = re.compile(r'[a-z][a-z0-9-]{0,39}\.test')
 
 
-def export_domains(state_dir, *, panels_v2=False):
-    local_panels = read_inventory(state_dir / INVENTORY_FILE) if panels_v2 else None
-    # Preserve the exact existing .test DNS identity while the protected
-    # native Runner still resolves it for WSS; it is not the browser default.
-    panels = [*(local_panels or ()), 'devstack.test']
+def export_domains(state_dir):
+    panels = read_inventory(state_dir / INVENTORY_FILE)
+    if panels is None:
+        # Never publish an old browser name when a new release is not attested.
+        return None
     path = state_dir / 'projects.json'
     if not path.exists():
         return panels
@@ -37,7 +37,7 @@ def export_domains(state_dir, *, panels_v2=False):
 
 def hosts_export(state_dir, *, panels_v2):
     if not panels_v2:
-        return export_domains(state_dir)
+        return None
 
     from project_executor_sessions import CoreUpdateBusy, update_read_lock
 
@@ -45,7 +45,7 @@ def hosts_export(state_dir, *, panels_v2):
     # Windows browser mapping based on an uncommitted installed release.
     try:
         with update_read_lock():
-            return export_domains(state_dir, panels_v2=True)
+            return export_domains(state_dir)
     except CoreUpdateBusy:
         return None
 

@@ -9,24 +9,14 @@ $admin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdent
 if (-not $admin) { throw 'Run PowerShell as Administrator.' }
 
 if (-not $TrustCaOnly) {
-    $all = @(& wsl.exe -d Ubuntu-26.04 -u root -- python3 /opt/devstack/scripts/list-domains.py)
-    if ($LASTEXITCODE -ne 0) { throw 'Could not read domains from WSL.' }
-    $domains = @($all | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[a-z][a-z0-9-]{0,39}\.test$' } | Select-Object -Unique)
-    if (-not $domains.Contains('devstack.test')) { throw 'DevStack domain is missing.' }
-
-    $hosts = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
-    $original = Get-Content -LiteralPath $hosts -Raw
-    $lines = @()
-    foreach ($domain in $domains) {
-        $escaped = [regex]::Escape($domain)
-        $already = $original -match "(?m)^\s*127\.0\.0\.1\s+[^\r\n#]*\b$escaped\b"
-        if (-not $already) { $lines += "127.0.0.1 $domain" }
+    # Preserve the manual command as a signal to the one preinstalled owner.
+    # It no longer imports a CA or writes a second append-only hosts section.
+    $taskName = 'DevStack Hosts Event Sync'
+    if (-not (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue)) {
+        throw 'Install the current DevStack Hosts Event Sync Windows bundle first.'
     }
-    if ($lines.Count -gt 0) {
-        Copy-Item -LiteralPath $hosts -Destination "$hosts.devstack-backup" -Force
-        Add-Content -LiteralPath $hosts -Value ("`r`n# DevStack local domains`r`n" + ($lines -join "`r`n") + "`r`n") -Encoding Ascii
-    }
-
+    Start-ScheduledTask -TaskName $taskName
+    exit 0
 }
 
 $localCert = Join-Path $env:TEMP 'devstack-rootCA.pem'
@@ -48,8 +38,4 @@ $confirm = Read-Host 'Trust this NEW LOCAL root CA for Windows? Type YES'
 if ($confirm -ne 'YES') { Write-Warning 'Skipped CA trust. Browser will warn until installed.'; exit 0 }
 & certutil.exe -addstore -f Root $localCert
 if ($LASTEXITCODE -ne 0) { throw 'Failed to trust local CA.' }
-if ($TrustCaOnly) {
-    Write-Host 'DevStack Local CA trusted.' -ForegroundColor Green
-} else {
-    Write-Host ('Ready: ' + ($domains -join ', ')) -ForegroundColor Green
-}
+Write-Host 'DevStack Local CA trusted.' -ForegroundColor Green

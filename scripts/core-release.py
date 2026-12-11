@@ -29,7 +29,7 @@ DAEMON = ('devstackd.py', 'llama_cpp_protocol.py', 'llama_cpp_transport.py', 'lo
           'programmer_browser.cjs', 'programmer_browser_client.cjs', 'project_runtime_identity.py', 'project_idmap.py',
           'project_mounts.py', 'project_access.py', 'project_data_views.py', 'project_runtime.py',
           'project_http.py', 'project_lifecycle.py', 'managed_services.py', 'service-catalog.json',
-          'windows_widgets_version.py', 'panel_domains.py')
+          'windows_widgets_version.py', 'panel_domains.py', 'panel_routing.py')
 SCRIPTS = ('notifications-worker.php', 'devstack-notifications.service', 'devstack-notifications.timer',
            'devstackd.service', 'devstack-paperclip.socket', 'devstack-paperclip-instance.service',
            'devstack-paperclip-native.socket', 'devstack-paperclip-native-instance.service', 'devstack-paperclip-native-nginx.conf',
@@ -214,8 +214,9 @@ def check_dashboard(target):
     record = regular_bytes(target, RELEASE_RECORD)
     if not valid_release(json.loads(record)):
         raise ValueError('Invalid installed Core record')
-    response = subprocess.check_output(['curl', '-kfsSi', '--noproxy', '*', '--max-time', '8',
-                                        '--resolve', 'devstack.test:443:127.0.0.1', 'https://devstack.test/'])
+    response = subprocess.check_output(['curl', '-fsSi', '--noproxy', '*', '--max-time', '8',
+                                        '--cacert', '/var/lib/devstack/ca/rootCA.pem',
+                                        '--resolve', 'devstack.local:443:127.0.0.1', 'https://devstack.local/'])
     headers, _, body = response.partition(b'\r\n\r\n')
     if (b'x-devstack-core: ' + digest(record).encode() not in headers.lower().splitlines()
             or b'<div id="root"></div>' not in body):

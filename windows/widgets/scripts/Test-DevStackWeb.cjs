@@ -4,7 +4,7 @@ const{chromium}=require('playwright');
 const root=path.resolve(__dirname,'..'),out=path.resolve(process.argv[2]||'services-approved-previews');
 const nonce='b'.repeat(64);
 const services=['nginx','php','mariadb','redis'].map((id,i)=>({id,reachable:true,latencyMs:[12,24,3,2][i],memoryBytes:[18,64,192,12][i]*1e6,cpuPercent:[.2,.4,.1,.1][i],unitActive:true}));
-const base={protocol:1,kind:'state',session:nonce,server:'services-one',revision:1,active:true,canControl:true,canNavigate:true,cached:false,phase:'running',integration:'ok',services,projectCount:3,checkedAt:'2026-11-25T00:29:59+01:00',busy:null,message:'',confirmation:null,confirmUntil:0,confirmService:null};
+const base={protocol:1,kind:'state',session:nonce,server:'services-one',revision:1,active:true,canControl:true,canNavigate:true,panelHost:"devstack.local",cached:false,phase:'running',integration:'ok',services,projectCount:3,checkedAt:'2026-11-25T00:29:59+01:00',busy:null,message:'',confirmation:null,confirmUntil:0,confirmService:null};
 const html=fs.readFileSync(path.join(root,'ServicesWeb/index.html'),'utf8'),csp=fs.readFileSync(path.join(root,'ServicesWeb/csp.txt'),'utf8');
 const approved=zlib.gunzipSync(fs.readFileSync(path.join(root,'design/approved-devstack-03.html.gz'))).toString();
 let reads=0;
@@ -34,11 +34,24 @@ const rects=ids=>Object.fromEntries(ids.map(id=>{let r=document.getElementById(i
   await page.addInitScript(mock,{state:base});await page.goto(url+'/index.html?session='+nonce+'&theme='+theme+'&auth=true');
   await page.locator('#projectsButton[aria-disabled="false"]').waitFor();
   const publish=extra=>page.evaluate(extra=>{window.mockState={...window.mockState,...extra};window.receive({data:JSON.stringify({...window.mockState,client:window.client,revision:++window.rev})});},extra);
+  assert.equal(await page.locator('#projectsButton').getAttribute('href'),'https://devstack.local/#/projects');
+  assert.equal(await page.locator('#addProjectButton').getAttribute('href'),'https://devstack.local/#/new');
+  await publish({panelHost:'devstack.test'});
+  assert.equal(await page.locator('#projectsButton').getAttribute('href'),null);
+  assert.match(await page.locator('#statusSub').innerText(),/devstack[.]local niedostępny/);
+  await publish({panelHost:'untrusted.example'});
+  assert.equal(await page.locator('#projectsButton').getAttribute('href'),null);
+  await publish({panelHost:'devstack.local',canNavigate:false,services:services.map(s=>s.id==='nginx'?{...s,reachable:false}:s)});
+  assert.equal(await page.locator('#projectsButton').getAttribute('href'),null);
+  assert.match(await page.locator('#statusSub').innerText(),/devstack[.]local niedostępny/);
+  await publish({panelHost:'devstack.local',canNavigate:true,services});
+  checks+=7;
   const actual=await page.evaluate(rects,ids);for(const id of ids){for(const prop of ['x','y','width','height']){assert.ok(Math.abs(actual[id][prop]-expected[id][prop])<=1.1,id+' '+prop);checks++;}assert.equal(actual[id].font,expected[id].font);assert.equal(actual[id].radius,expected[id].radius);checks+=2;}
   const bg=await page.evaluate(()=>getComputedStyle(document.getElementById('widget')).backgroundColor);if(theme==='dark'){assert.equal(bg,'rgba(0, 0, 0, 0)');checks++;}
   assert.equal(await page.locator('#latency-nginx').innerText(),'12 ms');assert.equal(await page.locator('#ram-nginx').innerText(),'18 MB');checks+=2;
   await page.screenshot({path:path.join(out,'running-'+theme+'.png'),omitBackground:true});
   await page.locator('#service-nginx').click();assert.equal(await page.locator('#servicePopover').isVisible(),true);assert.equal(await page.locator('#restartServiceButton').isEnabled(),true);checks+=2;
+  assert.match(await page.locator('#serviceInfoBody').innerText(),/devstack\.local\/api\/session/);checks++;
   await page.screenshot({path:path.join(out,'details-'+theme+'.png'),omitBackground:true});
   const last=()=>page.evaluate(()=>window.sent.filter(m=>m.kind==='action').at(-1));
   await page.locator('#restartServiceButton').click();assert.equal((await last()).verb,'restart-ask');assert.equal((await last()).service,'nginx');checks+=2;

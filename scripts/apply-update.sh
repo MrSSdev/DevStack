@@ -177,15 +177,16 @@ browser_inventory=/var/lib/devstack/panel-domains.json
 browser_backup="$backup_dir/panel-domains.before.json"
 browser_migration_receipt="$backup_dir/browser-local.pending"
 browser_disarm_started=0
+browser_publication_release=''
 
 # The upgrade holds the existing exclusive executor maintenance lock; v2
 # Hosts and normal Tools refresh defer until a whole release is accepted.
 browser_step() {
-  /usr/bin/python3 -I -B - "$1" "$2" "$browser_inventory" "$browser_backup" <<'PYTHON'
+  /usr/bin/python3 -I -B - "$1" "$2" "$browser_inventory" "$browser_backup" "${3:-}" <<'PYTHON'
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(sys.argv[1]) / 'daemon'))
-operation, path, backup = sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4])
+operation, path, backup, attempt = sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5]
 if operation == 'notify':
     from devstackd import request_windows_hosts_sync
 
@@ -193,10 +194,21 @@ if operation == 'notify':
     if warning:
         print(warning.strip(), file=sys.stderr)
     sys.exit(0)
+if operation in ('private-site', 'legacy-site', 'restore-site'):
+    from panel_routing import update_manager_site
+    import subprocess
 
+    site_backup = backup.with_name('devstack-manager.before.conf')
+    if update_manager_site(operation, site_backup) or operation == 'restore-site':
+        subprocess.run(['/usr/sbin/nginx', '-t'], check=True, timeout=15)
+        subprocess.run(['/usr/bin/systemctl', 'reload', 'nginx'], check=True, timeout=15)
+    sys.exit(0)
+
+# Capture/restore can use the prior installed Core; load new symbols only
+# on candidate-only operations.
 from devstackd import sync_parent, write_json_atomic
-from panel_domains import (browser_commit_lock, capture_browser_update, protected_release,
-                           publish, read_inventory_record, record_matches, restore_browser_update)
+from panel_domains import (browser_commit_lock, capture_browser_update, publish,
+                           read_inventory_record, restore_browser_update)
 from project_pilot import registry_lock
 
 def commit_lock():
@@ -204,24 +216,24 @@ def commit_lock():
 
 if operation == 'capture':
     capture_browser_update(path, backup, write_json_atomic)
+elif operation == 'candidate-release':
+    from panel_domains import protected_release, publication_identity
+
+    print(publication_identity(protected_release()))
 elif operation == 'publish':
-    verified, message = publish(path, write_json_atomic, commit_lock, core_attempts=4)
+    verified, message = publish(path, write_json_atomic, commit_lock, core_attempts=4, expected_attempt=attempt)
     if not verified:
         sys.exit(message)
     print(message)
 elif operation == 'restore':
     restore_browser_update(path, backup, write_json_atomic, commit_lock)
-elif operation == 'discard-migration':
-    with commit_lock():
-        record = read_inventory_record(path)
-        # A failed publication may already have written the candidate's
-        # exact receipt. Never remove state belonging to a different Core.
-        if record and record['domains'] == ['devstack.local'] and record_matches(record, protected_release()):
-            path.unlink()
-            sync_parent(path)
+elif operation == 'discard-candidate':
+    from panel_domains import discard_browser_update
+
+    discard_browser_update(path, attempt, commit_lock, sync_parent)
 elif operation == 'withdraw':
     record = read_inventory_record(backup)
-    if record is None or record['domains'] != ['devstack.local']:
+    if record is None:
         sys.exit('Missing the verified prior browser inventory.')
     with commit_lock():
         path.unlink(missing_ok=True)
@@ -249,17 +261,28 @@ rollback() {
     rm -f -- /etc/systemd/system/devstack-notifications.service /etc/systemd/system/devstack-notifications.timer
     systemctl daemon-reload
   fi
-  if [[ -n "${browser_migration_receipt:-}" &&
-        ( -e "$browser_migration_receipt" || -L "$browser_migration_receipt" ) ]]; then
-    # Undo only artifacts prepared by this updater, while its matching
-    # helper is still installed. The outer lock still fences Windows.
-    if ! browser_step /opt/devstack discard-migration; then
+  if [[ -n "${browser_publication_release:-}" ]]; then
+    # Publication may have committed even without newly prepared artifacts.
+    # Withdraw only this generation while its code and the outer lock are live.
+    if ! browser_step /opt/devstack discard-candidate "$browser_publication_release"; then
       hosts_ready=0
       echo 'Could not discard the candidate browser receipt before restoring Core.' >&2
     fi
+  fi
+  if [[ -n "${browser_migration_receipt:-}" &&
+        ( -e "$browser_migration_receipt" || -L "$browser_migration_receipt" ) ]]; then
+    # Undo only artifacts prepared by this updater, never a reused vhost.
     if ! /bin/bash /opt/devstack/scripts/install-browser-local.sh --rollback-update "$backup_dir"; then
       hosts_ready=0
       echo 'Could not clean up the prepared browser vhost; inspect the protected backup.' >&2
+    fi
+  fi
+  if [[ -f "$backup_dir/devstack-manager.before.conf" ]]; then
+    local site_tools=/opt/devstack
+    if [[ ! -f "$site_tools/daemon/panel_routing.py" ]]; then site_tools="$prior_dir"; fi
+    if ! browser_step "$site_tools" restore-site; then
+      hosts_ready=0
+      echo 'Could not restore the previous protected local route; inspect the retained backup.' >&2
     fi
   fi
   if [[ "$old_moved" -eq 1 && -d "$prior_dir" ]]; then
@@ -398,7 +421,7 @@ import sys
 root = pathlib.Path(sys.argv[1])
 files = ('daemon/devstackd.py', 'daemon/extension_manifest.py', 'daemon/extension_instructions.py', 'daemon/extension_instruction_worker.py', 'daemon/wsl_ca.py', 'daemon/project_frameworks.py', 'daemon/project_isolation_preflight.py', 'daemon/project_pilot.py', 'daemon/project_runtime_identity.py', 'daemon/project_idmap.py', 'daemon/project_mounts.py', 'daemon/project_access.py', 'daemon/project_data_views.py', 'daemon/project_runtime.py', 'daemon/project_http.py', 'daemon/project_lifecycle.py', 'daemon/managed_services.py', 'framework-installers/common.py', 'framework-installers/registry.py', 'framework-installers/runner.py', 'framework-installers/laravel/adapter.py', 'scripts/list-domains.py', 'scripts/watch-domains.py')
 if not sys.argv[2]:
-    files += ('daemon/windows_widgets_version.py', 'daemon/panel_domains.py', 'scripts/core-release.py')
+    files += ('daemon/windows_widgets_version.py', 'daemon/panel_domains.py', 'daemon/panel_routing.py', 'scripts/core-release.py')
     files += ('daemon/project_executor.py', 'daemon/project_registered_executor.py',
               'daemon/project_executor_sessions.py', 'daemon/paperclip_pc01.py', 'daemon/paperclip_admin.py',
               'daemon/paperclip_project_cap.py', 'daemon/paperclip_maintenance.py', 'daemon/paperclip_codex_fixture.py', 'daemon/paperclip_native_exec.py', 'daemon/paperclip_native_owner.py',
@@ -467,6 +490,12 @@ if [[ -f "$browser_backup" ]]; then
   browser_step "$browser_tools" withdraw
 fi
 
+# The explicitly selected historical baseline has its own legacy dashboard.
+# This is not a browser fallback for the currently installed release.
+if [[ -n "$baseline_id" && -f /opt/devstack/daemon/panel_routing.py ]]; then
+  browser_step /opt/devstack legacy-site
+fi
+
 echo '[update] Swapping installed code and restarting the helper...'
 # Keep the previous application in /opt for same-filesystem atomic renames.
 if [[ "$notice_timer_was_active" -eq 1 ]]; then systemctl stop devstack-notifications.timer; fi
@@ -519,29 +548,6 @@ for service in devstackd nginx php8.5-fpm; do
   fi
 done
 
-echo '[update] Checking the live HTTPS dashboard...'
-dashboard_healthy() {
-  [[ -S /run/devstack/control.sock ]] || return 1
-  if [[ -z "$baseline_id" ]]; then
-    /usr/bin/python3 -I -S /opt/devstack/scripts/core-release.py check-dashboard /opt/devstack
-  else
-    curl -kfsS --noproxy '*' --max-time 8 --resolve devstack.test:443:127.0.0.1 \
-      https://devstack.test/ | grep -Fq '<div id="root"></div>'
-  fi
-}
-healthy=0
-for attempt in 1 2 3 4 5; do
-  if dashboard_healthy; then
-    healthy=1
-    break
-  fi
-  sleep 1
-done
-if [[ "$healthy" -ne 1 ]]; then
-  echo 'Dashboard health check failed after deployment.' >&2
-  false
-fi
-
 # Install the optional notification collector's fixed units once. Never
 # overwrite unknown administrator-owned unit definitions on a code update.
 if [[ ! -e /etc/systemd/system/devstack-notifications.service && ! -e /etc/systemd/system/devstack-notifications.timer ]]; then
@@ -568,18 +574,35 @@ fi
 # checks. A legacy installation uses the same protected preparer as a fresh
 # one. The explicitly selected old baseline does not provide this browser.
 if [[ -z "$baseline_id" ]]; then
-  if [[ -f "$browser_backup" ]]; then
-    browser_step /opt/devstack publish
-  elif /bin/bash /opt/devstack/scripts/install-browser-local.sh --prepare-update "$backup_dir"; then
-    browser_step /opt/devstack publish
-  else
-    browser_stage_status="$?"
-    if [[ "$browser_stage_status" -eq 3 ]]; then
-      echo 'Browser migration skipped: the existing browser files were not adopted. The previous address remains.' >&2
-    else
-      (exit "$browser_stage_status")
-    fi
+  browser_step /opt/devstack private-site
+  if [[ ! -f "$browser_backup" ]]; then
+    /bin/bash /opt/devstack/scripts/install-browser-local.sh --prepare-update "$backup_dir"
   fi
+  browser_publication_release="$(browser_step /opt/devstack candidate-release)"
+  browser_step /opt/devstack publish "$browser_publication_release"
+fi
+
+echo '[update] Checking the live HTTPS dashboard...'
+dashboard_healthy() {
+  [[ -S /run/devstack/control.sock ]] || return 1
+  if [[ -z "$baseline_id" ]]; then
+    /usr/bin/python3 -I -S /opt/devstack/scripts/core-release.py check-dashboard /opt/devstack
+  else
+    curl -kfsS --noproxy '*' --max-time 8 --resolve devstack.test:443:127.0.0.1 \
+      https://devstack.test/ | grep -Fq '<div id="root"></div>'
+  fi
+}
+healthy=0
+for attempt in 1 2 3 4 5; do
+  if dashboard_healthy; then
+    healthy=1
+    break
+  fi
+  sleep 1
+done
+if [[ "$healthy" -ne 1 ]]; then
+  echo 'Dashboard health check failed after deployment.' >&2
+  false
 fi
 
 # The release/services and browser decision are now committed. Cleaning old

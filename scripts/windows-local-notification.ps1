@@ -41,75 +41,55 @@ function Read-DevStackNotice {
     return $event
 }
 
-# Prefer the PWA only when there is evidence of an OS protocol handler.
-# Chromium registers per-user capabilities; UserChoice may not yet exist
-# before the first selection. Read associations but never set defaults,
-# execute registry commands, or register a competing protocol handler.
-function Test-DevStackPwaProtocol(
-    [scriptblock]$ReadValue = {
-        param($Path, $Name)
-        [Microsoft.Win32.Registry]::GetValue($Path, $Name, $null)
-    },
-    [scriptblock]$ReadCapabilities = {
-        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\RegisteredApplications')
-        if ($null -ne $key) {
-            try {
-                foreach ($name in $key.GetValueNames()) { $key.GetValue($name) }
-            } finally { $key.Dispose() }
-        }
-    },
-    [scriptblock]$ReadPackages = {
-        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages')
-        if ($null -ne $key) {
-            try { $key.GetSubKeyNames() } finally { $key.Dispose() }
-        }
-    }
-) {
-    try {
-        $scheme = 'web+devstack'
-        $classes = 'HKEY_CLASSES_ROOT\'
-        # Edge on Windows 11 may install a PWA as an AppX package. Its
-        # per-user capabilities are in AppModel\Repository\Packages, not
-        # RegisteredApplications. The ProgID uses DelegateExecute instead
-        # of a default shell command, even before UserChoice is created.
-        # Match the fixed DevStack origin, not a machine-specific package,
-        # Edge app ID, ProgID, version, publisher hash or COM delegate.
-        $repository = 'HKEY_CURRENT_USER\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages\'
-        foreach ($package in @(& $ReadPackages)) {
-            if ($package -isnot [string] -or $package -notmatch '\Adevstack\.test-[A-Za-z0-9_.-]{1,220}\z') { continue }
-            $progId = & $ReadValue ($repository + $package + '\App\Capabilities\URLAssociations') $scheme
-            if ($progId -isnot [string] -or $progId -notmatch '\AAppX[A-Za-z0-9]{1,128}\z') { continue }
-            $open = $classes + $progId + '\Shell\open'
-            $packageId = & $ReadValue $open 'PackageId'
-            $contract = & $ReadValue $open 'ContractId'
-            $delegate = & $ReadValue ($open + '\command') 'DelegateExecute'
-            if ($packageId -is [string] -and $packageId -ieq $package -and
-                $contract -is [string] -and $contract -ieq 'Windows.Protocol' -and
-                $delegate -is [string] -and
-                $delegate -match '\A\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}\z') {
-                return $true
+# Read the same managed loopback projection as the widget. No WSL command,
+# arbitrary URL input or additional Windows settings are needed.
+function Select-DevStackPanelHost([AllowEmptyString()][string]$HostsContent) {
+    if ($HostsContent.Length -gt 1048576 -or $HostsContent.Contains([char]0)) { return $null }
+    $inBlock = $false
+    $began = $false
+    $enrolled = $false
+    foreach ($line in ($HostsContent -split '\r?\n')) {
+        if ($line.Trim() -ceq '# BEGIN DevStack managed domains') {
+            if ($began) { return $null }
+            $began = $true
+            $inBlock = $true
+        } elseif ($line.Trim() -ceq '# END DevStack managed domains') {
+            if (-not $inBlock) { return $null }
+            $inBlock = $false
+        } elseif ($inBlock) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            if ($line -cnotmatch '\A127\.0\.0\.1 (?:[a-z][a-z0-9-]{0,39}\.test|devstack\.local|paperclip\.local)\z') {
+                return $null
+            }
+            if ($line -ceq '127.0.0.1 devstack.local') {
+                if ($enrolled) { return $null }
+                $enrolled = $true
+            }
+        } else {
+            $parts = @((($line -split '#', 2)[0] -split '\s+') | Where-Object { $_ -ne '' })
+            foreach ($name in ($parts | Select-Object -Skip 1)) {
+                if ($name.TrimEnd('.') -ieq 'devstack.local') { return $null }
             }
         }
-        $choice = & $ReadValue 'HKEY_CURRENT_USER\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\web+devstack\UserChoice' 'ProgId'
-        $candidates = @($choice, $scheme)
-        foreach ($capability in @(& $ReadCapabilities)) {
-            if ($capability -is [string] -and $capability.StartsWith('Software\', [StringComparison]::OrdinalIgnoreCase)) {
-                $progId = & $ReadValue ('HKEY_CURRENT_USER\' + $capability + '\URLAssociations') $scheme
-                if ($progId -is [string]) { $candidates += $progId }
-            }
-        }
-        foreach ($progId in $candidates) {
-            if ($progId -isnot [string] -or $progId -cnotmatch '\A[A-Za-z0-9_.+-]{1,256}\z') { continue }
-            $command = & $ReadValue ($classes + $progId + '\shell\open\command') ''
-            if ($command -is [string] -and -not [string]::IsNullOrWhiteSpace($command)) { return $true }
-        }
-    } catch {
-        # A missing or inaccessible association must never block delivery.
     }
-    return $false
+    if (-not $inBlock -and $enrolled) { return 'devstack.local' }
+    return $null
 }
 
-function New-DevStackToastXml($Event, [bool]$UsePwa = (Test-DevStackPwaProtocol)) {
+function Get-DevStackInstalledPanelHost {
+    try {
+        $path = Join-Path ([Environment]::SystemDirectory) 'drivers\etc\hosts'
+        $reader = [System.IO.BinaryReader]::new([IO.File]::OpenRead($path))
+        try {
+            $content = $reader.ReadBytes(1048577)
+            if ($content.Length -gt 1048576) { return $null }
+            return Select-DevStackPanelHost ([Text.Encoding]::UTF8.GetString($content).TrimStart([char]0xFEFF))
+        } finally { $reader.Dispose() }
+    } catch { return $null }
+}
+
+function New-DevStackToastXml($Event, [string]$PanelHost = (Get-DevStackInstalledPanelHost)) {
+    if ($PanelHost -cne 'devstack.local') { throw 'DevStack panel origin is not available.' }
     $route = switch -CaseSensitive ($Event.category) {
         'mail' {
             if ($Event.id.StartsWith('mail-', [StringComparison]::Ordinal)) {
@@ -134,12 +114,8 @@ function New-DevStackToastXml($Event, [bool]$UsePwa = (Test-DevStackPwaProtocol)
     } else {
         'Zobacz szczegoly w DevStack.'
     }
-    # Select one destination automatically when creating the notification.
-    # No browser-choice button: registered PWA first, HTTPS otherwise.
-    $launch = 'https://devstack.test/#' + $route + '?notice=' + $Event.id
-    if ($UsePwa) {
-        $launch = 'web+devstack://open' + $route + '?notice=' + $Event.id
-    }
+    # The shared PWA scheme cannot prove which origin Windows will open.
+    $launch = 'https://devstack.local/#' + $route + '?notice=' + $Event.id
 
     # Use protocol activation so Windows can open the URL after this process exits.
     return (

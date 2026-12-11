@@ -73,7 +73,7 @@ Get-ScheduledTaskInfo -TaskName 'DevStack Hosts Event Sync'
 
 ## 4. Start working
 
-With Ubuntu running after a fresh installation, open **https://devstack.local**. Existing installations stay on their configured address until migrated. Sign in, create a project and open its local URL. Configure the project directory, document root, local domain, HTTPS and database as required.
+With Ubuntu running after a fresh installation or successful hostname migration, open **https://devstack.local**. Sign in, create a project and open its generated `.test` URL. Configure the project directory, document root, local domain, HTTPS and database as required. To use the panel as an app, [install the PWA from that exact address](NOTIFICATIONS.md#install).
 
 For optional Windows widgets, see [installation](../windows/widgets/README.md#installation).
 

@@ -13,7 +13,12 @@ foreach ($def in $defs) {
 $clsid = $doc.SelectSingleNode("//*[local-name()='Class']").GetAttribute('Id')
 $activation = $doc.SelectSingleNode("//*[local-name()='CreateInstance']").GetAttribute('ClassId')
 if ($clsid -ne $activation -or $clsid -ne '6DE550FB-ECB8-4955-87E2-4943E247E34A') { throw 'CLSID mismatch' }
-if ($doc.Package.Identity.Publisher -ne 'CN=DevStack Widgets Development') { throw 'Wrong signing publisher' }
+$previousVersion = [version]'0.5.3.0'
+$successorVersion = [version]'0.5.4.0'
+if ($doc.Package.Identity.Name -cne 'MrSSdev.DevStack.Widgets' -or
+    $doc.Package.Identity.Publisher -cne 'CN=DevStack Widgets Development' -or
+    [string]$doc.Package.Identity.Version -cne $successorVersion.ToString() -or
+    $successorVersion -le $previousVersion) { throw 'Expected the same widget identity and its exact newer package version' }
 foreach ($icon in @('WSL','DevStack','Nginx','PHP','MariaDB','Redis')) {
     if (-not (Test-Path (Join-Path $root "ProviderAssets/UI_$icon.png"))) { throw "Missing UI glyph $icon" }
 }
@@ -31,6 +36,35 @@ $tokens = $null
 $parseErrors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($installer, [ref]$tokens, [ref]$parseErrors)
 if ($parseErrors.Count -gt 0) { throw 'Widget installer syntax failed' }
+# Exercise the exact side-effect-free identity guard in each real installer.
+# The built and signed bundle is also checked by Migrate -VerifyOnly later in CI.
+$migration = Join-Path $PSScriptRoot 'Migrate-DevStackWindows.ps1'
+$migrationAst = [System.Management.Automation.Language.Parser]::ParseFile($migration, [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors.Count -gt 0) { throw 'Widget migration syntax failed' }
+foreach ($scriptAst in @($ast,$migrationAst)) {
+    $guard = @($scriptAst.FindAll({
+        param($node)
+        $node -is [Management.Automation.Language.IfStatementAst] -and
+            $node.Clauses[0].Item1.Extent.Text.Contains('$manifest.Package.Identity.Name') -and
+            $node.Clauses[0].Item1.Extent.Text.Contains('$manifest.Package.Identity.Version')
+    }, $true))
+    if ($guard.Count -ne 1) { throw 'Expected an exact MSIX identity/version guard' }
+    $requireIdentity = [scriptblock]::Create($guard[0].Extent.Text)
+    foreach ($case in @('previous','successor','newer','wrong-name','wrong-publisher')) {
+        [xml]$manifest = $doc.OuterXml
+        switch ($case) {
+            'previous' { $manifest.Package.Identity.SetAttribute('Version', $previousVersion.ToString()) }
+            'newer' { $manifest.Package.Identity.SetAttribute('Version', '0.5.5.0') }
+            'wrong-name' { $manifest.Package.Identity.SetAttribute('Name', 'Example.Fixture') }
+            'wrong-publisher' { $manifest.Package.Identity.SetAttribute('Publisher', 'CN=Fixture') }
+        }
+        $failed = $false
+        try { & $requireIdentity } catch { $failed = $true }
+        if ($failed -ne ($case -ne 'successor')) { throw "Bad package identity guard result: $($scriptAst.Extent.File) / $case" }
+    }
+}
+Write-Host "PASS: accepted package identity at $successorVersion; both installers refuse previous, newer, or unrelated package bytes"
+
 $commands = @($ast.FindAll({
     param($node)
     $node -is [System.Management.Automation.Language.CommandAst]
@@ -43,7 +77,7 @@ if ($deploy.Count -ne 1 -or $resets.Count -ne 2 -or
     throw 'Expected a reset before deployment and another after deployment'
 }
 $tail = [scriptblock]::Create((Get-Content -LiteralPath $installer -Raw).Substring($deploy[0].Extent.StartOffset))
-foreach ($scenario in @('ok','deferred','deployment-error','wrong-version','bad-status','missing-package')) {
+foreach ($scenario in @('ok','deferred','deployment-error','previous-version','wrong-version','bad-status','missing-package')) {
     & {
         $calls = [System.Collections.Generic.List[string]]::new()
         $msix = 'mock.msix'
@@ -61,7 +95,11 @@ foreach ($scenario in @('ok','deferred','deployment-error','wrong-version','bad-
             param([string]$Name)
             $calls.Add('verify')
             if ($scenario -eq 'missing-package') { return }
-            $version = if ($scenario -eq 'wrong-version') { '0.0.0.0' } else { [string]$doc.Package.Identity.Version }
+            $version = switch ($scenario) {
+                'previous-version' { $previousVersion.ToString() }
+                'wrong-version' { '0.5.5.0' }
+                default { [string]$doc.Package.Identity.Version }
+            }
             $status = if ($scenario -eq 'bad-status') { 'Error' } else { 'Ok' }
             [pscustomobject]@{ Name=$Name; Version=$version; Status=$status }
         }

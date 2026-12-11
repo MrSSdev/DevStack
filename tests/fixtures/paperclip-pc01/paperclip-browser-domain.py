@@ -92,13 +92,19 @@ class LoopbackHttps(http.client.HTTPSConnection):
             raise
 
 
-def assert_https(origin, ca, commit):
+def assert_https(origin, ca, commit, *, route_witness=None, canonical_ui=False):
     _, host, port = origin
     context = ssl.create_default_context(cafile=str(ca))
     with closing(LoopbackHttps(host, port, context)) as conn:
         conn.request("GET", "/api/health")
         response = conn.getresponse()
         require(response.status == 200, "Paperclip health HTTPS status is not 200")
+        if route_witness is not None:
+            require(response.headers.get_all("X-DevStack-Paperclip-Route") == [route_witness],
+                    "HTTPS response did not come through the rendered browser route")
+        ui_witness = response.headers.get_all("X-DevStack-Paperclip-Canonical-UI")
+        require(ui_witness == (["enforced-v1"] if canonical_ui else None),
+                "backend canonical UI attestation did not match the selected origin and mode")
         raw = response.read(65537)
         require(len(raw) <= 65536, "Paperclip health response exceeded the fixture read budget")
         try:
@@ -109,6 +115,18 @@ def assert_https(origin, ca, commit):
     with closing(LoopbackHttps(host, port, context)) as conn:
         conn.request("GET", AUTH_COMPANIES)
         require(conn.getresponse().status in {401, 403}, "anonymous private API access was not denied")
+
+
+def assert_no_private_browser_panel(private_origin, ca):
+    _, host, port = private_origin
+    tls = ssl.create_default_context(cafile=str(ca))
+    for path in ("/", "/index.html", "/dashboard", "/_plugins/fixture/ui/index.html"):
+        with closing(LoopbackHttps(host, port, tls)) as conn:
+            conn.request("GET", path, headers={"Accept": "text/html"})
+            response = conn.getresponse()
+            require(response.status == 404 and response.read(1) == b"",
+                    "machine ingress still served a browser panel route")
+
 
 
 def assert_board(browser_origin, company_id, password, chromium=None):
@@ -226,6 +244,7 @@ def main():
     parser.add_argument("--ca", type=Path)
     parser.add_argument("--company")
     parser.add_argument("--chromium", help="browser binary supplied by the disposable CI runner")
+    parser.add_argument("--browser-route-witness")
     args = parser.parse_args()
     if args.self_test:
         return 0 if unittest.TextTestRunner(verbosity=2).run(
@@ -243,7 +262,11 @@ def main():
         pin = upstream_pin()
         assert_https(private, args.ca, pin)
         if browser != private:
-            assert_https(browser, args.ca, pin)
+            if args.browser_route_witness is not None:
+                require(re.fullmatch(r"[0-9a-f]{64}", args.browser_route_witness),
+                        "invalid expected browser route witness")
+            assert_https(browser, args.ca, pin, route_witness=args.browser_route_witness, canonical_ui=True)
+            assert_no_private_browser_panel(private, args.ca)
         assert_board(browser[0], company, password, args.chromium)
     except CheckFailure as error:
         print(f"Paperclip disposable browser-domain check failed: {error}", file=sys.stderr)
@@ -253,6 +276,8 @@ def main():
         print(f"Paperclip disposable browser-domain check failed: {type(error).__name__}", file=sys.stderr)
         return 1
     print(f"Paperclip {args.phase}: pinned private TLS, synthetic board login, company and live events PASS")
+    if args.phase == "migrated":
+        print("Paperclip private machine ingress no longer serves the panel HTML")
     return 0
 
 

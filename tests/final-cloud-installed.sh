@@ -36,15 +36,21 @@ printf '2\nDISABLE\n' | sudo bash scripts/install.sh
 ca=/usr/local/share/ca-certificates/devstack-activation.crt
 sudo install -m 0644 /var/lib/devstack/ca/rootCA.pem "$ca"
 sudo update-ca-certificates
-printf '127.0.0.1 devstack.test core-baseline.test\n' | sudo tee -a /etc/hosts
+printf '127.0.0.1 core-baseline.test\n' | sudo tee -a /etc/hosts
+if [[ $1 == upgrade-rollback ]]; then
+  printf '127.0.0.1 devstack.test\n' | sudo tee -a /etc/hosts
+fi
 # Disposable Linux DNS fixture only. It cannot certify WSL/Windows resolution.
 if [[ $1 == fresh ]]; then
   printf '127.0.0.1 devstack.local\n' | sudo tee -a /etc/hosts
   sudo /usr/bin/python3 -I -B /opt/devstack/daemon/devstackd.py --refresh-panel-domains
   sudo /usr/bin/python3 -I -B /opt/devstack/scripts/list-domains.py --panel-domains-v2 \
-    | diff -u <(printf 'devstack.local\ndevstack.test\n') -
-  sudo /usr/bin/python3 -I -B /opt/devstack/scripts/list-domains.py \
-    | diff -u <(printf 'devstack.test\n') -
+    | diff -u <(printf 'devstack.local\n') -
+  set +e
+  legacy_list="$(sudo /usr/bin/python3 -I -B /opt/devstack/scripts/list-domains.py)"
+  legacy_status="$?"
+  set -e
+  test "$legacy_status" -eq 75 && test -z "$legacy_list"
   /usr/bin/python3 -I -B -c "import sys; sys.path.insert(0, '/opt/devstack/daemon'); from paperclip_native_exec import require_local_prp_name; require_local_prp_name()"
 fi
 mkdir -p "$HOME/.pki/nssdb"
@@ -62,7 +68,7 @@ if [[ $1 == fresh ]]; then
 
   # Both extra revisions are disposable-only. Preserve the stock production
   # workflow and drive its normal updater; the negative revision withholds
-  # only the .local release witness, not legacy/private TLS or system health.
+  # only the canonical release witness, not private TLS or system health.
   inventory=/var/lib/devstack/panel-domains.json
   before="$(sudo sha256sum "$inventory")"
   root_ca_before="$(sudo sha256sum /var/lib/devstack/ca/rootCA.pem)"
@@ -93,7 +99,7 @@ PYTHON
   cmp <(printf '%s\n' "$before") <(sudo sha256sum "$inventory")
   test "$(jq -r '.revision' /opt/devstack/core-release.json)" = "$CORE_TARGET"
   sudo /usr/bin/python3 -I -B /opt/devstack/scripts/list-domains.py --panel-domains-v2 \
-    | diff -u <(printf 'devstack.local\ndevstack.test\n') -
+    | diff -u <(printf 'devstack.local\n') -
 
   valid="$(git -C "$GITHUB_WORKSPACE" -c user.name='Core acceptance' -c user.email='fixture@example.invalid' \
     commit-tree "$CORE_TARGET^{tree}" -p "$negative" -m 'Disposable exact browser re-witness update')"
@@ -103,7 +109,7 @@ PYTHON
   cmp <(printf '%s\n' "$root_ca_before") <(sudo sha256sum /var/lib/devstack/ca/rootCA.pem)
   cmp <(printf '%s\n' "$browser_cert_before") <(sudo sha256sum /etc/devstack/certs/devstack.local.pem)
   sudo /usr/bin/python3 -I -B /opt/devstack/scripts/list-domains.py --panel-domains-v2 \
-    | diff -u <(printf 'devstack.local\ndevstack.test\n') -
+    | diff -u <(printf 'devstack.local\n') -
   CORE_TARGET="$valid" "$py" "$fixture" installed fresh-updated "$valid"
   exit 0
 fi
@@ -210,7 +216,7 @@ printf '127.0.0.1 devstack.local\n' | sudo tee -a /etc/hosts
 sudo test -L /etc/nginx/sites-enabled/devstack-browser-local.conf
 sudo /usr/bin/python3 -I -B /opt/devstack/scripts/list-domains.py --panel-domains-v2 > "$evidence/legacy-migrated-domains.txt"
 grep -Fx 'devstack.local' "$evidence/legacy-migrated-domains.txt"
-grep -Fx 'devstack.test' "$evidence/legacy-migrated-domains.txt"
+! grep -Fxq 'devstack.test' "$evidence/legacy-migrated-domains.txt"
 grep -Fx 'core-baseline.test' "$evidence/legacy-migrated-domains.txt"
 ! grep -Fxq 'paperclip.local' "$evidence/legacy-migrated-domains.txt"
 cmp <(printf '%s\n' "$legacy_ca") <(sudo sha256sum /var/lib/devstack/ca/rootCA.pem)

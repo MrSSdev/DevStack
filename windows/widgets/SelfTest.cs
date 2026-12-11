@@ -23,8 +23,8 @@ internal static class SelfTest
 
             var time = new DateTimeOffset(2026, 11, 23, 23, 36, 32, TimeSpan.FromHours(1));
             var off = new StateProbe.Snapshot(false, "", null, null, null, null, time);
-            var on = new StateProbe.Snapshot(true, "", true, true, true, true, time);
-            var partial = new StateProbe.Snapshot(true, "", true, false, true, false, time);
+            var on = new StateProbe.Snapshot(true, "", true, true, true, true, time, DevStackPanelAddress.Local);
+            var partial = new StateProbe.Snapshot(true, "", true, false, true, false, time, DevStackPanelAddress.Local);
             var pending = new StateProbe.Snapshot(true, "", null, null, null, null, time);
             var unknown = new StateProbe.Snapshot(null, "Odczyt niedostępny", null, null, null, null, time);
             using (var closed = new CancellationTokenSource())
@@ -49,6 +49,8 @@ internal static class SelfTest
                 ["ubuntu-confirm"] = WidgetDesign.Wsl(on, "large", pendingStop: true),
                 ["ubuntu-error"] = WidgetDesign.Wsl(on, "large", "Potwierdzenie wygasło. Wybierz Zatrzymaj ponownie."),
                 ["devstack-online"] = WidgetDesign.DevStack(on, "large"),
+                ["devstack-unenrolled"] = WidgetDesign.DevStack(on with { PanelHost = null }, "large"),
+                ["devstack-tls-unavailable"] = WidgetDesign.DevStack(on with { Nginx = false, PhpFpm = false }, "large"),
                 ["devstack-offline"] = WidgetDesign.DevStack(off, "large"),
                 ["devstack-unknown"] = WidgetDesign.DevStack(unknown, "large"),
                 ["devstack-partial"] = WidgetDesign.DevStack(partial, "large"),
@@ -72,6 +74,18 @@ internal static class SelfTest
                 Assert(bottom.GetProperty("verticalContentAlignment").GetString() == "bottom", name + " bottom alignment");
                 var items = bottom.GetProperty("items");
                 Assert(items[items.GetArrayLength() - 1].GetProperty("id").GetString() == "sync-row", name + " timestamp last");
+                var openRoutes = nodes.Where(n => n.TryGetProperty("type", out var t) && t.GetString() == "Action.OpenUrl")
+                    .Select(n => n.GetProperty("url").GetString()).ToArray();
+                if (name == "devstack-online")
+                    Assert(openRoutes.ToHashSet().SetEquals(new[] {
+                        DevStackNavigation.Target("open-projects"), DevStackNavigation.Target("open-new")
+                    }), name + " keeps both exact routes");
+                if (name is "devstack-unenrolled" or "devstack-tls-unavailable")
+                {
+                    Assert(openRoutes.Length == 0, name + " has no navigation");
+                    Assert(nodes.Any(n => n.TryGetProperty("text", out var text) &&
+                            text.GetString() == "Panel devstack.local niedostępny."), name + " reports unavailable");
+                }
                 var ids = nodes.Where(n => n.TryGetProperty("id", out _)).Select(n => n.GetProperty("id").GetString()).ToArray();
                 Assert(ids.Distinct().Count() == ids.Length, name + " unique IDs");
                 foreach (var n in nodes)
@@ -90,7 +104,8 @@ internal static class SelfTest
                             break;
                         case "Action.OpenUrl":
                             Assert(name.StartsWith("devstack-", StringComparison.Ordinal), "navigation only on DevStack");
-                            Assert(new[] { WidgetDesign.ProjectsUrl, WidgetDesign.NewProjectUrl }.Contains(n.GetProperty("url").GetString()), "allowlisted deep links");
+                            Assert(new[] { DevStackNavigation.Target("open-projects"), DevStackNavigation.Target("open-new") }
+                                .Contains(n.GetProperty("url").GetString()), "allowlisted deep links");
                             break;
                         case "TextBlock":
                             Assert(n.GetProperty("size").GetString() != "extraLarge", "no billboard type");

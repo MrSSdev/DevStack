@@ -8,7 +8,7 @@ function Assert([bool]$valid, [string]$message) {
 }
 
 $original = "127.0.0.1 localhost`r`n10.12.0.1 internal.example`r`n# hand-written comment`r`n"
-$one = Get-DevStackManagedHostsContent -Original $original -Domains @('devstack.test','alpha.test')
+$one = Get-DevStackManagedHostsContent -Original $original -Domains @('devstack.local','alpha.test')
 Assert ($one.Contains('127.0.0.1 localhost')) 'unrelated loopback retained'
 Assert ($one.Contains('10.12.0.1 internal.example')) 'unrelated mapping retained'
 Assert ($one.Contains('# hand-written comment')) 'unrelated comment retained'
@@ -16,22 +16,23 @@ Assert ($one.Contains('127.0.0.1 alpha.test')) 'project added'
 Assert ($one.Contains('# BEGIN DevStack managed domains')) 'managed block created'
 Assert (($one -split '127.0.0.1 alpha.test').Count -eq 2) 'no duplicate managed domain'
 
-$again = Get-DevStackManagedHostsContent -Original $one -Domains @('alpha.test','devstack.test')
+$again = Get-DevStackManagedHostsContent -Original $one -Domains @('alpha.test','devstack.local')
 Assert ($one -ceq $again) 'sync is idempotent'
 
-$changed = Get-DevStackManagedHostsContent -Original $one -Domains @('devstack.test','beta.test')
+$changed = Get-DevStackManagedHostsContent -Original $one -Domains @('devstack.local','beta.test')
 Assert (-not $changed.Contains('127.0.0.1 alpha.test')) 'removed domain cleaned'
 Assert ($changed.Contains('127.0.0.1 beta.test')) 'new domain added'
 Assert ($changed.Contains('10.12.0.1 internal.example')) 'unmanaged content intact after change'
 
 $legacy = $original + "`r`n# DevStack local domains`r`n127.0.0.1 devstack.test`r`n127.0.0.1 old.test`r`n`r`n# another unrelated note`r`n"
-$migrated = Get-DevStackManagedHostsContent -Original $legacy -Domains @('devstack.test','fresh.test')
+$migrated = Get-DevStackManagedHostsContent -Original $legacy -Domains @('devstack.local','fresh.test')
 Assert (-not $migrated.Contains('# DevStack local domains')) 'legacy marker removed'
 Assert (-not $migrated.Contains('127.0.0.1 old.test')) 'legacy stale domain removed'
+Assert (-not $migrated.Contains('127.0.0.1 devstack.test')) 'legacy panel row removed'
 Assert ($migrated.Contains('# another unrelated note')) 'legacy trailing custom text retained'
 
 try {
-    Get-DevStackManagedHostsContent -Original $original -Domains @('devstack.test','a.example.com') | Out-Null
+    Get-DevStackManagedHostsContent -Original $original -Domains @('devstack.local','a.example.com') | Out-Null
     throw 'Invalid domain accepted'
 } catch {
     Assert ($_.Exception.Message -match 'Invalid DevStack domain') 'invalid domain rejected'
@@ -39,22 +40,27 @@ try {
 
 try {
     $corrupt = "# BEGIN DevStack managed domains`r`n127.0.0.1 devstack.test`r`n# unrelated`r`n# END DevStack managed domains"
-    Get-DevStackManagedHostsContent -Original $corrupt -Domains @('devstack.test') | Out-Null
+    Get-DevStackManagedHostsContent -Original $corrupt -Domains @('devstack.local') | Out-Null
     throw 'Unexpected managed content accepted'
 } catch {
     Assert ($_.Exception.Message -match 'Unexpected content') 'corruption fails closed'
 }
 
-# Future exact panel names are accepted together; project names stay .test.
+# The current exact panel names are accepted together; project names stay .test.
 $panels = Get-DevStackManagedHostsContent -Original $one -Domains @('devstack.local','paperclip.local','alpha.test')
 Assert ($panels.Contains('127.0.0.1 devstack.local')) 'new DevStack panel is loopback-only'
 Assert ($panels.Contains('127.0.0.1 paperclip.local')) 'new Paperclip panel is loopback-only'
 Assert ($panels.Contains('127.0.0.1 alpha.test')) 'existing project .test remains present'
-Assert (-not $panels.Contains('127.0.0.1 devstack.test')) 'old panel removed only when not exported'
+Assert (-not $panels.Contains('127.0.0.1 devstack.test')) 'old panel absent from canonical block'
 $panelsAgain = Get-DevStackManagedHostsContent -Original $panels -Domains @('alpha.test','paperclip.local','devstack.local','paperclip.local')
 Assert ($panels -ceq $panelsAgain) 'new panel transformation is idempotent and deduplicated'
-$rolledBack = Get-DevStackManagedHostsContent -Original $panels -Domains @('devstack.test','alpha.test')
-Assert ($one -ceq $rolledBack) 'legacy inventory removes only managed entries for new panels'
+try {
+    Get-DevStackManagedHostsContent -Original $panels -Domains @('devstack.test','alpha.test') | Out-Null
+    throw 'Legacy browser fallback accepted'
+} catch { Assert ($_.Exception.Message -match 'Missing verified devstack.local') 'older inventory does not roll back browser names' }
+$privateNotExported = Get-DevStackManagedHostsContent -Original $panels -Domains @('devstack.local','devstack.test','paperclip.test')
+Assert (-not $privateNotExported.Contains('127.0.0.1 devstack.test')) 'private Runner name not written to Windows'
+Assert ($privateNotExported.Contains('127.0.0.1 paperclip.test')) 'genuine Paperclip-named project preserved'
 $withoutPaperclip = Get-DevStackManagedHostsContent -Original $panels -Domains @('devstack.local','alpha.test')
 Assert (-not $withoutPaperclip.Contains('paperclip.local')) 'optional unprovisioned Paperclip has no stale alias'
 Assert ($withoutPaperclip.Contains('127.0.0.1 devstack.local')) 'DevStack works without Paperclip'
@@ -93,7 +99,7 @@ foreach ($domain in @('other.local','*.local','devstack.local.example','DEVSTACK
 try {
     Get-DevStackManagedHostsContent -Original $original -Domains @('devstack.test','paperclip.local') | Out-Null
     throw 'Partial new panel inventory accepted'
-} catch { Assert ($_.Exception.Message -match 'requires the devstack.local panel inventory') 'mixed rollout cannot add only Paperclip' }
+} catch { Assert ($_.Exception.Message -match 'Missing verified devstack.local') 'mixed rollout cannot add only Paperclip' }
 
 foreach ($entry in @('192.0.2.7 devstack.local','127.0.0.1 other.local','::1 paperclip.local','127.0.0.1 devstack.local other.test')) {
     $notOwned = (@('# BEGIN DevStack managed domains',$entry,'# END DevStack managed domains') -join [Environment]::NewLine)

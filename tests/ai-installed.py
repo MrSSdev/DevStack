@@ -22,7 +22,7 @@ from server import MODEL, serve_fixture
 
 support = runpy.run_path(str(ROOT / 'project-activation-smoke.py'))
 until = support['until']
-base = 'https://devstack.test'
+base = 'https://devstack.local'
 config_file = '/etc/devstack/server.json'
 project_path = Path.home() / 'projects/programmer-livewire'
 marker = project_path / 'resources/css/ai-local.css'

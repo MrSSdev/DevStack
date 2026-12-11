@@ -23,6 +23,13 @@ def build():
     card=re.sub(r'<div class="widget-menu".*?</div>','',card,flags=re.S)
     card=re.sub(r'<div class="sheet-backdrop".*?</section></div>','',card,flags=re.S)
     card=card.replace('id="restartServiceButton"','id="restartServiceButton" disabled')
+    # Remove the design-time URLs; the live bridge supplies the allowlisted
+    # installed panel origin. Keep the approved archive and geometry intact.
+    for route in ('new','projects'):
+        url='https://devstack.test/#/'+route
+        original=f' href="{url}" data-url="{url}"'
+        if card.count(original)!=1:raise RuntimeError('Approved project link changed')
+        card=card.replace(original,'')
     # Inline notices below the unchanged project summary, never an overlay.
     old_toast='<div class="widget-toast" id="widgetToast" role="status" hidden></div>'
     if card.count(old_toast)!=1:raise RuntimeError('Approved toast missing')

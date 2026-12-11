@@ -5,11 +5,8 @@ declare(strict_types=1);
 function devstack_panel_origin(): ?string
 {
     $host = strtolower((string)($_SERVER['HTTP_HOST'] ?? ''));
-    return match ($host) {
-        'devstack.test' => 'https://devstack.test',
-        'devstack.local' => ($_SERVER['SERVER_NAME'] ?? '') === 'devstack.local' ? 'https://devstack.local' : null,
-        default => null,
-    };
+    return $host === 'devstack.local' && ($_SERVER['SERVER_NAME'] ?? '') === 'devstack.local'
+        ? 'https://devstack.local' : null;
 }
 
 function devstack_is_panel_origin(?string $origin): bool

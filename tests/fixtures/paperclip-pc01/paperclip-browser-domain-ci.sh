@@ -73,6 +73,9 @@ runner_temp=$(realpath -e -- "$RUNNER_TEMP")
 pin=$(awk '$1 == "upstream" {print $2}' "$root/integrations/paperclip/native-readiness.pin")
 [[ "$source_dir" == "$runner_temp"/* && "$python" == "$runner_temp"/* && "$pin" =~ ^[0-9a-f]{40}$ ]]
 [[ $(git -C "$source_dir" rev-parse HEAD) == "$pin" && -r "$source_dir/ui/dist/index.html" && -x "$python" ]]
+# The fixture does not install a server bundle or register a production route.
+# This digest names its already verified disposable source overlay instead.
+fixture_bundle=$(git -C "$source_dir" write-tree | sha256sum | cut -d' ' -f1)
 for command in curl certutil openssl nginx node; do command -v "$command" >/dev/null; done
 browser=$(command -v google-chrome || command -v chromium)
 pg_ctl=$(find "$source_dir/node_modules/.pnpm" -path '*/@embedded-postgres/linux-x64/native/bin/pg_ctl' -print -quit)
@@ -157,7 +160,10 @@ certutil -d "sql:$work/home/.pki/nssdb" -N --empty-password >/dev/null 2>&1
 certutil -d "sql:$work/home/.pki/nssdb" -A -n paperclip-fixture-ca -t 'C,,' -i "$work/ca.pem" >/dev/null 2>&1
 assert_vhost_config "$private_host" "$private_port" "$backend"
 "$python" -B "$browser_renderer" --backend-port "$backend" --fixture-tls-port "$browser_port" \
-  --certificate "$work/$browser_host.pem" --certificate-key "$work/$browser_host.key" >"$work/browser-site.conf"
+  --certificate "$work/$browser_host.pem" --certificate-key "$work/$browser_host.key" \
+  --paperclip-commit "$pin" --server-bundle-digest "$fixture_bundle" >"$work/browser-site.conf"
+browser_route_witness=$(sed -n 's/^[[:space:]]*add_header X-DevStack-Paperclip-Route "\([0-9a-f]\{64\}\)" always;$/\1/p' "$work/browser-site.conf")
+[[ "$browser_route_witness" =~ ^[0-9a-f]{64}$ ]]
 {
   cat <<NGINX
 worker_processes 1;
@@ -315,7 +321,7 @@ stop_server
 write_config "$new_origin" yes
 start_server "$old_origin"
 wait_for_health
-run_browser --phase migrated --browser-origin "$new_origin"
+run_browser --phase migrated --browser-origin "$new_origin" --browser-route-witness "$browser_route_witness"
 
 # This client deliberately stays on the old machine ingress after the browser
 # switch. Its original fixture-only cookie is not copied into Chromium.
@@ -327,6 +333,10 @@ with open(sys.argv[1]) as f:
     rows = json.load(f)
 assert isinstance(rows, list) and any(row["id"] == sys.argv[2] for row in rows)
 PY
+# Preserve a known pinned machine route outside /api as well; do not make a
+# prefix allowlist at the proxy or rely on health alone for this check.
+private_curl -b "$work/board.cookies" "$old_origin/llms/agent-configuration.txt" -o "$work/private-machine.txt"
+grep -qFx '# Paperclip Agent Configuration Index' "$work/private-machine.txt"
 stage=drain
 stop_server
 echo 'Paperclip disposable old private API preserved; both browser phases completed'

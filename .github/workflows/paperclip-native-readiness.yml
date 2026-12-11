@@ -144,7 +144,7 @@ jobs:
         run: |
           set -Eeuo pipefail
           test "$(git rev-parse HEAD)" = "$TOPIC_SHA"
-          bash integrations/paperclip/prepare-native-source.sh "$RUNNER_TEMP/paperclip-browser-source"
+          bash integrations/paperclip/prepare-native-source.sh "$RUNNER_TEMP/paperclip-browser-source" --canonical-browser
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libnss3-tools python3-venv openssl
           mkdir -p "$RUNNER_TEMP/paperclip-browser-tools"

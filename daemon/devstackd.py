@@ -2348,8 +2348,15 @@ def serve() -> None:
     from project_pilot import registry_lock
 
     import windows_widgets_version
+    from panel_routing import remember_private_runner_host
 
     developer_name = config()['dev_user']
+    try:
+        remember_private_runner_host()
+    except (OSError, ValueError) as exc:
+        # Do not stop ordinary projects when the independent private Runner
+        # name is unavailable. Its own exact loopback checks still refuse it.
+        print('Private Runner name setup blocked: ' + str(exc), file=sys.stderr)
     ensure_project_registry()
     with recovery_registry_lock():
         try:

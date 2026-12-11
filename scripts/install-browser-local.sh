@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Browser-only vhost, shared by fresh Core install and the ordinary updater.
-# The trusted private Runner site and certificate are not modified.
+# Only the canonical browser files are prepared here. The installer/updater\n# separately changes browser admission for its fixed private Runner vhost.
 set -Eeuo pipefail
 umask 077
 
@@ -99,8 +99,35 @@ if [[ "$mode" == --rollback-update ]]; then
   exit
 fi
 
+protected_browser_file() {
+  local file="$1" mode="$2"
+  [[ -f "$file" && ! -L "$file" &&
+     "$(stat -c '%u %a %h' -- "$file")" == "0 $mode 1" ]]
+}
+
+has_known_browser_site() {
+  protected_browser_file "$leaf" 644 &&
+    protected_browser_file "$key" 600 &&
+    protected_browser_file "$available" 644 &&
+    protected_browser_file "$template" 644 &&
+    [[ -L "$enabled" && "$(stat -c '%u' -- "$enabled")" == 0 &&
+       "$(readlink -- "$enabled")" == "$available" ]] &&
+    cmp -s -- "$template" "$available"
+}
+
+browser_witness() {
+  /usr/bin/python3 -I -B -c "import sys; sys.path.insert(0, '/opt/devstack/daemon'); from panel_domains import verify_required_browser; verify_required_browser()"
+}
+
 for file in "$leaf" "$key" "$available" "$enabled"; do
   if [[ -e "$file" || -L "$file" ]]; then
+    # A deliberate downgrade can withdraw the publication but leave its
+    # managed vhost. Reuse only the exact protected site after a new trusted
+    # witness. Do not copy, replace or claim ownership of any prior artifact.
+    if [[ "$mode" == --prepare-update ]] && has_known_browser_site; then
+      browser_witness
+      exit 0
+    fi
     echo 'A browser certificate or vhost already exists; refusing to replace or adopt it.' >&2
     if [[ "$mode" == --prepare-update ]]; then exit 3; fi
     exit 1
@@ -205,7 +232,7 @@ if [[ "$nginx_check" == *'conflicting server name "devstack.local"'* ]]; then
 fi
 reload_attempted=1
 systemctl reload nginx
-/usr/bin/python3 -I -B -c "import sys; sys.path.insert(0, '/opt/devstack/daemon'); from panel_domains import verify_required_browser; verify_required_browser()"
+browser_witness
 activated=1
 if [[ "$mode" == --prepare-update ]]; then exit 0; fi
 

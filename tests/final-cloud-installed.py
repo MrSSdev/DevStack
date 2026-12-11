@@ -63,11 +63,12 @@ def installed(phase, revision):
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=shutil.which('google-chrome'), chromium_sandbox=True)
         page = browser.new_page()
-        dashboard = page.goto('https://devstack.test/')
+        origin = 'https://devstack.test' if revision == PREVIOUS else 'https://devstack.local'
+        dashboard = page.goto(origin + '/')
         assert dashboard.status == 200 and dashboard.security_details()['protocol'].startswith('TLS')
         footer = page.locator('main footer')
         expect(footer.get_by_text('PHP 8.5 · localhost', exact=True)).to_be_visible()
-        api = page.request.get('https://devstack.test/api/versions')
+        api = page.request.get(origin + '/api/versions')
         if revision == PREVIOUS:
             assert api.status == 404 and 'x-devstack-core' not in dashboard.headers
             expect(footer.get_by_text('DevStack · 0.1.0', exact=True)).to_be_visible()
@@ -81,16 +82,17 @@ def installed(phase, revision):
             expect(footer.get_by_text(revision, exact=True)).to_be_visible()
         browser_panel = {}
         if phase in ('fresh', 'fresh-updated', 'upgraded', 'later'):
-            local = page.goto('https://devstack.local/')
-            assert local.status == 200 and local.security_details()['protocol'].startswith('TLS')
-            assert local.headers['x-devstack-core'] == expected['core-release.json']
+            for retired in ('/', '/api/session', '/manifest.webmanifest', '/sw.js'):
+                assert page.request.get('https://devstack.test' + retired).status == 404, retired
+            assert page.request.get('http://devstack.test/', max_redirects=0).status == 404
+            assert dashboard.headers['x-devstack-core'] == expected['core-release.json']
             expect(footer.get_by_text(f'DevStack {version} · {revision[:7]}', exact=True)).to_be_visible()
             # This reserved browser hostname must not proxy the native Runner path.
             runner_path = '/api/runner/v1/connect/12345678-1234-1234-1234-123456789abc'
             assert page.request.get('https://devstack.local' + runner_path).status == 404
             browser_panel = {'browserPanel': 'https://devstack.local',
-                             'browserTls': local.security_details()['protocol'],
-                             'legacyCoreStillTrusted': True, 'browserRunnerRouteRejected': True}
+                             'browserTls': dashboard.security_details()['protocol'],
+                             'legacyDashboardAbsent': True, 'browserRunnerRouteRejected': True}
         evidence(phase + '.json', {'installedRevision': revision, 'version': version, 'payloadFingerprint': fingerprint,
                                    'services': services, 'tls': dashboard.security_details()['protocol'],
                                    'dashboardStatus': dashboard.status, 'versionsStatus': api.status, **browser_panel})

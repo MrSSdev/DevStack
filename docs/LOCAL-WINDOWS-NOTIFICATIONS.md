@@ -6,9 +6,11 @@ DevStack używa istniejącego kolektora i jednej rezerwacji w SQLite.
 Mały program GUI uruchamia Windows PowerShell 5.1 z CreateNoWindow,
 wywołuje WinRT i kończy działanie. Nie wymaga internetu, zewnętrznego
 modułu, nowej usługi, zadania harmonogramu ani stale działającego procesu.
-Kliknięcie nowego dymka preferuje protokół zarejestrowanej PWA
-web+devstack; bez wykrytej rejestracji pozostaje lokalny adres HTTPS.
-Wybór jest automatyczny, bez dodatkowego przycisku wyboru przeglądarki.
+Po migracji kliknięcie nowego dymka otwiera dokładny adres
+`https://devstack.local` z docelową trasą i identyfikatorem zdarzenia.
+Nie zależy od rejestracji wspólnego protokołu, którą może mieć stara PWA.
+Bez zarządzanego lokalnego wpisu powiadomienie systemowe nie dostaje
+zastępczego adresu. Lokalna historia i toasty w panelu nadal działają.
 Uwierzytelniony poll oznacza dokładnie wskazane powiadomienie jako przeczytane.
 Toast w widocznym panelu pozostaje nieprzeczytany do zamknięcia lub
 wygaśnięcia; wtedy odczytywany jest tylko jego identyfikator, bez usuwania
@@ -17,11 +19,21 @@ lokalnego identyfikatora renderera. Toast wygasający w ukrytej karcie,
 zakończenie życia dokumentu i toast ładowania nie oznaczają odczytu.
 Testy obejmują rzeczywistą pocztę, ręczne zamknięcie i opróżnienie skrzynki.
 
-## Aktywacja PWA
+## PWA po migracji adresu
+
+Zainstaluj aplikację z **https://devstack.local** zgodnie z [instrukcją PWA](NOTIFICATIONS.md#install).
+Aktualizacja nie przepisuje ręcznie przypiętych skrótów ani już dostarczonych dymków.
+Sprawdź nowy skrót, kliknięcie nowego powiadomienia i skrót z widżetu.
+Odbiór Windows obejmuje brak PWA, tylko starą PWA oraz obie aplikacje
+zainstalowane jednocześnie. Nowe akcje zawsze muszą prowadzić na adres
+`.local`. Nie odinstalowujemy starej aplikacji automatycznie ani nie usuwamy
+danych witryny; przypnij nową aplikację, jeśli potrzebujesz skrótu.
+
+## Historia odbioru protokołu PWA
 
 ASUS: 26.11.2026 wysyłka offline o 17:21:52, pierwsza kolekcja
 o 17:22:00, WinRT accepted o 17:22:02 (journal_age_s=0, send_ms=1768).
-Edge nie przechwytywał nawet https://devstack.test/ mimo włączonej
+Edge nie przechwytywał nawet ówczesnego adresu panelu `devstack.test` mimo włączonej
 obsługi linków i skojarzeń HTTP/HTTPS MSEdgeHTM. Wersja 02db79e
 (7/7 workflow) dodała web+devstack i bezpieczne mapowanie fragmentu.
 Aktualizacja Ubuntu udana. Odświeżenie istniejącej PWA nie
@@ -30,7 +42,7 @@ Win+R -> web+devstack://open/mail uruchomiło PWA. Powiadomienie
 SMTP offline nadal działało po reinstalacji; stary adres HTTPS
 nadal otwierał przeglądarkę.
 
-Nowy dymek wybiera protokół PWA przy wykryciu skojarzenia Windows
+W tamtej wersji nowy dymek wybierał protokół PWA przy wykryciu skojarzenia Windows
 (UserChoice, bezpośrednia klasa lub per-user RegisteredApplications
 z istniejącym shell/open/command lub pakiet AppX z rejestracją
 protokołu w AppModel Repository, zgodnym PackageId, ContractId
@@ -39,12 +51,11 @@ Render nadal generował HTTPS. Diagnostyka potwierdziła pakiet Edge PWA,
 AppX ProgID bez domyślnej komendy i brak UserChoice. Nowy test odtwarza
 ten układ bez identyfikatorów konkretnej instalacji. Jest to odczyt rejestru, nie
 uruchomienie komendy ani modyfikacja skojarzeń. Brak rejestracji
-lub błąd odczytu daje HTTPS. Oba warianty zachowują dokładnie tę samą
-trasę i ID, bez dodatkowego przycisku otwarcia w przeglądarce.
-Wybór następuje przy tworzeniu dymka: odinstalowanie PWA po jego
+lub błąd odczytu dawały HTTPS. Oba warianty zachowywały tę samą
+trasę i ID. Wybór następował przy tworzeniu dymka: odinstalowanie PWA po jego
 wyświetleniu nie zmieni zapisanego adresu i stary dymek może nie
-otworzyć aplikacji. Następne dymki wybiorą HTTPS. Nie dodajemy
-usługi ani procesu w tle.
+otworzyć aplikacji. Następne dymki w tej wersji wybierały HTTPS. Nie
+dodano usługi ani procesu w tle.
 
 Manifest mapuje web+devstack do /#/protocol?uri=%s; frontend sprowadza
 ten fragment do sprawdzonej lokalnej trasy i ID. Odczyt nadal wymaga

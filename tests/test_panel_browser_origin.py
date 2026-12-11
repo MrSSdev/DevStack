@@ -45,7 +45,7 @@ class BrowserVhostTests(unittest.TestCase):
             router = sandbox / 'browser-router.php'
             router.write_text("""<?php
 $_SERVER['HTTPS'] = 'on';
-$_SERVER['SERVER_NAME'] = $_SERVER['HTTP_X_FIXTURE_VHOST'] ?? 'devstack.test';
+$_SERVER['SERVER_NAME'] = $_SERVER['HTTP_X_FIXTURE_VHOST'] ?? 'devstack.local';
 require getenv('DEVSTACK_TEST_INDEX');
 """, encoding='utf-8')
             with socket.socket() as reserve:
@@ -90,25 +90,26 @@ require getenv('DEVSTACK_TEST_INDEX');
 
                     self.assertEqual(request('GET', '/api/session', 'devstack.local', 'devstack.test')[0], 421)
                     self.assertEqual(request('GET', '/api/session', 'paperclip.local', 'devstack.local')[0], 421)
-                    samples = []
-                    for host, other in (('devstack.test', 'devstack.local'), ('devstack.local', 'devstack.test')):
-                        status, headers, body = request('GET', '/api/session', host, host)
-                        self.assertEqual(status, 200, body)
-                        self.assertIn(f'frame-src https://{host}/api/mail/message/', headers['Content-Security-Policy'])
-                        cookie = SimpleCookie(headers['Set-Cookie'])['DEVSTACKSESSID']
-                        self.assertTrue(cookie['secure'])
-                        self.assertTrue(cookie['httponly'])
-                        self.assertEqual(cookie['domain'], '')
-                        self.assertEqual(cookie['samesite'], 'Strict')
-                        token = json.loads(body)['csrf']
-                        samples.append(token)
-                        name = f'{cookie.key}={cookie.value}'
-                        endpoint = '/api/panel-origin-fixture-unrecognized'
-                        self.assertIn(request('POST', endpoint, host, host, f'https://{host}', token, name)[0],
-                                      (401, 404))
-                        self.assertEqual(request('POST', endpoint, host, host, f'https://{other}', token, name)[0], 403)
-                        self.assertEqual(request('POST', endpoint, host, host, f'https://{host}', 'wrong', name)[0], 403)
-                    self.assertNotEqual(*samples)
+                    self.assertEqual(request('GET', '/', 'devstack.test', 'devstack.test')[0], 421)
+                    self.assertEqual(request('GET', '/api/session', 'devstack.test', 'devstack.test')[0], 421)
+                    host = 'devstack.local'
+                    status, headers, body = request('GET', '/api/session', host, host)
+                    self.assertEqual(status, 200, body)
+                    self.assertIn(f'frame-src https://{host}/api/mail/message/', headers['Content-Security-Policy'])
+                    cookie = SimpleCookie(headers['Set-Cookie'])['DEVSTACKSESSID']
+                    self.assertTrue(cookie['secure'])
+                    self.assertTrue(cookie['httponly'])
+                    self.assertEqual(cookie['domain'], '')
+                    self.assertEqual(cookie['samesite'], 'Strict')
+                    token = json.loads(body)['csrf']
+                    name = f'{cookie.key}={cookie.value}'
+                    endpoint = '/api/panel-origin-fixture-unrecognized'
+                    self.assertIn(request('POST', endpoint, host, host, f'https://{host}', token, name)[0],
+                                  (401, 404))
+                    self.assertEqual(request('POST', endpoint, host, host, 'https://devstack.test', token, name)[0], 403)
+                    self.assertEqual(request('POST', endpoint, host, host, f'https://{host}', 'wrong', name)[0], 403)
+                    second = request('GET', '/api/session', host, host)[2]
+                    self.assertNotEqual(json.loads(second)['csrf'], token)
                 finally:
                     server.terminate()
                     try:

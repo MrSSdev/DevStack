@@ -176,7 +176,7 @@ try:
     support['create'](slug, laravel=True, starter_kit='none', local_mail=True)
     project_id = support['wait_installer'](slug)
     assert support['pilot']('activate', slug)['project_id'] == project_id
-    origin = 'https://devstack.test'
+    origin = 'https://devstack.local'
     dashboard = build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()),
                              HTTPSHandler(context=ssl.create_default_context(cafile=sys.argv[2])))
     with dashboard.open(origin + '/api/session', timeout=10) as response:

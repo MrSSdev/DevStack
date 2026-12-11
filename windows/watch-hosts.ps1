@@ -17,11 +17,11 @@ $hosts = Join-Path $env:WINDIR 'System32\drivers\etc\hosts'
 $backup = 'C:\DevStack\Hosts\hosts-before-last-sync.bak'
 
 function Invoke-DevStackHostsSync {
-    # Older Core ignores the capability flag and emits the same legacy list.
-    # Older Windows bundles do not send the flag and never receive .local rows.
+    # Only the versioned export serves current browser addresses. A missing
+    # or unverified canonical release must not republish a legacy browser row.
     $rawDomains = @(& $wsl -d Ubuntu-26.04 -u root -- /usr/bin/python3 -I -B /opt/devstack/scripts/list-domains.py --panel-domains-v2)
     if ($LASTEXITCODE -eq 75) {
-        Write-Output 'DevStack Hosts: Core update in progress; existing entries left unchanged.'
+        Write-Output 'DevStack Hosts: canonical Core not confirmed; existing entries left unchanged.'
         return
     }
     if ($LASTEXITCODE -ne 0) { throw 'Cannot read WSL DevStack domains.' }

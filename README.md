@@ -42,7 +42,7 @@ bash scripts/bootstrap-ubuntu.sh
 
 Follow the authentication prompt. Review privileged installation scripts before running them.
 
-Complete the [Windows integration](docs/INSTALL-WINDOWS-WSL.md#3-windows-integration) to configure local certificate trust and domain synchronization. On a fresh installation, open **https://devstack.local** with Ubuntu running. Existing installations remain on their previously configured address until migration.
+Complete the [Windows integration](docs/INSTALL-WINDOWS-WSL.md#3-windows-integration) to configure local certificate trust and domain synchronization. With Ubuntu running, open **https://devstack.local** on a fresh or successfully migrated installation. Your existing project `.test` addresses do not change.
 
 For existing installations, follow the [update guide](docs/UPGRADING.md).
 
@@ -67,8 +67,7 @@ Create a project in the dashboard. The folder identifier follows the project nam
 
 ## Installable app and notifications
 
-On a fresh installation, DevStack is installable as a PWA from Edge at https://devstack.local. It uses
-the same authenticated panel, with its own Start/taskbar icon and window.
+Install the DevStack PWA from **https://devstack.local** in Windows Edge. It uses the same authenticated panel, with its own Start/taskbar icon and window. [Install the PWA from the new address](docs/NOTIFICATIONS.md#install) after a hostname migration.
 The header bell opens the local event history. Read, delete individual
 entries or clear all without touching projects or Mailpit. Toasts continue
 to show operation progress; new mail and service failures also appear when
@@ -79,8 +78,9 @@ For system notifications after the last panel window closes, use the
 It is an explicit one-time opt-in via `bash scripts/update.sh --windows-local-notifications`;
 subsequent ordinary updates preserve it. No Internet connection, Web Push,
 browser subscription or external notification provider is required.
-A registered DevStack PWA is preferred when opening a Windows notification;
-otherwise the local HTTPS panel opens in the default browser.
+After the hostname migration, new Windows notifications open the exact
+`https://devstack.local` destination, including the requested screen or event.
+Existing PWA pins or old Windows notifications are not rewritten.
 Without opt-in, the local history and panel toasts remain available.
 
 ## Local test email (optional)

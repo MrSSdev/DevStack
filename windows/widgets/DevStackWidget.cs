@@ -74,7 +74,7 @@ internal static class DevStackWidget
     internal static void Delete(string id){lock(Gate){Items.Remove(id);_last=DateTimeOffset.UtcNow;}Visibility();}
     private static bool Live()=>_fresh&&_data is not null&&_data.CheckedAt>DateTimeOffset.Now.AddSeconds(-30);
     private static bool Verifying=>_restartNotice?.Phase=="verifying";
-    private static bool DashboardAvailable()=>_data?.Services.Any(s=>s.Id=="nginx"&&s.Reachable==true)==true
+    private static bool DashboardAvailable()=>DevStackPanelAddress.IsAllowed(_data?.PanelHost)&&_data?.Services.Any(s=>s.Id=="nginx"&&s.Reachable==true)==true
         &&_data.Services.Any(s=>s.Id=="php"&&s.Reachable==true);
     private static RestartNotice? CurrentNotice()
     {
@@ -119,7 +119,7 @@ internal static class DevStackWidget
                 canNavigate=native&&w.Ready&&w.Visible&&w.Authenticated&&live&&_data?.Running==true&&DashboardAvailable(),
                 phase=_data is null?"checking":_data.Running switch{true=>"running",false=>"offline",_=>"error"},
                 integration=_data?.Integration??"unavailable",services=_data?.Services,projectCount=_data?.ProjectCount,
-                selectionKnown=_data?.SelectionKnown??false,
+                selectionKnown=_data?.SelectionKnown??false,panelHost=_data?.PanelHost,
                 checkedAt=_data?.CheckedAt,message=w.Message,busy=_busy,restartStatus=CurrentNotice(),
                 confirmation=controls?w.Confirmation:null,confirmService=controls?w.Service:null,
                 confirmUntil=controls&&w.Confirmation is not null?w.Until.ToUnixTimeMilliseconds():0

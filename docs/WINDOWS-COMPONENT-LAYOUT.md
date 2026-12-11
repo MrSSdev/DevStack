@@ -145,8 +145,10 @@ execution and hosts reconciliation still require ASUS acceptance.
 
 ## Combined Windows migration bundle
 
-The widget package 0.5.2.0 contains the shared policy, root and notification
-migration, Hosts installation, widget data migration and matching MSIX.
+The combined widget bundle introduced in 0.5.2.0 contains the shared
+policy, root and notification migration, Hosts installation, widget data
+migration and the matching MSIX. Use the complete bundle for the widget
+version being installed, not an earlier migration artifact.
 Migrate-DevStackWindows.ps1 is its single ordinary-user entry point. Verify
 the exact accepted commit and artifact from GitHub Actions. Extract the
 entire bundle to the local Windows disk, close Win+W, deliberately stop
@@ -186,7 +188,8 @@ with -VerifyOnly in Windows PowerShell 5.1 against the final assembled
 bundle before upload. The verification is a packaging preflight, not a separate migration test.
 Fresh installations use the ordinary component installers and do not run
 Migrate-DevStackWindows.ps1.
-The replacement artifact is named DevStack-Windows-Widgets-0.5.2.0-migration.
+The historical replacement for that 0.5.2.0 build was
+DevStack-Windows-Widgets-0.5.2.0-migration; it is not the current update bundle.
 The read-only VerifyOnly mode checks the expected commit, all listed
 hashes, required files and MSIX identity/version without running migration
 or requiring elevation. A genuine artifact must be obtained from the

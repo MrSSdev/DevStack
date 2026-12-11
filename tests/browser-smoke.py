@@ -19,7 +19,7 @@ from email.message import EmailMessage
 
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, expect, sync_playwright
 
-BASE = 'https://devstack.test'
+BASE = 'https://devstack.local'
 OUT = pathlib.Path('browser-results')
 HTML_SUBJECT = 'HTML fixture — Zażółć gęślą jaźń'
 FIXTURE_LINK = 'https://example.invalid/reset?token=a%2Fb&signature=c%3D'

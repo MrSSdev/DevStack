@@ -58,7 +58,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$dir\windows\setup-wind
 if ($LASTEXITCODE -ne 0) { throw 'Windows setup failed.' }
 ```
 
-Open https://devstack.local and sign in. Edge can install the PWA. Mailpit is optional (`sudo bash scripts/install-mailpit.sh` from the Ubuntu checkout).
+Open https://devstack.local and sign in. To use the panel as an app, [install the PWA from that address in Windows Edge](NOTIFICATIONS.md#install). Mailpit is optional (`sudo bash scripts/install-mailpit.sh` from the Ubuntu checkout).
 
 ## 4. Optional Windows widgets
 

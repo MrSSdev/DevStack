@@ -21,10 +21,12 @@ test ! -e /etc/devstack
 test ! -e /root
 test ! -e "$1"
 test ! -e "$2"
-for outside in devstack.test programmer-neighbor.test; do
+for outside in devstack.local devstack.test programmer-neighbor.test; do
   if getent hosts "$outside"; then exit 1; fi
 done
-if curl --silent --max-time 2 https://devstack.test/api/session >/dev/null; then exit 1; fi
+for panel in devstack.local devstack.test; do
+  if curl --silent --max-time 2 "https://$panel/api/session" >/dev/null; then exit 1; fi
+done
 test -z "${SSH_AUTH_SOCK:-}${GITHUB_TOKEN:-}${GH_TOKEN:-}"
 grep -Fq '/run/programmer/browser.cjs' .agents/skills/devstack-playwright/SKILL.md
 test -s .agents/skills/devstack-mail/SKILL.md

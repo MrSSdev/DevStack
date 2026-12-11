@@ -4,7 +4,7 @@ Core discovers approved extensions in local, administrator-managed release
 directories. DevStack Tools is the first implementation. Install it in
 Ubuntu with the terminal commands in the [Tools guide](../extensions/devstack-tools/README.md).
 When a compatible release becomes active, the dashboard shows **Rozszerzenia
-→ Tools** at `https://devstack.test/#/extensions/devstack-tools`. The regular
+→ Tools** at `https://devstack.local/#/extensions/devstack-tools`. The regular
 refresh button updates the menu. An open extension view checks for changes
 every five seconds while visible.
 

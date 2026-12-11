@@ -818,13 +818,23 @@ def check_registered_checkouts():
         host.unlink()
 
 
-def wait_installer(slug):
+def wait_installer(slug, *, expected_job_id=None, report_failure=None):
     def scaffolded():
         candidate = registry().get(slug)
         if candidate and candidate.get('engine_status') == 'ready':
             return candidate['project_id']
         job = json.loads(run('sudo', 'cat', '/var/lib/devstack/engine-job.json').stdout)
         if job['state'] == 'failed':
+            if (report_failure is not None
+                    and isinstance(expected_job_id, str)
+                    and re.fullmatch(r'[0-9a-f]{32}', expected_job_id)
+                    and job.get('id') == expected_job_id and job.get('slug') == slug
+                    and job.get('action') == 'create' and job.get('engine') == 'laravel'):
+                phase = 'after-project-publish' if candidate else 'before-project-publish'
+                try:
+                    report_failure(phase, job.get('log'))
+                except OSError:
+                    pass  # Diagnostics must not replace the original failure.
             raise AssertionError(job['message'])
         return None
     return until(scaffolded, timeout=650)
@@ -928,7 +938,7 @@ def check_new_project_isolation():
     print('PASS: unsupported HTTP creation openly retains ordinary hosting and no grant', flush=True)
 
     failed = 'isolation-failed'
-    export_domains = ('sudo', '/usr/bin/python3', '-I', '-B', '/opt/devstack/scripts/list-domains.py')
+    export_domains = ('sudo', '/usr/bin/python3', '-I', '-B', '/opt/devstack/scripts/list-domains.py', '--panel-domains-v2')
     invalid = '/etc/nginx/conf.d/devstack-ci-auto-isolation-invalid.conf'
     run('sudo', '/bin/bash', '-c', 'set -euC; umask 077; cat > "$1"', 'devstack-ci', invalid,
         input='devstack_ci_invalid_directive on;\n')

@@ -73,6 +73,9 @@ echo witness >> "$TRACE"
         script = script.replace(' == 0 &&', ' == ' + uid + ' &&')
         script = script.replace(' == 0 ]]', ' == ' + uid + ' ]]')
         script = script.replace("'0 600 1'", f"'{uid} 600 1'").replace("'0 1'", f"'{uid} 1'")
+        script = script.replace('"0 $mode 1"', f'"{uid} $mode 1"')
+        script = script.replace("$(stat -c '%u' -- \"$enabled\")\" == 0",
+                                "$(stat -c '%u' -- \"$enabled\")\" == " + uid)
         script = script.replace(' -o root -g root', '')
         script = script.replace('/usr/bin/python3', str(self.bin / 'witness'))
         self.helper = self.core / PRODUCTION_HELPER.name
@@ -105,6 +108,24 @@ echo witness >> "$TRACE"
         self.assertFalse(any(path.exists() or path.is_symlink() for path in self.files))
         self.assertFalse(self.receipt.exists())
         self.assertEqual(self.trace.read_text().splitlines()[-2:], ['check', 'reload'])
+        self.assert_prior_untouched()
+
+    def test_managed_site_without_receipt_is_reused_only_after_a_new_trusted_witness(self):
+        first = self.phase('--prepare-update')
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.receipt.unlink()
+        self.trace.unlink()
+        old_identities = [path.lstat().st_ino for path in self.files]
+        # An existing certificate or config alone cannot publish the panel.
+        denied = self.phase('--prepare-update', HTTPS_WITNESS_FAIL='1')
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertFalse(self.receipt.exists())
+        self.trace.unlink()
+        accepted = self.phase('--prepare-update')
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertEqual(self.trace.read_text().splitlines(), ['witness'])
+        self.assertEqual([path.lstat().st_ino for path in self.files], old_identities)
+        self.assertFalse(self.receipt.exists())
         self.assert_prior_untouched()
 
     def test_foreign_file_is_not_replaced_or_adopted(self):
@@ -186,15 +207,32 @@ exec /usr/bin/ln "$@"
         self.assert_prior_untouched()
 
     def test_after_publication_rollback_removes_migration_before_restoring_core(self):
+        self.exercise_late_browser_rollback(reuse=False)
+
+    def test_after_publication_rollback_preserves_reused_site_without_pending_record(self):
+        self.exercise_late_browser_rollback(reuse=True)
+
+    def exercise_late_browser_rollback(self, *, reuse):
         ready = self.phase('--prepare-update')
         self.assertEqual(ready.returncode, 0, ready.stderr)
+        old_identities = [path.lstat().st_ino for path in self.files]
+        if reuse:
+            self.receipt.unlink()
+            self.trace.unlink()
+            ready = self.phase('--prepare-update')
+            self.assertEqual(ready.returncode, 0, ready.stderr)
+            self.assertFalse(self.receipt.exists())
         installed = self.core.parent
         self.inventory = self.root / 'var/lib/devstack/panel-domains.json'
-        self.inventory.write_text('disposable candidate receipt')
         updater = (ROOT / 'scripts/apply-update.sh').read_text()
         start = updater.index('rollback() {')
         stop = updater.index("trap 'rollback ", start)
         rollback = updater[start:stop].replace('/opt/devstack', str(installed))
+        publication = updater[updater.index('  browser_publication_release="$(browser_step'):
+                              updater.index("\nfi", updater.index('  browser_publication_release="$(browser_step'))]
+        publication = publication.replace('/opt/devstack', str(installed))
+        health_gate = updater[updater.index('healthy=0\nfor attempt'):
+                              updater.index('# The release/services and browser decision are now committed.')]
         self.exe('systemctl', '''
 case "$*" in
     'reload nginx') echo rollback-nginx >> "$TRACE" ;;
@@ -225,21 +263,35 @@ exec {executor_lock_fd}<>"$scratch/executor"
 exec {project_lock_fd}<>"$scratch/project"
 flock -x "$executor_lock_fd"
 flock -x "$project_lock_fd"
+expected_site_state() {
+    if [[ "$REUSE" == 1 ]]; then [[ -e "$RETIRED_SITE" ]]; else [[ ! -e "$RETIRED_SITE" ]]; fi
+}
 restart_helper() {
-    [[ -f "$INSTALLED/previous" && ! -e "$RETIRED_SITE" ]] || return 1
+    [[ -f "$INSTALLED/previous" && ! -e "$INVENTORY" ]] && expected_site_state || return 1
     echo restart-helper >> "$TRACE"
 }
 restore_native_socket() { echo restore-native >> "$TRACE"; }
+dashboard_healthy() { return 1; }
+sleep() { :; }
 browser_step() {
     case "$2" in
-      discard-migration)
-        [[ ! -e "$INSTALLED/previous" && -e "$INVENTORY" ]] || return 1
+      candidate-release)
+        [[ ! -e "$INVENTORY" ]] || return 1
+        printf '%s\n' disposable-this-attempt
+        ;;
+      publish)
+        [[ "$3" == disposable-this-attempt ]] || return 1
+        printf '%s\n' "$3" > "$INVENTORY"
+        echo published >> "$TRACE"
+        ;;
+      discard-candidate)
+        [[ ! -e "$INSTALLED/previous" && "$3" == "$(cat "$INVENTORY")" ]] || return 1
         if flock -x -n "$scratch/executor" true; then return 1; fi
         rm -- "$INVENTORY"
         echo discard-candidate >> "$TRACE"
         ;;
       notify)
-        [[ -f "$INSTALLED/previous" && ! -e "$RETIRED_SITE" ]] || return 1
+        [[ -f "$INSTALLED/previous" && ! -e "$INVENTORY" ]] && expected_site_state || return 1
         flock -x -n "$scratch/executor" true || return 1
         echo notify >> "$TRACE"
         ;;
@@ -247,20 +299,54 @@ browser_step() {
     esac
 }
 """
-        result = subprocess.run(['bash', '-s'], input=setup + rollback + '\nrollback 9\n',
+        scenario = setup + rollback + "\ntrap 'rollback \"$?\"' ERR\n" + publication + '\n' + health_gate
+        result = subprocess.run(['bash', '-s'], input=scenario,
                                 env={**os.environ, 'PATH': str(self.bin) + ':/usr/bin:/bin',
                                      'ROOT': str(self.root), 'BACKUP': str(self.backup),
                                      'TRACE': str(self.trace), 'INSTALLED': str(installed),
-                                     'RETIRED_SITE': str(self.files[2]), 'INVENTORY': str(self.inventory)},
+                                     'RETIRED_SITE': str(self.files[2]), 'INVENTORY': str(self.inventory),
+                                     'REUSE': '1' if reuse else '0'},
                                 check=False, text=True, capture_output=True, timeout=7)
-        self.assertEqual(result.returncode, 9, result.stderr)
-        self.assertEqual(self.trace.read_text().splitlines()[-8:],
-                         ['discard-candidate', 'check', 'rollback-nginx', 'stop-helper',
-                          'restart-helper', 'reload-php', 'restore-native', 'notify'])
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('Dashboard health check failed after deployment.', result.stderr)
+        self.assertNotIn('could not', result.stderr.lower())
+        expected = ['published', 'discard-candidate']
+        if not reuse:
+            expected += ['check', 'rollback-nginx']
+        expected += ['stop-helper', 'restart-helper', 'reload-php', 'restore-native', 'notify']
+        self.assertEqual(self.trace.read_text().splitlines()[-len(expected):], expected)
         self.assertFalse(self.inventory.exists())
         self.assertFalse(self.receipt.exists())
-        self.assertFalse(any(path.exists() for path in self.files))
+        self.assertFalse((installed / 'core-release.json').exists(), 'historical Core has no release witness')
+        if reuse:
+            self.assertEqual([path.lstat().st_ino for path in self.files], old_identities)
+        else:
+            self.assertFalse(any(path.exists() for path in self.files))
         self.assert_prior_untouched()
+
+    def test_prior_installed_helper_can_capture_and_restore_without_new_attempt_symbols(self):
+        installed = self.core.parent
+        daemon = installed / 'daemon'
+        daemon.mkdir()
+        (daemon / 'devstackd.py').write_text('sync_parent = write_json_atomic = lambda *args: None\n')
+        (daemon / 'project_pilot.py').write_text('registry_lock = lambda **kwargs: None\n')
+        (daemon / 'panel_domains.py').write_text(
+            'browser_commit_lock = publish = read_inventory_record = lambda *args: None\n'
+            'def capture_browser_update(path, backup, write): print("capture", path, backup)\n'
+            'def restore_browser_update(path, backup, write, lock): print("restore", path, backup)\n')
+        updater = (ROOT / 'scripts/apply-update.sh').read_text()
+        start = updater.index('browser_step() {')
+        stop = updater.index('\nrollback() {', start)
+        invocation = f'browser_step "{installed}" "$1"\n'
+        env = {**os.environ, 'browser_inventory': str(self.root / 'inventory'),
+               'browser_backup': str(self.backup / 'inventory')}
+        for mode in ('capture', 'restore'):
+            with self.subTest(mode=mode):
+                result = subprocess.run(['bash', '-es', '--', mode], env=env,
+                                        input=updater[start:stop] + invocation, text=True,
+                                        capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(result.stdout.startswith(mode + ' '), result.stdout)
 
     def test_receipt_is_retired_only_after_rollback_disabled(self):
         updater = (ROOT / 'scripts/apply-update.sh').read_text()

@@ -29,7 +29,7 @@ are rejected before installation.
 | --- | --- |
 | SMTP | 127.0.0.1:1025 |
 | SMTP TLS/auth | None (local development only) |
-| Native inbox | https://devstack.test/#/mail |
+| Native inbox | https://devstack.local/#/mail |
 | Full upstream inbox (optional) | http://127.0.0.1:8025/ |
 | Retention | At most 500 messages, 10 MB per message |
 | Storage | /var/lib/devstack-mailpit/mailpit.db (systemd-managed private state) |
