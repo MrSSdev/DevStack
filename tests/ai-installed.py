@@ -1,16 +1,19 @@
 """Separate installed runtime and authenticated browser gates on the disposable Programmer runner."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from http.cookiejar import CookieJar
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import secrets
 import select
 import ssl
 import subprocess
 import sys
+from threading import Event, Thread
 import time
 from urllib.error import HTTPError
 from urllib.request import HTTPCookieProcessor, HTTPSHandler, ProxyHandler, Request, build_opener
@@ -30,9 +33,140 @@ project_path = Path.home() / 'projects/programmer-livewire'
 marker = project_path / 'resources/css/ai-local.css'
 helper = ROOT / 'ai-installed-recovery.py'
 
+OFFLINE_PROCESS_SAMPLE = r'''
+import json, os, pathlib, re, subprocess
+
+def main_pid(unit):
+    p = subprocess.run(['/usr/bin/systemctl', 'show', '-p', 'MainPID', '--value', unit],
+                       capture_output=True, text=True, timeout=1, check=True)
+    return int(p.stdout.strip())
+
+def proc_read(name, default=''):
+    try:
+        return pathlib.Path('/proc', name).read_text().strip()
+    except OSError:
+        return default
+
+def wait_kind(pid):
+    if pid == 0:
+        return 'absent'
+    raw = proc_read(f'{pid}/wchan')
+    return next((label for label, marker in [('file_lock', 'lock'), ('unix_io', 'unix'),
+                 ('event_wait', 'poll'), ('sleep', 'sleep')] if marker in raw),
+                'other' if raw not in ('', '0') else 'unavailable')
+
+daemon = main_pid('devstackd.service')
+master = main_pid('php8.5-fpm.service')
+workers = [int(p) for p in proc_read(f'{master}/task/{master}/children').split() if p.isdecimal()]
+manager = []
+for pid in workers:
+    try:
+        if pathlib.Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0', 1)[0].strip() == b'php-fpm: pool devstack-manager':
+            manager.append(wait_kind(pid))
+    except OSError:
+        pass
+holder = 'none'
+try:
+    st = pathlib.Path('/var/lib/devstack/project-operations.lock').stat()
+    for row in pathlib.Path('/proc/locks').read_text().splitlines():
+        match = re.fullmatch(r'\d+:\s+FLOCK\s+\S+\s+\S+\s+(-?\d+)\s+([0-9a-f]+):([0-9a-f]+):(\d+)\s+.*', row)
+        if match and (int(match[2], 16), int(match[3], 16), int(match[4])) == (
+                os.major(st.st_dev), os.minor(st.st_dev), st.st_ino):
+            holder = 'devstackd' if int(match[1]) == daemon else 'other'
+            break
+except OSError:
+    holder = 'unavailable'
+print(json.dumps({'manager_workers': len(manager), 'manager_wait': sorted(manager),
+                  'daemon_wait': wait_kind(daemon), 'project_lock': holder}, sort_keys=True))
+'''
+
+OFFLINE_AVAILABILITY_SAMPLE = r'''
+import json, socket
+try:
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(2.5)
+        sock.connect('/run/devstack/control.sock')
+        sock.sendall(b'{"op":"ai_availability","data":{}}\n')
+        with sock.makefile('rb') as wire:
+            result = json.loads(wire.readline(16384))
+    print('ok' if isinstance(result, dict) and result.get('ok') is True else 'refused')
+except TimeoutError:
+    print('deadline')
+except OSError:
+    print('unreachable')
+except ValueError:
+    print('invalid_sample')
+'''
+
 
 def sudo(*args, **kwargs):
     return subprocess.run(['sudo', *map(str, args)], check=True, **kwargs)
+
+
+def offline_diagnostic_command(name, argv, *, timeout=4):
+    start = time.monotonic()
+    try:
+        result = subprocess.run(argv, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                stdin=subprocess.DEVNULL, check=False, timeout=timeout)
+        if result.returncode:
+            value = f'exit:{result.returncode}'
+            if name in ('http_static', 'http_session'):
+                value += ' ' + offline_diagnostic_value(name, result.stdout.strip())
+        else:
+            value = offline_diagnostic_value(name, result.stdout.strip())
+    except subprocess.TimeoutExpired:
+        value = 'deadline'
+    except OSError:
+        value = 'unavailable'
+    elapsed = round((time.monotonic() - start) * 1000)
+    # Each child can report only the expected status/timing or a fixed enum;
+    # never let its stderr, HTTP content, credentials, or process names through.
+    print(f'DIAG installed offline {name} elapsed_ms={elapsed} outcome={value}', flush=True)
+
+
+def offline_diagnostic_value(name, value):
+    if value not in ('deadline', 'unavailable'):
+        if name in ('http_static', 'http_session'):
+            if re.fullmatch(r'[0-9]{3}(?: [0-9]+\.[0-9]{6}){3}', value) is None:
+                value = 'invalid_sample'
+        elif name == 'unix_availability':
+            if value not in ('ok', 'refused', 'unreachable', 'invalid_sample'):
+                value = 'invalid_sample'
+        else:
+            states = {'absent', 'file_lock', 'unix_io', 'event_wait', 'sleep', 'other', 'unavailable'}
+            try:
+                row = json.loads(value)
+                if (set(row) != {'manager_workers', 'manager_wait', 'daemon_wait', 'project_lock'}
+                        or type(row['manager_workers']) is not int or not isinstance(row['manager_wait'], list)
+                        or not 0 <= row['manager_workers'] == len(row['manager_wait']) <= 16
+                        or not all(item in states for item in row['manager_wait'])
+                        or row['daemon_wait'] not in states
+                        or row['project_lock'] not in {'none', 'devstackd', 'other', 'unavailable'}):
+                    raise ValueError('unexpected sample')
+                value = json.dumps(row, sort_keys=True)
+            except (TypeError, ValueError, KeyError):
+                value = 'invalid_sample'
+    return value
+
+
+def offline_request_observer(done, cert):
+    # Do not keep PHP warm during the existing idle period. Only inspect the
+    # machine and issue controls after an original authenticated request stalls.
+    if done.wait(4):
+        return
+    py = ['/usr/bin/python3', '-I', '-S', '-B', '-c']
+    offline_diagnostic_command('processes_while_pending',
+                               ['/usr/bin/sudo', '-n', *py, OFFLINE_PROCESS_SAMPLE])
+    if done.is_set():
+        return
+    curl = ['/usr/bin/curl', '--disable', '--noproxy', '*', '--silent', '--output', '/dev/null',
+            '--cacert', str(cert), '--max-time', '3', '--write-out',
+            '%{http_code} %{time_connect} %{time_appconnect} %{time_starttransfer}']
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        pool.submit(offline_diagnostic_command, 'http_static', [*curl, base + '/manifest.webmanifest'])
+        pool.submit(offline_diagnostic_command, 'http_session', [*curl, base + '/api/session'])
+        pool.submit(offline_diagnostic_command, 'unix_availability',
+                    ['/usr/bin/sudo', '-n', '-u', 'devstackweb', *py, OFFLINE_AVAILABILITY_SAMPLE])
 
 
 class Panel:
@@ -82,6 +216,28 @@ class Panel:
 
     def available(self, state):
         return until(lambda: self.snapshot()['availability']['state'] == state, timeout=20)
+
+
+def verify_offline(panel, fixture, *, diagnose):
+    before = time.monotonic()
+    fixture.stop()
+    fixture.server_close()
+    if not diagnose:
+        panel.available('offline')
+        return
+    print(f'DIAG installed offline listener_closed_ms={round((time.monotonic() - before) * 1000)}', flush=True)
+    done = Event()
+    cert = Path(os.environ['RUNNER_TEMP']) / 'programmer-public-ca.pem'
+    observer = Thread(target=offline_request_observer, args=(done, cert), daemon=True)
+    observer.start()
+    start = time.monotonic()
+    try:
+        panel.available('offline')
+    finally:
+        done.set()
+        print(f'DIAG installed offline availability_elapsed_ms={round((time.monotonic() - start) * 1000)}',
+              flush=True)
+        observer.join(timeout=9)
 
 
 def session_data(row):
@@ -663,9 +819,8 @@ def main():
                 workspace_availability(panel, fixture, project, other, password)
                 subprocess.run(['node', str(ROOT / 'ai-installed-browser.cjs'), 'authenticated', project],
                                check=True, timeout=300, env={**os.environ, 'AI_FIXTURE_PASSWORD': password})
-            fixture.stop()
-            fixture.server_close()
-            panel.available('offline')
+            verify_offline(panel, fixture, diagnose=(
+                gate == 'runtime' and os.environ.get('PROGRAMMER_TOOLS_MODE') == 'upgrade'))
             if gate == 'panel':
                 subprocess.run(['node', str(ROOT / 'ai-installed-browser.cjs'), 'offline', project],
                                check=True, timeout=90, env={**os.environ, 'AI_FIXTURE_PASSWORD': password})

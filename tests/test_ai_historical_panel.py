@@ -5,6 +5,7 @@ import runpy
 from pathlib import Path
 from subprocess import CompletedProcess
 import tempfile
+from threading import Event
 from unittest import TestCase
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -14,6 +15,74 @@ SUPPORT = runpy.run_path(str(Path(__file__).with_name('ai-installed.py')))
 
 
 class HistoricalAiPanelTests(TestCase):
+    def test_completed_offline_request_has_no_diagnostic_traffic(self):
+        done = Event()
+        done.set()
+        observer = SUPPORT['offline_request_observer']
+        with patch.dict(observer.__globals__, offline_diagnostic_command=lambda *a, **k: self.fail(a)):
+            observer(done, Path('/fixture-ca'))
+
+    def test_slow_offline_control_uses_separate_local_probes(self):
+        class Pending(Event):
+            def wait(self, _timeout):
+                return False
+
+        calls = {}
+
+        def capture(name, argv, **_):
+            calls[name] = argv
+
+        observer = SUPPORT['offline_request_observer']
+        with patch.dict(observer.__globals__, offline_diagnostic_command=capture):
+            observer(Pending(), Path('/fixture-ca'))
+        self.assertEqual(list(calls)[0], 'processes_while_pending')
+        self.assertEqual(calls['http_static'][-1], SUPPORT['base'] + '/manifest.webmanifest')
+        self.assertEqual(calls['http_session'][-1], SUPPORT['base'] + '/api/session')
+        for key in ('http_static', 'http_session'):
+            self.assertEqual(calls[key][1], '--disable')
+            self.assertIn('--cacert', calls[key])
+            self.assertNotIn('--insecure', calls[key])
+            self.assertNotIn('--cookie', calls[key])
+        self.assertEqual(calls['unix_availability'][1:4], ['-n', '-u', 'devstackweb'])
+        self.assertIn('"op":"ai_availability"', calls['unix_availability'][-1])
+
+    def test_offline_diagnostics_reject_unsanitized_subprocess_output(self):
+        diagnostic = SUPPORT['offline_diagnostic_command']
+        with (patch('subprocess.run', return_value=CompletedProcess([], 0, 'exit:synthetic-secret')),
+              patch('builtins.print') as output):
+            diagnostic('http_session', ['fixture'])
+        self.assertIn('outcome=invalid_sample', output.call_args.args[0])
+        self.assertNotIn('synthetic-secret', output.call_args.args[0])
+        allowed = SUPPORT['offline_diagnostic_value']
+        self.assertEqual(allowed('http_session', '000 0.000100 0.001000 0.000000'),
+                         '000 0.000100 0.001000 0.000000')
+        self.assertEqual(allowed('unix_availability', 'ok'), 'ok')
+        result = '{"daemon_wait":"file_lock","manager_wait":[],"manager_workers":0,"project_lock":"other"}'
+        self.assertEqual(json.loads(allowed('processes_while_pending', result)), json.loads(result))
+        self.assertEqual(allowed('processes_while_pending', result.replace('other', 'synthetic-secret')),
+                         'invalid_sample')
+
+    def test_instrumented_offline_check_preserves_the_original_failure(self):
+        order = []
+
+        class Fixture:
+            def stop(self):
+                order.append('stop')
+
+            def server_close(self):
+                order.append('close')
+
+        class Panel:
+            def available(self, state):
+                order.append(state)
+                raise TimeoutError('fixture timeout')
+
+        verify = SUPPORT['verify_offline']
+        with patch.dict('os.environ', {'RUNNER_TEMP': '/disposable'}), patch('builtins.print'):
+            with self.assertRaisesRegex(TimeoutError, 'fixture timeout'):
+                verify(Panel(), Fixture(), diagnose=True)
+        self.assertEqual(order, ['stop', 'close', 'offline'])
+
     def test_auth_is_origin_bound_and_retired_response_need_not_be_json(self):
         requests = []
         cookie_jars = []
