@@ -1,7 +1,8 @@
 """Termination-only recovery from a native owner's confirmed drain.
 
-The allocation owner captures this witness after the stock Runner reap AND
-controller's exact settlement. The replacement caller is the existing
+The allocation owner binds the witness before dispatch and seals credential
+lineage after stock Runner reap. Recovery also requires the controller's
+exact settlement. The replacement caller is the existing
 authenticated Core channel. No allocation, start, or new receipt can be
 created here. Never infer drain from a missing process or a staged auth file.
 """
@@ -74,9 +75,15 @@ def load(path):
             or type(row['artifact'][0]) is not str or not re.fullmatch('sha256:[0-9a-f]{64}', row['artifact'][0])
             or any(type(value) is not int or value <= 0 for value in row['artifact'][1:])
             or any(type(row[key]) is not str or HEX.fullmatch(row[key]) is None
-                   for key in ('accountDigest', 'subscriptionDigest', 'snapshotDigest'))
-            or row['phase'] not in ('drained', 'offered', 'retiring', 'retired')):
+                   for key in ('accountDigest', 'subscriptionDigest'))
+            or row['phase'] not in ('launching', 'reaped', 'drained', 'offered', 'retiring', 'retired')):
         raise ValueError('Native post-drain evidence is invalid')
+    snapshot_digest = row['snapshotDigest']
+    if row['phase'] == 'launching':
+        if snapshot_digest is not None:
+            raise ValueError('Native dispatch checkpoint cannot attest a credential snapshot')
+    elif type(snapshot_digest) is not str or HEX.fullmatch(snapshot_digest) is None:
+        raise ValueError('Native post-drain credential digest is invalid')
     for key in SESSION - {'profile'}:
         identifier(row['session'][key])
     return row
@@ -121,30 +128,54 @@ def proof(scope, binding):
         raise ValueError('Native exact drain receipt is unavailable')
 
 
-def seal(runtime, *, task_id, lease_id, scope, original_owner, host, receipt, account_identity, snapshot):
-    """Call only after an actual context that launched and reaped stock Runner."""
+def bound_record(runtime, *, task_id, lease_id, scope, original_owner, host, session, account_identity, subscription):
     task_id, lease_id, scope = uuid(task_id), uuid(lease_id), exact_scope(scope)
     verify_lifetime_owner(*original_owner, pid=os.getpid())
     root = runtime / ('task-' + task_id)
     identity = verify_root(root)
     if host.home != root / 'private' or host.codex_home != host.home / 'codex':
         raise ValueError('Native post-drain credential home is not bound to the task')
-    binding = {key: receipt[key] for key in SESSION}
-    proof(scope, binding)
-    private = home_identity(host)
-    content = snapshot['content']
-    if (set(snapshot) != {'type', 'provider', 'content'} or snapshot['type'] != 'auth-file'
-            or snapshot['provider'] != 'codex' or ManagedCodexAuth.read_staged(host) != content):
-        raise ValueError('Native post-drain credential snapshot changed')
-    home_identity(host, private)
-    row = {'schema': 1, 'taskId': task_id, 'leaseId': lease_id, 'scope': scope, 'boot': current_boot_id(),
-           'owner': list(original_owner), 'rootIdentity': identity, 'homeIdentity': private, 'session': binding,
-           'artifact': [host.digest, host.uid, host.gid], 'accountDigest': account_digest(account_identity),
-           'subscriptionDigest': digest(subscription_account(content)), 'snapshotDigest': digest(content),
-           'phase': 'drained'}
+    return root, {'schema': 1, 'taskId': task_id, 'leaseId': lease_id, 'scope': scope, 'boot': current_boot_id(),
+                  'owner': list(original_owner), 'rootIdentity': identity, 'homeIdentity': home_identity(host),
+                  'session': {key: session[key] for key in SESSION}, 'artifact': [host.digest, host.uid, host.gid],
+                  'accountDigest': account_digest(account_identity), 'subscriptionDigest': digest(subscription)}
+
+
+def bind_dispatch(runtime, **authority):
+    root, row = bound_record(runtime, **authority)
     if load(root / RECORD) is not None:
         raise ValueError('Native post-drain checkpoint already exists')
-    replace_private(root / RECORD, encoded(row))
+    replace_private(root / RECORD, encoded({**row, 'snapshotDigest': None, 'phase': 'launching'}))
+
+
+def seal_reaped(runtime, *, snapshot, **authority):
+    """Called by the live owner only after the pinned lineage reaper succeeds."""
+    root, row = bound_record(runtime, **authority)
+    if load(root / RECORD) != {**row, 'snapshotDigest': None, 'phase': 'launching'}:
+        raise ValueError('Native dispatch checkpoint changed before reap')
+    content = snapshot_content(snapshot, authority['host'], row)
+    replace_private(root / RECORD, encoded({**row, 'snapshotDigest': digest(content), 'phase': 'reaped'}))
+
+
+def snapshot_content(snapshot, host, row):
+    content = snapshot['content']
+    if (set(snapshot) != {'type', 'provider', 'content'} or snapshot['type'] != 'auth-file'
+            or snapshot['provider'] != 'codex' or ManagedCodexAuth.read_staged(host) != content
+            or not hmac.compare_digest(row['subscriptionDigest'], digest(subscription_account(content)))):
+        raise ValueError('Native post-drain credential snapshot changed')
+    home_identity(host, row['homeIdentity'])
+    return content
+
+
+def seal(runtime, *, receipt, snapshot, **authority):
+    """Confirm the already captured lineage against the exact settlement."""
+    root, row = bound_record(runtime, session=receipt, subscription=subscription_account(snapshot['content']), **authority)
+    proof(row['scope'], row['session'])
+    content = snapshot_content(snapshot, authority['host'], row)
+    reaped = {**row, 'snapshotDigest': digest(content), 'phase': 'reaped'}
+    if load(root / RECORD) != reaped:
+        raise ValueError('Native post-drain checkpoint changed after reap')
+    replace_private(root / RECORD, encoded({**reaped, 'phase': 'drained'}))
 
 
 def staged(root, row, settings):
@@ -186,7 +217,7 @@ def restore_termination(runtime, params, settings):
     row = previous if previous is not None and previous['taskId'] == task_id else load(root / RECORD)
     if (row is None or row['taskId'] != task_id or row['leaseId'] != lease_id or row['scope'] != scope
             or row['boot'] != current_boot_id() or row['artifact'][0] != settings['digest']
-            or (row is not previous and row['phase'] not in ('drained', 'offered'))
+            or (row is not previous and row['phase'] not in ('reaped', 'drained', 'offered'))
             or not lifetime_owner_stopped(*row['owner'])):
         raise ValueError('Native post-drain original scope or owner is unconfirmed')
     proof(scope, row['session'])
@@ -205,7 +236,7 @@ def restore_termination(runtime, params, settings):
         if row['phase'] in ('retiring', 'retired'):
             return {**reply, 'credential': None}
         snapshot = staged(root, row, settings)
-        if row['phase'] == 'drained':
+        if row['phase'] in ('reaped', 'drained'):
             replace_private(root / RECORD, encoded({**row, 'phase': 'offered'}))
         return {**reply, 'credential': snapshot}
     if operation in ('complete', 'retire'):
@@ -251,7 +282,7 @@ def live_witness(runtime, task_id, lease_id, scope, owner):
         return root, None, False
     if (row['taskId'] != task_id or row['leaseId'] != lease_id or row['scope'] != scope
             or row['owner'] != list(owner) or row['boot'] != current_boot_id()
-            or (row is not previous and row['phase'] not in ('drained', 'offered'))):
+            or (row is not previous and row['phase'] not in ('reaped', 'drained', 'offered'))):
         raise ValueError('The live native post-drain allocation changed')
     verify_lifetime_owner(*owner, pid=os.getpid())
     proof(scope, row['session'])
@@ -265,13 +296,13 @@ def mark_live_offered(runtime, *, task_id, lease_id, scope, owner, account_ident
     root, row, _ = live_witness(runtime, task_id, lease_id, scope, owner)
     if row is None:  # Existing live path without any positive recovery witness.
         return
-    if (row['phase'] not in ('drained', 'offered')
+    if (row['phase'] not in ('reaped', 'drained', 'offered')
             or not hmac.compare_digest(row['accountDigest'], account_digest(account_identity))
             or set(snapshot) != {'type', 'provider', 'content'} or snapshot['type'] != 'auth-file'
             or snapshot['provider'] != 'codex'
             or not hmac.compare_digest(row['snapshotDigest'], digest(snapshot['content']))):
         raise ValueError('The live native post-drain snapshot changed')
-    if row['phase'] == 'drained':
+    if row['phase'] in ('reaped', 'drained'):
         replace_private(root / RECORD, encoded({**row, 'phase': 'offered'}))
 
 

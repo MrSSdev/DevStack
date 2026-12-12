@@ -86,10 +86,20 @@ exact drain witness and the normal settlement path can confirm the result.
 A temporary status-read failure is not a terminal result. Retain the binding
 and use the existing exact recovery path if drain or settlement is unconfirmed.
 Recovery can retire a task with protected proof that it never staged, or with
-an exact saved post-drain witness. If the owner dies after dispatch before
-that witness is written, the controller withdraws the permit and journals
-`recovery_required`. The retained task still blocks readiness. Marking the
-Paperclip run failed or interrupted cannot retire its protected local scope.
+an exact saved credential witness and controller settlement for the same run.
+Before dispatch the owner records the scope, lease, grant generation, boot,
+systemd invocation and private directory identities. After the pinned lineage
+reaper succeeds it seals the final same-account snapshot digest. With the
+matching controller receipt, a replacement can report `interrupted` even if
+the original owner died before the final post-drain confirmation. Native
+Paperclip credential writeback still precedes Complete and Destroy.
+
+The stock reaper removes its journals and writer marker before returning its
+verified report. A crash before DevStack records the successful reap can leave
+no reusable evidence. The controller withdraws the permit and records
+`recovery_required` when drain is unproven. A later Paperclip status change
+does not retire the protected task. Closing this window would require the
+stock reaper to persist an exact, retryable proof before removing its journals.
 After a Core watchdog restart, restore the optional socket using the existing
 native socket start procedure if it was previously enabled and remains down.
 A fresh authorized assignment is required for new work.

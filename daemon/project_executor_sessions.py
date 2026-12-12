@@ -1470,7 +1470,7 @@ class PendingNativeStart:
             yield journal, session
 
     @contextmanager
-    def exec_server(self, authorize_start, *, observe_pre_spawn=None):
+    def exec_server(self, authorize_start, *, observe_pre_spawn=None, checkpoint_dispatch=None):
         """Own one raw exec stream for the lifetime of the trusted Runner task.
 
         The authorized native provider is the only intended caller. It must
@@ -1507,6 +1507,10 @@ class PendingNativeStart:
                         require_worker_window(marker)
                         admission_time_left(self._deadline)
                         if commit:
+                            if checkpoint_dispatch is not None:
+                                checkpoint_dispatch({key: session.request()[key] for key in (
+                                    'session_id', 'project_id', 'generation', 'profile')})
+                                admission_time_left(self._deadline)
                             # Only exact invocation Stop may settle an enqueue
                             # attempt once it can publish its durable marker.
                             self._native_marker = marker

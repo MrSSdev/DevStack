@@ -65,9 +65,22 @@ class PostDrain(unittest.TestCase):
         self.enterContext(patch.object(recovery.pwd, 'getpwnam', return_value=SimpleNamespace(pw_uid=123, pw_gid=123)))
 
     def seal(self):
+        self.bind_dispatch()
+        self.seal_reaped()
         recovery.seal(self.runtime, task_id=self.task, lease_id=self.lease, scope=self.scope,
                       original_owner=OWNER, host=self.host, receipt=self.receipt,
                       account_identity=self.account, snapshot=self.snapshot)
+
+    def dispatch_scope(self):
+        return dict(task_id=self.task, lease_id=self.lease, scope=self.scope, original_owner=OWNER,
+                    host=self.host, session=self.receipt, account_identity=self.account,
+                    subscription='fixture-account')
+
+    def bind_dispatch(self):
+        recovery.bind_dispatch(self.runtime, **self.dispatch_scope())
+
+    def seal_reaped(self):
+        recovery.seal_reaped(self.runtime, **self.dispatch_scope(), snapshot=self.snapshot)
 
     def settle(self, op, **changes):
         request = dict(operation=op, taskId=self.task, leaseId=self.lease, scope=self.scope)
@@ -85,6 +98,8 @@ class PostDrain(unittest.TestCase):
         with patch.object(installed, 'RUNTIME', self.runtime):
             target.seal_postdrain()
             self.assertFalse((self.root / recovery.RECORD).exists())
+            self.bind_dispatch()
+            self.seal_reaped()
             target.reservation._native_host_reaped = True
             target.seal_postdrain()
         self.assertEqual(recovery.load(self.root / recovery.RECORD)['phase'], 'drained')
@@ -101,9 +116,73 @@ class PostDrain(unittest.TestCase):
                 installed.settle_prior_termination(request, self.settings)
             never.assert_not_called()
 
+    def test_owner_lost_after_reap_and_exact_settlement_before_final_seal(self):
+        self.bind_dispatch()
+        saved = self.root / recovery.RECORD
+        self.assertIsNone(recovery.load(saved)['snapshotDigest'])
+        self.staged.assert_not_called()
+        # A stock atomic refresh can replace the token file during this run.
+        # Keep the new bytes for the same selected account, never the older copy.
+        self.content = self.content.replace('fixture-refresh', 'fixture-rotated')
+        self.snapshot = {**self.snapshot, 'content': self.content}
+        self.staged.return_value = self.content
+        self.seal_reaped()
+        self.assertEqual(recovery.load(saved)['phase'], 'reaped')
+        self.assertNotIn('fixture-rotated', saved.read_text())
+        self.staged.reset_mock()
+        for invalid in (None, {**self.receipt, 'generation': 'e' * 32}, {**self.receipt, 'outcome': 'passed'}):
+            with self.subTest(receipt=invalid), patch.object(recovery, 'read_settlement', return_value=invalid):
+                with self.assertRaisesRegex(ValueError, 'exact drain receipt'):
+                    self.settle('credentials')
+        self.staged.assert_not_called()
+        self.assertEqual(self.settle('stop')['phase'], 'interrupted')
+        self.assertTrue(self.settle('status')['executionStopped'])
+        with self.assertRaisesRegex(ValueError, 'copyback is unconfirmed'):
+            self.settle('retire')
+        self.assertEqual(self.settle('credentials')['credential'], self.snapshot)
+        self.assertFalse(self.settle('status')['retired'])
+        # Authenticated SDK Complete follows its native CAS. Destroy is then
+        # idempotent and can never offer the old copy again.
+        self.assertTrue(self.settle('complete')['retired'])
+        self.assertTrue(self.settle('retire')['retired'])
+        self.assertIsNone(self.settle('credentials')['credential'])
+
+    def test_launching_witness_never_recovers_and_reaped_witness_requires_original_owner_and_boot(self):
+        self.bind_dispatch()
+        self.read.reset_mock()
+        with self.assertRaisesRegex(ValueError, 'scope or owner is unconfirmed'):
+            self.settle('credentials')
+        self.read.assert_not_called()
+        self.staged.assert_not_called()
+        self.seal_reaped()
+        self.staged.reset_mock()
+        for signoff in (patch.object(recovery, 'lifetime_owner_stopped', return_value=False),
+                        patch.object(recovery, 'current_boot_id', return_value=str(uuid4()))):
+            with signoff, self.assertRaisesRegex(ValueError, 'scope or owner is unconfirmed'):
+                self.settle('credentials')
+        with self.assertRaisesRegex(ValueError, 'scope or owner is unconfirmed'):
+            self.settle('credentials', leaseId=str(uuid4()))
+        self.staged.assert_not_called()
+        self.assertTrue(self.root.is_dir())
+
+    def test_reap_checkpoint_refuses_another_account_or_replaced_home_without_promotion(self):
+        self.bind_dispatch()
+        foreign = self.content.replace('fixture-account', 'foreign-account')
+        self.staged.return_value = foreign
+        with self.assertRaisesRegex(ValueError, 'credential snapshot changed'):
+            recovery.seal_reaped(self.runtime, **self.dispatch_scope(), snapshot={**self.snapshot, 'content': foreign})
+        self.staged.reset_mock()
+        self.host.codex_home.rename(self.root / 'saved-home')
+        self.host.codex_home.mkdir(mode=0o700)
+        with self.assertRaisesRegex(ValueError, 'dispatch checkpoint changed'):
+            self.seal_reaped()
+        self.staged.assert_not_called()
+        self.assertEqual(recovery.load(self.root / recovery.RECORD)['phase'], 'launching')
+
     def test_exact_status_snapshot_completion_and_destroy_are_idempotent(self):
         self.seal()
-        self.verified.assert_called_once_with(*OWNER, pid=os.getpid())
+        self.assertEqual(self.verified.call_count, 3)
+        self.verified.assert_called_with(*OWNER, pid=os.getpid())
         saved = self.root / recovery.RECORD
         data = saved.read_text()
         self.assertNotIn('fixture-access', data)
@@ -127,10 +206,10 @@ class PostDrain(unittest.TestCase):
         self.read.return_value = None
         with self.assertRaisesRegex(ValueError, 'exact drain receipt'):
             self.seal()
-        with self.assertRaisesRegex(ValueError, 'scope or owner'):
+        with self.assertRaisesRegex(ValueError, 'exact drain receipt'):
             self.settle('status')
         self.assertTrue(self.root.exists())
-        self.assertFalse((self.root / recovery.RECORD).exists())
+        self.assertEqual(recovery.load(self.root / recovery.RECORD)['phase'], 'reaped')
 
     def test_wrong_owner_scope_live_owner_or_different_receipt_cannot_read_tokens(self):
         self.seal()

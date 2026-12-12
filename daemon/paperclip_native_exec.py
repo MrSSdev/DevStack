@@ -234,7 +234,8 @@ def runner_runtime_cap_ms(limits):
 @contextmanager
 def launch_runner(reservation, authorize_start, host, *, ticket, identity, version,
                   connect_url=None, managed_auth=None, launch_limits=None,
-                  observe_spawn=None, observe_handoff=None, observe_pre_spawn=None):
+                  observe_spawn=None, observe_handoff=None, observe_pre_spawn=None,
+                  checkpoint_dispatch=None, checkpoint_reap=None):
     """Launch stock runnerd without inheriting the Exec Server descriptor.
 
     The inputs come from the trusted process owner, never from checkout code
@@ -296,7 +297,10 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
                 stream.write(app_environment(relay_path))
                 stream.flush()
                 os.fchown(stream.fileno(), host.uid, host.gid)
-            with reservation.exec_server(authorize_start, observe_pre_spawn=observe_pre_spawn) as app:
+            callbacks = {'observe_pre_spawn': observe_pre_spawn}
+            if checkpoint_dispatch is not None:
+                callbacks['checkpoint_dispatch'] = checkpoint_dispatch
+            with reservation.exec_server(authorize_start, **callbacks) as app:
                 if task.read_only:
                     # exec_server has confirmed this exact RO invocation and grant.
                     environment['PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR'] = '1'
@@ -344,7 +348,13 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
                         reservation.fence()
                     finally:
                         drain_native_runner(process, host, account)
-                        reservation.native_host_drained()
+                        try:
+                            if checkpoint_reap is not None:
+                                checkpoint_reap()
+                        finally:
+                            # A checkpoint write failure must not hold up Stop
+                            # after the native lineage was actually reaped.
+                            reservation.native_host_drained()
     finally:
         if managed_auth is not None and not managed_auth._launching:
             managed_auth.forget()

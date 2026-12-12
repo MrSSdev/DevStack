@@ -523,6 +523,67 @@ class PendingNativeStartTests(unittest.TestCase):
         self.assertFalse(self.permit.exists())
         self.assertIsNone(pilot.read_settlement(RUN, SID))
 
+    def test_expired_native_marker_written_by_enqueue_while_grant_is_still_authorized(self):
+        class OwnerLost(BaseException):
+            pass
+
+        guard = ('devstack-paperclip-native@fixture.service', 'a' * 32)
+        deadline = fixture_lease_deadline()
+        replace_private = sessions.replace_private
+        record = self.base / ('session-' + SID)
+        record.mkdir(exist_ok=True)
+        lost = False
+        checkpoints = []
+
+        def capture_dispatch(binding):
+            self.assertFalse((record / 'paperclip-pc01.json').exists())
+            checkpoints.append(binding)
+
+        def lose_after_marker(path, *args, **kwargs):
+            nonlocal lost
+            replace_private(path, *args, **kwargs)
+            if path.name == 'paperclip-pc01.json':
+                # The actual enqueue path writes this marker before it binds
+                # its socket or moves the grant to starting. Lose the owner
+                # here, including its finally block, without starting a unit.
+                lost = True
+                raise OwnerLost
+
+        with patch('paperclip_native_lifetime.verify_lifetime_owner'):
+            pending = sessions.PendingNativeStart(self.assignment, self.generation, deadline=time.monotonic() + 10,
+                                                  lease_deadline_ns=deadline, lifetime_owner=guard)
+        with (patch.object(sessions, 'enqueue', side_effect=self.enqueue_impl),
+              patch.object(sessions, 'replace_private', side_effect=lose_after_marker),
+              patch.object(pending, 'stop', side_effect=OwnerLost),
+              patch.object(sessions.DurableSession, 'enqueue') as worker):
+            with self.assertRaises(OwnerLost), pending.exec_server(self.approve, checkpoint_dispatch=capture_dispatch):
+                self.fail('Exec Server was contacted during pre-enqueue owner loss')
+            worker.assert_not_called()
+        self.assertTrue(lost)
+
+        journal = sessions.Journal(self.base)
+        session = sessions.lookup(journal, SID)
+        marker = sessions.paperclip_run(session)
+        self.assertEqual(session.entry['state'], 'authorized')
+        self.assertEqual(session.request(), self.grant['request'])
+        self.assertEqual(checkpoints, [{key: session.request()[key] for key in (
+            'session_id', 'project_id', 'generation', 'profile')}])
+        self.assertEqual((marker['run_id'], marker['deadline'], marker['native_owner_unit'],
+                          marker['native_owner_invocation']), (RUN, deadline, *guard))
+        self.assertFalse(sessions.native_lease_path(marker).exists())
+        self.assertTrue(self.permit.exists())
+        with (patch.object(sessions.time, 'clock_gettime_ns', return_value=deadline),
+              patch('paperclip_native_lifetime.lifetime_owner_stopped', return_value=True) as owner_dead,
+              patch.object(sessions, 'settle_paperclip') as terminal):
+            # The exact executor is absent. Reconcile the loss without
+            # inventing a native reap or settlement receipt.
+            ended = sessions.refresh(journal, session)
+            owner_dead.assert_called_once_with(*guard)
+            terminal.assert_not_called()
+        self.assertEqual(ended['state'], 'recovery_required')
+        self.assertIsNone(pilot.read_settlement(RUN, SID))
+        self.assertFalse(self.permit.exists())
+
     def test_preexisting_exact_host_drain_can_settle_after_owner_loss_without_replay(self):
         guard = ('devstack-paperclip-native@fixture.service', 'a' * 32)
         marker = {'mode': native.MODE, 'run_id': RUN, 'deadline': None, 'native_host_fence': True,

@@ -361,6 +361,21 @@ class Allocation:
             raise ValueError('Core did not authorize this native launch')
         _, identity, *_ = self.prepared
         startup = self.startup = RunnerStartupObservation()
+        checkpoint = self.postdrain_scope()
+        recovery_callbacks = {}
+        if checkpoint is not None:
+            checkpoint['original_owner'] = checkpoint.pop('owner')
+            account = self.prepared[2]
+            checkpoint.update(host=self.host, account_identity=account, subscription=self.managed._account)
+
+            def checkpoint_dispatch(session):
+                checkpoint['session'] = session
+                postdrain.bind_dispatch(RUNTIME, **checkpoint)
+
+            def checkpoint_reap():
+                postdrain.seal_reaped(RUNTIME, **checkpoint, snapshot=self.managed.snapshot(account))
+
+            recovery_callbacks = {'checkpoint_dispatch': checkpoint_dispatch, 'checkpoint_reap': checkpoint_reap}
 
         def execute():
             try:
@@ -370,6 +385,7 @@ class Allocation:
                     managed_auth=self.managed, launch_limits=launch,
                     observe_spawn=startup.spawned, observe_handoff=lambda: startup.note('execHandoff', 'sent'),
                     observe_pre_spawn=lambda outcome: startup.note('preSpawn', outcome),
+                    **recovery_callbacks,
                 ) as runner:
                     self.process = runner
                     auth_deadline = time.monotonic() + PRP_AUTHENTICATION_SECONDS
