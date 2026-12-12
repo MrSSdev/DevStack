@@ -2285,6 +2285,17 @@ def paperclip_admin_access(data):
     return access(data)
 
 
+def paperclip_admin_recover_owner(data):
+    # This one operation carries a secret. Do not let a library exception
+    # reach handle()'s ordinary diagnostic stringification.
+    try:
+        from paperclip_admin import recover_owner
+
+        return recover_owner(data)
+    except Exception:
+        return {'state': 'unconfirmed'}
+
+
 def paperclip_admin_maintenance(data):
     from paperclip_admin import maintenance
 
@@ -2293,6 +2304,7 @@ def paperclip_admin_maintenance(data):
 
 OPS = {'paperclip_admin_state': paperclip_admin_state, 'paperclip_admin_stop': paperclip_admin_stop,
        'paperclip_admin_access': paperclip_admin_access, 'paperclip_admin_maintenance': paperclip_admin_maintenance,
+       'paperclip_admin_recover_owner': paperclip_admin_recover_owner,
        'ai_availability': ai_operation('availability', privileged=False), 'ai_state': ai_operation('snapshot'),
        'ai_profile': ai_operation('profile'), 'ai_stop': ai_operation('stop'),
        'extension_navigation': extension_navigation, 'extension_detail': extension_detail,
@@ -2313,7 +2325,7 @@ OPS = {'paperclip_admin_state': paperclip_admin_state, 'paperclip_admin_stop': p
 PROJECT_WRITERS = {'create', 'delete_project', 'update_config', 'update_full_config', 'engine_tool_action'}
 
 
-def handle(raw: bytes, *, serialize=False) -> bytes:
+def handle(raw: bytes, *, serialize=False, owner_recovery=None) -> bytes | None:
     try:
         if len(raw) > 65536:
             raise InputError('Zbyt dlugie zadanie.')
@@ -2323,6 +2335,8 @@ def handle(raw: bytes, *, serialize=False) -> bytes:
         operation = request.get('op')
         if operation not in OPS:
             raise InputError('Nieobslugiwana operacja.')
+        if operation == 'paperclip_admin_recover_owner' and owner_recovery is not None:
+            return owner_recovery(request['data'])
         lock = nullcontext()
         if serialize and operation in PROJECT_WRITERS | {'service_control', 'extension_operation'}:
             from project_pilot import registry_lock
@@ -2340,6 +2354,65 @@ def handle(raw: bytes, *, serialize=False) -> bytes:
         print('Unexpected DevStack helper error', file=sys.stderr)
         response = {'ok': False, 'error': 'Nieoczekiwany blad pomocnika systemowego.'}
     return (json.dumps(response, ensure_ascii=True) + '\n').encode('utf-8')
+
+
+# A single, unqueued recovery can wait on the separately supervised systemd
+# job. Ordinary control operations stay on the main loop, including Stop.
+OWNER_RECOVERY_UNCONFIRMED = b'{"ok":true,"result":{"state":"unconfirmed"}}\n'
+
+
+def dispatch_owner_recovery(conn, slot, data):
+    if not slot.acquire(blocking=False):
+        return OWNER_RECOVERY_UNCONFIRMED
+    owned = None
+    try:
+        # The accept loop owns the original descriptor. Only the authenticated
+        # response socket and already parsed request are handed to this worker.
+        owned = conn.dup()
+        owned.settimeout(2)
+
+        def reply():
+            try:
+                with owned:
+                    result = paperclip_admin_recover_owner(data)
+                    owned.sendall((json.dumps({'ok': True, 'result': result}) + '\n').encode())
+            except Exception:
+                # The requesting client can vanish; never log private input.
+                pass
+            finally:
+                slot.release()
+
+        threading.Thread(target=reply, name='paperclip-owner-recovery', daemon=True).start()
+    except Exception:
+        if owned is not None:
+            owned.close()
+        slot.release()
+        return OWNER_RECOVERY_UNCONFIRMED
+    return None
+
+
+def serve_client(conn, uid, recovery_slot):
+    with conn:
+        conn.settimeout(30)
+        _pid, peer_uid, _gid = struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))
+        if peer_uid != uid:
+            conn.sendall(b'{"ok":false,"error":"Unauthorized local process"}\n')
+            return
+        data = bytearray()
+        try:
+            while len(data) < 65537:
+                part = conn.recv(4096)
+                if not part:
+                    break
+                data += part
+                if b'\n' in part:
+                    break
+            response = handle(bytes(data).split(b'\n', 1)[0], serialize=True,
+                              owner_recovery=lambda request: dispatch_owner_recovery(conn, recovery_slot, request))
+            if response is not None:
+                conn.sendall(response)
+        except (OSError, socket.timeout):
+            return
 
 
 def serve() -> None:
@@ -2389,6 +2462,7 @@ def serve() -> None:
     manager = instruction_manager()
     next_session_check = 0
     previous_session_error = None
+    recovery_slot = threading.BoundedSemaphore(1)
     while True:
         if time.monotonic() >= next_session_check:
             next_session_check = time.monotonic() + 3
@@ -2412,24 +2486,7 @@ def serve() -> None:
             conn, _ = server.accept()
         except socket.timeout:
             continue
-        with conn:
-            conn.settimeout(30)
-            pid, peer_uid, peer_gid = struct.unpack('3i', conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('3i')))
-            if peer_uid != uid:
-                conn.sendall(b'{"ok":false,"error":"Unauthorized local process"}\n')
-                continue
-            data = bytearray()
-            try:
-                while len(data) < 65537:
-                    part = conn.recv(4096)
-                    if not part:
-                        break
-                    data += part
-                    if b'\n' in part:
-                        break
-                conn.sendall(handle(bytes(data).split(b'\n', 1)[0], serialize=True))
-            except (OSError, socket.timeout):
-                continue
+        serve_client(conn, uid, recovery_slot)
 
 
 def add_installed_daemon_import_path() -> None:

@@ -10,6 +10,7 @@ from playwright.sync_api import expect, sync_playwright
 STATE = "/api/paperclip/admin/state"
 ACCESS = "/api/paperclip/admin/access"
 STOP = "/api/paperclip/admin/stop"
+RECOVER_OWNER = "/api/paperclip/admin/recover-owner"
 PROJECT = "a" * 32
 SESSION = "b" * 32
 RUNS = [f"40000000-0000-4000-8000-{i:012d}" for i in range(1, 4)]
@@ -523,6 +524,158 @@ def check_stalled_refresh(browser, origin):
         assert not mutations
 
 
+def check_settings(browser, origin):
+    # This exercises the shipped UI only; there is no recovery action to mock.
+    with browser.new_context(viewport={"width": 320, "height": 450}, is_mobile=True, has_touch=True,
+                             service_workers="block") as context:
+        page = context.new_page()
+        page.set_default_timeout(8000)
+        shell = app_responses()
+        forbidden_posts = []
+
+        def respond(route):
+            request = route.request
+            path = urlparse(request.url).path
+            if request.method == "POST" and path.startswith("/api/paperclip/"):
+                forbidden_posts.append(path)
+                route.fulfill(status=403, json={"ok": False})
+                return
+            result = shell.get(path, {})
+            if path == STATE:
+                result = {"integration": {"state": "unknown"}, "projects": [],
+                          "active": {"state": "confirmed", "runs": []},
+                          "settings": {"account_url": "https://invalid.test/", "password_recovery": True,
+                                       "login_alias": True}}
+            route.fulfill(json={"ok": True, "result": result})
+
+        page.route("**/api/**", respond)
+        page.goto(origin.rstrip("/") + "/#/extensions/local-ai")
+        integration = page.get_by_role("region", name="Integracja Paperclip", exact=True)
+        opener = integration.get_by_role("button", name="Ustawienia", exact=True)
+        dialog = page.get_by_role("dialog", name="Ustawienia Paperclip", exact=True)
+        close = dialog.get_by_role("button", name="Zamknij", exact=True)
+        expect(dialog).to_have_count(0)
+        expect(page.get_by_role("region", name="Dostęp do projektu", exact=True)).to_be_visible()
+        expect(page.get_by_role("region", name="Sesje agentów", exact=True)).to_be_visible()
+        opener.focus()
+        page.keyboard.press("Enter")
+        expect(dialog).to_be_visible()
+        expect(close).to_be_focused()
+        expect(dialog.get_by_text("Odzyskiwanie konta Paperclip jest niedostępne w tej instalacji.", exact=True)).to_be_visible()
+        expect(dialog.get_by_role("region", name="Organizacja Paperclip", exact=True)).to_be_visible()
+        expect(dialog.get_by_role("combobox")).to_have_count(0)
+        expect(dialog.locator("form,input")).to_have_count(0)
+        expect(dialog.get_by_role("button")).to_have_count(1)
+        link = dialog.get_by_role("link", name=re.compile(r"Otwórz panel Paperclip"))
+        expect(link).to_have_attribute("href", "https://paperclip.local/")
+        expect(link).to_have_attribute("rel", "noopener noreferrer")
+        assert dialog.evaluate("node => node.scrollWidth <= node.clientWidth")
+        page.keyboard.press("Escape")
+        expect(dialog).to_have_count(0)
+        expect(opener).to_be_focused()
+        opener.tap()
+        expect(dialog).to_be_visible()
+        close.tap()
+        expect(dialog).to_have_count(0)
+        expect(opener).to_be_focused()
+        assert not forbidden_posts
+
+
+def check_owner_recovery(browser, origin):
+    # All credentials and responses in this scenario are test literals.
+    with browser.new_context(viewport={"width": 320, "height": 520}, is_mobile=True, has_touch=True,
+                             service_workers="block") as context:
+        page = context.new_page()
+        page.set_default_timeout(8000)
+        shell = app_responses()
+        requests = []
+        pending_responses = []
+        supplied = {"email": "fixture@example.test", "new_password": "fixture-new-only",
+                    "devstack_password": "fixture-current-only"}
+
+        def respond(route):
+            request = route.request
+            captured = urlparse(request.url)
+            if request.method == 'POST' and captured.path == RECOVER_OWNER:
+                requests.append((request.post_data_json == supplied,
+                                 request.headers.get('x-csrf-token') == 'panel-fixture', bool(captured.query)))
+                if len(requests) == 1:
+                    route.fulfill(status=401, json={"ok": False, "error": "fixture raw authentication response"})
+                elif len(requests) == 2:
+                    route.fulfill(json={"ok": True, "result": {"state": "confirmed", "email": supplied['email']}})
+                else:
+                    pending_responses.append(route)
+                return
+            result = shell.get(captured.path, {})
+            if captured.path == STATE:
+                result = {"integration": {"state": "unknown"}, "projects": [],
+                          "active": {"state": "confirmed", "runs": []}, "owner_recovery_available": True}
+            route.fulfill(json={"ok": True, "result": result})
+
+        page.route("**/api/**", respond)
+        page.goto(origin.rstrip("/") + "/#/extensions/local-ai")
+        opener = page.get_by_role("button", name="Ustawienia", exact=True)
+        opener.press("Enter")
+        dialog = page.get_by_role("dialog", name="Ustawienia Paperclip", exact=True)
+        email = dialog.get_by_label("Alias logowania Paperclip (adres e-mail)", exact=True)
+        new = dialog.get_by_label("Nowe hasło Paperclip", exact=True)
+        confirm = dialog.get_by_label("Powtórz nowe hasło Paperclip", exact=True)
+        current = dialog.get_by_label("Aktualne hasło administratora DevStack", exact=True)
+        submit = dialog.get_by_role("button", name="Ustaw nowe dane logowania", exact=True)
+
+        def fill(confirmation):
+            email.fill(supplied['email'])
+            new.fill(supplied['new_password'])
+            confirm.fill(confirmation)
+            current.fill(supplied['devstack_password'])
+
+        for field in (email, new, confirm, current):
+            expect(field).to_have_value("")
+        for field in (new, confirm, current):
+            expect(field).to_have_attribute("type", "password")
+        fill("fixture-wrong-confirmation")
+        native = dialog.locator("form")
+        expect(native).to_have_attribute("method", "post")
+        assert native.evaluate("form => !form.hasAttribute('action') && [...new FormData(form)].length === 0")
+        assert native.locator("input[name],button[formaction],button[formmethod]").count() == 0
+        submit.press("Enter")
+        expect(dialog.get_by_text("Nowe hasła Paperclip nie są identyczne.", exact=True)).to_be_visible()
+        assert not requests
+        confirm.fill(supplied['new_password'])
+        with page.expect_response(lambda response: urlparse(response.url).path == RECOVER_OWNER):
+            submit.press("Enter")
+        expect(dialog.get_by_role("alert").filter(has_text="Nie potwierdzono ponownej autoryzacji DevStack.")).to_be_visible()
+        expect(dialog.get_by_text("fixture raw authentication response", exact=True)).to_have_count(0)
+        for field in (email, new, confirm, current):
+            expect(field).to_have_value("")
+        fill(supplied['new_password'])
+        with page.expect_response(lambda response: urlparse(response.url).path == RECOVER_OWNER):
+            submit.press("Enter")
+        expect(dialog.get_by_role("alert").filter(has_text="Nie udało się potwierdzić wyniku. Nie ponawiaj resetu")).to_be_visible()
+        expect(dialog.get_by_text(supplied['email'], exact=False)).to_have_count(0)
+        for field in (email, new, confirm, current):
+            expect(field).to_have_value("")
+        fill(supplied['new_password'])
+        with page.expect_request(lambda request: urlparse(request.url).path == RECOVER_OWNER):
+            submit.tap()
+        expect(dialog.get_by_text("Trwa potwierdzanie zmiany.", exact=True)).to_be_visible()
+        expect(submit).to_be_disabled()
+        expect(new).to_have_value("")
+        assert len(pending_responses) == 1
+        pending_responses[0].fulfill(json={"ok": True, "result": {"state": "confirmed"}})
+        expect(dialog.get_by_role("status").filter(has_text="Zaloguj się ponownie w Paperclip")).to_be_visible()
+        assert requests == [(True, True, False)] * 3
+        for field in (email, new, confirm, current):
+            expect(field).to_have_value("")
+        fill(supplied['new_password'])
+        page.keyboard.press("Escape")
+        expect(dialog).to_have_count(0)
+        opener.press("Enter")
+        for field in (email, new, confirm, current):
+            expect(field).to_have_value("")
+        assert len(requests) == 3
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--origin", required=True, help="Origin serving the implemented Paperclip panel")
@@ -534,6 +687,10 @@ def main():
             print(f"PASS Paperclip panel contract at {width}px, including replacement, exact Stop and revoke")
             check_browser_consent(browser, args.origin, width)
             print(f"PASS Paperclip browser consent at {width}px, including keyboard, revisions, drain and downgrade")
+        check_settings(browser, args.origin)
+        print("PASS AI settings keyboard and touch, exact local link and no administrative mutations")
+        check_owner_recovery(browser, args.origin)
+        print("PASS AI settings owner form, non-echoing exact receipt and clearing")
         check_stalled_refresh(browser, args.origin)
         print("PASS stalled refresh expires the open Stop dialog, aborts the hung read and recovers without a mutation")
 

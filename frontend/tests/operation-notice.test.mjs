@@ -9,7 +9,7 @@ const apiSource=readFileSync(new URL('lib/api.ts',root),'utf8')
 const compiled=ts.transpileModule(apiSource,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText
 const notificationId='op-'+'a'.repeat(32)
 const jobId='b'.repeat(32)
-function fixture(envelope,status=200){
+function fixture(envelope,status=200,inspectFetch=()=>{}){
   const events=[]
   const exports={}
   vm.runInNewContext(compiled,{
@@ -29,7 +29,7 @@ function fixture(envelope,status=200){
       }
       throw new Error('Unexpected import '+name)
     },
-    fetch:async(path,options)=>{events.push(['fetch',path,options.method]);return {ok:status<300,status,json:async()=>envelope}},
+    fetch:async(path,options)=>{inspectFetch(path,options);events.push(['fetch',path,options.method]);return {ok:status<300,status,json:async()=>envelope}},
     crypto:{randomUUID:()=> 'pending'},
     Event:class {constructor(type){this.type=type}},
     window:{dispatchEvent:event=>events.push(['event',event.type])}
@@ -95,6 +95,23 @@ test('Paperclip reads and Stop require an own, strictly successful object result
   assert.equal(await fixture(legacySession).api.request('GET', '/api/session'), legacySession)
   const legacyList = ['notice']
   assert.equal(await fixture({ ok: true, result: legacyList }).api.request('GET', '/api/extensions'), legacyList)
+})
+test('Paperclip owner credentials use only the fixed non-notifying transport',async()=>{
+  const path='/api/paperclip/admin/recover-owner'
+  const fields={devstack_password:'fixture-devstack',email:'fixture@example.test',new_password:'fixture-paperclip'}
+  const {api,events}=fixture({ok:true,result:{state:'confirmed'}},200,(uri,options)=>{
+    assert.equal(uri,path)
+    assert.equal(options.cache,'no-store')
+    assert.equal(options.credentials,'same-origin')
+    assert.equal(options.redirect,'error')
+    assert.equal(options.headers['Content-Type'],'application/json')
+    assert.equal(options.headers['X-CSRF-Token'],'fixture-csrf')
+    assert.deepEqual(JSON.parse(options.body),fields)
+  })
+  await assert.rejects(api.request('POST',path,'fixture-csrf',fields))
+  const receipt=await api.submitPaperclipOwnerRecovery('fixture-csrf',{...fields,extra:'must not cross the wire'})
+  assert.equal(receipt.status,200)
+  assert.deepEqual(events,[['fetch',path,'POST']])
 })
 function sources(url){
   return readdirSync(url,{withFileTypes:true}).flatMap(entry=>{

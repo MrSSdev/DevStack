@@ -51,6 +51,7 @@ final class DevStackNotices
         '/api/login' => 'Session lifecycle; not a journal operation.',
         '/api/logout' => 'Session lifecycle; not a journal operation.',
         '/api/reveal' => 'Sensitive credential disclosure; no persistent event.',
+        '/api/paperclip/admin/recover-owner' => 'Sensitive local credential operation; never journal.',
         '/api/notifications/poll' => 'Read/acknowledgement and presence; avoid recursive events.',
         '/api/notifications/leave' => 'Presence transport.',
         '/api/notifications/ack' => 'Direct-toast delivery acknowledgement.',

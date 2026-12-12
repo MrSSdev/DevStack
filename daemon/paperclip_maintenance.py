@@ -11,6 +11,7 @@ import project_executor_sessions as sessions
 from project_isolation_preflight import protected_parents
 
 STATE = Path('/var/lib/devstack/paperclip-admission.json')
+OWNER_RECOVERY_WITNESS = Path('/run/devstack-paperclip-owner-recovery/restore.json')
 INITIAL = {'mode': 'open', 'revision': '0' * 32, 'targets': []}
 ACTIONS = {'disable': 'off', 'enable': 'open'}
 FIELDS = ('project_id', 'session_id', 'run_id')
@@ -50,6 +51,8 @@ def read():
 
 
 def require_open(expected_revision=None):
+    if os.path.lexists(OWNER_RECOVERY_WITNESS):
+        raise pilot.Refused('Paperclip owner recovery is in progress')
     state = read()
     if state['mode'] != 'open' or (expected_revision is not None and state['revision'] != expected_revision):
         raise pilot.Refused('Paperclip admissions are closed or changed')
@@ -129,6 +132,8 @@ def change(action, previous_revision, *, verified_installation):
             if state['revision'] != previous_revision:
                 raise StaleRevision('Paperclip admission revision changed')
             if action == 'enable':
+                if os.path.lexists(OWNER_RECOVERY_WITNESS):
+                    raise sessions.SessionError('Paperclip owner recovery is in progress')
                 if state['mode'] != 'off' or inventory(sessions.Journal()):
                     raise sessions.SessionError('Paperclip drain is unconfirmed')
                 pilot.load_policy()

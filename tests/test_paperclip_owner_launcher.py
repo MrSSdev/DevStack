@@ -1,0 +1,224 @@
+"""Model-free lifecycle tests. No systemd/Core/DB invocation occurs."""
+from contextlib import contextmanager, redirect_stdout
+import io
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SOURCE = Path(__file__).resolve().parents[1] / 'integrations/paperclip/recover-owner'
+spec = spec_from_loader('fixed_recovery', SourceFileLoader('fixed_recovery', str(SOURCE)))
+launcher = module_from_spec(spec)
+spec.loader.exec_module(launcher)
+INITIAL = {'mode': 'open', 'revision': '0' * 32, 'targets': []}
+DB_WITNESS = 'a' * 32
+launcher.bind_units({key: f'fixture-{key}.service' for key in ('core', 'db', 'bridge', 'tls')})
+
+
+class Bridge:
+    def __init__(self):
+        self.admission_state = INITIAL.copy()
+        self.pending = False
+        self.actions = []
+        self.ready = True
+        self.stale_cgroup = None
+        self.crash = False
+        self.unhealthy = False
+        self.socket_replaced = False
+        self.state = {name: 'active' for name in (*launcher.RESTARTABLE, launcher.DB)}
+        self.lock_held = False
+        self.refuse_after_quiescence = False
+
+    @contextmanager
+    def maintenance(self):
+        yield
+
+    @contextmanager
+    def lock(self, deadline):
+        assert not self.lock_held
+        self.lock_held = True
+        try: yield
+        finally: self.lock_held = False
+
+    def read(self):
+        return self.admission_state.copy()
+
+    def save(self, data):
+        assert self.lock_held
+        self.admission_state = data.copy()
+
+    def properties(self, name):
+        active = self.state.get(name, 'inactive')
+        return {
+            'ActiveState': active,
+            'SubState': 'running' if active == 'active' else 'dead',
+            'InvocationID': DB_WITNESS,
+            'MainPID': '1' if active == 'active' else '0',
+            'ControlPID': '0',
+        }
+
+    def system(self, action, *names, **kwargs):
+        assert not self.lock_held, 'Never hold project lock during a systemd call'
+        self.actions.extend((action, name) for name in names)
+        assert launcher.DB not in names
+        for name in names:
+            self.state[name] = ('active' if action == 'start' else 'inactive')
+
+    def group(self, group):
+        return group != '/system.slice/' + (self.stale_cgroup or 'none')
+
+    def native(self, config, payload, preflight):
+        assert not self.lock_held
+        self.actions.append(('db-preflight' if preflight else 'db-update', 'local'))
+        assert payload == (b'{"email":"fixture@paperclip.example.invalid"}\n' if preflight else b'{"email":"fixture@paperclip.example.invalid","new_password":"synthetic only"}')
+        if preflight:
+            assert self.state[launcher.CORE] == 'active'
+            return launcher.READY if self.ready else b''
+        assert self.state[launcher.CORE] == 'inactive'
+        assert self.state[launcher.BRIDGE] == self.state[launcher.TLS] == 'inactive'
+        assert self.state[launcher.DB] == 'active' and self.admission_state['mode'] == 'off'
+        return launcher.CONFIRMED if not self.refuse_after_quiescence else b''
+
+    def endpoint(self, config, db):
+        inode = '2' if self.socket_replaced and self.state[launcher.CORE] == 'inactive' else '1'
+        return {'device': '7', 'inode': inode}
+
+    def health(self):
+        if self.unhealthy and any(action == 'start' for action, _ in self.actions):
+            raise launcher.Refused('synthetic unavailable health')
+
+
+class Model(unittest.TestCase):
+    def setUp(self):
+        import json
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        base = Path(self.tmp.name)
+        self.witness = base / 'restore.json'
+        self.bridge = Bridge()
+        self.board = type('Board', (), {
+            'operation_lock': self.bridge.lock,
+            'inventory': lambda _, __: [1] if self.bridge.pending else [],
+            'read': self.bridge.read, 'save': self.bridge.save,
+        })()
+        self.sessions = type('Sessions', (), {
+            'update_read_lock': self.bridge.maintenance,
+            'replace_private': staticmethod(lambda dst, data: dst.write_bytes(data)),
+            'private_directory': staticmethod(lambda path: None),
+            'private_file': staticmethod(lambda path, maxlen: __import__('os').open(path, 0)),
+            'sync_directory': staticmethod(lambda path: None),
+            'encoded': staticmethod(lambda data: json.dumps(data).encode()),
+            'Journal': staticmethod(lambda **kwargs: object()),
+        })()
+        self.pilot = type('Pilot', (), {
+            'load_policy': staticmethod(dict), 'json_object': staticmethod(json.loads),
+        })()
+        patches = patch.multiple(
+            launcher,
+            WITNESS=self.witness, RUNTIME=base, read_runtime=lambda: {'test': 'fixture'},
+            capture=lambda *_: {name: self.bridge.properties(name) for name in (*launcher.RESTARTABLE, launcher.DB)},
+            native_job=self.bridge.native, database_endpoint=self.bridge.endpoint, quiesce=launcher.quiesce, properties=self.bridge.properties,
+            systemctl=self.bridge.system, cgroup_empty=self.bridge.group, healthy=self.bridge.health,
+            require_healthy_before_reopen=self.bridge.health,
+            payload_from_pipe=lambda: b'{"email":"fixture@paperclip.example.invalid","new_password":"synthetic only"}',
+        )
+        patches.start()
+        self.addCleanup(patches.stop)
+
+    def perform(self):
+        with redirect_stdout(io.TextIOWrapper(io.BytesIO(), encoding='utf-8')) as out:
+            launcher.execute(self.board, self.sessions, self.pilot)
+            return out.buffer.getvalue()
+
+    def test_exact_unit_order_and_reopening_uses_fresh_revision(self):
+        self.bridge.state[launcher.BRIDGE] = 'inactive'
+        self.assertEqual(self.perform(), launcher.CONFIRMED)
+        self.assertEqual(self.bridge.actions, [
+            ('db-preflight', 'local'), ('db-preflight', 'local'), ('stop', launcher.TLS), ('stop', launcher.BRIDGE), ('stop', launcher.CORE),
+            ('db-update', 'local'), ('start', launcher.CORE), ('start', launcher.TLS),
+        ])
+        self.assertEqual(self.bridge.admission_state['mode'], 'open')
+        self.assertNotEqual(self.bridge.admission_state['revision'], INITIAL['revision'])
+        self.assertFalse(self.witness.exists())
+
+    def test_readonly_mismatch_or_existing_pending_work_never_stops_core(self):
+        for failure in ('ready', 'pending'):
+            self.bridge.pending = failure == 'pending'
+            self.bridge.ready = failure != 'ready'
+            with self.assertRaises(launcher.Refused):
+                self.perform()
+            self.assertTrue(all(action == 'db-preflight' for action, _ in self.bridge.actions))
+            self.assertEqual(self.bridge.admission_state, INITIAL)
+            self.assertFalse(self.witness.exists())
+
+    def test_nonempty_cgroup_refuses_before_mutation_restores_previous_services(self):
+        self.bridge.stale_cgroup = launcher.CORE
+        with self.assertRaises(launcher.Refused):
+            self.perform()
+        self.assertNotIn(('db-update', 'local'), self.bridge.actions)
+        self.assertEqual(self.bridge.state[launcher.CORE], 'active')
+        self.assertEqual(self.bridge.admission_state['mode'], 'open')
+
+    def test_database_listener_is_observed_only_in_verified_mainpid_namespace(self):
+        fixture = Path(self.tmp.name)
+        main = fixture / '291'
+        other = fixture / '292'
+        for process in (main, other):
+            (process / 'net').mkdir(parents=True)
+        sock = fixture / 'private-pg'
+        header = "Num RefCount Protocol Flags Type St Inode Path\n"
+        row = lambda inode: f"0000: 00000002 00000000 00010000 0001 01 {inode} {sock}\n"
+        (main / 'net/unix').write_text(header + row('121'))
+        (other / 'net/unix').write_text(header + row('122'))
+        self.assertEqual(launcher.database_listener_inode(main, sock), '121')
+        (main / 'net/unix').write_text(header)
+        with self.assertRaises(launcher.Refused):
+            launcher.database_listener_inode(main, sock)
+
+    def test_substituted_socket_after_quiescence_refuses_before_mutation(self):
+        self.bridge.socket_replaced = True
+        with self.assertRaises(launcher.Refused):
+            self.perform()
+        self.assertNotIn(('db-update', 'local'), self.bridge.actions)
+        self.assertEqual(self.bridge.state[launcher.CORE], 'active')
+
+    def test_unknown_commit_restores_exact_subset_and_previously_off_stays_off(self):
+        self.bridge.admission_state = {'mode': 'off', 'revision': '4' * 32, 'targets': []}
+        self.bridge.state[launcher.BRIDGE] = 'inactive'
+        self.bridge.refuse_after_quiescence = True
+        with self.assertRaises(launcher.Refused):
+            self.perform()
+        self.assertNotIn(('start', launcher.BRIDGE), self.bridge.actions)
+        self.assertIn(('start', launcher.CORE), self.bridge.actions)
+        self.assertEqual(self.bridge.admission_state['revision'], '4' * 32)
+        self.assertFalse(self.witness.exists())
+
+    def test_independent_restore_uses_saved_witness_after_abrupt_interruption(self):
+        saved = launcher.fence_and_record(launcher.capture(), self.board, self.sessions, self.pilot)
+        launcher.quiesce(saved)
+        self.assertTrue(self.witness.exists())
+        self.bridge.state[launcher.NATIVE_JOB] = 'active'
+        self.bridge.admission_state = {'mode': 'off', 'revision': '5' * 32, 'targets': []}
+        # Simulate the ExecStopPost action, not the invoking web client.
+        launcher.restore(self.board, self.sessions, self.pilot)
+        self.assertIn(('stop', launcher.NATIVE_JOB), self.bridge.actions)
+        self.assertLess(self.bridge.actions.index(('stop', launcher.NATIVE_JOB)), self.bridge.actions.index(('start', launcher.CORE)))
+        self.assertFalse(self.witness.exists())
+        self.assertEqual(self.bridge.admission_state['revision'], '5' * 32)
+
+    def test_failed_health_never_confirms_or_reopens_and_keeps_witness_for_retry(self):
+        self.bridge.unhealthy = True
+        with self.assertRaises(launcher.Refused):
+            self.perform()
+        self.assertTrue(self.witness.exists())
+        self.assertEqual(self.bridge.admission_state['mode'], 'off')
+        self.bridge.unhealthy = False
+        launcher.restore(self.board, self.sessions, self.pilot)
+        self.assertEqual(self.bridge.admission_state['mode'], 'open')
+        self.assertFalse(self.witness.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()
