@@ -29,9 +29,13 @@ workspace_created=false
 project_attempted=false
 ca_created=false
 fixture_created=false
+grant_created=false
 cleanup() {
   local result=$?
   trap - EXIT
+  if [[ $grant_created == true ]]; then
+    sudo -n /usr/bin/python3 -I -S "$root/owner.py" cleanup || result=1
+  fi
   if [[ $project_attempted == true ]]; then
     python3 - "$source_root/tests/project-activation-smoke.py" "$slug" <<'PY' || result=1
 import runpy
@@ -75,9 +79,11 @@ fi
 
 sudo mkdir -m 0755 -- "$root"
 root_created=true
-sudo useradd --system --user-group --no-create-home --home-dir "$root/private" --shell /usr/sbin/nologin "$account"
+sudo useradd --system --user-group --no-create-home --home-dir "$root/private-1" --shell /usr/sbin/nologin "$account"
 user_created=true
-sudo install -d -o "$account" -g "$account" -m 0700 "$root/private" "$root/private/codex" "$root/private/runner"
+for turn in 1 2; do
+  sudo install -d -o "$account" -g "$account" -m 0700 "$root/private-$turn" "$root/private-$turn/codex" "$root/private-$turn/runner"
+done
 sudo install -o root -g root -m 0755 "$runner" "$root/paperclip-runnerd"
 sudo install -o root -g root -m 0644 tests/fixtures/paperclip-pc01/native-php-login-owner.py "$root/owner.py"
 project_attempted=true
@@ -132,11 +138,13 @@ digest="sha256:$(sha256sum "$runner" | cut -d' ' -f1)"
 jq -n --arg revision "$revision" --arg project "$project" --arg digest "$digest" --argjson developer_uid "$UID" \
   '{revision:$revision,project:$project,digest:$digest,developer_uid:$developer_uid}' \
   | sudo install -o root -g root -m 0600 /dev/stdin "$root/installed.json"
+scope=$(sudo -n /usr/bin/python3 -I -S "$root/owner.py" setup)
+grant_created=true
 cp tests/fixtures/paperclip-pc01/native-php-login.test.ts "$fixture"
 fixture_created=true
 cmp tests/fixtures/paperclip-pc01/native-php-login.test.ts "$fixture"
 (
   cd "$paperclip/packages/paperclip-runner"
   pnpm --filter @paperclipai/paperclip-eval-kernel build
-  DEVSTACK_INSTALLED_NATIVE_CI=1 pnpm exec vitest run src/live/devstack-installed-php-login.test.ts --maxWorkers 1
+  DEVSTACK_INSTALLED_NATIVE_CI=1 DEVSTACK_INSTALLED_NATIVE_SCOPE="$scope" pnpm exec vitest run src/live/devstack-installed-php-login.test.ts --maxWorkers 1
 )
