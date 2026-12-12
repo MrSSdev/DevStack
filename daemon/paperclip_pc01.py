@@ -129,12 +129,14 @@ def load_policy():
             or type(policy['api_port']) is not int or not 1024 <= policy['api_port'] <= 65535
             or not isinstance(policy['api_cert_sha256'], str)
             or not re.fullmatch(r'[0-9a-f]{64}', policy['api_cert_sha256'])
-            or not isinstance(policy['projects'], dict) or not 1 <= len(policy['projects']) <= 2
+            or not isinstance(policy['projects'], dict)
             or any(not isinstance(issues, list) or len(issues) > 16 for issues in (
                 policy['late_write_issue_ids'], policy.get('browser_issue_ids', []), policy.get('mail_issue_ids', [])))):
         raise Refused('Invalid Paperclip pilot configuration')
     from project_executor import identifier
 
+    # The protected config's existing size limit bounds the mapping. Native
+    # tasks are scoped by each exact UUID pair, not by the PC-01 fixture count.
     for remote, local in policy['projects'].items():
         uuid(remote)
         identifier(local)

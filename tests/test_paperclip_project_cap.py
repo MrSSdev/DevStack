@@ -40,6 +40,7 @@ class ProjectCap(unittest.TestCase):
         self.enterContext(patch.object(caps, 'registered', return_value=(
             {'isolated': True, 'slug': 'executor-accept-paperclip-a'}, PROJECT, None)))
         self.browser_enrollment = caps.browser_enrollment
+        self.fixed_browser_checkout = caps.fixed_browser_checkout
         self.mail_enrolled = caps.mail_enrolled
         self.enterContext(patch.object(caps, 'mail_enrolled', return_value=True))
         self.enterContext(patch.object(caps, 'browser_enrollment', side_effect=lambda *_: nullcontext()))
@@ -51,6 +52,56 @@ class ProjectCap(unittest.TestCase):
     def configure(self, profile='developer', project=PROJECT):
         expected = caps.read(project)['revision']
         return caps.set_cap(project, expected, profile)['cap']['revision']
+
+    def test_mapped_ordinary_checkout_cap_without_fixture_services(self):
+        import paperclip_admin as panel
+
+        ordinary = {'isolated': True, 'slug': 'ordinary-workspace', 'settings': {'local_mail': True}}
+        account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir='/home/test')
+        with patch.object(caps, 'registered', return_value=(ordinary, PROJECT, account)), \
+                patch.object(panel, 'registered', return_value=(ordinary, PROJECT, account)), \
+                patch.object(caps, 'fixed_browser_checkout', side_effect=self.fixed_browser_checkout), \
+                patch.object(caps, 'mail_enrolled', side_effect=self.mail_enrolled):
+            policy = {**POLICY, 'browser_issue_ids': [ISSUE], 'mail_issue_ids': [RUN]}
+            view = {'capabilities': {}}
+            with patch.object(pilot, 'load_policy', return_value=policy):
+                revision = self.configure()
+                cap = caps.read(PROJECT)
+                self.assertTrue(caps.allows(cap, 'developer', binding=BINDING, revision=revision))
+                panel.observe_projects(view, policy, caps, browser_available=True)
+                row = next(row for row in view['projects'] if row['project_id'] == PROJECT)
+                self.assertEqual(row['cap']['profile'], 'developer')
+                self.assertEqual(row['set_cap_profiles'], list(panel.CAP_PROFILES))
+                for field in ('browser', 'private_mail'):
+                    self.assertIs(row[field]['supported'], False)
+                    self.assertFalse(row[field]['set_consent'])
+                with self.assertRaisesRegex(ValueError, 'outside the managed Paperclip mapping'):
+                    self.configure(project=UNKNOWN)
+                with patch.object(caps, 'drain') as drain:
+                    self.assertEqual(caps.set_cap(PROJECT, revision, 'none')['drain'], 'confirmed')
+                drain.assert_called_once_with(PROJECT, 'none', BINDING)
+        with patch.object(caps, 'registered', return_value=({**ordinary, 'isolated': False}, PROJECT, account)), \
+                self.assertRaisesRegex(ValueError, 'registered isolated checkout'):
+            self.configure()
+
+    def test_real_remap_disables_old_cap_while_leaving_unmapped_checkout_denied(self):
+        original = self.configure()
+        moved = {**POLICY, 'projects': {ISSUE: PROJECT, RUN: SIBLING}}
+        with patch.object(pilot, 'load_policy', return_value=moved):
+            cap = caps.read(PROJECT)
+            self.assertEqual(cap['profile'], 'none')
+            self.assertNotEqual(cap['revision'], original)
+            self.assertFalse(caps.allows_running(PROJECT, 'developer', BINDING))
+            self.assertFalse(caps.allows(cap, 'developer', binding=cap['binding']))
+        with patch.object(pilot, 'load_policy', return_value={**POLICY, 'projects': {}}):
+            cap = caps.read(PROJECT)
+            self.assertIsNone(cap['binding'])
+            self.assertEqual(cap['profile'], 'none')
+            with self.assertRaisesRegex(ValueError, 'outside the managed Paperclip mapping'):
+                self.configure()
+            with patch.object(caps, 'drain') as drain:
+                self.assertEqual(caps.set_cap(PROJECT, cap['revision'], 'none')['drain'], 'confirmed')
+            drain.assert_called_once_with(PROJECT, 'none', None)
 
     def test_browser_consent_is_explicit_and_scope_bound(self):
         default_revision = self.configure()
