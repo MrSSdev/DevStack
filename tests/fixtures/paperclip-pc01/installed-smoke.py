@@ -2371,6 +2371,36 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin, fixtur
         raise AssertionError('The Codex application and output fixture did not complete successfully')
 
 
+def native_activation_witness():
+    # Keep only allowlisted metadata; never attach raw controller output,
+    # session identifiers or journal contents. The disposable observer cannot
+    # issue, settle, repair, revoke or repeat the failed browser operation.
+    report = {'observation': 'unavailable', 'causes': [], 'paths': {}}
+    try:
+        result = admin('/usr/bin/python3', '-I', '-S', '-B', HERE / 'native-journal-observer.py',
+                       check=False, timeout=4)
+        if result.returncode == 0 and len(result.stdout) <= 4096:
+            saved = json.loads(result.stdout)
+            if set(saved) == set(report) and saved['observation'] in ('accepted', 'refused', 'busy', 'unavailable'):
+                report = saved
+        (Path(os.environ['PC01_EVIDENCE_DIR']) / 'native-activation-journal.json').write_text(
+            json.dumps(report, sort_keys=True) + '\n')
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        print('Native activation journal witness unavailable', flush=True)
+
+
+def revoke_grant_without_masking_fixture_failure(project):
+    primary = sys.exc_info()[0] is not None
+    try:
+        SUPPORT['session_command']('grant', 'none', project, AGENT)
+    except (AssertionError, OSError, subprocess.SubprocessError):
+        if not primary:
+            raise
+        # The existing controller still refused the cleanup. Retain the
+        # original failing operation instead of elevating a cleanup symptom.
+        print('Native fixture cleanup: grant revocation unconfirmed', flush=True)
+
+
 def exercise_native_admin_browser(browser, panel, project, remote, company, agent, tls_port, cert_pin):
     # This proves the installed controller's idle native-grant contract, not
     # connectivity or Runner binary enrollment; the separate native job tests those.
@@ -2392,9 +2422,12 @@ def exercise_native_admin_browser(browser, panel, project, remote, company, agen
         assert json.loads(admin('cat', POLICY).stdout)['projects'] == {}
         assert not admin('systemctl', 'list-units', '--state=active,activating,deactivating', '--no-legend',
                          'devstack-executor-session-*').stdout.strip()
+    except Exception:
+        native_activation_witness()
+        raise
     finally:
         try:
-            SUPPORT['session_command']('grant', 'none', project, AGENT)
+            revoke_grant_without_masking_fixture_failure(project)
         finally:
             admin('rm', '-f', NATIVE_POLICY, POLICY)
 
@@ -2501,7 +2534,7 @@ def main(work, node):
     finally:
         browsers.close()
         for project in local.values():
-            SUPPORT['session_command']('grant', 'none', project, AGENT)
+            revoke_grant_without_masking_fixture_failure(project)
         admin('systemctl', 'stop', SOCKET)
         admin('systemctl', 'stop', 'devstack-paperclip@*.service')
         assert not Path('/run/devstack-paperclip.sock').exists()
