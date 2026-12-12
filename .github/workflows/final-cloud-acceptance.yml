@@ -14,7 +14,6 @@ on:
   # Every integrated SHA requires both installed scenarios.
   push:
     branches: [main, main-dot]
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -28,10 +27,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["current-rollback"]' || '["fresh", "upgrade-rollback"]') }}
+        scenario: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.number == 242 && '["fresh", "upgrade-rollback", "current-rollback"]' || '["fresh", "upgrade-rollback"]') }}
     env:
-      CORE_TARGET: ${{ github.event_name == 'workflow_dispatch' && 'b09e8ec462da4680e44403a0ff2679b9e219a941' || github.sha }}
-      CORE_PREVIOUS: ${{ github.event_name == 'workflow_dispatch' && '702005bf1b4afca44397b1a50339b3b41b5c542c' || 'a4c7cc737746ea81fdc21e03b7de56d0f471bfd3' }}
+      CORE_TARGET: ${{ matrix.scenario == 'current-rollback' && 'b09e8ec462da4680e44403a0ff2679b9e219a941' || github.sha }}
+      CORE_PREVIOUS: ${{ matrix.scenario == 'current-rollback' && '702005bf1b4afca44397b1a50339b3b41b5c542c' || 'a4c7cc737746ea81fdc21e03b7de56d0f471bfd3' }}
       EVENT_REF: ${{ github.event.pull_request.base.ref && format('refs/heads/{0}', github.event.pull_request.base.ref) || github.event.ref }}
       EVENT_DELETED: ${{ github.event.deleted }}
       EVENT_BEFORE: ${{ github.event.before }}
@@ -47,7 +46,7 @@ jobs:
       - name: Verify the immutable event checkout
         shell: bash
         env:
-          REVISION_MODE: ${{ github.event_name == 'workflow_dispatch' && 'manual' || github.event_name == 'pull_request' && 'candidate' || 'integrated' }}
+          REVISION_MODE: ${{ github.event_name == 'pull_request' && 'candidate' || 'integrated' }}
         run: |
           git merge-base --is-ancestor "$CORE_PREVIOUS" "$CORE_TARGET"
           git merge-base --is-ancestor "$CORE_TARGET" "$GITHUB_SHA"

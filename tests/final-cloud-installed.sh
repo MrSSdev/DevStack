@@ -12,7 +12,8 @@ case "$1" in
     test "$CORE_PREVIOUS" = a4c7cc737746ea81fdc21e03b7de56d0f471bfd3
     ;;
   current-rollback)
-    test "${GITHUB_EVENT_NAME:-}" = workflow_dispatch
+    test "${GITHUB_EVENT_NAME:-}" = pull_request
+    test "${GITHUB_REF:-}" = refs/pull/242/merge
     test "$CORE_TARGET" = b09e8ec462da4680e44403a0ff2679b9e219a941
     test "$CORE_PREVIOUS" = 702005bf1b4afca44397b1a50339b3b41b5c542c
     git merge-base --is-ancestor "$CORE_TARGET" "$GITHUB_SHA"
@@ -143,6 +144,22 @@ test "$(git rev-parse '@{upstream}')" = "$CORE_TARGET"
 test -z "$(git status --porcelain)"
 
 test "$(git remote get-url origin)" = "$GITHUB_WORKSPACE"
+advance_checkout() {
+  local status fixture_ref=refs/worktree/devstack-pin/acceptance-fixture
+  status="$(git status --porcelain)"
+  test -z "$status"
+  test "$(git rev-parse HEAD)" = "$CORE_PREVIOUS"
+  test "$(git remote get-url origin)" = "$GITHUB_WORKSPACE"
+  git update-ref --no-deref "$fixture_ref" "$CORE_PREVIOUS" ''
+  git fetch --no-tags --no-write-fetch-head --refmap= origin "refs/heads/final-acceptance-upstream:$fixture_ref"
+  test "$(git rev-parse --verify "$fixture_ref^{commit}")" = "$CORE_TARGET"
+  git update-ref --no-deref -d "$fixture_ref" "$CORE_TARGET"
+  git merge --ff-only "$CORE_TARGET"
+  test "$(git rev-parse HEAD)" = "$CORE_TARGET"
+  status="$(git status --porcelain)"
+  test -z "$status"
+}
+
 if [[ $1 == upgrade-rollback ]]; then
   # Advance only the legacy checkout, whose updater has no SHA option.
   if bash scripts/update.sh --expected-sha "$CORE_TARGET" > "$RUNNER_TEMP/legacy-update.log" 2>&1; then
@@ -150,13 +167,7 @@ if [[ $1 == upgrade-rollback ]]; then
     exit 1
   fi
   grep -F 'Usage: bash scripts/update.sh [--windows-local-notifications]' "$RUNNER_TEMP/legacy-update.log"
-  test "$(git rev-parse HEAD)" = "$CORE_PREVIOUS"
-  legacy_ref=refs/worktree/devstack-pin/legacy-fixture
-  git fetch --no-tags --no-write-fetch-head --refmap= origin "refs/heads/final-acceptance-upstream:$legacy_ref"
-  test "$(git rev-parse --verify "$legacy_ref^{commit}")" = "$CORE_TARGET"
-  git update-ref --no-deref -d "$legacy_ref" "$CORE_TARGET"
-  git merge --ff-only "$CORE_TARGET"
-  test "$(git rev-parse HEAD)" = "$CORE_TARGET"
+  advance_checkout
 fi
 checkout_before_mismatch="$(git rev-parse HEAD)"
 
@@ -195,6 +206,13 @@ cd "$RUNNER_TEMP"
 "$py" "$fixture" state mismatch
 cmp "$evidence/state-before.json" "$evidence/state-mismatch.json"
 cd "$checkout"
+if [[ $1 == current-rollback ]]; then
+  # The transaction must use the candidate updater from its first command.
+  prior_release="$(sha256sum /opt/devstack/core-release.json)"
+  advance_checkout
+  test "$(sha256sum /opt/devstack/core-release.json)" = "$prior_release"
+  check_pin_cleanup
+fi
 
 systemd_units=/etc/systemd/system
 core_unit="$systemd_units/devstackd.service"
