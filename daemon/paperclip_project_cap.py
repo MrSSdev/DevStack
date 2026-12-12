@@ -239,8 +239,30 @@ def require_project(project, binding, *, allow_previous):
 
 def prepare(project, intent):
     directory = state_directory()
-    directory.parent.mkdir(mode=0o700, exist_ok=True)
-    sessions.private_directory(directory.parent)
+    base = directory.parent
+    if not os.path.lexists(base):
+        from paperclip_maintenance import read as admission
+
+        # First use under the controller registry lock. Publishing a cap
+        # must not create the state root ahead of its authoritative journal.
+        sessions.private_directory(base.parent)
+        journal = sessions.Journal(base, recover=False)
+        fence = admission()
+        if fence['mode'] == 'draining' or fence['targets'] != []:
+            raise sessions.SessionError('Paperclip admission evidence requires administrator recovery')
+        sessions.require_tracked_resources(journal)
+        journal.commit(journal.hot, journal.archive)
+    else:
+        from paperclip_admin import hot_records
+
+        # No backfill or recovery in cap preparation. The hot reader checks
+        # the file without publishing a prepared index or parking evidence.
+        sessions.private_directory(base)
+        try:
+            os.close(sessions.private_file(base / 'journal.json', sessions.MAX_JOURNAL))
+        except FileNotFoundError:
+            raise sessions.SessionError('Executor journal requires administrator recovery') from None
+        hot_records()
     directory.mkdir(mode=0o700, exist_ok=True)
     sessions.private_directory(directory)
     sessions.sync_directory(directory.parent)
