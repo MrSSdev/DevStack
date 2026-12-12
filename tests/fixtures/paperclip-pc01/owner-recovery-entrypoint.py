@@ -193,6 +193,8 @@ def orchestrate(launcher, root, config, commit):
     require_health = launcher.require_healthy_before_reopen
     health_started = []
     hold = root / 'hold-core'
+    health_body = root / 'health.json'
+    saw_starting = False
     https = None
 
     def observe_health_wait(deadline):
@@ -201,7 +203,7 @@ def orchestrate(launcher, root, config, commit):
         require_health(deadline)
 
     def run(args, *, seconds=5, request=None):
-        nonlocal https
+        nonlocal https, saw_starting
         if args[0] == '/usr/bin/curl':
             https = fixture_https_command(args, root, database_pid)
             # Keep the actual listener absent during the first window. During
@@ -209,12 +211,22 @@ def orchestrate(launcher, root, config, commit):
             # the previous 8-second window, without intercepting curl's result.
             if len(health_started) == 2 and time.monotonic() - health_started[-1] >= 8.25:
                 hold.unlink(missing_ok=True)
+            health_body.unlink(missing_ok=True)
             result = original_run(https, seconds=seconds, request=request)
+            if result != b'200':
+                return result
             if health_started:
                 elapsed = time.monotonic() - health_started[-1]
                 assert 8 < elapsed < launcher.RESTORE_HEALTH_SECONDS
-            subprocess.run(['/usr/bin/bash', str(BROWSER_FIXTURE), '--fixture-health', '/usr/bin/python3',
-                            str(root / 'health.json'), commit], check=True, timeout=3)
+            check = subprocess.run(['/usr/bin/bash', str(BROWSER_FIXTURE), '--fixture-health', '/usr/bin/python3',
+                                    str(health_body), commit], check=False, timeout=3)
+            if check.returncode == os.EX_TEMPFAIL:
+                # The pinned listener can serve HTTP 200 before startup recovery finishes.
+                if not saw_starting:
+                    print('Fixture Core health: status=starting, pinned identity matched', flush=True)
+                    saw_starting = True
+                raise launcher.Refused('Fixture Core startup is still in progress')
+            assert check.returncode == 0, 'Fixture Core health validation failed'
             if not https_checks:
                 wrong_sni = [v.replace(HTTPS_HOST, 'other-owner-fixture.invalid') for v in https]
                 refused = subprocess.run(wrong_sni, cwd='/', env=launcher.ENV, stdin=subprocess.DEVNULL,
