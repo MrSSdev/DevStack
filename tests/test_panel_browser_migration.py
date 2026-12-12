@@ -231,6 +231,7 @@ exec /usr/bin/ln "$@"
         updater = (ROOT / 'scripts/apply-update.sh').read_text()
         start = updater.index('rollback() {')
         stop = updater.index("trap 'rollback ", start)
+        identity = updater[updater.index('payload_identity() {'):start]
         rollback = updater[start:stop].replace('/opt/devstack', str(installed))
         publication = updater[updater.index('  browser_publication_release="$(browser_step'):
                               updater.index("\nfi", updater.index('  browser_publication_release="$(browser_step'))]
@@ -263,6 +264,9 @@ prior_dir="$scratch/old-core"
 clean_prior_dir="$scratch/no-clean-copy"
 mkdir "$prior_dir"
 touch "$prior_dir/previous"
+payload_before_rename="$(payload_identity "$prior_dir")"
+staged_payload_before_rename="$(payload_identity "$INSTALLED")"
+next_unit_digest=''
 exec {executor_lock_fd}<>"$scratch/executor"
 exec {project_lock_fd}<>"$scratch/project"
 flock -x "$executor_lock_fd"
@@ -303,7 +307,7 @@ browser_step() {
     esac
 }
 """
-        scenario = setup + rollback + "\ntrap 'rollback \"$?\"' ERR\n" + publication + '\n' + health_gate
+        scenario = identity + setup + rollback + "\ntrap 'rollback \"$?\"' ERR\n" + publication + '\n' + health_gate
         result = subprocess.run(['bash', '-s'], input=scenario,
                                 env={**os.environ, 'PATH': str(self.bin) + ':/usr/bin:/bin',
                                      'ROOT': str(self.root), 'BACKUP': str(self.backup),
