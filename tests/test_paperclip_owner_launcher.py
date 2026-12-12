@@ -78,6 +78,28 @@ class SystemdProperties(unittest.TestCase):
             self.assertEqual(launcher.properties(launcher.DB)['EnvironmentFiles'], '')
 
 
+class NativeJobCommand(unittest.TestCase):
+    def test_strips_loader_overrides_before_running_node(self):
+        config = {
+            'service_user': 'fixture-core', 'working_directory': '/opt/fixture-core',
+            'node': '/opt/fixture-node/bin/node', 'module': '/opt/fixture-core/server/dist/worker.js',
+            'environment_files': ['/etc/fixture-core.env', '/etc/fixture-secret.env'],
+            'pg_socket': '/run/fixture-db', 'pg_port': '17432', 'socket_id': '1:2',
+        }
+        loader = Path('/opt/fixture-core/node_modules/pinned/loader.mjs')
+        payload = b'{"email":"fixture@example.invalid"}\n'
+        with (patch.object(launcher, 'recovery_loader', return_value=loader),
+              patch.object(launcher, 'run', return_value=launcher.READY) as run):
+            self.assertEqual(launcher.native_job(config, payload, preflight=True), launcher.READY)
+        args, = run.call_args.args
+        cleared, = [arg.split('=', 2)[2].split() for arg in args
+                    if arg.startswith('--property=UnsetEnvironment=')]
+        self.assertEqual(set(cleared), {'NODE_OPTIONS', 'NODE_PATH', 'DEBUG', 'NODE_DEBUG', 'PGOPTIONS',
+                                        'TSX_TSCONFIG_PATH', 'ESBUILD_BINARY_PATH'})
+        self.assertEqual(args[-5:], [config['node'], '--import', str(loader), config['module'], '--check-idle'])
+        self.assertEqual(run.call_args.kwargs['request'], payload)
+
+
 class Bridge:
     def __init__(self):
         self.admission_state = INITIAL.copy()
