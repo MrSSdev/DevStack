@@ -17,6 +17,67 @@ DB_WITNESS = 'a' * 32
 launcher.bind_units({key: f'fixture-{key}.service' for key in ('core', 'db', 'bridge', 'tls')})
 
 
+class SystemdProperties(unittest.TestCase):
+    APP = '/opt/fixture-core'
+    FILES = ['/etc/fixture-core.env', '/etc/fixture-secret.env']
+    CONFIG = {'service_user': 'fixture-core', 'tls_user': 'fixture-tls',
+              'working_directory': APP, 'environment_files': FILES}
+    ROWS = [path + ' (ignore_errors=no)' for path in FILES]
+
+    def reply(self, unit, rows=None):
+        needs_core = unit in (launcher.TLS, launcher.BRIDGE)
+        values = {
+            'Id': unit, 'LoadState': 'loaded', 'ActiveState': 'active', 'SubState': 'running',
+            'MainPID': '1', 'ControlPID': '0', 'ControlGroup': '/system.slice/' + unit,
+            'InvocationID': DB_WITNESS,
+            'User': 'fixture-tls' if unit == launcher.TLS else 'fixture-core',
+            'WorkingDirectory': self.APP if unit == launcher.CORE else '',
+            'Requires': launcher.DB if unit == launcher.CORE else '', 'Wants': '',
+            'BindsTo': launcher.CORE if needs_core else '', 'PartOf': '', 'PropagatesStopTo': '',
+            'StopWhenUnneeded': 'no', 'KillMode': 'control-group', 'Triggers': '', 'TriggeredBy': '',
+            'FragmentPath': '/etc/systemd/system/' + unit, 'DropInPaths': '',
+        }
+        if rows is None:
+            rows = self.ROWS if unit == launcher.CORE else []
+        return ('\n'.join([f'{k}={v}' for k, v in values.items()]
+                          + [f'EnvironmentFiles={row}' for row in rows]) + '\n').encode()
+
+    def capture(self, core_rows):
+        def show(action, *args):
+            self.assertEqual(action, 'show')
+            unit = args[-1]
+            return self.reply(unit, core_rows if unit == launcher.CORE else [])
+
+        with (patch.object(launcher, 'systemctl', side_effect=show),
+              patch.object(launcher, 'require_safe_file')):
+            return launcher.capture(self.CONFIG)
+
+    def test_systemd_259_split_rows_and_legacy_joined_are_equivalent(self):
+        split = self.capture(self.ROWS)
+        self.assertEqual(split, self.capture([' '.join(self.ROWS)]))
+        for unit in (launcher.DB, launcher.BRIDGE, launcher.TLS):
+            self.assertEqual(split[unit]['EnvironmentFiles'], '')
+
+    def test_core_requires_the_entire_exact_ordered_environment_list(self):
+        cases = ([], [''], self.ROWS[:1], self.ROWS[::-1], self.ROWS + self.ROWS[:1],
+                 self.ROWS + ['/etc/extra.env (ignore_errors=yes)'],
+                 [self.ROWS[0] + ' stray ' + self.ROWS[1]], self.ROWS + [''],
+                 [''] + self.ROWS, ['', ''])
+        for rows in cases:
+            with self.subTest(rows=rows), self.assertRaises(launcher.Refused):
+                self.capture(rows)
+
+    def test_other_property_checks_remain_strict(self):
+        original = self.reply(launcher.DB)
+        for bad in (original + b'User=fixture-core\n', original.replace(b'TriggeredBy=\n', b''),
+                    original + b'Unknown=\n', original.replace(b'Id=fixture-db', b'Id=other-db')):
+            with (self.subTest(bad=bad), patch.object(launcher, 'systemctl', return_value=bad),
+                  self.assertRaises(launcher.Refused)):
+                launcher.properties(launcher.DB)
+        with patch.object(launcher, 'systemctl', return_value=self.reply(launcher.DB, [''])):
+            self.assertEqual(launcher.properties(launcher.DB)['EnvironmentFiles'], '')
+
+
 class Bridge:
     def __init__(self):
         self.admission_state = INITIAL.copy()

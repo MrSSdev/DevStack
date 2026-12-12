@@ -123,8 +123,16 @@ def properties(unit):
     data = {}
     for line in output.splitlines():
         key, separator, value = line.partition('=')
-        require(separator and key in fields and key not in data)
-        data[key] = value
+        require(separator and key in fields)
+        if key in data:
+            # systemd 259 can emit one row per EnvironmentFile; the order
+            # is significant. No other property may occur more than once.
+            require(key == 'EnvironmentFiles' and data[key] and value)
+            data[key] += ' ' + value
+        else:
+            data[key] = value
+    # An empty list need not be emitted by systemd for a unit.
+    data.setdefault('EnvironmentFiles', '')
     require(set(data) == set(fields) and data['Id'] == unit)
     return data
 
@@ -301,8 +309,10 @@ def capture(config):
             and primary['StopWhenUnneeded'] == database['StopWhenUnneeded'] == 'no'
             and not set(STOPPABLE).intersection(database['PartOf'].split())
             and all(DB not in values[unit]['PropagatesStopTo'].split() for unit in STOPPABLE))
-    declarations = re.findall(r'(/[^\s]+) \(ignore_errors=no\)', primary['EnvironmentFiles'])
-    require(declarations == config['environment_files'])
+    # Compare the entire normalized declaration list, not just the matches:
+    # no extra entries, optional files, ignored text, or reordering.
+    declarations = ' '.join(path + ' (ignore_errors=no)' for path in config['environment_files'])
+    require(primary['EnvironmentFiles'] == declarations)
     for unit in (BRIDGE, TLS):
         require(CORE in values[unit]['BindsTo'].split())
     for unit in RESTARTABLE:
