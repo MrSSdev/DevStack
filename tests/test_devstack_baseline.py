@@ -270,10 +270,11 @@ class BaselineTests(unittest.TestCase):
         self.backup = Path(directory.name)
         self.tree = self.backup / 'installed'
         assets = self.tree / 'public/assets'
-        assets.mkdir(parents=True)
+        for path in (self.tree, assets.parent, assets, self.tree / 'daemon', self.tree / 'framework-installers'):
+            self.fixture_directory(path)
         self.asset = assets / 'index-build.js'
-        self.asset.write_text('fixture bundle')
-        (self.tree / 'public/index.html').write_text('<div id="root"></div>')
+        self.fixture_file(self.asset, b'fixture bundle')
+        self.fixture_file(self.tree / 'public/index.html', b'<div id="root"></div>')
         tracked = []
         names = [*(f'installed-file-{i}' for i in range(41)),
                  'daemon/project_pilot.py', 'framework-installers/common.py']
@@ -281,8 +282,7 @@ class BaselineTests(unittest.TestCase):
             content = name.encode()
             if name.endswith('.py'):
                 content = b'# unchanged baseline code\n'
-            (self.tree / name).parent.mkdir(exist_ok=True)
-            (self.tree / name).write_bytes(content)
+            self.fixture_file(self.tree / name, content)
             tracked.append((name, hashlib.sha256(content).digest()))
         self.enterContext(patch.object(baseline, 'BASELINE', baseline.fingerprint(tracked)))
 
@@ -298,8 +298,16 @@ class BaselineTests(unittest.TestCase):
 
         self.enterContext(patch.object(baseline, 'protected', side_effect=protected))
         seal = self.backup / baseline.SEAL
-        seal.write_text(baseline.baseline_digest(self.tree) + '\n')
-        seal.chmod(0o600)
+        self.fixture_file(seal, (baseline.baseline_digest(self.tree) + '\n').encode(), mode=0o600)
+
+    # Match the protected installation modes even under the updater's umask.
+    def fixture_directory(self, path):
+        path.mkdir(exist_ok=True)
+        path.chmod(0o755)
+
+    def fixture_file(self, path, content, *, mode=0o644):
+        path.write_bytes(content)
+        path.chmod(mode)
 
     def test_exact_snapshot_and_modified_generated_assets(self):
         baseline.verify_backup(self.backup, self.tree)
@@ -335,14 +343,16 @@ class BaselineTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     protected_path(self.asset, directory=False, mode=0o644)
 
-    def cache(self):
-        source = self.tree / 'daemon/project_pilot.py'
-        return Path(py_compile.compile(str(source), doraise=True))
+    def cache(self, source='daemon/project_pilot.py'):
+        bytecode = Path(py_compile.compile(str(self.tree / source), doraise=True))
+        bytecode.parent.chmod(0o755)
+        bytecode.chmod(0o644)
+        return bytecode
 
     def reviewed_fixture(self):
-        source = self.tree / 'daemon/paperclip_pc01.py'
-        source.write_text('raise RuntimeError("cache is fixture data")\n')
-        bytecode = Path(py_compile.compile(str(source), doraise=True))
+        source = 'daemon/paperclip_pc01.py'
+        self.fixture_file(self.tree / source, b'raise RuntimeError("cache is fixture data")\n')
+        bytecode = self.cache(source)
         rendered = {'public/index.html', 'public/assets/index-build.js'}
         files, _ = baseline.protected_tree(self.tree, omit={'daemon/__pycache__'})
         self.enterContext(patch.object(baseline, 'CORE_702_TRACKED', baseline.fingerprint(
@@ -350,15 +360,15 @@ class BaselineTests(unittest.TestCase):
         self.enterContext(patch.object(baseline, 'CORE_702_PUBLIC', baseline.fingerprint(
             (name, files[name]) for name in rendered)))
         record = self.tree / 'core-release.json'
-        record.write_text(json.dumps({'schema': 1, 'version': '0.2.0', 'revision': baseline.CORE_702,
-                                      'source': 'git', 'indexSha256': files['public/index.html'].hex()}))
+        release = {'schema': 1, 'version': '0.2.0', 'revision': baseline.CORE_702,
+                   'source': 'git', 'indexSha256': files['public/index.html'].hex()}
+        self.fixture_file(record, json.dumps(release).encode())
         self.enterContext(patch.object(baseline, 'CORE_702_RECORD', hashlib.sha256(record.read_bytes()).hexdigest()))
         optional = {}
         for name, (mode, _) in baseline.CORE_702_OPTIONAL.items():
             path = self.tree / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(name.encode())
-            path.chmod(mode)
+            self.fixture_directory(path.parent)
+            self.fixture_file(path, name.encode(), mode=mode)
             optional[name] = (mode, hashlib.sha256(path.read_bytes()).hexdigest())
         self.enterContext(patch.object(baseline, 'CORE_702_OPTIONAL', optional))
         return record, bytecode
@@ -395,8 +405,8 @@ class BaselineTests(unittest.TestCase):
                     baseline.legacy_snapshot(self.tree)
                 path.write_bytes(original)
         extra = self.tree / 'unexpected/manifest.js'
-        extra.parent.mkdir()
-        extra.write_text('unclassified provider file')
+        self.fixture_directory(extra.parent)
+        self.fixture_file(extra, b'unclassified provider file')
         with self.assertRaisesRegex(ValueError, 'payload does not match'):
             baseline.legacy_snapshot(self.tree)
         extra.unlink()
@@ -411,8 +421,7 @@ class BaselineTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Unsafe baseline path'):
             baseline.legacy_snapshot(self.tree)
         runner.unlink()
-        runner.write_bytes(original)
-        runner.chmod(0o755)
+        self.fixture_file(runner, original, mode=0o755)
         real_open = Path.open
 
         def fake_mountinfo(path, *args, **kwargs):
@@ -433,7 +442,7 @@ class BaselineTests(unittest.TestCase):
         flags = SimpleNamespace(isolated=1, no_site=1)
         with (patch.object(baseline, 'INSTALLED', self.tree), patch.object(baseline.os, 'geteuid', return_value=1000),
               patch.object(baseline.sys, 'flags', flags)):
-            record.write_text(json.dumps(release))
+            self.fixture_file(record, json.dumps(release).encode())
             self.assertEqual(baseline.main(['validate-update-source']), 0)
             for operation in (['capture-update', 'update-12345678'], ['verify-update-source', 'clean']):
                 with self.assertRaisesRegex(ValueError, 'requires root'):
@@ -454,8 +463,8 @@ class BaselineTests(unittest.TestCase):
                 self.assertFalse(destination.exists())
             record.unlink()
             companion = self.tree / 'scripts/core-release.py'
-            companion.parent.mkdir()
-            companion.write_text('# cache-free release requires its record\n')
+            self.fixture_directory(companion.parent)
+            self.fixture_file(companion, b'# cache-free release requires its record\n')
             with self.assertRaises(FileNotFoundError):
                 baseline.main(['validate-update-source'])
 
@@ -496,7 +505,7 @@ class BaselineTests(unittest.TestCase):
 
     def test_session_aware_predecessor_uses_a_distinct_cache_migration_digest(self):
         for i in range(5):
-            (self.tree / f'session-release-{i}').write_text('#58 fixture')
+            self.fixture_file(self.tree / f'session-release-{i}', b'#58 fixture')
         files, _ = baseline.protected_tree(self.tree)
         tracked = {name: digest for name, digest in files.items()
                    if not name.startswith('public/')}
