@@ -43,7 +43,24 @@ try {
     Assert-True (@(Get-ChildItem -LiteralPath (Join-Path $root 'Hosts') -Filter 'task-before-*.xml').Count -eq 1) 'Repeat switch created a backup'
     Set-DevStackHostsTaskRelease $one $user $ps (Get-DevStackHostsTask)
     Assert-True ((Get-DevStackHostsTask).Actions[0].Arguments -ceq (Get-DevStackHostsActionArgument (Join-Path $one 'watch-hosts.ps1'))) 'Rollback action not restored'
-    Write-Host 'Protected releases and S4U action-only task switch/rollback: OK.'
+    # Exercise the same raw schtasks XML parser used by the WSL updater on
+    # actual Task Scheduler registrations. Never run either one-shot action.
+    $guard = Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts/check-windows-hosts-cutover.py'
+    $probe = @'
+import runpy, subprocess, sys
+gate = runpy.run_path(sys.argv[1])
+query = [sys.argv[2], '/Query', '/TN', gate['TASK'], '/XML']
+xml = subprocess.run(query, check=True, capture_output=True, timeout=8).stdout
+assert gate['compatible_task'](xml, gate['ROOT']) == (sys.argv[3] == 'canonical')
+'@
+    $scheduler = Join-Path ([Environment]::SystemDirectory) 'schtasks.exe'
+    & python -I -S -B -c $probe $guard $scheduler legacy
+    Assert-True ($LASTEXITCODE -eq 0) 'WSL preflight accepted a previous noncanonical task'
+    $canonical = Publish-DevStackHostsRelease $PSScriptRoot $user
+    Set-DevStackHostsTaskRelease $canonical $user $ps (Get-DevStackHostsTask)
+    & python -I -S -B -c $probe $guard $scheduler canonical
+    Assert-True ($LASTEXITCODE -eq 0) 'WSL preflight rejected the registered v2 payload'
+    Write-Host 'Protected releases, S4U action switch/rollback and actual scheduler XML preflight: OK.'
 } finally {
     $task = Get-DevStackHostsTask
     if ($null -ne $task) { Unregister-ScheduledTask -TaskName 'DevStack Hosts Event Sync' -TaskPath '\' -Confirm:$false }

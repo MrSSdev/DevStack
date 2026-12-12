@@ -16,8 +16,27 @@ previously delivered actions are not rewritten. Paperclip uses the separately
 provisioned [protected browser route](../integrations/paperclip/browser-domain.md).
 
 Windows v2 export publishes only the current verified panel names and
-registered project domains, never the private Runner name. Update older
-Windows bundles through the existing supported setup before cutover. CA
+registered project domains, never the private Runner name. For an existing
+Windows integration, prepare the matching Windows bundle before the first
+Core cutover. The ordinary WSL updater queries the registered one-shot action
+as the signed-in user and checks that its protected action points to the
+versioned v2 payload. A legacy, unexpected or unreadable action on a known
+Windows integration stops a current updater before launcher preparation.
+The privileged deployment entry point repeats that check as the configured
+developer before touching installed Core, including when a previous updater
+is still executing after fetching the new code. That older updater can have
+prepared a Windows launcher already; do not use it as the first step of
+the cutover. Use the existing Windows migration from the verified bundle
+when its prior task is present. If an integrated Windows installation lost
+the task, restore its prior verified task first. Do not edit the Hosts block
+or add a second task. This checks action compatibility, not the current
+Windows account's task ownership or the effect of running it. The Windows
+installer verifies ownership; confirm actual Windows resolution after
+cutover. Native Linux skips the check. In WSL this first-cutover check
+requires the standard Windows drive and interop to be readable. With no
+detected DevStack Windows integration, an absent task does not require
+installing one. An unavailable Windows drive or a query that cannot run is
+not proof that integration is absent. CA
 import stays separate and the existing one-shot task owns the managed
 Hosts block. The Core helper restores the Runner's private Linux-only
 `devstack.test` name to IPv4 loopback at service startup if needed,

@@ -56,6 +56,15 @@ cfg = json.loads(pathlib.Path('/etc/devstack/server.json').read_text())
 if cfg.get('dev_user') != sys.argv[1] or cfg.get('projects_dir') != sys.argv[2] + '/projects':
     sys.exit('DevStack configured owner/project root does not match the updating user.')
 PY
+  # The calling bash may still be running the previous update.sh after git
+  # pull. Enforce the prerequisite again at the actual deployment entry point.
+  # Run the fixed read-only check as the configured developer, not Linux root.
+  hosts_opt_in=disabled
+  if [[ -e /etc/devstack/windows-local-notifications || -L /etc/devstack/windows-local-notifications ]]; then
+    hosts_opt_in=enabled
+  fi
+  /usr/sbin/runuser -u "$dev_user" -- /usr/bin/python3 -I -S -B \
+    "$src/scripts/check-windows-hosts-cutover.py" "$hosts_opt_in"
 fi
 
 # Keep new session starts out of staging, swap, service checks and rollback.

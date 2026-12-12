@@ -142,6 +142,12 @@ if [[ "$branch" == test/windows-local-notifications && "$windows_local" -ne 1 ]]
   exit 2
 fi
 
+# Query the actual registered Windows action as the ordinary user, before
+# building, changing Windows launchers, or retiring the working browser site.
+hosts_opt_in="$local_notification_status"
+if [[ "$windows_local" -eq 1 ]]; then hosts_opt_in=enabled; fi
+/usr/bin/python3 -I -S -B scripts/check-windows-hosts-cutover.py "$hosts_opt_in"
+
 echo '[2/5] Running Python and PHP unit tests and security scan...'
 python3 -m unittest discover -s tests -v
 php tests/php-security.php
