@@ -1,6 +1,7 @@
 """Model-free lifecycle tests. No systemd/Core/DB invocation occurs."""
 from contextlib import contextmanager, redirect_stdout
 import io
+import json
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
@@ -19,6 +20,7 @@ spec = spec_from_loader('fixed_recovery', SourceFileLoader('fixed_recovery', str
 launcher = module_from_spec(spec)
 spec.loader.exec_module(launcher)
 REAL_HEALTH_WAIT = launcher.require_healthy_before_reopen
+REAL_HEALTH_PROBE = launcher.healthy
 INITIAL = {'mode': 'open', 'revision': '0' * 32, 'targets': []}
 DB_WITNESS = 'a' * 32
 launcher.bind_units({key: f'fixture-{key}.service' for key in ('core', 'db', 'bridge', 'tls')})
@@ -42,6 +44,29 @@ class RestoreHealthDeadline(unittest.TestCase):
                 launcher.require_healthy_before_reopen(2 * deadline)
         healthy.assert_called_once_with(seconds=1)
         sleep.assert_called_once_with(.125)
+
+
+class HealthProbe(unittest.TestCase):
+    def test_exact_ready_json_over_verified_https(self):
+        response = b'{\n "status": "ok"\n}\n\n200'
+        with patch.object(launcher, 'run', return_value=response) as run:
+            self.assertEqual(launcher.healthy(seconds=.75), {'status': 'ok'})
+        argv, = run.call_args.args
+        self.assertIn('--cacert', argv)
+        self.assertIn('paperclip.local:443:127.0.0.1', argv)
+        self.assertIn('4096', argv)
+        self.assertNotIn('--insecure', argv)
+        self.assertNotIn('--location', argv)
+        self.assertEqual(run.call_args.kwargs, {'seconds': .75})
+
+    def test_malformed_or_foreign_health_never_qualifies(self):
+        for reply in (
+            b'{"status":"starting"}\n200', b'{"status":"ok"}\n302', b'{"healthy":true}\n200',
+            b'["ok"]\n200', b'<html>ok</html>\n200', b'\xff\n200', b'200',
+            b'{"status":"ok"}' + b' ' * launcher.HEALTH_BODY_BYTES + b'\n200',
+        ):
+            with patch.object(launcher, 'run', return_value=reply), self.assertRaises(launcher.Refused):
+                launcher.healthy()
 
 
 class SystemdProperties(unittest.TestCase):
@@ -221,7 +246,6 @@ class Bridge:
 
 class Model(unittest.TestCase):
     def setUp(self):
-        import json
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         base = Path(self.tmp.name)
@@ -436,6 +460,37 @@ class Model(unittest.TestCase):
         launcher.restore(self.board, self.sessions, self.pilot)
         self.assertEqual(self.bridge.admission_state['mode'], 'open')
         self.assertFalse(self.witness.exists())
+
+    def test_http_200_starting_times_out_closed_and_only_ok_can_restore(self):
+        launcher.fence_and_record(launcher.capture(), self.board, self.sessions, self.pilot)
+        now = 0
+        status = 'starting'
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        def curl(args, *, seconds):
+            self.assertEqual(self.bridge.admission_state['mode'], 'off')
+            self.assertTrue(self.witness.exists())
+            self.assertLessEqual(seconds, 3)
+            return json.dumps({'status': status}).encode() + b'\n200'
+
+        with (patch.object(launcher.time, 'monotonic', side_effect=lambda: now),
+              patch.object(launcher.time, 'sleep', side_effect=advance),
+              patch.object(launcher, 'healthy', REAL_HEALTH_PROBE),
+              patch.object(launcher, 'require_healthy_before_reopen', REAL_HEALTH_WAIT),
+              patch.object(launcher, 'run', side_effect=curl)):
+            with self.assertRaises(launcher.Refused):
+                launcher.restore(self.board, self.sessions, self.pilot)
+            self.assertEqual(now, launcher.RESTORE_HEALTH_SECONDS)
+            self.assertEqual(self.bridge.admission_state['mode'], 'off')
+            self.assertTrue(self.witness.exists())
+            status = 'ok'
+            launcher.restore(self.board, self.sessions, self.pilot)
+        self.assertEqual(self.bridge.admission_state['mode'], 'open')
+        self.assertFalse(self.witness.exists())
+        self.assertEqual(self.bridge.actions, [])
 
     def test_slow_starts_share_one_budget_and_restore_only_can_finish(self):
         launcher.fence_and_record(launcher.capture(), self.board, self.sessions, self.pilot)

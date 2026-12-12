@@ -32,6 +32,7 @@ STATUSES = {'active', 'inactive'}
 UNIT = re.compile(r'[a-z0-9][a-z0-9_-]{0,80}\.service\Z', re.ASCII)
 ACCOUNT = re.compile(r'[a-z_][a-z0-9_-]{0,30}\Z', re.ASCII)
 SAFE_PATH = re.compile(r'/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\Z', re.ASCII)
+HEALTH_BODY_BYTES = 4096
 RESTORE_HEALTH_SECONDS = 16
 RESTORE_SECONDS = 30
 RESTORE_FINAL_SECONDS = 2
@@ -210,11 +211,18 @@ def database_endpoint(config, item):
 def healthy(*, seconds=3):
     result = run([
         '/usr/bin/curl', '--disable', '--silent', '--fail', '--noproxy', '*',
-        '--max-time', '2', '--max-filesize', '4096', '--resolve', 'paperclip.local:443:127.0.0.1',
+        '--max-time', '2', '--max-filesize', str(HEALTH_BODY_BYTES), '--resolve', 'paperclip.local:443:127.0.0.1',
         '--cacert', '/var/lib/devstack/ca/rootCA.pem',
-        '--output', '/dev/null', '--write-out', '%{response_code}', 'https://paperclip.local/api/health',
+        '--write-out', '\n%{response_code}', 'https://paperclip.local/api/health',
     ], seconds=seconds)
-    require(result == b'200')
+    body, separator, code = result.rpartition(b'\n')
+    require(separator and code == b'200' and 0 < len(body) <= HEALTH_BODY_BYTES)
+    try:
+        health = json.loads(body)
+    except (ValueError, RecursionError):
+        raise Refused('Paperclip health response is invalid') from None
+    require(isinstance(health, dict) and health.get('status') == 'ok')
+    return health
 
 
 def recovery_loader(config):

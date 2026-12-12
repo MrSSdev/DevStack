@@ -79,6 +79,7 @@ admission lock. A lost client never authorizes a second reset.
 qualified service recovery is checked before issuing a success receipt.
 Each restore attempt has a shared 30-second monotonic deadline for unit
 inspection and starts, DB checks, verified HTTPS, and final admission.
+Readiness requires HTTPS 200 and a JSON health response with status `ok`.
 The HTTPS check gets at most 16 seconds of that budget, with two seconds
 reserved for admission and the witness. The native transaction keeps its
 8-second runtime limit. The daemon waits up to 45 seconds for the receipt.

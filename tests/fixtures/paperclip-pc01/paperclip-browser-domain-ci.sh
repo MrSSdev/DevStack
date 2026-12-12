@@ -76,25 +76,12 @@ fixture_certificates() (
 
 fixture_health() {
   "$1" -B - "$2" "$3" <<'PY'
-import json, os, sys
-
-try:
-    with open(sys.argv[1]) as f:
-        data = json.load(f)
-except (OSError, ValueError):
-    sys.exit("fixture health: missing or invalid JSON")
-if not isinstance(data, dict):
-    sys.exit("fixture health: expected a JSON object")
-
-expected = {"commit": sys.argv[2], "deploymentMode": "authenticated", "deploymentExposure": "private"}
-mismatches = [field for field, value in expected.items() if data.get(field) != value]
-status = data.get("status")
-if status not in ("ok", "starting"):
-    mismatches.append("status")
-if mismatches:
-    sys.exit("fixture health: mismatched fields " + ", ".join(mismatches))
-if status == "starting":
-    sys.exit(os.EX_TEMPFAIL)
+import json, sys
+with open(sys.argv[1]) as f:
+    data = json.load(f)
+sys.exit(not (data.get("status") == "ok" and data.get("commit") == sys.argv[2]
+              and data.get("deploymentMode") == "authenticated"
+              and data.get("deploymentExposure") == "private"))
 PY
 }
 

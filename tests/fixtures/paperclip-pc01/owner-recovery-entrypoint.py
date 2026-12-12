@@ -61,7 +61,6 @@ def fixture_https_command(args, root, database_pid):
     assert args[:2] == ['/usr/bin/curl', '--disable'] and args[-1] == 'https://paperclip.local/api/health'
     args[args.index('--resolve') + 1] = f'{HTTPS_HOST}:{HTTPS_PORT}:127.0.0.1'
     args[args.index('--cacert') + 1] = str(root / 'ca.pem')
-    args[args.index('--output') + 1] = str(root / 'health.json')
     args[-1] = f'https://{HTTPS_HOST}:{HTTPS_PORT}/api/health'
     args[2:2] = ['--unix-socket', bridge_socket(root)]
     return ['/usr/bin/nsenter', '--target', database_pid, '--net', '--', *args]
@@ -190,11 +189,10 @@ def orchestrate(launcher, root, config, commit):
     diagnostics, receipts = [], []
     original_native_job = launcher.native_job
     original_run = launcher.run
+    probe_health = launcher.healthy
     require_health = launcher.require_healthy_before_reopen
     health_started = []
     hold = root / 'hold-core'
-    health_body = root / 'health.json'
-    saw_starting = False
     https = None
 
     def observe_health_wait(deadline):
@@ -203,7 +201,7 @@ def orchestrate(launcher, root, config, commit):
         require_health(deadline)
 
     def run(args, *, seconds=5, request=None):
-        nonlocal https, saw_starting
+        nonlocal https
         if args[0] == '/usr/bin/curl':
             https = fixture_https_command(args, root, database_pid)
             # Keep the actual listener absent during the first window. During
@@ -211,30 +209,24 @@ def orchestrate(launcher, root, config, commit):
             # the previous 8-second window, without intercepting curl's result.
             if len(health_started) == 2 and time.monotonic() - health_started[-1] >= 8.25:
                 hold.unlink(missing_ok=True)
-            health_body.unlink(missing_ok=True)
-            result = original_run(https, seconds=seconds, request=request)
-            if result != b'200':
-                return result
-            if health_started:
-                elapsed = time.monotonic() - health_started[-1]
-                assert 8 < elapsed < launcher.RESTORE_HEALTH_SECONDS
-            check = subprocess.run(['/usr/bin/bash', str(BROWSER_FIXTURE), '--fixture-health', '/usr/bin/python3',
-                                    str(health_body), commit], check=False, timeout=3)
-            if check.returncode == os.EX_TEMPFAIL:
-                # The pinned listener can serve HTTP 200 before startup recovery finishes.
-                if not saw_starting:
-                    print('Fixture Core health: status=starting, pinned identity matched', flush=True)
-                    saw_starting = True
-                raise launcher.Refused('Fixture Core startup is still in progress')
-            assert check.returncode == 0, 'Fixture Core health validation failed'
-            if not https_checks:
-                wrong_sni = [v.replace(HTTPS_HOST, 'other-owner-fixture.invalid') for v in https]
-                refused = subprocess.run(wrong_sni, cwd='/', env=launcher.ENV, stdin=subprocess.DEVNULL,
-                                         capture_output=True, timeout=3)
-                assert refused.returncode == 60 and refused.stdout == b'000'
-            https_checks.append((state['mode'], result))
-            return result
+            return original_run(https, seconds=seconds, request=request)
         return original_run(args, seconds=seconds, request=request)
+
+    def observe_healthy(*, seconds=3):
+        health = probe_health(seconds=seconds)
+        for field, expected in (('commit', commit), ('deploymentMode', 'authenticated'),
+                                ('deploymentExposure', 'private')):
+            assert health.get(field) == expected, f'Fixture Core health mismatch: {field}'
+        if health_started:
+            elapsed = time.monotonic() - health_started[-1]
+            assert 8 < elapsed < launcher.RESTORE_HEALTH_SECONDS
+        if not https_checks:
+            wrong_sni = [v.replace(HTTPS_HOST, 'other-owner-fixture.invalid') for v in https]
+            refused = subprocess.run(wrong_sni, cwd='/', env=launcher.ENV, stdin=subprocess.DEVNULL,
+                                     capture_output=True, timeout=3)
+            assert refused.returncode == 60 and refused.stdout == b'\n000'
+        https_checks.append((state['mode'], b'200'))
+        return health
 
     def observe_native_job(cfg, payload, preflight):
         if not preflight:
@@ -250,14 +242,18 @@ def orchestrate(launcher, root, config, commit):
             assert https_checks == [('open', b'200')] and state['mode'] == 'off' and https is not None
             result = subprocess.run(https, cwd='/', env=launcher.ENV, stdin=subprocess.DEVNULL,
                                     capture_output=True, timeout=3)
-            assert result.returncode == 7 and result.stdout == b'000'
-            https_checks.append((state['mode'], result.stdout))
+            assert result.returncode == 7 and result.stdout == b'\n000'
+            https_checks.append((state['mode'], b'000'))
             hold.touch(exist_ok=False)
         result = original_native_job(cfg, payload, preflight)
         receipts.append(result)
         return result
 
     launcher.run = run
+    # The fixture initially waits for sockets to bind. Start the operation
+    # only after the already-running Core has finished startup recovery.
+    require_health(time.monotonic() + launcher.RESTORE_HEALTH_SECONDS)
+    launcher.healthy = observe_healthy
     # The real compiled worker must reject this input before any transaction.
     launcher.payload_from_pipe = lambda: b'{"email":"new@example.invalid","new_password":""}\n'
     launcher.read_runtime = lambda: config
