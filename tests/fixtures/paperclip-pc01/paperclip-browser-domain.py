@@ -154,8 +154,8 @@ def assert_event_upgrade_origins(browser, disallowed_origin, ca, path, cookies):
             require(upgraded == (expected == 101), "unexpected live-events Upgrade response header")
 
 
-def assert_board(browser, company_id, password, chromium=None, *, ca, disallowed_origin=None):
-    browser_origin = browser[0]
+def assert_board(browser_endpoint, company_id, password, chromium=None, *, ca, disallowed_origin=None):
+    browser_origin = browser_endpoint[0]
     from playwright.sync_api import sync_playwright  # stdlib checks need no Playwright
 
     with sync_playwright() as pw:
@@ -230,7 +230,7 @@ def assert_board(browser, company_id, password, chromium=None, *, ca, disallowed
             if disallowed_origin is not None:
                 path = f"/api/companies/{company_id}/events/ws"
                 assert_event_upgrade_origins(
-                    browser, disallowed_origin, ca, path, context.cookies(browser_origin + path),
+                    browser_endpoint, disallowed_origin, ca, path, context.cookies(browser_origin + path),
                 )
         finally:
             browser.close()
