@@ -18,6 +18,7 @@ ROOT = Path(os.environ['GITHUB_WORKSPACE'])
 EVIDENCE = Path(os.environ['RUNNER_TEMP']) / 'core-evidence'
 PREVIOUS = os.environ['CORE_PREVIOUS']
 TARGET = os.environ['CORE_TARGET']
+LEGACY_PREVIOUS = 'a4c7cc737746ea81fdc21e03b7de56d0f471bfd3'
 CHECKOUT = Path.home() / 'projects/devstack-source'
 baseline = runpy.run_path(str(ROOT / 'tests/core-baseline.py'))
 smoke = runpy.run_path(str(ROOT / 'tests/project-activation-smoke.py'))
@@ -33,13 +34,13 @@ def evidence(name, data):
 
 def installed(phase, revision):
     assert revision in (PREVIOUS, TARGET), revision
-    legacy = revision == PREVIOUS
+    legacy = revision == LEGACY_PREVIOUS
     smoke['wait_manager'](legacy=legacy)
     services = ['devstackd', 'nginx', 'php8.5-fpm', 'mariadb', 'redis-server', 'devstack-notifications.timer']
     for unit in services:
         assert output('systemctl', 'is-active', unit) == 'active', unit
     fingerprint = root_check('fingerprint')
-    if revision == PREVIOUS:
+    if legacy:
         version = '0.1.0'
         assert not (LIVE / 'core-release.json').exists()
         if phase == 'previous':
@@ -47,20 +48,28 @@ def installed(phase, revision):
         else:
             assert phase in ('mismatch', 'restored') and Path('previous-tree').read_text() == fingerprint
     else:
-        assert revision == TARGET == output('git', '-C', CHECKOUT, 'rev-parse', 'HEAD')
-        assert not output('git', '-C', CHECKOUT, 'status', '--porcelain')
-        version = json.loads((CHECKOUT / 'frontend/package.json').read_bytes())['version']
-        core = runpy.run_path(str(CHECKOUT / 'scripts/core-release.py'))
-        mapping = core['files'](core['inventory'](CHECKOUT / 'backend/public'))
-        expected = {dest: sha(CHECKOUT / src) for dest, src in mapping.items()}
-        build = json.loads((CHECKOUT / 'backend/core-build.json').read_bytes())
-        release = json.loads((LIVE / 'core-release.json').read_bytes())
-        assert build['files'] == expected and build['release'] == release
+        release_path = LIVE / 'core-release.json'
+        release = json.loads(release_path.read_bytes())
+        release_hash = sha(release_path)
+        if revision == PREVIOUS and phase == 'restored':
+            assert Path('previous-tree').read_text() == fingerprint
+            version = release['version']
+        else:
+            assert revision == output('git', '-C', CHECKOUT, 'rev-parse', 'HEAD')
+            assert not output('git', '-C', CHECKOUT, 'status', '--porcelain')
+            version = json.loads((CHECKOUT / 'frontend/package.json').read_bytes())['version']
+            core = runpy.run_path(str(CHECKOUT / 'scripts/core-release.py'))
+            mapping = core['files'](core['inventory'](CHECKOUT / 'backend/public'))
+            expected = {dest: sha(CHECKOUT / src) for dest, src in mapping.items()}
+            build = json.loads((CHECKOUT / 'backend/core-build.json').read_bytes())
+            assert build['files'] == expected and build['release'] == release
+            expected['core-release.json'] = release_hash
+            actual = {str(path.relative_to(LIVE)): sha(path) for path in LIVE.rglob('*') if path.is_file()}
+            assert actual == expected, sorted(k for k in actual.keys() | expected.keys() if actual.get(k) != expected.get(k))
         assert release == {'schema': 1, 'source': 'git', 'version': version, 'revision': revision,
-                           'indexSha256': expected['public/index.html']}
-        expected['core-release.json'] = sha(LIVE / 'core-release.json')
-        actual = {str(path.relative_to(LIVE)): sha(path) for path in LIVE.rglob('*') if path.is_file()}
-        assert actual == expected, sorted(k for k in actual.keys() | expected.keys() if actual.get(k) != expected.get(k))
+                           'indexSha256': sha(LIVE / 'public/index.html')}
+        if revision == PREVIOUS and phase == 'previous':
+            Path('previous-tree').write_text(fingerprint)
 
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=shutil.which('google-chrome'), chromium_sandbox=True)
@@ -71,7 +80,7 @@ def installed(phase, revision):
         footer = page.locator('main footer')
         expect(footer.get_by_text('PHP 8.5 · localhost', exact=True)).to_be_visible()
         api = page.request.get(origin + '/api/versions')
-        if revision == PREVIOUS:
+        if legacy:
             assert api.status == 404 and 'x-devstack-core' not in dashboard.headers
             expect(footer.get_by_text('DevStack · 0.1.0', exact=True)).to_be_visible()
         else:
@@ -79,15 +88,14 @@ def installed(phase, revision):
             result = api.json()
             assert result['ok'] and result['result']['core'] == {
                 'version': version, 'source': 'git', 'revision': revision}
-            assert dashboard.headers['x-devstack-core'] == expected['core-release.json']
+            assert dashboard.headers['x-devstack-core'] == release_hash
             footer.get_by_text(f'DevStack {version} · {revision[:7]}', exact=True).click()
             expect(footer.get_by_text(revision, exact=True)).to_be_visible()
         browser_panel = {}
-        if phase in ('fresh', 'fresh-updated', 'upgraded', 'later'):
+        if not legacy:
             for retired in ('/', '/api/session', '/manifest.webmanifest', '/sw.js'):
                 assert page.request.get('https://devstack.test' + retired).status == 404, retired
             assert page.request.get('http://devstack.test/', max_redirects=0).status == 404
-            assert dashboard.headers['x-devstack-core'] == expected['core-release.json']
             expect(footer.get_by_text(f'DevStack {version} · {revision[:7]}', exact=True)).to_be_visible()
             # This reserved browser hostname must not proxy the native Runner path.
             runner_path = '/api/runner/v1/connect/12345678-1234-1234-1234-123456789abc'
@@ -103,7 +111,7 @@ def installed(phase, revision):
 
 def state(phase):
     assert phase in ('before', 'mismatch', 'restored', 'upgraded', 'later'), phase
-    smoke['wait_manager'](legacy=phase in ('before', 'mismatch', 'restored'))
+    smoke['wait_manager'](legacy=PREVIOUS == LEGACY_PREVIOUS and phase in ('before', 'mismatch', 'restored'))
     project = Path.home() / 'projects' / SLUG
     db_file = project / 'baseline.sqlite'
     assert smoke['wait_http']('/proof.txt', slug=SLUG).strip() == 'core-baseline'
@@ -134,7 +142,8 @@ if __name__ == '__main__':
         case ['installed', phase, revision]:
             installed(phase, revision)
         case ['seed']:
-            baseline['fixture']('seed', ROOT, wait_manager=lambda: smoke['wait_manager'](legacy=True))
+            baseline['fixture']('seed', ROOT, wait_manager=lambda: smoke['wait_manager'](
+                legacy=PREVIOUS == LEGACY_PREVIOUS))
         case ['state', phase]:
             state(phase)
         case ['backups', count]:

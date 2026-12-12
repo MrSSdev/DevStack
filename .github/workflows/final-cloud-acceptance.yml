@@ -14,6 +14,7 @@ on:
   # Every integrated SHA requires both installed scenarios.
   push:
     branches: [main, main-dot]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -27,10 +28,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: [fresh, upgrade-rollback]
+        scenario: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["current-rollback"]' || '["fresh", "upgrade-rollback"]') }}
     env:
-      CORE_TARGET: ${{ github.sha }}
-      CORE_PREVIOUS: a4c7cc737746ea81fdc21e03b7de56d0f471bfd3
+      CORE_TARGET: ${{ github.event_name == 'workflow_dispatch' && 'b09e8ec462da4680e44403a0ff2679b9e219a941' || github.sha }}
+      CORE_PREVIOUS: ${{ github.event_name == 'workflow_dispatch' && '702005bf1b4afca44397b1a50339b3b41b5c542c' || 'a4c7cc737746ea81fdc21e03b7de56d0f471bfd3' }}
       EVENT_REF: ${{ github.event.pull_request.base.ref && format('refs/heads/{0}', github.event.pull_request.base.ref) || github.event.ref }}
       EVENT_DELETED: ${{ github.event.deleted }}
       EVENT_BEFORE: ${{ github.event.before }}
@@ -46,12 +47,14 @@ jobs:
       - name: Verify the immutable event checkout
         shell: bash
         env:
-          REVISION_MODE: ${{ github.event_name == 'pull_request' && 'candidate' || 'integrated' }}
+          REVISION_MODE: ${{ github.event_name == 'workflow_dispatch' && 'manual' || github.event_name == 'pull_request' && 'candidate' || 'integrated' }}
         run: |
           git merge-base --is-ancestor "$CORE_PREVIOUS" "$CORE_TARGET"
+          git merge-base --is-ancestor "$CORE_TARGET" "$GITHUB_SHA"
           mkdir "$RUNNER_TEMP/core-evidence"
           bash tests/verify-ci-revision.sh "$REVISION_MODE" | tee "$RUNNER_TEMP/core-evidence/revisions.txt"
           printf 'previous=%s\n' "$CORE_PREVIOUS" | tee -a "$RUNNER_TEMP/core-evidence/revisions.txt"
+          printf 'target=%s\n' "$CORE_TARGET" | tee -a "$RUNNER_TEMP/core-evidence/revisions.txt"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24'

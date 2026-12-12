@@ -3,24 +3,36 @@ set -Eeuo pipefail
 source /etc/os-release
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted && $EUID != 0 ]]
 [[ $ID == ubuntu && $VERSION_ID == 26.04 && $(ps -p 1 -o comm=) == systemd ]]
-[[ $# == 1 && ( $1 == fresh || $1 == upgrade-rollback ) ]]
-test "$(git rev-parse HEAD)" = "$CORE_TARGET"
-test "$CORE_TARGET" = "$GITHUB_SHA"
-test "$CORE_PREVIOUS" = a4c7cc737746ea81fdc21e03b7de56d0f471bfd3
+[[ $# == 1 ]]
+[[ $(uname -r | tr '[:upper:]' '[:lower:]') != *microsoft* ]]
+test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+case "$1" in
+  fresh|upgrade-rollback)
+    test "$CORE_TARGET" = "$GITHUB_SHA"
+    test "$CORE_PREVIOUS" = a4c7cc737746ea81fdc21e03b7de56d0f471bfd3
+    ;;
+  current-rollback)
+    test "${GITHUB_EVENT_NAME:-}" = workflow_dispatch
+    test "$CORE_TARGET" = b09e8ec462da4680e44403a0ff2679b9e219a941
+    test "$CORE_PREVIOUS" = 702005bf1b4afca44397b1a50339b3b41b5c542c
+    git merge-base --is-ancestor "$CORE_TARGET" "$GITHUB_SHA"
+    ;;
+  *) exit 2 ;;
+esac
 git merge-base --is-ancestor "$CORE_PREVIOUS" "$CORE_TARGET"
 
 checkout="$HOME/projects/devstack-source"
 fixture="$GITHUB_WORKSPACE/tests/final-cloud-installed.py"
 evidence="$RUNNER_TEMP/core-evidence"
 initial="$CORE_TARGET"
-if [[ $1 == upgrade-rollback ]]; then initial="$CORE_PREVIOUS"; fi
+if [[ $1 != fresh ]]; then initial="$CORE_PREVIOUS"; fi
 test ! -e /opt/devstack
 sudo test ! -e /etc/devstack
 test ! -L /opt && test "$(stat -c %u /opt)" = 0
 sudo chmod go-w /opt
 
 # The normal updater requires this checkout location and local branch name.
-# The VM's only upstream for it is a local repository pinned to this event.
+# The VM's only upstream for it is a local repository pinned to CORE_TARGET.
 git branch final-acceptance-upstream "$CORE_TARGET"
 git branch final-acceptance-unrelated "$CORE_PREVIOUS"
 mkdir -p "$HOME/projects"
@@ -37,8 +49,11 @@ ca=/usr/local/share/ca-certificates/devstack-activation.crt
 sudo install -m 0644 /var/lib/devstack/ca/rootCA.pem "$ca"
 sudo update-ca-certificates
 printf '127.0.0.1 core-baseline.test\n' | sudo tee -a /etc/hosts
-if [[ $1 == upgrade-rollback ]]; then
+if [[ $1 != fresh ]]; then
   printf '127.0.0.1 devstack.test\n' | sudo tee -a /etc/hosts
+fi
+if [[ $1 == current-rollback ]]; then
+  printf '127.0.0.1 devstack.local\n' | sudo tee -a /etc/hosts
 fi
 # Disposable Linux DNS fixture only. It cannot certify WSL/Windows resolution.
 if [[ $1 == fresh ]]; then
@@ -114,9 +129,11 @@ PYTHON
   exit 0
 fi
 
-# Use the accepted E0 inventory for the install that predates Core records.
-mkdir -p legacy-layout/scripts
-git -C "$checkout" show 3db6b7a37cff4b7a8f4862e77b38e048a47b71f8:scripts/core-release.py > legacy-layout/scripts/core-release.py
+if [[ $1 == upgrade-rollback ]]; then
+  # Use the accepted E0 inventory for the install that predates Core records.
+  mkdir -p legacy-layout/scripts
+  git -C "$checkout" show 3db6b7a37cff4b7a8f4862e77b38e048a47b71f8:scripts/core-release.py > legacy-layout/scripts/core-release.py
+fi
 "$py" "$fixture" installed previous "$CORE_PREVIOUS"
 "$py" "$fixture" seed
 "$py" "$fixture" state before
@@ -125,21 +142,23 @@ test "$(git rev-parse HEAD)" = "$CORE_PREVIOUS"
 test "$(git rev-parse '@{upstream}')" = "$CORE_TARGET"
 test -z "$(git status --porcelain)"
 
-# The previous checkout has no SHA option. Verify the trusted fixture origin
-# and advance only the checkout before running the new updater against it.
-if bash scripts/update.sh --expected-sha "$CORE_TARGET" > "$RUNNER_TEMP/legacy-update.log" 2>&1; then
-  echo 'The legacy updater unexpectedly accepted the SHA option.' >&2
-  exit 1
-fi
-grep -F 'Usage: bash scripts/update.sh [--windows-local-notifications]' "$RUNNER_TEMP/legacy-update.log"
-test "$(git rev-parse HEAD)" = "$CORE_PREVIOUS"
 test "$(git remote get-url origin)" = "$GITHUB_WORKSPACE"
-legacy_ref=refs/worktree/devstack-pin/legacy-fixture
-git fetch --no-tags --no-write-fetch-head --refmap= origin "refs/heads/final-acceptance-upstream:$legacy_ref"
-test "$(git rev-parse --verify "$legacy_ref^{commit}")" = "$CORE_TARGET"
-git update-ref --no-deref -d "$legacy_ref" "$CORE_TARGET"
-git merge --ff-only "$CORE_TARGET"
-test "$(git rev-parse HEAD)" = "$CORE_TARGET"
+if [[ $1 == upgrade-rollback ]]; then
+  # Advance only the legacy checkout, whose updater has no SHA option.
+  if bash scripts/update.sh --expected-sha "$CORE_TARGET" > "$RUNNER_TEMP/legacy-update.log" 2>&1; then
+    echo 'The legacy updater unexpectedly accepted the SHA option.' >&2
+    exit 1
+  fi
+  grep -F 'Usage: bash scripts/update.sh [--windows-local-notifications]' "$RUNNER_TEMP/legacy-update.log"
+  test "$(git rev-parse HEAD)" = "$CORE_PREVIOUS"
+  legacy_ref=refs/worktree/devstack-pin/legacy-fixture
+  git fetch --no-tags --no-write-fetch-head --refmap= origin "refs/heads/final-acceptance-upstream:$legacy_ref"
+  test "$(git rev-parse --verify "$legacy_ref^{commit}")" = "$CORE_TARGET"
+  git update-ref --no-deref -d "$legacy_ref" "$CORE_TARGET"
+  git merge --ff-only "$CORE_TARGET"
+  test "$(git rev-parse HEAD)" = "$CORE_TARGET"
+fi
+checkout_before_mismatch="$(git rev-parse HEAD)"
 
 sibling_ref=refs/worktree/devstack-pin/unrelated-fixture
 git update-ref "$sibling_ref" "$CORE_PREVIOUS" ''
@@ -169,7 +188,7 @@ grep -F "Expected Core SHA $CORE_PREVIOUS, but the fetched upstream is $CORE_TAR
   "$RUNNER_TEMP/update-mismatch.log" | tee "$evidence/update-mismatch.txt"
 test "$(git rev-parse --verify 'FETCH_HEAD^{commit}')" = "$CORE_PREVIOUS"
 check_pin_cleanup
-test "$(git rev-parse HEAD)" = "$CORE_TARGET"
+test "$(git rev-parse HEAD)" = "$checkout_before_mismatch"
 cd "$RUNNER_TEMP"
 "$py" "$fixture" backups 0
 "$py" "$fixture" installed mismatch "$CORE_PREVIOUS"
@@ -208,6 +227,12 @@ watchdog_witness() {
 
 watchdog_witness before "$CORE_PREVIOUS"
 grep -Fxq 'WatchdogUSec=0' "$evidence/watchdog-before.txt"
+inventory=/var/lib/devstack/panel-domains.json
+if [[ $1 == current-rollback ]]; then
+  sudo /usr/bin/python3 -I -B /opt/devstack/scripts/list-domains.py --panel-domains-v2 \
+    | grep -Fx 'devstack.local'
+  browser_before="$(sudo sha256sum "$inventory" /etc/devstack/certs/devstack.local.pem)"
+fi
 cp "$unit" "$RUNNER_TEMP/notification-unit"
 restore_unit() {
   sudo install -m 0644 "$RUNNER_TEMP/notification-unit" "$unit"
@@ -286,15 +311,24 @@ cmp "$evidence/state-before.json" "$evidence/state-restored.json"
 watchdog_witness restored "$CORE_PREVIOUS"
 cmp "$evidence/protected-units-before.txt" "$evidence/protected-units-restored.txt"
 cmp "$evidence/watchdog-before.txt" "$evidence/watchdog-restored.txt"
-# The previous, rolled-back releases never gained the browser vhost.
-sudo test ! -e /var/lib/devstack/panel-domains.json
-sudo test ! -e /etc/nginx/sites-enabled/devstack-browser-local.conf
+if [[ $1 == upgrade-rollback ]]; then
+  # The historical predecessor did not have a browser vhost or receipt.
+  sudo test ! -e "$inventory"
+  sudo test ! -e /etc/nginx/sites-enabled/devstack-browser-local.conf
+else
+  sudo test -L /etc/nginx/sites-enabled/devstack-browser-local.conf
+  test "$(sudo sha256sum "$inventory" /etc/devstack/certs/devstack.local.pem)" = "$browser_before"
+  sudo /usr/bin/python3 -I -B /opt/devstack/scripts/list-domains.py --panel-domains-v2 \
+    | grep -Fx 'devstack.local'
+fi
 legacy_ca="$(sudo sha256sum /var/lib/devstack/ca/rootCA.pem)"
 legacy_leaf="$(sudo sha256sum /etc/devstack/certs/devstack.pem)"
 (cd "$checkout" && bash scripts/update.sh --expected-sha "$CORE_TARGET" && check_pin_cleanup)
 "$py" "$fixture" backups 2
 # Disposable Linux DNS only; production Windows entries come from Hosts Event Sync.
-printf '127.0.0.1 devstack.local\n' | sudo tee -a /etc/hosts
+if [[ $1 == upgrade-rollback ]]; then
+  printf '127.0.0.1 devstack.local\n' | sudo tee -a /etc/hosts
+fi
 "$py" "$fixture" installed upgraded "$CORE_TARGET"
 watchdog_witness upgraded "$CORE_TARGET"
 grep -Fxq 'NotifyAccess=main' "$evidence/watchdog-upgraded.txt"
@@ -314,6 +348,7 @@ cmp <(printf '%s\n' "$legacy_leaf") <(sudo sha256sum /etc/devstack/certs/devstac
 cmp "$evidence/state-before.json" "$evidence/state-upgraded.json"
 echo "PASS: SHA mismatch left $CORE_PREVIOUS installed, rollback restored it, and pinned retry installed $CORE_TARGET with preserved state" |
   tee "$evidence/upgrade-result.txt"
+if [[ $1 == current-rollback ]]; then exit 0; fi
 
 # Exercise the ordinary updater with PC-01 already installed. The later
 # source commit and upstream ref exist only in this disposable runner.
