@@ -19,7 +19,8 @@ from email.message import EmailMessage
 
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, expect, sync_playwright
 
-BASE = 'https://devstack.test'
+BASE = 'https://devstack.local'
+EXTERNAL_HTTP = re.compile(rf'^(?!{re.escape(BASE)}(?:[/?#]|$))https?://', re.I)
 OUT = pathlib.Path('browser-results')
 HTML_SUBJECT = 'HTML fixture — Zażółć gęślą jaźń'
 FIXTURE_LINK = 'https://example.invalid/reset?token=a%2Fb&signature=c%3D'
@@ -110,7 +111,7 @@ class BrowserAcceptance(unittest.TestCase):
         # Independent network guard. Nothing external is allowed to leave
         # this browser context, even if the application's CSP regresses.
         # Context routing also covers requests from sandboxed child frames.
-        self.context.route(re.compile(r'^https?://(?!devstack\.test(?:/|$))', re.I), self.guard_external_request)
+        self.context.route(EXTERNAL_HTTP, self.guard_external_request)
         self.csrf = self.context.request.get(BASE + '/api/session').json()['csrf']
         login = self.post('/api/login', {'password':os.environ['DEVSTACK_E2E_PASSWORD']})
         self.assertEqual(login.status, 200, login.text())

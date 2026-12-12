@@ -25,17 +25,17 @@ DAEMON = ('devstackd.py', 'llama_cpp_protocol.py', 'llama_cpp_transport.py', 'lo
           'wsl_ca.py', 'project_frameworks.py', 'extension_manifest.py',
           'extension_instructions.py', 'extension_instruction_worker.py', 'project_isolation_preflight.py',
           'project_pilot.py', 'project_executor.py', 'project_registered_executor.py',
-          'project_executor_sessions.py', 'paperclip_pc01.py', 'paperclip_admin.py', 'paperclip_project_cap.py', 'paperclip_maintenance.py', 'paperclip_codex_fixture.py', 'paperclip_native_exec.py', 'paperclip_native_owner.py', 'project_workspace.py', 'project_browser.py',
+          'project_executor_sessions.py', 'paperclip_pc01.py', 'paperclip_admin.py', 'paperclip_project_cap.py', 'paperclip_maintenance.py', 'paperclip_codex_fixture.py', 'paperclip_native_exec.py', 'paperclip_native_owner.py', 'paperclip_native_lifetime.py', 'project_workspace.py', 'project_browser.py',
           'programmer_browser.cjs', 'programmer_browser_client.cjs', 'project_runtime_identity.py', 'project_idmap.py',
           'project_mounts.py', 'project_access.py', 'project_data_views.py', 'project_runtime.py',
           'project_http.py', 'project_lifecycle.py', 'managed_services.py', 'service-catalog.json',
-          'windows_widgets_version.py')
+          'windows_widgets_version.py', 'panel_domains.py', 'panel_routing.py')
 SCRIPTS = ('notifications-worker.php', 'devstack-notifications.service', 'devstack-notifications.timer',
            'devstackd.service', 'devstack-paperclip.socket', 'devstack-paperclip-instance.service',
            'devstack-paperclip-native.socket', 'devstack-paperclip-native-instance.service', 'devstack-paperclip-native-nginx.conf',
            'apply-update.sh', 'devstack-baseline.py', 'list-domains.py',
            'watch-domains.py', 'set-password.php', 'configure-auth.php', 'core-release.py',
-           'read-windows-widgets.ps1')
+           'read-windows-widgets.ps1', 'devstack-browser-local-nginx.conf', 'install-browser-local.sh')
 INSTALLERS = ('README.md', 'catalog.json', 'common.py', 'registry.py', 'runner.py',
               'laravel/README.md', 'laravel/__init__.py', 'laravel/adapter.py')
 STATIC = ('index.html', 'sw.js', 'manifest.webmanifest', 'pwa/icon-192.png',
@@ -214,8 +214,9 @@ def check_dashboard(target):
     record = regular_bytes(target, RELEASE_RECORD)
     if not valid_release(json.loads(record)):
         raise ValueError('Invalid installed Core record')
-    response = subprocess.check_output(['curl', '-kfsSi', '--noproxy', '*', '--max-time', '8',
-                                        '--resolve', 'devstack.test:443:127.0.0.1', 'https://devstack.test/'])
+    response = subprocess.check_output(['curl', '-fsSi', '--noproxy', '*', '--max-time', '8',
+                                        '--cacert', '/var/lib/devstack/ca/rootCA.pem',
+                                        '--resolve', 'devstack.local:443:127.0.0.1', 'https://devstack.local/'])
     headers, _, body = response.partition(b'\r\n\r\n')
     if (b'x-devstack-core: ' + digest(record).encode() not in headers.lower().splitlines()
             or b'<div id="root"></div>' not in body):

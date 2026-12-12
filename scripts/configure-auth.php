@@ -62,7 +62,7 @@ try {
                 throw new RuntimeException('Explicit confirmation required: --i-understand-local-risk');
             }
             save_mode('disabled');
-            echo "WARNING: Passwordless mode enabled. Anyone with local access to devstack.test can administer DevStack.\n";
+            echo "WARNING: Passwordless mode enabled. Anyone with local access to the DevStack panel can administer DevStack.\n";
             break;
         case '--allow-local-installers':
             if (count($argv) !== 3 || ($argv[2] ?? '') !== '--i-understand-local-risk') {

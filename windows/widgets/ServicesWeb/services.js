@@ -13,7 +13,7 @@
  const cacheKey='devstack-services-view-1-'+session;
  // client is a correlation ID, never an authentication or confirmation token.
  const client=(()=>{try{const c=globalThis.crypto;if(typeof c?.randomUUID==='function')return c.randomUUID();if(c?.getRandomValues)return Array.from(c.getRandomValues(new Uint32Array(4))).join('-');}catch{}return 'page-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2);})();
- const state={phase:'checking',active:false,canControl:false,canNavigate:false,services:[],projectCount:null,integration:'unavailable',checkedAt:null,confirmation:null,confirmService:null,confirmUntil:0,busy:null,restartStatus:null,message:'',revision:-1,cached:false,layout:null};
+ const state={phase:'checking',active:false,canControl:false,canNavigate:false,panelHost:null,services:[],projectCount:null,integration:'unavailable',checkedAt:null,confirmation:null,confirmService:null,confirmUntil:0,busy:null,restartStatus:null,message:'',revision:-1,cached:false,layout:null};
  let seq=0,countdownTimer=null,responseTimer=null,noticeTimer=null,infoService=null,infoReturnFocus=null;
  function bindBridge(){
    const candidate=window.chrome?.webview;
@@ -99,8 +99,8 @@
    readState().then(()=>{if(!document.hidden&&!closedByHost){send('ready');scheduleFallback(1500);}});
  }
  const defs=[
-  {id:'nginx',name:'Nginx',description:'Serwer WWW i lokalne połączenia HTTPS.',probe:'HTTPS (całe żądanie)',endpoint:'devstack.test/api/session'},
-  {id:'php',name:'PHP-FPM',description:'Procesy wykonujące aplikacje PHP.',probe:'HTTPS/PHP (całe żądanie)',endpoint:'devstack.test/api/session'},
+  {id:'nginx',name:'Nginx',description:'Serwer WWW i lokalne połączenia HTTPS.',probe:'HTTPS (całe żądanie)',endpoint:'HTTPS'},
+  {id:'php',name:'PHP-FPM',description:'Procesy wykonujące aplikacje PHP.',probe:'HTTPS/PHP (całe żądanie)',endpoint:'HTTPS'},
   {id:'mariadb',name:'MariaDB',description:'Baza danych lokalnych projektów.',probe:'TCP (połączenie)',endpoint:'127.0.0.1:3306'},
   {id:'redis',name:'Redis',description:'Pamięć podręczna i kolejki aplikacji.',probe:'TCP (połączenie)',endpoint:'127.0.0.1:6379'}
  ];
@@ -117,7 +117,7 @@
    const old=defs.find(d=>d.id===s.id);
    return {id:s.id,name:old?.name??s.name,description:s.description,selected:s.selected,
     probe:s.probe==='https'?'HTTPS (całe żądanie)':s.probe==='tcp'?'TCP (połączenie)':'Stan systemd',
-    endpoint:s.probe==='https'?'devstack.test/api/session':s.probe==='tcp'?'127.0.0.1:'+s.port:'systemd'};
+    endpoint:s.probe==='https'?'HTTPS':s.probe==='tcp'?'127.0.0.1:'+s.port:'systemd'};
   });
   if(validLayout(next))state.layout=next;
  }
@@ -188,6 +188,7 @@
   else if(state.busy){title='Restart usługi';sub='Pozostałe usługi bez zmian.';glyph='refresh';}
   else if(!total){title='DevStack';sub='Wybierz usługi w ustawieniach panelu.';}
   else if(good<total){title='Sprawdź usługi';sub=`Dostępne usługi: ${good} z ${total}.`;glyph='warning';}
+  if(state.phase==='running'&&!state.cached&&!state.busy&&(!state.panelHost||data('nginx').reachable===false||data('php').reachable===false))sub='Panel devstack.local niedostępny.';
   $('statusTitle').textContent=title;$('statusSub').textContent=sub;$('heroUse').setAttribute('href','#i-'+glyph);
   $('widget').classList.toggle('offline',state.phase==='offline');$('widget').classList.toggle('error',state.phase==='error');
   $('widget').classList.toggle('partial',state.phase==='running'&&good<total);$('widget').classList.toggle('busy',!!state.busy);
@@ -201,10 +202,11 @@
   $('projectSummary').textContent='Łącznie projektów: '+(Number.isInteger(state.projectCount)&&state.projectCount>=0?state.projectCount:'—');
   $('syncTime').textContent=time(state.checkedAt);$('syncButton').disabled=closedByHost||document.hidden||!!state.busy;
   $('footerMode').textContent=state.cached?'Poprzedni odczyt':'Na żądanie';
-  ['addProjectButton','projectsButton'].forEach(id=>{
-   const enabled=connected&&state.active&&state.canNavigate&&!state.cached&&!document.hidden;
+  ['addProjectButton','projectsButton'].forEach((id,index)=>{
+   const enabled=connected&&state.active&&state.canNavigate&&!!state.panelHost&&!state.cached&&!document.hidden;
    $(id).setAttribute('aria-disabled',String(!enabled));$(id).tabIndex=enabled?0:-1;
-   if(enabled)$(id).href=$(id).dataset.url;else $(id).removeAttribute('href');
+   if(enabled)$(id).href='https://devstack.local/#/'+(index===0?'new':'projects');
+   else $(id).removeAttribute('href');
   });
   renderNotice();
   renderInfo();
@@ -215,7 +217,8 @@
   if(!def){closeInfo(false);return;}
   const confirming=allowed&&state.confirmService===infoService&&state.confirmation&&Date.now()<state.confirmUntil;
   $('serviceInfoTitle').textContent=def.name;$('serviceInfoDescription').textContent=def.description;
-  $('serviceInfoBody').innerHTML=`<dl class="detail-table"><dt>Stan</dt><dd>${esc(statusName(infoService))}</dd><dt>Sprawdzane połączenie</dt><dd>${esc(def.probe)}</dd><dt>Cel pomiaru</dt><dd>${esc(def.endpoint)}</dd><dt>Czas odpowiedzi</dt><dd>${finite(m.latencyMs)?number(m.latencyMs,1)+' ms':'—'}</dd><dt>CPU usługi</dt><dd title="100% oznacza jeden procesor logiczny">${finite(m.cpuPercent)?number(m.cpuPercent,1)+'%':'—'}</dd><dt>Pamięć usługi</dt><dd title="MemoryCurrent grupy procesów systemd; obejmuje również pamięć podręczną">${finite(m.memoryBytes)?number(m.memoryBytes/1e6,1)+' MB':'—'}</dd></dl>`;
+  const endpoint=def.endpoint==='HTTPS'?(state.panelHost?'devstack.local/api/session':'Panel devstack.local nie został skonfigurowany'):def.endpoint;
+  $('serviceInfoBody').innerHTML=`<dl class="detail-table"><dt>Stan</dt><dd>${esc(statusName(infoService))}</dd><dt>Sprawdzane połączenie</dt><dd>${esc(def.probe)}</dd><dt>Cel pomiaru</dt><dd>${esc(endpoint)}</dd><dt>Czas odpowiedzi</dt><dd>${finite(m.latencyMs)?number(m.latencyMs,1)+' ms':'—'}</dd><dt>CPU usługi</dt><dd title="100% oznacza jeden procesor logiczny">${finite(m.cpuPercent)?number(m.cpuPercent,1)+'%':'—'}</dd><dt>Pamięć usługi</dt><dd title="MemoryCurrent grupy procesów systemd; obejmuje również pamięć podręczną">${finite(m.memoryBytes)?number(m.memoryBytes/1e6,1)+' MB':'—'}</dd></dl>`;
   const busy=state.busy===infoService,button=$('restartServiceButton');
   button.disabled=!allowed;button.classList.toggle('confirm-restart',!!confirming);button.dataset.busy=String(busy);
   $('restartServiceLabel').textContent=busy?'Restartowanie...':confirming?'Tak, restartuj':'Uruchom ponownie';
@@ -263,7 +266,8 @@
   clearTimeout(responseTimer);
   if(native){connected=true;lastNativeAt=Date.now();bridgeHealth='connected';clearTimeout(retryTimer);}
   if(msg.selectionKnown===true)acceptLayout(msg.services);
-  Object.assign(state,{phase:msg.phase,active:msg.active===true,canControl:native&&msg.canControl===true,canNavigate:native&&msg.canNavigate===true,
+  const panelHost=msg.panelHost==='devstack.local'?msg.panelHost:null;
+  Object.assign(state,{phase:msg.phase,active:msg.active===true,panelHost,canControl:native&&msg.canControl===true,canNavigate:native&&msg.canNavigate===true,
    services:Array.isArray(msg.services)?msg.services.filter(s=>s&&typeof s==='object'&&definitions().some(d=>d.id===s.id)):[],projectCount:msg.projectCount,
    integration:msg.integration||'unavailable',cached:msg.cached===true,checkedAt:msg.checkedAt||null,busy:definitions().some(s=>s.id===msg.busy)?msg.busy:null,
    confirmation:native&&typeof msg.confirmation==='string'?msg.confirmation:null,confirmService:native?msg.confirmService:null,confirmUntil:native?msg.confirmUntil:0,

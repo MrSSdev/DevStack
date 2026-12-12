@@ -37,15 +37,27 @@ the smoke for that bundle after its version change.
 
 ## Ordinary task timing
 
-Paperclip retains control of the agent's native turn timeout (its existing
-`timeoutSec` setting, where 0 means no turn timer). The DevStack host fence
-is not a task timeout setting: it uses the existing 30-minute Developer
-session ceiling, or a shorter expiry requested by Paperclip at acquisition.
-A positive SDK Runner maximum runtime or lifetime can shorten that fence.
-The protected executor and the Runner share the remaining bound; staging
-does not reset it. Stop and revoke still take effect without waiting for any
-timeout. The SDK start-authorization window, confirmed cleanup, and synthetic
-pilot timeouts are unchanged.
+Paperclip controls the native turn timeout (`timeoutSec=0` means no turn
+timer). For an ordinary acquisition without an explicit expiry, DevStack does
+not add a whole-task deadline: its native executor uses systemd
+`RuntimeMaxSec=infinity` and passes `--max-runtime-ms 0` to the pinned
+Runner. An explicit lease expiry or a positive SDK runtime/lifetime remains
+finite and is checked against the same monotonic bound without resetting it.
+
+Deployed native tasks require the protected systemd owner instance with a main-loop
+watchdog and control-group kill, and the executor is bound to that exact owner
+invocation. Startup authorization, the initial authenticated PRP handshake,
+the relay, authenticated connection lease/renewal, disconnect and cleanup all
+retain separate bounds. Owner loss fences access immediately; an unsettled task
+or a staged credential after a crash requires protected recovery and does not
+become a successful receipt. Stop/revocation, resource limits, and sandbox
+isolation are unchanged. The ordinary Developer terminal, synthetic pilots and
+projectless readiness keep their existing finite limits.
+
+The optional systemd template is deployed by the documented native integration
+installation procedure, not overwritten by an ordinary Core update. Enroll the
+matching protected owner template before using the nullable lease contract.
+Do not start a task if the protected systemd witness cannot be verified.
 
 ## After an ordinary Core update
 
@@ -60,3 +72,19 @@ automatic attempts avoids reconnect churn; a later projectless readiness
 probe can request the trusted channel again. This does not requalify a new
 provider or Runner artifact; the existing credential-bearing qualification
 checks stay separate.
+
+
+## Cold start of the optional socket
+
+An enrolled installation can add the native SDK socket to
+`multi-user.target`. The socket waits for `devstackd.service`, so it must
+not also use systemd's implicit ordering before `sockets.target`.
+The unit retains the initialization and shutdown edges explicitly. This
+does not enable the socket, start a Runner, or change its permissions.
+
+For an existing deployment, verify the installed socket unit points to
+the matching versioned fragment. If the deployment copied the unit
+rather than linking it, refresh that protected copy through the existing
+installation procedure. Reload systemd after the fragment changes and
+verify the boot graph before relying on cold startup. The Core update's
+optional listener restoration does not replace an installed copy.

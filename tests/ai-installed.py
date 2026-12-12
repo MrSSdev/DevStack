@@ -1,16 +1,19 @@
 """Separate installed runtime and authenticated browser gates on the disposable Programmer runner."""
 import argparse
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from http.cookiejar import CookieJar
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import secrets
 import select
 import ssl
 import subprocess
 import sys
+from threading import Event, Thread
 import time
 from urllib.error import HTTPError
 from urllib.request import HTTPCookieProcessor, HTTPSHandler, ProxyHandler, Request, build_opener
@@ -22,28 +25,164 @@ from server import MODEL, serve_fixture
 
 support = runpy.run_path(str(ROOT / 'project-activation-smoke.py'))
 until = support['until']
-base = 'https://devstack.test'
+base = 'https://devstack.local'
+legacy_base = 'https://devstack.test'
+manager_site = '/etc/nginx/sites-available/devstack-manager.conf'
 config_file = '/etc/devstack/server.json'
 project_path = Path.home() / 'projects/programmer-livewire'
 marker = project_path / 'resources/css/ai-local.css'
 helper = ROOT / 'ai-installed-recovery.py'
+
+OFFLINE_PROCESS_SAMPLE = r'''
+import json, os, pathlib, re, subprocess
+
+def main_pid(unit):
+    p = subprocess.run(['/usr/bin/systemctl', 'show', '-p', 'MainPID', '--value', unit],
+                       capture_output=True, text=True, timeout=1, check=True)
+    return int(p.stdout.strip())
+
+def proc_read(name, default=''):
+    try:
+        return pathlib.Path('/proc', name).read_text().strip()
+    except OSError:
+        return default
+
+def wait_kind(pid):
+    if pid == 0:
+        return 'absent'
+    raw = proc_read(f'{pid}/wchan')
+    return next((label for label, marker in [('file_lock', 'lock'), ('unix_io', 'unix'),
+                 ('event_wait', 'poll'), ('sleep', 'sleep')] if marker in raw),
+                'other' if raw not in ('', '0') else 'unavailable')
+
+daemon = main_pid('devstackd.service')
+master = main_pid('php8.5-fpm.service')
+workers = [int(p) for p in proc_read(f'{master}/task/{master}/children').split() if p.isdecimal()]
+manager = []
+for pid in workers:
+    try:
+        if pathlib.Path(f'/proc/{pid}/cmdline').read_bytes().split(b'\0', 1)[0].strip() == b'php-fpm: pool devstack-manager':
+            manager.append(wait_kind(pid))
+    except OSError:
+        pass
+holder = 'none'
+try:
+    st = pathlib.Path('/var/lib/devstack/project-operations.lock').stat()
+    for row in pathlib.Path('/proc/locks').read_text().splitlines():
+        match = re.fullmatch(r'\d+:\s+FLOCK\s+\S+\s+\S+\s+(-?\d+)\s+([0-9a-f]+):([0-9a-f]+):(\d+)\s+.*', row)
+        if match and (int(match[2], 16), int(match[3], 16), int(match[4])) == (
+                os.major(st.st_dev), os.minor(st.st_dev), st.st_ino):
+            holder = 'devstackd' if int(match[1]) == daemon else 'other'
+            break
+except OSError:
+    holder = 'unavailable'
+print(json.dumps({'manager_workers': len(manager), 'manager_wait': sorted(manager),
+                  'daemon_wait': wait_kind(daemon), 'project_lock': holder}, sort_keys=True))
+'''
+
+OFFLINE_AVAILABILITY_SAMPLE = r'''
+import json, socket
+try:
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(2.5)
+        sock.connect('/run/devstack/control.sock')
+        sock.sendall(b'{"op":"ai_availability","data":{}}\n')
+        with sock.makefile('rb') as wire:
+            result = json.loads(wire.readline(16384))
+    print('ok' if isinstance(result, dict) and result.get('ok') is True else 'refused')
+except TimeoutError:
+    print('deadline')
+except OSError:
+    print('unreachable')
+except ValueError:
+    print('invalid_sample')
+'''
 
 
 def sudo(*args, **kwargs):
     return subprocess.run(['sudo', *map(str, args)], check=True, **kwargs)
 
 
+def offline_diagnostic_command(name, argv, *, timeout=4):
+    start = time.monotonic()
+    try:
+        result = subprocess.run(argv, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                stdin=subprocess.DEVNULL, check=False, timeout=timeout)
+        if result.returncode:
+            value = f'exit:{result.returncode}'
+            if name in ('http_static', 'http_session'):
+                value += ' ' + offline_diagnostic_value(name, result.stdout.strip())
+        else:
+            value = offline_diagnostic_value(name, result.stdout.strip())
+    except subprocess.TimeoutExpired:
+        value = 'deadline'
+    except OSError:
+        value = 'unavailable'
+    elapsed = round((time.monotonic() - start) * 1000)
+    # Each child can report only the expected status/timing or a fixed enum;
+    # never let its stderr, HTTP content, credentials, or process names through.
+    print(f'DIAG installed offline {name} elapsed_ms={elapsed} outcome={value}', flush=True)
+
+
+def offline_diagnostic_value(name, value):
+    if value not in ('deadline', 'unavailable'):
+        if name in ('http_static', 'http_session'):
+            if re.fullmatch(r'[0-9]{3}(?: [0-9]+\.[0-9]{6}){3}', value) is None:
+                value = 'invalid_sample'
+        elif name == 'unix_availability':
+            if value not in ('ok', 'refused', 'unreachable', 'invalid_sample'):
+                value = 'invalid_sample'
+        else:
+            states = {'absent', 'file_lock', 'unix_io', 'event_wait', 'sleep', 'other', 'unavailable'}
+            try:
+                row = json.loads(value)
+                if (set(row) != {'manager_workers', 'manager_wait', 'daemon_wait', 'project_lock'}
+                        or type(row['manager_workers']) is not int or not isinstance(row['manager_wait'], list)
+                        or not 0 <= row['manager_workers'] == len(row['manager_wait']) <= 16
+                        or not all(item in states for item in row['manager_wait'])
+                        or row['daemon_wait'] not in states
+                        or row['project_lock'] not in {'none', 'devstackd', 'other', 'unavailable'}):
+                    raise ValueError('unexpected sample')
+                value = json.dumps(row, sort_keys=True)
+            except (TypeError, ValueError, KeyError):
+                value = 'invalid_sample'
+    return value
+
+
+def offline_request_observer(done, cert):
+    # Do not keep PHP warm during the existing idle period. Only inspect the
+    # machine and issue controls after an original authenticated request stalls.
+    if done.wait(4):
+        return
+    py = ['/usr/bin/python3', '-I', '-S', '-B', '-c']
+    offline_diagnostic_command('processes_while_pending',
+                               ['/usr/bin/sudo', '-n', *py, OFFLINE_PROCESS_SAMPLE])
+    if done.is_set():
+        return
+    curl = ['/usr/bin/curl', '--disable', '--noproxy', '*', '--silent', '--output', '/dev/null',
+            '--cacert', str(cert), '--max-time', '3', '--write-out',
+            '%{http_code} %{time_connect} %{time_appconnect} %{time_starttransfer}']
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        pool.submit(offline_diagnostic_command, 'http_static', [*curl, base + '/manifest.webmanifest'])
+        pool.submit(offline_diagnostic_command, 'http_session', [*curl, base + '/api/session'])
+        pool.submit(offline_diagnostic_command, 'unix_availability',
+                    ['/usr/bin/sudo', '-n', '-u', 'devstackweb', *py, OFFLINE_AVAILABILITY_SAMPLE])
+
+
 class Panel:
-    def __init__(self):
+    def __init__(self, origin=base):
+        self.origin = origin
         cert = Path(os.environ['RUNNER_TEMP']) / 'programmer-public-ca.pem'
         self.opener = build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()),
                                    HTTPSHandler(context=ssl.create_default_context(cafile=str(cert))))
         self.csrf = self.request('/api/session')['csrf']
 
     def request(self, path, body=None, *, status=200, headers=None):
-        request_headers = {'Origin': base, 'Content-Type': 'application/json', 'X-CSRF-Token': getattr(self, 'csrf', '')}
+        request_headers = {'Origin': self.origin, 'Content-Type': 'application/json',
+                           'X-CSRF-Token': getattr(self, 'csrf', '')}
         request_headers.update(headers or {})
-        req = Request(base + path, headers=request_headers, data=None if body is None else json.dumps(body).encode())
+        req = Request(self.origin + path, headers=request_headers,
+                      data=None if body is None else json.dumps(body).encode())
         try:
             reply = self.opener.open(req, timeout=45)
         except HTTPError as exc:
@@ -52,6 +191,15 @@ class Panel:
             payload = json.load(reply)
             assert reply.status == status, (path, reply.status, payload.get('error'))
             return payload.get('result', payload)
+
+    def browser_status(self, origin, path):
+        # The retired vhost returns an Nginx response, not the PHP JSON API.
+        try:
+            reply = self.opener.open(origin + path, timeout=15)
+        except HTTPError as exc:
+            reply = exc
+        with reply:
+            return reply.status
 
     def snapshot(self):
         return self.request('/api/ai/state')
@@ -68,6 +216,28 @@ class Panel:
 
     def available(self, state):
         return until(lambda: self.snapshot()['availability']['state'] == state, timeout=20)
+
+
+def verify_offline(panel, fixture, *, diagnose):
+    before = time.monotonic()
+    fixture.stop()
+    fixture.server_close()
+    if not diagnose:
+        panel.available('offline')
+        return
+    print(f'DIAG installed offline listener_closed_ms={round((time.monotonic() - before) * 1000)}', flush=True)
+    done = Event()
+    cert = Path(os.environ['RUNNER_TEMP']) / 'programmer-public-ca.pem'
+    observer = Thread(target=offline_request_observer, args=(done, cert), daemon=True)
+    observer.start()
+    start = time.monotonic()
+    try:
+        panel.available('offline')
+    finally:
+        done.set()
+        print(f'DIAG installed offline availability_elapsed_ms={round((time.monotonic() - start) * 1000)}',
+              flush=True)
+        observer.join(timeout=9)
 
 
 def session_data(row):
@@ -309,6 +479,47 @@ def direct_chat_denied(panel, fixture, row):
     print('PASS direct chat, response and cancel refused at HTTP and Unix RPC; no inference or tool run', flush=True)
 
 
+@contextmanager
+def historical_chat_vhost():
+    # The fixture runs only in the disposable hosted VM. The old updater and
+    # its auth policy require the old browser origin, not merely the old code.
+    assert os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'
+    assert os.getuid() != 0 and Path('/proc/1/comm').read_text().strip() == 'systemd'
+    directory = Path(sudo('/usr/bin/mktemp', '-d', '/var/backups/devstack-ai-chat.XXXXXXXX',
+                          capture_output=True, text=True).stdout.strip())
+    backup = directory / 'manager.before.conf'
+    modules = [directory / name for name in ('panel_routing.py', 'project_isolation_preflight.py')]
+    script = '''
+from pathlib import Path
+import subprocess
+import sys
+backup, operation = Path(sys.argv[1]), sys.argv[2]
+sys.path.insert(0, str(backup.parent))
+from panel_routing import update_manager_site
+
+changed = update_manager_site(operation, backup)
+if operation == 'legacy-site' and not changed:
+    raise ValueError('The fixture must start with private Runner ingress.')
+subprocess.run(['/usr/sbin/nginx', '-t'], check=True, timeout=15)
+subprocess.run(['/usr/bin/systemctl', 'reload', 'nginx'], check=True, timeout=15)
+'''
+    def route(operation):
+        sudo('/usr/bin/python3', '-I', '-S', '-B', '-c', script, backup, operation, timeout=40)
+
+    try:
+        # Keep the known installed helper available for failure cleanup even
+        # while the older release (which has no such helper) is installed.
+        for module in modules:
+            sudo('/usr/bin/install', '-m', '0600', Path('/opt/devstack/daemon') / module.name, module)
+        route('legacy-site')
+        yield backup
+    finally:
+        if subprocess.run(['sudo', '/usr/bin/test', '-f', str(backup)], check=False).returncode == 0:
+            route('restore-site')
+        sudo('/usr/bin/rm', '-f', '--', backup, *modules)
+        sudo('/usr/bin/rmdir', '--', directory)
+
+
 def exact_chat_upgrade(panel, project, password):
     assert os.environ.get('GITHUB_ACTIONS') == 'true'
     source = ROOT.parent
@@ -334,33 +545,39 @@ def exact_chat_upgrade(panel, project, password):
         return result
 
     installed_revision(target)
+    assert panel.browser_status(legacy_base, '/api/session') == 404
     print(f'Checking exact direct-chat upgrade {CHAT_ENABLED_BASE} -> {target}', flush=True)
     subprocess.run(['git', 'worktree', 'add', '--detach', str(checkout), CHAT_ENABLED_BASE], cwd=source, check=True)
-    try:
+    with ExitStack() as cleanup:
+        cleanup.callback(subprocess.run, ['git', 'worktree', 'remove', '--force', str(checkout)],
+                         cwd=source, check=True)
         build(CHAT_ENABLED_BASE)
+        private_before = cleanup.enter_context(historical_chat_vhost())
         apply(CHAT_ENABLED_BASE).check_returncode()
         installed_revision(CHAT_ENABLED_BASE)
+        legacy = Panel(legacy_base)
+        legacy.login(password)
         build(target)
 
         with serve_fixture(scenario='paced-text') as fixture, endpoint(fixture.server_address[1]):
-            panel.available('ready')
-            assert panel.snapshot()['admin'] and not marker.exists()
-            prior = panel.profile(project, 'developer')
+            legacy.available('ready')
+            assert legacy.snapshot()['admin'] and not marker.exists()
+            prior = legacy.profile(project, 'developer')
             stale_body = chat_data(prior)
             response_path = f"/api/ai/response/{project}/{prior['session_id']}"
-            accepted = panel.request('/api/ai/chat', stale_body)
+            accepted = legacy.request('/api/ai/chat', stale_body)
             assert accepted['state'] == 'accepted' and fixture.stream_started.wait(5)
-            assert panel.request(response_path)['state'] == 'streaming'
+            assert legacy.request(response_path)['state'] == 'streaming'
 
             blocked = apply(target)
             assert blocked.returncode and 'could not be confirmed idle' in blocked.stderr, blocked
             installed_revision(CHAT_ENABLED_BASE)
-            assert panel.request(response_path)['state'] == 'streaming'
+            assert legacy.request(response_path)['state'] == 'streaming'
             cancel_body = {**session_data(prior), 'response': accepted['response_id']}
-            assert panel.request('/api/ai/cancel', cancel_body)['state'] == 'cancelled'
+            assert legacy.request('/api/ai/cancel', cancel_body)['state'] == 'cancelled'
             assert fixture.disconnected.wait(5)
             assert support['session_command']('status', prior['session_id'])['state'] == 'authorized'
-            closed = panel.stop(prior)
+            closed = legacy.stop(prior)
             assert closed['state'] == 'finished' and closed['reason'] == 'stopped'
             support['session_cleanup'](prior['session_id'])
             before_swap = support['session_command']('status', prior['session_id'])
@@ -371,7 +588,17 @@ def exact_chat_upgrade(panel, project, password):
             fixture.scenario = 'project'
             apply(target).check_returncode()
             installed_revision(target)
-            assert panel.snapshot()['admin'], 'The stale client should still have its authenticated session'
+            # Verify cutover before cleanup can restore the historical fixture's snapshot.
+            sudo('/usr/bin/cmp', '-s', '--', private_before, manager_site)
+            assert legacy.browser_status(legacy_base, '/') == 404
+            assert legacy.browser_status(legacy_base, '/api/session') == 404
+            subprocess.run(['/usr/bin/python3', '-I', '-B', '-c',
+                            "import sys; sys.path.insert(0, '/opt/devstack/daemon'); "
+                            "from paperclip_native_exec import require_local_prp_name; require_local_prp_name()"],
+                           check=True, timeout=10)
+            # The historical and canonical cookie jars are not shared. The
+            # canonical client that logged in before the fixture retains its session.
+            assert panel.snapshot()['admin'], 'The canonical client should retain its authenticated session'
             for path, body in [('/api/ai/chat', stale_body), ('/api/ai/cancel', cancel_body), (response_path, None)]:
                 assert panel.request(path, body, status=404) == {'ok': False, 'error': 'Nieznana operacja API.'}
             after_swap = support['session_command']('status', prior['session_id'])
@@ -395,8 +622,6 @@ def exact_chat_upgrade(panel, project, password):
             assert fresh.profile(project, 'none', row['session_id'])['state'] == 'revoked'
             assert support['session_command']('status', row['session_id'])['reason'] == 'revoked'
             support['session_cleanup'](row['session_id'])
-    finally:
-        subprocess.run(['git', 'worktree', 'remove', '--force', str(checkout)], cwd=source, check=True)
     print(f'PASS installed AI upgrade {CHAT_ENABLED_BASE} -> {target}: idle guard, terminal receipt, '
           'stale requests refused before inference or tools, and fresh grant, stop and revoke', flush=True)
 
@@ -594,9 +819,8 @@ def main():
                 workspace_availability(panel, fixture, project, other, password)
                 subprocess.run(['node', str(ROOT / 'ai-installed-browser.cjs'), 'authenticated', project],
                                check=True, timeout=300, env={**os.environ, 'AI_FIXTURE_PASSWORD': password})
-            fixture.stop()
-            fixture.server_close()
-            panel.available('offline')
+            verify_offline(panel, fixture, diagnose=(
+                gate == 'runtime' and os.environ.get('PROGRAMMER_TOOLS_MODE') == 'upgrade'))
             if gate == 'panel':
                 subprocess.run(['node', str(ROOT / 'ai-installed-browser.cjs'), 'offline', project],
                                check=True, timeout=90, env={**os.environ, 'AI_FIXTURE_PASSWORD': password})

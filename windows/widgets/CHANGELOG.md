@@ -1,3 +1,13 @@
+## 0.5.5.0 — canonical PWA navigation
+
+- Project buttons target only the installed Edge PWA verified against DevStack's canonical manifest identity, falling back to the exact HTTPS route when unavailable.
+- The PWA manifest, notification targets, Windows settings and project .test addresses are unchanged.
+
+## 0.5.4.0 — canonical DevStack panel
+
+- Upgrade the existing Windows package in place and refresh the pinned services card.
+- Use only devstack.local for the panel probe and project navigation. Existing WSL telemetry controls and project .test addresses are unchanged.
+
 ## 0.5.3.0 — PWA navigation
 
 - Project and new-project shortcuts prefer a registered DevStack PWA with HTTPS fallback. No new notification or WSL background process.

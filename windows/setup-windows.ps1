@@ -11,7 +11,7 @@ if (-not $admin -or [Security.Principal.WindowsIdentity]::GetCurrent().User.Valu
 
 if (-not $SkipCaTrust) {
     Write-Host 'One-time local CA trust check. Review the printed fingerprint before answering YES.' -ForegroundColor Yellow
-    & (Join-Path $PSScriptRoot 'sync-hosts.ps1')
+    & (Join-Path $PSScriptRoot 'sync-hosts.ps1') -TrustCaOnly
     if ($LASTEXITCODE -ne 0) { throw 'Initial Windows hosts/CA setup failed.' }
 }
 

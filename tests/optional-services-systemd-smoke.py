@@ -94,16 +94,16 @@ def dashboard():
                     'devstack-notifications.timer'):
         ctl('is-active','--quiet',service)
     html = run('/usr/bin/curl','-fsS','--noproxy','*','--cacert',
-               str(STATE/'ca/rootCA.pem'),'--resolve','devstack.test:443:127.0.0.1',
-               'https://devstack.test/').stdout
+               str(STATE/'ca/rootCA.pem'),'--resolve','devstack.local:443:127.0.0.1',
+               'https://devstack.local/').stdout
     assert '<div id="root"></div>' in html
     return rpc('status')
 
 
 def installed_core(revision):
     report = json.loads(run('/usr/bin/curl', '-fsS', '--noproxy', '*', '--cacert',
-                           str(STATE/'ca/rootCA.pem'), '--resolve', 'devstack.test:443:127.0.0.1',
-                           'https://devstack.test/api/versions').stdout)
+                           str(STATE/'ca/rootCA.pem'), '--resolve', 'devstack.local:443:127.0.0.1',
+                           'https://devstack.local/api/versions').stdout)
     record = Path('/opt/devstack/core-release.json')
     assert (record.stat().st_uid, record.stat().st_gid, record.stat().st_mode & 0o777) == (0, 0, 0o644)
     assert report['ok'] is True
@@ -288,7 +288,7 @@ def missing():
     rpc('set_preferences',{'theme':'dark'})
     rpc('set_widget_services',{'services':['nginx','php']})
     widgets('missing',1)
-    assert SLUG+'.test' in run('/usr/bin/python3','/opt/devstack/scripts/list-domains.py').stdout.splitlines()
+    assert SLUG+'.test' in run('/usr/bin/python3','/opt/devstack/scripts/list-domains.py', '--panel-domains-v2').stdout.splitlines()
     notice = json.loads(web_php('require "/opt/devstack/security.php";require "/opt/devstack/notifications.php";'
         '$s=new DevStackNotices();$s->setCategories(["mail","project"]);'
         'echo json_encode($s->operation("/api/projects",["slug"=>$argv[1]],["message"=>"CI fixture"],"",true));',SLUG))
@@ -473,13 +473,13 @@ with registry_lock():
     assert SLUG not in json.loads((STATE/'projects.json').read_text())
     assert (app/'public/index.php').read_bytes() == original_source
     assert database_path.read_bytes() == before_db
-    assert SLUG+'.test' not in run('/usr/bin/python3','/opt/devstack/scripts/list-domains.py').stdout.splitlines()
+    assert SLUG+'.test' not in run('/usr/bin/python3','/opt/devstack/scripts/list-domains.py', '--panel-domains-v2').stdout.splitlines()
     rpc('create', project_payload(SLUG))
     assert registration_id(SLUG) != original_sqlite_id
     assert registration_id(DB_SLUG) == original_db_id
     assert (app/'public/index.php').read_bytes() == original_source
     assert app_response(SLUG) == '1'
-    assert SLUG+'.test' in run('/usr/bin/python3','/opt/devstack/scripts/list-domains.py').stdout.splitlines()
+    assert SLUG+'.test' in run('/usr/bin/python3','/opt/devstack/scripts/list-domains.py', '--panel-domains-v2').stdout.splitlines()
     isolation_preflight(SLUG)
     print('PASS: project registration identity follows create/edit/restart/upgrade/delete/recreate, including actual Laravel installer.',flush=True)
     print('PASS: legacy unit upgrade and rollback, preserved state/credentials/project data, stopped services, actual Laravel SQLite installation and explicit MariaDB recovery.',flush=True)

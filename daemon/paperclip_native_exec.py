@@ -311,7 +311,10 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
                 def spawn(remaining_ms):
                     # The protected launch gate supplies the remaining worker
                     # budget after credential staging and its durable claim.
-                    runtime_ms = remaining_ms if runtime_cap_ms is None else min(remaining_ms, runtime_cap_ms)
+                    # A zero remainder denotes the stream-owned, uncapped
+                    # case, not an expired finite deadline (that raises).
+                    runtime_ms = remaining_ms if runtime_cap_ms is None else (
+                        min(remaining_ms, runtime_cap_ms) if remaining_ms else runtime_cap_ms)
                     if managed_auth is not None:
                         try:
                             managed_auth.launching()
@@ -522,6 +525,9 @@ def prepare_checkout(resources, view_fd, mapping, marker, *, readonly):
 
     def launch():
         require_worker_window(marker)
+        if 'native_owner_unit' in marker:
+            from paperclip_native_lifetime import verify_lifetime_owner
+            verify_lifetime_owner(marker['native_owner_unit'], marker['native_owner_invocation'])
         endpoint = native_lease_socket(marker)
         if endpoint is None:
             raise ValueError('Native Exec Server lease is unavailable')

@@ -31,11 +31,14 @@ workspace_created=false
 attempted=()
 ca_created=false
 fixture_created=false
+crash_attempted=false
 cleanup() {
   local result=$?
   trap - EXIT
   local slug
   for slug in "${attempted[@]}"; do
+    # Deliberately leave the interrupted checkout fenced in this disposable VM.
+    if [[ $crash_attempted == true && $slug == "${slugs[mapped]}" ]]; then continue; fi
     python3 - "$source_root/tests/project-activation-smoke.py" "$slug" <<'PY' || result=1
 import runpy
 import sys
@@ -63,13 +66,15 @@ composer global require laravel/installer --no-interaction --no-ansi --no-progre
 bash scripts/build-frontend.sh
 printf '2\nDISABLE\n' | sudo bash scripts/install.sh --core-only
 [[ $(jq -er '.revision' /opt/devstack/core-release.json) == "$revision" ]]
-for module in project_executor paperclip_native_exec project_executor_sessions paperclip_pc01 paperclip_project_cap; do
+for module in project_executor paperclip_native_exec paperclip_native_lifetime project_executor_sessions paperclip_pc01 paperclip_project_cap; do
   cmp "$source_root/daemon/$module.py" "/opt/devstack/daemon/$module.py"
 done
 printf 'allow-passwordless\n' | sudo tee /etc/devstack/engine-access.mode >/dev/null
 sudo install -m 0644 /var/lib/devstack/ca/rootCA.pem "$ca"
 ca_created=true
-printf '127.0.0.1 devstack.test %s.test %s.test\n' "${slugs[fixture]}" "${slugs[mapped]}" | sudo tee -a /etc/hosts >/dev/null
+# The browser readiness probe uses the canonical panel. Core provides its
+# own private Runner transport name independently.
+printf '127.0.0.1 devstack.local %s.test %s.test\n' "${slugs[fixture]}" "${slugs[mapped]}" | sudo tee -a /etc/hosts >/dev/null
 if [[ ! -e /workspace ]]; then
   sudo mkdir -m 0755 /workspace
   workspace_created=true
@@ -155,3 +160,9 @@ cmp tests/fixtures/paperclip-pc01/native-php-login.test.ts "$fixture"
   pnpm --filter @paperclipai/paperclip-eval-kernel build
   DEVSTACK_INSTALLED_NATIVE_CI=1 pnpm exec vitest run src/live/devstack-installed-php-login.test.ts --maxWorkers 1
 )
+
+# Exercise hard owner death last; its non-settled journal must survive until
+# the disposable hosted VM is destroyed, not be overwritten to make deletion pass.
+sudo install -o root -g root -m 0644 tests/fixtures/paperclip-pc01/native-php-login-crash.py "$root/crash.py"
+crash_attempted=true
+sudo -n /usr/bin/python3 -I -S "$root/crash.py" check

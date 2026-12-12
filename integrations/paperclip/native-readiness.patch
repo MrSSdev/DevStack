@@ -1454,15 +1454,15 @@ index 00000000..a8d37ea2
 +and host egress boundary have been verified.
 diff --git a/packages/plugins/sandbox-providers/devstack-native/build.mjs b/packages/plugins/sandbox-providers/devstack-native/build.mjs
 new file mode 100644
-index 00000000..4e681889
+index 00000000..c02386c7
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/devstack-native/build.mjs
 @@ -0,0 +1,5 @@
 +import { build } from "esbuild";
 +import { createPluginBundlerPresets } from "@paperclipai/plugin-sdk/bundlers";
 +
-+const { esbuild } = createPluginBundlerPresets({ sourcemap: false });
-+await Promise.all([build(esbuild.manifest), build(esbuild.worker)]);
++const { esbuild } = createPluginBundlerPresets({ sourcemap: false, uiEntry: "src/ui/index.ts" });
++await Promise.all([build(esbuild.manifest), build(esbuild.worker), build(esbuild.ui)]);
 diff --git a/packages/plugins/sandbox-providers/devstack-native/package.json b/packages/plugins/sandbox-providers/devstack-native/package.json
 new file mode 100644
 index 00000000..cdd725e8
@@ -1490,10 +1490,10 @@ index 00000000..cdd725e8
 +}
 diff --git a/packages/plugins/sandbox-providers/devstack-native/src/lifecycle.ts b/packages/plugins/sandbox-providers/devstack-native/src/lifecycle.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..e631d0ceacd3fe61a49b96be88352b01d084d835
+index 00000000..2122e693
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/devstack-native/src/lifecycle.ts
-@@ -0,0 +1,356 @@
+@@ -0,0 +1,362 @@
 +import { createHash } from "node:crypto";
 +import { definePlugin } from "@paperclipai/plugin-sdk";
 +import type {
@@ -1536,12 +1536,18 @@ index 0000000000000000000000000000000000000000..e631d0ceacd3fe61a49b96be88352b01
 +  launch: PluginEnvironmentPreparedLaunch;
 +}
 +
++export function validTaskExpiry(value: number | null, requested: number | null) {
++  if (value === null) return requested === null;
++  return Number.isSafeInteger(value) && value > Date.now() && value <= 8_640_000_000_000_000
++    && (requested === null || value <= requested);
++}
++
 +/** In-process contract for an explicitly installed binding to the protected
 + * DevStack owner. It has no SDK, network, environment variable or RPC entry. */
 +export interface ProtectedRunnerTask {
 +  readonly id: string;
 +  readonly scope: Readonly<Scope>;
-+  readonly expiresAt: number;
++  readonly expiresAt: number | null;
 +  readonly prepared: Readonly<Preparation> | null;
 +  /** Attest the registered project's current grant before returning. */
 +  prepare(projectId: string, requirements: PluginEnvironmentRunnerLaunchRequirements,
@@ -1741,11 +1747,11 @@ index 0000000000000000000000000000000000000000..e631d0ceacd3fe61a49b96be88352b01
 +      }
 +      const scope = { companyId, environmentId, issueId, agentId, runId };
 +      const task = await installed.acquire(scope, creationOperationId, expiresAt);
-+      if (!task.id || !matches(task, scope) || !Number.isSafeInteger(task.expiresAt)
-+          || task.expiresAt <= Date.now() || expiresAt !== null && task.expiresAt > expiresAt) {
++      if (!task.id || !matches(task, scope) || !validTaskExpiry(task.expiresAt, expiresAt)) {
 +        throw new Error("DevStack acquisition is unconfirmed");
 +      }
-+      return { providerLeaseId: task.id, expiresAt: new Date(task.expiresAt).toISOString(),
++      return { providerLeaseId: task.id,
++        ...(task.expiresAt === null ? {} : { expiresAt: new Date(task.expiresAt).toISOString() }),
 +        metadata: { creationOperationId } };
 +    },
 +    async onEnvironmentTask(params) {
@@ -1789,7 +1795,7 @@ index 0000000000000000000000000000000000000000..e631d0ceacd3fe61a49b96be88352b01
 +              || prepared.launch.configurationId !== operation.preparedLaunchId
 +              || operation.configuredEnvironment !== undefined
 +              || launch.runnerDigest !== getOwner().runner.digest || launch.runnerVersion !== getOwner().runner.version
-+              || currentGate.deadlineAtMs > task.expiresAt
++              || (task.expiresAt !== null && currentGate.deadlineAtMs > task.expiresAt)
 +              || !matchProof(projectId, prepared.launch.configurationId, currentGate.projectAuthDigest)
 +              || !authorizeCore) {
 +            throw new Error("DevStack start authorization does not match the prepared task");
@@ -1852,10 +1858,10 @@ index 0000000000000000000000000000000000000000..e631d0ceacd3fe61a49b96be88352b01
 +}
 diff --git a/packages/plugins/sandbox-providers/devstack-native/src/manifest.ts b/packages/plugins/sandbox-providers/devstack-native/src/manifest.ts
 new file mode 100644
-index 00000000..d44a0ca1
+index 00000000..6d9f132d
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/devstack-native/src/manifest.ts
-@@ -0,0 +1,26 @@
+@@ -0,0 +1,35 @@
 +import type { PaperclipPluginManifestV1 } from "@paperclipai/plugin-sdk";
 +
 +export const DRIVER_KEY = "devstack-native";
@@ -1868,8 +1874,17 @@ index 00000000..d44a0ca1
 +  description: "Native Codex Runner tasks in an enrolled DevStack project.",
 +  author: "DevStack",
 +  categories: ["automation"],
-+  capabilities: ["environment.drivers.register"],
-+  entrypoints: { worker: "./dist/worker.js" },
++  capabilities: ["environment.drivers.register", "ui.action.register"],
++  entrypoints: { worker: "./dist/worker.js", ui: "./dist/ui" },
++  ui: {
++    slots: [{
++      type: "toolbarButton",
++      id: "devstack-project-id",
++      displayName: "Identyfikator projektu DevStack",
++      exportName: "DevStackProjectId",
++      entityTypes: ["project"],
++    }],
++  },
 +  environmentDrivers: [{
 +    driverKey: DRIVER_KEY,
 +    kind: "environment_driver",
@@ -1884,7 +1899,7 @@ index 00000000..d44a0ca1
 +export default manifest;
 diff --git a/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts b/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..755916cfcb547e412ae56f2280cf7c32f6b03d5e
+index 00000000..d45cc922
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts
 @@ -0,0 +1,262 @@
@@ -1893,7 +1908,7 @@ index 0000000000000000000000000000000000000000..755916cfcb547e412ae56f2280cf7c32
 +  PluginRunnerQualificationResult } from "@paperclipai/plugin-sdk";
 +import { createRunnerProviderLaunch, parseNativeRuntimeContext, runnerLaunchRequirementsDigest,
 +  type RunnerProviderLaunchRequirements } from "@paperclipai/paperclip-runner";
-+import type { ProtectedRunnerOwner, ProtectedRunnerTask } from "./lifecycle.js";
++import { validTaskExpiry, type ProtectedRunnerOwner, type ProtectedRunnerTask } from "./lifecycle.js";
 +
 +const FRAME_BYTES = 256 * 1024;
 +const TIMEOUT_MS = 13_000;
@@ -2078,10 +2093,10 @@ index 0000000000000000000000000000000000000000..755916cfcb547e412ae56f2280cf7c32
 +  async acquire(scope: Scope, creationId: string, expiresAt: number | null) {
 +    const socket = this.#socket;
 +    if (!socket) throw unavailable();
-+    const accepted = await this.request<{ taskId: string; expiresAt: number; runner: Artifact }>(
++    const accepted = await this.request<{ taskId: string; expiresAt: number | null; runner: Artifact }>(
 +      "acquire", { scope, creationId, expiresAt });
 +    if (this.#socket !== socket || socket.destroyed || accepted.taskId !== creationId || !/^sha256:[0-9a-f]{64}$/.test(accepted.runner.digest)
-+        || !accepted.runner.version || !Number.isSafeInteger(accepted.expiresAt)) throw unavailable();
++        || !accepted.runner.version || !validTaskExpiry(accepted.expiresAt, expiresAt)) throw unavailable();
 +    if (this.#current?.id === creationId) return this.#current;
 +    this.#artifact = accepted.runner;
 +    this.#previous = this.#current;
@@ -2097,7 +2112,7 @@ index 0000000000000000000000000000000000000000..755916cfcb547e412ae56f2280cf7c32
 +  prepared: ProtectedRunnerTask["prepared"] = null;
 +
 +  constructor(readonly owner: OwnerChannel, private readonly socket: Socket, readonly id: string,
-+    readonly scope: Scope, readonly expiresAt: number) {}
++    readonly scope: Scope, readonly expiresAt: number | null) {}
 +
 +  #call<Result>(op: string, params: object = {}) {
 +    return this.owner.request<Result>(op, { ...params, taskId: this.id }, TIMEOUT_MS, this.socket);
@@ -2149,6 +2164,41 @@ index 0000000000000000000000000000000000000000..755916cfcb547e412ae56f2280cf7c32
 +  async credentialSnapshot(accountIdentity: string): ReturnType<ProtectedRunnerTask["credentialSnapshot"]> {
 +    return this.#call("credentials", { accountIdentity });
 +  }
++}
+diff --git a/packages/plugins/sandbox-providers/devstack-native/src/ui/index.ts b/packages/plugins/sandbox-providers/devstack-native/src/ui/index.ts
+new file mode 100644
+index 00000000..15753bf7
+--- /dev/null
++++ b/packages/plugins/sandbox-providers/devstack-native/src/ui/index.ts
+@@ -0,0 +1,29 @@
++import { createElement, type FocusEvent } from "react";
++import type { PluginHostContext } from "@paperclipai/plugin-sdk/ui";
++
++const uuidShape = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
++const nilUuid = "00000000-0000-0000-0000-000000000000";
++
++export function DevStackProjectId({ context }: { context: PluginHostContext }) {
++  // Only Paperclip's authenticated project page provides this context.
++  // Never recover an ID from the URL, other storage, or a request.
++  const id = context?.projectId;
++  if (context?.entityType !== "project" || typeof id !== "string" ||
++      id.length !== 36 || id !== context.entityId || id === nilUuid || !uuidShape.test(id)) return null;
++
++  return createElement("details", { key: id },
++    createElement("summary", null, "Identyfikator projektu DevStack"),
++    createElement("label", { style: { display: "grid", gap: "0.25rem" } },
++      "UUID projektu Paperclip do powiązania w DevStack",
++      createElement("input", {
++        type: "text",
++        readOnly: true,
++        value: id,
++        size: 36,
++        spellCheck: false,
++        style: { width: "100%", fontFamily: "monospace" },
++        onFocus: (event: FocusEvent<HTMLInputElement>) => event.currentTarget.select(),
++      }),
++    ),
++  );
 +}
 diff --git a/packages/plugins/sandbox-providers/devstack-native/src/worker.ts b/packages/plugins/sandbox-providers/devstack-native/src/worker.ts
 new file mode 100644
@@ -2431,6 +2481,70 @@ index 00000000..49e86b34
 +  assert.deepEqual((await f.result({ kind: "credentials", accountIdentity })).credential, managedFile("fixture-rotated"));
 +  await f.result({ kind: "complete" });
 +  assert.equal((await f.retire("environmentReleaseLease")).result.state, "stopped");
++});
+diff --git a/packages/plugins/sandbox-providers/devstack-native/test/project-id.test.mjs b/packages/plugins/sandbox-providers/devstack-native/test/project-id.test.mjs
+new file mode 100644
+index 00000000..c1970499
+--- /dev/null
++++ b/packages/plugins/sandbox-providers/devstack-native/test/project-id.test.mjs
+@@ -0,0 +1,58 @@
++import assert from "node:assert/strict";
++import { registerHooks } from "node:module";
++import test from "node:test";
++
++const react = "data:text/javascript,export function createElement(tag,props,...children){return {tag,props,children}}";
++const hooks = registerHooks({
++  resolve(specifier, context, next) {
++    return specifier === "react" ? { url: react, shortCircuit: true } : next(specifier, context);
++  },
++});
++const { DevStackProjectId } = await import("../dist/ui/index.js");
++hooks.deregister();
++const { default: manifest } = await import("../dist/manifest.js");
++
++const projectId = "10d14ca0-41bd-4ea6-9f4b-269440b08c00";
++const context = { entityType: "project", projectId, entityId: projectId };
++
++test("provider retains its existing driver and declares the project-only toolbar slot", () => {
++  assert.ok(manifest.capabilities.includes("environment.drivers.register"));
++  assert.ok(manifest.capabilities.includes("ui.action.register"));
++  assert.equal(manifest.entrypoints.ui, "./dist/ui");
++  const [slot] = manifest.ui.slots;
++  assert.equal(slot.type, "toolbarButton");
++  assert.deepEqual(slot.entityTypes, ["project"]);
++  assert.equal(slot.exportName, DevStackProjectId.name);
++});
++
++test("disclosure shows the exact supplied project UUID in a selectable read-only field", () => {
++  const view = DevStackProjectId({ context });
++  assert.equal(view.tag, "details");
++  assert.equal(view.children[0].tag, "summary");
++  const [label, field] = view.children[1].children;
++  assert.match(label, /UUID projektu Paperclip/);
++  assert.equal(field.tag, "input");
++  assert.equal(field.props.value, projectId);
++  assert.equal(field.props.readOnly, true);
++  let selected = false;
++  field.props.onFocus({ currentTarget: { select: () => { selected = true; } } });
++  assert.equal(selected, true);
++
++  const changed = "10d14ca0-41bd-4ea6-9f4b-269440b08c01";
++  const updated = DevStackProjectId({ context: { ...context, projectId: changed, entityId: changed } });
++  assert.notEqual(updated.props.key, view.props.key);
++  assert.equal(updated.children[1].children[1].props.value, changed);
++});
++
++test("missing, mismatched and malformed project contexts render no control", () => {
++  assert.equal(DevStackProjectId({}), null);
++  const control = [
++    { ...context, entityType: "issue" },
++    { ...context, entityId: null },
++    { ...context, entityId: "other-project" },
++    { ...context, projectId: null },
++    ...["other-project", "00000000-0000-0000-0000-000000000000", projectId.toUpperCase(), projectId + "\n"]
++      .map((id) => ({ ...context, projectId: id, entityId: id })),
++  ];
++  for (const candidate of control) assert.equal(DevStackProjectId({ context: candidate }), null);
 +});
 diff --git a/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs b/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs
 new file mode 100644

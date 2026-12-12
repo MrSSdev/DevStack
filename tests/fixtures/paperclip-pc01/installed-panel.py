@@ -7,11 +7,12 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import Error as PlaywrightError, expect, sync_playwright
 
-ORIGIN = 'https://devstack.test'
+ORIGIN = 'https://devstack.local'
 STATE = '/api/paperclip/admin/state'
 STOP = '/api/paperclip/admin/stop'
 ACCESS = '/api/paperclip/admin/access'
 MAINTENANCE = '/api/paperclip/admin/maintenance'
+MAPPING = '/api/paperclip/admin/mapping'
 PROFILE_LABELS = {'none': 'Brak dostępu', 'read-only': 'Tylko odczyt', 'developer': 'Odczyt i zapis'}
 
 
@@ -50,7 +51,7 @@ class InstalledPanel:
         path = urlsplit(request.url).path
         if request.method == 'POST' and path == MAINTENANCE:
             self.maintenance_posts.append(request)
-        elif request.method == 'POST' and path in (STOP, ACCESS):
+        elif request.method == 'POST' and path in (STOP, ACCESS, MAPPING):
             self.mutations.append((path, request.post_data_json,
                                    request.header_value('origin') == ORIGIN,
                                    request.header_value('x-csrf-token') == self.csrf))
@@ -294,6 +295,76 @@ class InstalledPanel:
         self.record({'case': 'keyboard-paperclip-maintenance', 'width': width, 'target': target,
                      'receipt': result, 'csrf_verified': True, 'origin_verified': True})
         return result
+
+    def native_mapping_flow(self, project, remote, state, permit):
+        """Real HTTPS and installed controller; no model, task, or browser request mocks."""
+        assert state()['projects'] == [] and permit() is None
+        self.change_admission({'action': 'disable', 'previous_revision': state()['admission']['revision']}, 320)
+        mapping_region = self.integration.get_by_role('region', name='Powiązanie projektu Paperclip', exact=True)
+        select = mapping_region.get_by_role('combobox')
+
+        def mutate_mapping(remote_id):
+            select.select_option(project)
+            revision = state()['mapping']['revision']
+            if remote_id is None:
+                button = mapping_region.get_by_role('button', name='Usuń powiązanie', exact=True)
+            else:
+                field = mapping_region.get_by_label('UUID projektu z Paperclip', exact=True)
+                field.fill('nie-uuid')
+                button = mapping_region.get_by_role('button', name='Zapisz powiązanie', exact=True)
+                expect(button).to_be_disabled()
+                field.fill(remote_id)
+            before = len(self.mutations)
+            with self.page.expect_response(lambda response: urlsplit(response.url).path == MAPPING
+                                           and response.request.method == 'POST') as received:
+                button.press('Enter')
+            response = received.value
+            target = {'project_id': project, 'paperclip_project_id': remote_id, 'previous_revision': revision}
+            assert self.mutations[before:] == [(MAPPING, target, True, True)]
+            assert response.status == 200 and response.json()['ok'] is True
+            result = response.json()['result']
+            assert {key: result[key] for key in ('state', 'project_id', 'paperclip_project_id')} == {
+                'state': 'confirmed', 'project_id': project, 'paperclip_project_id': remote_id,
+            }
+
+        mutate_mapping(remote)
+        cap = next(row['cap'] for row in state()['projects'] if row['project_id'] == project)
+        assert cap['profile'] == 'none' and permit() is None
+        opened = self.change_admission({'action': 'enable', 'previous_revision': state()['admission']['revision']}, 360)
+        cap = self.change_cap({'project_id': project, 'profile': 'developer', 'previous_revision': cap['revision']}, 360)['cap']
+        assert permit() is None, 'A saved cap alone cannot issue a permit'
+        self.access.get_by_role('button', name='Aktywuj przydział Paperclip', exact=True).press('Enter')
+        dialog = self.page.get_by_role('alertdialog')
+        target = {'project_id': project, 'profile': 'developer', 'previous_revision': cap['revision'],
+                  'activation_revision': opened['revision']}
+        before = len(self.mutations)
+        with self.page.expect_response(lambda response: urlsplit(response.url).path == ACCESS
+                                       and response.request.method == 'POST') as received:
+            dialog.get_by_role('button', name='Potwierdź przydział', exact=True).press('Enter')
+        response = received.value
+        assert response.status == 200 and self.mutations[before:] == [(ACCESS, target, True, True)]
+        receipt = response.json()['result']
+        assert receipt['state'] == 'confirmed' and receipt['grant'] == 'authorized' and receipt['cap'] == cap
+        expect(self.access.get_by_text('Przydział lokalny: aktywny.', exact=True)).to_be_visible()
+        granted = permit()
+        assert granted is not None
+        assert granted['state'] == 'authorized' and granted['request']['profile'] == 'developer'
+        assert granted['request']['project_id'] == project and granted['request']['agent_id'] == 'paperclip-pc01'
+        self.no_active_paperclip_sessions()
+        self.change_admission({'action': 'disable', 'previous_revision': opened['revision']}, 320)
+        assert permit() == granted, 'An idle grant survives maintenance Stop until its separate revocation'
+        expect(mapping_region.get_by_text('Najpierw cofnij uprawnienia Paperclip dla wszystkich dotychczas powiązanych projektów.',
+                                          exact=True)).to_be_visible()
+        revoked = self.change_cap({'project_id': project, 'profile': 'none', 'previous_revision': cap['revision']}, 320)
+        assert revoked['drain'] == 'confirmed' and permit() is None
+        mutate_mapping(None)
+        assert state()['projects'] == [] and permit() is None
+        self.change_admission({'action': 'enable', 'previous_revision': state()['admission']['revision']}, 360)
+        self.no_active_paperclip_sessions()
+        assert not self.errors
+        self.record({'case': 'native-browser-map-cap-activate-stop-revoke-unmap', 'backend': 'installed',
+                     'started_task': False, 'boot_local_grant_activated_and_revoked': True,
+                     'csrf_verified': True, 'origin_verified': True})
 
     def no_active_paperclip_sessions(self):
         expect(self.sessions.get_by_text('Brak sesji agentów.', exact=True)).to_be_visible()

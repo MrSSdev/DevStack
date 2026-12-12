@@ -57,11 +57,21 @@ def main():
     assert set(requested) == {'identity', 'ticket', 'connectUrl', 'runnerVersion', 'originPort', 'leaseExpiresAt', 'scope'}
     # Preserve the already acquired fixture lease, including time spent preparing.
     expiry = requested['leaseExpiresAt']
-    assert type(expiry) is int
-    boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
-    remaining_ns = expiry * 1_000_000 - time.time_ns()
-    assert 120 * 10**9 < remaining_ns <= 240 * 10**9
-    lease_deadline_ns = boot_ns + remaining_ns
+    lifetime_owner = None
+    watchdog = None
+    if kind == 'mapped':
+        from paperclip_native_lifetime import Watchdog, require_lifetime_owner
+        assert expiry is None
+        lifetime_owner = require_lifetime_owner()
+        watchdog = Watchdog.from_environment(required=True)
+        watchdog.heartbeat()
+        lease_deadline_ns = None
+    else:
+        assert type(expiry) is int
+        boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        remaining_ns = expiry * 1_000_000 - time.time_ns()
+        assert 120 * 10**9 < remaining_ns <= 240 * 10**9
+        lease_deadline_ns = boot_ns + remaining_ns
     identity = requested['identity']
     scope = requested['scope']
     assert set(scope) == {'companyId', 'environmentId', 'issueId', 'runId', 'agentId', 'projectId'}
@@ -113,7 +123,7 @@ def main():
             assert permit['paperclip_binding'] == bound and permit['binding']['path'] == str(checkout)
             assert (permit['request']['project_id'], permit['request']['session_id']) == (project, sid)
         reservation = PendingNativeStart(task, generation, deadline=time.monotonic() + 15,
-                                         lease_deadline_ns=lease_deadline_ns)
+                                         lease_deadline_ns=lease_deadline_ns, lifetime_owner=lifetime_owner)
         count = 0
 
         def synthetic_start(current, *, deadline):
@@ -134,7 +144,8 @@ def main():
             nonlocal runner_pid
             # Use the real stock Runner with remaining budget beyond the old
             # ceiling, but stop it immediately after the normal smoke.
-            assert 120_000 < int(argv[argv.index('--max-runtime-ms') + 1]) <= 240_000
+            runtime_ms = int(argv[argv.index('--max-runtime-ms') + 1])
+            assert (runtime_ms == 0 if kind == 'mapped' else 120_000 < runtime_ms <= 240_000)
             assert 'PAPERCLIP_CONFIGURED_ENV_KEYS' not in environment and sentinel not in environment
             child = spawn(argv, cwd, {**environment, sentinel: sentinel_value,
                                     'PAPERCLIP_CONFIGURED_ENV_KEYS': json.dumps([sentinel])}, runner_account)
@@ -174,7 +185,19 @@ def main():
                     assert marker is not None and marker['run_id'] == task.run_id
                     assert marker['deadline'] == lease_deadline_ns
                     cgroup = Path('/sys/fs/cgroup' + session.cgroup)
+                    if lifetime_owner is not None:
+                        owner_unit, invocation = lifetime_owner
+                        assert (marker['native_owner_unit'], marker['native_owner_invocation']) == lifetime_owner
+                        output = subprocess.check_output(['/usr/bin/systemctl', 'show', session.unit,
+                            '--property=BindsTo,After,RuntimeMaxUSec'], text=True, timeout=3)
+                        properties = dict(line.split('=', 1) for line in output.splitlines())
+                        assert properties['RuntimeMaxUSec'] == 'infinity'
+                        assert owner_unit in properties['BindsTo'].split() and owner_unit in properties['After'].split()
                 print(json.dumps({'kind': 'runner', 'pid': runner.pid}), flush=True)
+                if watchdog is not None:
+                    import select
+                    while not select.select([sys.stdin], [], [], watchdog.poll_seconds)[0]:
+                        watchdog.heartbeat()
                 assert sys.stdin.buffer.readline(16) in (b'stop\n', b'')
                 assert 'populated 1' in (cgroup / 'cgroup.events').read_text().splitlines()
 

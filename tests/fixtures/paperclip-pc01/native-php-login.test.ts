@@ -158,7 +158,7 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "map
             let result;
             if (op === "acquire") {
               expect(params).toEqual({ scope, creationId: identity.normalizedSessionId, expiresAt: null });
-              result = { taskId: identity.normalizedSessionId, expiresAt: Date.now() + 240_000,
+              result = { taskId: identity.normalizedSessionId, expiresAt: kind === "fixture" ? Date.now() + 240_000 : null,
                 runner: { version: "0.0.0-devstack-ci", digest } };
             } else if (op === "prepare") {
               expect(params).toEqual({ taskId: identity.normalizedSessionId, projectId, identity,
@@ -216,8 +216,16 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "map
         if (owner || spec.command !== executable || spec.nativeRunner?.connection?.mode !== "connect") {
           throw new Error("Expected a single local native Runner launch");
         }
-        const child = spawn("sudo", ["-n", "/usr/bin/python3", "-I", "-S", join(root, "owner.py"), kind],
-          { stdio: ["pipe", "pipe", "inherit"] });
+        const launcher = ["/usr/bin/python3", "-I", "-S", join(root, "owner.py"), kind];
+        const managedUnit = kind === "mapped" ? [
+          "/usr/bin/systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--service-type=exec",
+          `--unit=devstack-paperclip-native@ci-${identity.runId}.service`,
+          String.raw`--slice=system-devstack\x2dpaperclip\x2dnative.slice`,
+          "--property=KillMode=control-group", "--property=SendSIGKILL=yes", "--property=Restart=no",
+          "--property=LimitCORE=0", "--property=NotifyAccess=main", "--property=WatchdogSec=60s",
+          "--property=WatchdogSignal=SIGKILL", "--property=TimeoutStopSec=15s",
+        ] : [];
+        const child = spawn("sudo", ["-n", ...managedUnit, ...launcher], { stdio: ["pipe", "pipe", "inherit"] });
         owner = child;
         const receipt = createInterface({ input: child.stdout });
         receipt.on("line", line => {
@@ -257,7 +265,7 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "map
         console.info("PASS stock Runner budget above 120 s and exact early Stop with drained executor");
       } else {
         expect(mappingFenced).toBe(true);
-        console.info("PASS native tool read in the exact mapped ordinary checkout; settlement and remap deny confirmed");
+        console.info("PASS uncapped stock Runner read in the exact mapped ordinary checkout; exact early Stop, settlement, cgroup drain and remap deny confirmed");
       }
     } finally {
       owner?.stdin?.end();

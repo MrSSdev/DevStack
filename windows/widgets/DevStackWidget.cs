@@ -74,7 +74,7 @@ internal static class DevStackWidget
     internal static void Delete(string id){lock(Gate){Items.Remove(id);_last=DateTimeOffset.UtcNow;}Visibility();}
     private static bool Live()=>_fresh&&_data is not null&&_data.CheckedAt>DateTimeOffset.Now.AddSeconds(-30);
     private static bool Verifying=>_restartNotice?.Phase=="verifying";
-    private static bool DashboardAvailable()=>_data?.Services.Any(s=>s.Id=="nginx"&&s.Reachable==true)==true
+    private static bool DashboardAvailable()=>DevStackPanelAddress.IsAllowed(_data?.PanelHost)&&_data?.Services.Any(s=>s.Id=="nginx"&&s.Reachable==true)==true
         &&_data.Services.Any(s=>s.Id=="php"&&s.Reachable==true);
     private static RestartNotice? CurrentNotice()
     {
@@ -119,7 +119,7 @@ internal static class DevStackWidget
                 canNavigate=native&&w.Ready&&w.Visible&&w.Authenticated&&live&&_data?.Running==true&&DashboardAvailable(),
                 phase=_data is null?"checking":_data.Running switch{true=>"running",false=>"offline",_=>"error"},
                 integration=_data?.Integration??"unavailable",services=_data?.Services,projectCount=_data?.ProjectCount,
-                selectionKnown=_data?.SelectionKnown??false,
+                selectionKnown=_data?.SelectionKnown??false,panelHost=_data?.PanelHost,
                 checkedAt=_data?.CheckedAt,message=w.Message,busy=_busy,restartStatus=CurrentNotice(),
                 confirmation=controls?w.Confirmation:null,confirmService=controls?w.Service:null,
                 confirmUntil=controls&&w.Confirmation is not null?w.Until.ToUnixTimeMilliseconds():0
@@ -212,6 +212,11 @@ internal static class DevStackWidget
         else if(kind=="hidden"){Push(id);Visibility();}
         else if(kind=="action")Action(id,verb,service,token);
     }
+    private static async Task NavigateAsync(string id, string verb)
+    {
+        try { await DevStackNavigation.OpenAsync(verb); }
+        catch (Exception e) { WidgetDiagnostics.Write("services-navigation-error", id, e); }
+    }
     private static void Action(string id,string verb,string service,string confirmation)
     {
         bool run=false;CancellationToken token=default;long epoch=0;
@@ -222,7 +227,7 @@ internal static class DevStackWidget
             if(verb is "open-new" or "open-projects")
             {
                 if(!w.Ready||!w.Authenticated||!Live()||_data?.Running!=true||!DashboardAvailable())return;
-                try{DevStackNavigation.Open(verb);}catch(Exception e){WidgetDiagnostics.Write("services-navigation-error",id,e);}
+                _ = NavigateAsync(id, verb);
                 return;
             }
             if(_busy is not null||Verifying||!w.Authenticated||!w.Ready||!Live()||_data?.Running!=true||_data.Integration!="ok")return;

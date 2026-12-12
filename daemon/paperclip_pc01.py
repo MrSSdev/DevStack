@@ -431,15 +431,29 @@ print('complete', completed, flush=True)
 """
 
 
+def worker_expired(invocation):
+    deadline = invocation['deadline']
+    return deadline is not None and time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= deadline
+
+
 def require_worker_window(invocation):
-    remaining_ns = invocation['deadline'] - time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    deadline = invocation['deadline']
+    if deadline is None:
+        if (invocation['mode'] != 'native-exec' or invocation.get('native_host_fence') is not True
+                or not invocation.get('native_owner_unit') or not invocation.get('native_owner_invocation')):
+            raise Refused('Paperclip worker deadline missing')
+        return None
+    remaining_ns = deadline - time.clock_gettime_ns(time.CLOCK_BOOTTIME)
     if remaining_ns <= 0:
         raise Refused('Paperclip worker deadline elapsed')
     return remaining_ns
 
 
 def worker_runtime_ms(invocation):
-    remaining_ms = require_worker_window(invocation) // 1_000_000
+    remaining_ns = require_worker_window(invocation)
+    if remaining_ns is None:
+        return 0  # Pinned Runner capability: no whole-task lifetime.
+    remaining_ms = remaining_ns // 1_000_000
     if not remaining_ms:
         raise Refused('Paperclip worker deadline elapsed')
     return remaining_ms

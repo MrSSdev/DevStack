@@ -17,7 +17,7 @@ function devstack_paperclip_read(callable $respond): never
 
 function devstack_paperclip_stop(array $body, ?string $origin, callable $respond): never
 {
-    if (!devstack_ai_admin() || $origin !== 'https://devstack.test') {
+    if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
         $respond(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem i żądanie z panelu DevStack.']);
     }
     $project = $body['project_id'] ?? null;
@@ -55,7 +55,7 @@ function devstack_paperclip_stop(array $body, ?string $origin, callable $respond
 
 function devstack_paperclip_access(array $body, ?string $origin, callable $respond): never
 {
-    if (!devstack_ai_admin() || $origin !== 'https://devstack.test') {
+    if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
         $respond(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem i żądanie z panelu DevStack.']);
     }
     $project = $body['project_id'] ?? null;
@@ -63,15 +63,20 @@ function devstack_paperclip_access(array $body, ?string $origin, callable $respo
     $revision = $body['previous_revision'] ?? null;
     $explicit = array_key_exists('services', $body);
     $services = $body['services'] ?? null;
-    if (count($body) !== ($explicit ? 4 : 3) || !is_string($project) || !is_string($revision) ||
+    $activation = array_key_exists('activation_revision', $body);
+    $activationRevision = $body['activation_revision'] ?? null;
+    if (count($body) !== (($explicit || $activation) ? 4 : 3) || !is_string($project) || !is_string($revision) ||
         !preg_match('/\A[0-9a-f]{32}\z/', $project) || !preg_match('/\A[0-9a-f]{32}\z/', $revision) ||
         !in_array($profile, ['none', 'read-only', 'developer'], true) ||
+        ($activation && ($explicit || $profile === 'none' || !is_string($activationRevision) ||
+                         !preg_match('/\A[0-9a-f]{32}\z/', $activationRevision))) ||
         ($explicit && ($profile !== 'developer' || !in_array($services, [[], ['browser'], ['private_mail'], ['browser', 'private_mail']], true)))) {
         $respond(422, ['ok' => false, 'error' => 'Wymagany projekt, profil i poprzednia rewizja limitu.']);
     }
     session_write_close();
     $target = ['project_id' => $project, 'profile' => $profile, 'previous_revision' => $revision];
     if ($explicit) $target['services'] = $services;
+    if ($activation) $target['activation_revision'] = $activationRevision;
     try {
         $result = devstack_rpc('paperclip_admin_access', $target);
     } catch (Throwable) {
@@ -84,27 +89,30 @@ function devstack_paperclip_access(array $body, ?string $origin, callable $respo
         if (($result['state'] ?? null) === 'confirmed' && ($cap['profile'] ?? null) === $profile &&
             is_string($next) && preg_match('/\A[0-9a-f]{32}\z/', $next) &&
             (!$explicit || ($cap['services'] ?? null) === $services) &&
+            (!$activation || (($result['grant'] ?? null) === 'authorized' && $next === $revision && $drain === 'not_required')) &&
             in_array($drain, ['confirmed', 'not_required'], true)) {
             $confirmedCap = ['profile' => $profile, 'revision' => $next];
             if ($explicit) $confirmedCap['services'] = $services;
             $respond(200, ['ok' => true, 'result' => [
                 'state' => 'confirmed', 'project_id' => $project,
                 'cap' => $confirmedCap, 'drain' => $drain,
-            ]]);
+            ] + ($activation ? ['grant' => 'authorized'] : [])]);
         }
         if (($result['state'] ?? null) === 'stale') {
-            $respond(409, ['ok' => false, 'error' => 'Limit projektu zmienił się. Odśwież stan.',
+            $respond(409, ['ok' => false, 'error' => $activation ? 'Warunki aktywacji zmieniły się. Odśwież stan.' :
+                                                                  'Limit projektu zmienił się. Odśwież stan.',
                            'result' => ['state' => 'stale', 'project_id' => $project]]);
         }
     }
-    $respond(503, ['ok' => false, 'error' => 'Nie potwierdzono zmiany limitu dostępu Paperclip.',
+    $respond(503, ['ok' => false, 'error' => $activation ? 'Nie potwierdzono aktywacji przydziału Paperclip.' :
+                                                        'Nie potwierdzono zmiany limitu dostępu Paperclip.',
                    'result' => ['state' => 'unconfirmed', 'project_id' => $project]], true);
 }
 
 
 function devstack_paperclip_maintenance(array $body, ?string $origin, callable $respond): never
 {
-    if (!devstack_ai_admin() || $origin !== 'https://devstack.test') {
+    if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
         $respond(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem i żądanie z panelu DevStack.']);
     }
     $action = $body['action'] ?? null;
@@ -131,4 +139,47 @@ function devstack_paperclip_maintenance(array $body, ?string $origin, callable $
     }
     $respond(503, ['ok' => false, 'error' => 'Nie potwierdzono zmiany blokady Paperclip.',
                    'result' => ['state' => 'unconfirmed']], true);
+}
+
+
+
+function devstack_paperclip_mapping(array $body, ?string $origin, callable $respond): never
+{
+    if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
+        $respond(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem i żądanie z panelu DevStack.']);
+    }
+    $project = $body['project_id'] ?? null;
+    $remote = $body['paperclip_project_id'] ?? null;
+    $revision = $body['previous_revision'] ?? null;
+    if (count($body) !== 3 || !array_key_exists('paperclip_project_id', $body) ||
+        !is_string($project) || !preg_match('/\A[0-9a-f]{32}\z/', $project) ||
+        !is_string($revision) || !preg_match('/\A[0-9a-f]{64}\z/', $revision) ||
+        ($remote !== null && (!is_string($remote) || $remote === '00000000-0000-0000-0000-000000000000' ||
+         !preg_match('/\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/', $remote)))) {
+        $respond(422, ['ok' => false, 'error' => 'Wymagany projekt DevStack, UUID projektu Paperclip i aktualna rewizja.']);
+    }
+    session_write_close();
+    try {
+        $result = devstack_rpc('paperclip_admin_mapping', [
+            'project_id' => $project, 'paperclip_project_id' => $remote, 'previous_revision' => $revision,
+        ]);
+    } catch (Throwable) {
+        $result = [];
+    }
+    if (($result['state'] ?? null) === 'confirmed' && ($result['project_id'] ?? null) === $project &&
+        array_key_exists('paperclip_project_id', $result) && $result['paperclip_project_id'] === $remote) {
+        $respond(200, ['ok' => true, 'result' => [
+            'state' => 'confirmed', 'project_id' => $project, 'paperclip_project_id' => $remote,
+        ]]);
+    }
+    $error = match ($result['state'] ?? null) {
+        'stale' => 'Powiązanie lub blokada zmieniły się. Odśwież panel.',
+        'blocked' => 'Wstrzymaj uruchomienia i cofnij uprawnienia dla wszystkich powiązanych projektów przed zmianą.',
+        'duplicate' => 'Ten UUID Paperclip jest już powiązany z innym projektem DevStack.',
+        default => null,
+    };
+    if ($error !== null) {
+        $respond(409, ['ok' => false, 'error' => $error]);
+    }
+    $respond(503, ['ok' => false, 'error' => 'Nie potwierdzono zmiany powiązania projektu Paperclip.'], true);
 }

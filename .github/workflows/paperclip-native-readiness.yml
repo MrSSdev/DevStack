@@ -15,6 +15,7 @@ on:
       - 'tests/fixtures/paperclip-pc01/standard-ro-app.py'
       - 'tests/fixtures/paperclip-pc01/standard_ro.rs'
       - 'tests/fixtures/paperclip-pc01/native-php-login*'
+      - 'tests/fixtures/paperclip-pc01/paperclip-browser-domain*'
 
 permissions:
   contents: read
@@ -60,10 +61,18 @@ jobs:
           mkdir -p "$provider_modules"
           ln -s "$PWD/packages/plugins/sdk" "$provider_modules/plugin-sdk"
           ln -s "$PWD/packages/paperclip-runner" "$provider_modules/paperclip-runner"
-          (cd packages/plugins/sandbox-providers/devstack-native && node build.mjs && node --test test/worker.test.mjs)
+          (cd packages/plugins/sandbox-providers/devstack-native && node build.mjs && node --test test/worker.test.mjs test/project-id.test.mjs)
           (cd packages/paperclip-runner && cargo test --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --test projectless_qualification)
           (cd packages/paperclip-runner && cargo test --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --test codex_provider external_sandbox)
           (cd packages/paperclip-runner && cargo test --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --lib qualification::tests::preserves_observed_exit_failure_when_reap_fails -- --exact)
+          (cd packages/paperclip-runner && cargo test --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --lib durable::runner::tests::unlimited_lifetime_keeps_attempts_bounded_after_weeks_of_work -- --exact)
+          (cd packages/paperclip-runner && cargo build --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --bin paperclip-runnerd --bin fake-codex-app-server)
+          (cd packages/paperclip-runner && pnpm exec vitest run src/control-plane/durable-prp-control-plane.test.ts \
+            -t 'renews one authenticated connection for three weeks without replacing its authority')
+          (cd server && pnpm exec vitest run src/realtime/runner-prp-outbound.test.ts \
+            -t 'detects a half-open authenticated ingress|keeps a quiet but live runner attached')
+          (cd packages/paperclip-runner && PAPERCLIP_ATTACH_TRANSITION_RUNNER="$PWD/runner/target/debug/paperclip-runnerd" \
+            pnpm exec vitest run src/live/runnerd-codex-transport-lease-expiry.test.ts)
       - name: Run stock StdIO RO and installed native PHP login-shell regressions
         run: |
           set -Eeuo pipefail
@@ -121,3 +130,50 @@ jobs:
           if (cases.length !== 22 || cases.some(test => test.status !== "passed")) throw new Error("All 22 readiness scenarios must run and pass");
           JS
           test -z "$(systemctl --user list-units 'pc01-qual-test-*.service' --state=running --no-legend --plain)"
+
+  browser-domains:
+    if: github.repository == 'MrSSdev/DevStack' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-26.04
+    timeout-minutes: 18
+    env:
+      TOPIC_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.21.0'
+      - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86
+        with:
+          version: 9.15.4
+      - name: Prepare pinned source and isolated browser dependencies
+        run: |
+          set -Eeuo pipefail
+          test "$(git rev-parse HEAD)" = "$TOPIC_SHA"
+          bash integrations/paperclip/prepare-native-source.sh "$RUNNER_TEMP/paperclip-browser-source" --canonical-browser
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libnss3-tools python3-venv openssl
+          mkdir -p "$RUNNER_TEMP/paperclip-browser-tools"
+          (cd "$RUNNER_TEMP/paperclip-browser-tools" && apt-get download nginx && dpkg-deb -x nginx_*.deb .)
+          test -x "$RUNNER_TEMP/paperclip-browser-tools/usr/sbin/nginx"
+          echo "$RUNNER_TEMP/paperclip-browser-tools/usr/sbin" >> "$GITHUB_PATH"
+          python3 -m venv "$RUNNER_TEMP/paperclip-browser-venv"
+          "$RUNNER_TEMP/paperclip-browser-venv/bin/pip" install playwright==1.60.0
+          command -v google-chrome || command -v chromium
+          cd "$RUNNER_TEMP/paperclip-browser-source"
+          pnpm install --frozen-lockfile --ignore-scripts
+          for hydrate in node_modules/.pnpm/@embedded-postgres+linux-x64@*/node_modules/@embedded-postgres/linux-x64/scripts/hydrate-symlinks.js; do
+            (cd "$(dirname "$hydrate")/.." && node scripts/hydrate-symlinks.js)
+          done
+          node scripts/ensure-plugin-build-deps.mjs
+          pnpm --filter @paperclipai/paperclip-runner build:typescript
+          pnpm --filter @paperclipai/ui build
+      - name: Check both Paperclip browser origins and preserve the private API
+        run: |
+          set -Eeuo pipefail
+          fixture=tests/fixtures/paperclip-pc01/paperclip-browser-domain
+          "$RUNNER_TEMP/paperclip-browser-venv/bin/python" -B "$fixture.py" --self-test
+          bash "$fixture-ci.sh" --check-config
+          bash "$fixture-ci.sh" "$RUNNER_TEMP/paperclip-browser-source" "$RUNNER_TEMP/paperclip-browser-venv/bin/python"

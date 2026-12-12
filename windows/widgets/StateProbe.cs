@@ -27,7 +27,8 @@ internal static class StateProbe
         bool? PhpFpm,
         bool? MariaDb,
         bool? Redis,
-        DateTimeOffset CheckedAt);
+        DateTimeOffset CheckedAt,
+        string? PanelHost = null);
 
     internal static bool ParseRunningDistros(string text, string distro)
     {
@@ -72,7 +73,8 @@ internal static class StateProbe
         cancellationToken.ThrowIfCancellationRequested();
         try
         {
-            var http = ProbeDashboardAsync(cancellationToken);
+            var panelHost = DevStackPanelAddress.InstalledHost();
+            var http = ProbeDashboardAsync(panelHost, cancellationToken);
             var db = ProbeTcpAsync(3306, cancellationToken);
             var redis = ProbeTcpAsync(6379, cancellationToken);
             await Task.WhenAll(http, db, redis);
@@ -81,7 +83,7 @@ internal static class StateProbe
             return wsl with
             {
                 Nginx = nginx, PhpFpm = php,
-                MariaDb = await db, Redis = await redis
+                MariaDb = await db, Redis = await redis, PanelHost = panelHost
             };
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -105,12 +107,13 @@ internal static class StateProbe
     }
 
     private static async Task<(bool Nginx, bool Php)> ProbeDashboardAsync(
-        CancellationToken cancellationToken = default)
+        string? panelHost, CancellationToken cancellationToken = default)
     {
+        var endpoint = DevStackPanelAddress.SessionEndpoint(panelHost);
+        if (endpoint is null) return (false, false);
         try
         {
-            using var request = new HttpRequestMessage(
-                HttpMethod.Get, "https://devstack.test/api/session");
+            using var request = new HttpRequestMessage(HttpMethod.Get, endpoint);
             using var reply = await Client.SendAsync(
                 request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
             // Any HTTP reply proves a web listener answered; the anonymous session

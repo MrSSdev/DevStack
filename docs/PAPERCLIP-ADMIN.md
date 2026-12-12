@@ -4,11 +4,34 @@ The loopback DevStack panel uses its existing password-bound administrator sessi
 
 ## Read and exact Stop
 
+For a registered, mapped project, saving the limit is separate from activating the current native permit. An administrator can confirm **Aktywuj przydział Paperclip** on the project with a saved Read-only or Developer cap and open admissions. The same password-bound session, same-origin check and CSRF header apply. The controller checks both observed revisions under its lock, uses the fixed Paperclip identity and an empty native service selection (the action does not enable browser or mail), and will not replace any active or unsettled task. An exact idle permit is not duplicated. It is boot-local and does not start a task; each native submission still needs current authenticated Paperclip authorization. A later task can use the existing permit without another click. A reboot or checkout/controller change may require reactivation; the durable cap does not itself revive permission. If the current Core updater requires terminal sessions, withdraw the grant using the supported controls before maintenance.
+
 `GET /api/paperclip/admin/state` reports `blocked` with reason `disabled` when the protected policy is absent and the controller confirms an empty run inventory. Idle and uncertain observations report `unknown`. A verified observation requires the live worker's readiness, systemd invocation, boot-local permit, cgroup and deadline. The controller must also confirm that the protected grant and worker marker match the current integration and project binding and that the marker's cap revision still allows the grant profile. Legacy markers can still identify exact Stop targets.
 
 Only a confirmed inventory can contain active entries. An idle grant is absent from `active.runs`. A current entry carries the exact project, session, run and applicable Stop capability. Each eligible mapped registration shows its saved limit and opaque revision. Before publishing an effective profile, the panel rechecks the enrolled checkout binding with the controller's bounded verifier and resamples the exact worker under the final registry lock. A failed final proof leaves effective access unknown. The default cap is `none` and admission also requires a separate compatible grant. Both model executors report `unknown` on this model-free runtime.
 
 `POST /api/paperclip/admin/stop` accepts only `project_id`, `session_id`, and `run_id`. The installed controller checks the exact target again before settling. A confirmed response carries the original tuple and the protected receipt's actual outcome. The response may also contain the panel's standard `notification_id`. An exact historical receipt can confirm an earlier outcome while a successor on the same session is active. HTTP `409` reports a stale tuple and `503` reports unavailable or unconfirmed settlement. A confirmed Stop preserves any existing grant that the controller kept authorized.
+
+## Bind a project
+
+Create a Laravel project using SQLite and let DevStack finish publishing its
+isolated HTTPS registration. In the existing Paperclip project panel, obtain
+the project's UUID, not the slug displayed in its address. In DevStack → AI,
+confirm **Wstrzymaj i zatrzymaj uruchomienia Paperclip**, withdraw any caps for
+previously mapped projects, select the local project and paste the UUID. Save
+the mapping, reopen admissions, set the requested cap, then activate the
+native permit. Mapping alone does not grant filesystem or tool access; native
+Core still verifies the actual company, project, issue, agent and run.
+
+`POST /api/paperclip/admin/mapping` accepts only `project_id`,
+`paperclip_project_id` (UUID or null to unlink), and the opaque mapping
+`previous_revision`. The usual password-bound admin, same panel origin and
+CSRF checks apply. The protected native map changes only with a confirmed
+closed admission fence and no outstanding Paperclip work, permits, non-none
+caps or pending cap changes. Changing the shared policy stamp invalidates
+the earlier bindings. A repeated same-value result is only confirmed after
+the directory sync. The browser does not receive credentials or an
+authoritative list of remote projects from this endpoint.
 
 ## Change a project cap
 
@@ -18,9 +41,9 @@ existing protected policy. No particular checkout name is required and the
 mapping may be empty (deny all). A new or changed binding starts at `none` and
 needs a fresh cap and matching grant. The existing supported executor project
 requirements still apply. Legacy PC-01 workloads and their optional services
-remain restricted to the disposable fixtures; this does not add a mapping API.
+remain restricted to the disposable fixtures.
 
-`POST /api/paperclip/admin/access` accepts exactly `project_id`, `profile`, and `previous_revision`. It uses the same administrator login, exact origin and CSRF boundary as Stop. The installed controller makes the compare-and-set decision and confirms drain when required. Its dedicated stale exit maps to HTTP `409`. Any unsettlement, unreadable controller response or invalid receipt maps to HTTP `503`. While a validated pending change fences admission, the panel exposes `recovery_required` and the controller's exact retry profile. A failed observation supplies no writable profiles.
+`POST /api/paperclip/admin/access` accepts exactly `project_id`, `profile`, and `previous_revision`. It uses the same administrator login, exact origin and CSRF boundary as Stop. The installed controller makes the compare-and-set decision and confirms drain when required. Native activation uses the same endpoint with an additional `activation_revision` for the observed open admission fence, without a `services` selection. Its dedicated stale exit maps to HTTP `409`. Any unsettlement, unreadable controller response or invalid receipt maps to HTTP `503`. While a validated pending change fences admission, the panel exposes `recovery_required` and the controller's exact retry profile. A failed observation supplies no writable profiles.
 
 Confirming an existing `none` cap rechecks withdrawal even if a managed grant was enrolled after the last revoke. The controller keeps the same revision and reports confirmed drain only after withdrawing any remaining managed grants and verifying cleanup. A project removed from the protected mapping is omitted from the panel. A root operator can use the protected cap read and exact controller command to narrow a previously enrolled project to `none` using its current revision. Malformed protected state requires local recovery before the controller can confirm that operation.
 

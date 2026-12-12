@@ -38,8 +38,9 @@ if __name__ == '__main__':
     sys.path.append(str(entrypoint.parent))
 
 import paperclip_native_exec as native
+from paperclip_native_lifetime import Watchdog, require_lifetime_owner
 from paperclip_pc01 import NativeTaskAssignment, admission_time_left, json_object, load_policy, peer_gone, uuid
-from project_executor_sessions import (DEVELOPER_RUNTIME_SECONDS, ERRORS, PendingNativeStart, encoded, native_registry_lock,
+from project_executor_sessions import (ERRORS, PendingNativeStart, encoded, native_registry_lock,
                                        private_file, replace_private)
 from project_isolation_preflight import protected_control, protected_parents
 
@@ -56,6 +57,8 @@ JOURNAL_SOCKET = '/run/systemd/journal/socket'
 # These two calls run on the same connection as Stop. Do not retain the
 # parser for the executor worker's longer registry wait.
 OWNER_REGISTRY_WAIT_SECONDS = 0.25
+OWNER_PREPARE_SECONDS = 13  # OwnerChannel request window, not job runtime.
+PRP_AUTHENTICATION_SECONDS = 30  # Initial, before reconnect semantics can apply.
 
 
 def expected_core(conn, settings):
@@ -176,14 +179,14 @@ class Allocation:
         boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
         now_ns = time.time_ns()
         now = now_ns // 1_000_000
-        if expiry is not None and (type(expiry) is not int or expiry <= now):
-            raise ValueError('The SDK lease expired')
-        # Paperclip controls the task's turn timeout. A per-lease host fence
-        # still protects the checkout if Core disappears, using the existing
-        # Developer session ceiling when no shorter expiry was requested.
-        host_expiry = now + DEVELOPER_RUNTIME_SECONDS * 1000
-        self.expiry = host_expiry if expiry is None else min(expiry, host_expiry)
-        self.lease_deadline_ns = boot_ns + (self.expiry * 1_000_000 - now_ns)
+        if expiry is not None and (type(expiry) is not int or not now < expiry <= 8_640_000_000_000_000):
+            raise ValueError('Invalid or expired SDK lease')
+        # All deployed jobs need the same watchdog-owned process lifetime;
+        # a long explicit expiry is no safer than an uncapped expiry on an
+        # old owner. Finite expiry separately retains its exact native bound.
+        self._lifetime_owner = require_lifetime_owner()
+        self.expiry = expiry
+        self.lease_deadline_ns = None if expiry is None else boot_ns + (expiry * 1_000_000 - now_ns)
         self.scope = scope.copy()
         self.id = creation
         self.settings = settings
@@ -193,6 +196,7 @@ class Allocation:
         self.managed = None
         self.process = None
         self.worker = None
+        self._worker_progress = None
         self.stopped = threading.Event()
         self.drained = threading.Event()
         self.completed = False
@@ -235,12 +239,16 @@ class Allocation:
         row = NativeTaskAssignment(self.scope['companyId'], self.scope['environmentId'], identity['environmentLeaseId'],
                                    self.id, self.scope['runId'], self.scope['issueId'], self.scope['agentId'], project_id,
                                    read_only=read_only)
-        deadline = time.monotonic() + (self.lease_deadline_ns - time.clock_gettime_ns(time.CLOCK_BOOTTIME)) / 1e9
+        now = time.monotonic()
+        deadline = now + OWNER_PREPARE_SECONDS
+        if self.lease_deadline_ns is not None:
+            deadline = min(deadline, now + (self.lease_deadline_ns - time.clock_gettime_ns(time.CLOCK_BOOTTIME)) / 1e9)
 
         def check_prepare():
             if self.stopped.is_set() or self.reservation is not None:
                 raise ValueError('Protected preparation is unavailable')
-            if time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= self.lease_deadline_ns:
+            if (self.lease_deadline_ns is not None
+                    and time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= self.lease_deadline_ns):
                 raise ValueError('The SDK lease expired')
 
         self.admission_phase = 'prepare_registry'
@@ -283,7 +291,8 @@ class Allocation:
                 or gate['projectId'] != assignment.project_id or gate['projectAuthDigest'] != hashlib.sha256(proof).hexdigest()):
             raise ValueError('Native launch scope changed')
         self.admission_phase = 'start_deadline'
-        if type(gate['deadlineAtMs']) is not int or not now < gate['deadlineAtMs'] <= min(self.expiry, now + 15_000):
+        if (type(gate['deadlineAtMs']) is not int or not now < gate['deadlineAtMs'] <= now + 15_000
+                or (self.expiry is not None and gate['deadlineAtMs'] > self.expiry)):
             raise ValueError('Native launch scope changed')
         self.admission_phase = 'start_runner'
         if (launch['runnerVersion'] != self.settings['version'] or launch['runnerDigest'] != self.settings['digest']
@@ -323,7 +332,7 @@ class Allocation:
                                               lease_deadline_ns=self.lease_deadline_ns, runtime_limit_ms=runtime_limit_ms,
                                               prepared_grant=grant,
                                               check_start=check_start, check_wait=check_channel,
-                                              wait_seconds=OWNER_REGISTRY_WAIT_SECONDS)
+                                              wait_seconds=OWNER_REGISTRY_WAIT_SECONDS, lifetime_owner=self._lifetime_owner)
         self.launch_spec = ticket, launch
         return {'generation': self.generation}
 
@@ -349,7 +358,18 @@ class Allocation:
                     observe_pre_spawn=lambda outcome: startup.note('preSpawn', outcome),
                 ) as runner:
                     self.process = runner
+                    auth_deadline = time.monotonic() + PRP_AUTHENTICATION_SECONDS
                     while runner.poll() is None and not self.stopped.wait(0.05):
+                        self._worker_progress = time.monotonic()
+                        if auth_deadline is not None and self._lifetime_owner is not None:
+                            # Runner persists this witness only after validating
+                            # the welcome. A listening socket alone is not PRP.
+                            if self.prp_authenticated():
+                                auth_deadline = None
+                            elif self._worker_progress >= auth_deadline:
+                                startup.note('firstStop', 'prp_authentication_timeout')
+                                self.stopped.set()
+                                break
                         if self.reservation.native_stop_requested():
                             startup.note('firstStop', 'executor_fence')
                             self.stopped.set()
@@ -368,6 +388,7 @@ class Allocation:
                 except ERRORS:
                     pass
 
+        self._worker_progress = time.monotonic()
         self.worker = threading.Thread(target=execute, daemon=True)
         self.worker.start()
         return None
@@ -390,7 +411,20 @@ class Allocation:
         self.startup.note('prpEndpoint', 'available')
         return endpoint
 
-    def state(self):
+    def watchdog_healthy(self, window):
+        return (self._worker_progress is None or self.drained.is_set()
+                or (self.worker is not None and self.worker.is_alive()
+                    and time.monotonic() - self._worker_progress < window))
+
+    def prp_authenticated(self):
+        try:
+            state = self._runner_state()
+        except (OSError, ValueError):
+            return False
+        version = state.get('lastConnectionProtocolVersion')
+        return type(version) is int and version in (1, 2)
+
+    def _runner_state(self):
         _, identity, *_ = self.prepared
         directory = os.open(self.host.state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
@@ -412,6 +446,11 @@ class Allocation:
                 or any(disk.get(k) != v for k, v in identity.items())
                 or disk.get('lifecycle') not in ('ready', 'suspended', 'closed', 'recoverable_failure')):
             raise ValueError('Native checkpoint does not match this task')
+        return disk
+
+    def state(self):
+        disk = self._runner_state()
+        _, identity, *_ = self.prepared
         return {**identity, 'schema': disk['schema'], 'lifecycle': disk['lifecycle']}
 
     def credentials(self, account_identity):
@@ -488,12 +527,14 @@ class OwnerFrames:
     def has_buffered_input(self):
         return bool(self.buffer)
 
-    def read(self):
+    def read(self, wait=None):
         scanned = 0
         while (end := self.buffer.find(b'\n', scanned)) < 0:
             scanned = len(self.buffer)
             if scanned == FRAME_BYTES:
                 raise ValueError('Invalid private SDK frame')
+            if wait is not None and not scanned:
+                wait()
             data = self.stream.read(min(8192, FRAME_BYTES - scanned))
             if not data:
                 if scanned:
@@ -807,7 +848,7 @@ class Qualification:
             shutil.rmtree(self.root)
 
 
-def serve(conn, settings):
+def serve(conn, settings, *, watchdog=None):
     expected_core(conn, settings)
     allocation = None
     allocation_cleaned = False
@@ -824,8 +865,17 @@ def serve(conn, settings):
             if frames.has_buffered_input() or peer_gone(conn):
                 raise ValueError('Native owner channel has pending input or closed')
 
+        def wait_for_frame():
+            if watchdog is None:
+                return
+            while True:
+                healthy = allocation is None or allocation.watchdog_healthy(watchdog.poll_seconds * 2)
+                watchdog.heartbeat(can_kick=healthy)
+                if select.select([conn], [], [], watchdog.poll_seconds)[0]:
+                    return
+
         try:
-            while (frame := frames.read()) is not None:
+            while (frame := frames.read(wait_for_frame)) is not None:
                 response = {'id': frame['id']}
                 report_startup = False
                 operation, params = frame['op'], frame['params']
@@ -992,6 +1042,6 @@ if __name__ == '__main__':
         if (RUNTIME.stat().st_gid, stat.S_IMODE(RUNTIME.stat().st_mode)) != (0, 0o711):
             raise ValueError('Invalid native owner runtime directory')
         with socket.socket(fileno=os.dup(0)) as peer:
-            serve(peer, load_settings())
+            serve(peer, load_settings(), watchdog=Watchdog.from_environment())
     except (KeyError, TypeError, OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         sys.exit('Protected native owner unavailable')

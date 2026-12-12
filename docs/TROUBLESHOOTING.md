@@ -19,7 +19,7 @@ sudo php-fpm8.5 -t
 sudo journalctl -u devstackd -n 50 --no-pager
 ```
 
-For dashboard access, start Ubuntu, check services and open https://devstack.test. For certificate trust, follow [Windows CA](WINDOWS-CA.md).
+On a fresh or migrated installation, start Ubuntu, check the services and open https://devstack.local. If the name does not resolve, verify the existing Hosts Event Sync task below. If HTTPS is not trusted, follow [Windows CA](WINDOWS-CA.md). Do not use a previous panel address as a fallback.
 
 ## Synchronize Windows hosts
 

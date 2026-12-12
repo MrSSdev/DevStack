@@ -13,7 +13,7 @@ internal static class DevStackData
     internal static readonly string[] Ids = { "nginx", "php", "mariadb", "redis" };
     internal sealed record Service(string Id, bool? Reachable, double? LatencyMs, long? MemoryBytes, double? CpuPercent, bool? UnitActive,
         string? Name=null, string? Description=null, string? Probe=null, int Port=0, bool Selected=true);
-    internal sealed record Result(bool? Running, string Integration, Service[] Services, int? ProjectCount, DateTimeOffset CheckedAt, bool SelectionKnown=false);
+    internal sealed record Result(bool? Running, string Integration, Service[] Services, int? ProjectCount, DateTimeOffset CheckedAt, bool SelectionKnown=false, string? PanelHost=null);
     private sealed record Settings(int Schema, string Distro, int ReadPort, int ControlPort, string ReadToken, string ControlToken);
     private sealed record Unit(string Id, bool? Active, long? MemoryBytes, double? CpuPercent,
         string? Name=null, string? Description=null, string? Probe=null, int Port=0, bool Selected=true);
@@ -80,7 +80,8 @@ internal static class DevStackData
         catch(Exception e)when(e is IOException or UnauthorizedAccessException or JsonException or HttpRequestException or OperationCanceledException){status="error";}
         // Never accept an upstream URL or hostname. Only the fixed dashboard
         // HTTPS endpoint, a bounded loopback TCP port, or systemd state.
-        var http=Dashboard(ct);
+        var panelHost=DevStackPanelAddress.InstalledHost();
+        var http=Dashboard(panelHost,ct);
         if(measured?.Schema==2)
         {
             var tasks=measured.Services!.Select(async s=>{
@@ -93,7 +94,7 @@ internal static class DevStackData
                 return new Service(s.Id,probe.Ok,probe.Ms,s.MemoryBytes,s.CpuPercent,s.Active,s.Name,s.Description,s.Probe,s.Port,s.Selected);
             }).ToArray();
             var services=await Task.WhenAll(tasks);await http;ct.ThrowIfCancellationRequested();
-            return new(running,status,services,measured.ProjectCount,DateTimeOffset.Now,true);
+            return new(running,status,services,measured.ProjectCount,DateTimeOffset.Now,true,panelHost);
         }
         var db=Tcp(3306,ct);var redis=Tcp(6379,ct);
         await Task.WhenAll(http,db,redis);ct.ThrowIfCancellationRequested();
@@ -103,16 +104,18 @@ internal static class DevStackData
         {
             var metric=measured?.Services?.FirstOrDefault(s=>s.Id==id);
             return new Service(id,results[index].Ok,results[index].Ms,metric?.MemoryBytes,metric?.CpuPercent,metric?.Active);
-        }).ToArray(),measured?.ProjectCount,DateTimeOffset.Now);
+        }).ToArray(),measured?.ProjectCount,DateTimeOffset.Now,PanelHost:panelHost);
     }
     private sealed record Probe(bool Ok,double? Ms);
-    private static async Task<(Probe Nginx,Probe Php)> Dashboard(CancellationToken ct)
+    private static async Task<(Probe Nginx,Probe Php)> Dashboard(string? panelHost,CancellationToken ct)
     {
+        var endpoint=DevStackPanelAddress.SessionEndpoint(panelHost);
+        if(endpoint is null)return(new(false,null),new(false,null));
         using var timeout=CancellationTokenSource.CreateLinkedTokenSource(ct);timeout.CancelAfter(TimeSpan.FromSeconds(3));
         var watch=Stopwatch.StartNew();
         try
         {
-            using var reply=await Client.GetAsync("https://devstack.test/api/session",HttpCompletionOption.ResponseContentRead,timeout.Token);
+            using var reply=await Client.GetAsync(endpoint,HttpCompletionOption.ResponseContentRead,timeout.Token);
             double elapsed=Math.Round(watch.Elapsed.TotalMilliseconds,1);
             var payload=await reply.Content.ReadAsStringAsync(timeout.Token);
             bool php=false;
