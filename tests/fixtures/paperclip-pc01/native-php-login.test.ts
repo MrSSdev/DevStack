@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 import { createHash, randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { createConnection, createServer as createUnixServer } from "node:net";
 import { createInterface } from "node:readline";
@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { expect, it } from "vitest";
 import { OwnerChannel } from "../../../plugins/sandbox-providers/devstack-native/src/owner-channel.js";
 import { connectRunnerPrpIngress } from "../../../../server/src/realtime/runner-prp-outbound.js";
+import { NativeSessionCloseUnrecoverableError } from "../contracts/native-session-backend.js";
 import { createCapabilityRunnerdCodexTransport } from "./runnerd-codex-transport.js";
 
 const root = "/run/devstack-native-php-ci";
@@ -129,6 +130,8 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "run
     const listenerReady = new Promise<void>(resolve => { markListenerReady = resolve; });
     let prpFailure = false;
     let stopDispatched = false;
+    let expectedCloseFailureConfirmed = false;
+    const ownerUnit = `devstack-paperclip-native@ci-${identity.runId}.service`;
     const digest = "sha256:" + createHash("sha256").update(readFileSync(executable)).digest("hex");
     const scope = { companyId: randomUUID(), environmentId: randomUUID(), issueId: randomUUID(),
       runId: identity.runId, agentId: randomUUID() };
@@ -236,9 +239,10 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "run
           },
           ready: async () => { await ingress!.ready; },
           get failure() { return ingress?.failure; },
-          checkpoint: async () => {
+          checkpoint: async (settlement: "settled" | "unsettled") => {
             // Fixture adapter for the controller's existing cleanup checkpoint.
             // Nothing sends Stop on the fault-injection command or on silence.
+            expect(settlement).toBe("unsettled");
             expect(prpFailure && runnerFault === kind && !stopDispatched && !settled).toBe(true);
             stopDispatched = true;
             owner!.stdin.end("ingress-failed\n");
@@ -257,7 +261,7 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "run
         const launcher = ["/usr/bin/python3", "-I", "-S", join(root, "owner.py"), kind];
         const managedUnit = kind !== "fixture" ? [
           "/usr/bin/systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--service-type=exec",
-          `--unit=devstack-paperclip-native@ci-${identity.runId}.service`,
+          `--unit=${ownerUnit}`,
           String.raw`--slice=system-devstack\x2dpaperclip\x2dnative.slice`,
           "--property=KillMode=control-group", "--property=SendSIGKILL=yes", "--property=Restart=no",
           "--property=LimitCORE=0", "--property=NotifyAccess=main", "--property=WatchdogSec=60s",
@@ -310,7 +314,9 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "run
             expect(error).toMatchObject({ code: "runner_ingress_unavailable" });
             expect(runnerFault).toBe(kind);
             prpFailure = true;
-            await bundle.transport.close();
+            // Physical drain cannot invent a suspension ACK or a successful turn.
+            await expect(bundle.transport.close()).rejects.toBeInstanceOf(NativeSessionCloseUnrecoverableError);
+            expectedCloseFailureConfirmed = true;
           }
         })();
         void failedAndRetired.catch(() => undefined);
@@ -320,6 +326,14 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "run
         owner!.stdin.write(kind + "\n");
         await failedAndRetired;
         expect(prpFailure && stopDispatched).toBe(true);
+        // The helper already proved exact Runner exit and executor cgroup
+        // cleanup. The returned systemd-run and kernel group witness the owner.
+        const ownerGroup = join(String.raw`/sys/fs/cgroup/system.slice/system-devstack\x2dpaperclip\x2dnative.slice`, ownerUnit);
+        try {
+          expect(readFileSync(join(ownerGroup, "cgroup.events"), "utf8").split("\n")).toContain("populated 0");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT" || statSync(ownerGroup, { throwIfNoEntry: false })) throw error;
+        }
       } else {
         owner?.stdin?.end(kind === "runner-kill" ? kind + "\n" : "stop\n");
       }
@@ -342,7 +356,7 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "run
       model.closeAllConnections();
       model.close();
       await ownerDone?.catch(() => undefined);
-      await bundle.transport.close().catch(() => undefined);
+      if (!expectedCloseFailureConfirmed) await bundle.transport.close().catch(() => undefined);
       await rm(workspace, { recursive: true, force: true });
     }
   }, 90_000);
