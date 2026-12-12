@@ -30,10 +30,10 @@ const code = 'if (getenv("PATH") !== "/usr/bin:/bin" '
 const probe = "shopt -q login_shell && php -r '" + code + "'";
 const setting = "config/devstack_native_fixture.php";
 const phpSteps = [
-  probe + ' && test -z "$(git status --porcelain --untracked-files=no)"'
+  probe + ' && git_status=$(git status --porcelain --untracked-files=no) && test -z "$git_status"'
     + " && printf '%s%s\\n' 'native-command-' 'stderr-ok' >&2",
   probe + ` && printf '%s\\n' "<?php return ['label' => 'native-edited'];" > ${setting}`
-    + ` && test "$(git status --porcelain --untracked-files=no)" = ' M ${setting}'`
+    + ` && git_status=$(git status --porcelain --untracked-files=no) && test "$git_status" = ' M ${setting}'`
     + ` && git diff --no-ext-diff -- ${setting}`
     + " && php artisan test --filter=test_exec_server_php_runtime --no-ansi",
 ];
