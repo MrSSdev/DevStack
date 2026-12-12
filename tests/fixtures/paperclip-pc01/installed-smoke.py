@@ -192,7 +192,7 @@ class AdminPanel:
     state_path = '/api/paperclip/admin/state'
     stop_path = '/api/paperclip/admin/stop'
     maintenance_path = '/api/paperclip/admin/maintenance'
-    origin = 'https://devstack.test'
+    origin = 'https://devstack.local'
 
     def __init__(self):
         ca = admin('cat', '/var/lib/devstack/ca/rootCA.pem').stdout
@@ -209,7 +209,7 @@ class AdminPanel:
                 headers['X-CSRF-Token'] = self.csrf
             if origin is not None:
                 headers['Origin'] = origin
-        with closing(HTTPSConnection('devstack.test', context=self.context, timeout=29)) as conn:
+        with closing(HTTPSConnection('devstack.local', context=self.context, timeout=29)) as conn:
             # Force a loopback connection while retaining the real TLS name.
             conn._create_connection = lambda address, *args: socket.create_connection(('127.0.0.1', address[1]), *args)
             conn.request('GET' if body is None else 'POST', path, None if body is None else json.dumps(body), headers)
@@ -272,9 +272,42 @@ def setup_panel(panel):
     return password
 
 
+def scaffold_log_category(tail):
+    tail = tail.lower()
+    if b'[plugin laravel:fonts]' in tail and b'connecttimeouterror' in tail:
+        return 'frontend-fonts-network-timeout'
+    if re.search(rb'npm (?:err!|error) code (?:etimedout|econnreset|eai_again)\b', tail):
+        return 'npm-network-error'
+    if b'composer' in tail and re.search(rb'curl error (?:6|7|28|56) while downloading\b', tail):
+        return 'composer-network-error'
+    if b'error during build' in tail:
+        return 'frontend-build-error'
+    return 'unclassified'
+
+
+def report_scaffold_failure(phase, log):
+    category = 'log-unavailable'
+    if isinstance(log, str) and re.fullmatch(r'laravel-[A-Za-z0-9_-]{1,64}\.log', log):
+        try:
+            # Read only our disposable developer's validated log, never as root.
+            path = Path.home() / '.cache/devstack/engines' / log
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, 'rb') as stream:
+                info = os.fstat(stream.fileno())
+                if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                        and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600):
+                    limit = 64 * 1024
+                    stream.seek(max(0, info.st_size - limit))
+                    category = scaffold_log_category(stream.read(limit))
+        except OSError:
+            pass
+    print(f'PC-01 installer diagnostic: phase={phase} category={category}', flush=True)
+
+
 def provision_project(slug, marker_dir):
-    SUPPORT['create'](slug, laravel=True, starter_kit='none', local_mail=WORKLOAD_MAIL)
-    project = SUPPORT['wait_installer'](slug)
+    accepted = SUPPORT['create'](slug, laravel=True, starter_kit='none', local_mail=WORKLOAD_MAIL)
+    project = SUPPORT['wait_installer'](slug, expected_job_id=accepted.get('job_id'),
+                                        report_failure=report_scaffold_failure)
     path = PROJECTS / slug
     (path / 'pc01-marker.txt').write_bytes((HERE / marker_dir / 'pc01-marker.txt').read_bytes())
     path.chmod(0o700)

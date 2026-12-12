@@ -26,7 +26,7 @@ Only generated fixture data is used. These tests do not certify Windows/WSL
 integration or acceptance on a physical workstation.
 
 To reproduce, use a disposable VM with DevStack and Mailpit installed, the
-official Laravel Installer available to its developer account, devstack.test
+official Laravel Installer available to its developer account, `devstack.local`
 resolving to loopback, and the local CA trusted by the OS and Chromium. Install
 Playwright 1.60.0 and Chromium in a Python virtual environment, then run:
 

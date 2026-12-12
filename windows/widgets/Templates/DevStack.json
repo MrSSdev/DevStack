@@ -70,12 +70,6 @@
   ],
   "actions": [
     {
-      "type": "Action.OpenUrl",
-      "title": "Otwórz panel",
-      "url": "https://devstack.test/",
-      "$when": "${running}"
-    },
-    {
       "type": "Action.Execute",
       "title": "Odśwież",
       "verb": "refresh",

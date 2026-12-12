@@ -11,7 +11,7 @@ Windows 11 x64 with a compatible Web Widgets host and Windows App Runtime 2.7. S
 
 ## Download
 
-From a successful [Windows Widgets build](https://github.com/MrSSdev/DevStack/actions/workflows/widgets.yml), download the **DevStack-Windows-Widgets-0.5.3.0** artifact. Extract the complete archive to `%USERPROFILE%\Downloads\DevStack-Windows-Widgets-x64`.
+From a successful [Windows Widgets build](https://github.com/MrSSdev/DevStack/actions/workflows/widgets.yml), download the **DevStack-Windows-Widgets-0.5.5.0** artifact. Extract the complete archive to `%USERPROFILE%\Downloads\DevStack-Windows-Widgets-x64`.
 
 Keep the MSIX, CER, installers, frontend ZIP, and `telemetry/` and `services/` directories from the same build together.
 
@@ -19,7 +19,7 @@ Keep the MSIX, CER, installers, frontend ZIP, and `telemetry/` and `services/` d
 
 ### 1. Windows package
 
-For a fresh installation, first record your SID in ordinary Windows PowerShell (`[Security.Principal.WindowsIdentity]::GetCurrent().User.Value`). Run Windows PowerShell 5.1 as Administrator under the same account and substitute that SID below. For an existing legacy installation, use the complete migration bundle described in `WINDOWS-COMPONENT-LAYOUT.md` before installing this MSIX.
+For a fresh installation, first record your SID in ordinary Windows PowerShell (`[Security.Principal.WindowsIdentity]::GetCurrent().User.Value`). Run Windows PowerShell 5.1 as Administrator under the same account and substitute that SID below. The matching installer updates an existing protected-layout 0.5.4.0 installation to 0.5.5.0 in place. If the machine still uses the older layout, use the complete migration bundle described in `WINDOWS-COMPONENT-LAYOUT.md` instead of repeating the package installation.
 
 ```powershell
 $dir = "$env:USERPROFILE\Downloads\DevStack-Windows-Widgets-x64"
@@ -28,7 +28,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Widget installation failed.' }
 Get-AppxPackage -Name 'MrSSdev.DevStack.Widgets' | Select-Object Name, Version, Status
 ```
 
-The installer verifies the signature and registers the package. Follow its first-open instructions: open **Win + W**, add **Ubuntu** and **DevStack** separately if needed, close the panel, and press Enter in PowerShell. The finalizer resets the widget processes once more after that first initialization. Reopen Win + W.
+The installer verifies the signature, deploys without removing the existing package first, and checks that the installed version is 0.5.5.0 with status Ok. Follow its first-open instructions: open **Win + W**, add **Ubuntu** and **DevStack** separately if needed, close the panel, and press Enter in PowerShell. The finalizer resets the widget processes once more after that first initialization. Reopen Win + W.
 
 ### 2. Ubuntu resource readings
 
@@ -58,9 +58,16 @@ Reopen **Win + W**.
 
 **Ubuntu:** select **Uruchom Ubuntu** to start the distribution. Select **Zatrzymaj Ubuntu** and confirm to stop it; save work first. Click a resource tile for details.
 
-**DevStack:** select a service tile for details. Choose **Uruchom ponownie** and confirm to restart that service. The status line reports progress and verification; a successful result clears after 30 seconds. A later healthy reading clears an earlier service warning. **Dodaj projekt** and **Projekty** open their exact DevStack routes in the registered PWA, or the default browser if no suitable handler exists. The PWA manifest requests navigation in an existing app window on supported browsers, rather than opening a new window for each click.
+**DevStack:** select a service tile for details. Choose **Uruchom ponownie** and confirm to restart that service. The status line reports progress and verification; a successful result clears after 30 seconds. A later healthy reading clears an earlier service warning. **Dodaj projekt** and **Projekty** open their exact routes on https://devstack.local. Until Hosts Event Sync provides the managed loopback entry and the HTTPS probe succeeds, the widget reports the panel unavailable rather than opening an obsolete origin. The active widget verifies the installed Edge app against the canonical DevStack manifest identity and hands the existing protocol to that specific Windows package, never the default protocol handler. If the canonical PWA cannot be proven or Windows cannot activate it, the same HTTPS link goes to the default browser. The existing PWA manifest and Windows associations do not change.
 
 Both cards refresh when visible. Opening the panel preserves the current Ubuntu lifecycle state.
+
+### Windows acceptance for the canonical panel and PWA
+
+1. On a disposable Windows 11 / Edge installation, exercise fresh installation and upgrade through the usual Core, Hosts Event Sync, widget and local notification installers from the same candidate. Do not edit hosts manually. After the existing sync, check the managed loopback entry and trusted https://devstack.local/api/session from Windows. For the upgrade, use the same Windows account with healthy 0.5.4.0 installed; verify that 0.5.5.0 replaces it with status Ok, pinned widgets remain, and the guided first-open reset loads the new card and links. Confirm project .test addresses still work.
+2. In Win + W, check service status, **Dodaj projekt**, and **Projekty**. Open a new test-mail toast and confirm its exact message route and notice ID at devstack.local. Check both widget buttons with no PWA and with only the old PWA (exact browser HTTPS), then with the canonical PWA installed alongside any old PWA (exact route in the canonical PWA, including one already-open app window). Neither widget button may launch the old PWA. Already-delivered notification banners keep their old saved targets; use a new toast for each check.
+3. On the disposable environment, test missing enrollment and failed enrolled HTTPS separately. The widget must not offer a panel link or query an old panel. With enrollment but broken TLS, a notification can still carry the exact URL; clicking must fail normally, without weakening browser TLS validation or trying another origin.
+4. Separately install the PWA from **https://devstack.local** via the Edge app menu, start it from the Windows app list, and test its start URL, standalone window and project/mail deep links, including a warm relaunch. Check that the devstack.local service worker is active. If Edge has only the old-origin app, install the new one from devstack.local; refreshing the old app does not migrate it. Do not clear site data. Opening an ordinary browser tab from a widget or notification is not evidence that the PWA itself is installed or working. On an installed test stack, run the existing `tests/browser-smoke.py --group pwa` under the browser workflow's Playwright virtual environment for manifest, service-worker and deep-link checks; that automated run does not replace the real Windows PWA launch.
 
 | Reading | Measurement |
 | --- | --- |

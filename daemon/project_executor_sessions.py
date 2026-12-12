@@ -117,6 +117,10 @@ class SessionError(RuntimeError):
     pass
 
 
+class CoreUpdateBusy(SessionError):
+    pass
+
+
 class CleanupPending(SessionError):
     pass
 
@@ -2527,7 +2531,7 @@ def update_read_lock():
         try:
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
-            raise SessionError('Executor start refused during a DevStack update') from None
+            raise CoreUpdateBusy('Executor start refused during a DevStack update') from None
         yield
     finally:
         os.close(fd)

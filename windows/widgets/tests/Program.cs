@@ -1,35 +1,63 @@
 using DevStack.Widgets;
-var keys = new Dictionary<(string,string),object>();
-object? Read(string path,string name) => keys.TryGetValue((path,name),out var value) ? value : null;
-bool Detect(string[]? packages=null,string[]? capabilities=null) =>
-    DevStackNavigation.HasPwa(Read,()=>capabilities??Array.Empty<string>(),()=>packages??Array.Empty<string>());
 void Check(bool ok,string message) { if (!ok) throw new Exception(message); }
-Check(!Detect(),"No registration must use HTTPS");
-Check(DevStackNavigation.Target("open-new",false)=="https://devstack.test/#/new","New project HTTPS");
-Check(DevStackNavigation.Target("open-projects",false)=="https://devstack.test/#/projects","Projects HTTPS");
-Check(DevStackNavigation.Target("open-new",true)=="web+devstack://open/new","New project PWA");
-Check(DevStackNavigation.Target("open-projects",true)=="web+devstack://open/projects","Projects PWA");
-const string choice=@"HKEY_CURRENT_USER\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\web+devstack\UserChoice";
-keys[(choice,"ProgId")]="DevStackFixture";
-Check(!Detect(),"Incomplete UserChoice is insufficient");
-keys[(@"HKEY_CLASSES_ROOT\DevStackFixture\shell\open\command","")]="fixture command";
-Check(Detect(),"Valid UserChoice");
-keys.Clear();
-keys[(@"HKEY_CURRENT_USER\Software\Example\Capabilities\URLAssociations","web+devstack")]="DevStackFixture";
-keys[(@"HKEY_CLASSES_ROOT\DevStackFixture\shell\open\command","")]="fixture command";
-Check(Detect(capabilities:new[]{@"Software\Example\Capabilities"}),"Registered application capability");
-keys.Clear();
-const string package="devstack.test-fixture_1.0.0.0_x64__publisher";
-const string repository=@"HKEY_CURRENT_USER\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages\";
-const string open=@"HKEY_CLASSES_ROOT\AppXfixture\Shell\open";
-keys[(repository+package+@"\App\Capabilities\URLAssociations","web+devstack")]="AppXfixture";
-keys[(open,"PackageId")]=package;
-keys[(open,"ContractId")]="Windows.Protocol";
-Check(!Detect(new[]{package}),"Missing delegate must not count as PWA");
-keys[(open+@"\command","DelegateExecute")]="{01234567-89ab-cdef-0123-456789abcdef}";
-Check(Detect(new[]{package}),"AppX protocol delegate without UserChoice");
-keys[(open,"PackageId")]="other-package";
-Check(!Detect(new[]{package}),"Wrong AppX package");
-Check(!DevStackNavigation.HasPwa((_,_)=>throw new UnauthorizedAccessException(),()=>Array.Empty<string>(),()=>new[]{package}),"Registry errors fall back");
-Console.WriteLine("Widget PWA navigation and fallback: OK");
+const string begin="# BEGIN DevStack managed domains\r\n";
+const string end="# END DevStack managed domains\r\n";
+const string legacy=begin+"127.0.0.1 devstack.test\r\n127.0.0.1 existing.test\r\n"+end;
+const string canonical=begin+"127.0.0.1 existing.test\r\n127.0.0.1 devstack.local\r\n127.0.0.1 paperclip.local\r\n"+end;
+var host = DevStackPanelAddress.SelectHost(canonical);
+Check(host==DevStackPanelAddress.Local,"Canonical managed projection accepts independent project .test aliases");
+Check(DevStackPanelAddress.SelectHost(legacy)==null,"Legacy-only enrollment is not available");
+Check(DevStackPanelAddress.SelectHost("# empty hosts\n")==null,"Missing enrollment is not available");
+Check(DevStackPanelAddress.SelectHost("::1 DEVSTACK.local. # manual conflict\r\n"+canonical)==null,"Unmanaged canonical alias blocks launch");
+Check(DevStackPanelAddress.SelectHost(canonical.Replace("127.0.0.1 devstack.local","192.0.2.1 devstack.local"))==null,"Non-loopback managed entry cannot enroll");
+Check(DevStackPanelAddress.SelectHost(canonical.Replace("127.0.0.1 devstack.local\r\n",""))==null,"Paperclip alone cannot enroll the DevStack panel");
+Check(DevStackPanelAddress.SelectHost(canonical+canonical)==null,"Multiple managed blocks are ambiguous");
+Check(DevStackPanelAddress.SelectHost(canonical.Replace(end,""))==null,"Interrupted projection cannot enroll");
+Check(DevStackPanelAddress.SelectHost(canonical.Replace("127.0.0.1 devstack.local","127.0.0.1 devstack.local\r\n127.0.0.1 devstack.local"))==null,"Duplicate panel enrollment rejected");
+Check(DevStackPanelAddress.SessionEndpoint(host)=="https://devstack.local/api/session","Sole HTTPS probe endpoint");
+Check(DevStackPanelAddress.SessionEndpoint("devstack.test")==null,"No legacy panel probe endpoint");
+Check(DevStackPanelAddress.SessionEndpoint(null)==null,"Unavailable panel is not probed");
+Check(DevStackNavigation.Target("open-projects")=="https://devstack.local/#/projects","Exact projects click, independent of OS PWA registration");
+Check(DevStackNavigation.Target("open-new")=="https://devstack.local/#/new","Exact new project click, independent of OS PWA registration");
+try { DevStackNavigation.Target("web+devstack://open/new"); throw new Exception("Unsupported widget route accepted"); }
+catch (InvalidOperationException) {}
+static string PwaManifest(string name, string appId, string protocol = "web+devstack") => $$"""
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10">
+  <Identity Name="{{name}}"/>
+  <Dependencies><uap10:HostRuntimeDependency Name="Microsoft.MicrosoftEdge.Stable" Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"/></Dependencies>
+  <Applications><Application Id="App" uap10:HostId="PWA" uap10:Parameters="--app-id={{appId}}">
+    <Extensions><uap:Extension Category="windows.protocol"><uap:Protocol Name="{{protocol}}"/></uap:Extension></Extensions>
+  </Application></Applications>
+</Package>
+""";
+static bool Matches(string xml, string name)
+{
+    using var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(xml));
+    return DevStackNavigation.IsCanonicalPwaManifest(stream, name);
+}
+const string localPkg = "devstack.local-1234ABCD", oldPkg = "devstack.test-1234ABCD";
+const string localId = "onaepklmjokdbcpklnlobddmigncphki", oldId = "knlgfgpioblkmdmmnajdhlmkpjoahhmg";
+Check(Matches(PwaManifest(localPkg, localId), localPkg), "Canonical published manifest ID matches");
+Check(!Matches(PwaManifest(localPkg, oldId), localPkg), "Canonical package name alone is not origin proof");
+Check(!Matches(PwaManifest(oldPkg, oldId), oldPkg), "Old PWA cannot take a click");
+Check(!Matches(PwaManifest(localPkg, localId, "different"), localPkg), "Protocol must belong to this installed app");
+Check(!Matches(PwaManifest(localPkg, localId).Replace("Microsoft.MicrosoftEdge.Stable", "Other"), localPkg),
+    "Unexpected Edge runtime fails closed");
+Check(!Matches(PwaManifest(localPkg, localId).Replace("--app-id=", "--app-id=wrong --app-id="), localPkg),
+    "Ambiguous manifest app identity fails closed");
+foreach (var (verb, route) in new[] { ("open-projects", "projects"), ("open-new", "new") })
+{
+    string? fallback = null;
+    await DevStackNavigation.DispatchAsync(verb, uri =>
+    {
+        Check(uri.OriginalString == "web+devstack://open/" + route, "Exact PWA route");
+        return Task.FromResult(true);
+    }, value => fallback = value);
+    Check(fallback is null, "Successful targeted activation does not open a browser");
+    await DevStackNavigation.DispatchAsync(verb, _ => Task.FromResult(false), value => fallback = value);
+    Check(fallback == "https://devstack.local/#/" + route, "Unavailable activation falls back to canonical HTTPS only");
+}
+Console.WriteLine("Widget canonical installed PWA navigation and HTTPS fallback: OK");
 return SelfTest.Run();

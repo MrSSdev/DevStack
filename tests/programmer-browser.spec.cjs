@@ -13,7 +13,7 @@ test('trusted Chromium profile, Livewire save, CSS hot update and reset delivery
   const password = randomUUID();
   const email = 'programmer@example.test';
   try {
-    for (const path of ['https://programmer-neighbor.test/', 'https://devstack.test/',
+    for (const path of ['https://programmer-neighbor.test/', 'https://devstack.local/', 'https://devstack.test/',
                         'http://127.0.0.1:8025/', 'file:///etc/passwd']) {
       await expect(run('open', { path })).rejects.toThrow('Origin outside grant');
     }

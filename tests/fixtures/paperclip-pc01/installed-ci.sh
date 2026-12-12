@@ -241,7 +241,7 @@ if [[ ${PC01_PANEL_BROWSER:-} == 1 ]]; then
   sudo install -m 0644 /var/lib/devstack/ca/rootCA.pem "$ca"
   sudo update-ca-certificates
   export NODE_EXTRA_CA_CERTS="$ca"
-  printf '127.0.0.1 devstack.test\n' | sudo tee -a /etc/hosts > /dev/null
+  printf '127.0.0.1 devstack.local\n' | sudo tee -a /etc/hosts > /dev/null
   mkdir -p "$HOME/.pki/nssdb"
   if [[ ! -f $HOME/.pki/nssdb/cert9.db ]]; then certutil -N --empty-password -d "sql:$HOME/.pki/nssdb"; fi
   certutil -A -d "sql:$HOME/.pki/nssdb" -n DevStack-PC01-panel -t 'C,,' -i "$ca"

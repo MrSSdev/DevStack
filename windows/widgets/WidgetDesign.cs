@@ -10,8 +10,6 @@ namespace DevStack.Widgets;
 /// </summary>
 internal static class WidgetDesign
 {
-    internal const string ProjectsUrl = "https://devstack.test/#/projects";
-    internal const string NewProjectUrl = "https://devstack.test/#/new";
     private static readonly ConcurrentDictionary<string, string> Images = new();
     private const string UserContext = "${$host.isUserContextAuthenticated}";
 
@@ -263,11 +261,13 @@ internal static class WidgetDesign
         var controls = new List<object>();
         if (running == true)
         {
-            controls.Add(Actions("project-actions", new[]
-            {
-                Link("Dodaj projekt", NewProjectUrl, "Otwórz formularz dodawania projektu w DevStack"),
-                Link("Projekty", ProjectsUrl, "Otwórz listę projektów w DevStack")
-            }));
+            if (DevStackPanelAddress.IsAllowed(snapshot.PanelHost) && snapshot.Nginx == true && snapshot.PhpFpm == true)
+                controls.Add(Actions("project-actions", new[]
+                {
+                    Link("Dodaj projekt", DevStackNavigation.Target("open-new"), "Otwórz formularz dodawania projektu w DevStack"),
+                    Link("Projekty", DevStackNavigation.Target("open-projects"), "Otwórz listę projektów w DevStack")
+                }));
+            else controls.Add(Text("Panel devstack.local niedostępny.", "small", muted: true));
         }
         else controls.Add(Text(running == false ?
             "Uruchom Ubuntu w sąsiednim widżecie." :

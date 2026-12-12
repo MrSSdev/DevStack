@@ -25,7 +25,7 @@ sudo nginx -t
 sudo php-fpm8.5 -t
 ```
 
-Refresh https://devstack.test in the browser.
+For the hostname cutover, [update the existing Windows Hosts Event Sync task](INSTALL-WINDOWS-WSL.md#5-update-windows-hosts-integration) to the matching release before opening the panel. Open https://devstack.local in a normal Windows browser tab and sign in. If the new address does not open, use the [host synchronization and trust checks](TROUBLESHOOTING.md), not a manually added alias. If you use Widgets, [update the Windows MSIX](../windows/widgets/README.md#updating) from the matching reviewed Windows bundle. If you use the PWA, [install the app from the new address](NOTIFICATIONS.md#install); the update does not move your old PWA pin.
 
 ### Upgrade to a reviewed Core commit
 
@@ -117,7 +117,7 @@ The updater recognizes the previously shipped DevStack helper units and saves a 
 
 Operations requiring MariaDB (create/delete of managed MariaDB projects, database connection checks, dump and restore verification) explicitly require an installed, running MariaDB. Start it yourself if needed; a stopped or missing service is not an error for the dashboard, SQLite projects, hosts synchronization or notification history.
 
-There is no need to reinstall the Windows MSIX for this application change. Existing installed v1/v2 bridge contracts and state files are preserved when MariaDB/Redis are installed but stopped. If deploying on a core-only machine or removing the server packages entirely, use a matching updated service-integration bundle: the v1 reader now accepts explicit missing-unit responses while v2 omits unavailable services. Do not treat a missing bus response as a stopped service.
+The optional-database and cache change alone does not require reinstalling the Windows MSIX. The hostname cutover uses the matching Windows bundle described above. Existing installed v1/v2 bridge contracts and state files are preserved when MariaDB/Redis are installed but stopped. If deploying on a core-only machine or removing the server packages entirely, use a matching updated service-integration bundle: the v1 reader now accepts explicit missing-unit responses while v2 omits unavailable services. Do not treat a missing bus response as a stopped service.
 
 If local Windows notifications are already enabled, the same update also
 refreshes their Windows launcher using the existing opt-in marker. Run

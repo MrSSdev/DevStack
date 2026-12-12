@@ -36,7 +36,23 @@ printf '2\nDISABLE\n' | sudo bash scripts/install.sh
 ca=/usr/local/share/ca-certificates/devstack-activation.crt
 sudo install -m 0644 /var/lib/devstack/ca/rootCA.pem "$ca"
 sudo update-ca-certificates
-printf '127.0.0.1 devstack.test core-baseline.test\n' | sudo tee -a /etc/hosts
+printf '127.0.0.1 core-baseline.test\n' | sudo tee -a /etc/hosts
+if [[ $1 == upgrade-rollback ]]; then
+  printf '127.0.0.1 devstack.test\n' | sudo tee -a /etc/hosts
+fi
+# Disposable Linux DNS fixture only. It cannot certify WSL/Windows resolution.
+if [[ $1 == fresh ]]; then
+  printf '127.0.0.1 devstack.local\n' | sudo tee -a /etc/hosts
+  sudo /usr/bin/python3 -I -B /opt/devstack/daemon/devstackd.py --refresh-panel-domains
+  sudo /usr/bin/python3 -I -B /opt/devstack/scripts/list-domains.py --panel-domains-v2 \
+    | diff -u <(printf 'devstack.local\n') -
+  set +e
+  legacy_list="$(sudo /usr/bin/python3 -I -B /opt/devstack/scripts/list-domains.py)"
+  legacy_status="$?"
+  set -e
+  test "$legacy_status" -eq 75 && test -z "$legacy_list"
+  /usr/bin/python3 -I -B -c "import sys; sys.path.insert(0, '/opt/devstack/daemon'); from paperclip_native_exec import require_local_prp_name; require_local_prp_name()"
+fi
 mkdir -p "$HOME/.pki/nssdb"
 if [[ ! -f $HOME/.pki/nssdb/cert9.db ]]; then certutil -N --empty-password -d "sql:$HOME/.pki/nssdb"; fi
 certutil -A -d "sql:$HOME/.pki/nssdb" -n DevStack-acceptance -t 'C,,' -i "$ca"
@@ -49,6 +65,52 @@ cd "$RUNNER_TEMP"
 
 if [[ $1 == fresh ]]; then
   "$py" "$fixture" installed fresh "$CORE_TARGET"
+
+  # Both extra revisions are disposable-only. Preserve the stock production
+  # workflow and drive its normal updater; the negative revision withholds
+  # only the canonical release witness, not private TLS or system health.
+  inventory=/var/lib/devstack/panel-domains.json
+  before="$(sudo sha256sum "$inventory")"
+  root_ca_before="$(sudo sha256sum /var/lib/devstack/ca/rootCA.pem)"
+  browser_cert_before="$(sudo sha256sum /etc/devstack/certs/devstack.local.pem)"
+  treatment="$RUNNER_TEMP/browser-no-witness"
+  git -C "$GITHUB_WORKSPACE" worktree add --detach "$treatment" "$CORE_TARGET"
+  python3 - "$treatment/backend/public/index.php" <<'PYTHON'
+from pathlib import Path
+import sys
+path = Path(sys.argv[1])
+code = path.read_text(encoding='utf-8')
+line = "header('X-DevStack-Core: ' . hash('sha256', $core));"
+assert code.count(line) == 1
+path.write_text(code.replace(line, "if (devstack_panel_origin() !== 'https://devstack.local') { " + line + " }"),
+                encoding='utf-8')
+PYTHON
+  git -C "$treatment" -c user.name='Core acceptance' -c user.email='fixture@example.invalid' \
+    commit -qam 'Disposable missing browser witness fixture'
+  negative="$(git -C "$treatment" rev-parse HEAD)"
+  upstream=refs/heads/final-acceptance-upstream
+  git -C "$GITHUB_WORKSPACE" update-ref "$upstream" "$negative" "$CORE_TARGET"
+  if (cd "$checkout" && bash scripts/update.sh --expected-sha "$negative") > "$RUNNER_TEMP/browser-update-failure.log" 2>&1; then
+    echo 'Update unexpectedly accepted the missing .local witness.' >&2
+    exit 1
+  fi
+  grep -F 'Panel devstack.local nie został potwierdzony' "$RUNNER_TEMP/browser-update-failure.log"
+  grep -F 'restoring previous installed application' "$RUNNER_TEMP/browser-update-failure.log"
+  cmp <(printf '%s\n' "$before") <(sudo sha256sum "$inventory")
+  test "$(jq -r '.revision' /opt/devstack/core-release.json)" = "$CORE_TARGET"
+  sudo /usr/bin/python3 -I -B /opt/devstack/scripts/list-domains.py --panel-domains-v2 \
+    | diff -u <(printf 'devstack.local\n') -
+
+  valid="$(git -C "$GITHUB_WORKSPACE" -c user.name='Core acceptance' -c user.email='fixture@example.invalid' \
+    commit-tree "$CORE_TARGET^{tree}" -p "$negative" -m 'Disposable exact browser re-witness update')"
+  git -C "$GITHUB_WORKSPACE" update-ref "$upstream" "$valid" "$negative"
+  (cd "$checkout" && bash scripts/update.sh --expected-sha "$valid")
+  test "$(sudo jq -r '.coreReleaseSha256' "$inventory")" = "$(sha256sum /opt/devstack/core-release.json | cut -d' ' -f1)"
+  cmp <(printf '%s\n' "$root_ca_before") <(sudo sha256sum /var/lib/devstack/ca/rootCA.pem)
+  cmp <(printf '%s\n' "$browser_cert_before") <(sudo sha256sum /etc/devstack/certs/devstack.local.pem)
+  sudo /usr/bin/python3 -I -B /opt/devstack/scripts/list-domains.py --panel-domains-v2 \
+    | diff -u <(printf 'devstack.local\n') -
+  CORE_TARGET="$valid" "$py" "$fixture" installed fresh-updated "$valid"
   exit 0
 fi
 
@@ -141,9 +203,26 @@ cd "$RUNNER_TEMP"
 "$py" "$fixture" installed restored "$CORE_PREVIOUS"
 "$py" "$fixture" state restored
 cmp "$evidence/state-before.json" "$evidence/state-restored.json"
+# The previous, rolled-back releases never gained the browser vhost.
+sudo test ! -e /var/lib/devstack/panel-domains.json
+sudo test ! -e /etc/nginx/sites-enabled/devstack-browser-local.conf
+legacy_ca="$(sudo sha256sum /var/lib/devstack/ca/rootCA.pem)"
+legacy_leaf="$(sudo sha256sum /etc/devstack/certs/devstack.pem)"
 (cd "$checkout" && bash scripts/update.sh --expected-sha "$CORE_TARGET" && check_pin_cleanup)
 "$py" "$fixture" backups 2
+# Disposable Linux DNS only; production Windows entries come from Hosts Event Sync.
+printf '127.0.0.1 devstack.local\n' | sudo tee -a /etc/hosts
 "$py" "$fixture" installed upgraded "$CORE_TARGET"
+sudo test -L /etc/nginx/sites-enabled/devstack-browser-local.conf
+sudo /usr/bin/python3 -I -B /opt/devstack/scripts/list-domains.py --panel-domains-v2 > "$evidence/legacy-migrated-domains.txt"
+grep -Fx 'devstack.local' "$evidence/legacy-migrated-domains.txt"
+! grep -Fxq 'devstack.test' "$evidence/legacy-migrated-domains.txt"
+grep -Fx 'core-baseline.test' "$evidence/legacy-migrated-domains.txt"
+! grep -Fxq 'paperclip.local' "$evidence/legacy-migrated-domains.txt"
+cmp <(printf '%s\n' "$legacy_ca") <(sudo sha256sum /var/lib/devstack/ca/rootCA.pem)
+cmp <(printf '%s\n' "$legacy_leaf") <(sudo sha256sum /etc/devstack/certs/devstack.pem)
+/usr/bin/python3 -I -B -c "import sys; sys.path.insert(0, '/opt/devstack/daemon'); from paperclip_native_exec import require_local_prp_name; require_local_prp_name()"
+
 "$py" "$fixture" state upgraded
 cmp "$evidence/state-before.json" "$evidence/state-upgraded.json"
 echo "PASS: SHA mismatch left $CORE_PREVIOUS installed, rollback restored it, and pinned retry installed $CORE_TARGET with preserved state" |
@@ -179,6 +258,11 @@ if [[ -f /opt/devstack/scripts/devstack-paperclip-instance.service ]]; then
   (( after_socket > before_socket ))
   native_owners=$(systemctl list-units 'devstack-paperclip-native@*.service' --state=running --no-legend --plain)
   test -z "$native_owners"
+  # Both next-release browser HTTPS and the same optional native socket are
+  # healthy at this point; do not launch a Runner just to prove browser TLS.
+  response="$(curl -fsS -D - -o /dev/null --noproxy '*' --cacert "$ca" --resolve devstack.local:443:127.0.0.1 https://devstack.local/)"
+  release_witness="$(sha256sum /opt/devstack/core-release.json | cut -d' ' -f1)"
+  grep -Fxi "X-DevStack-Core: $release_witness" <<< "${response//$'\r'/}"
   sudo systemctl stop "$native_socket"
   sudo rm -- "$native_unit/$native_socket" "$native_unit/devstack-paperclip-native@.service"
   sudo systemctl daemon-reload

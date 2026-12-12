@@ -46,7 +46,7 @@ if ($method === 'GET' && $path === '/api/session') {
 }
 if ($method === 'POST') {
     $origin = $_SERVER['HTTP_ORIGIN'] ?? null;
-    if ($origin !== null && $origin !== 'https://devstack.test') {
+    if ($origin !== null && !devstack_is_panel_origin($origin)) {
         devstack_json(403, ['ok' => false, 'error' => 'Nieprawidłowe pochodzenie żądania.']);
     }
     $token = $_SERVER['HTTP_X_CSRF_TOKEN'] ?? null;
@@ -55,7 +55,7 @@ if ($method === 'POST') {
     // only with an explicit, exact same-origin POST. All other routes and
     // normal header requests retain the existing CSRF checks.
     if ($path === '/api/notifications/leave' && $token === null &&
-        $origin === 'https://devstack.test' &&
+        devstack_is_panel_origin($origin) &&
         strtolower(trim(explode(';', (string)($_SERVER['CONTENT_TYPE'] ?? ''))[0])) === 'application/json') {
         $body = devstack_body();
         if (count($body)===2 && array_key_exists('client',$body)) $token = $body['csrf'] ?? null;
@@ -139,7 +139,7 @@ try {
         $respond(200, ['ok' => true, 'result' => $state]);
     }
     if ($method === 'POST' && in_array($path, ['/api/ai/profile', '/api/ai/stop'], true)) {
-        if (!devstack_ai_admin() || $origin !== 'https://devstack.test') {
+        if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
             $respond(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem i żądanie z panelu DevStack.']);
         }
         session_write_close();
@@ -295,7 +295,7 @@ try {
         }
         header('Content-Type: text/html; charset=utf-8');
         header('X-Frame-Options: SAMEORIGIN');
-        header('Content-Security-Policy: ' . devstack_mail_preview_policy($externalImages));
+        header('Content-Security-Policy: ' . devstack_mail_preview_policy($externalImages, devstack_panel_origin()));
         echo $preview;
         exit;
     }

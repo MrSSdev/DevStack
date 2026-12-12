@@ -6,7 +6,7 @@ Optional, independently managed tools for local development. Version 0.3.1 provi
 
 After updating DevStack Core once, install or update Tools from the terminal
 and open **Rozszerzenia → Tools**, or go to
-`https://devstack.test/#/extensions/devstack-tools`. The view shows the
+`https://devstack.local/#/extensions/devstack-tools`. The view shows the
 currently installed releases, tools, read-only instructions, project
 synchronization and automation settings. Routine updates to Tools and its
 catalogue do not need a Core upgrade or frontend rebuild.
@@ -72,6 +72,17 @@ bash extensions/devstack-tools/update.sh
 When DevStack is installed, installation and update automatically trust its existing public CA in the configured developer's Chromium NSS database. This uses the shared core helper, installing libnss3-tools if missing; an older core without the helper must be updated once first. Standalone installation without DevStack skips CA setup. The helper is also available in DevStack Settings → Security → Skopiuj do WSL, or via `sudo python3 -I /opt/devstack/daemon/devstackd.py --trust-wsl-ca`. No Windows certificate store, system-wide Linux trust store or CA private key is modified.
 
 No routine core update, frontend build or service restart. An identical build is a no-op; pass --with-deps if new libraries are needed, or --force for repair. Close active Playwright tests and CLI sessions before updating; an active launcher or detected browser/CLI process blocks replacement. The previous installation remains active if the candidate fails. The active release and one previously verified release are retained. Staging temporarily uses additional disk space.
+
+### Windows panel names (staged support)
+
+On compatible Core, a normal install or update, even with an unchanged Tools build,
+can refresh the local panel inventory through the existing DevStack Hosts Event
+Sync task. It does not configure Nginx, change Paperclip authentication or set
+up new Windows components. Only HTTPS endpoints already configured and verified
+through the existing local CA can be published. Paperclip also must report an
+authenticated, private deployment. If Paperclip is configured later, rerun the
+normal Tools update. Legacy Core and unconfigured panel addresses remain
+unchanged. A Hosts synchronization failure is reported separately from the Tools update.
 
 ## Layout
 

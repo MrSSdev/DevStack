@@ -30,6 +30,11 @@ if ($null -eq $previous) {
     if ($LASTEXITCODE -ne 0) { throw 'Initial hosts synchronization failed; no task installed.' }
 }
 Set-DevStackHostsTaskRelease $release $identity.User $ps $previous
+if ($null -ne $previous -and $ubuntu) {
+    # The replaced protected action now understands the canonical v2 export.
+    # Run the existing task now so an already-running Ubuntu needs no restart.
+    Start-ScheduledTask -TaskName 'DevStack Hosts Event Sync'
+}
 Write-Host 'DevStack Hosts integration installed in C:\DevStack\Hosts.'
 Write-Host 'On-demand S4U task only; no logon trigger, no permanent Windows process.'
 Write-Host 'Existing CA trust, legacy backups and previous releases are preserved.'

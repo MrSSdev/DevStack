@@ -99,7 +99,7 @@ jobs:
           sudo bash scripts/install-mailpit.sh
           composer global require laravel/installer:^5.33 --no-interaction --no-progress
           sudo bash tests/noble-fixture-apt.sh apt-get install -y libnss3-tools
-          echo '127.0.0.1 devstack.test' | sudo tee -a /etc/hosts
+          echo '127.0.0.1 devstack.local' | sudo tee -a /etc/hosts
           sudo cp /var/lib/devstack/ca/rootCA.pem /usr/local/share/ca-certificates/devstack-browser.crt
           sudo update-ca-certificates
           mkdir -p "$HOME/.pki/nssdb"

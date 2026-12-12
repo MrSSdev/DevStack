@@ -93,11 +93,15 @@ cat > /etc/nginx/sites-available/devstack-manager.conf <<'NGINX'
 server {
     listen 127.0.0.1:80;
     server_name devstack.test;
-    return 308 https://devstack.test$request_uri;
+    return 404; # DevStack browser is devstack.local
 }
 server {
     listen 127.0.0.1:443 ssl;
     server_name devstack.test;
+    # DevStack private Runner transport; not a browser panel.
+    if ($ssl_server_name != devstack.test) { return 421; }
+    if ($http_host != devstack.test) { return 421; }
+    if ($uri !~ "^/api/runner/v1/connect/[0-9a-f-]{36}$") { return 404; }
     ssl_certificate /etc/devstack/certs/devstack.pem;
     ssl_certificate_key /etc/devstack/certs/devstack-key.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
@@ -148,7 +152,6 @@ systemctl start devstack-notifications.service
 [[ "$(systemctl show -p Result --value devstack-notifications.service)" == success ]]
 [[ "$(systemctl show -p ExecMainStatus --value devstack-notifications.service)" == 0 ]]
 systemctl enable --now devstack-notifications.timer
-/usr/bin/python3 -I -S /opt/devstack/scripts/core-release.py check-dashboard /opt/devstack
 for service in devstackd nginx php8.5-fpm; do
   systemctl --no-pager is-active "$service"
 done
@@ -157,5 +160,9 @@ if [[ "$project_services" -eq 1 ]]; then
     systemctl --no-pager is-active "$service"
   done
 fi
-printf '\nDevStack installed on WSL. Run windows/sync-hosts.ps1 as Windows Administrator.\n'
+printf '[browser] Provisioning the default local HTTPS panel with the existing CA...\n'
+/bin/bash /opt/devstack/scripts/install-browser-local.sh
+/usr/bin/python3 -I -S /opt/devstack/scripts/core-release.py check-dashboard /opt/devstack
+printf '\nDevStack browser: https://devstack.local (after normal Windows setup).\n'
+printf 'Run windows/setup-windows.ps1 as Windows Administrator. The protected Runner retains devstack.test.\n'
 printf 'Protect /var/lib/devstack/ca/rootCA-key.pem and all secret/state files.\n'

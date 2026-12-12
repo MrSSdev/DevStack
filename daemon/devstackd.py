@@ -2348,8 +2348,15 @@ def serve() -> None:
     from project_pilot import registry_lock
 
     import windows_widgets_version
+    from panel_routing import remember_private_runner_host
 
     developer_name = config()['dev_user']
+    try:
+        remember_private_runner_host()
+    except (OSError, ValueError) as exc:
+        # Do not stop ordinary projects when the independent private Runner
+        # name is unavailable. Its own exact loopback checks still refuse it.
+        print('Private Runner name setup blocked: ' + str(exc), file=sys.stderr)
     ensure_project_registry()
     with recovery_registry_lock():
         try:
@@ -2425,6 +2432,19 @@ def serve() -> None:
                 continue
 
 
+def add_installed_daemon_import_path() -> None:
+    # -I drops the script directory as well as PYTHONPATH. Add only the
+    # protected Core daemon directory; never the current directory or a checkout.
+    daemon_dir = pathlib.Path('/opt/devstack/daemon')
+    if not sys.flags.isolated or pathlib.Path(__file__) != daemon_dir / 'devstackd.py':
+        raise ValueError('Run the installed panel-domain helper with python3 -I -B')
+    for directory in (daemon_dir, daemon_dir.parent, daemon_dir.parent.parent):
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise ValueError('Panel-domain helper requires a protected Core installation')
+    sys.path.append(str(daemon_dir))
+
+
 if __name__ == '__main__':
     if os.geteuid() != 0:
         sys.exit('Run only as root from the dedicated systemd unit.')
@@ -2435,6 +2455,30 @@ if __name__ == '__main__':
             print(install_wsl_ca({})['message'])
         except (RuntimeError, InputError, OSError) as exc:
             sys.exit(str(exc))
+    elif sys.argv[1:] in (['--refresh-panel-domains'], ['--require-core-browser-domain']):
+        if os.environ.get('SUDO_USER') != config()['dev_user']:
+            sys.exit('Run as the configured developer via sudo.')
+        required = sys.argv[1:] == ['--require-core-browser-domain']
+        try:
+            add_installed_daemon_import_path()
+            from panel_domains import INVENTORY_FILE, publish
+            from project_executor_sessions import update_read_lock
+            from project_pilot import registry_lock
+
+            with update_read_lock():
+                reconcile, message = publish(STATE_FILE.parent / INVENTORY_FILE, write_json_atomic,
+                                             lambda: registry_lock(blocking=False),
+                                             core_attempts=4 if required else 1)
+            print(message)
+            if not reconcile and required:
+                sys.exit(1)
+            if reconcile:
+                warning = request_windows_hosts_sync()
+                if warning:
+                    print(warning.strip(), file=sys.stderr)
+        except (RuntimeError, ValueError, OSError) as exc:
+            sys.exit(str(exc))
+
     elif len(sys.argv) == 1:
         serve()
     else:

@@ -48,7 +48,7 @@ composer global require laravel/installer --no-interaction --no-ansi --no-progre
 bash scripts/build-frontend.sh
 printf '2\nDISABLE\n' | sudo bash scripts/install.sh --core-only
 printf 'allow-passwordless\n' | sudo tee /etc/devstack/engine-access.mode >/dev/null
-printf '127.0.0.1 devstack.test\n' | sudo tee -a /etc/hosts >/dev/null
+printf '127.0.0.1 devstack.local\n' | sudo tee -a /etc/hosts >/dev/null
 sudo install -m 0644 /var/lib/devstack/ca/rootCA.pem "$RUNNER_TEMP/programmer-public-ca.pem"
 sudo bash scripts/install-mailpit.sh || {
   rc=$?

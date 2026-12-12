@@ -56,6 +56,15 @@ cfg = json.loads(pathlib.Path('/etc/devstack/server.json').read_text())
 if cfg.get('dev_user') != sys.argv[1] or cfg.get('projects_dir') != sys.argv[2] + '/projects':
     sys.exit('DevStack configured owner/project root does not match the updating user.')
 PY
+  # The calling bash may still be running the previous update.sh after git
+  # pull. Enforce the prerequisite again at the actual deployment entry point.
+  # Run the fixed read-only check as the configured developer, not Linux root.
+  hosts_opt_in=disabled
+  if [[ -e /etc/devstack/windows-local-notifications || -L /etc/devstack/windows-local-notifications ]]; then
+    hosts_opt_in=enabled
+  fi
+  /usr/sbin/runuser -u "$dev_user" -- /usr/bin/python3 -I -S -B \
+    "$src/scripts/check-windows-hosts-cutover.py" "$hosts_opt_in"
 fi
 
 # Keep new session starts out of staging, swap, service checks and rollback.
@@ -173,11 +182,84 @@ notice_timer_was_active=0
 native_socket_was_active=0
 if systemctl is-active --quiet devstack-notifications.timer; then notice_timer_was_active=1; fi
 if systemctl is-active --quiet devstack-paperclip-native.socket; then native_socket_was_active=1; fi
+browser_inventory=/var/lib/devstack/panel-domains.json
+browser_backup="$backup_dir/panel-domains.before.json"
+browser_migration_receipt="$backup_dir/browser-local.pending"
+browser_disarm_started=0
+browser_publication_release=''
+
+# The upgrade holds the existing exclusive executor maintenance lock; v2
+# Hosts and normal Tools refresh defer until a whole release is accepted.
+browser_step() {
+  /usr/bin/python3 -I -B - "$1" "$2" "$browser_inventory" "$browser_backup" "${3:-}" <<'PYTHON'
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(sys.argv[1]) / 'daemon'))
+operation, path, backup, attempt = sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5]
+if operation == 'notify':
+    from devstackd import request_windows_hosts_sync
+
+    warning = request_windows_hosts_sync()
+    if warning:
+        print(warning.strip(), file=sys.stderr)
+    sys.exit(0)
+if operation in ('private-site', 'legacy-site', 'restore-site'):
+    from panel_routing import update_manager_site
+    import subprocess
+
+    site_backup = backup.with_name('devstack-manager.before.conf')
+    if update_manager_site(operation, site_backup) or operation == 'restore-site':
+        subprocess.run(['/usr/sbin/nginx', '-t'], check=True, timeout=15)
+        subprocess.run(['/usr/bin/systemctl', 'reload', 'nginx'], check=True, timeout=15)
+    sys.exit(0)
+
+# Capture/restore can use the prior installed Core; load new symbols only
+# on candidate-only operations.
+from devstackd import sync_parent, write_json_atomic
+from panel_domains import (browser_commit_lock, capture_browser_update, publish,
+                           read_inventory_record, restore_browser_update)
+from project_pilot import registry_lock
+
+def commit_lock():
+    return browser_commit_lock(lambda: registry_lock(blocking=False))
+
+if operation == 'capture':
+    capture_browser_update(path, backup, write_json_atomic)
+elif operation == 'candidate-release':
+    from panel_domains import protected_release, publication_identity
+
+    print(publication_identity(protected_release()))
+elif operation == 'publish':
+    verified, message = publish(path, write_json_atomic, commit_lock, core_attempts=4, expected_attempt=attempt)
+    if not verified:
+        sys.exit(message)
+    print(message)
+elif operation == 'restore':
+    restore_browser_update(path, backup, write_json_atomic, commit_lock)
+elif operation == 'discard-candidate':
+    from panel_domains import discard_browser_update
+
+    discard_browser_update(path, attempt, commit_lock, sync_parent)
+elif operation == 'withdraw':
+    record = read_inventory_record(backup)
+    if record is None:
+        sys.exit('Missing the verified prior browser inventory.')
+    with commit_lock():
+        path.unlink(missing_ok=True)
+        sync_parent(path)
+else:
+    sys.exit('Unknown browser update phase.')
+PYTHON
+}
 
 rollback() {
-  local status="$1"
+  local status="$1" code_restored=0 hosts_ready=1 browser_restored=0 browser_tools
   trap - ERR INT TERM
   set +e
+  # The first rename can fail while this descriptor still owns the project
+  # lock, before a prior directory exists. Reacquire only around a real
+  # directory restore; keep the outer executor lock until acceptance.
+  flock -u "$project_lock_fd"
   if [[ -n "$unit_tmp" ]]; then rm -f -- "$unit_tmp"; fi
   if [[ "$core_unit_changed" -eq 1 ]]; then
     echo 'The compatible cache-free helper unit is retained; the prior unit is in the protected backup.' >&2
@@ -187,6 +269,30 @@ rollback() {
     systemctl stop devstack-notifications.service
     rm -f -- /etc/systemd/system/devstack-notifications.service /etc/systemd/system/devstack-notifications.timer
     systemctl daemon-reload
+  fi
+  if [[ -n "${browser_publication_release:-}" ]]; then
+    # Publication may have committed even without newly prepared artifacts.
+    # Withdraw only this generation while its code and the outer lock are live.
+    if ! browser_step /opt/devstack discard-candidate "$browser_publication_release"; then
+      hosts_ready=0
+      echo 'Could not discard the candidate browser receipt before restoring Core.' >&2
+    fi
+  fi
+  if [[ -n "${browser_migration_receipt:-}" &&
+        ( -e "$browser_migration_receipt" || -L "$browser_migration_receipt" ) ]]; then
+    # Undo only artifacts prepared by this updater, never a reused vhost.
+    if ! /bin/bash /opt/devstack/scripts/install-browser-local.sh --rollback-update "$backup_dir"; then
+      hosts_ready=0
+      echo 'Could not clean up the prepared browser vhost; inspect the protected backup.' >&2
+    fi
+  fi
+  if [[ -f "$backup_dir/devstack-manager.before.conf" ]]; then
+    local site_tools=/opt/devstack
+    if [[ ! -f "$site_tools/daemon/panel_routing.py" ]]; then site_tools="$prior_dir"; fi
+    if ! browser_step "$site_tools" restore-site; then
+      hosts_ready=0
+      echo 'Could not restore the previous protected local route; inspect the retained backup.' >&2
+    fi
   fi
   if [[ "$old_moved" -eq 1 && -d "$prior_dir" ]]; then
     echo 'UPDATE FAILED — restoring previous installed application...' >&2
@@ -202,6 +308,7 @@ rollback() {
     if [[ -d "$clean_prior_dir" ]]; then restore_dir="$clean_prior_dir"; fi
     if [[ ! -e /opt/devstack ]] || mv -T -- /opt/devstack "$stage_dir.failed"; then
       if mv -T -- "$restore_dir" /opt/devstack; then
+        code_restored=1
         helper_stopped=1
         if [[ "$restore_dir" == "$clean_prior_dir" ]]; then rm -rf -- "$prior_dir"; fi
       fi
@@ -213,15 +320,37 @@ rollback() {
   fi
   if [[ "$helper_stopped" -eq 1 ]]; then
     if ! restart_helper || ! systemctl reload php8.5-fpm; then
+      hosts_ready=0
       echo 'CRITICAL: previous-code service restart failed; inspect the protected backup.' >&2
     elif ! restore_native_socket; then
       echo 'The previously active native Paperclip socket could not be restored after rollback.' >&2
+    fi
+  fi
+  if [[ "$browser_disarm_started" -eq 1 ]]; then
+    browser_tools=/opt/devstack
+    if [[ -z "$baseline_id" && -d "$stage_dir.failed" ]]; then
+      browser_tools="$stage_dir.failed"
+    elif [[ -z "$baseline_id" && -d "$stage_dir" ]]; then
+      browser_tools="$stage_dir"
+    fi
+    # The exact prior receipt must match the installed file and a live HTTPS
+    # witness even if the first application rename failed before moving Core.
+    if [[ "$hosts_ready" -eq 1 ]] && browser_step "$browser_tools" restore; then
+      browser_restored=1
+    else
+      hosts_ready=0
+      browser_step "$browser_tools" withdraw || echo 'Review the prior browser inventory before running Hosts Sync.' >&2
+      echo 'Previous browser HTTPS is unconfirmed; Windows Hosts Sync was not requested.' >&2
     fi
   fi
   if [[ "$notice_timer_was_active" -eq 1 ]]; then systemctl start devstack-notifications.timer; fi
   if [[ -d "$stage_dir" ]]; then rm -rf -- "$stage_dir"; fi
   if [[ -d "$stage_dir.failed" ]]; then rm -rf -- "$stage_dir.failed"; fi
   if [[ ! -d "$prior_dir" && -d "$clean_prior_dir" ]]; then rm -rf -- "$clean_prior_dir"; fi
+  flock -u "$executor_lock_fd"
+  if [[ "$hosts_ready" -eq 1 && ( "$code_restored" -eq 1 || "$browser_restored" -eq 1 ) ]]; then
+    browser_step /opt/devstack notify || echo 'Could not request the existing Windows Hosts task after rollback.' >&2
+  fi
   echo "Previous-code backup: $backup_dir/installed" >&2
   exit "$status"
 }
@@ -301,7 +430,7 @@ import sys
 root = pathlib.Path(sys.argv[1])
 files = ('daemon/devstackd.py', 'daemon/extension_manifest.py', 'daemon/extension_instructions.py', 'daemon/extension_instruction_worker.py', 'daemon/wsl_ca.py', 'daemon/project_frameworks.py', 'daemon/project_isolation_preflight.py', 'daemon/project_pilot.py', 'daemon/project_runtime_identity.py', 'daemon/project_idmap.py', 'daemon/project_mounts.py', 'daemon/project_access.py', 'daemon/project_data_views.py', 'daemon/project_runtime.py', 'daemon/project_http.py', 'daemon/project_lifecycle.py', 'daemon/managed_services.py', 'framework-installers/common.py', 'framework-installers/registry.py', 'framework-installers/runner.py', 'framework-installers/laravel/adapter.py', 'scripts/list-domains.py', 'scripts/watch-domains.py')
 if not sys.argv[2]:
-    files += ('daemon/windows_widgets_version.py', 'scripts/core-release.py')
+    files += ('daemon/windows_widgets_version.py', 'daemon/panel_domains.py', 'daemon/panel_routing.py', 'scripts/core-release.py')
     files += ('daemon/project_executor.py', 'daemon/project_registered_executor.py',
               'daemon/project_executor_sessions.py', 'daemon/paperclip_pc01.py', 'daemon/paperclip_admin.py',
               'daemon/paperclip_project_cap.py', 'daemon/paperclip_maintenance.py', 'daemon/paperclip_codex_fixture.py', 'daemon/paperclip_native_exec.py', 'daemon/paperclip_native_owner.py',
@@ -357,6 +486,25 @@ if grep -Eq '(^|[[:space:]])(mariadb|mysql|mysqld|redis|redis-server)(@[^[:space
   false
 fi
 
+# Capture an already verified browser for rollback and re-witness it rather
+# than rebuilding its certificates. The legacy migration happens last.
+if [[ -e "$browser_inventory" || -L "$browser_inventory" ]]; then
+  browser_tools="$stage_dir"
+  if [[ -n "$baseline_id" ]]; then browser_tools=/opt/devstack; fi
+  browser_step "$browser_tools" capture
+fi
+
+if [[ -f "$browser_backup" ]]; then
+  browser_disarm_started=1
+  browser_step "$browser_tools" withdraw
+fi
+
+# The explicitly selected historical baseline has its own legacy dashboard.
+# This is not a browser fallback for the currently installed release.
+if [[ -n "$baseline_id" && -f /opt/devstack/daemon/panel_routing.py ]]; then
+  browser_step /opt/devstack legacy-site
+fi
+
 echo '[update] Swapping installed code and restarting the helper...'
 # Keep the previous application in /opt for same-filesystem atomic renames.
 if [[ "$notice_timer_was_active" -eq 1 ]]; then systemctl stop devstack-notifications.timer; fi
@@ -409,6 +557,40 @@ for service in devstackd nginx php8.5-fpm; do
   fi
 done
 
+# Install the optional notification collector's fixed units once. Never
+# overwrite unknown administrator-owned unit definitions on a code update.
+if [[ ! -e /etc/systemd/system/devstack-notifications.service && ! -e /etc/systemd/system/devstack-notifications.timer ]]; then
+  notice_units_created=1
+  install -m 0644 -o root -g root /opt/devstack/scripts/devstack-notifications.{service,timer} /etc/systemd/system/
+  systemctl daemon-reload
+else
+  for item in devstack-notifications.service devstack-notifications.timer; do
+    cmp -s "/opt/devstack/scripts/$item" "/etc/systemd/system/$item" || { echo "Notification unit differs: $item" >&2; false; }
+  done
+fi
+# A live timer alone is not proof that its one-shot worker can open SQLite.
+# Run the actual restricted systemd service before accepting the update.
+systemctl start devstack-notifications.service
+[[ "$(systemctl show -p Result --value devstack-notifications.service)" == success ]]
+[[ "$(systemctl show -p ExecMainStatus --value devstack-notifications.service)" == 0 ]]
+systemctl enable --now devstack-notifications.timer
+systemctl is-active --quiet devstack-notifications.timer
+if [[ -z "$baseline_id" ]]; then
+  /usr/bin/python3 -I -S "$baseline_tool" check-clean /opt/devstack
+fi
+
+# Commit the browser witness only after all regular service/cleanliness
+# checks. A legacy installation uses the same protected preparer as a fresh
+# one. The explicitly selected old baseline does not provide this browser.
+if [[ -z "$baseline_id" ]]; then
+  browser_step /opt/devstack private-site
+  if [[ ! -f "$browser_backup" ]]; then
+    /bin/bash /opt/devstack/scripts/install-browser-local.sh --prepare-update "$backup_dir"
+  fi
+  browser_publication_release="$(browser_step /opt/devstack candidate-release)"
+  browser_step /opt/devstack publish "$browser_publication_release"
+fi
+
 echo '[update] Checking the live HTTPS dashboard...'
 dashboard_healthy() {
   [[ -S /run/devstack/control.sock ]] || return 1
@@ -432,32 +614,19 @@ if [[ "$healthy" -ne 1 ]]; then
   false
 fi
 
-# Install the optional notification collector's fixed units once. Never
-# overwrite unknown administrator-owned unit definitions on a code update.
-if [[ ! -e /etc/systemd/system/devstack-notifications.service && ! -e /etc/systemd/system/devstack-notifications.timer ]]; then
-  notice_units_created=1
-  install -m 0644 -o root -g root /opt/devstack/scripts/devstack-notifications.{service,timer} /etc/systemd/system/
-  systemctl daemon-reload
-else
-  for item in devstack-notifications.service devstack-notifications.timer; do
-    cmp -s "/opt/devstack/scripts/$item" "/etc/systemd/system/$item" || { echo "Notification unit differs: $item" >&2; false; }
-  done
-fi
-# A live timer alone is not proof that its one-shot worker can open SQLite.
-# Run the actual restricted systemd service before accepting the update.
-systemctl start devstack-notifications.service
-[[ "$(systemctl show -p Result --value devstack-notifications.service)" == success ]]
-[[ "$(systemctl show -p ExecMainStatus --value devstack-notifications.service)" == 0 ]]
-systemctl enable --now devstack-notifications.timer
-systemctl is-active --quiet devstack-notifications.timer
-if [[ -z "$baseline_id" ]]; then
-  /usr/bin/python3 -I -S "$baseline_tool" check-clean /opt/devstack
-fi
-
-# Only remove the temporary previous directory after all health checks pass.
-rm -rf -- "$prior_dir" "$clean_prior_dir"
-old_moved=0
+# The release/services and browser decision are now committed. Cleaning old
+# temporary code is not an activation failure after the receipt is closed.
 trap - ERR INT TERM
+old_moved=0
+retirement_status=0
+if ! rm -f -- "$browser_migration_receipt"; then
+  retirement_status=1
+  echo 'The new Core is active; could not retire its protected browser preparation record.' >&2
+fi
+rm -rf -- "$prior_dir" "$clean_prior_dir" || echo 'Review the retained temporary Core directories.' >&2
+flock -u "$executor_lock_fd"
+browser_step /opt/devstack notify || echo 'Could not request the existing Windows Hosts task after update.' >&2
+if [[ "$retirement_status" -ne 0 ]]; then exit "$retirement_status"; fi
 if [[ -n "$baseline_id" ]]; then
   echo 'DevStack rollback to the verified #57 baseline successful.'
 else

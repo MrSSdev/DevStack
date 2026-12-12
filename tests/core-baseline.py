@@ -95,9 +95,10 @@ def seed_account(sid):
         sessions.provision_registered_session(directory, sid)
 
 
-def fixture(action, release):
+def fixture(action, release, *, wait_manager=None):
     smoke = runpy.run_path(str(release / 'tests/project-activation-smoke.py'))
-    smoke['wait_manager']()
+    # The pinned baseline still supplies its original readiness helper.
+    (wait_manager or smoke['wait_manager'])()
     project = Path.home() / 'projects' / SLUG
     db_file = project / 'baseline.sqlite'
     if action == 'seed':

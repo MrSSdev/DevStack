@@ -1,0 +1,52 @@
+diff --git a/server/src/app.ts b/server/src/app.ts
+index 4a295d6e4ba890885fccf317c5192123188240ad..36f830e68e2085815f3ad9c63e0fc66b2a5fc583 100644
+--- a/server/src/app.ts
++++ b/server/src/app.ts
+@@ -544,0 +545,21 @@ export async function createApp(
++  // DevStack only: the canonical browser host is separate from the existing
++  // private machine ingress. Gate the UI routers, not the protocol routers.
++  const devstackBrowserAuthority = (() => {
++    if (opts.deploymentMode !== "authenticated" || opts.deploymentExposure !== "private"
++        || !opts.authPublicBaseUrl) return null;
++    try {
++      const origin = new URL(opts.authPublicBaseUrl);
++      return origin.protocol === "https:" && origin.hostname === "paperclip.local"
++        && origin.pathname === "/" && !origin.username && !origin.password && !origin.search && !origin.hash
++        ? origin.host : null;
++    } catch { return null; }
++  })();
++  let canonicalStaticUiMounted = false;
++  const canonicalBrowser = (req: ExpressRequest) =>
++    devstackBrowserAuthority === null || req.get("host")?.toLowerCase() === devstackBrowserAuthority;
++  if (devstackBrowserAuthority !== null) {
++    staticUi.use((req, res, next) => {
++      if (canonicalBrowser(req)) return next();
++      res.status(404).end();
++    });
++  }
+@@ -782,0 +804,8 @@ export async function createApp(
++  // Only the pinned backend can attest that its canonical UI gate is active.
++  api.get("/health", (req, res, next) => {
++    if (req.method === "GET" && canonicalStaticUiMounted
++        && devstackBrowserAuthority !== null && canonicalBrowser(req)) {
++      res.set("X-DevStack-Paperclip-Canonical-UI", "enforced-v1");
++    }
++    next();
++  });
+@@ -1192,6 +1221,8 @@ export async function createApp(
+-  app.use(
+-    pluginUiStaticRoutes(db, {
+-      localPluginDir: opts.localPluginDir ?? DEFAULT_LOCAL_PLUGIN_DIR,
+-      resolvePackageRoot: bundledPackageResolver?.resolve,
+-    }),
+-  );
++  const pluginUi = pluginUiStaticRoutes(db, {
++    localPluginDir: opts.localPluginDir ?? DEFAULT_LOCAL_PLUGIN_DIR,
++    resolvePackageRoot: bundledPackageResolver?.resolve,
++  });
++  app.use((req, res, next) => {
++    if (!canonicalBrowser(req)) return next();
++    return pluginUi(req, res, next);
++  });
+@@ -1209,0 +1241 @@ export async function createApp(
++      canonicalStaticUiMounted = true;

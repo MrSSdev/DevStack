@@ -1,3 +1,11 @@
+## Version 0.5.5.0 — canonical DevStack panel and widget PWA launch
+
+The widget uses the existing Edge PWA if its Windows package can be validated for https://devstack.local. Otherwise the exact HTTPS route opens in the default browser. A reinstall of an already-working canonical PWA is not required; do not remove another PWA or change system associations to make the widget work.
+
+Use the MSIX and matching public certificate from the same verified bundle. The package updates 0.5.4.0 in place under the same Windows account; keep the existing protected layout, widget data and Linux integration. Finish the guided Win+W reset. The panel link is devstack.local and requires the normal Core update and Windows Hosts Event Sync.
+
+The following entries describe earlier widget versions.
+
 ## Version 0.5.3.0 — PWA navigation
 
 The two DevStack navigation actions prefer a registered web+devstack handler, including the Edge AppX registration. Otherwise the exact HTTPS route opens in the default browser. No changes to card design, service controls, telemetry or notifications.

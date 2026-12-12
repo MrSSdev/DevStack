@@ -69,16 +69,17 @@ namespace DevStack.Widgets
 
 namespace DevStack.Widgets
 {
- internal static class DevStackNavigation { internal static int Opens; internal static void Open(string route){Opens++;} }
+ internal static class DevStackNavigation { internal static int Opens; internal static Task OpenAsync(string route){Opens++;return Task.CompletedTask;} }
  internal static class DevStackData
  {
   internal static readonly string[] Ids={"nginx","php","mariadb","redis"};
   internal sealed record Service(string Id,bool? Reachable,double? LatencyMs,long? MemoryBytes,double? CpuPercent,bool? UnitActive,bool Selected=true);
-  internal sealed record Result(bool? Running,string Integration,Service[] Services,int? ProjectCount,DateTimeOffset CheckedAt,bool SelectionKnown=false);
+  internal sealed record Result(bool? Running,string Integration,Service[] Services,int? ProjectCount,DateTimeOffset CheckedAt,bool SelectionKnown=false,string? PanelHost="devstack.local");
   internal static bool CustomSelection;
+  internal static string? ObservedPanelHost = "devstack.local";
   internal static int Restarts,Reads;internal static string Last="";internal static string? InactiveService,UnreachableService;internal static bool RestartOk=true,IntegrationOk=true;
   internal static Task<Result> CaptureAsync(bool? running,CancellationToken ct)
-  { ct.ThrowIfCancellationRequested();Reads++;return Task.FromResult(new Result(running,running==true?(IntegrationOk?"ok":"error"):"offline",(CustomSelection?Ids.Append("mailpit"):Ids).Select(id=>new Service(id,running==true?id!=UnreachableService:running,4,1000000,0.5,running==true?id!=InactiveService:running,!CustomSelection||id!="redis")).ToArray(),running==true?3:null,DateTimeOffset.Now,CustomSelection)); }
+  { ct.ThrowIfCancellationRequested();Reads++;return Task.FromResult(new Result(running,running==true?(IntegrationOk?"ok":"error"):"offline",(CustomSelection?Ids.Append("mailpit"):Ids).Select(id=>new Service(id,running==true?id!=UnreachableService:running,4,1000000,0.5,running==true?id!=InactiveService:running,!CustomSelection||id!="redis")).ToArray(),running==true?3:null,DateTimeOffset.Now,CustomSelection,ObservedPanelHost)); }
   internal static async Task<bool> RestartAsync(string id,CancellationToken ct){Restarts++;Last=id;await Task.Delay(60);return RestartOk;}
  }
 }

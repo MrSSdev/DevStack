@@ -62,103 +62,119 @@ Assert-Rejected { Assert-DevStackNotificationSetting { throw [Runtime.InteropSer
 Write-Output 'First-notification HRESULT and disabled-setting handling: OK.'
 
 # Use the real functions, without changing associations on the runner.
-foreach ($name in @('Test-DevStackPwaProtocol', 'New-DevStackToastXml')) {
+foreach ($name in @('Select-DevStackPanelHost', 'Test-DevStackCanonicalPwa', 'Get-DevStackCanonicalPwaTarget', 'New-DevStackToastXml')) {
     $definition = $ast.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
     }, $true)
     Assert-True ($null -ne $definition) "Missing function: $name"
     . ([scriptblock]::Create($definition.Extent.Text))
 }
-$registryFixture = @{}
-$capabilityFixture = @()
-$readFixture = { param($path, $name) $registryFixture["$path|$name"] }
-$listFixture = { $capabilityFixture }
-$packageFixture = @()
-$packagesFixture = { $packageFixture }
-$choicePath = 'HKEY_CURRENT_USER\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\web+devstack\UserChoice|ProgId'
-$commandPath = 'HKEY_CLASSES_ROOT\DevStack.Fixture\shell\open\command|'
-$capability = 'Software\DevStackFixture\Capabilities'
-$capabilityPath = "HKEY_CURRENT_USER\$capability\URLAssociations|web+devstack"
-Assert-True (-not (Test-DevStackPwaProtocol $readFixture $listFixture $packagesFixture)) 'No association should fall back to HTTPS'
-$registryFixture[$choicePath] = 'DevStack.Fixture'
-Assert-True (-not (Test-DevStackPwaProtocol $readFixture $listFixture $packagesFixture)) 'Stale UserChoice should fall back to HTTPS'
-$registryFixture[$commandPath] = '"C:\fixture.exe" "%1"'
-Assert-True (Test-DevStackPwaProtocol $readFixture $listFixture $packagesFixture) 'Existing UserChoice should prefer PWA'
-$registryFixture.Remove($choicePath)
-$capabilityFixture = @($capability)
-$registryFixture[$capabilityPath] = 'DevStack.Fixture'
-Assert-True (Test-DevStackPwaProtocol $readFixture $listFixture $packagesFixture) 'Registered PWA without UserChoice should prefer PWA'
-$registryFixture.Remove($commandPath)
-Assert-True (-not (Test-DevStackPwaProtocol $readFixture $listFixture $packagesFixture)) 'Removed PWA should fall back to HTTPS'
-Assert-True (-not (Test-DevStackPwaProtocol { throw 'registry unavailable' } $listFixture $packagesFixture)) 'Registry failure should fall back to HTTPS'
-$registryFixture['HKEY_CLASSES_ROOT\web+devstack\shell\open\command|'] = '"C:\fixture.exe" "%1"'
-Assert-True (Test-DevStackPwaProtocol $readFixture $listFixture $packagesFixture) 'Direct protocol class should prefer PWA'
+$crlf = [string][char]13 + [char]10
+$begin = '# BEGIN DevStack managed domains' + $crlf
+$end = '# END DevStack managed domains' + $crlf
+$legacy = $begin + "127.0.0.1 devstack.test$($crlf)127.0.0.1 existing.test$($crlf)" + $end
+$canonical = $begin + "127.0.0.1 existing.test$($crlf)127.0.0.1 devstack.local$($crlf)127.0.0.1 paperclip.local$($crlf)" + $end
+$panel = Select-DevStackPanelHost $canonical
+Assert-True ($panel -ceq 'devstack.local') 'Canonical managed loopback projection, with independent project .test aliases'
+Assert-True ($null -eq (Select-DevStackPanelHost $legacy)) 'Legacy-only panel aliases do not enroll this package'
+Assert-True ($null -eq (Select-DevStackPanelHost '')) 'Missing enrollment supplies no panel address'
+Assert-True ($null -eq (Select-DevStackPanelHost ("::1 DEVSTACK.local. # manual conflict$($crlf)" + $canonical))) 'Unmanaged canonical alias blocks launch'
+Assert-True ($null -eq (Select-DevStackPanelHost ($canonical.Replace('127.0.0.1 devstack.local', '192.0.2.1 devstack.local')))) 'Non-loopback managed entry cannot enroll'
+Assert-True ($null -eq (Select-DevStackPanelHost ($canonical.Replace("127.0.0.1 devstack.local$($crlf)", '')))) 'Paperclip alone cannot enroll the DevStack panel'
+Assert-True ($null -eq (Select-DevStackPanelHost ($canonical + $canonical))) 'Multiple managed blocks are ambiguous'
+Assert-True ($null -eq (Select-DevStackPanelHost ($canonical.Replace($end, '')))) 'Interrupted projection cannot enroll'
+Assert-True ($null -eq (Select-DevStackPanelHost ($canonical.Replace("127.0.0.1 devstack.local", "127.0.0.1 devstack.local$($crlf)127.0.0.1 devstack.local")))) 'Duplicate panel enrollment rejected'
+Write-Output 'Canonical managed panel enrollment: OK.'
 
-# Reproduce the actual Edge AppX registration observed on the ASUS.
-# There is no UserChoice, RegisteredApplications entry or default shell
-# command. The package and ProgID are deliberately different from the PC.
-$registryFixture.Clear()
-$capabilityFixture = @()
-$package = 'devstack.test-A1B2C3D4_2.3.4.5_neutral__fixture123456'
-$packageFixture = @($package)
-$progId = 'AppXFixture123456789'
-$association = 'HKEY_CURRENT_USER\Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages\' + $package + '\App\Capabilities\URLAssociations|web+devstack'
-$openPath = 'HKEY_CLASSES_ROOT\' + $progId + '\Shell\open'
-$registryFixture['HKEY_CLASSES_ROOT\web+devstack|URL Protocol'] = ''
-$registryFixture[$association] = $progId
-$registryFixture["$openPath|PackageId"] = $package
-$registryFixture["$openPath|ContractId"] = 'Windows.Protocol'
-$delegatePath = $openPath + '\command|DelegateExecute'
-$registryFixture[$delegatePath] = '{11111111-2222-3333-4444-555555555555}'
-Assert-True (Test-DevStackPwaProtocol $readFixture $listFixture $packagesFixture) 'Edge AppX without classic command or UserChoice must prefer PWA'
-$sampleEvent = [pscustomobject]@{ category = 'mail'; id = 'mail-AbCdEf0123456789AaBbCc'; kind = 'info' }
-[xml]$appxToast = New-DevStackToastXml $sampleEvent (Test-DevStackPwaProtocol $readFixture $listFixture $packagesFixture)
-Assert-True ($appxToast.toast.launch -ceq 'web+devstack://open/mail/AbCdEf0123456789AaBbCc?notice=mail-AbCdEf0123456789AaBbCc') 'Actual AppX detection must select the protocol in generated XML'
-$packageFixture = @()
-Assert-True (-not (Test-DevStackPwaProtocol $readFixture $listFixture $packagesFixture)) 'Removed AppX package must fall back to HTTPS even if the class remains'
-$packageFixture = @($package)
-$registryFixture["$openPath|PackageId"] = 'unrelated.package'
-Assert-True (-not (Test-DevStackPwaProtocol $readFixture $listFixture $packagesFixture)) 'Mismatched AppX package must not select PWA'
-$registryFixture["$openPath|PackageId"] = $package
-$registryFixture["$openPath|ContractId"] = 'Windows.Launch'
-Assert-True (-not (Test-DevStackPwaProtocol $readFixture $listFixture $packagesFixture)) 'Non-protocol AppX contract must fall back'
-$registryFixture["$openPath|ContractId"] = 'Windows.Protocol'
-$registryFixture[$delegatePath] = 'invalid'
-Assert-True (-not (Test-DevStackPwaProtocol $readFixture $listFixture $packagesFixture)) 'Invalid delegate must fall back'
-$registryFixture.Remove($delegatePath)
-Assert-True (-not (Test-DevStackPwaProtocol $readFixture $listFixture $packagesFixture)) 'Missing AppX delegate must fall back'
-$registryFixture[$delegatePath] = '{11111111-2222-3333-4444-555555555555}'
-$registryFixture.Remove($association)
-Assert-True (-not (Test-DevStackPwaProtocol $readFixture $listFixture $packagesFixture)) 'A registered scheme alone does not prove an AppX handler'
-$unrelated = 'other.test-A1B2C3D4_2.3.4.5_neutral__fixture123456'
-$packageFixture = @($unrelated)
-$registryFixture[$association.Replace($package,$unrelated)] = $progId
-$registryFixture["$openPath|PackageId"] = $unrelated
-Assert-True (-not (Test-DevStackPwaProtocol $readFixture $listFixture $packagesFixture)) 'Unrelated AppX package must not select DevStack PWA'
-Write-Output 'Edge AppX capability and delegated protocol activation: OK.'
+function New-PwaFixture([string]$Name, [string]$AppId, [string]$Suffix = '123456789abcd') {
+    [pscustomobject]@{
+        Name = $Name
+        Status = 'Ok'
+        PackageFamilyName = "${Name}_$Suffix"
+        PackageFullName = $Name
+        Manifest = [xml](@"
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10">
+ <Identity Name="$Name"/>
+ <Dependencies>
+  <uap10:HostRuntimeDependency Name="Microsoft.MicrosoftEdge.Stable" Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"/>
+ </Dependencies>
+ <Applications><Application uap10:HostId="PWA" uap10:Parameters="--app-id=$AppId --other-switch">
+  <Extensions><uap:Extension Category="windows.protocol"><uap:Protocol Name="web+devstack"/></uap:Extension></Extensions>
+ </Application></Applications>
+</Package>
+"@)
+    }
+}
+$localPwa = New-PwaFixture 'devstack.local-0123ABCD' 'onaepklmjokdbcpklnlobddmigncphki'
+$legacyPwa = New-PwaFixture 'devstack.test-0123ABCD' 'knlgfgpioblkmdmmnajdhlmkpjoahhmg'
+$impostor = New-PwaFixture 'devstack.local-EEEE1234' 'knlgfgpioblkmdmmnajdhlmkpjoahhmg'
+$noScheme = New-PwaFixture 'devstack.local-01234567' 'onaepklmjokdbcpklnlobddmigncphki'
+$noScheme.Manifest.Package.Applications.Application.Extensions.Extension.Protocol.SetAttribute('Name', 'web+other')
+$otherEdge = New-PwaFixture 'devstack.local-ABCDEFAB' 'onaepklmjokdbcpklnlobddmigncphki'
+$otherEdge.Manifest.Package.Dependencies.HostRuntimeDependency.SetAttribute('Name', 'Microsoft.MicrosoftEdge.Beta')
+$duplicate = New-PwaFixture 'devstack.local-00000000' 'onaepklmjokdbcpklnlobddmigncphki'
+$unavailable = New-PwaFixture 'devstack.local-AAAAAAAA' 'onaepklmjokdbcpklnlobddmigncphki'
+$unavailable.Status = 'Tampered'
+$mismatched = New-PwaFixture 'devstack.local-33333333' 'onaepklmjokdbcpklnlobddmigncphki'
+$mismatched.PackageFamilyName = $duplicate.PackageFamilyName
+$resolvedPfn = & {
+    # Do not let platform package mocks escape into the installer tests.
+    function Get-AppxPackage([string]$Name) {
+        if ($Name -cne 'devstack.local-*') { throw 'Query must be scoped to the canonical AppX name' }
+        $packages
+    }
+    function Get-AppxPackageManifest([string]$Package) {
+        $picked = @($packages | Where-Object PackageFullName -ceq $Package)
+        if ($picked.Count -ne 1) { throw 'Mock manifest package ambiguous' }
+        return $picked[0].Manifest
+    }
+    $packages = @()
+    Assert-True ($null -eq (Get-DevStackCanonicalPwaTarget)) 'No PWA must use HTTPS'
+    $packages = @($legacyPwa, $impostor, $noScheme, $otherEdge, $unavailable, $mismatched)
+    Assert-True ($null -eq (Get-DevStackCanonicalPwaTarget)) 'Old or unverifiable PWA must use HTTPS'
+    $packages = @($legacyPwa, $localPwa)
+    Assert-True ((Get-DevStackCanonicalPwaTarget) -ceq $localPwa.PackageFamilyName) 'Both origins installed: use only exact canonical PFN'
+    $packages = @($localPwa, $duplicate)
+    Assert-True ($null -eq (Get-DevStackCanonicalPwaTarget)) 'Ambiguous canonical package must use HTTPS'
+    $packages = @($localPwa)
+    Get-DevStackCanonicalPwaTarget
+}
+Assert-True ($resolvedPfn -ceq $localPwa.PackageFamilyName) 'Verified standalone canonical PWA'
 
 $cases = @(
     @{ category = 'mail'; id = 'mail-AbCdEf0123456789AaBbCc'; route = '/mail/AbCdEf0123456789AaBbCc' },
     @{ category = 'mail'; id = ('batch-' + ('0' * 32)); route = '/mail' },
     @{ category = 'project'; id = ('op-' + ('a' * 32)); route = '/projects' },
     @{ category = 'installer'; id = ('job-' + ('b' * 32)); route = '/projects' },
-    @{ category = 'settings'; id = ('op-' + ('c' * 32)); route = '/settings' },
-    @{ category = 'service'; id = ('service-' + ('d' * 32)); route = '/dashboard' }
+    @{ category = 'service'; id = ('service-' + ('c' * 32)); route = '/dashboard' },
+    @{ category = 'settings'; id = ('op-' + ('d' * 32)); route = '/settings' }
 )
 foreach ($case in $cases) {
     $event = [pscustomobject]@{ category = $case.category; id = $case.id; kind = 'info' }
     $suffix = $case.route + '?notice=' + $case.id
-    $https = 'https://devstack.test/#' + $suffix
-    [xml]$pwa = New-DevStackToastXml $event $true
-    Assert-True ($pwa.toast.activationType -ceq 'protocol') 'PWA toast must use protocol activation'
-    Assert-True ($pwa.toast.launch -ceq ('web+devstack://open' + $suffix)) "Incorrect PWA launch: $suffix"
-    Assert-True ($null -eq $pwa.SelectSingleNode('/toast/actions')) 'PWA toast must not offer a browser-choice button'
-    [xml]$browser = New-DevStackToastXml $event $false
-    Assert-True ($browser.toast.activationType -ceq 'protocol') 'HTTPS toast must use protocol activation'
-    Assert-True ($browser.toast.launch -ceq $https) 'Absent PWA must use HTTPS for the main click'
-    Assert-True ($null -eq $browser.SelectSingleNode('/toast/actions')) 'HTTPS toast must not contain extra actions'
+    [xml]$toast = New-DevStackToastXml $event $panel
+    Assert-True ($toast.toast.activationType -ceq 'protocol') 'Windows HTTPS links require protocol activation'
+    Assert-True ($toast.toast.launch -ceq ('https://devstack.local/#' + $suffix)) "Incorrect HTTPS event activation: $suffix"
+    Assert-True (-not $toast.toast.HasAttribute('protocolActivationTargetApplicationPfn')) 'HTTPS fallback must not set any PFN'
+    [xml]$targetedToast = New-DevStackToastXml $event $panel $resolvedPfn
+    Assert-True ($targetedToast.toast.activationType -ceq 'protocol') 'Expected WinRT protocol activation'
+    Assert-True ($targetedToast.toast.launch -ceq ('web+devstack://open' + $suffix)) "Protocol activation lost the exact route or notice ID: $suffix"
+    Assert-True ($targetedToast.toast.GetAttribute('protocolActivationTargetApplicationPfn') -ceq $localPwa.PackageFamilyName) 'Only launch the verified canonical PFN'
+    [xml]$invalidTarget = New-DevStackToastXml $event $panel $legacyPwa.PackageFamilyName
+    Assert-True ($invalidTarget.toast.launch -ceq $toast.toast.launch) 'Do not emit an unqualified protocol or target an old PFN'
+    Assert-True ($null -eq $toast.SelectSingleNode('/toast/actions')) 'WinRT toast must not contain alternate origins or extra actions'
+    Assert-Rejected { New-DevStackToastXml $event (Select-DevStackPanelHost $legacy) } 'Missing canonical enrollment must not emit a toast with a legacy address'
+    Assert-Rejected { New-DevStackToastXml $event 'devstack.test' } 'No legacy panel fallback'
+    Assert-Rejected { New-DevStackToastXml $event 'untrusted.example' } 'Arbitrary target'
 }
-Write-Output 'PWA association selection, exact event activation, and HTTPS fallback: OK.'
+# Do not read or modify browser/Windows protocol defaults.
+Assert-True (-not $ast.Find({ param($node)
+    $node -is [Management.Automation.Language.StringConstantExpressionAst] -and
+        $node.Value.Contains('UrlAssociations\')
+}, $true)) 'New WinRT notices must not consult or change default protocol associations'
+Write-Output 'Exact canonical PWA target or HTTPS activation; routes and notice IDs preserved: OK.'
 
 $installer = Join-Path $PSScriptRoot 'install-local-notifications.ps1'
 $packageInstaller = Join-Path $PackageRoot 'windows\install-local-notifications.ps1'

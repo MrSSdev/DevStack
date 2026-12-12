@@ -190,11 +190,15 @@ def registry():
 
 
 def read_status(path='/', *, slug=SLUG, headers=()):
+    return read_https(f'https://{slug}.test{path}', headers=headers)
+
+
+def read_https(url, *, headers=()):
     args = ['curl', '--silent', '--show-error', '--noproxy', '*', '--cacert', CA,
             '--max-time', '12', '-w', '\n%{http_code}']
     for header in headers:
         args += ['-H', header]
-    response = run(*args, f'https://{slug}.test{path}', check=False)
+    response = run(*args, url, check=False)
     if response.returncode:
         return 0, response.stderr
     body, status = response.stdout.rsplit('\n', 1)
@@ -326,8 +330,23 @@ def registered_executor(mode, project_id, generation):
     assert result.returncode == 0, result.stderr
 
 
-def wait_manager():
-    until(lambda: read_status('/api/session', slug='devstack')[0] == 200)
+def panel_origin(*, legacy=False):
+    return 'https://devstack.test' if legacy else 'https://devstack.local'
+
+
+def wait_manager(*, legacy=False):
+    # Historical fixtures opt in explicitly; never fall back from the active panel.
+    url = panel_origin(legacy=legacy) + '/api/session'
+    status = 0
+
+    def dashboard():
+        nonlocal status
+        status, _ = read_https(url)
+        return status == 200
+    try:
+        until(dashboard)
+    except AssertionError:
+        raise AssertionError(f'{url} did not become ready (last HTTP status: {status or "unavailable"})') from None
     # The static dashboard may be available before the helper socket.
     def ready():
         try:
@@ -818,13 +837,23 @@ def check_registered_checkouts():
         host.unlink()
 
 
-def wait_installer(slug):
+def wait_installer(slug, *, expected_job_id=None, report_failure=None):
     def scaffolded():
         candidate = registry().get(slug)
         if candidate and candidate.get('engine_status') == 'ready':
             return candidate['project_id']
         job = json.loads(run('sudo', 'cat', '/var/lib/devstack/engine-job.json').stdout)
         if job['state'] == 'failed':
+            if (report_failure is not None
+                    and isinstance(expected_job_id, str)
+                    and re.fullmatch(r'[0-9a-f]{32}', expected_job_id)
+                    and job.get('id') == expected_job_id and job.get('slug') == slug
+                    and job.get('action') == 'create' and job.get('engine') == 'laravel'):
+                phase = 'after-project-publish' if candidate else 'before-project-publish'
+                try:
+                    report_failure(phase, job.get('log'))
+                except OSError:
+                    pass  # Diagnostics must not replace the original failure.
             raise AssertionError(job['message'])
         return None
     return until(scaffolded, timeout=650)
@@ -928,7 +957,7 @@ def check_new_project_isolation():
     print('PASS: unsupported HTTP creation openly retains ordinary hosting and no grant', flush=True)
 
     failed = 'isolation-failed'
-    export_domains = ('sudo', '/usr/bin/python3', '-I', '-B', '/opt/devstack/scripts/list-domains.py')
+    export_domains = ('sudo', '/usr/bin/python3', '-I', '-B', '/opt/devstack/scripts/list-domains.py', '--panel-domains-v2')
     invalid = '/etc/nginx/conf.d/devstack-ci-auto-isolation-invalid.conf'
     run('sudo', '/bin/bash', '-c', 'set -euC; umask 077; cat > "$1"', 'devstack-ci', invalid,
         input='devstack_ci_invalid_directive on;\n')
@@ -1220,7 +1249,7 @@ source "$applier" --rollback-baseline "$backup"
     assert not Path(SESSION_CLI).exists()
     run('sudo', 'diff', '-qr', baseline, '/opt/devstack')
     assert not Path('/opt/devstack/core-release.json').exists()
-    wait_manager()
+    wait_manager(legacy=True)
     assert evidence() == original
     assert json.loads(http('/isolation-probe'))['uid'] == app_uid
     # The HTTPS probe itself can create a Laravel session in SQLite.
@@ -1300,7 +1329,7 @@ def start_exact_session_predecessor(baseline_id, session_source):
                 DEV_SOURCE.rename(session_source)
         finally:
             saved.rename(DEV_SOURCE)
-    wait_manager()
+    wait_manager(legacy=True)
     run('sudo', 'cmp', HELPER_UNIT, str(session_source / 'scripts/devstackd.service'))
     run('sudo', 'cmp', SESSION_CLI, str(session_source / 'daemon/project_executor_sessions.py'))
 
@@ -1388,7 +1417,7 @@ source scripts/apply-update.sh
     assert 'Installed Python cache changed after the protected backup' in failed.stderr, failed.stderr
     assert Path('/opt/devstack').stat().st_ino == installed
     assert run('sudo', 'sha256sum', stale).stdout == cached_bytes
-    wait_manager()
+    wait_manager(legacy=True)
     pid = run('systemctl', 'show', '-p', 'MainPID', '--value', 'devstackd').stdout.strip()
     assert pid not in ('0', previous_pid)
     argv = run('sudo', 'cat', f'/proc/{pid}/cmdline').stdout.split('\0')
@@ -1419,7 +1448,7 @@ source scripts/apply-update.sh
 
 def update_and_rollback(*, legacy=False):
     source = PROJECTS / 'devstack-source'
-    wait_manager()
+    wait_manager(legacy=legacy)
     worker = source / 'scripts/notifications-worker.php'
     original = worker.read_bytes()
     if legacy:
@@ -1440,7 +1469,7 @@ def update_and_rollback(*, legacy=False):
     finally:
         worker.write_bytes(original)
         run('npm', 'run', 'build', cwd=source / 'frontend')
-    wait_manager()
+    wait_manager(legacy=legacy)
     assert json.loads(http('/isolation-probe'))['uid'] != os.getuid()
     assert run('sudo', 'cat', '/opt/devstack/scripts/notifications-worker.php').stdout.encode() == original
     result = run('sudo', 'bash', 'scripts/apply-update.sh', cwd=source, check=False, timeout=120)
@@ -1647,7 +1676,7 @@ def main(session_source, old_services):
     update_and_rollback()
     run('sudo', 'bash', ROLLBACK_CLI, '--rollback-baseline', baseline_id, timeout=120)
     assert not Path(SESSION_CLI).exists()
-    wait_manager()
+    wait_manager(legacy=True)
     run('sudo', 'bash', 'scripts/apply-update.sh', cwd=DEV_SOURCE, timeout=120)
     wait_manager()
     assert run('sudo', 'sha256sum', session_journal).stdout == before_update
