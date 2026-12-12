@@ -9,12 +9,17 @@ umask 077
 
 baseline_id=''
 expected_sha=''
+notice_timer_was_active=0
 if [[ "$EUID" -ne 0 ]]; then
   echo 'Use sudo through scripts/update.sh or the installed rollback entry point.' >&2
   exit 2
 fi
+if [[ "${1:-}" == --notification-timer-paused ]]; then
+  notice_timer_was_active=1
+  shift
+fi
 if [[ "$#" -eq 2 && "$1" == --rollback-baseline ]]; then
-  if [[ "${BASH_SOURCE[0]}" != /opt/devstack/scripts/apply-update.sh ||
+  if [[ "$notice_timer_was_active" -ne 0 || "${BASH_SOURCE[0]}" != /opt/devstack/scripts/apply-update.sh ||
         ! "$2" =~ ^update-[A-Za-z0-9]{8}$ ]]; then
     echo 'Use the installed rollback entry point with a protected update backup ID.' >&2
     exit 2
@@ -192,7 +197,7 @@ helper_stopped=0
 notice_units_created=0
 core_unit_changed=0
 unit_tmp=''
-notice_timer_was_active=0
+notice_payload_before_update=''
 native_socket_was_active=0
 if systemctl is-active --quiet devstack-notifications.timer; then notice_timer_was_active=1; fi
 if systemctl is-active --quiet devstack-paperclip-native.socket; then native_socket_was_active=1; fi
@@ -414,7 +419,17 @@ rollback() {
       echo 'Previous browser HTTPS is unconfirmed; Windows Hosts Sync was not requested.' >&2
     fi
   fi
-  if [[ "$notice_timer_was_active" -eq 1 ]]; then systemctl start devstack-notifications.timer; fi
+  if [[ "$notice_timer_was_active" -eq 1 ]]; then
+    if { [[ "$code_restored" -eq 1 ]] ||
+         { [[ "$before_swap" -eq 1 && -n "$notice_payload_before_update" && -n "${source_snapshot:-}" &&
+              "$(payload_identity /opt/devstack)" == "$notice_payload_before_update" ]] &&
+           /usr/bin/python3 -I -S "$baseline_tool" verify-update-source "$source_snapshot"; }; } &&
+       protected_code_file /opt/devstack/scripts/notifications-worker.php; then
+      systemctl start devstack-notifications.timer
+    else
+      echo 'Notification timer restart deferred; the previous payload was not verified.' >&2
+    fi
+  fi
   if [[ -d "$stage_dir" ]]; then rm -rf -- "$stage_dir"; fi
   if [[ -d "$stage_dir.failed" ]]; then rm -rf -- "$stage_dir.failed"; fi
   if [[ "$before_swap" -eq 1 && -d "$clean_prior_dir" ]]; then rm -rf -- "$clean_prior_dir"; fi
@@ -431,6 +446,9 @@ trap 'rollback 143' TERM
 
 echo '[update] Backing up existing installed code (root-only)...'
 flock -x "$project_lock_fd"
+if [[ "$notice_timer_was_active" -eq 1 ]]; then
+  notice_payload_before_update="$(payload_identity /opt/devstack)"
+fi
 source_snapshot="$(/usr/bin/python3 -I -S "$baseline_tool" capture-update "${backup_dir##*/}")"
 flock -u "$project_lock_fd"
 if [[ "$source_snapshot" == legacy-* ]]; then
