@@ -24,6 +24,8 @@ Use the actual filename reported by the backup command. An optional second argum
 
 ## 2. Project-only backup and restore (Laravel + SQLite)
 
+The Git bundle carries approved source and history. The SQLite snapshot carries database rows. Package selected untracked files and non-secret application settings separately. Paperclip state and its recovery are tracked separately in [#196](https://github.com/MrSSdev/DevStack/issues/196). [Core rollback](UPGRADING.md) restores application code and is a separate operation from project recovery.
+
 Pause project writers so the approved commit, selected files and database represent the same recovery point. Work as the project owner. Use a new private directory on a Linux filesystem and an approved named Git ref. A Git bundle includes reachable history, so review that history for credentials before bundling it.
 
 ```bash
@@ -52,10 +54,10 @@ install -m 0600 config/restore_probe.php "$package/restore_probe.php"
 
 Replace the example paths with one reviewed untracked file and the specific non-secret configuration required by the app. SQLite's backup API includes committed data from WAL. Keep the directory at mode `0700` and files at `0600`. Keep the expected commit and checksums from a trusted source. Exclude `.env`, keys, tokens, service configuration, the DevStack registry, identities, ACLs and grant records.
 
-Restore under a new unused test slug and domain. Provision Laravel dependencies from the approved lockfile and generate destination-specific secrets and configuration through the normal project setup. Keep traffic and jobs off while restoring.
+Restore under a new unused test slug and domain. Provision Laravel dependencies from the approved lockfile and provision destination-specific configuration through the normal project setup. If existing data requires Laravel's original `APP_KEY` for decryption, restore that exact key through the existing protected secret store. Keep the key out of the package and agent access. Generate a fresh key only when the restored data does not require the original. Keep traffic and jobs off while restoring.
 
 1. Run `sha256sum --strict -c SHA256SUMS` inside the package and verify the bundle with `git bundle verify` in the destination repository. Fetch the named ref from the bundle and compare `git rev-parse FETCH_HEAD` with the approved commit before checking it out. If a scaffold already exists, restore only the explicitly reviewed tracked paths and verify the resulting revision and files.
-2. As the destination project owner, restore the snapshot to the destination SQLite database using the same backup API with the snapshot as the read-only source. Check SQLite integrity and expected rows. Restore the selected file and reviewed configuration to their explicit destination paths, and compare the bytes. Check the restored files' UID/GID against the destination project owner and group.
+2. As the destination project owner, restore the snapshot to the destination SQLite database using the same backup API with the snapshot as the read-only source. Check SQLite integrity and expected rows. Restore the selected file and reviewed configuration to their explicit destination paths, and compare the bytes. Set the restored SQLite file and selected untracked file to mode `0600`. Check their mode and the restored files' UID/GID against the destination project owner and group. Confirm Git-tracked executables retain their executable bit, and check SQLite sidecars if the application creates them.
 3. Use DevStack's normal project registration and isolated HTTPS activation for the new slug. Verify HTTPS with the trusted DevStack CA and confirm the application reads the restored data under its new isolated runtime identity. Verify the destination has a fresh project identity and no inherited Paperclip mapping, grant or executor permit before authorizing any work.
 
 ## 3. Full WSL backup

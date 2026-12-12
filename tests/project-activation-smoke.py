@@ -919,12 +919,15 @@ def check_project_only_restore(source_slug):
     target_slug = 'isolation-project-restore'
     source, target = PROJECTS / source_slug, PROJECTS / target_slug
     route = 'routes/web.php'
+    executable = 'restore-probe.sh'
     database = 'database/database.sqlite'
     extra = 'restore-note.txt'
     config = 'config/restore_probe.php'
     ref = 'refs/heads/backup-approved'
     assert target_slug not in registry() and not target.exists()
     assert not (source / '.git').exists()
+    (source / executable).write_bytes(b'#!/bin/sh\nexit 0\n')
+    (source / executable).chmod(0o755)
     (source / extra).write_bytes(b'project-only fixture\n')
     (source / config).write_text("<?php return ['label' => 'restored'];\n")
     with (source / route).open('a') as routes:
@@ -942,7 +945,7 @@ def check_project_only_restore(source_slug):
             db.execute('CREATE TABLE restore_probe (value TEXT NOT NULL)')
             db.execute('INSERT INTO restore_probe VALUES (?)', ('snapshot-row',))
     run('git', 'init', '-b', 'backup-approved', cwd=source)
-    run('git', 'add', '--', route, cwd=source)
+    run('git', 'add', '--', route, executable, cwd=source)
     run('git', 'commit', '-m', 'Approved synthetic restore fixture', cwd=source)
     revision = run('git', 'rev-parse', ref, cwd=source).stdout.strip()
 
@@ -976,13 +979,17 @@ def check_project_only_restore(source_slug):
             run('git', 'fetch', bundle, ref, cwd=target)
             assert run('git', 'rev-parse', 'FETCH_HEAD', cwd=target).stdout.strip() == revision
             run('git', 'reset', '--mixed', revision, cwd=target)
-            run('git', 'restore', '--', route, cwd=target)
-            assert (target / route).read_bytes() == (source / route).read_bytes()
+            run('git', 'restore', '--', route, executable, cwd=target)
+            for relative in (route, executable):
+                assert (target / relative).read_bytes() == (source / relative).read_bytes()
+            assert run('git', 'ls-files', '--stage', '--', executable, cwd=target).stdout.startswith('100755 ')
             for relative in (extra, config):
                 restored = target / relative
                 artifact = package / Path(relative).name
                 restored.write_bytes(artifact.read_bytes())
                 assert restored.read_bytes() == artifact.read_bytes()
+            for relative in (database, extra):
+                (target / relative).chmod(0o600)
             backup_sqlite(snapshot, target / database)
             with closing(sqlite3.connect(target / database)) as db:
                 assert db.execute('SELECT value FROM restore_probe').fetchall() == [('snapshot-row',)]
@@ -996,9 +1003,13 @@ def check_project_only_restore(source_slug):
                 'snapshot-row', 'restored', f'{target_slug}.test')
             assert result['uid'] > 0 and result['uid'] != os.getuid()
             assert result['gid'] > 0 and result['gid'] != os.getgid()
-            for relative in (route, database, extra, config):
+            for relative in (route, executable, database, extra, config):
                 owner = (target / relative).stat()
                 assert (owner.st_uid, owner.st_gid) == (os.getuid(), os.getgid())
+            for relative in (database, extra):
+                assert stat.S_IMODE((target / relative).stat().st_mode) == 0o600
+            assert (target / executable).stat().st_mode & stat.S_IXUSR
+            assert not (target / route).stat().st_mode & stat.S_IXUSR
         finally:
             if target_slug in registry():
                 delete(target_slug)
