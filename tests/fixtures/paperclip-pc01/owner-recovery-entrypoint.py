@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 
 
@@ -60,7 +61,6 @@ def fixture_https_command(args, root, database_pid):
     assert args[:2] == ['/usr/bin/curl', '--disable'] and args[-1] == 'https://paperclip.local/api/health'
     args[args.index('--resolve') + 1] = f'{HTTPS_HOST}:{HTTPS_PORT}:127.0.0.1'
     args[args.index('--cacert') + 1] = str(root / 'ca.pem')
-    args[args.index('--output') + 1] = str(root / 'health.json')
     args[-1] = f'https://{HTTPS_HOST}:{HTTPS_PORT}/api/health'
     args[2:2] = ['--unix-socket', bridge_socket(root)]
     return ['/usr/bin/nsenter', '--target', database_pid, '--net', '--', *args]
@@ -93,8 +93,9 @@ def hosted_units(launcher, root, app, node, postgres_bin, data, socket, port, en
     prepare_core(root, account, env_files[1], commit)
     created = []
 
-    def wait_for_listener(listener_port):
-        return ("ExecStartPost=/usr/bin/sh -c 'while ! /usr/bin/ss -Hltn "
+    def wait_for_listener(listener_port, hold=None):
+        skip_while_held = f'test ! -e {hold} || exit 0; ' if hold is not None else ''
+        return (f"ExecStartPost=/usr/bin/sh -c '{skip_while_held}while ! /usr/bin/ss -Hltn "
                 f"sport = :{listener_port} | /usr/bin/grep -Fq 127.0.0.1:{listener_port}; "
                 "do /usr/bin/sleep 0.02; done'\n")
 
@@ -113,10 +114,12 @@ def hosted_units(launcher, root, app, node, postgres_bin, data, socket, port, en
             if role == 'db':
                 start = f"{postgres_bin / 'postgres'} -D {data} -c listen_addresses= -k {socket} -p {port}"
             elif role == 'core':
-                start = f'{node} {app}/server/dist-runtime/index.mjs'
+                hold = root / 'hold-core'
+                start = (f"/usr/bin/sh -c 'while test -e {hold}; do /usr/bin/sleep 0.02; done; "
+                         f"exec {node} {app}/server/dist-runtime/index.mjs'")
                 config = (f'WorkingDirectory={app}\nTimeoutStartSec=20s\n'
                           + ''.join(f'EnvironmentFile={path}\n' for path in env_files)
-                          + wait_for_listener(HTTP_PORT))
+                          + wait_for_listener(HTTP_PORT, hold))
             elif role == 'bridge':
                 start = f'/usr/bin/socat UNIX-LISTEN:{relay_socket},fork TCP4:127.0.0.1:{HTTPS_PORT}'
                 config = (f'RuntimeDirectory={bridge_dir}\nTimeoutStartSec=3s\nTimeoutStopSec=3s\n'
@@ -171,7 +174,7 @@ def orchestrate(launcher, root, config, commit):
     admission = SimpleNamespace(
         operation_lock=lambda _: nullcontext(),
         read=lambda: state.copy(), save=save,
-        inventory=lambda _: [],
+        inventory=lambda _, **kwargs: [],
     )
     sessions = SimpleNamespace(
         update_read_lock=nullcontext,
@@ -186,23 +189,44 @@ def orchestrate(launcher, root, config, commit):
     diagnostics, receipts = [], []
     original_native_job = launcher.native_job
     original_run = launcher.run
+    probe_health = launcher.healthy
+    require_health = launcher.require_healthy_before_reopen
+    health_started = []
+    hold = root / 'hold-core'
     https = None
+
+    def observe_health_wait(deadline):
+        assert state['mode'] == 'off' and launcher.WITNESS.is_file()
+        health_started.append(time.monotonic())
+        require_health(deadline)
 
     def run(args, *, seconds=5, request=None):
         nonlocal https
         if args[0] == '/usr/bin/curl':
             https = fixture_https_command(args, root, database_pid)
-            result = original_run(https, seconds=seconds, request=request)
-            subprocess.run(['/usr/bin/bash', str(BROWSER_FIXTURE), '--fixture-health', '/usr/bin/python3',
-                            str(root / 'health.json'), commit], check=True, timeout=3)
-            if not https_checks:
-                wrong_sni = [v.replace(HTTPS_HOST, 'other-owner-fixture.invalid') for v in https]
-                refused = subprocess.run(wrong_sni, cwd='/', env=launcher.ENV, stdin=subprocess.DEVNULL,
-                                         capture_output=True, timeout=3)
-                assert refused.returncode == 60 and refused.stdout == b'000'
-            https_checks.append((state['mode'], result))
-            return result
+            # Keep the actual listener absent during the first window. During
+            # restoration only, let the same pinned Node entrypoint start after
+            # the previous 8-second window, without intercepting curl's result.
+            if len(health_started) == 2 and time.monotonic() - health_started[-1] >= 8.25:
+                hold.unlink(missing_ok=True)
+            return original_run(https, seconds=seconds, request=request)
         return original_run(args, seconds=seconds, request=request)
+
+    def observe_healthy(*, seconds=3):
+        health = probe_health(seconds=seconds)
+        for field, expected in (('commit', commit), ('deploymentMode', 'authenticated'),
+                                ('deploymentExposure', 'private')):
+            assert health.get(field) == expected, f'Fixture Core health mismatch: {field}'
+        if health_started:
+            elapsed = time.monotonic() - health_started[-1]
+            assert 8 < elapsed < launcher.RESTORE_HEALTH_SECONDS
+        if not https_checks:
+            wrong_sni = [v.replace(HTTPS_HOST, 'other-owner-fixture.invalid') for v in https]
+            refused = subprocess.run(wrong_sni, cwd='/', env=launcher.ENV, stdin=subprocess.DEVNULL,
+                                     capture_output=True, timeout=3)
+            assert refused.returncode == 60 and refused.stdout == b'\n000'
+        https_checks.append((state['mode'], b'200'))
+        return health
 
     def observe_native_job(cfg, payload, preflight):
         if not preflight:
@@ -218,18 +242,24 @@ def orchestrate(launcher, root, config, commit):
             assert https_checks == [('open', b'200')] and state['mode'] == 'off' and https is not None
             result = subprocess.run(https, cwd='/', env=launcher.ENV, stdin=subprocess.DEVNULL,
                                     capture_output=True, timeout=3)
-            assert result.returncode == 7 and result.stdout == b'000'
-            https_checks.append((state['mode'], result.stdout))
+            assert result.returncode == 7 and result.stdout == b'\n000'
+            https_checks.append((state['mode'], b'000'))
+            hold.touch(exist_ok=False)
         result = original_native_job(cfg, payload, preflight)
         receipts.append(result)
         return result
 
     launcher.run = run
+    # The fixture initially waits for sockets to bind. Start the operation
+    # only after the already-running Core has finished startup recovery.
+    require_health(time.monotonic() + launcher.RESTORE_HEALTH_SECONDS)
+    launcher.healthy = observe_healthy
     # The real compiled worker must reject this input before any transaction.
     launcher.payload_from_pipe = lambda: b'{"email":"new@example.invalid","new_password":""}\n'
     launcher.read_runtime = lambda: config
     launcher.native_job = observe_native_job
     launcher.report_failure = lambda stage, write: diagnostics.append((stage, write))
+    launcher.require_healthy_before_reopen = observe_health_wait
     try:
         launcher.execute(admission, sessions, pilot)
     except launcher.Refused:
@@ -237,7 +267,16 @@ def orchestrate(launcher, root, config, commit):
     else:
         raise AssertionError('The synthetic write payload should have been refused.')
     assert receipts == [launcher.READY, launcher.READY]
-    assert diagnostics == [('write_dispatch_or_receipt', 'unconfirmed')]
+    assert diagnostics == [('write_dispatch_or_receipt', 'unconfirmed'), ('restore', 'unconfirmed')]
+    assert len(health_started) == 1 and time.monotonic() - health_started[0] >= launcher.RESTORE_HEALTH_SECONDS
+    assert hold.is_file() and launcher.WITNESS.is_file() and state['mode'] == 'off'
+    assert https_checks == [('open', b'200'), ('off', b'000')]
+    assert launcher.database_endpoint(config, launcher.properties(launcher.DB)) == endpoint
+
+    # This is the existing restore-only path used by ExecStopPost. It must
+    # never call the native write worker again.
+    launcher.restore(admission, sessions, pilot)
+    assert len(health_started) == 2 and not hold.exists()
     # Started is systemd's UNIT_STARTED message. A failed exec or a reused
     # invocation cannot satisfy the third distinct start.
     journal = subprocess.check_output(
@@ -397,7 +436,7 @@ try {
                 assert receipt == launcher.READY
             assert snapshot() == before, 'Owner recovery modified a synthetic record.'
             if orchestration:
-                print('Verified HTTPS: 200 before Stop, connection refused during Stop, 200 before reopening admission')
+                print('Verified HTTPS: 200 before Stop, unavailable through restore deadline, 200 after 8s on restore only')
                 print('Two read-only receipts, three PID1 starts, stable DB, restored relays and unchanged records: PASS')
             else:
                 print('Protected released owner-recovery entrypoint: ready, synthetic records unchanged')

@@ -60,7 +60,9 @@ def require_admin_mode():
 # private descriptor because /etc/devstack is not traversable by Paperclip.
 RECOVERY_LAUNCHER = Path('/opt/devstack/paperclip-native/recover-owner')
 RECOVERY_ENROLLMENT = Path('/etc/devstack/paperclip-owner-recovery.json')
-RECOVERY_TIMEOUT = 20
+# Leave the systemd-owned job and ExecStopPost independent of the client.
+# The PHP recovery RPC also allows for the preceding 4-second verifier.
+RECOVERY_TIMEOUT = 45
 RECOVERY_PROBE_TIMEOUT = 3
 RECOVERY_PROBE_SECONDS = 30
 RECOVERY_REPLY_BYTES = 64

@@ -64,10 +64,10 @@ def save(state):
     sessions.replace_private(STATE, sessions.encoded(state), scratch='.paperclip-admission.tmp')
 
 
-def inventory(journal):
+def inventory(journal, *, deadline=None):
     # The shared inventory validates that resources belong to protected
     # session records. It only observes unrelated work.
-    resources = sessions.require_tracked_resources(journal)
+    resources = sessions.require_tracked_resources(journal, deadline=deadline)
     targets = []
     for sid, entry in sorted(journal.records.items()):
         req = entry['request']

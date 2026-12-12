@@ -1,20 +1,72 @@
 """Model-free lifecycle tests. No systemd/Core/DB invocation occurs."""
 from contextlib import contextmanager, redirect_stdout
 import io
+import json
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
+import paperclip_maintenance as maintenance
 
 SOURCE = Path(__file__).resolve().parents[1] / 'integrations/paperclip/recover-owner'
 spec = spec_from_loader('fixed_recovery', SourceFileLoader('fixed_recovery', str(SOURCE)))
 launcher = module_from_spec(spec)
 spec.loader.exec_module(launcher)
+REAL_HEALTH_WAIT = launcher.require_healthy_before_reopen
+REAL_HEALTH_PROBE = launcher.healthy
 INITIAL = {'mode': 'open', 'revision': '0' * 32, 'targets': []}
 DB_WITNESS = 'a' * 32
 launcher.bind_units({key: f'fixture-{key}.service' for key in ('core', 'db', 'bridge', 'tls')})
+
+
+class RestoreHealthDeadline(unittest.TestCase):
+    def test_last_attempt_is_bounded_and_late_success_is_refused(self):
+        deadline = launcher.RESTORE_HEALTH_SECONDS
+        with (patch.object(launcher.time, 'monotonic', side_effect=[0, deadline - .5, deadline]),
+              patch.object(launcher, 'healthy') as healthy):
+            with self.assertRaises(launcher.Refused):
+                launcher.require_healthy_before_reopen(2 * deadline)
+        healthy.assert_called_once_with(seconds=.5)
+
+    def test_failed_attempt_cannot_sleep_past_the_deadline(self):
+        deadline = launcher.RESTORE_HEALTH_SECONDS
+        with (patch.object(launcher.time, 'monotonic', side_effect=[0, deadline - 1, deadline - .125, deadline]),
+              patch.object(launcher.time, 'sleep') as sleep,
+              patch.object(launcher, 'healthy', side_effect=launcher.Refused) as healthy):
+            with self.assertRaises(launcher.Refused):
+                launcher.require_healthy_before_reopen(2 * deadline)
+        healthy.assert_called_once_with(seconds=1)
+        sleep.assert_called_once_with(.125)
+
+
+class HealthProbe(unittest.TestCase):
+    def test_exact_ready_json_over_verified_https(self):
+        response = b'{\n "status": "ok"\n}\n\n200'
+        with patch.object(launcher, 'run', return_value=response) as run:
+            self.assertEqual(launcher.healthy(seconds=.75), {'status': 'ok'})
+        argv, = run.call_args.args
+        self.assertIn('--cacert', argv)
+        self.assertIn('paperclip.local:443:127.0.0.1', argv)
+        self.assertIn('4096', argv)
+        self.assertNotIn('--insecure', argv)
+        self.assertNotIn('--location', argv)
+        self.assertEqual(run.call_args.kwargs, {'seconds': .75})
+
+    def test_malformed_or_foreign_health_never_qualifies(self):
+        for reply in (
+            b'{"status":"starting"}\n200', b'{"status":"ok"}\n302', b'{"healthy":true}\n200',
+            b'["ok"]\n200', b'<html>ok</html>\n200', b'\xff\n200', b'200',
+            b'{"status":"ok"}' + b' ' * launcher.HEALTH_BODY_BYTES + b'\n200',
+        ):
+            with patch.object(launcher, 'run', return_value=reply), self.assertRaises(launcher.Refused):
+                launcher.healthy()
 
 
 class SystemdProperties(unittest.TestCase):
@@ -43,7 +95,7 @@ class SystemdProperties(unittest.TestCase):
                           + [f'EnvironmentFiles={row}' for row in rows]) + '\n').encode()
 
     def capture(self, core_rows):
-        def show(action, *args):
+        def show(action, *args, **kwargs):
             self.assertEqual(action, 'show')
             unit = args[-1]
             return self.reply(unit, core_rows if unit == launcher.CORE else [])
@@ -150,7 +202,7 @@ class Bridge:
         assert self.lock_held
         self.admission_state = data.copy()
 
-    def properties(self, name):
+    def properties(self, name, *, seconds=5):
         active = self.state.get(name, 'inactive')
         return {
             'ActiveState': active,
@@ -187,14 +239,13 @@ class Bridge:
         inode = '2' if self.socket_replaced and self.state[launcher.CORE] == 'inactive' else '1'
         return {'device': '7', 'inode': inode}
 
-    def health(self):
+    def health(self, deadline=None):
         if self.unhealthy and any(action == 'start' for action, _ in self.actions):
             raise launcher.Refused('synthetic unavailable health')
 
 
 class Model(unittest.TestCase):
     def setUp(self):
-        import json
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         base = Path(self.tmp.name)
@@ -203,7 +254,7 @@ class Model(unittest.TestCase):
         self.diagnostic = Mock()
         self.board = type('Board', (), {
             'operation_lock': self.bridge.lock,
-            'inventory': lambda _, __: [1] if self.bridge.pending else [],
+            'inventory': lambda _, __, **kwargs: [1] if self.bridge.pending else [],
             'read': self.bridge.read, 'save': self.bridge.save,
         })()
         self.sessions = type('Sessions', (), {
@@ -266,7 +317,7 @@ class Model(unittest.TestCase):
         self.assertEqual(self.bridge.admission_state['mode'], 'open')
 
     def test_stopped_core_with_nonzero_control_pid_refuses_and_restores(self):
-        def properties(unit):
+        def properties(unit, **kwargs):
             item = self.bridge.properties(unit)
             if unit == launcher.CORE and item['ActiveState'] == 'inactive':
                 item['ControlPID'] = '8'
@@ -304,7 +355,7 @@ class Model(unittest.TestCase):
                 self.bridge.stale_cgroup = stale_cgroup
                 self.diagnostic.reset_mock()
 
-                def properties(unit, *, stop_result=False):
+                def properties(unit, *, stop_result=False, seconds=5):
                     item = self.bridge.properties(unit)
                     if unit in relays:
                         pid, invocation = relays[unit]
@@ -409,6 +460,118 @@ class Model(unittest.TestCase):
         launcher.restore(self.board, self.sessions, self.pilot)
         self.assertEqual(self.bridge.admission_state['mode'], 'open')
         self.assertFalse(self.witness.exists())
+
+    def test_http_200_starting_times_out_closed_and_only_ok_can_restore(self):
+        launcher.fence_and_record(launcher.capture(), self.board, self.sessions, self.pilot)
+        now = 0
+        status = 'starting'
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        def curl(args, *, seconds):
+            self.assertEqual(self.bridge.admission_state['mode'], 'off')
+            self.assertTrue(self.witness.exists())
+            self.assertLessEqual(seconds, 3)
+            return json.dumps({'status': status}).encode() + b'\n200'
+
+        with (patch.object(launcher.time, 'monotonic', side_effect=lambda: now),
+              patch.object(launcher.time, 'sleep', side_effect=advance),
+              patch.object(launcher, 'healthy', REAL_HEALTH_PROBE),
+              patch.object(launcher, 'require_healthy_before_reopen', REAL_HEALTH_WAIT),
+              patch.object(launcher, 'run', side_effect=curl)):
+            with self.assertRaises(launcher.Refused):
+                launcher.restore(self.board, self.sessions, self.pilot)
+            self.assertEqual(now, launcher.RESTORE_HEALTH_SECONDS)
+            self.assertEqual(self.bridge.admission_state['mode'], 'off')
+            self.assertTrue(self.witness.exists())
+            status = 'ok'
+            launcher.restore(self.board, self.sessions, self.pilot)
+        self.assertEqual(self.bridge.admission_state['mode'], 'open')
+        self.assertFalse(self.witness.exists())
+        self.assertEqual(self.bridge.actions, [])
+
+    def test_slow_starts_share_one_budget_and_restore_only_can_finish(self):
+        launcher.fence_and_record(launcher.capture(), self.board, self.sessions, self.pilot)
+        self.bridge.state.update(dict.fromkeys(launcher.RESTARTABLE, 'inactive'))
+        now = 0
+
+        def start(action, unit, *, seconds):
+            nonlocal now
+            self.assertEqual(action, 'start')
+            self.assertGreaterEqual(seconds, 8.5)
+            now += 8.5
+            self.bridge.system(action, unit)
+
+        def unhealthy(*, seconds):
+            nonlocal now
+            self.assertEqual(seconds, 2.5)
+            now += seconds
+            raise launcher.Refused
+
+        with (patch.object(launcher.time, 'monotonic', side_effect=lambda: now),
+              patch.object(launcher, 'systemctl', side_effect=start),
+              patch.object(launcher, 'require_healthy_before_reopen', REAL_HEALTH_WAIT),
+              patch.object(launcher, 'healthy', side_effect=unhealthy) as health):
+            with self.assertRaises(launcher.Refused):
+                launcher.restore(self.board, self.sessions, self.pilot)
+        health.assert_called_once_with(seconds=2.5)
+        self.assertEqual(now, 28)
+        self.assertEqual(self.bridge.admission_state['mode'], 'off')
+        self.assertTrue(self.witness.exists())
+        launcher.restore(self.board, self.sessions, self.pilot)
+        launcher.restore(self.board, self.sessions, self.pilot)
+        self.assertFalse(self.witness.exists())
+        self.assertEqual(self.bridge.actions, [('start', unit) for unit in launcher.RESTARTABLE])
+
+    def test_expired_final_lock_cannot_reopen_admission(self):
+        launcher.fence_and_record(launcher.capture(), self.board, self.sessions, self.pilot)
+        now = 0
+
+        @contextmanager
+        def late_lock(deadline):
+            nonlocal now
+            self.assertEqual(deadline, 2)
+            now = launcher.RESTORE_SECONDS
+            yield
+
+        with (patch.object(launcher.time, 'monotonic', side_effect=lambda: now),
+              patch.object(self.board, 'operation_lock', late_lock)):
+            with self.assertRaises(launcher.Refused):
+                launcher.restore(self.board, self.sessions, self.pilot)
+        self.assertEqual(self.bridge.admission_state['mode'], 'off')
+        self.assertTrue(self.witness.exists())
+
+    def test_inventory_uses_time_left_after_final_policy_read(self):
+        launcher.fence_and_record(launcher.capture(), self.board, self.sessions, self.pilot)
+        now = 0
+        executor = maintenance.sessions
+
+        def late_policy():
+            nonlocal now
+            now = launcher.RESTORE_SECONDS - .01
+            return {}
+
+        def busy_manager(argv, *, timeout):
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        with (patch.object(launcher.time, 'monotonic', side_effect=lambda: now),
+              patch.object(self.pilot, 'load_policy', late_policy),
+              patch.object(self.board, 'inventory', maintenance.inventory),
+              patch.object(self.sessions, 'Journal', return_value=SimpleNamespace(records={})) as journal,
+              patch.object(executor, 'boot_receipts', return_value=[]),
+              patch.object(executor, 'run', side_effect=busy_manager)):
+            with self.assertRaises(subprocess.TimeoutExpired) as bounded:
+                launcher.restore(self.board, self.sessions, self.pilot)
+            self.assertAlmostEqual(bounded.exception.timeout, .01)
+            self.assertIn('list-units', bounded.exception.cmd)
+            journal.assert_called_once_with(recover=False, deadline=launcher.RESTORE_SECONDS)
+            with self.assertRaises(subprocess.TimeoutExpired) as ordinary:
+                maintenance.inventory(SimpleNamespace(records={}))
+            self.assertEqual(ordinary.exception.timeout, 5)
+        self.assertEqual(self.bridge.admission_state['mode'], 'off')
+        self.assertTrue(self.witness.exists())
 
 
 if __name__ == '__main__':

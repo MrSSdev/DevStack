@@ -120,24 +120,30 @@ function devstack_rpc(string $op, #[\SensitiveParameter] array $data): array
     if ($stream === false) {
         throw new RuntimeException('Pomocnik systemowy DevStack jest niedostępny.');
     }
-    stream_set_timeout($stream, 30);
-    $wire = devstack_rpc_wire($op, $data);
-    if (strlen($wire) > 65536) {
-        fclose($stream);
-        throw new InvalidArgumentException('Żądanie jest zbyt długie.');
-    }
     try {
-        if (fwrite($stream, $wire . "\n") !== strlen($wire) + 1) {
-            throw new RuntimeException('Błąd połączenia z pomocnikiem.');
-        }
-        $response = fgets($stream, 131072);
-        if (!is_string($response) || !str_ends_with($response, "\n")) {
-            throw new RuntimeException('Niepełna odpowiedź pomocnika.');
-        }
-        $decoded = json_decode($response, true, 16, JSON_THROW_ON_ERROR);
+        return devstack_rpc_exchange($stream, $op, $data);
     } finally {
         fclose($stream);
     }
+}
+
+function devstack_rpc_exchange($stream, string $op, #[\SensitiveParameter] array $data): array
+{
+    // Recovery allows 4 seconds for fresh proof, 45 for the receipt and
+    // cleanup/reply time. With the 3-second connect, leave 4 for FastCGI.
+    stream_set_timeout($stream, $op === 'paperclip_admin_recover_owner' ? 53 : 30);
+    $wire = devstack_rpc_wire($op, $data);
+    if (strlen($wire) > 65536) {
+        throw new InvalidArgumentException('Żądanie jest zbyt długie.');
+    }
+    if (fwrite($stream, $wire . "\n") !== strlen($wire) + 1) {
+        throw new RuntimeException('Błąd połączenia z pomocnikiem.');
+    }
+    $response = fgets($stream, 131072);
+    if (!is_string($response) || !str_ends_with($response, "\n")) {
+        throw new RuntimeException('Niepełna odpowiedź pomocnika.');
+    }
+    $decoded = json_decode($response, true, 16, JSON_THROW_ON_ERROR);
     if (!is_array($decoded)) {
         throw new RuntimeException('Nieprawidłowa odpowiedź pomocnika.');
     }

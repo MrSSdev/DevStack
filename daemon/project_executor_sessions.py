@@ -272,9 +272,10 @@ def replace_private(path, payload, *, scratch=None):
 class Journal:
     """The registry lock serializes the hot journal and immutable retirement receipts."""
 
-    def __init__(self, base=SESSION_STATE, *, recover=True):
+    def __init__(self, base=SESSION_STATE, *, recover=True, deadline=None):
         self.base = base
         self.recover = recover
+        self.deadline = deadline
         self.path = base / 'journal.json'
         self.records = {}
         self.hot = {}
@@ -401,7 +402,14 @@ class Journal:
         finally:
             os.close(fd)
         mode = 'rw' if self.recover else 'ro'
-        with closing(sqlite3.connect(self.index.as_uri() + '?mode=' + mode, uri=True)) as db:
+        if self.deadline is not None:
+            inventory_timeout(self.deadline)
+        # A scoped inventory already holds the registry lock. A busy catalog
+        # must fail closed instead of starting another independent wait.
+        with closing(sqlite3.connect(self.index.as_uri() + '?mode=' + mode, uri=True,
+                                     timeout=5 if self.deadline is None else 0)) as db:
+            if self.deadline is not None:
+                db.set_progress_handler(lambda: time.monotonic() >= self.deadline, 1000)
             db.execute('PRAGMA trusted_schema=OFF')
             with db:
                 yield db
@@ -818,8 +826,9 @@ def audit_reservations(journal, *, idle=False, agent=False):
             raise SessionError('Executor update refused: retired credentials remain in use')
 
 
-def confirm_cleanup(session):
-    if session.observe()[0] not in STOPPED:
+def confirm_cleanup(session, *, deadline=None):
+    state, _ = session.observe() if deadline is None else session.observe(timeout=inventory_timeout(deadline))
+    if state not in STOPPED:
         raise CleanupPending('unit-still-active')
     if os.path.lexists(RUNTIME / session.runtime_directory):
         raise CleanupPending('runtime-still-present')
@@ -2511,9 +2520,19 @@ def launch(journal, session, nonce, resources):
         raise
 
 
-def resource_units():
+def inventory_timeout(deadline):
+    if deadline is None:
+        return 5
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise SessionError('Executor inventory timed out')
+    return min(5, remaining)
+
+
+def resource_units(*, deadline=None):
     units = run([SYSTEMCTL, 'list-units', '--all', '--no-legend', '--no-pager',
-                 '--plain', '--full', UNIT_PREFIX + '*.service', BROWSER_PREFIX + '*.service'], timeout=5)
+                 '--plain', '--full', UNIT_PREFIX + '*.service', BROWSER_PREFIX + '*.service'],
+                timeout=inventory_timeout(deadline))
     if units.returncode:
         raise SessionError('Cannot inventory executor units')
     names = {line.split()[0] for line in units.stdout.splitlines() if line.strip()}
@@ -2529,7 +2548,7 @@ def resource_units():
     return names
 
 
-def require_tracked_resources(journal, *, project_id=None):
+def require_tracked_resources(journal, *, project_id=None, deadline=None):
     if getattr(journal, 'ambiguous_dirs', False) is True:
         raise SessionError('Untracked executor resources require administrator recovery')
     for path in boot_receipts():
@@ -2540,7 +2559,7 @@ def require_tracked_resources(journal, *, project_id=None):
         if (record is None or any(record[k] != evidence[k] for k in ('request', 'nonce', 'identity'))
                 or path.suffix == '.permit' and record['state'] in TERMINAL):
             raise SessionError('Untracked executor permissions require administrator recovery')
-    resources = resource_units()
+    resources = resource_units() if deadline is None else resource_units(deadline=deadline)
     for unit in resources:
         prefix = BROWSER_PREFIX if unit.startswith(BROWSER_PREFIX) else UNIT_PREFIX
         match = re.fullmatch(re.escape(prefix) + r'([0-9a-f]{32})\.service', unit)
@@ -2554,7 +2573,11 @@ def require_tracked_resources(journal, *, project_id=None):
                 and (project_id is None or entry['request']['project_id'] == project_id)):
             # A collected unit can still briefly have an inactive manager
             # record. Check its resources, without stopping any terminal unit.
-            confirm_cleanup(DurableSession(journal.base, sid, entry))
+            session = DurableSession(journal.base, sid, entry)
+            if deadline is None:
+                confirm_cleanup(session)
+            else:
+                confirm_cleanup(session, deadline=deadline)
     return resources
 
 
