@@ -14,7 +14,7 @@ case "$1" in
   current-rollback)
     test "${GITHUB_EVENT_NAME:-}" = pull_request
     test "${GITHUB_REF:-}" = refs/pull/242/merge
-    test "$CORE_TARGET" = b09e8ec462da4680e44403a0ff2679b9e219a941
+    test "$CORE_TARGET" = 30f4b9e60158535bd42671f4684c7946ef618f76
     test "$CORE_PREVIOUS" = 702005bf1b4afca44397b1a50339b3b41b5c542c
     git merge-base --is-ancestor "$CORE_TARGET" "$GITHUB_SHA"
     ;;
@@ -206,12 +206,42 @@ cd "$RUNNER_TEMP"
 "$py" "$fixture" state mismatch
 cmp "$evidence/state-before.json" "$evidence/state-mismatch.json"
 cd "$checkout"
+cache_evidence=()
+fixture_cache=/opt/devstack/daemon/__pycache__
 if [[ $1 == current-rollback ]]; then
   # The transaction must use the candidate updater from its first command.
   prior_release="$(sha256sum /opt/devstack/core-release.json)"
   advance_checkout
   test "$(sha256sum /opt/devstack/core-release.json)" = "$prior_release"
   check_pin_cleanup
+  # The exact prior build is rebuilt from its public source. No native
+  # optional artifacts or cached bytecode are copied from any deployment.
+  test ! -e /opt/devstack/paperclip-native
+  /usr/bin/python3 -I -S -B scripts/devstack-baseline.py validate-update-source
+  sudo /usr/bin/python3 -I -S -B - <<'PYTHON'
+from pathlib import Path
+import py_compile
+
+daemon = Path('/opt/devstack/daemon')
+cache = daemon / '__pycache__'
+cache.mkdir(mode=0o755)
+for name in (
+    'paperclip_maintenance', 'paperclip_pc01', 'project_access', 'project_data_views',
+    'project_executor', 'project_executor_sessions', 'project_http', 'project_idmap',
+    'project_isolation_preflight', 'project_lifecycle', 'project_mounts', 'project_pilot',
+    'project_runtime', 'project_runtime_identity',
+):
+    output = Path(py_compile.compile(str(daemon / (name + '.py')), doraise=True))
+    assert output.parent == cache
+    output.chmod(0o644)
+PYTHON
+  test "$(find "$fixture_cache" -maxdepth 1 -type f -name '*.pyc' | wc -l)" = 14
+  cache_before="$(sha256sum "$fixture_cache"/*.pyc)"
+  prior_identity="$(stat -c '%d:%i' /opt/devstack /opt/devstack/core-release.json)"
+  /usr/bin/python3 -I -S -B scripts/devstack-baseline.py validate-update-source
+  printf '%s\n' 'PASS: rebuilt exact public Core, with 14 protected synthetic cache files and no optional native assets' \
+    | tee "$evidence/cached-previous.txt"
+  cache_evidence=(fixture-cache)
 fi
 
 systemd_units=/etc/systemd/system
@@ -277,6 +307,7 @@ stages = {
     '[3/5] Checking syntax...': 'syntax',
     '[4/5] Building frontend as non-root...': 'frontend',
     '[update] Backing up existing installed code (root-only)...': 'protected_backup',
+    '[update] Verified reviewed predecessor and prepared a protected source backup.': 'reviewed_source_backup',
     '[update] Staging updated application without changing live files...': 'stage_payload',
     '[update] Validating staged code and active web server configuration...': 'validate_stage',
     '[update] Swapping installed code and restarting the helper...': 'swap_attempt',
@@ -318,12 +349,19 @@ for marker in 'Notification unit differs: devstack-notifications.service' 'resto
   grep -Fq "$marker" "$update_failure_log"
   printf '%s\n' "$marker" | tee -a "$evidence/rollback-trigger.txt"
 done
+if [[ $1 == current-rollback ]]; then
+  grep -Fxq '[update] Verified reviewed predecessor and prepared a protected source backup.' "$update_failure_log"
+  test "$(sha256sum "$fixture_cache"/*.pyc)" = "$cache_before"
+  test "$(stat -c '%d:%i' /opt/devstack /opt/devstack/core-release.json)" = "$prior_identity"
+  printf '%s\n' 'PASS: rollback preserved the installed Core and release-record identities and cached bytes' \
+    | tee "$evidence/cached-rollback.txt"
+fi
 restore_unit
 trap - EXIT
 
 cd "$RUNNER_TEMP"
-"$py" "$fixture" backups 1
-"$py" "$fixture" installed restored "$CORE_PREVIOUS"
+"$py" "$fixture" backups 1 "${cache_evidence[@]}"
+"$py" "$fixture" installed restored "$CORE_PREVIOUS" "${cache_evidence[@]}"
 "$py" "$fixture" state restored
 cmp "$evidence/state-before.json" "$evidence/state-restored.json"
 watchdog_witness restored "$CORE_PREVIOUS"
@@ -342,7 +380,10 @@ fi
 legacy_ca="$(sudo sha256sum /var/lib/devstack/ca/rootCA.pem)"
 legacy_leaf="$(sudo sha256sum /etc/devstack/certs/devstack.pem)"
 (cd "$checkout" && bash scripts/update.sh --expected-sha "$CORE_TARGET" && check_pin_cleanup)
-"$py" "$fixture" backups 2
+"$py" "$fixture" backups 2 "${cache_evidence[@]}"
+if [[ $1 == current-rollback ]]; then
+  test ! -e "$fixture_cache" && test ! -L "$fixture_cache"
+fi
 # Disposable Linux DNS only; production Windows entries come from Hosts Event Sync.
 if [[ $1 == upgrade-rollback ]]; then
   printf '127.0.0.1 devstack.local\n' | sudo tee -a /etc/hosts

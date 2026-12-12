@@ -32,14 +32,14 @@ def evidence(name, data):
     print(name, record, flush=True)
 
 
-def installed(phase, revision):
+def installed(phase, revision, *, fixture_cache=False):
     assert revision in (PREVIOUS, TARGET), revision
     legacy = revision == LEGACY_PREVIOUS
     smoke['wait_manager'](legacy=legacy)
     services = ['devstackd', 'nginx', 'php8.5-fpm', 'mariadb', 'redis-server', 'devstack-notifications.timer']
     for unit in services:
         assert output('systemctl', 'is-active', unit) == 'active', unit
-    fingerprint = root_check('fingerprint')
+    fingerprint = root_check('fingerprint', *(['fixture-cache'] if fixture_cache else []))
     if legacy:
         version = '0.1.0'
         assert not (LIVE / 'core-release.json').exists()
@@ -141,13 +141,15 @@ if __name__ == '__main__':
     match sys.argv[1:]:
         case ['installed', phase, revision]:
             installed(phase, revision)
+        case ['installed', 'restored', revision, 'fixture-cache']:
+            installed('restored', revision, fixture_cache=True)
         case ['seed']:
             baseline['fixture']('seed', ROOT, wait_manager=lambda: smoke['wait_manager'](
                 legacy=PREVIOUS == LEGACY_PREVIOUS))
         case ['state', phase]:
             state(phase)
-        case ['backups', count]:
-            verified = root_check('verify-backups', count, Path('previous-tree').read_text())
+        case ['backups', count, *cache] if cache in ([], ['fixture-cache']):
+            verified = root_check('verify-backups', count, Path('previous-tree').read_text(), *cache)
             evidence('backups-' + count + '.json', {'previous': PREVIOUS, 'verified': verified.splitlines()})
         case ['pc01-backup', identifier]:
             previous = json.loads((EVIDENCE / 'upgraded.json').read_text())

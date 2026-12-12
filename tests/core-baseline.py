@@ -147,12 +147,17 @@ def fixture(action, release, *, wait_manager=None):
 
 def protected_trees(args):
     baseline = runpy.run_path(str(LIVE / 'scripts/devstack-baseline.py'))
+    fixture_cache = args[-1:] == ['fixture-cache']
+    if fixture_cache:
+        args = args[:-1]
+        assert args[0] in ('fingerprint', 'verify-backups')
+    omit = frozenset({'daemon/__pycache__'}) if fixture_cache else frozenset()
 
-    def fingerprint(path):
-        return baseline['fingerprint'](baseline['protected_tree'](path)[1])
+    def fingerprint(path, *, omit=frozenset()):
+        return baseline['fingerprint'](baseline['protected_tree'](path, omit=omit)[1])
 
     if args[0] == 'fingerprint':
-        print(fingerprint(LIVE))
+        print(fingerprint(LIVE, omit=omit))
         return
     if args[0] == 'fingerprint-backup':
         print(fingerprint(baseline['backup_path'](args[1]) / 'installed'))
@@ -162,7 +167,7 @@ def protected_trees(args):
     assert len(backups) == count, [p.name for p in backups]
     expected = args[2]
     if count == 1:
-        assert fingerprint(LIVE) == expected, 'Rollback did not restore the previous installed tree'
+        assert fingerprint(LIVE, omit=omit) == expected, 'Rollback did not restore the previous installed tree'
     for backup in backups:
         assert baseline['backup_path'](backup.name) == backup
         assert fingerprint(backup / 'installed') == expected, backup.name

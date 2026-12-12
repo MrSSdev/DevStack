@@ -27,9 +27,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        scenario: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.number == 242 && '["fresh", "upgrade-rollback", "current-rollback"]' || '["fresh", "upgrade-rollback"]') }}
+        scenario: ${{ fromJSON(github.event_name == 'pull_request' && github.event.pull_request.number == 242 && '["current-rollback"]' || '["fresh", "upgrade-rollback"]') }}
     env:
-      CORE_TARGET: ${{ matrix.scenario == 'current-rollback' && 'b09e8ec462da4680e44403a0ff2679b9e219a941' || github.sha }}
+      CORE_TARGET: ${{ matrix.scenario == 'current-rollback' && '30f4b9e60158535bd42671f4684c7946ef618f76' || github.sha }}
       CORE_PREVIOUS: ${{ matrix.scenario == 'current-rollback' && '702005bf1b4afca44397b1a50339b3b41b5c542c' || 'a4c7cc737746ea81fdc21e03b7de56d0f471bfd3' }}
       EVENT_REF: ${{ github.event.pull_request.base.ref && format('refs/heads/{0}', github.event.pull_request.base.ref) || github.event.ref }}
       EVENT_DELETED: ${{ github.event.deleted }}
@@ -54,6 +54,18 @@ jobs:
           bash tests/verify-ci-revision.sh "$REVISION_MODE" | tee "$RUNNER_TEMP/core-evidence/revisions.txt"
           printf 'previous=%s\n' "$CORE_PREVIOUS" | tee -a "$RUNNER_TEMP/core-evidence/revisions.txt"
           printf 'target=%s\n' "$CORE_TARGET" | tee -a "$RUNNER_TEMP/core-evidence/revisions.txt"
+          if [[ "${{ matrix.scenario }}" == current-rollback ]]; then
+            test "$(git rev-parse "$CORE_TARGET^{tree}")" = 10a269fe66d59f1551d8f3050c0a5a29028ba289
+            git diff --quiet "$CORE_TARGET" HEAD -- . \
+              ':(exclude).github/workflows/final-cloud-acceptance.yml' \
+              ':(exclude)tests/core-baseline.py' ':(exclude)tests/final-cloud-installed.py' \
+              ':(exclude)tests/final-cloud-installed.sh'
+            for path in scripts/update.sh scripts/apply-update.sh scripts/devstack-baseline.py; do
+              blob="$(git rev-parse "$CORE_TARGET:$path")"
+              test "$(git rev-parse "HEAD:$path")" = "$blob"
+              printf '%s %s\n' "$path" "$blob"
+            done | tee "$RUNNER_TEMP/core-evidence/updater-blobs.txt"
+          fi
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24'
