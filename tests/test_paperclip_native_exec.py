@@ -145,7 +145,8 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         }})
         for case, read_only, limits, lease_ms, runtime_ms in (
             ('ro', True, {}, 120_000, '120000'),
-            ('rw', False, {'maxRuntimeMs': 180_000, 'maxLifetimeMs': 180_000}, 120_000, '120000'),
+            ('rw', False, {'maxRuntimeMs': 180_000, 'maxLifetimeMs': 0}, 240_000, '180000'),
+            ('rw_lease', False, {}, 240_000, '240000'),
             ('short_runtime', False, {'maxRuntimeMs': 45_000, 'maxLifetimeMs': 90_000}, 120_000, '45000'),
             ('short_lifetime', False, {'maxRuntimeMs': 90_000, 'maxLifetimeMs': 45_000}, 120_000, '45000'),
             ('short_lease', False, {'maxRuntimeMs': 90_000, 'maxLifetimeMs': 45_000}, 30_999, '30999'),

@@ -1,8 +1,9 @@
-import { useId, useState } from 'react'
+import { useId, useRef, useState } from 'react'
+import { AlertDialog } from '@base-ui/react/alert-dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import { paperclipServices, paperclipServiceState, type PaperclipService, type PaperclipCap, type PaperclipProject, type PaperclipSnapshot,
+import { nativeGrantChange, paperclipServices, paperclipServiceState, type PaperclipService, type PaperclipCap, type PaperclipProject, type PaperclipSnapshot,
   type ProjectCapChange } from '@/lib/paperclip-panel'
 import { PanelMessage, ReadNotice, type PanelRead } from './panel-state'
 import { ProfileRadios, ProjectPicker } from './project-access'
@@ -99,8 +100,15 @@ export function PaperclipAccess({ state, pending, onRequest }: {
 }) {
   const title = useId()
   const [selectedId, setSelectedId] = useState('')
+  const [grantSelection, setGrantSelection] = useState<ProjectCapChange | null>(null)
+  const cancelGrant = useRef<HTMLButtonElement>(null)
   const items = state.state === 'ready' ? state.value.projects : []
   const project = items.find(item => item.project_id === selectedId) ?? items[0]
+  const activation = state.state === 'ready' && project && nativeGrantChange(state.value, project)
+  const confirmedTarget = activation && grantSelection &&
+    grantSelection.project_id === activation.project_id && grantSelection.profile === activation.profile &&
+    grantSelection.previous_revision === activation.previous_revision &&
+    grantSelection.activation_revision === activation.activation_revision ? activation : null
   return <section aria-labelledby={title} className="min-w-0">
     <Card>
       <CardHeader><CardTitle id={title} aria-level={2}>Dostęp do projektu</CardTitle></CardHeader>
@@ -116,6 +124,30 @@ export function PaperclipAccess({ state, pending, onRequest }: {
           </div> : project.access.state === 'recovery_required' ?
             <PanelMessage error>Nie potwierdzono zakończenia sesji. Wymagane odzyskanie.</PanelMessage> :
             <PanelMessage>Stan dostępu nieznany.</PanelMessage>}
+          {project.native_grant === 'authorized' && <PanelMessage>Przydział lokalny: aktywny.</PanelMessage>}
+          {activation && <Button type="button" variant="outline" size="sm" disabled={pending}
+            onClick={() => setGrantSelection(activation)}>Aktywuj przydział Paperclip</Button>}
+          <AlertDialog.Root open={!!confirmedTarget} onOpenChange={open => { if (!open) setGrantSelection(null) }}>
+            <AlertDialog.Portal>
+              <AlertDialog.Backdrop className="fixed inset-0 z-50 bg-black/50" />
+              <AlertDialog.Popup initialFocus={cancelGrant}
+                className="fixed left-1/2 top-1/2 z-50 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 space-y-3 rounded-xl border bg-card p-4 shadow-xl">
+                <AlertDialog.Title className="font-semibold">Aktywować przydział dla {project.name}?</AlertDialog.Title>
+                <AlertDialog.Description className="text-sm text-muted-foreground">
+                  Przydział kieruje Paperclip wyłącznie do wskazanego projektu w zapisanym profilu.
+                  Nie uruchamia zadania ani dodatkowych usług. Po restarcie środowiska może wymagać ponownej aktywacji.
+                </AlertDialog.Description>
+                <div className="flex flex-wrap justify-end gap-2">
+                  <AlertDialog.Close render={<Button ref={cancelGrant} type="button" variant="outline" />}>Anuluj</AlertDialog.Close>
+                  <Button type="button" disabled={pending || !confirmedTarget} onClick={() => {
+                    if (!confirmedTarget) return
+                    setGrantSelection(null)
+                    onRequest(confirmedTarget)
+                  }}>Potwierdź przydział</Button>
+                </div>
+              </AlertDialog.Popup>
+            </AlertDialog.Portal>
+          </AlertDialog.Root>
           {project.cap &&
             <CapOptions key={JSON.stringify([project.project_id, project.cap.revision])}
               project={project} cap={project.cap} integration={state.value.integration} pending={pending} onRequest={onRequest} />}

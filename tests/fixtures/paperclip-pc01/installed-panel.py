@@ -12,6 +12,7 @@ STATE = '/api/paperclip/admin/state'
 STOP = '/api/paperclip/admin/stop'
 ACCESS = '/api/paperclip/admin/access'
 MAINTENANCE = '/api/paperclip/admin/maintenance'
+MAPPING = '/api/paperclip/admin/mapping'
 PROFILE_LABELS = {'none': 'Brak dostępu', 'read-only': 'Tylko odczyt', 'developer': 'Odczyt i zapis'}
 
 
@@ -50,10 +51,34 @@ class InstalledPanel:
         path = urlsplit(request.url).path
         if request.method == 'POST' and path == MAINTENANCE:
             self.maintenance_posts.append(request)
-        elif request.method == 'POST' and path in (STOP, ACCESS):
-            self.mutations.append((path, request.post_data_json,
-                                   request.header_value('origin') == ORIGIN,
-                                   request.header_value('x-csrf-token') == self.csrf))
+        elif request.method == 'POST' and path in (STOP, ACCESS, MAPPING):
+            # header_value() asks the driver for raw headers and can yield to
+            # the response waiter. Capture the request before any such wait.
+            self.mutations.append(request)
+
+    def verify_mutation(self, start, response, path, target):
+        request = response.request
+        sent = self.mutations[start:]
+        try:
+            body = request.post_data_json
+        except (PlaywrightError, ValueError):
+            body = None
+        fields = {key: isinstance(body, dict) and key in body and body[key] == expected
+                  for key, expected in target.items()}
+        observed = {
+            'path': path,
+            'status': response.status,
+            'post_count': len(sent),
+            'response_is_observed_request': len(sent) == 1 and sent[0] is request,
+            'post_path_verified': request.method == 'POST' and urlsplit(request.url).path == path,
+            'body_fields_verified': fields,
+            'body_keys_verified': isinstance(body, dict) and body.keys() == target.keys(),
+            'origin_verified': request.header_value('origin') == ORIGIN,
+            'csrf_verified': request.header_value('x-csrf-token') == self.csrf,
+        }
+        assert (observed['response_is_observed_request'] and observed['post_path_verified']
+                and observed['body_keys_verified'] and all(fields.values())
+                and observed['origin_verified'] and observed['csrf_verified']), observed
 
     def record(self, event):
         self.events.append(event)
@@ -117,7 +142,7 @@ class InstalledPanel:
         assert reply['ok'] is True
         keys = (*target, 'settlement', 'outcome')
         assert {key: reply['result'][key] for key in keys} == {**target, 'settlement': 'confirmed', 'outcome': 'stopped'}
-        assert self.mutations[start:] == [(STOP, target, True, True)]
+        self.verify_mutation(start, response, STOP, target)
         expect(self.dialog).to_have_count(0)
         expect(self.sessions.get_by_role('heading', name='Sesje agentów', exact=True)).to_be_focused()
         expect(self.sessions.get_by_text(target['run_id'], exact=True)).to_have_count(0)
@@ -186,7 +211,7 @@ class InstalledPanel:
         assert result['drain'] in ('confirmed', 'not_required')
         if repeating:
             assert result['drain'] == 'confirmed'
-        assert self.mutations[start:] == [(ACCESS, target, True, True)]
+        self.verify_mutation(start, response, ACCESS, target)
         expect(saved).to_contain_text(PROFILE_LABELS[target['profile']])
         self.record({'case': 'keyboard-cap', 'width': width, 'target': target,
                      'cap': result['cap'], 'drain': result['drain'], 'csrf_verified': True, 'origin_verified': True})
@@ -249,7 +274,7 @@ class InstalledPanel:
         assert result['cap']['profile'] == 'developer' and result['cap']['services'] == target['services']
         assert result['cap']['revision'] != target['previous_revision']
         assert result['drain'] == ('not_required' if enabled else 'confirmed')
-        assert self.mutations[start:] == [(ACCESS, target, True, True)]
+        self.verify_mutation(start, response, ACCESS, target)
         expect(saved).to_contain_text(PROFILE_LABELS['developer'])
         if enabled:
             self.service_state(target['project_id'], service, True, 'Nieaktywne', width)
@@ -294,6 +319,77 @@ class InstalledPanel:
         self.record({'case': 'keyboard-paperclip-maintenance', 'width': width, 'target': target,
                      'receipt': result, 'csrf_verified': True, 'origin_verified': True})
         return result
+
+    def native_mapping_flow(self, project, remote, state, permit):
+        """Real HTTPS and installed controller; no model, task, or browser request mocks."""
+        assert state()['projects'] == [] and permit() is None
+        self.change_admission({'action': 'disable', 'previous_revision': state()['admission']['revision']}, 320)
+        mapping_region = self.integration.get_by_role('region', name='Powiązanie projektu Paperclip', exact=True)
+        select = mapping_region.get_by_role('combobox')
+
+        def mutate_mapping(remote_id):
+            select.select_option(project)
+            revision = state()['mapping']['revision']
+            if remote_id is None:
+                button = mapping_region.get_by_role('button', name='Usuń powiązanie', exact=True)
+            else:
+                field = mapping_region.get_by_label('UUID projektu z Paperclip', exact=True)
+                field.fill('nie-uuid')
+                button = mapping_region.get_by_role('button', name='Zapisz powiązanie', exact=True)
+                expect(button).to_be_disabled()
+                field.fill(remote_id)
+            before = len(self.mutations)
+            with self.page.expect_response(lambda response: urlsplit(response.url).path == MAPPING
+                                           and response.request.method == 'POST') as received:
+                button.press('Enter')
+            response = received.value
+            target = {'project_id': project, 'paperclip_project_id': remote_id, 'previous_revision': revision}
+            self.verify_mutation(before, response, MAPPING, target)
+            assert response.status == 200 and response.json()['ok'] is True
+            result = response.json()['result']
+            assert {key: result[key] for key in ('state', 'project_id', 'paperclip_project_id')} == {
+                'state': 'confirmed', 'project_id': project, 'paperclip_project_id': remote_id,
+            }
+
+        mutate_mapping(remote)
+        cap = next(row['cap'] for row in state()['projects'] if row['project_id'] == project)
+        assert cap['profile'] == 'none' and permit() is None
+        opened = self.change_admission({'action': 'enable', 'previous_revision': state()['admission']['revision']}, 360)
+        cap = self.change_cap({'project_id': project, 'profile': 'developer', 'previous_revision': cap['revision']}, 360)['cap']
+        assert permit() is None, 'A saved cap alone cannot issue a permit'
+        self.access.get_by_role('button', name='Aktywuj przydział Paperclip', exact=True).press('Enter')
+        dialog = self.page.get_by_role('alertdialog')
+        target = {'project_id': project, 'profile': 'developer', 'previous_revision': cap['revision'],
+                  'activation_revision': opened['revision']}
+        before = len(self.mutations)
+        with self.page.expect_response(lambda response: urlsplit(response.url).path == ACCESS
+                                       and response.request.method == 'POST') as received:
+            dialog.get_by_role('button', name='Potwierdź przydział', exact=True).press('Enter')
+        response = received.value
+        self.verify_mutation(before, response, ACCESS, target)
+        assert response.status == 200, ('native activation', response.status)
+        receipt = response.json()['result']
+        assert receipt['state'] == 'confirmed' and receipt['grant'] == 'authorized' and receipt['cap'] == cap
+        expect(self.access.get_by_text('Przydział lokalny: aktywny.', exact=True)).to_be_visible()
+        granted = permit()
+        assert granted is not None
+        assert granted['state'] == 'authorized' and granted['request']['profile'] == 'developer'
+        assert granted['request']['project_id'] == project and granted['request']['agent_id'] == 'paperclip-pc01'
+        self.no_active_paperclip_sessions()
+        self.change_admission({'action': 'disable', 'previous_revision': opened['revision']}, 320)
+        assert permit() == granted, 'An idle grant survives maintenance Stop until its separate revocation'
+        expect(mapping_region.get_by_text('Najpierw cofnij uprawnienia Paperclip dla wszystkich dotychczas powiązanych projektów.',
+                                          exact=True)).to_be_visible()
+        revoked = self.change_cap({'project_id': project, 'profile': 'none', 'previous_revision': cap['revision']}, 320)
+        assert revoked['drain'] == 'confirmed' and permit() is None
+        mutate_mapping(None)
+        assert state()['projects'] == [] and permit() is None
+        self.change_admission({'action': 'enable', 'previous_revision': state()['admission']['revision']}, 360)
+        self.no_active_paperclip_sessions()
+        assert not self.errors
+        self.record({'case': 'native-browser-map-cap-activate-stop-revoke-unmap', 'backend': 'installed',
+                     'started_task': False, 'boot_local_grant_activated_and_revoked': True,
+                     'csrf_verified': True, 'origin_verified': True})
 
     def no_active_paperclip_sessions(self):
         expect(self.sessions.get_by_text('Brak sesji agentów.', exact=True)).to_be_visible()

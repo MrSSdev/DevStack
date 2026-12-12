@@ -219,6 +219,18 @@ class ManagedCodexAuth:
             self._staged = False
 
 
+def runner_runtime_cap_ms(limits):
+    positive = []
+    for key in ('maxRuntimeMs', 'maxLifetimeMs'):
+        if key in limits:
+            limit = limits[key]
+            if type(limit) is not int or not 0 <= limit <= 2**53 - 1:
+                raise ValueError('Invalid native launch limit')
+            if limit:
+                positive.append(limit)
+    return min(positive) if positive else None
+
+
 @contextmanager
 def launch_runner(reservation, authorize_start, host, *, ticket, identity, version,
                   connect_url=None, managed_auth=None, launch_limits=None,
@@ -262,7 +274,7 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
             '--runner-version', version, '--runner-digest', host.digest,
             '--lifecycle-mode', 'per_turn', '--reconnect-grace-ms', '1000']
     limits = launch_limits or {}
-    runtime_caps = [limits[k] for k in ('maxRuntimeMs', 'maxLifetimeMs') if limits.get(k)]
+    runtime_cap_ms = runner_runtime_cap_ms(limits)
     for key, flag, ceiling in (('maxOutboxBytes', '--max-outbox-bytes', 16 * 1024 * 1024),
                                ('p0ReserveBytes', '--p0-reserve-bytes', 1024 * 1024)):
         if key in limits:
@@ -299,7 +311,10 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
                 def spawn(remaining_ms):
                     # The protected launch gate supplies the remaining worker
                     # budget after credential staging and its durable claim.
-                    runtime_ms = min([remaining_ms, *runtime_caps])
+                    # A zero remainder denotes the stream-owned, uncapped
+                    # case, not an expired finite deadline (that raises).
+                    runtime_ms = remaining_ms if runtime_cap_ms is None else (
+                        min(remaining_ms, runtime_cap_ms) if remaining_ms else runtime_cap_ms)
                     if managed_auth is not None:
                         try:
                             managed_auth.launching()
@@ -510,6 +525,9 @@ def prepare_checkout(resources, view_fd, mapping, marker, *, readonly):
 
     def launch():
         require_worker_window(marker)
+        if 'native_owner_unit' in marker:
+            from paperclip_native_lifetime import verify_lifetime_owner
+            verify_lifetime_owner(marker['native_owner_unit'], marker['native_owner_invocation'])
         endpoint = native_lease_socket(marker)
         if endpoint is None:
             raise ValueError('Native Exec Server lease is unavailable')
