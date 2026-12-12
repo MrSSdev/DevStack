@@ -145,6 +145,23 @@ jobs:
           test "$(git -C "$paperclip" write-tree)" = "$stock_tree"
           git -C "$paperclip" diff --quiet --
           printf 'Verified stock Paperclip source tree %s\n' "$stock_tree"
+      - name: Verify native credential writeback with disposable PostgreSQL
+        timeout-minutes: 5
+        working-directory: ${{ runner.temp }}/paperclip/server
+        run: |
+          report="$RUNNER_TEMP/native-credential-writeback-tests.json"
+          env -u DATABASE_URL -u DATABASE_MIGRATION_URL -u PAPERCLIP_TEST_POSTGRES_ADMIN_URL \
+            pnpm exec vitest run src/__tests__/plugin-task-credential-writeback.test.ts --maxWorkers 1 \
+            --reporter=default --reporter=json --outputFile.json="$report"
+          node --input-type=module - "$report" <<'JS'
+          import fs from "node:fs";
+          const { testResults } = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+          const cases = testResults.find(file => file.name.endsWith("/plugin-task-credential-writeback.test.ts"))?.assertionResults ?? [];
+          const nativeCase = "settles a DevStack subscription refresh only after confirmed drain";
+          if (cases.length < 2 || cases.some(test => test.status !== "passed") ||
+              cases.filter(test => test.title === nativeCase).length !== 1)
+            throw new Error("The DevStack drain case and every stock credential writeback case must run and pass");
+          JS
       - name: Run stock StdIO RO and installed native PHP login-shell regressions
         run: |
           set -Eeuo pipefail
