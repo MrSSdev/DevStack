@@ -21,5 +21,43 @@ Check(DevStackNavigation.Target("open-projects")=="https://devstack.local/#/proj
 Check(DevStackNavigation.Target("open-new")=="https://devstack.local/#/new","Exact new project click, independent of OS PWA registration");
 try { DevStackNavigation.Target("web+devstack://open/new"); throw new Exception("Unsupported widget route accepted"); }
 catch (InvalidOperationException) {}
-Console.WriteLine("Widget canonical panel enrollment and exact HTTPS navigation: OK");
+static string PwaManifest(string name, string appId, string protocol = "web+devstack") => $$"""
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10">
+  <Identity Name="{{name}}"/>
+  <Dependencies><uap10:HostRuntimeDependency Name="Microsoft.MicrosoftEdge.Stable" Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"/></Dependencies>
+  <Applications><Application Id="App" uap10:HostId="PWA" uap10:Parameters="--app-id={{appId}}">
+    <Extensions><uap:Extension Category="windows.protocol"><uap:Protocol Name="{{protocol}}"/></uap:Extension></Extensions>
+  </Application></Applications>
+</Package>
+""";
+static bool Matches(string xml, string name)
+{
+    using var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(xml));
+    return DevStackNavigation.IsCanonicalPwaManifest(stream, name);
+}
+const string localPkg = "devstack.local-1234ABCD", oldPkg = "devstack.test-1234ABCD";
+const string localId = "onaepklmjokdbcpklnlobddmigncphki", oldId = "knlgfgpioblkmdmmnajdhlmkpjoahhmg";
+Check(Matches(PwaManifest(localPkg, localId), localPkg), "Canonical published manifest ID matches");
+Check(!Matches(PwaManifest(localPkg, oldId), localPkg), "Canonical package name alone is not origin proof");
+Check(!Matches(PwaManifest(oldPkg, oldId), oldPkg), "Old PWA cannot take a click");
+Check(!Matches(PwaManifest(localPkg, localId, "different"), localPkg), "Protocol must belong to this installed app");
+Check(!Matches(PwaManifest(localPkg, localId).Replace("Microsoft.MicrosoftEdge.Stable", "Other"), localPkg),
+    "Unexpected Edge runtime fails closed");
+Check(!Matches(PwaManifest(localPkg, localId).Replace("--app-id=", "--app-id=wrong --app-id="), localPkg),
+    "Ambiguous manifest app identity fails closed");
+foreach (var (verb, route) in new[] { ("open-projects", "projects"), ("open-new", "new") })
+{
+    string? fallback = null;
+    await DevStackNavigation.DispatchAsync(verb, uri =>
+    {
+        Check(uri.OriginalString == "web+devstack://open/" + route, "Exact PWA route");
+        return Task.FromResult(true);
+    }, value => fallback = value);
+    Check(fallback is null, "Successful targeted activation does not open a browser");
+    await DevStackNavigation.DispatchAsync(verb, _ => Task.FromResult(false), value => fallback = value);
+    Check(fallback == "https://devstack.local/#/" + route, "Unavailable activation falls back to canonical HTTPS only");
+}
+Console.WriteLine("Widget canonical installed PWA navigation and HTTPS fallback: OK");
 return SelfTest.Run();

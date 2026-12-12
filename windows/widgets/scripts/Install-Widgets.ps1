@@ -33,7 +33,7 @@ try {
 } finally { $zip.Dispose() }
 if ($manifest.Package.Identity.Name -ne 'MrSSdev.DevStack.Widgets' -or
     $manifest.Package.Identity.Publisher -ne 'CN=DevStack Widgets Development' -or
-    $manifest.Package.Identity.Version -ne '0.5.4.0') { throw 'Expected DevStack Widgets 0.5.4.0.' }
+    $manifest.Package.Identity.Version -ne '0.5.5.0') { throw 'Expected DevStack Widgets 0.5.5.0.' }
 . (Join-Path $PSScriptRoot 'Widget-Layout.ps1')
 Initialize-DevStackLayout -UserSid $identity.User -Component Widgets
 $configDir = Get-DevStackWidgetDirectory

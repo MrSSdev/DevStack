@@ -69,7 +69,7 @@ namespace DevStack.Widgets
 
 namespace DevStack.Widgets
 {
- internal static class DevStackNavigation { internal static int Opens; internal static void Open(string route){Opens++;} }
+ internal static class DevStackNavigation { internal static int Opens; internal static Task OpenAsync(string route){Opens++;return Task.CompletedTask;} }
  internal static class DevStackData
  {
   internal static readonly string[] Ids={"nginx","php","mariadb","redis"};

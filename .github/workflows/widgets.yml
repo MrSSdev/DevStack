@@ -228,7 +228,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ !inputs.first_install && !inputs.validate_first_install && github.ref != 'refs/heads/main-dot' && github.base_ref != 'main-dot' }}
         with:
-          name: DevStack-Windows-Widgets-0.5.4.0
+          name: DevStack-Windows-Widgets-0.5.5.0
           path: widgets-packages/install/
           retention-days: 14
           if-no-files-found: error

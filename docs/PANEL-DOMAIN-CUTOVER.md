@@ -125,8 +125,9 @@ A local HTTPS probe is not proof of an exclusive loopback bind or of the
 identity of the configured Paperclip instance. Verify both on the candidate.
 
 Only after those checks retarget Windows launchers, direct widget URLs and
-notifications. New managed launches use the exact HTTPS destination rather than
-the shared PWA protocol. Test actual Windows clicks and confirm
+notifications. New notifications use exact HTTPS. The active widget targets only
+a verified canonical PWA package and otherwise opens the same HTTPS destination;
+it never calls the default protocol handler. Test actual Windows clicks and confirm
 that the old browser route no longer opens a panel. Install the PWA from the
 [new DevStack address](NOTIFICATIONS.md#install); do not rewrite or delete
 manual shortcuts, site data or previously delivered notifications. The

@@ -13,8 +13,8 @@ foreach ($def in $defs) {
 $clsid = $doc.SelectSingleNode("//*[local-name()='Class']").GetAttribute('Id')
 $activation = $doc.SelectSingleNode("//*[local-name()='CreateInstance']").GetAttribute('ClassId')
 if ($clsid -ne $activation -or $clsid -ne '6DE550FB-ECB8-4955-87E2-4943E247E34A') { throw 'CLSID mismatch' }
-$previousVersion = [version]'0.5.3.0'
-$successorVersion = [version]'0.5.4.0'
+$previousVersion = [version]'0.5.4.0'
+$successorVersion = [version]'0.5.5.0'
 if ($doc.Package.Identity.Name -cne 'MrSSdev.DevStack.Widgets' -or
     $doc.Package.Identity.Publisher -cne 'CN=DevStack Widgets Development' -or
     [string]$doc.Package.Identity.Version -cne $successorVersion.ToString() -or
@@ -54,7 +54,7 @@ foreach ($scriptAst in @($ast,$migrationAst)) {
         [xml]$manifest = $doc.OuterXml
         switch ($case) {
             'previous' { $manifest.Package.Identity.SetAttribute('Version', $previousVersion.ToString()) }
-            'newer' { $manifest.Package.Identity.SetAttribute('Version', '0.5.5.0') }
+            'newer' { $manifest.Package.Identity.SetAttribute('Version', '0.5.6.0') }
             'wrong-name' { $manifest.Package.Identity.SetAttribute('Name', 'Example.Fixture') }
             'wrong-publisher' { $manifest.Package.Identity.SetAttribute('Publisher', 'CN=Fixture') }
         }
@@ -97,7 +97,7 @@ foreach ($scenario in @('ok','deferred','deployment-error','previous-version','w
             if ($scenario -eq 'missing-package') { return }
             $version = switch ($scenario) {
                 'previous-version' { $previousVersion.ToString() }
-                'wrong-version' { '0.5.5.0' }
+                'wrong-version' { '0.5.6.0' }
                 default { [string]$doc.Package.Identity.Version }
             }
             $status = if ($scenario -eq 'bad-status') { 'Error' } else { 'Ok' }

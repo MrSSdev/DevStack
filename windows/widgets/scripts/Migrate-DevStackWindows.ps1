@@ -66,7 +66,7 @@ try {
 } finally { $archive.Dispose() }
 if ($manifest.Package.Identity.Name -cne 'MrSSdev.DevStack.Widgets' -or
     $manifest.Package.Identity.Publisher -cne 'CN=DevStack Widgets Development' -or
-    $manifest.Package.Identity.Version -cne '0.5.4.0') {
+    $manifest.Package.Identity.Version -cne '0.5.5.0') {
     throw 'Wrong MSIX identity or version.'
 }
 $targetVersion = [version]$manifest.Package.Identity.Version

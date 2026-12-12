@@ -212,6 +212,11 @@ internal static class DevStackWidget
         else if(kind=="hidden"){Push(id);Visibility();}
         else if(kind=="action")Action(id,verb,service,token);
     }
+    private static async Task NavigateAsync(string id, string verb)
+    {
+        try { await DevStackNavigation.OpenAsync(verb); }
+        catch (Exception e) { WidgetDiagnostics.Write("services-navigation-error", id, e); }
+    }
     private static void Action(string id,string verb,string service,string confirmation)
     {
         bool run=false;CancellationToken token=default;long epoch=0;
@@ -222,7 +227,7 @@ internal static class DevStackWidget
             if(verb is "open-new" or "open-projects")
             {
                 if(!w.Ready||!w.Authenticated||!Live()||_data?.Running!=true||!DashboardAvailable())return;
-                try{DevStackNavigation.Open(verb);}catch(Exception e){WidgetDiagnostics.Write("services-navigation-error",id,e);}
+                _ = NavigateAsync(id, verb);
                 return;
             }
             if(_busy is not null||Verifying||!w.Authenticated||!w.Ready||!Live()||_data?.Running!=true||_data.Integration!="ok")return;
