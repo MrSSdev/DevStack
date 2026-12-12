@@ -1,0 +1,548 @@
+#!/usr/bin/python3 -IS
+"""Fixed local recovery coordinator. Never imports or executes app JS as root."""
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+import pwd
+from pathlib import Path
+import re
+import secrets
+import stat
+import subprocess
+import sys
+import time
+
+LAUNCHER = '/opt/devstack/paperclip-native/recover-owner'
+OVERLAY = Path('/etc/devstack/paperclip-owner-recovery-runtime.json')
+ENROLLMENT = Path('/etc/devstack/paperclip-owner-recovery.json')
+RESTORE_JOB = 'devstack-paperclip-owner-recovery.service'
+NATIVE_JOB = 'devstack-paperclip-owner-recovery-native.service'
+CORE = DB = BRIDGE = TLS = None
+STOPPABLE = RESTARTABLE = ()
+RUNTIME = Path('/run/devstack-paperclip-owner-recovery')
+WITNESS = RUNTIME / 'restore.json'
+CGROOT = Path('/sys/fs/cgroup')
+ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
+READY = b'{"state":"ready"}\n'
+CONFIRMED = b'{"state":"confirmed"}\n'
+AVAILABLE = b'{"state":"available"}\n'
+STATUSES = {'active', 'inactive'}
+UNIT = re.compile(r'[a-z0-9][a-z0-9_-]{0,80}\.service\Z', re.ASCII)
+ACCOUNT = re.compile(r'[a-z_][a-z0-9_-]{0,30}\Z', re.ASCII)
+SAFE_PATH = re.compile(r'/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\Z', re.ASCII)
+
+
+class Refused(RuntimeError):
+    pass
+
+
+def require(condition):
+    if not condition:
+        raise Refused('Paperclip owner recovery unavailable')
+
+
+def run(args, *, seconds=5, request=None):
+    value = subprocess.run(
+        args, input=request, stdin=subprocess.DEVNULL if request is None else None,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=ENV, cwd='/',
+        check=False, timeout=seconds,
+    )
+    require(value.returncode == 0 and len(value.stdout) <= 8192)
+    return value.stdout
+
+
+def require_safe_file(path, *, owner_limit, maximum, exact_mode=None):
+    """Use enrollment only below immutable root-owned directories."""
+    require(path.is_absolute() and path.resolve(strict=True) == path)
+    for parent in path.parents:
+        entry = parent.lstat()
+        require(stat.S_ISDIR(entry.st_mode) and entry.st_uid == 0 and not (entry.st_mode & 0o022))
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+                and not (info.st_mode & 0o7022) and 0 < info.st_size <= maximum
+                and (owner_limit is None or info.st_gid == owner_limit)
+                and (exact_mode is None or stat.S_IMODE(info.st_mode) == exact_mode))
+        return info
+    finally:
+        os.close(fd)
+
+
+def protected_module(path, digest, maximum=4 * 1024 * 1024):
+    initial = require_safe_file(path, owner_limit=0, maximum=maximum)
+    with path.open('rb') as file:
+        require(os.path.samestat(initial, os.fstat(file.fileno())))
+        actual = hashlib.file_digest(file, 'sha256').hexdigest()
+    require(digest == actual)
+
+
+def protected_enrollment(*, inherited=False):
+    found = require_safe_file(ENROLLMENT, owner_limit=0, maximum=512, exact_mode=0o600)
+    if inherited:
+        descriptor = os.environ.get('DEVSTACK_OWNER_RECOVERY_ENROLLMENT_FD', '')
+        require(re.fullmatch(r'[1-9][0-9]{0,3}', descriptor) is not None and int(descriptor) >= 3)
+        fd = int(descriptor)
+        require(os.path.samestat(found, os.fstat(fd)))
+        value = os.pread(fd, 513, 0)
+    else:
+        with ENROLLMENT.open('rb') as file:
+            require(os.path.samestat(found, os.fstat(file.fileno())))
+            value = file.read(513)
+    require(re.fullmatch(rb'\s*\{\s*"owner_user_id"\s*:\s*"[A-Za-z0-9_-]{1,128}"\s*\}\s*', value) is not None)
+
+
+def bind_units(units):
+    global CORE, DB, BRIDGE, TLS, STOPPABLE, RESTARTABLE
+    require(isinstance(units, dict) and set(units) == {'core', 'db', 'bridge', 'tls'}
+            and all(isinstance(item, str) and UNIT.fullmatch(item) for item in units.values())
+            and len(set(units.values())) == 4
+            and not set(units.values()).intersection({RESTORE_JOB, NATIVE_JOB, 'devstackd.service'}))
+    CORE, DB, BRIDGE, TLS = (units[key] for key in ('core', 'db', 'bridge', 'tls'))
+    STOPPABLE = (TLS, BRIDGE, CORE)
+    RESTARTABLE = (CORE, BRIDGE, TLS)
+
+
+def scopes():
+    return dict(zip(('core', 'db', 'bridge', 'tls'), (CORE, DB, BRIDGE, TLS)))
+
+
+def systemctl(*args, seconds=5):
+    return run(['/usr/bin/systemctl', '--no-ask-password', *args], seconds=seconds)
+
+
+def properties(unit):
+    fields = (
+        'Id', 'LoadState', 'ActiveState', 'SubState', 'MainPID', 'ControlPID', 'ControlGroup',
+        'InvocationID', 'User', 'WorkingDirectory', 'Requires', 'Wants', 'BindsTo',
+        'PartOf', 'PropagatesStopTo', 'StopWhenUnneeded', 'KillMode', 'Triggers',
+        'TriggeredBy', 'EnvironmentFiles', 'FragmentPath', 'DropInPaths',
+    )
+    output = systemctl('show', '--no-pager', '-p', ','.join(fields), unit).decode('utf-8')
+    data = {}
+    for line in output.splitlines():
+        key, separator, value = line.partition('=')
+        require(separator and key in fields and key not in data)
+        data[key] = value
+    require(set(data) == set(fields) and data['Id'] == unit)
+    return data
+
+
+def cgroup_empty(group):
+    require(group in {'/system.slice/' + name for name in (*RESTARTABLE, NATIVE_JOB)})
+    root = CGROOT / 'system.slice'
+    require(root.is_dir() and not root.is_symlink() and (CGROOT / 'cgroup.controllers').is_file())
+    path = CGROOT / group[1:]
+    if not path.exists():
+        return not path.is_symlink()
+    require(path.is_dir() and not path.is_symlink())
+    try:
+        content = (path / 'cgroup.events').read_text('ascii')
+    except FileNotFoundError:
+        return not path.exists() and not path.is_symlink()
+    return content.splitlines().count('populated 0') == 1
+
+
+def database_listener_inode(proc, expected):
+    # The protected DB may live in a different network namespace. The
+    # already-verified MainPID is the only correct observer; never fall back
+    # to the root coordinator's namespace or to another process.
+    with (proc / 'net/unix').open(encoding='ascii') as file:
+        data = file.read(4 * 1024 * 1024 + 1)
+    require(len(data) <= 4 * 1024 * 1024)
+    sockets = []
+    for line in data.splitlines()[1:]:
+        columns = line.split(maxsplit=7)
+        if len(columns) == 8 and columns[7] == str(expected) and columns[4:6] == ['0001', '01']:
+            if int(columns[3], 16) & 0x10000 and columns[6].isdigit():
+                sockets.append(columns[6])
+    require(len(sockets) == 1)
+    return sockets[0]
+
+
+def database_endpoint(config, item):
+    """Match the current filesystem socket and kernel listener to exact DB PID."""
+    require(item['ControlGroup'] == '/system.slice/' + DB
+            and item['MainPID'].isdigit() and int(item['MainPID']) > 0)
+    uid = pwd.getpwnam(config['service_user']).pw_uid
+    require(uid != 0)
+    folder = Path(config['pg_socket'])
+    expected = folder / ('.s.PGSQL.' + config['pg_port'])
+    require(folder.resolve(strict=True) == folder)
+    directory = folder.lstat()
+    listener = expected.lstat()
+    require(stat.S_ISDIR(directory.st_mode) and directory.st_uid == uid
+            and stat.S_IMODE(directory.st_mode) == 0o700 and stat.S_ISSOCK(listener.st_mode)
+            and listener.st_uid == uid)
+    proc = Path('/proc') / item['MainPID']
+    require(proc.stat().st_uid == uid and
+            (proc / 'cgroup').read_text('ascii').splitlines() == ['0::' + item['ControlGroup']])
+    kernel_inode = database_listener_inode(proc, expected)
+    descriptors = []
+    for descriptor in (proc / 'fd').iterdir():
+        try:
+            descriptors.append(os.readlink(descriptor))
+        except FileNotFoundError:
+            continue
+    require('socket:[' + kernel_inode + ']' in descriptors
+            and os.path.samestat(listener, expected.lstat()))
+    return {
+        'pid': item['MainPID'], 'invocation': item['InvocationID'], 'kernel_inode': kernel_inode,
+        'device': str(listener.st_dev), 'inode': str(listener.st_ino),
+    }
+
+
+def healthy():
+    result = run([
+        '/usr/bin/curl', '--disable', '--silent', '--fail', '--noproxy', '*',
+        '--max-time', '2', '--max-filesize', '4096', '--resolve', 'paperclip.local:443:127.0.0.1',
+        '--cacert', '/var/lib/devstack/ca/rootCA.pem',
+        '--output', '/dev/null', '--write-out', '%{response_code}', 'https://paperclip.local/api/health',
+    ], seconds=3)
+    require(result == b'200')
+
+
+def native_job(config, payload, preflight):
+    args = [
+        '/usr/bin/systemd-run', '--quiet', '--pipe', '--wait', '--collect', '--no-ask-password',
+        '--service-type=exec', '--unit=' + NATIVE_JOB, '--uid=' + config['service_user'],
+        '--working-directory=' + config['working_directory'], '--property=RuntimeMaxSec=8s',
+        '--property=TimeoutStopSec=3s', '--property=KillMode=control-group',
+        '--property=NoNewPrivileges=yes', '--property=LimitCORE=0',
+        '--property=UMask=0077', '--property=ProtectSystem=strict',
+        '--property=PrivateTmp=yes',
+        '--property=UnsetEnvironment=NODE_OPTIONS NODE_PATH DEBUG NODE_DEBUG PGOPTIONS',
+        '--property=OpenFile=' + str(ENROLLMENT) + ':owner-enrollment:read-only',
+        '--setenv=DEVSTACK_OWNER_RECOVERY_ENROLLMENT_FD=3',
+        '--setenv=DEVSTACK_OWNER_RECOVERY_PGHOST=' + config['pg_socket'],
+        '--setenv=DEVSTACK_OWNER_RECOVERY_PGPORT=' + config['pg_port'],
+        '--setenv=DEVSTACK_OWNER_RECOVERY_PG_SOCKET_ID=' + config['socket_id'],
+        *('--property=EnvironmentFile=' + str(path) for path in config['environment_files']),
+        config['node'], config['module'],
+    ]
+    if preflight:
+        args.append('--check-idle')
+    return run(args, seconds=12, request=payload)
+
+
+def stop_native():
+    try:
+        state = properties(NATIVE_JOB)
+    except Refused:
+        # Absence of the transient unit is acceptable only if no cgroup remains.
+        state = None
+    if state is not None and (state['ActiveState'] not in ('inactive', 'failed')
+                              or state['MainPID'] != '0' or state['ControlPID'] != '0'):
+        systemctl('stop', NATIVE_JOB, seconds=6)
+    require(cgroup_empty('/system.slice/' + NATIVE_JOB))
+
+
+def read_runtime():
+    require_safe_file(OVERLAY, owner_limit=0, maximum=4096, exact_mode=0o600)
+    with OVERLAY.open('rb') as file:
+        config = json.load(file)
+    require(isinstance(config, dict) and set(config) == {
+        'units', 'service_user', 'tls_user', 'working_directory', 'node', 'module', 'sha256',
+        'environment_files', 'pg_socket', 'pg_port',
+    })
+    bind_units(config['units'])
+    for key in ('service_user', 'tls_user'):
+        name = config[key]
+        require(isinstance(name, str) and name != 'root' and ACCOUNT.fullmatch(name))
+    for key in ('node', 'working_directory', 'module', 'pg_socket'):
+        path = config[key]
+        require(isinstance(path, str) and path == os.path.normpath(path) and SAFE_PATH.fullmatch(path))
+    app = Path(config['working_directory'])
+    require(app.is_relative_to(Path('/opt')) and app.is_dir() and not app.is_symlink())
+    require(Path(config['node']).name == 'node'
+            and Path(config['node']).parent.is_relative_to(Path('/opt'))
+            and Path(config['module']).is_relative_to(app)
+            and Path(config['module']).name in ('devstack-recover-owner.js', 'devstack-recover-owner.mjs')
+            and re.fullmatch(r'/run/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+', config['pg_socket'])
+            and isinstance(config['pg_port'], str) and re.fullmatch(r'[1-9][0-9]{0,4}', config['pg_port'])
+            and int(config['pg_port']) <= 65535
+            and isinstance(config['sha256'], str) and re.fullmatch(r'[a-f0-9]{64}', config['sha256']))
+    node = require_safe_file(Path(config['node']), owner_limit=0, maximum=128 * 1024 * 1024)
+    require(bool(node.st_mode & stat.S_IXOTH))
+    protected_module(Path(config['module']), config['sha256'])
+    files = config['environment_files']
+    require(isinstance(files, list) and len(files) == 2 and files[0] != files[1])
+    for raw, mode in zip(files, (0o640, 0o600)):
+        require(isinstance(raw, str) and SAFE_PATH.fullmatch(raw) and raw.startswith('/etc/'))
+        require_safe_file(Path(raw), owner_limit=0 if mode == 0o600 else None,
+                          maximum=65536, exact_mode=mode)
+    protected_enrollment()
+    return config
+
+
+def capture(config):
+    values = {unit: properties(unit) for unit in (*RESTARTABLE, DB)}
+    for unit, item in values.items():
+        path = Path(item['FragmentPath'])
+        require(item['LoadState'] == 'loaded' and item['ActiveState'] in STATUSES
+                and item['User'] == (config['tls_user'] if unit == TLS else config['service_user'])
+                and not item['TriggeredBy']
+                and path.name == unit and path.parent in (Path('/etc/systemd/system'), Path('/usr/lib/systemd/system')))
+        require_safe_file(path, owner_limit=0, maximum=65536)
+        for dropin in item['DropInPaths'].split():
+            dropin = Path(dropin)
+            require(dropin.is_relative_to(Path('/etc/systemd/system')))
+            require_safe_file(dropin, owner_limit=0, maximum=65536)
+        if item['ActiveState'] == 'active':
+            require(item['SubState'] == 'running' and item['MainPID'].isdigit() and int(item['MainPID']) > 0
+                    and item['ControlPID'] == '0' and re.fullmatch(r'[0-9a-f]{32}', item['InvocationID']))
+        else:
+            require(item['MainPID'] == item['ControlPID'] == '0')
+    primary = values[CORE]
+    database = values[DB]
+    require(primary['ActiveState'] == database['ActiveState'] == 'active'
+            and primary['WorkingDirectory'] == config['working_directory'] and DB in primary['Requires'].split()
+            and primary['StopWhenUnneeded'] == database['StopWhenUnneeded'] == 'no'
+            and not set(STOPPABLE).intersection(database['PartOf'].split())
+            and all(DB not in values[unit]['PropagatesStopTo'].split() for unit in STOPPABLE))
+    declarations = re.findall(r'(/[^\s]+) \(ignore_errors=no\)', primary['EnvironmentFiles'])
+    require(declarations == config['environment_files'])
+    for unit in (BRIDGE, TLS):
+        require(CORE in values[unit]['BindsTo'].split())
+    for unit in RESTARTABLE:
+        state = values[unit]
+        require(state['KillMode'] == 'control-group')
+        if state['ActiveState'] == 'active':
+            require(state['ControlGroup'] == '/system.slice/' + unit
+                    and all(values[w]['ActiveState'] == 'active' for w in RESTARTABLE
+                            if w in set(state['Requires'].split() + state['Wants'].split() + state['BindsTo'].split())))
+    return values
+
+
+def witness(values, fence, temporary):
+    return {
+        'units': scopes(),
+        'active': [name for name in RESTARTABLE if values[name]['ActiveState'] == 'active'],
+        'database_invocation': values[DB]['InvocationID'],
+        'prior_fence': fence,
+        'temporary_revision': temporary,
+    }
+
+
+def unchanged_db(expected):
+    item = properties(DB)
+    require(item['ActiveState'] == 'active' and item['SubState'] == 'running'
+            and item['InvocationID'] == expected)
+
+
+def quiesce(saved):
+    systemctl('stop', *STOPPABLE, seconds=10)
+    for unit in STOPPABLE:
+        item = properties(unit)
+        require(item['ActiveState'] == 'inactive' and item['MainPID'] == item['ControlPID'] == '0'
+                and cgroup_empty('/system.slice/' + unit))
+    unchanged_db(saved['database_invocation'])
+
+
+def require_healthy_before_reopen():
+    deadline = time.monotonic() + 8
+    while True:
+        try:
+            healthy()
+            return
+        except (Refused, subprocess.TimeoutExpired):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(.15)
+
+
+def require_owned_fence(saved, admission):
+    original, temporary = saved['prior_fence'], saved['temporary_revision']
+    expected = original if temporary is None else {'mode': 'off', 'revision': temporary, 'targets': []}
+    require(expected['mode'] == 'off' and admission.read() == expected)
+
+
+def restore_services(saved):
+    stop_native()  # If an inner run lost its caller, finish killing before serving auth.
+    unchanged_db(saved['database_invocation'])
+    active = saved['active']
+    require(isinstance(active, list) and active and active[0] == CORE
+            and active == [unit for unit in RESTARTABLE if unit in active])
+    for unit in RESTARTABLE:
+        state = properties(unit)['ActiveState']
+        require(state in ('active', 'inactive', 'failed'))
+        if unit in active and state != 'active':
+            systemctl('start', unit, seconds=10)
+    for unit in RESTARTABLE:
+        item = properties(unit)
+        require(item['ActiveState'] == ('active' if unit in active else 'inactive'))
+        if unit in active:
+            require(item['SubState'] == 'running' and int(item['MainPID']) > 0)
+    unchanged_db(saved['database_invocation'])
+    if TLS in active:
+        require_healthy_before_reopen()
+
+
+def gate_idle(admission, sessions, pilot):
+    policy = pilot.load_policy()
+    require('codex_subscription' not in policy and not admission.inventory(sessions.Journal(recover=False)))
+
+
+def fence_and_record(values, admission, sessions, pilot):
+    with admission.operation_lock(time.monotonic() + 2):
+        gate_idle(admission, sessions, pilot)
+        original = admission.read()
+        require(original['mode'] in ('open', 'off') and original['targets'] == [])
+        revision = secrets.token_hex(16) if original['mode'] == 'open' else None
+        record = witness(values, original, revision)
+        sessions.replace_private(WITNESS, sessions.encoded(record))
+        if revision is not None:
+            admission.save({'mode': 'off', 'revision': revision, 'targets': []})
+            require(admission.read() == {'mode': 'off', 'revision': revision, 'targets': []})
+        gate_idle(admission, sessions, pilot)
+    return record
+
+
+def load_witness(sessions, pilot):
+    # ExecStopPost may run if the service never reached the durable witness.
+    try:
+        sessions.private_directory(RUNTIME)
+        fd = sessions.private_file(WITNESS, 2048)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, 'rb') as file:
+        saved = pilot.json_object(file.read(2049))
+    require(isinstance(saved, dict) and set(saved) == {
+        'units', 'active', 'database_invocation', 'prior_fence', 'temporary_revision',
+    })
+    bind_units(saved['units'])
+    prior = saved['prior_fence']
+    require(isinstance(prior, dict) and set(prior) == {'mode', 'revision', 'targets'}
+            and prior['mode'] in ('open', 'off') and prior['targets'] == []
+            and re.fullmatch(r'[0-9a-f]{32}', prior['revision'])
+            and re.fullmatch(r'[0-9a-f]{32}', saved['database_invocation'])
+            and ((prior['mode'] == 'off' and saved['temporary_revision'] is None)
+                 or (prior['mode'] == 'open' and re.fullmatch(r'[0-9a-f]{32}', saved['temporary_revision']))))
+    return saved
+
+
+def restore(admission, sessions, pilot):
+    saved = load_witness(sessions, pilot)
+    if saved is None:
+        return
+    restore_services(saved)
+    with admission.operation_lock(time.monotonic() + 2):
+        original, own = saved['prior_fence'], saved['temporary_revision']
+        present = admission.read()
+        if own is not None and present == {'mode': 'off', 'revision': own, 'targets': []}:
+            gate_idle(admission, sessions, pilot)
+            # Never revive queued requests holding the old open revision.
+            opened = {'mode': 'open', 'revision': secrets.token_hex(16), 'targets': []}
+            admission.save(opened)
+            require(admission.read() == opened)
+        elif present != original:
+            # Somebody else changed admission independently: never overwrite it.
+            require(present['revision'] != own)
+        WITNESS.unlink()
+        sessions.sync_directory(RUNTIME)
+
+
+def payload_from_pipe():
+    require(not sys.stdin.isatty())
+    raw = sys.stdin.buffer.read(4097)
+    require(0 < len(raw) <= 4096)
+    return raw
+
+
+def preflight_payload(payload):
+    value = json.loads(payload)
+    require(isinstance(value, dict) and set(value) == {'email', 'new_password'}
+            and isinstance(value['email'], str) and 0 < len(value['email']) <= 254)
+    # The read-only check has no reason to receive the new password.
+    return json.dumps({'email': value['email']}, separators=(',', ':')).encode() + b'\n'
+
+
+def execute(admission, sessions, pilot):
+    payload = payload_from_pipe()
+    read_only_request = preflight_payload(payload)
+    config = read_runtime()
+    with sessions.update_read_lock():
+        sessions.private_directory(RUNTIME)
+        require(load_witness(sessions, pilot) is None)
+        values = capture(config)
+        endpoint = database_endpoint(config, values[DB])
+        config = {**config, 'socket_id': endpoint['device'] + ':' + endpoint['inode']}
+        if values[TLS]['ActiveState'] == 'active':
+            healthy()
+        require(native_job(config, read_only_request, preflight=True) == READY)
+        try:
+            saved = fence_and_record(values, admission, sessions, pilot)
+            # Authoritative queue witness after closing admissions. The
+            # offline transaction also rechecks in case Paperclip queued a
+            # local job during shutdown. No action replays while the job runs.
+            require(native_job(config, read_only_request, preflight=True) == READY)
+            require_owned_fence(saved, admission)
+            require(capture(config) == values)
+            quiesce(saved)
+            require_owned_fence(saved, admission)
+            require(database_endpoint(config, properties(DB)) == endpoint)
+            require(native_job(config, payload, preflight=False) == CONFIRMED)
+            require(database_endpoint(config, properties(DB)) == endpoint)
+        finally:
+            # Must restore after either a known refusal or an unknown commit.
+            # ExecStopPost repeats idempotently if the client or this process dies.
+            restore(admission, sessions, pilot)
+    sys.stdout.buffer.write(CONFIRMED)
+    sys.stdout.buffer.flush()
+
+
+def startup():
+    require(os.geteuid() == 0 and sys.flags.isolated and sys.flags.no_site
+            and Path(__file__).resolve(strict=True) == Path(LAUNCHER))
+    require_safe_file(Path(LAUNCHER), owner_limit=0, maximum=65536)
+    if len(sys.argv) == 1:
+        protected_enrollment(inherited=True)
+        # PID1 owns this unit and its restoration even if the RPC client
+        # closes stdio or kills this systemd-run process.
+        os.execve('/usr/bin/systemd-run', [
+            '/usr/bin/systemd-run', '--quiet', '--pipe', '--wait', '--collect', '--no-ask-password',
+            '--service-type=exec', '--unit=' + RESTORE_JOB,
+            '--property=RuntimeMaxSec=52s', '--property=TimeoutStopSec=35s',
+            '--property=KillMode=control-group', '--property=LimitCORE=0',
+            '--property=RuntimeDirectory=devstack-paperclip-owner-recovery',
+            '--property=RuntimeDirectoryMode=0700', '--property=RuntimeDirectoryPreserve=yes',
+            '--property=UMask=0077', '--property=NoNewPrivileges=yes',
+            '--property=ExecStopPost=' + LAUNCHER + ' --restore',
+            LAUNCHER, '--execute',
+        ], ENV)
+    require(len(sys.argv) == 2 and sys.argv[1] in ('--execute', '--restore', '--probe'))
+    installed = Path('/opt/devstack/daemon')
+    for filename in ('paperclip_maintenance.py', 'paperclip_pc01.py', 'project_executor_sessions.py'):
+        require_safe_file(installed / filename, owner_limit=0, maximum=1024 * 1024)
+    sys.path.insert(0, str(installed))
+    import paperclip_maintenance as admission
+    import paperclip_pc01 as pilot
+    import project_executor_sessions as sessions
+    command = sys.argv[1]
+    if command == '--probe':
+        # The root-private reviewed runtime enrollment is created only after
+        # an installed platform preflight. Existence of a launcher alone is not proof.
+        protected_enrollment(inherited=True)
+        config = read_runtime()
+        values = capture(config)
+        database_endpoint(config, values[DB])
+        require(not os.path.lexists(WITNESS))
+        sys.stdout.buffer.write(AVAILABLE)
+    elif command == '--execute':
+        require(bool(os.environ.get('INVOCATION_ID')))
+        execute(admission, sessions, pilot)
+    else:
+        require(bool(os.environ.get('INVOCATION_ID')))
+        # Do not let a caller selectively skip restoration by supplying tty input.
+        with sessions.update_read_lock():
+            restore(admission, sessions, pilot)
+
+
+if __name__ == '__main__':
+    try:
+        startup()
+    except Exception:
+        # Invoked utilities, database/module errors or inputs must never become
+        # logs. A missing fixed receipt always means refusal or unknown.
+        raise SystemExit(1) from None

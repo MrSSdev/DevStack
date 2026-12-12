@@ -63,6 +63,14 @@ if ($method === 'POST') {
     if (!devstack_csrf_valid($token)) {
         devstack_json(403, ['ok' => false, 'error' => 'Nieprawidłowy token CSRF. Odśwież stronę.']);
     }
+    if ($path === '/api/paperclip/admin/recover-owner') {
+        if (($_SERVER['REQUEST_URI'] ?? '') !== $path || !devstack_is_panel_origin($origin)) {
+            devstack_json(403, ['ok' => false, 'error' => 'Wymagane lokalne żądanie z panelu DevStack.']);
+        }
+        if (strtolower(trim(explode(';', (string)($_SERVER['CONTENT_TYPE'] ?? ''))[0])) !== 'application/json') {
+            devstack_json(415, ['ok' => false, 'error' => 'Oczekiwano żądania JSON.']);
+        }
+    }
     $body ??= devstack_body();
     if ($path === '/api/login') {
         if (!devstack_password_required()) {
@@ -107,6 +115,15 @@ $_SESSION['last_seen'] = time();
 // one boundary; a new registered operation cannot forget its journal call.
 if ($method === 'POST' && DevStackNotices::postPolicy($path)===null) {
     devstack_json(404, ['ok' => false, 'error' => 'Nieznana operacja API.']);
+}
+if ($method === 'POST' && $path === '/api/paperclip/admin/recover-owner') {
+    // Separate secret-bearing path: never capture the body in the ordinary
+    // notification closure or emit exception details to logs/browser.
+    try {
+        devstack_paperclip_recover_owner($body, $origin, 'devstack_json');
+    } catch (Throwable) {
+        devstack_json(503, ['ok' => false, 'error' => 'Nie potwierdzono odzyskania konta Paperclip.']);
+    }
 }
 $body ??= [];
 $respond = static function(int $status, array $value, bool $executionFailed = false) use ($method,$path,$body): never {

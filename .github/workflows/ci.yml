@@ -49,6 +49,7 @@ jobs:
           python3 -m unittest discover -s tests -v
           sudo python3 -B -m unittest discover -s tests -p test_extension_instructions.py -v
           php tests/php-security.php
+          php tests/php-paperclip-owner-recovery.php
           php tests/php-versions.php
           php tests/php-mail-preview.php
           php tests/php-notifications.php

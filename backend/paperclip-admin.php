@@ -1,6 +1,67 @@
 <?php
 declare(strict_types=1);
 
+/**
+ * Authenticated local owner recovery. Secrets never go into the notification
+ * pipeline, URL, subprocess arguments, errors, or a persisted reset token.
+ */
+function devstack_paperclip_recover_owner(#[\SensitiveParameter] array $body, ?string $origin, callable $respond): never
+{
+    if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
+        $respond(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem i żądanie z panelu DevStack.']);
+    }
+    $password = $body['devstack_password'] ?? null;
+    $newPassword = $body['new_password'] ?? null;
+    $emailInput = $body['email'] ?? null;
+    if (count($body) !== 3 || !is_string($emailInput) || strlen($emailInput) > 254 ||
+        !is_string($newPassword) || strlen($newPassword) > 512 ||
+        !preg_match('/\A[^\x00-\x1f\x7f]{1,128}\z/u', $newPassword)) {
+        $respond(422, ['ok' => false, 'error' => 'Podaj poprawny adres i nowe hasło Paperclip (8–128 znaków).']);
+    }
+    // Match Better Auth's ECMAScript length bound (UTF-16 code units).
+    $passwordUnits = preg_match_all('/./us', $newPassword) +
+        preg_match_all('/[\x{10000}-\x{10ffff}]/u', $newPassword);
+    if ($passwordUnits < 8 || $passwordUnits > 128) {
+        $respond(422, ['ok' => false, 'error' => 'Podaj poprawny adres i nowe hasło Paperclip (8–128 znaków).']);
+    }
+    $email = strtolower(trim($emailInput));
+    if (filter_var($email, FILTER_VALIDATE_EMAIL) === false ||
+        !preg_match('/\A[a-z0-9_+%-]+(?:\.[a-z0-9_+%-]+)*@[a-z0-9.-]+\z/', $email)) {
+        $respond(422, ['ok' => false, 'error' => 'Podaj poprawny adres i nowe hasło Paperclip (8–128 znaków).']);
+    }
+    // Reserve an attempt with the existing login throttle before checking the
+    // real password. Mere activity in the current session is not fresh proof.
+    if (!devstack_login_limit(reserve: true)) {
+        $respond(429, ['ok' => false, 'error' => 'Zbyt wiele prób. Spróbuj za 15 minut.']);
+    }
+    if (!is_string($password) || strlen($password) > 300 || !devstack_password_valid($password)) {
+        $respond(401, ['ok' => false, 'error' => 'Nieprawidłowe hasło DevStack.']);
+    }
+    if (!devstack_ai_admin()) {
+        $respond(403, ['ok' => false, 'error' => 'Uwierzytelnienie DevStack uległo zmianie. Zaloguj się ponownie.']);
+    }
+    devstack_login_limit(reset: true);
+    session_write_close();
+    try {
+        $result = devstack_rpc('paperclip_admin_recover_owner', [
+            'devstack_password' => $password, 'email' => $email, 'new_password' => $newPassword,
+        ]);
+    } catch (Throwable) {
+        $result = [];
+    }
+    if ($result === ['state' => 'confirmed']) {
+        $respond(200, ['ok' => true, 'result' => ['state' => 'confirmed']]);
+    }
+    if ($result === ['state' => 'fresh-auth-required']) {
+        $respond(401, ['ok' => false, 'error' => 'Nie można potwierdzić aktualnego hasła DevStack.']);
+    }
+    if ($result === ['state' => 'throttled']) {
+        $respond(429, ['ok' => false, 'error' => 'Zbyt wiele prób. Spróbuj za 15 minut.']);
+    }
+    $respond(503, ['ok' => false, 'error' => 'Nie potwierdzono odzyskania konta Paperclip.']);
+}
+
+
 function devstack_paperclip_read(callable $respond): never
 {
     if (!devstack_ai_admin()) {

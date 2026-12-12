@@ -44,7 +44,7 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$TOPIC_SHA"
           git show -s --format='DevStack commit %H tree %T'
-          bash integrations/paperclip/prepare-native-source.sh "$RUNNER_TEMP/paperclip"
+          bash integrations/paperclip/prepare-native-source.sh "$RUNNER_TEMP/paperclip" --owner-recovery
       - name: Build the isolated test dependencies
         id: build
         working-directory: ${{ runner.temp }}/paperclip
@@ -65,6 +65,42 @@ jobs:
           (cd packages/paperclip-runner && cargo test --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --test projectless_qualification)
           (cd packages/paperclip-runner && cargo test --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --test codex_provider external_sandbox)
           (cd packages/paperclip-runner && cargo test --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --lib qualification::tests::preserves_observed_exit_failure_when_reap_fails -- --exact)
+      - name: Verify fixed owner recovery with disposable PostgreSQL and native login
+        timeout-minutes: 5
+        working-directory: ${{ runner.temp }}/paperclip/server
+        run: |
+          env -u DATABASE_URL -u DATABASE_MIGRATION_URL -u PAPERCLIP_TEST_POSTGRES_ADMIN_URL \
+            pnpm exec vitest run src/__tests__/devstack-owner-recovery-input.test.ts \
+            src/__tests__/devstack-owner-recovery.test.ts --maxWorkers 1 \
+            --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/owner-recovery-tests.json"
+          node --input-type=module - "$RUNNER_TEMP/owner-recovery-tests.json" <<'JS'
+          import fs from "node:fs";
+          const { testResults } = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+          for (const [name, count] of [["devstack-owner-recovery-input.test.ts", 3], ["devstack-owner-recovery.test.ts", 6]]) {
+            const cases = testResults.find(file => file.name.endsWith("/" + name))?.assertionResults ?? [];
+            if (cases.length !== count || cases.some(test => test.status !== "passed"))
+              throw new Error("Every scoped owner-recovery assertion must run and pass: " + name);
+          }
+          JS
+      - name: Restore and verify the stock pinned Paperclip source
+        run: |
+          paperclip="$RUNNER_TEMP/paperclip"
+          stock_pin=integrations/paperclip/native-readiness.pin
+          owner_pin=integrations/paperclip/owner-recovery.pin
+          owner_patch=integrations/paperclip/owner-recovery.patch
+          stock_tree=$(awk '$1 == "tree" { print $2 }' "$stock_pin")
+          owner_base=$(awk '$1 == "native_base_tree" { print $2 }' "$owner_pin")
+          owner_tree=$(awk '$1 == "tree" { print $2 }' "$owner_pin")
+          owner_digest=$(awk '$1 == "overlay_sha256" { print $2 }' "$owner_pin")
+          test "$owner_base" = "$stock_tree"
+          printf '%s  %s\n' "$owner_digest" "$owner_patch" | sha256sum --check
+          test "$(git -C "$paperclip" write-tree)" = "$owner_tree"
+          git -C "$paperclip" diff --quiet --
+          # Keep the built Runner/dependencies; only remove the verified owner-only source files.
+          git -C "$paperclip" apply --reverse --index "$GITHUB_WORKSPACE/$owner_patch"
+          test "$(git -C "$paperclip" write-tree)" = "$stock_tree"
+          git -C "$paperclip" diff --quiet --
+          printf 'Verified stock Paperclip source tree %s\n' "$stock_tree"
       - name: Run stock StdIO RO and installed native PHP login-shell regressions
         run: |
           set -Eeuo pipefail

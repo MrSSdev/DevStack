@@ -4,6 +4,10 @@ from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
+import re
+import select
+import stat
+import subprocess
 import time
 
 import paperclip_pc01 as pc01
@@ -46,6 +50,200 @@ def require_admin_mode():
     except (OSError, ValueError):
         pass
     raise ValueError('Paperclip requires administrator password authentication')
+
+
+# Only this separately enrolled root-owned launcher may touch the fixed
+# Paperclip owner's credential. It drops to Paperclip's service identity
+# before loading any application code. The enrollment is read-only on a
+# private descriptor because /etc/devstack is not traversable by Paperclip.
+RECOVERY_LAUNCHER = Path('/opt/devstack/paperclip-native/recover-owner')
+RECOVERY_ENROLLMENT = Path('/etc/devstack/paperclip-owner-recovery.json')
+RECOVERY_TIMEOUT = 20
+RECOVERY_PROBE_TIMEOUT = 3
+RECOVERY_PROBE_SECONDS = 30
+RECOVERY_REPLY_BYTES = 64
+_recovery_probe = (None, False)
+RECOVERY_OWNER_ID = re.compile(r'[A-Za-z0-9_-]{1,128}\Z')
+RECOVERY_DOMAIN_LABEL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z')
+RECOVERY_EMAIL_LOCAL = re.compile(r'[a-z0-9_+%-]+(?:\.[a-z0-9_+%-]+)*\Z')
+
+
+# The PHP endpoint verifies freshness first. The privileged socket repeats
+# that proof independently because being devstackweb is not such evidence.
+# Reuse the installed PHP verifier and throttle implementation, against a
+# root-owned timestamp file (never open the web UID's writable throttle as
+# root). The candidate is read only from its private anonymous stdin.
+RECOVERY_PHP = Path('/usr/bin/php8.5')
+RECOVERY_SECURITY = Path('/opt/devstack/backend/security.php')
+RECOVERY_ROOT_LIMIT = Path('/var/lib/devstack/paperclip-owner-recovery-attempts.json')
+RECOVERY_VERIFIER = '''
+umask(0077);
+require '/opt/devstack/backend/security.php';
+$limit = '/var/lib/devstack/paperclip-owner-recovery-attempts.json';
+if (!devstack_login_limit(reserve: true, path: $limit)) exit(3);
+$password = stream_get_contents(STDIN, 301);
+if (!is_string($password) || strlen($password) > 300 || !devstack_password_valid($password)) exit(2);
+devstack_login_limit(reset: true, path: $limit);
+exit(0);
+'''
+
+
+def recovery_verifier_available():
+    for path in (RECOVERY_PHP, RECOVERY_SECURITY):
+        protected_parents(path)
+        protected_control(path, directory=False)
+    sessions.private_directory(RECOVERY_ROOT_LIMIT.parent)
+    try:
+        fd = sessions.private_file(RECOVERY_ROOT_LIMIT, 4096)
+    except FileNotFoundError:
+        pass
+    else:
+        os.close(fd)
+
+
+def verify_recovery_password(password):
+    recovery_verifier_available()
+    result = subprocess.run([str(RECOVERY_PHP), '-n', '-r', RECOVERY_VERIFIER], input=password,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd='/',
+                            env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}, timeout=4, check=False)
+    return {0: 'confirmed', 2: 'fresh-auth-required', 3: 'throttled'}.get(result.returncode, 'unconfirmed')
+
+
+@contextmanager
+def enrolled_recovery():
+    protected_parents(RECOVERY_LAUNCHER)
+    info = RECOVERY_LAUNCHER.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid or info.st_gid or info.st_nlink != 1
+            or info.st_mode & (0o7022) or not info.st_mode & stat.S_IXUSR
+            or not 0 < info.st_size <= 65536):
+        raise ValueError('Paperclip owner recovery unavailable')
+    protected_parents(RECOVERY_ENROLLMENT)
+    fd = sessions.private_file(RECOVERY_ENROLLMENT, 4096)
+    try:
+        enrollment = pc01.json_object(os.read(fd, 4096))
+        if (set(enrollment) != {'owner_user_id'} or not isinstance(enrollment['owner_user_id'], str)
+                or RECOVERY_OWNER_ID.fullmatch(enrollment['owner_user_id']) is None):
+            raise ValueError('Paperclip owner recovery unavailable')
+        os.lseek(fd, 0, os.SEEK_SET)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def helper_environment(enrollment_fd):
+    return {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8',
+            'DEVSTACK_OWNER_RECOVERY_ENROLLMENT_FD': str(enrollment_fd)}
+
+
+def recovery_client_stop(child):
+    if child.poll() is not None:
+        return
+    # The installed launcher delegates changes/restoration to a systemd-owned
+    # job with ExecStopPost. Terminate only this attached client, never its
+    # process group or systemd unit; an ambiguous result is not a failure claim.
+    try:
+        child.terminate()
+        child.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        child.kill()
+    except ProcessLookupError:
+        pass
+
+
+def owner_recovery_available():
+    # The ordinary panel refresh samples a bounded topology probe at most
+    # once per short interval. New/replaced root artifacts invalidate it.
+    global _recovery_probe
+    try:
+        recovery_verifier_available()
+        with enrolled_recovery() as enrollment_fd:
+            key = (int(time.monotonic() // RECOVERY_PROBE_SECONDS),) + tuple(
+                (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+                for info in (RECOVERY_LAUNCHER.lstat(), os.fstat(enrollment_fd)))
+            if _recovery_probe[0] == key:
+                return _recovery_probe[1]
+            with subprocess.Popen([str(RECOVERY_LAUNCHER), '--probe'], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd='/',
+                                  env=helper_environment(enrollment_fd), pass_fds=(enrollment_fd,)) as child:
+                try:
+                    available = recovery_exchange(child, None, b'{"state":"available"}\n', RECOVERY_PROBE_TIMEOUT)
+                finally:
+                    recovery_client_stop(child)
+            _recovery_probe = (key, available)
+            return available
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def recovery_credentials(data):
+    if set(data) != {'email', 'new_password'}:
+        raise ValueError('Invalid Paperclip owner recovery input')
+    email, password = data['email'], data['new_password']
+    if not isinstance(email, str) or not 0 < len(email) <= 254 or not email.isascii() or email.count('@') != 1:
+        raise ValueError('Invalid Paperclip owner recovery input')
+    local, domain = email.split('@')
+    labels = domain.split('.')
+    if (not 1 <= len(local) <= 64 or RECOVERY_EMAIL_LOCAL.fullmatch(local) is None
+            or len(labels) < 2 or not all(RECOVERY_DOMAIN_LABEL.fullmatch(label) for label in labels)):
+        raise ValueError('Invalid Paperclip owner recovery input')
+    if (not isinstance(password, str) or not 1 <= len(password) <= 128
+            or any(ord(char) < 32 or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF for char in password)
+            or not 8 <= sum(1 + (ord(char) > 0xFFFF) for char in password) <= 128):
+        raise ValueError('Invalid Paperclip owner recovery input')
+    return {'email': email, 'new_password': password}
+
+
+def recovery_exchange(child, payload, expected, timeout):
+    # The complete bounded input fits into a single pipe write. Cap output
+    # before reading it; exceptions and stdout are never relayed or logged.
+    if payload is not None:
+        if child.stdin.write(payload) != len(payload):
+            return False
+        child.stdin.close()
+    deadline = time.monotonic() + timeout
+    reply = b''
+    while len(reply) <= RECOVERY_REPLY_BYTES:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([child.stdout], [], [], remaining)[0]:
+            return False
+        chunk = os.read(child.stdout.fileno(), RECOVERY_REPLY_BYTES + 1 - len(reply))
+        if not chunk:
+            return (child.wait(timeout=max(0.001, deadline - time.monotonic())) == 0
+                    and reply == expected)
+        reply += chunk
+    return False
+
+
+def recover_owner(data):
+    require_admin_mode()
+    if set(data) != {'devstack_password', 'email', 'new_password'} or not isinstance(data['devstack_password'], str):
+        raise ValueError('Invalid Paperclip owner recovery input')
+    current_password = data['devstack_password'].encode()
+    if not 0 < len(current_password) <= 300:
+        raise ValueError('Invalid Paperclip owner recovery input')
+    credentials = recovery_credentials({key: data[key] for key in ('email', 'new_password')})
+    try:
+        with enrolled_recovery() as enrollment_fd:
+            proof = verify_recovery_password(current_password)
+            if proof != 'confirmed':
+                return {'state': proof}
+            require_admin_mode()
+            # No shell, PATH selection, inherited caller environment, or
+            # credentials in arguments. Only the installed launcher receives
+            # the request via anonymous stdin.
+            args = [str(RECOVERY_LAUNCHER)]
+            with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, cwd='/',
+                                  env=helper_environment(enrollment_fd),
+                                  pass_fds=(enrollment_fd,)) as child:
+                try:
+                    if recovery_exchange(child, sessions.encoded(credentials), b'{"state":"confirmed"}\n', RECOVERY_TIMEOUT):
+                        return {'state': 'confirmed'}
+                finally:
+                    recovery_client_stop(child)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        pass
+    return {'state': 'unconfirmed'}
 
 
 def hot_records():
@@ -270,6 +468,8 @@ def snapshot(data):
         'capabilities': {'stop_exact_run': False, 'project_profile_write': False,
                          'revoke_and_drain': False, 'emergency_stop': False, 'services_write': False},
     }
+    if owner_recovery_available() is True:
+        view['owner_recovery_available'] = True
     try:
         caps = cap_controller()
         policy = pilot_policy()

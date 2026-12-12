@@ -1,0 +1,544 @@
+diff --git a/server/src/__tests__/devstack-owner-recovery-input.test.ts b/server/src/__tests__/devstack-owner-recovery-input.test.ts
+new file mode 100644
+index 0000000..e9fbd1d
+--- /dev/null
++++ b/server/src/__tests__/devstack-owner-recovery-input.test.ts
+@@ -0,0 +1,55 @@
++import { describe, expect, it } from "vitest";
++import {
++  configuredLocalDatabase, parseOwnerEnrollment, parseOwnerRecoveryAlias, parseOwnerRecoveryInput,
++} from "../auth/devstack-owner-recovery-input.js";
++
++const email = "fixture@paperclip.example.invalid";
++const password = "only a synthetic test passphrase";
++const payload = (value: unknown) => Buffer.from(JSON.stringify(value));
++
++describe("protected owner recovery input boundary", () => {
++  it("accepts exactly a normalized local alias and keeps spaces/Unicode in password", () => {
++    const next = ` ${password} 🔑 `;
++    expect(parseOwnerRecoveryInput(payload({ email, new_password: next }))).toEqual({ email, new_password: next });
++    expect(parseOwnerRecoveryInput(payload({ new_password: password, email }))).toEqual({ email, new_password: password });
++    expect(parseOwnerRecoveryInput(payload({ new_password: "🔑".repeat(64), email })).new_password.length).toBe(128);
++    expect(parseOwnerRecoveryAlias(payload({ email }))).toBe(email);
++    expect(() => parseOwnerRecoveryAlias(payload({ email, new_password: password }))).toThrow();
++  });
++
++  it("rejects extra keys, duplicate keys, aliases with injected boundaries, and invalid passwords", () => {
++    const forbidden = [
++      payload({ email, new_password: password, owner_user_id: "another-user" }),
++      Buffer.from(`{"email":"${email}","email":"a@example.invalid","new_password":"${password}"}`),
++      Buffer.from(`{"email":"${email}","new_password":"${password}","new_password":"any other pass"}`),
++      ...["Fixture@example.invalid", "fixture@EXAMPLE.invalid", " fixture@example.invalid",
++        "fixture@-example.invalid", "fixture@example", "fixture@e..invalid", "fixture@example.invalid\n"]
++        .map((alias) => payload({ email: alias, new_password: password })),
++      ...["too few", "not a password\t", "not a password\x7f", "contains a surrogate \ud800", "α".repeat(129), "🔑".repeat(65)]
++        .map((next) => payload({ email, new_password: next })),
++      Buffer.alloc(4097, 0x61),
++      Buffer.from([0xff]),
++    ];
++    for (const candidate of forbidden) expect(() => parseOwnerRecoveryInput(candidate)).toThrow();
++  });
++
++  it("requires one immutable enrolled ID and a fixed loopback DB destination", () => {
++    expect(parseOwnerEnrollment(payload({ owner_user_id: "synthetic-owner-1" }))).toBe("synthetic-owner-1");
++    for (const input of [
++      payload({ owner_user_id: "../owner" }),
++      payload({ owner_user_id: "owner", db_url: "another-instance" }),
++      Buffer.from('{"owner_user_id":"owner","owner_user_id":"other"}'),
++    ]) expect(() => parseOwnerEnrollment(input)).toThrow();
++    expect(configuredLocalDatabase("postgresql:///paperclip", true)).toBe("postgresql:///paperclip");
++    expect(() => configuredLocalDatabase("postgresql://fixture@127.0.0.1:54329/paperclip", true)).toThrow();
++    expect(() => configuredLocalDatabase("postgresql:///paperclip?host=foreign.invalid", true)).toThrow();
++    expect(configuredLocalDatabase("postgresql://fixture@127.0.0.1:54329/paperclip"))
++      .toBe("postgresql://fixture@127.0.0.1:54329/paperclip");
++    for (const url of [undefined, "postgresql://fixture@example.invalid:54329/paperclip",
++      "postgresql://fixture@127.0.0.1:54329/paperclip?host=foreign.example.invalid",
++      "postgresql://fixture@localhost:54329/paperclip", "postgresql://fixture@127.0.0.1/paperclip",
++      "postgresql://fixture@[::1]:54329/paperclip#fragment"]) {
++      expect(() => configuredLocalDatabase(url)).toThrow();
++    }
++  });
++});
+diff --git a/server/src/__tests__/devstack-owner-recovery.test.ts b/server/src/__tests__/devstack-owner-recovery.test.ts
+new file mode 100644
+index 0000000..2697c70
+--- /dev/null
++++ b/server/src/__tests__/devstack-owner-recovery.test.ts
+@@ -0,0 +1,178 @@
++import { randomUUID } from "node:crypto";
++import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
++import { eq, sql } from "drizzle-orm";
++import {
++  aiConnectionDefaults, authAccounts, authSessions, authUsers, authVerifications, boardApiKeys,
++  companies, companyMemberships, createDb, instanceUserRoles, startEmbeddedPostgresTestDatabase,
++  type Db, type EmbeddedPostgresTestDatabase,
++} from "@paperclipai/db";
++import { betterAuth } from "better-auth";
++import { drizzleAdapter } from "better-auth/adapters/drizzle";
++import { hashPassword, verifyPassword } from "better-auth/crypto";
++import { preflightEnrolledLocalOwner, recoverEnrolledLocalOwner } from "../auth/devstack-owner-recovery.js";
++
++const owner = "fixture-enrolled-owner";
++const sibling = "fixture-another-user";
++const initialAlias = "old-owner@fixture.example.invalid";
++const siblingAlias = "another@fixture.example.invalid";
++const newAlias = "new-owner@fixture.example.invalid";
++const initialPassword = "synthetic original passphrase";
++const newPassword = "synthetic replacement passphrase";
++const input = { email: newAlias, new_password: newPassword };
++const role = "instance_admin";
++let database: EmbeddedPostgresTestDatabase;
++let db: Db;
++let companyId: string;
++let oldHash: string;
++
++beforeAll(async () => {
++  database = await startEmbeddedPostgresTestDatabase("devstack-owner-recovery-");
++  db = createDb(database.connectionString);
++  oldHash = await hashPassword(initialPassword);
++}, 180_000);
++afterAll(async () => { await database?.cleanup(); });
++
++beforeEach(async () => {
++  const now = new Date();
++  await db.delete(aiConnectionDefaults);
++  await db.delete(companyMemberships);
++  await db.delete(boardApiKeys);
++  await db.delete(instanceUserRoles);
++  await db.delete(authVerifications);
++  await db.delete(authSessions);
++  await db.delete(authAccounts);
++  await db.delete(authUsers);
++  await db.delete(companies);
++
++  const [company] = await db.insert(companies).values({ name: "Synthetic company" }).returning();
++  companyId = company.id;
++  await db.insert(authUsers).values([
++    { id: owner, name: "Synthetic local owner", email: initialAlias, emailVerified: true, createdAt: now, updatedAt: now },
++    { id: sibling, name: "Synthetic other user", email: siblingAlias.toUpperCase(), createdAt: now, updatedAt: now },
++  ]);
++  await db.insert(instanceUserRoles).values({ userId: owner, role });
++  await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: owner, membershipRole: "owner" });
++  await db.insert(boardApiKeys).values({ userId: owner, companyId, name: "Synthetic CLI key", keyHash: randomUUID() });
++  await db.insert(aiConnectionDefaults).values({ userId: owner, companyId, provider: "openai", method: "subscription" });
++  await db.insert(authAccounts).values([
++    { id: "owner-auth", accountId: owner, userId: owner, providerId: "credential", issuer: "local:credential", password: oldHash, createdAt: now, updatedAt: now },
++    { id: "other-auth", accountId: sibling, userId: sibling, providerId: "credential", issuer: "local:credential", password: oldHash, createdAt: now, updatedAt: now },
++  ]);
++  await db.insert(authSessions).values([
++    { id: "first-session", userId: owner, token: randomUUID(), expiresAt: new Date(+now + 1_000), createdAt: now, updatedAt: now },
++    { id: "second-session", userId: owner, token: randomUUID(), expiresAt: new Date(+now + 1_000), createdAt: now, updatedAt: now },
++    { id: "sibling-session", userId: sibling, token: randomUUID(), expiresAt: new Date(+now + 1_000), createdAt: now, updatedAt: now },
++  ]);
++});
++
++async function snapshot() {
++  const users = await db.select().from(authUsers).orderBy(authUsers.id);
++  const credentials = await db.select().from(authAccounts).orderBy(authAccounts.id);
++  const sessions = await db.select().from(authSessions).orderBy(authSessions.id);
++  const roles = await db.select().from(instanceUserRoles).orderBy(instanceUserRoles.id);
++  const memberships = await db.select().from(companyMemberships).orderBy(companyMemberships.id);
++  const keys = await db.select().from(boardApiKeys).orderBy(boardApiKeys.id);
++  const connections = await db.select().from(aiConnectionDefaults).orderBy(aiConnectionDefaults.id);
++  return { users, credentials, sessions, roles, memberships, keys, connections };
++}
++
++describe("fixed administrative reset with real native Better Auth hash and PostgreSQL", () => {
++  it("preserves identity and non-browser access, revokes only the same owner's browser sessions", async () => {
++    const before = await snapshot();
++    expect(await recoverEnrolledLocalOwner(db, owner, input)).toEqual({ state: "confirmed" });
++    const after = await snapshot();
++    const [user] = after.users.filter((row) => row.id === owner);
++    const [credential] = after.credentials.filter((row) => row.userId === owner);
++    expect(user.email).toBe(newAlias);
++    expect(user.emailVerified).toBe(false);
++    expect(user.id).toBe(owner);
++    expect(credential.id).toBe("owner-auth");
++    expect(await verifyPassword({ hash: credential.password!, password: newPassword })).toBe(true);
++    expect(await verifyPassword({ hash: credential.password!, password: initialPassword })).toBe(false);
++    expect(after.sessions).toEqual(before.sessions.filter((row) => row.userId === sibling));
++    expect(after.users.filter((row) => row.id === sibling)).toEqual(before.users.filter((row) => row.id === sibling));
++    expect(after.credentials.filter((row) => row.userId === sibling)).toEqual(before.credentials.filter((row) => row.userId === sibling));
++    expect(after.roles).toEqual(before.roles);
++    expect(after.memberships).toEqual(before.memberships);
++    expect(after.keys).toEqual(before.keys);
++    expect(after.connections).toEqual(before.connections);
++  });
++
++  it("preflights only the enrolled alias, then old sign-in fails and native Edge-equivalent sign-in works", async () => {
++    const auth = betterAuth({
++      baseURL: "https://paperclip.example.invalid",
++      secret: randomUUID() + randomUUID(),
++      database: drizzleAdapter(db, {
++        provider: "pg",
++        schema: { user: authUsers, session: authSessions, account: authAccounts, verification: authVerifications },
++      }),
++      emailAndPassword: { enabled: true, requireEmailVerification: false, disableSignUp: true },
++    });
++    const signIn = (email: string, password: string) => auth.handler(new Request(
++      "https://paperclip.example.invalid/api/auth/sign-in/email", {
++        method: "POST",
++        headers: { "content-type": "application/json", "origin": "https://paperclip.example.invalid" },
++        body: JSON.stringify({ email, password }),
++      },
++    ));
++    const before = await snapshot();
++    await expect(preflightEnrolledLocalOwner(db, owner, newAlias)).resolves.toEqual({ state: "ready" });
++    await expect(preflightEnrolledLocalOwner(db, sibling, newAlias)).rejects.toThrow("Owner recovery refused");
++    expect(await snapshot()).toEqual(before);
++    await recoverEnrolledLocalOwner(db, owner, input);
++    expect((await signIn(initialAlias, initialPassword)).status).toBe(401);
++    expect((await signIn(newAlias, initialPassword)).status).toBe(401);
++    const fresh = await signIn(newAlias, newPassword);
++    expect(fresh.status).toBe(200);
++    expect((await fresh.json()).user.id).toBe(owner);
++    expect(fresh.headers.get("set-cookie")).toBeTruthy();
++  });
++
++  it("refuses a normalized duplicate alias and a nonowner without writing any state", async () => {
++    const before = await snapshot();
++    await expect(recoverEnrolledLocalOwner(db, owner, { ...input, email: siblingAlias })).rejects.toThrow("Owner recovery refused");
++    await expect(recoverEnrolledLocalOwner(db, sibling, input)).rejects.toThrow("Owner recovery refused");
++    expect(await snapshot()).toEqual(before);
++  });
++
++  it("refuses absent or noncanonical credentials and ambiguous admin enrollment", async () => {
++    await db.update(authAccounts).set({ accountId: "unexpected-account" }).where(eq(authAccounts.id, "owner-auth"));
++    let before = await snapshot();
++    await expect(recoverEnrolledLocalOwner(db, owner, input)).rejects.toThrow("Owner recovery refused");
++    expect(await snapshot()).toEqual(before);
++    await db.delete(authAccounts).where(eq(authAccounts.id, "owner-auth"));
++    before = await snapshot();
++    await expect(recoverEnrolledLocalOwner(db, owner, input)).rejects.toThrow("Owner recovery refused");
++    expect(await snapshot()).toEqual(before);
++    await db.update(instanceUserRoles).set({ role: "other" }).where(eq(instanceUserRoles.userId, owner));
++    await db.insert(instanceUserRoles).values([{ userId: owner, role }, { userId: sibling, role }]);
++    before = await snapshot();
++    await expect(recoverEnrolledLocalOwner(db, owner, input)).rejects.toThrow("Owner recovery refused");
++    expect(await snapshot()).toEqual(before);
++  });
++
++  it("leaves an existing outstanding native reset untouched and refuses a second route to recovery", async () => {
++    const now = new Date();
++    const [verification] = await db.insert(authVerifications).values({
++      id: "synthetic-verification", identifier: "reset-password:synthetic", value: owner,
++      expiresAt: new Date(+now + 60_000), createdAt: now, updatedAt: now,
++    }).returning();
++    const before = await snapshot();
++    await expect(recoverEnrolledLocalOwner(db, owner, input)).rejects.toThrow("Owner recovery refused");
++    expect(await snapshot()).toEqual(before);
++    expect(await db.select().from(authVerifications)).toEqual([verification]);
++  });
++
++  it("rolls back both alias and password if browser-session revocation fails", async () => {
++    const before = await snapshot();
++    await db.execute(sql.raw("CREATE FUNCTION fixture_fail_session_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic rollback witness'; END; $$"));
++    await db.execute(sql.raw('CREATE TRIGGER fixture_fail_session_delete BEFORE DELETE ON "session" FOR EACH STATEMENT EXECUTE FUNCTION fixture_fail_session_delete()'));
++    try {
++      await expect(recoverEnrolledLocalOwner(db, owner, input)).rejects.toThrow();
++      expect(await snapshot()).toEqual(before);
++    } finally {
++      await db.execute(sql.raw('DROP TRIGGER fixture_fail_session_delete ON "session"'));
++      await db.execute(sql.raw("DROP FUNCTION fixture_fail_session_delete()"));
++    }
++  });
++});
+diff --git a/server/src/auth/devstack-owner-recovery-input.ts b/server/src/auth/devstack-owner-recovery-input.ts
+new file mode 100644
+index 0000000..d1ec43f
+--- /dev/null
++++ b/server/src/auth/devstack-owner-recovery-input.ts
+@@ -0,0 +1,78 @@
++import { z } from "zod";
++
++/** Fixed local administrator operation. These errors are deliberately data-free. */
++export class OwnerRecoveryDenied extends Error {
++  constructor() { super("Owner recovery refused"); }
++}
++
++const deny = (): never => { throw new OwnerRecoveryDenied(); };
++const localPart = /^([a-z0-9][a-z0-9_+-]*)(\.[a-z0-9][a-z0-9_+-]*)*$/;
++const domainLabel = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
++const ownerIdShape = /^[A-Za-z0-9_-]{1,128}$/;
++
++// The helper accepts only two JSON string properties and never a duplicate key.
++const jsonString = String.raw`"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"`;
++const wireShape = new RegExp(
++  String.raw`^\s*\{\s*"(email|new_password)"\s*:\s*` + jsonString +
++  String.raw`\s*,\s*"(email|new_password)"\s*:\s*` + jsonString + String.raw`\s*\}\s*$`,
++);
++
++export type OwnerRecoveryInput = { email: string; new_password: string };
++export const OwnerRecoveryRequestBytes = 4096;
++
++function normalizedAlias(email: string): string {
++  if (!z.email().safeParse(email).success) return deny();
++  const parts = email.split("@");
++  if (parts.length !== 2 || email.length > 254 || !/^[\x21-\x7e]+$/.test(email)) return deny();
++  const [local, domain] = parts;
++  const labels = domain.split(".");
++  if (local.length > 64 || !localPart.test(local) || labels.length < 2 ||
++      labels.some((label) => !domainLabel.test(label))) return deny();
++  return email;
++}
++
++export function parseOwnerRecoveryAlias(wire: Buffer): string {
++  if (wire.length < 1 || wire.length > OwnerRecoveryRequestBytes) return deny();
++  const raw = new TextDecoder("utf-8", { fatal: true }).decode(wire);
++  if (!new RegExp(String.raw`^\s*\{\s*"email"\s*:\s*` + jsonString + String.raw`\s*\}\s*$`).test(raw)) return deny();
++  return normalizedAlias((JSON.parse(raw) as { email: string }).email);
++}
++
++export function parseOwnerRecoveryInput(wire: Buffer): OwnerRecoveryInput {
++  if (wire.length < 1 || wire.length > OwnerRecoveryRequestBytes) return deny();
++  const raw = new TextDecoder("utf-8", { fatal: true }).decode(wire);
++  const fields = wireShape.exec(raw);
++  if (!fields || fields[1] === fields[2]) return deny();
++  const value = JSON.parse(raw) as OwnerRecoveryInput;
++  const { email, new_password: password } = value;
++  normalizedAlias(email);
++  // Better Auth 1.7.16 uses JS UTF-16 string length for native sign-in.
++  if (password.length < 8 || password.length > 128 || Buffer.byteLength(password, "utf8") > 512 ||
++      /[\u0000-\u001f\u007f\ud800-\udfff]/u.test(password)) return deny();
++  return value;
++}
++
++export function parseOwnerEnrollment(wire: Buffer): string {
++  if (wire.length < 1 || wire.length > 512) return deny();
++  const match = /^\s*\{\s*"owner_user_id"\s*:\s*"([A-Za-z0-9_-]{1,128})"\s*\}\s*$/.exec(
++    new TextDecoder("utf-8", { fatal: true }).decode(wire),
++  );
++  if (!match || !ownerIdShape.test(match[1])) return deny();
++  return match[1];
++}
++
++export function configuredLocalDatabase(raw: string | undefined, privateSocketVerified = false): string {
++  if (!raw || raw.length > 1024) return deny();
++  const url = new URL(raw);
++  if ((url.protocol !== "postgres:" && url.protocol !== "postgresql:") ||
++      !/^\/[A-Za-z0-9_]{1,63}$/.test(url.pathname) ||
++      raw.includes("?") || raw.includes("#")) return deny();
++  if (privateSocketVerified) {
++    // postgres.js uses the protected PGHOST/PGPORT only with empty URL host
++    // and port; don't let a URL authority or option override that socket.
++    if (!/^(?:postgres|postgresql):\/\/\/[A-Za-z0-9_]{1,63}$/.test(raw)) return deny();
++  } else if ((url.hostname !== "127.0.0.1" && url.hostname !== "[::1]") || !url.username || !url.port) {
++    return deny();
++  }
++  return raw;
++}
+diff --git a/server/src/auth/devstack-owner-recovery.ts b/server/src/auth/devstack-owner-recovery.ts
+new file mode 100644
+index 0000000..841d0c1
+--- /dev/null
++++ b/server/src/auth/devstack-owner-recovery.ts
+@@ -0,0 +1,121 @@
++import { and, eq, gt, inArray, isNotNull, isNull, like, notInArray, or, sql } from "drizzle-orm";
++import {
++  type Db, agentWakeupRequests, authAccounts, authSessions, authUsers, authVerifications,
++  environmentLeases, heartbeatRuns, instanceUserRoles, nativeRunFinalizations,
++} from "@paperclipai/db";
++import { hashPassword } from "better-auth/crypto";
++import { OwnerRecoveryDenied, type OwnerRecoveryInput } from "./devstack-owner-recovery-input.js";
++
++const deny = (): never => { throw new OwnerRecoveryDenied(); };
++type OwnerTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
++
++async function requireIdle(tx: OwnerTransaction) {
++  const runs = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
++    .where(or(notInArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out", "interrupted"]),
++      gt(heartbeatRuns.controllerLeaseExpiresAt, new Date()))).limit(1);
++  const wakeups = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
++    .where(inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"])).limit(1);
++  // Mirror the lease stop witness without clearing finalization/recovery
++  // records. In particular failed+successful cleanup+releasedAt is settled.
++  const leases = await tx.select({ id: environmentLeases.id }).from(environmentLeases)
++    .where(or(eq(environmentLeases.status, "active"), eq(environmentLeases.status, "pending_cleanup"),
++      eq(environmentLeases.cleanupStatus, "failed"),
++      and(isNull(environmentLeases.releasedAt),
++        sql`NOT (${environmentLeases.status} = 'retained' AND COALESCE(${environmentLeases.cleanupStatus} = 'success', false))`)))
++    .limit(1);
++  const finalizers = await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
++    .where(isNotNull(nativeRunFinalizations.leaseOwner)).limit(1);
++  if (runs.length || wakeups.length || leases.length || finalizers.length) return deny();
++}
++
++async function requireExistingOwner(tx: OwnerTransaction, enrolledOwnerId: string, email: string) {
++  const admins = await tx.select({ id: instanceUserRoles.userId }).from(instanceUserRoles)
++    .where(eq(instanceUserRoles.role, "instance_admin")).limit(2);
++  if (admins.length !== 1 || admins[0].id !== enrolledOwnerId) return deny();
++
++  const [owner] = await tx.select({ email: authUsers.email }).from(authUsers)
++    .where(eq(authUsers.id, enrolledOwnerId)).limit(1);
++  if (!owner) return deny();
++
++  const credentials = await tx.select({
++    id: authAccounts.id, accountId: authAccounts.accountId, issuer: authAccounts.issuer,
++    hasPassword: sql<boolean>`coalesce(length(${authAccounts.password}) > 0, false)`,
++  }).from(authAccounts).where(and(
++    eq(authAccounts.userId, enrolledOwnerId), eq(authAccounts.providerId, "credential"),
++  )).limit(2);
++  if (credentials.length !== 1 || credentials[0].accountId !== enrolledOwnerId ||
++      !credentials[0].hasPassword ||
++      (credentials[0].issuer !== null && credentials[0].issuer !== "local:credential")) return deny();
++
++  const collisions = await tx.select({ id: authUsers.id }).from(authUsers)
++    .where(sql`lower(${authUsers.email}) = ${email} AND ${authUsers.id} <> ${enrolledOwnerId}`).limit(1);
++  if (collisions.length !== 0) return deny();
++
++  // The pinned service has reset delivery disabled. If a valid native
++  // password-reset still exists (e.g. configuration drift), refuse rather
++  // than deleting unrelated verification or publishing a false witness.
++  const outstanding = await tx.select({ id: authVerifications.id }).from(authVerifications)
++    .where(and(eq(authVerifications.value, enrolledOwnerId),
++      like(authVerifications.identifier, "reset-password:%"), gt(authVerifications.expiresAt, new Date())))
++    .limit(1);
++  if (outstanding.length !== 0) return deny();
++
++  return { owner, credential: credentials[0] };
++}
++
++/** Only an independent read-only witness; the transaction rechecks it offline. */
++export async function preflightEnrolledLocalOwner(
++  db: Db, enrolledOwnerId: string, email: string,
++): Promise<{ state: "ready" }> {
++  await db.transaction(async (tx) => {
++    await tx.execute(sql`SET TRANSACTION READ ONLY`);
++    await tx.execute(sql`SELECT set_config('statement_timeout', '3000', true)`);
++    await requireIdle(tx);
++    await requireExistingOwner(tx, enrolledOwnerId, email);
++  });
++  return { state: "ready" };
++}
++
++/**
++ * For the fixed offline local launcher ONLY. The launcher must prove the
++ * Paperclip auth Core is stopped/drained, leave its PostgreSQL instance running,
++ * and hold the maintenance boundary through commit. This transaction does not
++ * itself prevent browser sign-in that already verified an old hash.
++ */
++export async function recoverEnrolledLocalOwner(
++  db: Db, enrolledOwnerId: string, input: OwnerRecoveryInput,
++): Promise<{ state: "confirmed" }> {
++  // Native pinned Better Auth format; compute before holding database locks.
++  const hash = await hashPassword(input.new_password);
++
++  await db.transaction(async (tx) => {
++    await tx.execute(sql`SELECT set_config('statement_timeout', '5000', true)`);
++    // User schema compatibility: do not assume there is a case-folded email
++    // index. Cover an alias claimant and a concurrent role/credential writer
++    // without mutating unrelated state or establishing a lasting lock.
++    await tx.execute(sql`LOCK TABLE ${authUsers}, ${instanceUserRoles}, ${authAccounts}, ${authVerifications}, ${heartbeatRuns}, ${agentWakeupRequests}, ${environmentLeases}, ${nativeRunFinalizations} IN SHARE ROW EXCLUSIVE MODE NOWAIT`);
++
++    await requireIdle(tx);
++    const { owner, credential } = await requireExistingOwner(tx, enrolledOwnerId, input.email);
++    const updatedAt = new Date();
++    if (owner.email !== input.email) {
++      const updatedOwner = await tx.update(authUsers)
++        .set({ email: input.email, emailVerified: false, updatedAt })
++        .where(eq(authUsers.id, enrolledOwnerId)).returning({ id: authUsers.id });
++      if (updatedOwner.length !== 1 || updatedOwner[0].id !== enrolledOwnerId) return deny();
++    }
++    const updatedCredential = await tx.update(authAccounts).set({ password: hash, updatedAt }).where(and(
++      eq(authAccounts.id, credential.id), eq(authAccounts.userId, enrolledOwnerId),
++      eq(authAccounts.providerId, "credential"), eq(authAccounts.accountId, enrolledOwnerId),
++    )).returning({ id: authAccounts.id });
++    if (updatedCredential.length !== 1 || updatedCredential[0].id !== credential.id) return deny();
++    await tx.delete(authSessions).where(eq(authSessions.userId, enrolledOwnerId));
++    const remaining = await tx.select({ id: authSessions.id }).from(authSessions)
++      .where(eq(authSessions.userId, enrolledOwnerId)).limit(1);
++    if (remaining.length !== 0) return deny();
++  });
++
++  // pg transaction has committed. The root launcher must still prove that
++  // the previously running Core returns healthy before its own receipt.
++  return { state: "confirmed" };
++}
+diff --git a/server/src/devstack-recover-owner.ts b/server/src/devstack-recover-owner.ts
+new file mode 100644
+index 0000000..4fd649a
+--- /dev/null
++++ b/server/src/devstack-recover-owner.ts
+@@ -0,0 +1,82 @@
++/** Installed as a fixed, protected command, never an HTTP endpoint. */
++import { closeSync, fstatSync, lstatSync, readSync, realpathSync } from "node:fs";
++import { closeRegisteredClients, createDb } from "@paperclipai/db";
++import {
++  configuredLocalDatabase, OwnerRecoveryDenied, OwnerRecoveryRequestBytes,
++  parseOwnerEnrollment, parseOwnerRecoveryAlias, parseOwnerRecoveryInput,
++} from "./auth/devstack-owner-recovery-input.js";
++import { preflightEnrolledLocalOwner, recoverEnrolledLocalOwner } from "./auth/devstack-owner-recovery.js";
++
++function readEnrollment(): string {
++  // This FD is selected and opened by the fixed root launcher, never by the
++  // caller. It allows mode 0600 without widening /etc/devstack permissions.
++  const fdText = process.env.DEVSTACK_OWNER_RECOVERY_ENROLLMENT_FD;
++  if (!fdText || !/^[1-9]\d{0,3}$/.test(fdText) || Number(fdText) < 3) throw new OwnerRecoveryDenied();
++  const fd = Number(fdText);
++  try {
++    const file = fstatSync(fd);
++    if (!file.isFile() || file.uid !== 0 || file.gid !== 0 || file.nlink !== 1 ||
++        (file.mode & 0o7777) !== 0o600 || file.size < 1 || file.size > 512) throw new OwnerRecoveryDenied();
++    const bytes = Buffer.alloc(file.size);
++    if (readSync(fd, bytes, 0, bytes.length, 0) !== bytes.length) throw new OwnerRecoveryDenied();
++    const eof = Buffer.alloc(1);
++    if (readSync(fd, eof, 0, 1, bytes.length) !== 0) throw new OwnerRecoveryDenied();
++    return parseOwnerEnrollment(bytes);
++  } finally { closeSync(fd); }
++}
++
++function verifyPrivateSocket(): boolean {
++  const { PGHOST: host, PGPORT: port, DEVSTACK_OWNER_RECOVERY_PGHOST: expectedHost,
++    DEVSTACK_OWNER_RECOVERY_PGPORT: expectedPort,
++    DEVSTACK_OWNER_RECOVERY_PG_SOCKET_ID: expectedSocket } = process.env;
++  if (!host || !port || host !== expectedHost || port !== expectedPort ||
++      !/^\/run\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+$/.test(host) ||
++      !/^[1-9]\d{0,4}$/.test(port) || Number(port) > 65535 ||
++      realpathSync(host) !== host) throw new OwnerRecoveryDenied();
++  const folder = lstatSync(host);
++  const socket = lstatSync(host + "/.s.PGSQL." + port, { bigint: true });
++  const uid = process.getuid?.();
++  if (!folder.isDirectory() || folder.uid !== uid || (folder.mode & 0o7777) !== 0o700 ||
++      !socket.isSocket() || Number(socket.uid) !== uid ||
++      `${socket.dev}:${socket.ino}` !== expectedSocket) throw new OwnerRecoveryDenied();
++  return true;
++}
++
++async function main() {
++  // The trusted launcher already dropped to the enrolled nonroot service
++  // account and sealed DATABASE_URL to that service's actual local DB.
++  const preflight = process.argv.length === 3 && process.argv[2] === "--check-idle";
++  if ((process.argv.length !== 2 && !preflight) ||
++      !process.getuid || process.getuid() === 0 || process.stdin.isTTY) throw new OwnerRecoveryDenied();
++  const ownerId = readEnrollment();
++  const database = configuredLocalDatabase(process.env.DATABASE_URL, verifyPrivateSocket());
++  const chunks: Buffer[] = [];
++  let size = 0;
++  let request: ReturnType<typeof parseOwnerRecoveryInput> | string;
++  try {
++    for await (const chunk of process.stdin) {
++      const bytes = Buffer.from(chunk);
++      size += bytes.length;
++      if (size > OwnerRecoveryRequestBytes) { bytes.fill(0); throw new OwnerRecoveryDenied(); }
++      chunks.push(bytes);
++    }
++    const bytes = Buffer.concat(chunks, size);
++    try { request = preflight ? parseOwnerRecoveryAlias(bytes) : parseOwnerRecoveryInput(bytes); } finally { bytes.fill(0); }
++  } finally {
++    for (const chunk of chunks) chunk.fill(0);
++  }
++  const db = createDb(database, { maxConnections: 1, connectTimeoutSeconds: 2 });
++  const result = typeof request === "string"
++    ? await preflightEnrolledLocalOwner(db, ownerId, request)
++    : await recoverEnrolledLocalOwner(db, ownerId, request);
++  await closeRegisteredClients(database);
++  process.stdout.write(JSON.stringify(result) + "\n");
++}
++
++void main().catch(async (err: unknown) => {
++  // Errors from Node/PostgreSQL may contain DSN, email or query data.
++  // Never emit any native exception, input, hash, or identifiers.
++  try { await closeRegisteredClients(process.env.DATABASE_URL ?? ""); } catch { /* no diagnostics */ }
++  process.stderr.write(err instanceof OwnerRecoveryDenied ? "Owner recovery refused\n" : "Owner recovery could not be confirmed\n");
++  process.exitCode = 1;
++});

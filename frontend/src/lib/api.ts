@@ -6,10 +6,12 @@ type Envelope<T> = { notification_id?:string; ok: boolean; result?: T; error?: s
 // This explicit exception list mirrors DevStackNotices::POST_LOCAL;
 // the contract test compares it with the server catalogue. All other
 // authenticated POSTs must use runOperation, never a naked request.
+const paperclipOwnerRecoveryPath = '/api/paperclip/admin/recover-owner'
 export const localPostPaths = [
   '/api/login',
   '/api/logout',
   '/api/reveal',
+  paperclipOwnerRecoveryPath, // Sensitive fields never enter operation notices.
   '/api/notifications/poll',
   '/api/notifications/leave',
   '/api/notifications/ack',
@@ -50,8 +52,22 @@ async function send<T>(method: 'GET'|'POST', path: string, csrf?: string, data?:
   return (body.result ?? body) as T
 }
 
+export type PaperclipOwnerRecoveryFields = Readonly<{ devstack_password: string; email: string; new_password: string }>
+
+// Credential-only transport: exact route/body, no redirect, notices,
+// server error text, automatic retries or ambient capture of form fields.
+export function submitPaperclipOwnerRecovery(csrf: string, fields: PaperclipOwnerRecoveryFields): Promise<Response> {
+  const { devstack_password, email, new_password } = fields
+  return fetch(paperclipOwnerRecoveryPath, {
+    method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+    body: JSON.stringify({ devstack_password, email, new_password }),
+  })
+}
+
 // Reads and intentionally transient/session/notification operations only.
 export async function request<T>(method:'GET'|'POST',path:string,csrf?:string,data?:unknown,signal?:AbortSignal):Promise<T>{
+  if(path===paperclipOwnerRecoveryPath)throw new Error('Wymagana jest chroniona operacja odzyskiwania konta.')
   if(method==='POST'&&!localPosts.has(path))throw new Error('Operacja wymaga wspólnego mechanizmu powiadomień.')
   return send<T>(method,path,csrf,data,undefined,signal)
 }

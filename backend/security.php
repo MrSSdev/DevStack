@@ -75,7 +75,7 @@ function devstack_is_authenticated(?bool $passwordRequired = null): bool
         (time() - (int)($_SESSION['last_seen'] ?? 0) < 28800);
 }
 
-function devstack_password_valid(string $candidate): bool
+function devstack_password_valid(#[\SensitiveParameter] string $candidate): bool
 {
     $hash = @file_get_contents('/etc/devstack/auth.hash');
     return is_string($hash) && password_verify($candidate, trim($hash));
@@ -109,12 +109,12 @@ function devstack_ai_admin(): bool
  * Encode RPC data as a JSON object even when the PHP array is empty.
  * Python devstackd validates that the "data" member is an object, not [].
  */
-function devstack_rpc_wire(string $op, array $data): string
+function devstack_rpc_wire(string $op, #[\SensitiveParameter] array $data): string
 {
     return json_encode(['op' => $op, 'data' => (object) $data], JSON_THROW_ON_ERROR);
 }
 
-function devstack_rpc(string $op, array $data): array
+function devstack_rpc(string $op, #[\SensitiveParameter] array $data): array
 {
     $stream = @stream_socket_client('unix:///run/devstack/control.sock', $errno, $errstr, 3.0);
     if ($stream === false) {
@@ -195,9 +195,9 @@ function devstack_body(): array
 }
 
 /** Rate limit independent of browser cookies; local panel, one workstation. */
-function devstack_login_limit(bool $failure = false, bool $reset = false): bool
+function devstack_login_limit(bool $failure = false, bool $reset = false, bool $reserve = false, ?string $path = null): bool
 {
-    $file = '/var/lib/devstack-web/sessions/login-attempts.json';
+    $file = $path ?? '/var/lib/devstack-web/sessions/login-attempts.json';
     $fp = @fopen($file, 'c+');
     if ($fp === false) {
         // Fail closed if throttling data is inaccessible.
@@ -211,7 +211,7 @@ function devstack_login_limit(bool $failure = false, bool $reset = false): bool
         $times = array_values(array_filter($times, static fn($n) => is_int($n) && $n > time() - 900));
         $allowed = count($times) < 8;
         if ($reset) $times = [];
-        elseif ($failure) $times[] = time();
+        elseif ($failure || ($reserve && $allowed)) $times[] = time();
         rewind($fp);
         ftruncate($fp, 0);
         fwrite($fp, json_encode($times, JSON_THROW_ON_ERROR));

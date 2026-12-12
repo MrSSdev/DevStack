@@ -11,7 +11,11 @@ $apiSource=file_get_contents(__DIR__.'/../backend/public/index.php');
 $dispatch=explode('// Authenticated route dispatch (guarded by notification policy).',$apiSource,2);
 check_notice(count($dispatch)===2,'Central API dispatch exists');
 check_notice(!str_contains($dispatch[1],'devstack_json(')&&!str_contains($dispatch[1],'devstack_notice_operation('),'Authenticated routes must use the shared response boundary');
-$routes=['/api/login','/api/logout'];
+$routes=['/api/login','/api/logout','/api/paperclip/admin/recover-owner'];
+check_notice(str_contains($dispatch[0], 'devstack_paperclip_recover_owner(') &&
+    !str_contains($dispatch[1], 'devstack_paperclip_recover_owner(') &&
+    DevStackNotices::postPolicy('/api/paperclip/admin/recover-owner')==='local',
+    'Owner recovery explicitly avoids the generic notification pipeline');
 foreach (explode("\n",$dispatch[1]) as $line) {
     if (!str_starts_with($line,"    if (\$method === 'POST' && ")) continue;
     if (str_contains($line,'$engineRoute')) {

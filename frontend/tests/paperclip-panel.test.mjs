@@ -5,7 +5,7 @@ import { createServer } from 'vite'
 const server = await createServer({ server: { middlewareMode: true, ws: false } })
 after(() => server.close())
 const { paperclipServiceState, selectedServiceChange, isPaperclipSnapshot, paperclipExecutionObserved,
-  confirmsCapChange, confirmedStopOutcome } =
+  confirmsCapChange, confirmedStopOutcome, paperclipOwnerRecoveryAvailable, confirmsPaperclipOwnerRecovery } =
   await server.ssrLoadModule('/src/lib/paperclip-panel.ts')
 
 const browserConsentControl = (candidate, integration) => {
@@ -131,4 +131,17 @@ test('accepts Stop outcomes only for the exact observed run and confirmed settle
   assert.equal(confirmedStopOutcome({ ...receipt, outcome: 'passed' }, target)?.stopped, false)
   assert.equal(confirmedStopOutcome({ ...receipt, settlement: 'unconfirmed' }, target), undefined)
   assert.equal(confirmedStopOutcome({ ...receipt, run_id: '40000000-0000-4000-8000-000000000002' }, target), undefined)
+})
+
+test('local owner recovery accepts only explicit capability and exact credential-free receipt', () => {
+  assert.equal(paperclipOwnerRecoveryAvailable(undefined), false)
+  assert.equal(paperclipOwnerRecoveryAvailable(snapshot), false)
+  assert.equal(paperclipOwnerRecoveryAvailable({...snapshot, settings: {owner_recovery_available: true}}), false)
+  assert.equal(paperclipOwnerRecoveryAvailable({...snapshot, owner_recovery_available: 'true'}), false)
+  assert.equal(paperclipOwnerRecoveryAvailable({...snapshot, owner_recovery_available: true}), true)
+  assert.equal(confirmsPaperclipOwnerRecovery({ok:true,result:{state:'confirmed'}}), true)
+  assert.equal(confirmsPaperclipOwnerRecovery({ok:true}), false)
+  assert.equal(confirmsPaperclipOwnerRecovery({ok:false,result:{state:'confirmed'}}), false)
+  assert.equal(confirmsPaperclipOwnerRecovery({ok:true,result:{state:'confirmed',email:'fixture@example.test'}}), false)
+  assert.equal(confirmsPaperclipOwnerRecovery({ok:true,result:{state:'confirmed'},token:'fixture'}), false)
 })

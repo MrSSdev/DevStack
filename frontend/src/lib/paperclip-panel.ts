@@ -33,6 +33,7 @@ export type ProjectCapChange = Readonly<{ project_id: string; previous_revision:
 )>
 export type AdmissionChange = Readonly<{ action: 'enable' | 'disable'; previous_revision: string }>
 export type PaperclipSnapshot = {
+  owner_recovery_available?: unknown
   admission?: unknown
   integration: { state: 'blocked' | 'unknown' | 'verified'; reason?: unknown }
   projects: PaperclipProject[]
@@ -41,6 +42,15 @@ export type PaperclipSnapshot = {
 
 const record = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
+export function paperclipOwnerRecoveryAvailable(snapshot: PaperclipSnapshot | undefined): boolean {
+  return snapshot?.owner_recovery_available === true
+}
+
+export function confirmsPaperclipOwnerRecovery(value: unknown): boolean {
+  return record(value) && Object.keys(value).length === 2 && value.ok === true &&
+    record(value.result) && Object.keys(value.result).length === 1 && value.result.state === 'confirmed'
+}
+
 const nonempty = (value: unknown): value is string => typeof value === 'string' && value.trim().length > 0
 const localId = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{32}$/.test(value)
 const runId = (value: unknown): value is string =>
