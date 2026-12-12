@@ -53,6 +53,8 @@ jobs:
           php tests/php-versions.php
           php tests/php-mail-preview.php
           php tests/php-notifications.php
+      - name: Confirm one delayed Paperclip recovery receipt over local RPC
+        run: python3 -B tests/fixtures/paperclip-pc01/owner-recovery-rpc.py "$(command -v php)"
       - name: Backup scripts reject invalid inputs
         run: |
           if bash scripts/backup-project-db.sh 'unsafe/slug'; then

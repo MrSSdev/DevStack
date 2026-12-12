@@ -77,13 +77,15 @@ the previous active services are restored, and guarded by the same
 admission lock. A lost client never authorizes a second reset.
 `ExecStopPost` independently restores after launcher failure/SIGKILL;
 qualified service recovery is checked before issuing a success receipt.
-After restoring the units and rechecking the DB, the coordinator waits at
-most 16 seconds for verified HTTPS. The native transaction keeps its
-8-second runtime limit. The daemon waits up to 50 seconds for the
-coordinator's receipt and the recovery RPC allows 57 seconds, including
-fresh password verification. The systemd coordinator retains its 52-second
-runtime limit and 35-second stop budget; client timeout does not cancel
-its independent restoration.
+Each restore attempt has a shared 30-second monotonic deadline for unit
+inspection and starts, DB checks, verified HTTPS, and final admission.
+The HTTPS check gets at most 16 seconds of that budget, with two seconds
+reserved for admission and the witness. The native transaction keeps its
+8-second runtime limit. The daemon waits up to 45 seconds for the receipt.
+The recovery RPC has 53 seconds for the response plus up to three
+seconds to connect, within the panel's 60-second FastCGI read timeout.
+The systemd coordinator keeps its 52-second runtime and 35-second stop
+budget. A client timeout still allows independent restoration.
 Admission stays closed if restart/health is not proven. A previous manual
 off state stays off; an automatically restored open state receives a
 fresh revision. On a timeout or unknown commit do not retry automatically.

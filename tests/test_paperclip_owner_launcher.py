@@ -12,6 +12,7 @@ SOURCE = Path(__file__).resolve().parents[1] / 'integrations/paperclip/recover-o
 spec = spec_from_loader('fixed_recovery', SourceFileLoader('fixed_recovery', str(SOURCE)))
 launcher = module_from_spec(spec)
 spec.loader.exec_module(launcher)
+REAL_HEALTH_WAIT = launcher.require_healthy_before_reopen
 INITIAL = {'mode': 'open', 'revision': '0' * 32, 'targets': []}
 DB_WITNESS = 'a' * 32
 launcher.bind_units({key: f'fixture-{key}.service' for key in ('core', 'db', 'bridge', 'tls')})
@@ -23,7 +24,7 @@ class RestoreHealthDeadline(unittest.TestCase):
         with (patch.object(launcher.time, 'monotonic', side_effect=[0, deadline - .5, deadline]),
               patch.object(launcher, 'healthy') as healthy):
             with self.assertRaises(launcher.Refused):
-                launcher.require_healthy_before_reopen()
+                launcher.require_healthy_before_reopen(2 * deadline)
         healthy.assert_called_once_with(seconds=.5)
 
     def test_failed_attempt_cannot_sleep_past_the_deadline(self):
@@ -32,7 +33,7 @@ class RestoreHealthDeadline(unittest.TestCase):
               patch.object(launcher.time, 'sleep') as sleep,
               patch.object(launcher, 'healthy', side_effect=launcher.Refused) as healthy):
             with self.assertRaises(launcher.Refused):
-                launcher.require_healthy_before_reopen()
+                launcher.require_healthy_before_reopen(2 * deadline)
         healthy.assert_called_once_with(seconds=1)
         sleep.assert_called_once_with(.125)
 
@@ -63,7 +64,7 @@ class SystemdProperties(unittest.TestCase):
                           + [f'EnvironmentFiles={row}' for row in rows]) + '\n').encode()
 
     def capture(self, core_rows):
-        def show(action, *args):
+        def show(action, *args, **kwargs):
             self.assertEqual(action, 'show')
             unit = args[-1]
             return self.reply(unit, core_rows if unit == launcher.CORE else [])
@@ -170,7 +171,7 @@ class Bridge:
         assert self.lock_held
         self.admission_state = data.copy()
 
-    def properties(self, name):
+    def properties(self, name, *, seconds=5):
         active = self.state.get(name, 'inactive')
         return {
             'ActiveState': active,
@@ -207,7 +208,7 @@ class Bridge:
         inode = '2' if self.socket_replaced and self.state[launcher.CORE] == 'inactive' else '1'
         return {'device': '7', 'inode': inode}
 
-    def health(self):
+    def health(self, deadline=None):
         if self.unhealthy and any(action == 'start' for action, _ in self.actions):
             raise launcher.Refused('synthetic unavailable health')
 
@@ -286,7 +287,7 @@ class Model(unittest.TestCase):
         self.assertEqual(self.bridge.admission_state['mode'], 'open')
 
     def test_stopped_core_with_nonzero_control_pid_refuses_and_restores(self):
-        def properties(unit):
+        def properties(unit, **kwargs):
             item = self.bridge.properties(unit)
             if unit == launcher.CORE and item['ActiveState'] == 'inactive':
                 item['ControlPID'] = '8'
@@ -324,7 +325,7 @@ class Model(unittest.TestCase):
                 self.bridge.stale_cgroup = stale_cgroup
                 self.diagnostic.reset_mock()
 
-                def properties(unit, *, stop_result=False):
+                def properties(unit, *, stop_result=False, seconds=5):
                     item = self.bridge.properties(unit)
                     if unit in relays:
                         pid, invocation = relays[unit]
@@ -429,6 +430,57 @@ class Model(unittest.TestCase):
         launcher.restore(self.board, self.sessions, self.pilot)
         self.assertEqual(self.bridge.admission_state['mode'], 'open')
         self.assertFalse(self.witness.exists())
+
+    def test_slow_starts_share_one_budget_and_restore_only_can_finish(self):
+        launcher.fence_and_record(launcher.capture(), self.board, self.sessions, self.pilot)
+        self.bridge.state.update(dict.fromkeys(launcher.RESTARTABLE, 'inactive'))
+        now = 0
+
+        def start(action, unit, *, seconds):
+            nonlocal now
+            self.assertEqual(action, 'start')
+            self.assertGreaterEqual(seconds, 8.5)
+            now += 8.5
+            self.bridge.system(action, unit)
+
+        def unhealthy(*, seconds):
+            nonlocal now
+            self.assertEqual(seconds, 2.5)
+            now += seconds
+            raise launcher.Refused
+
+        with (patch.object(launcher.time, 'monotonic', side_effect=lambda: now),
+              patch.object(launcher, 'systemctl', side_effect=start),
+              patch.object(launcher, 'require_healthy_before_reopen', REAL_HEALTH_WAIT),
+              patch.object(launcher, 'healthy', side_effect=unhealthy) as health):
+            with self.assertRaises(launcher.Refused):
+                launcher.restore(self.board, self.sessions, self.pilot)
+        health.assert_called_once_with(seconds=2.5)
+        self.assertEqual(now, 28)
+        self.assertEqual(self.bridge.admission_state['mode'], 'off')
+        self.assertTrue(self.witness.exists())
+        launcher.restore(self.board, self.sessions, self.pilot)
+        launcher.restore(self.board, self.sessions, self.pilot)
+        self.assertFalse(self.witness.exists())
+        self.assertEqual(self.bridge.actions, [('start', unit) for unit in launcher.RESTARTABLE])
+
+    def test_expired_final_lock_cannot_reopen_admission(self):
+        launcher.fence_and_record(launcher.capture(), self.board, self.sessions, self.pilot)
+        now = 0
+
+        @contextmanager
+        def late_lock(deadline):
+            nonlocal now
+            self.assertEqual(deadline, 2)
+            now = launcher.RESTORE_SECONDS
+            yield
+
+        with (patch.object(launcher.time, 'monotonic', side_effect=lambda: now),
+              patch.object(self.board, 'operation_lock', late_lock)):
+            with self.assertRaises(launcher.Refused):
+                launcher.restore(self.board, self.sessions, self.pilot)
+        self.assertEqual(self.bridge.admission_state['mode'], 'off')
+        self.assertTrue(self.witness.exists())
 
 
 if __name__ == '__main__':

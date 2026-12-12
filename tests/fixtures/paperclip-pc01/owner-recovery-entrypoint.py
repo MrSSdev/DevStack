@@ -195,10 +195,10 @@ def orchestrate(launcher, root, config, commit):
     hold = root / 'hold-core'
     https = None
 
-    def observe_health_wait():
+    def observe_health_wait(deadline):
         assert state['mode'] == 'off' and launcher.WITNESS.is_file()
         health_started.append(time.monotonic())
-        require_health()
+        require_health(deadline)
 
     def run(args, *, seconds=5, request=None):
         nonlocal https

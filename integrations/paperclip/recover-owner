@@ -33,6 +33,8 @@ UNIT = re.compile(r'[a-z0-9][a-z0-9_-]{0,80}\.service\Z', re.ASCII)
 ACCOUNT = re.compile(r'[a-z_][a-z0-9_-]{0,30}\Z', re.ASCII)
 SAFE_PATH = re.compile(r'/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\Z', re.ASCII)
 RESTORE_HEALTH_SECONDS = 16
+RESTORE_SECONDS = 30
+RESTORE_FINAL_SECONDS = 2
 
 
 class Refused(RuntimeError):
@@ -114,7 +116,7 @@ def systemctl(*args, seconds=5):
     return run(['/usr/bin/systemctl', '--no-ask-password', *args], seconds=seconds)
 
 
-def properties(unit, *, stop_result=False):
+def properties(unit, *, stop_result=False, seconds=5):
     fields = (
         'Id', 'LoadState', 'ActiveState', 'SubState', 'MainPID', 'ControlPID', 'ControlGroup',
         'InvocationID', 'User', 'WorkingDirectory', 'Requires', 'Wants', 'BindsTo',
@@ -123,7 +125,7 @@ def properties(unit, *, stop_result=False):
     )
     if stop_result:
         fields += ('Result', 'ExecMainPID', 'ExecMainCode', 'ExecMainStatus', 'ExecMainExitTimestampMonotonic')
-    output = systemctl('show', '--no-pager', '-p', ','.join(fields), unit).decode('utf-8')
+    output = systemctl('show', '--no-pager', '-p', ','.join(fields), unit, seconds=seconds).decode('utf-8')
     data = {}
     for line in output.splitlines():
         key, separator, value = line.partition('=')
@@ -258,15 +260,16 @@ def native_job(config, payload, preflight):
     return run(args, seconds=12, request=payload)
 
 
-def stop_native():
+def stop_native(deadline):
+    seconds = restore_time_left(deadline, 5)
     try:
-        state = properties(NATIVE_JOB)
+        state = properties(NATIVE_JOB, seconds=seconds)
     except Refused:
         # Absence of the transient unit is acceptable only if no cgroup remains.
         state = None
     if state is not None and (state['ActiveState'] not in ('inactive', 'failed')
                               or state['MainPID'] != '0' or state['ControlPID'] != '0'):
-        systemctl('stop', NATIVE_JOB, seconds=6)
+        systemctl('stop', NATIVE_JOB, seconds=restore_time_left(deadline, 6))
     require(cgroup_empty('/system.slice/' + NATIVE_JOB))
 
 
@@ -360,8 +363,8 @@ def witness(values, fence, temporary):
     }
 
 
-def unchanged_db(expected):
-    item = properties(DB)
+def unchanged_db(expected, *, seconds=5):
+    item = properties(DB, seconds=seconds)
     require(item['ActiveState'] == 'active' and item['SubState'] == 'running'
             and item['InvocationID'] == expected)
 
@@ -427,13 +430,18 @@ def report_failure(stage, write):
         pass
 
 
-def require_healthy_before_reopen():
-    deadline = time.monotonic() + RESTORE_HEALTH_SECONDS
+def restore_time_left(deadline, limit):
+    remaining = deadline - time.monotonic()
+    require(remaining > 0)
+    return min(limit, remaining)
+
+
+def require_healthy_before_reopen(restore_deadline):
+    deadline = min(restore_deadline, time.monotonic() + RESTORE_HEALTH_SECONDS)
     while True:
-        remaining = deadline - time.monotonic()
-        require(remaining > 0)
+        seconds = restore_time_left(deadline, 3)
         try:
-            healthy(seconds=min(3, remaining))
+            healthy(seconds=seconds)
         except (Refused, subprocess.TimeoutExpired):
             remaining = deadline - time.monotonic()
             if remaining > 0:
@@ -449,25 +457,25 @@ def require_owned_fence(saved, admission):
     require(expected['mode'] == 'off' and admission.read() == expected)
 
 
-def restore_services(saved):
-    stop_native()  # If an inner run lost its caller, finish killing before serving auth.
-    unchanged_db(saved['database_invocation'])
+def restore_services(saved, deadline):
+    stop_native(deadline)  # If an inner run lost its caller, finish killing before serving auth.
+    unchanged_db(saved['database_invocation'], seconds=restore_time_left(deadline, 5))
     active = saved['active']
     require(isinstance(active, list) and active and active[0] == CORE
             and active == [unit for unit in RESTARTABLE if unit in active])
     for unit in RESTARTABLE:
-        state = properties(unit)['ActiveState']
+        state = properties(unit, seconds=restore_time_left(deadline, 5))['ActiveState']
         require(state in ('active', 'inactive', 'failed'))
         if unit in active and state != 'active':
-            systemctl('start', unit, seconds=10)
+            systemctl('start', unit, seconds=restore_time_left(deadline, 10))
     for unit in RESTARTABLE:
-        item = properties(unit)
+        item = properties(unit, seconds=restore_time_left(deadline, 5))
         require(item['ActiveState'] == ('active' if unit in active else 'inactive'))
         if unit in active:
             require(item['SubState'] == 'running' and int(item['MainPID']) > 0)
-    unchanged_db(saved['database_invocation'])
+    unchanged_db(saved['database_invocation'], seconds=restore_time_left(deadline, 5))
     if TLS in active:
-        require_healthy_before_reopen()
+        require_healthy_before_reopen(deadline)
 
 
 def gate_idle(admission, sessions, pilot):
@@ -514,22 +522,29 @@ def load_witness(sessions, pilot):
 
 
 def restore(admission, sessions, pilot):
+    deadline = time.monotonic() + RESTORE_SECONDS
     saved = load_witness(sessions, pilot)
     if saved is None:
         return
-    restore_services(saved)
-    with admission.operation_lock(time.monotonic() + 2):
+    # Reserve time for the final admission lock and protected witness before
+    # starting or probing any unit. ExecStopPost has a 35-second stop budget.
+    restore_services(saved, deadline - RESTORE_FINAL_SECONDS)
+    with admission.operation_lock(min(deadline, time.monotonic() + RESTORE_FINAL_SECONDS)):
+        require(time.monotonic() < deadline)
         original, own = saved['prior_fence'], saved['temporary_revision']
         present = admission.read()
         if own is not None and present == {'mode': 'off', 'revision': own, 'targets': []}:
             gate_idle(admission, sessions, pilot)
+            require(time.monotonic() < deadline)
             # Never revive queued requests holding the old open revision.
             opened = {'mode': 'open', 'revision': secrets.token_hex(16), 'targets': []}
             admission.save(opened)
             require(admission.read() == opened)
-        elif present != original:
-            # Somebody else changed admission independently: never overwrite it.
-            require(present['revision'] != own)
+        else:
+            if present != original:
+                # Somebody else changed admission independently: never overwrite it.
+                require(present['revision'] != own)
+            require(time.monotonic() < deadline)
         WITNESS.unlink()
         sessions.sync_directory(RUNTIME)
 

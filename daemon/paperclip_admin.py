@@ -62,7 +62,7 @@ RECOVERY_LAUNCHER = Path('/opt/devstack/paperclip-native/recover-owner')
 RECOVERY_ENROLLMENT = Path('/etc/devstack/paperclip-owner-recovery.json')
 # Leave the systemd-owned job and ExecStopPost independent of the client.
 # The PHP recovery RPC also allows for the preceding 4-second verifier.
-RECOVERY_TIMEOUT = 50
+RECOVERY_TIMEOUT = 45
 RECOVERY_PROBE_TIMEOUT = 3
 RECOVERY_PROBE_SECONDS = 30
 RECOVERY_REPLY_BYTES = 64
