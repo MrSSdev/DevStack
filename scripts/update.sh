@@ -148,6 +148,14 @@ hosts_opt_in="$local_notification_status"
 if [[ "$windows_local" -eq 1 ]]; then hosts_opt_in=enabled; fi
 /usr/bin/python3 -I -S -B scripts/check-windows-hosts-cutover.py "$hosts_opt_in"
 
+# Check as the ordinary operator before allowing Windows side effects. The
+# privileged updater repeats this check under its own deployment locks.
+if [[ "$windows_local" -eq 1 ]] &&
+   ! /usr/bin/python3 -I -S -B "$root/scripts/devstack-baseline.py" validate-update-source; then
+  echo 'Installed Core source preflight failed; notification timer and Windows component were not changed.' >&2
+  exit 1
+fi
+
 echo '[2/5] Running Python and PHP unit tests and security scan...'
 python3 -m unittest discover -s tests -v
 php tests/php-security.php
