@@ -227,6 +227,8 @@ class PendingNativeStartTests(unittest.TestCase):
         target.stopped, target.reservation, target.prepared = Event(), None, None
         target.expiry = int(time.time() * 1000) + 10_000
         target.lease_deadline_ns = fixture_lease_deadline(10)
+        target._lifetime_owner = ('devstack-paperclip-native@fixture.service', 'a' * 32)
+        self.enterContext(patch('paperclip_native_lifetime.verify_lifetime_owner'))
         task = self.assignment
         target.scope = dict(companyId=task.company_id, environmentId=task.environment_id,
                             issueId=task.issue_id, agentId=task.agent_id, runId=task.run_id)

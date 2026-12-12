@@ -398,7 +398,9 @@ class NativeOwnerTests(unittest.TestCase):
         policy = {'company_id': scope['companyId'], 'agent_id': scope['agentId']}
         settings = {'runner_user': 'fixture-runner', 'core_user': 'fixture-core'}
         accounts = {'fixture-runner': SimpleNamespace(pw_uid=1200), 'fixture-core': SimpleNamespace(pw_uid=1201)}
-        with (patch.object(installed, 'RUNTIME', root), patch.object(installed, 'load_policy', return_value=policy),
+        guard = ('devstack-paperclip-native@fixture.service', 'a' * 32)
+        with (patch.object(installed, 'require_lifetime_owner', return_value=guard),
+              patch.object(installed, 'RUNTIME', root), patch.object(installed, 'load_policy', return_value=policy),
               patch.object(installed, 'verify_local_profile'), patch.object(installed, 'protected_parents'),
               patch.object(installed, 'protected_control'), patch.object(installed.pwd, 'getpwnam', side_effect=accounts.get)):
             with self.assertRaisesRegex(ValueError, 'requires reconciliation'):
