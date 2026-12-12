@@ -2,6 +2,7 @@
 """Seal or verify a protected installed-code backup of the reviewed #57 baseline."""
 import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
@@ -20,8 +21,30 @@ BASELINE = '58be629590a30d64a7dba327c39adc7151c0789a1185b2fabc18c40501f9f6ec'
 # Same installed-file digest format for the session-aware a8e7fc9 release.
 # It is used only to recognize legacy cache during an upgrade.
 SESSION_BASELINE = '25026a6ce6cd02423a55e63504c89677dd90f7072b8e2a98517e03ec5ca34fdf'
+# Exact reviewed 702005bf predecessor. The tracked digest comes from its Git
+# release inventory, the public build and record from the verified deployment.
+CORE_702 = '702005bf1b4afca44397b1a50339b3b41b5c542c'
+CORE_702_TRACKED = '296efa4c715bcaf712a9083955db3370004964dae1c88055a4c0052e0fbf4724'
+CORE_702_PUBLIC = '4200510fb79b3f7c27c3927fbd7b2b8be16ab1679b041f3f8275a356f9a4e853'
+CORE_702_RECORD = '5e553f3304b3e3fa05991df518f03545dd6540dd0795cfbf9e308ed653fbd9d2'
+CORE_702_STATIC = frozenset('public/' + name for name in (
+    'index.html', 'sw.js', 'manifest.webmanifest', 'pwa/icon-192.png',
+    'pwa/icon-512.png', 'pwa/devstack.svg',
+))
+RECOVERY_LAUNCHER = 'paperclip-native/recover-owner'
+# Exact optional assets previously installed with this deployment. The Runner
+# matches the protected provider pin; the recovery launcher is from 776e085b.
+CORE_702_OPTIONAL = {
+    'paperclip-native/paperclip-runnerd': (0o755, 'b9c10c7a4db1030b11e28a756556866ec1e677edebb86573d9c37b6bcc94b575'),
+    RECOVERY_LAUNCHER: (0o755, '70493793a2575b4a4fd8472f5ef7596a9a13918b1afb01a450b67e5defc2e9f4'),
+    'paperclip-native/package.json': (0o644, '6e85e90a5675d3032d89d0b1c41b33f7ba78c275e7c39b407b39bfd3b2818d4a'),
+    'paperclip-native/dist/manifest.js': (0o644, '113d5ff1954657d386afefcb17a47a7dc08a1c29a5dc6797269a8815958a1656'),
+    'paperclip-native/dist/worker.js': (0o644, 'b0205c7f39c50cc7f92a657e47af7b2c17170f9f246728dee89b1a95edcbbcfe'),
+}
 SEAL = 'baseline-42d4817.sha256'
 ASSET_TYPES = {'.js', '.css', '.svg', '.woff2', '.woff', '.png', '.jpg', '.webp', '.map', '.ico'}
+RELEASE_VERSION = re.compile(r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)'
+                             r'(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?\Z')
 MAX_ENTRIES = 1024
 MAX_BYTES = 64 * 1024 * 1024
 CACHE_MODULES = {
@@ -38,6 +61,8 @@ CACHE_MODULES = {
 }
 CACHE_NAME = re.compile(r'([a-z_]+)\.' + re.escape(sys.implementation.cache_tag)
                         + r'(?:\.opt-[12])?\.pyc\Z')
+CORE_702_CACHE_NAME = re.compile(r'([a-z_][a-z_0-9]*)\.' + re.escape(sys.implementation.cache_tag)
+                                 + r'(?:\.opt-[12])?\.pyc\Z')
 MAX_CACHE_BYTES = 4 * 1024 * 1024
 
 
@@ -56,7 +81,7 @@ def walk_error(error):
     raise error
 
 
-def protected_tree(tree, *, omit=frozenset()):
+def protected_tree(tree, *, omit=frozenset(), executables=frozenset()):
     for parent in reversed(tree.parents):
         protected(parent, directory=True)
     protected(tree, directory=True, mode=0o755)
@@ -81,7 +106,7 @@ def protected_tree(tree, *, omit=frozenset()):
                 protected(path, directory=True, mode=0o755)
                 entries.append((relative + '/', b''))
                 continue
-            info = protected(path, directory=False, mode=0o644)
+            info = protected(path, directory=False, mode=0o755 if relative in executables else 0o644)
             total += info.st_size
             if total > MAX_BYTES:
                 raise ValueError('Baseline tree exceeds the size limit')
@@ -122,6 +147,64 @@ def baseline_digest(tree):
     return fingerprint(entries)
 
 
+def read_release_record(tree):
+    for parent in reversed((tree, *tree.parents)):
+        protected(parent, directory=True)
+    record_path = tree / 'core-release.json'
+    if not 0 < protected(record_path, directory=False, mode=0o644).st_size <= 4096:
+        raise ValueError('Invalid installed Core release record size')
+    record = record_path.read_bytes()
+    try:
+        release = json.loads(record)
+    except ValueError as error:
+        raise ValueError('Invalid installed Core release record') from error
+    fields = {'schema', 'version', 'source', 'revision', 'indexSha256'}
+    if not isinstance(release, dict) or set(release) != fields:
+        raise ValueError('Invalid installed Core release record')
+    version, source, revision, index = (release[key] for key in ('version', 'source', 'revision', 'indexSha256'))
+    if (type(release['schema']) is not int or release['schema'] != 1
+            or not isinstance(version, str) or len(version) > 80 or not RELEASE_VERSION.fullmatch(version)
+            or not isinstance(index, str) or not re.fullmatch(r'[0-9a-f]{64}', index)
+            or not (source == 'git' and isinstance(revision, str) and re.fullmatch(r'[0-9a-f]{40}', revision)
+                    or source in ('modified', 'unknown') and revision is None)):
+        raise ValueError('Invalid installed Core release record')
+    protected(tree / 'public', directory=True)
+    index_path = tree / 'public/index.html'
+    if not 0 < protected(index_path, directory=False, mode=0o644).st_size <= MAX_BYTES:
+        raise ValueError('Invalid installed Core index size')
+    with index_path.open('rb') as stream:
+        if hashlib.file_digest(stream, 'sha256').hexdigest() != index:
+            raise ValueError('Installed Core index differs from its release record')
+    return record, release
+
+
+def reviewed_core_tree(tree, *, omit=frozenset(), release_record=None):
+    record, release = release_record if release_record is not None else read_release_record(tree)
+    if hashlib.sha256(record).hexdigest() != CORE_702_RECORD:
+        raise ValueError('Cached Core release record does not match the reviewed predecessor')
+    executables = {name for name, (mode, _) in CORE_702_OPTIONAL.items() if mode == 0o755}
+    files, entries = protected_tree(tree, omit=omit, executables=executables)
+    if (files.get('core-release.json', b'').hex() != CORE_702_RECORD or release['revision'] != CORE_702
+            or release['source'] != 'git'
+            or release['indexSha256'] != files.get('public/index.html', b'').hex()):
+        raise ValueError('Cached Core release record or index does not match the reviewed predecessor')
+
+    optional = files.keys() & CORE_702_OPTIONAL.keys()
+    if any(files[name].hex() != CORE_702_OPTIONAL[name][1] for name in optional):
+        raise ValueError('Cached Core optional asset does not match the reviewed predecessor')
+    rendered = files.keys() & CORE_702_STATIC
+    rendered |= {name for name in files if Path(name).parent.as_posix() == 'public/assets'
+                 and Path(name).suffix in ASSET_TYPES}
+    tracked = files.keys() - rendered - optional - {'core-release.json'}
+    if (fingerprint((name, files[name]) for name in tracked) != CORE_702_TRACKED
+            or fingerprint((name, files[name]) for name in rendered) != CORE_702_PUBLIC):
+        raise ValueError('Cached Core payload does not match the reviewed predecessor')
+    expected_dirs = {part.as_posix() + '/' for name in files for part in Path(name).parents if part != Path('.')}
+    if any(name.endswith('/') and name not in expected_dirs and name != 'backend/' for name, _ in entries):
+        raise ValueError('Unexpected directory in the reviewed cached Core')
+    return files, entries
+
+
 def cache_paths(tree):
     paths = []
     for directory, dirs, names in os.walk(tree, followlinks=False, onerror=walk_error):
@@ -144,12 +227,7 @@ def cache_stamp(info):
             info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def legacy_snapshot(tree):
-    paths = cache_paths(tree)
-    if not paths:
-        return None
-    if paths - CACHE_MODULES.keys():
-        raise ValueError('Unrecognized Python cache path in installed code')
+def reject_mounts(tree):
     # This migration supports ordinary files in the installed filesystem.
     # Mounts on or beneath the tree (including same-device binds) are ambiguous.
     tree_bytes = os.fsencode(tree)
@@ -158,25 +236,47 @@ def legacy_snapshot(tree):
             mount = line.split()[4]
             if mount == tree_bytes or mount.startswith(tree_bytes + b'/'):
                 raise ValueError('Mounted entries in a cached installation require review')
+
+
+def legacy_snapshot(tree):
+    release_record = None
+    if os.path.lexists(tree / 'core-release.json') or os.path.lexists(tree / 'scripts/core-release.py'):
+        release_record = read_release_record(tree)
+    paths = cache_paths(tree)
+    if not paths:
+        return None
+    if paths - CACHE_MODULES.keys():
+        raise ValueError('Unrecognized Python cache path in installed code')
+    reject_mounts(tree)
     for relative in paths:
         info = protected(tree / relative, directory=True)
         if stat.S_IMODE(info.st_mode) not in (0o700, 0o755):
             raise ValueError('Unexpected Python cache directory permissions')
-    files, entries = protected_tree(tree, omit=paths)
-    release = installed_release(tree, files)
+    if release_record is not None:
+        files, entries = reviewed_core_tree(tree, omit=paths, release_record=release_record)
+        release = CORE_702
+    else:
+        files, entries = protected_tree(tree, omit=paths)
+        release = installed_release(tree, files)
     if release is None:
         raise ValueError('Cached installation differs from the recognized #57/#58 code')
+    cache_name = CORE_702_CACHE_NAME if release == CORE_702 else CACHE_NAME
     cache_entries = []
     for relative in sorted(paths):
         directory = tree / relative
         before = cache_stamp(protected(directory, directory=True))
         children = list(directory.iterdir())
-        if len(children) > len(CACHE_MODULES[relative]) * 3:
+        modules = CACHE_MODULES[relative]
+        if release == CORE_702:
+            # Only adjacent Python sources authenticated by the pinned inventory.
+            modules = {Path(name).stem for name in files if name.endswith('.py')
+                       and Path(name).parent == Path(relative).parent}
+        if len(children) > len(modules) * 3:
             raise ValueError('Unexpected contents in the Python cache directory')
         for path in children:
-            match = CACHE_NAME.fullmatch(path.name)
+            match = cache_name.fullmatch(path.name)
             source = (Path(relative).parent / (match[1] + '.py')).as_posix() if match else None
-            if not match or match[1] not in CACHE_MODULES[relative] or source not in files:
+            if not match or match[1] not in modules or source not in files:
                 raise ValueError('Unrecognized Python cache entry: ' + path.relative_to(tree).as_posix())
             info = protected(path, directory=False)
             if (stat.S_IMODE(info.st_mode) not in (0o600, 0o644)
@@ -204,7 +304,8 @@ def legacy_snapshot(tree):
     if cache_paths(tree) != paths:
         raise ValueError('Installed Python cache inventory changed while being checked')
     code = fingerprint(entries)
-    token = 'legacy-' + fingerprint([('installed-tree', bytes.fromhex(code)), *cache_entries])
+    prefix = 'reviewed-cache-' if release == CORE_702 else 'legacy-'
+    token = prefix + fingerprint([('installed-tree', bytes.fromhex(code)), *cache_entries])
     return release, paths, code, token
 
 
@@ -215,7 +316,7 @@ def capture_update(tree, target):
         require_clean(target)
         token = 'clean'
     else:
-        _, directories, code, token = snapshot
+        release, directories, code, token = snapshot
 
         def omit(directory, names):
             return {name for name in names
@@ -225,7 +326,12 @@ def capture_update(tree, target):
         # open a legacy .pyc as code or modify the original installation.
         shutil.copytree(tree, target, symlinks=True, ignore=omit)
         require_clean(target)
-        if fingerprint(protected_tree(target)[1]) != code:
+        if release == CORE_702:
+            reject_mounts(target)
+            _, entries = reviewed_core_tree(target)
+        else:
+            _, entries = protected_tree(target)
+        if fingerprint(entries) != code:
             raise ValueError('Installed source changed while making the protected backup')
     verify_update_source(tree, token)
     return token
@@ -264,8 +370,10 @@ def updater_stage(location):
 
 
 def main(argv):
-    if os.geteuid() != 0 or not sys.flags.isolated or not sys.flags.no_site:
-        raise ValueError('Run the baseline verifier as root with python3 -I -S')
+    if not sys.flags.isolated or not sys.flags.no_site:
+        raise ValueError('Run the baseline verifier with python3 -I -S')
+    if os.geteuid() != 0 and argv != ['validate-update-source']:
+        raise ValueError('This baseline operation requires root')
     match argv:
         case ['verify-installed']:
             snapshot = legacy_snapshot(INSTALLED)
@@ -280,7 +388,10 @@ def main(argv):
         case ['validate-update-source']:
             snapshot = legacy_snapshot(INSTALLED)
             if snapshot is not None:
-                print(f'Verified #{snapshot[0]} source and recognized legacy Python cache')
+                if snapshot[0] == CORE_702:
+                    print(f'Verified {CORE_702[:8]} source and recognized Python cache')
+                else:
+                    print(f'Verified #{snapshot[0]} source and recognized legacy Python cache')
         case ['verify-update-source', token]:
             verify_update_source(INSTALLED, token)
         case ['check-clean', location]:

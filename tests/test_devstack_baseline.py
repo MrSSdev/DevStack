@@ -1,9 +1,12 @@
+from contextlib import nullcontext
 import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import py_compile
 import re
+import stat
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -18,11 +21,52 @@ protected_path = baseline.protected
 
 
 class CoreUpdateRenameRollbackTests(unittest.TestCase):
+    def test_staging_preserves_protected_runner_and_only_the_pinned_recovery_launcher(self):
+        updater = (Path(__file__).resolve().parents[1] / 'scripts/apply-update.sh').read_text()
+        start = updater.index('  kept_executables=()')
+        end = updater.index('\nfi', start)
+        pinned = baseline.CORE_702_OPTIONAL[baseline.RECOVERY_LAUNCHER][1]
+        launcher = b'synthetic approved launcher'
+        body = updater[start:end].replace('/opt/devstack', '$fixture/source').replace(
+            pinned, hashlib.sha256(launcher).hexdigest())
+        harness = r'''
+set -Eeuo pipefail
+stage_dir=$fixture/stage
+protected_code_file() { [[ -f "$1" && ! -L "$1" && "$(stat -c '%h' "$1")" == 1 ]]; }
+stat() {
+  if [[ "$2" == '%a %g' ]]; then printf '%s 0\n' "$(command stat -c '%a' "${*: -1}")"
+  else command stat "$@"; fi
+}
+chown() { :; }
+'''
+        for approved in (True, False):
+            with self.subTest(approved=approved), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                for directory in ('source', 'stage'):
+                    folder = root / directory / 'paperclip-native'
+                    folder.mkdir(parents=True)
+                    for name, content in (
+                        ('paperclip-runnerd', b'synthetic Runner'),
+                        ('recover-owner', launcher if approved else b'different launcher'),
+                    ):
+                        path = folder / name
+                        path.write_bytes(content)
+                        path.chmod(0o755)
+                result = subprocess.run(['/bin/bash', '-s'], input=harness + body, timeout=5,
+                                        text=True, capture_output=True, env={**os.environ, 'fixture': work})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                staged = root / 'stage/paperclip-native'
+                self.assertEqual(stat.S_IMODE((staged / 'paperclip-runnerd').stat().st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE((staged / 'recover-owner').stat().st_mode),
+                                 0o755 if approved else 0o644)
+
     def test_exact_previous_payload_is_required_before_resuming_rollback_operations(self):
         updater = (Path(__file__).resolve().parents[1] / 'scripts/apply-update.sh').read_text()
         functions = ('payload_identity', 'helper_unit_is_protected', 'restore_helper_unit', 'rollback')
         rollback = '\n'.join(re.search(rf'^{name}\(\) \{{\n.*?^\}}', updater, re.M | re.S)[0]
                              for name in functions).replace('/opt/devstack', '"$fixture/current"')
+        cache_capture = re.search(r'^if \[\[ "\$source_snapshot" == legacy-\* \]\]; then\n.*?^fi',
+                                  updater, re.M | re.S)[0]
         self.assertIn('old_moved=1\nmv -T -- /opt/devstack "$prior_dir"', updater)
         # Run the actual rollback with real temporary directory renames and an
         # entirely simulated service manager, ownership and source verifier.
@@ -33,15 +77,23 @@ old_moved=1; helper_stopped=1; core_unit_changed=0; notice_units_created=0; noti
 browser_disarm_started=0; unit_tmp=''; project_lock_fd=7; executor_lock_fd=8
 browser_publication_release=''; browser_migration_receipt=$backup_dir/browser-local.pending
 payload_before_rename=$(payload_identity "$fixture/current")
+prior_release_inode=$(stat -c '%d:%i' "$fixture/current/revision")
 notice_payload_before_update=$payload_before_rename
 staged_payload_before_rename=$(payload_identity "$stage_dir")
 next_unit_digest=$(sha256sum < "$backup_dir/devstackd.service.next")
 rollback_unit_digest=$(sha256sum < "$backup_dir/devstackd.service.rollback")
 case "$scenario" in
-  moved|swapped|foreign-target) mv "$fixture/current" "$prior_dir";;
+  reviewed-cache-swapped)
+    source_snapshot=reviewed-cache-fixture
+    eval "$cache_capture" || exit 99
+    [[ ! -e "$clean_prior_dir" ]] || exit 99
+    ;;
 esac
 case "$scenario" in
-  swapped) mv "$stage_dir" "$fixture/current"; core_unit_changed=1;;
+  moved|swapped|foreign-target|reviewed-cache-swapped) mv "$fixture/current" "$prior_dir";;
+esac
+case "$scenario" in
+  swapped|reviewed-cache-swapped) mv "$stage_dir" "$fixture/current"; core_unit_changed=1;;
   foreign-target) mkdir "$fixture/current";;
   symlink-prior) ln -s "$fixture/missing" "$prior_dir";;
   changed-source) printf tampered > "$fixture/current/revision";;
@@ -49,7 +101,7 @@ case "$scenario" in
   changed-backup) printf tampered > "$backup_dir/devstackd.service.rollback";;
 esac
 case "$scenario" in
-  refused|moved|foreign-target|symlink-prior|changed-source|staging-failed|no-snapshot|unsafe-notifier)
+  refused|moved|foreign-target|symlink-prior|changed-source|staging-failed|no-snapshot|unsafe-notifier|reviewed-cache-swapped)
     browser_disarm_started=1; notice_timer_was_active=1
     printf 'prior browser witness' > "$backup_dir/panel-domains.before.json"
     ;;
@@ -82,10 +134,15 @@ helper_unit_changed() { cat "$1" > "$unit_path"; echo normalized >> "$fixture/ev
 restart_helper() { [[ $(cat "$unit_path") == safe ]] || return 1; echo restart >> "$fixture/events"; }
 restore_native_socket() { :; }
 protected_code_file() { [[ "$scenario" != unsafe-notifier ]]; }
-browser_step() { printf 'browser:%s\n' "$2" >> "$fixture/events"; }
+browser_step() {
+  if [[ "$scenario" == reviewed-cache-swapped && "$2" == restore ]]; then
+    [[ "$(stat -c '%d:%i' "$fixture/current/revision")" == "$prior_release_inode" ]] || return 1
+  fi
+  printf 'browser:%s\n' "$2" >> "$fixture/events"
+}
 rollback 71
 '''
-        for scenario in ('refused', 'moved', 'swapped', 'foreign-target', 'symlink-prior', 'changed-source',
+        for scenario in ('refused', 'moved', 'swapped', 'reviewed-cache-swapped', 'foreign-target', 'symlink-prior', 'changed-source',
                          'changed-unit', 'changed-backup', 'staging-failed', 'no-snapshot', 'unsafe-notifier'):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as work:
                 root = Path(work)
@@ -99,17 +156,20 @@ rollback 71
                                               'assert sys.argv[1:] == ["verify-update-source", "verified"]\n'
                                               'assert (Path(os.environ["fixture"]) / "current/revision").read_text() == "known"\n')
                 proc = subprocess.run(['/bin/bash', '-s'], input=rollback + '\n' + harness, text=True,
-                                      env={**os.environ, 'fixture': work, 'scenario': scenario},
+                                      env={**os.environ, 'fixture': work, 'scenario': scenario,
+                                           'cache_capture': cache_capture},
                                       capture_output=True, timeout=5)
                 self.assertEqual(proc.returncode, 71, proc.stderr)
                 events = (root / 'events').read_text().splitlines() if (root / 'events').exists() else []
-                if scenario in ('refused', 'moved', 'swapped'):
+                if scenario in ('refused', 'moved', 'swapped', 'reviewed-cache-swapped'):
                     expected = ['normalized', 'restart']
-                    if scenario in ('refused', 'moved'):
+                    if scenario in ('refused', 'moved', 'reviewed-cache-swapped'):
                         expected += ['browser:restore', 'timer-start']
                     expected += ['browser:notify']
                     self.assertEqual(events, expected, proc.stderr)
                     self.assertEqual((root / 'current/revision').read_text(), 'known')
+                    if scenario == 'reviewed-cache-swapped':
+                        self.assertIn('Verified cached predecessor', proc.stdout)
                 elif scenario == 'staging-failed':
                     self.assertEqual(events, ['browser:restore', 'timer-start', 'browser:notify'], proc.stderr)
                 elif scenario in ('no-snapshot', 'unsafe-notifier'):
@@ -126,6 +186,11 @@ rollback 71
     def test_windows_wrapper_transfers_ownership_only_at_root_handoff(self):
         updater = (Path(__file__).resolve().parents[1] / 'scripts/update.sh').read_text()
         start = updater.index('if [[ "$windows_local" -eq 1 ]]; then\n  echo \'[Windows] Preparing')
+        preflight = re.search(r'^if \[\[ "\$windows_local" -eq 1 \]\] &&\n'
+                              r'   ! /usr/bin/python3 [^\n]* validate-update-source; then\n.*?^fi',
+                              updater, re.M | re.S)[0]
+        self.assertLess(updater.index(preflight), updater.index("echo '[2/5]"))
+        preflight = preflight.replace('/usr/bin/python3', '"$fixture/preflight-python"')
         wrapper = updater[start:].replace('/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe',
                                           '$fixture/powershell').replace(
                                               '/mnt/c/DevStack/LocalNotifications/DevStack.Notifications.exe',
@@ -165,6 +230,7 @@ sudo() {
 '''
         paused = 'root:--notification-timer-paused'
         cases = {
+            'invalid-source': (1, []),
             'stop-failed': (1, ['stop', 'wrapper-start']),
             'installer-failed': (1, ['stop', 'installer', 'wrapper-start']),
             'sudo-refused': (1, ['stop', 'installer', paused]),
@@ -176,6 +242,12 @@ sudo() {
         for scenario, (code, events) in cases.items():
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as work:
                 root = Path(work)
+                preflight_python = root / 'preflight-python'
+                preflight_python.write_text('#!/bin/bash\n'
+                                            '[[ "$*" == "-I -S -B $fixture/scripts/devstack-baseline.py validate-update-source" ]] || exit 99\n'
+                                            'echo source-preflight >> "$fixture/events"\n'
+                                            '[[ "$scenario" != invalid-source ]]\n')
+                preflight_python.chmod(0o700)
                 launcher = root / 'powershell'
                 launcher.write_text('#!/bin/bash\nif [[ "$*" == *CleanupLegacy ]]; then\n'
                                     '  echo cleanup >> "$fixture/events"\nelse\n'
@@ -183,11 +255,12 @@ sudo() {
                                     '  [[ "$scenario" != installer-failed ]] || exit 1\n'
                                     '  touch "$fixture/launcher"\nfi\n')
                 launcher.chmod(0o700)
-                proc = subprocess.run(['/bin/bash', '-s'], input=harness + wrapper, text=True,
+                proc = subprocess.run(['/bin/bash', '-s'], input=harness + preflight + '\n' + wrapper, text=True,
                                       env={**os.environ, 'fixture': work, 'scenario': scenario},
                                       capture_output=True, timeout=5)
                 self.assertEqual(proc.returncode, code, proc.stderr)
-                self.assertEqual((root / 'events').read_text().splitlines(), events, proc.stderr)
+                self.assertEqual((root / 'events').read_text().splitlines(), ['source-preflight', *events],
+                                 proc.stderr)
 
 
 class BaselineTests(unittest.TestCase):
@@ -216,15 +289,17 @@ class BaselineTests(unittest.TestCase):
         # Filesystem shape and bytes are real. Ownership enforcement is
         # checked separately without requiring root in the unit test.
         def protected(path, *, directory, mode=None):
-            if path.is_symlink() or path.is_dir() != directory:
-                raise ValueError('Unsafe baseline path')
             actual = path.lstat()
-            if not directory and actual.st_nlink != 1:
+            kind = stat.S_ISDIR if directory else stat.S_ISREG
+            if (not kind(actual.st_mode) or not directory and actual.st_nlink != 1
+                    or mode is not None and stat.S_IMODE(actual.st_mode) != mode):
                 raise ValueError('Unsafe baseline path')
             return actual
 
         self.enterContext(patch.object(baseline, 'protected', side_effect=protected))
-        (self.backup / baseline.SEAL).write_text(baseline.baseline_digest(self.tree) + '\n')
+        seal = self.backup / baseline.SEAL
+        seal.write_text(baseline.baseline_digest(self.tree) + '\n')
+        seal.chmod(0o600)
 
     def test_exact_snapshot_and_modified_generated_assets(self):
         baseline.verify_backup(self.backup, self.tree)
@@ -263,6 +338,126 @@ class BaselineTests(unittest.TestCase):
     def cache(self):
         source = self.tree / 'daemon/project_pilot.py'
         return Path(py_compile.compile(str(source), doraise=True))
+
+    def reviewed_fixture(self):
+        source = self.tree / 'daemon/paperclip_pc01.py'
+        source.write_text('raise RuntimeError("cache is fixture data")\n')
+        bytecode = Path(py_compile.compile(str(source), doraise=True))
+        rendered = {'public/index.html', 'public/assets/index-build.js'}
+        files, _ = baseline.protected_tree(self.tree, omit={'daemon/__pycache__'})
+        self.enterContext(patch.object(baseline, 'CORE_702_TRACKED', baseline.fingerprint(
+            (name, digest) for name, digest in files.items() if name not in rendered)))
+        self.enterContext(patch.object(baseline, 'CORE_702_PUBLIC', baseline.fingerprint(
+            (name, files[name]) for name in rendered)))
+        record = self.tree / 'core-release.json'
+        record.write_text(json.dumps({'schema': 1, 'version': '0.2.0', 'revision': baseline.CORE_702,
+                                      'source': 'git', 'indexSha256': files['public/index.html'].hex()}))
+        self.enterContext(patch.object(baseline, 'CORE_702_RECORD', hashlib.sha256(record.read_bytes()).hexdigest()))
+        optional = {}
+        for name, (mode, _) in baseline.CORE_702_OPTIONAL.items():
+            path = self.tree / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(name.encode())
+            path.chmod(mode)
+            optional[name] = (mode, hashlib.sha256(path.read_bytes()).hexdigest())
+        self.enterContext(patch.object(baseline, 'CORE_702_OPTIONAL', optional))
+        return record, bytecode
+
+    def test_exact_reviewed_cached_predecessor_captures_source_and_preserves_original(self):
+        record, bytecode = self.reviewed_fixture()
+        before = record.stat()
+        old_cache = bytecode.read_bytes()
+        target = self.backup / 'source-only'
+        token = baseline.capture_update(self.tree, target)
+        self.assertTrue(token.startswith('reviewed-cache-'))
+        baseline.verify_update_source(self.tree, token)
+        baseline.require_clean(target)
+        self.assertTrue(os.path.samestat(before, record.stat()))
+        self.assertEqual(bytecode.read_bytes(), old_cache)
+        self.assertEqual((target / 'core-release.json').read_bytes(), record.read_bytes())
+        for name, (mode, _) in baseline.CORE_702_OPTIONAL.items():
+            self.assertEqual(stat.S_IMODE((target / name).stat().st_mode), mode)
+            self.assertEqual((target / name).read_bytes(), (self.tree / name).read_bytes())
+        with self.assertRaisesRegex(ValueError, 'Unsafe baseline path|supported #57 baseline'):
+            baseline.baseline_digest(target)
+        bytecode.touch()
+        with self.assertRaisesRegex(ValueError, 'after the protected backup'):
+            baseline.verify_update_source(self.tree, token)
+
+    def test_reviewed_cache_refuses_unknown_or_modified_artifacts(self):
+        record, _ = self.reviewed_fixture()
+        runner = self.tree / 'paperclip-native/paperclip-runnerd'
+        for path in (runner, record, self.asset, self.tree / 'daemon/paperclip_pc01.py'):
+            with self.subTest(path=path.name):
+                original = path.read_bytes()
+                path.write_bytes(b'changed')
+                with self.assertRaises(ValueError):
+                    baseline.legacy_snapshot(self.tree)
+                path.write_bytes(original)
+        extra = self.tree / 'unexpected/manifest.js'
+        extra.parent.mkdir()
+        extra.write_text('unclassified provider file')
+        with self.assertRaisesRegex(ValueError, 'payload does not match'):
+            baseline.legacy_snapshot(self.tree)
+        extra.unlink()
+        extra.parent.rmdir()
+        original = runner.read_bytes()
+        runner.unlink()
+        runner.symlink_to(record)
+        with self.assertRaisesRegex(ValueError, 'Unsafe baseline path'):
+            baseline.legacy_snapshot(self.tree)
+        runner.unlink()
+        os.mkfifo(runner, 0o755)
+        with self.assertRaisesRegex(ValueError, 'Unsafe baseline path'):
+            baseline.legacy_snapshot(self.tree)
+        runner.unlink()
+        runner.write_bytes(original)
+        runner.chmod(0o755)
+        real_open = Path.open
+
+        def fake_mountinfo(path, *args, **kwargs):
+            if path == Path('/proc/self/mountinfo'):
+                row = b'42 41 0:12 / ' + os.fsencode(self.tree / 'paperclip-native') + b' rw - tmpfs tmpfs rw\n'
+                return nullcontext(iter([row]))
+            return real_open(path, *args, **kwargs)
+
+        with patch.object(Path, 'open', new=fake_mountinfo):
+            with self.assertRaisesRegex(ValueError, 'Mounted entries'):
+                baseline.legacy_snapshot(self.tree)
+
+    def test_cache_free_release_record_is_checked_by_preflight_and_snapshot_verifier(self):
+        record = self.tree / 'core-release.json'
+        index = self.tree / 'public/index.html'
+        release = {'schema': 1, 'version': '0.2.0', 'source': 'git', 'revision': baseline.CORE_702,
+                   'indexSha256': hashlib.sha256(index.read_bytes()).hexdigest()}
+        flags = SimpleNamespace(isolated=1, no_site=1)
+        with (patch.object(baseline, 'INSTALLED', self.tree), patch.object(baseline.os, 'geteuid', return_value=1000),
+              patch.object(baseline.sys, 'flags', flags)):
+            record.write_text(json.dumps(release))
+            self.assertEqual(baseline.main(['validate-update-source']), 0)
+            for operation in (['capture-update', 'update-12345678'], ['verify-update-source', 'clean']):
+                with self.assertRaisesRegex(ValueError, 'requires root'):
+                    baseline.main(operation)
+            baseline.verify_update_source(self.tree, 'clean')
+            invalid = ('{bad json', json.dumps(dict(release, schema=True)),
+                       json.dumps(dict(release, revision='short')),
+                       json.dumps(dict(release, indexSha256='0' * 64)))
+            for content in invalid:
+                record.write_text(content)
+                with self.assertRaisesRegex(ValueError, 'Invalid installed Core|index differs'):
+                    baseline.main(['validate-update-source'])
+                with self.assertRaisesRegex(ValueError, 'Invalid installed Core|index differs'):
+                    baseline.verify_update_source(self.tree, 'clean')
+                destination = self.backup / 'invalid-backup'
+                with self.assertRaises(ValueError):
+                    baseline.capture_update(self.tree, destination)
+                self.assertFalse(destination.exists())
+            record.unlink()
+            companion = self.tree / 'scripts/core-release.py'
+            companion.parent.mkdir()
+            companion.write_text('# cache-free release requires its record\n')
+            with self.assertRaises(FileNotFoundError):
+                baseline.main(['validate-update-source'])
 
     def test_validate_legacy_and_capture_only_source_without_modifying_input(self):
         artifact = self.cache()

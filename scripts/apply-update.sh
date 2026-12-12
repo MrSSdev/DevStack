@@ -210,7 +210,7 @@ browser_publication_release=''
 # The upgrade holds the existing exclusive executor maintenance lock; v2
 # Hosts and normal Tools refresh defer until a whole release is accepted.
 browser_step() {
-  /usr/bin/python3 -I -B - "$1" "$2" "$browser_inventory" "$browser_backup" "${3:-}" <<'PYTHON'
+  /usr/bin/python3 -I -B -X pycache_prefix=/dev/null - "$1" "$2" "$browser_inventory" "$browser_backup" "${3:-}" <<'PYTHON'
 from pathlib import Path
 import sys
 sys.path.insert(0, str(Path(sys.argv[1]) / 'daemon'))
@@ -454,6 +454,10 @@ flock -u "$project_lock_fd"
 if [[ "$source_snapshot" == legacy-* ]]; then
   echo '[update] Recorded legacy Python cache and prepared a source-only backup.'
   cp -a -- "$backup_dir/installed" "$clean_prior_dir"
+elif [[ "$source_snapshot" == reviewed-cache-* ]]; then
+  # Retain the original directory for rollback so the existing browser
+  # receipt still matches the same release inode. The helper is cache-free.
+  echo '[update] Verified cached predecessor and prepared a source-only backup.'
 fi
 
 if [[ -n "$baseline_id" ]]; then
@@ -474,24 +478,28 @@ else
   stage_args=(stage "$stage_dir")
   if [[ -n "$expected_sha" ]]; then stage_args+=("$expected_sha"); fi
   /usr/bin/python3 -I -S "$src/scripts/core-release.py" "${stage_args[@]}"
-  # An already staged optional Runner is outside the Core payload inventory.
-  # Preserve its execute bit only for the exact protected executable carried
-  # forward from the current installation. The offline native stager performs
-  # first installation, pin verification and passive unit registration.
-  previous_runner=/opt/devstack/paperclip-native/paperclip-runnerd
-  staged_runner="$stage_dir/paperclip-native/paperclip-runnerd"
-  keep_native_runner_executable=0
-  if protected_code_file "$previous_runner" &&
-      [[ "$(stat -c '%a %g' -- "$previous_runner")" == '755 0' ]] &&
-      [[ ! -L "${staged_runner%/*}" && ! -L "$staged_runner" && -f "$staged_runner" ]] &&
-      [[ "$(stat -c '%h' -- "$staged_runner")" == 1 ]] &&
-      cmp -s -- "$previous_runner" "$staged_runner"; then
-    keep_native_runner_executable=1
-  fi
+  # These executables are outside the Core inventory. The optional recovery
+  # launcher must also match the reviewed #236 pin in devstack-baseline.py.
+  kept_executables=()
+  for name in paperclip-runnerd recover-owner; do
+    previous="/opt/devstack/paperclip-native/$name"
+    staged="$stage_dir/paperclip-native/$name"
+    if protected_code_file "$previous" &&
+        [[ "$(stat -c '%a %g' -- "$previous")" == '755 0' ]] &&
+        [[ ! -L "${staged%/*}" && ! -L "$staged" && -f "$staged" ]] &&
+        [[ "$(stat -c '%h' -- "$staged")" == 1 ]] &&
+        cmp -s -- "$previous" "$staged"; then
+      if [[ "$name" == recover-owner ]]; then
+        launcher_hash="$(sha256sum < "$previous")"
+        [[ "${launcher_hash%% *}" == 70493793a2575b4a4fd8472f5ef7596a9a13918b1afb01a450b67e5defc2e9f4 ]] || continue
+      fi
+      kept_executables+=("$staged")
+    fi
+  done
   chown -R root:root "$stage_dir"
   find "$stage_dir" -type d -exec chmod 0755 {} +
   find "$stage_dir" -type f -exec chmod 0644 {} +
-  if [[ "$keep_native_runner_executable" -eq 1 ]]; then chmod 0755 -- "$staged_runner"; fi
+  if (( ${#kept_executables[@]} )); then chmod 0755 -- "${kept_executables[@]}"; fi
 fi
 
 # Check even a legacy installation using the protected staged verifier
