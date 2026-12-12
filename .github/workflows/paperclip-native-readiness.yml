@@ -9,6 +9,7 @@ on:
       - 'daemon/paperclip_native_*.py'
       - 'daemon/project_executor_sessions.py'
       - 'tests/test_paperclip_native_*.py'
+      - 'tests/fixtures/paperclip-pc01/owner-recovery-entrypoint.py'
       - 'tests/test_native_provider_reservation.py'
       - 'tests/fixtures/paperclip-pc01/projectless-owner-fixture.py'
       - 'tests/fixtures/paperclip-pc01/executor-ci-dependencies.sh'
@@ -82,6 +83,33 @@ jobs:
               throw new Error("Every scoped owner-recovery assertion must run and pass: " + name);
           }
           JS
+      - name: Execute the compiled protected owner recovery check-idle
+        timeout-minutes: 5
+        run: |
+          set -Eeuo pipefail
+          paperclip="$RUNNER_TEMP/paperclip"
+          node="$(command -v node)"
+          # Hosted tool directories can have a non-root owner even after chmod.
+          fixture="$(sudo mktemp -d /var/lib/pc214-owner-ci.XXXXXXXX)"
+          tsconfig="$(mktemp "$paperclip/server/tsconfig.owner-recovery.XXXXXXXX.json")"
+          trap 'unlink "$tsconfig"; sudo find "$fixture" -xdev -depth -delete' EXIT
+          sudo chmod 0755 "$fixture"
+          # Protect staged directories even when the runner checkout has group-write bits.
+          # Preserve symlinks without changing ownership of the pnpm store.
+          sudo rsync -rlpt --chown=root:root --chmod=Dgo-w --exclude=.git --exclude=target "$paperclip/" "$fixture/app/"
+          cat >"$tsconfig" <<'JSON'
+          {"extends":"./tsconfig.build.json","include":["src/devstack-recover-owner.ts","src/auth/devstack-owner-recovery.ts","src/auth/devstack-owner-recovery-input.ts"],"compilerOptions":{"outDir":"./dist-owner-recovery-fixture"}}
+          JSON
+          (cd "$paperclip/server" && PAPERCLIP_TSC_EMIT_ONLY=1 "$node" ../scripts/run-tsc.mjs -p "$tsconfig")
+          sudo install -d -m 0755 "$fixture/app/server/dist/auth"
+          sudo install -m 0644 "$paperclip/server/dist-owner-recovery-fixture/devstack-recover-owner.js" "$fixture/app/server/dist/devstack-recover-owner.js"
+          for file in devstack-owner-recovery-input.js devstack-owner-recovery.js; do
+            sudo install -m 0644 "$paperclip/server/dist-owner-recovery-fixture/auth/$file" "$fixture/app/server/dist/auth/$file"
+          done
+          pg_bin=$(find "$fixture/app/node_modules/.pnpm" -path '*/native/bin/initdb' -type f -print -quit)
+          test -n "$pg_bin"
+          sudo /usr/bin/python3 -I -S -B tests/fixtures/paperclip-pc01/owner-recovery-entrypoint.py \
+            "$fixture/app" "$node" "$(dirname "$pg_bin")"
       - name: Restore and verify the stock pinned Paperclip source
         run: |
           paperclip="$RUNNER_TEMP/paperclip"
