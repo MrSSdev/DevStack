@@ -6,11 +6,14 @@ DevStack używa istniejącego kolektora i jednej rezerwacji w SQLite.
 Mały program GUI uruchamia Windows PowerShell 5.1 z CreateNoWindow,
 wywołuje WinRT i kończy działanie. Nie wymaga internetu, zewnętrznego
 modułu, nowej usługi, zadania harmonogramu ani stale działającego procesu.
-Po migracji kliknięcie nowego dymka otwiera dokładny adres
-`https://devstack.local` z docelową trasą i identyfikatorem zdarzenia.
-Nie zależy od rejestracji wspólnego protokołu, którą może mieć stara PWA.
-Bez zarządzanego lokalnego wpisu powiadomienie systemowe nie dostaje
-zastępczego adresu. Lokalna historia i toasty w panelu nadal działają.
+Kliknięcie nowego dymka otwiera właściwą trasę i identyfikator zdarzenia.
+Jeśli Windows ma jednoznacznie rozpoznaną PWA Edge z `https://devstack.local`,
+WinRT kieruje kliknięcie w treść dymka do jej konkretnego pakietu.
+Przy braku albo niejednoznacznej instalacji dymek otwiera dokładny adres
+`https://devstack.local` w przeglądarce. Nie wybieramy domyślnego handlera
+wspólnego protokołu ani starej PWA. Bez zarządzanego lokalnego wpisu
+powiadomienie systemowe nie dostaje zastępczego adresu. Lokalna historia
+i toasty w panelu nadal działają.
 Uwierzytelniony poll oznacza dokładnie wskazane powiadomienie jako przeczytane.
 Toast w widocznym panelu pozostaje nieprzeczytany do zamknięcia lub
 wygaśnięcia; wtedy odczytywany jest tylko jego identyfikator, bez usuwania
@@ -23,6 +26,9 @@ Testy obejmują rzeczywistą pocztę, ręczne zamknięcie i opróżnienie skrzyn
 
 Zainstaluj aplikację z **https://devstack.local** zgodnie z [instrukcją PWA](NOTIFICATIONS.md#install).
 Aktualizacja nie przepisuje ręcznie przypiętych skrótów ani już dostarczonych dymków.
+Dymek zapisuje cel w chwili dostarczenia. Jeżeli PWA zostanie usunięta
+później, wcześniej dostarczony dymek może przestać otwierać aplikację;
+następne dymki użyją przeglądarki.
 Sprawdź nowy skrót, kliknięcie nowego powiadomienia i skrót z widżetu.
 Odbiór Windows obejmuje brak PWA, tylko starą PWA oraz obie aplikacje
 zainstalowane jednocześnie. Nowe akcje zawsze muszą prowadzić na adres

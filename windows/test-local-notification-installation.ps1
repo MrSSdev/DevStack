@@ -62,7 +62,7 @@ Assert-Rejected { Assert-DevStackNotificationSetting { throw [Runtime.InteropSer
 Write-Output 'First-notification HRESULT and disabled-setting handling: OK.'
 
 # Use the real functions, without changing associations on the runner.
-foreach ($name in @('Select-DevStackPanelHost', 'New-DevStackToastXml')) {
+foreach ($name in @('Select-DevStackPanelHost', 'Test-DevStackCanonicalPwa', 'Get-DevStackCanonicalPwaTarget', 'New-DevStackToastXml')) {
     $definition = $ast.Find({ param($node)
         $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
     }, $true)
@@ -86,6 +86,63 @@ Assert-True ($null -eq (Select-DevStackPanelHost ($canonical.Replace($end, '')))
 Assert-True ($null -eq (Select-DevStackPanelHost ($canonical.Replace("127.0.0.1 devstack.local", "127.0.0.1 devstack.local$($crlf)127.0.0.1 devstack.local")))) 'Duplicate panel enrollment rejected'
 Write-Output 'Canonical managed panel enrollment: OK.'
 
+function New-PwaFixture([string]$Name, [string]$AppId, [string]$Suffix = '123456789abcd') {
+    [pscustomobject]@{
+        Name = $Name
+        Status = 'Ok'
+        PackageFamilyName = "${Name}_$Suffix"
+        PackageFullName = $Name
+        Manifest = [xml](@"
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10">
+ <Identity Name="$Name"/>
+ <Dependencies>
+  <uap10:HostRuntimeDependency Name="Microsoft.MicrosoftEdge.Stable" Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"/>
+ </Dependencies>
+ <Applications><Application uap10:HostId="PWA" uap10:Parameters="--app-id=$AppId --other-switch">
+  <Extensions><uap:Extension Category="windows.protocol"><uap:Protocol Name="web+devstack"/></uap:Extension></Extensions>
+ </Application></Applications>
+</Package>
+"@)
+    }
+}
+$localPwa = New-PwaFixture 'devstack.local-0123ABCD' 'onaepklmjokdbcpklnlobddmigncphki'
+$legacyPwa = New-PwaFixture 'devstack.test-0123ABCD' 'knlgfgpioblkmdmmnajdhlmkpjoahhmg'
+$impostor = New-PwaFixture 'devstack.local-EEEE1234' 'knlgfgpioblkmdmmnajdhlmkpjoahhmg'
+$noScheme = New-PwaFixture 'devstack.local-01234567' 'onaepklmjokdbcpklnlobddmigncphki'
+$noScheme.Manifest.Package.Applications.Application.Extensions.Extension.Protocol.SetAttribute('Name', 'web+other')
+$otherEdge = New-PwaFixture 'devstack.local-ABCDEFAB' 'onaepklmjokdbcpklnlobddmigncphki'
+$otherEdge.Manifest.Package.Dependencies.HostRuntimeDependency.SetAttribute('Name', 'Microsoft.MicrosoftEdge.Beta')
+$duplicate = New-PwaFixture 'devstack.local-00000000' 'onaepklmjokdbcpklnlobddmigncphki'
+$unavailable = New-PwaFixture 'devstack.local-AAAAAAAA' 'onaepklmjokdbcpklnlobddmigncphki'
+$unavailable.Status = 'Tampered'
+$mismatched = New-PwaFixture 'devstack.local-33333333' 'onaepklmjokdbcpklnlobddmigncphki'
+$mismatched.PackageFamilyName = $duplicate.PackageFamilyName
+$resolvedPfn = & {
+    # Do not let platform package mocks escape into the installer tests.
+    function Get-AppxPackage([string]$Name) {
+        if ($Name -cne 'devstack.local-*') { throw 'Query must be scoped to the canonical AppX name' }
+        $packages
+    }
+    function Get-AppxPackageManifest([string]$Package) {
+        $picked = @($packages | Where-Object PackageFullName -ceq $Package)
+        if ($picked.Count -ne 1) { throw 'Mock manifest package ambiguous' }
+        return $picked[0].Manifest
+    }
+    $packages = @()
+    Assert-True ($null -eq (Get-DevStackCanonicalPwaTarget)) 'No PWA must use HTTPS'
+    $packages = @($legacyPwa, $impostor, $noScheme, $otherEdge, $unavailable, $mismatched)
+    Assert-True ($null -eq (Get-DevStackCanonicalPwaTarget)) 'Old or unverifiable PWA must use HTTPS'
+    $packages = @($legacyPwa, $localPwa)
+    Assert-True ((Get-DevStackCanonicalPwaTarget) -ceq $localPwa.PackageFamilyName) 'Both origins installed: use only exact canonical PFN'
+    $packages = @($localPwa, $duplicate)
+    Assert-True ($null -eq (Get-DevStackCanonicalPwaTarget)) 'Ambiguous canonical package must use HTTPS'
+    $packages = @($localPwa)
+    Get-DevStackCanonicalPwaTarget
+}
+Assert-True ($resolvedPfn -ceq $localPwa.PackageFamilyName) 'Verified standalone canonical PWA'
+
 $cases = @(
     @{ category = 'mail'; id = 'mail-AbCdEf0123456789AaBbCc'; route = '/mail/AbCdEf0123456789AaBbCc' },
     @{ category = 'mail'; id = ('batch-' + ('0' * 32)); route = '/mail' },
@@ -100,17 +157,24 @@ foreach ($case in $cases) {
     [xml]$toast = New-DevStackToastXml $event $panel
     Assert-True ($toast.toast.activationType -ceq 'protocol') 'Windows HTTPS links require protocol activation'
     Assert-True ($toast.toast.launch -ceq ('https://devstack.local/#' + $suffix)) "Incorrect HTTPS event activation: $suffix"
+    Assert-True (-not $toast.toast.HasAttribute('protocolActivationTargetApplicationPfn')) 'HTTPS fallback must not set any PFN'
+    [xml]$targetedToast = New-DevStackToastXml $event $panel $resolvedPfn
+    Assert-True ($targetedToast.toast.activationType -ceq 'protocol') 'Expected WinRT protocol activation'
+    Assert-True ($targetedToast.toast.launch -ceq ('web+devstack://open' + $suffix)) "Protocol activation lost the exact route or notice ID: $suffix"
+    Assert-True ($targetedToast.toast.GetAttribute('protocolActivationTargetApplicationPfn') -ceq $localPwa.PackageFamilyName) 'Only launch the verified canonical PFN'
+    [xml]$invalidTarget = New-DevStackToastXml $event $panel $legacyPwa.PackageFamilyName
+    Assert-True ($invalidTarget.toast.launch -ceq $toast.toast.launch) 'Do not emit an unqualified protocol or target an old PFN'
     Assert-True ($null -eq $toast.SelectSingleNode('/toast/actions')) 'WinRT toast must not contain alternate origins or extra actions'
     Assert-Rejected { New-DevStackToastXml $event (Select-DevStackPanelHost $legacy) } 'Missing canonical enrollment must not emit a toast with a legacy address'
     Assert-Rejected { New-DevStackToastXml $event 'devstack.test' } 'No legacy panel fallback'
     Assert-Rejected { New-DevStackToastXml $event 'untrusted.example' } 'Arbitrary target'
 }
-# Exact HTTPS is independent of conflicting/stale Windows app associations.
+# Do not read or modify browser/Windows protocol defaults.
 Assert-True (-not $ast.Find({ param($node)
     $node -is [Management.Automation.Language.StringConstantExpressionAst] -and
-        ($node.Value.Contains('web+devstack:') -or $node.Value.Contains('UrlAssociations\'))
-}, $true)) 'New WinRT notices must not route through the ambiguous shared PWA protocol'
-Write-Output 'Exact canonical HTTPS event activation and no old PWA/HTTPS fallback: OK.'
+        $node.Value.Contains('UrlAssociations\')
+}, $true)) 'New WinRT notices must not consult or change default protocol associations'
+Write-Output 'Exact canonical PWA target or HTTPS activation; routes and notice IDs preserved: OK.'
 
 $installer = Join-Path $PSScriptRoot 'install-local-notifications.ps1'
 $packageInstaller = Join-Path $PackageRoot 'windows\install-local-notifications.ps1'

@@ -48,3 +48,19 @@ automatic attempts avoids reconnect churn; a later projectless readiness
 probe can request the trusted channel again. This does not requalify a new
 provider or Runner artifact; the existing credential-bearing qualification
 checks stay separate.
+
+
+## Cold start of the optional socket
+
+An enrolled installation can add the native SDK socket to
+`multi-user.target`. The socket waits for `devstackd.service`, so it must
+not also use systemd's implicit ordering before `sockets.target`.
+The unit retains the initialization and shutdown edges explicitly. This
+does not enable the socket, start a Runner, or change its permissions.
+
+For an existing deployment, verify the installed socket unit points to
+the matching versioned fragment. If the deployment copied the unit
+rather than linking it, refresh that protected copy through the existing
+installation procedure. Reload systemd after the fragment changes and
+verify the boot graph before relying on cold startup. The Core update's
+optional listener restoration does not replace an installed copy.

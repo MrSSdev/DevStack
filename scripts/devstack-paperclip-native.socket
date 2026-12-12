@@ -1,5 +1,12 @@
 [Unit]
 Description=DevStack private native Paperclip SDK socket
+# The optional listener starts after Core, which itself follows basic.target.
+# The implicit Before=sockets.target would form a cold-boot ordering cycle.
+DefaultDependencies=no
+Requires=sysinit.target
+After=sysinit.target
+Before=shutdown.target
+Conflicts=shutdown.target
 BindsTo=devstackd.service
 After=devstackd.service
 
