@@ -464,11 +464,12 @@ def snapshot(data):
         'projects': [],
         'active': {'state': 'unknown'},
         'default_project_access': 'none',
-        'owner_recovery_available': owner_recovery_available(),
         'executors': {'model_free': 'unknown', 'qwen': 'unknown', 'codex': 'unknown'},
         'capabilities': {'stop_exact_run': False, 'project_profile_write': False,
                          'revoke_and_drain': False, 'emergency_stop': False, 'services_write': False},
     }
+    if owner_recovery_available() is True:
+        view['owner_recovery_available'] = True
     try:
         caps = cap_controller()
         policy = pilot_policy()

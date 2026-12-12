@@ -197,6 +197,23 @@ sys.stdout.write('{"state":"available"}\n')
                 helper.write_text('#!' + sys.executable + '\nprint("unconfirmed")\n')
                 self.assertFalse(panel.owner_recovery_available())
 
+    def test_snapshot_preserves_stock_shape_unless_recovery_is_verified(self):
+        stock_keys = {'integration', 'admission', 'projects', 'active',
+                      'default_project_access', 'executors', 'capabilities'}
+        with (patch.object(panel, 'require_admin_mode'),
+              patch.object(panel, 'cap_controller', return_value=None),
+              patch.object(panel, 'pilot_policy', return_value=None),
+              patch.object(panel.sessions, 'registry_lock', side_effect=BlockingIOError),
+              patch.object(panel, 'recovery_verifier_available', side_effect=FileNotFoundError)):
+            stock = panel.snapshot({})
+            self.assertEqual(set(stock), stock_keys)
+            with patch.object(panel, 'owner_recovery_available') as probe:
+                for unavailable in (False, None, 'true', 1):
+                    probe.return_value = unavailable
+                    self.assertEqual(panel.snapshot({}), stock)
+                probe.return_value = True
+                self.assertEqual(panel.snapshot({}), {**stock, 'owner_recovery_available': True})
+
     def test_native_password_units_have_same_astral_limit(self):
         self.assertEqual(panel.recovery_credentials({'email': 'new.owner@example.test',
             'new_password': '🔒' * 64})['new_password'], '🔒' * 64)
