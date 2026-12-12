@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import select
 import signal
 import subprocess
 import sys
@@ -85,6 +86,11 @@ def main():
     generation = str(uuid4())
     port = requested['originPort']
     assert type(port) is int and 1024 < port < 65536
+    wedge = scenario == 'runner-wedge'
+    assert (requested['connectUrl'] is None) == wedge
+    # Keep launch_runner's synthetic-only contract. In the wedge case replace
+    # its unused fixture dial arguments below with the existing private listener.
+    connect_url = (f'ws://127.0.0.1:{port}/durableRecovery/connect' if wedge else requested['connectUrl'])
     account = pwd.getpwnam('devstack-native-php-ci')
     home = case_root / 'private'
     host = native.RunnerHost(ROOT / 'paperclip-runnerd', fixture['digest'], account.pw_uid, account.pw_gid,
@@ -149,6 +155,12 @@ def main():
             runtime_ms = int(argv[argv.index('--max-runtime-ms') + 1])
             assert (runtime_ms == 0 if kind == 'mapped' else 120_000 < runtime_ms <= 240_000)
             assert 'PAPERCLIP_CONFIGURED_ENV_KEYS' not in environment and sentinel not in environment
+            if wedge:
+                native.require_local_prp_name()
+                switch = argv.index('--connect-url')
+                assert argv[switch + 1] == connect_url
+                argv = [*argv[:switch], '--listen-address', '127.0.0.1', '--listen-port', str(native.PRIVATE_PRP_PORT),
+                        '--listen-path', native.private_prp_path(task.run_id), *argv[switch + 2:]]
             child = spawn(argv, cwd, {**environment, sentinel: sentinel_value,
                                     'PAPERCLIP_CONFIGURED_ENV_KEYS': json.dumps([sentinel])}, runner_account)
             runner_pid = child.pid
@@ -177,9 +189,16 @@ def main():
 
         # No managed auth: the existing synthetic transport only accepts the
         # exact loopback PRP connect route.
+        def wait_command():
+            until = time.monotonic() + 65
+            while watchdog is not None and not select.select([sys.stdin], [], [], watchdog.poll_seconds)[0]:
+                assert time.monotonic() < until, 'No disposition from fixture controller'
+                watchdog.heartbeat()
+            return sys.stdin.buffer.readline(24)
+
         with patch.object(native, 'spawn_runner', spawn_fixture):
             with native.launch_runner(reservation, synthetic_start, host, ticket=requested['ticket'],
-                                      connect_url=requested['connectUrl'], identity=identity,
+                                      connect_url=connect_url, identity=identity,
                                       version=requested['runnerVersion'], observe_handoff=confirm_app_environment) as runner:
                 with registry_lock():
                     session = lookup(Journal(), sid)
@@ -196,11 +215,13 @@ def main():
                         assert properties['RuntimeMaxUSec'] == 'infinity'
                         assert owner_unit in properties['BindsTo'].split() and owner_unit in properties['After'].split()
                 print(json.dumps({'kind': 'runner', 'pid': runner.pid}), flush=True)
-                if watchdog is not None:
-                    import select
-                    while not select.select([sys.stdin], [], [], watchdog.poll_seconds)[0]:
-                        watchdog.heartbeat()
-                command = sys.stdin.buffer.readline(24)
+                if wedge:
+                    until = time.monotonic() + 6
+                    while not native.owns_prp_listener(runner):
+                        assert runner.poll() is None and time.monotonic() < until
+                        time.sleep(0.025)
+                    print(json.dumps({'kind': 'ingress-ready'}), flush=True)
+                command = wait_command()
                 assert 'populated 1' in (cgroup / 'cgroup.events').read_text().splitlines()
                 if scenario in ('runner-kill', 'runner-wedge'):
                     assert command == scenario.encode('ascii') + b'\n'
@@ -220,6 +241,13 @@ def main():
                     finally:
                         os.close(pidfd)
                     print(json.dumps({'kind': 'runner-fault-observed', 'fault': scenario}), flush=True)
+                    if wedge:
+                        # SIGSTOP is just the fault injection. Keep the scope,
+                        # process and executor alive until the controller's
+                        # authenticated ingress reports failure and retires it.
+                        assert wait_command() == b'ingress-failed\n'
+                        assert runner.poll() is None
+                        assert 'populated 1' in (cgroup / 'cgroup.events').read_text().splitlines()
                 else:
                     assert command in (b'stop\n', b'')
 

@@ -6,11 +6,13 @@ import { createServer } from "node:http";
 import { createConnection, createServer as createUnixServer } from "node:net";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { OwnerChannel } from "../../../plugins/sandbox-providers/devstack-native/src/owner-channel.js";
+import { connectRunnerPrpIngress } from "../../../../server/src/realtime/runner-prp-outbound.js";
 import { createCapabilityRunnerdCodexTransport } from "./runnerd-codex-transport.js";
 
 const root = "/run/devstack-native-php-ci";
@@ -121,6 +123,12 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "run
     let settled = false;
     let mappingFenced = false;
     let runnerFault: string | undefined;
+    const wedge = kind === "runner-wedge";
+    const listenPath = `/api/runner/v1/connect/${identity.runId}`;
+    let markListenerReady!: () => void;
+    const listenerReady = new Promise<void>(resolve => { markListenerReady = resolve; });
+    let prpFailure = false;
+    let stopDispatched = false;
     const digest = "sha256:" + createHash("sha256").update(readFileSync(executable)).digest("hex");
     const scope = { companyId: randomUUID(), environmentId: randomUUID(), issueId: randomUUID(),
       runId: identity.runId, agentId: randomUUID() };
@@ -213,8 +221,37 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "run
       homeMode: "preconfigured",
       environment: { HOME: home, CODEX_HOME: placement.codexHome, PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" },
       externallySandboxed: true,
+      ...(wedge ? { controlPlaneRegistration: async authority => {
+        const endpoint: Parameters<typeof connectRunnerPrpIngress>[0]["endpoint"] = { kind: "authenticated_websocket",
+          websocketUrl: `wss://devstack.test${listenPath}`, generation: randomUUID(), secretHeaders: [],
+          refresh: async () => endpoint, close: async () => {} };
+        let ingress: ReturnType<typeof connectRunnerPrpIngress> | undefined;
+        return {
+          connection: { mode: "listen" as const, listenAddress: "127.0.0.1", listenPort: 43127, listenPath },
+          startupFailureCode: "runner_ingress_unavailable" as const,
+          activate: async () => {
+            await listenerReady;
+            ingress = connectRunnerPrpIngress({ authority, endpoint,
+              livenessIntervalMs: 2_000, livenessTimeoutMs: 8_000, recoveryGraceMs: 5_000 });
+          },
+          ready: async () => { await ingress!.ready; },
+          get failure() { return ingress?.failure; },
+          checkpoint: async () => {
+            // Fixture adapter for the controller's existing cleanup checkpoint.
+            // Nothing sends Stop on the fault-injection command or on silence.
+            expect(prpFailure && runnerFault === kind && !stopDispatched && !settled).toBe(true);
+            stopDispatched = true;
+            owner!.stdin.end("ingress-failed\n");
+            expect((await ownerDone)?.code).toBe(0);
+            expect(settled).toBe(true);
+          },
+          release: async () => { await ingress?.close(); },
+        };
+      } } : {}),
       runnerProcessLauncher: spec => {
-        if (owner || spec.command !== executable || spec.nativeRunner?.connection?.mode !== "connect") {
+        const connection = spec.nativeRunner?.connection;
+        if (owner || spec.command !== executable || !spec.nativeRunner ||
+            (wedge ? connection?.mode !== "listen" || connection.listenPath !== listenPath : connection?.mode !== "connect")) {
           throw new Error("Expected a single local native Runner launch");
         }
         const launcher = ["/usr/bin/python3", "-I", "-S", join(root, "owner.py"), kind];
@@ -235,6 +272,7 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "run
           if (event.kind === "settled") settled = true;
           if (event.kind === "mapping-fenced") mappingFenced = true;
           if (event.kind === "runner-fault-observed") runnerFault = event.fault;
+          if (event.kind === "ingress-ready") markListenerReady();
         });
         ownerDone = new Promise((resolve, reject) => {
           child.once("error", reject);
@@ -245,7 +283,8 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "run
         });
         child.stdin.write(JSON.stringify({
           identity: spec.nativeRunner.identity, ticket: spec.nativeRunner.ticket,
-          connectUrl: spec.nativeRunner.connection.connectUrl, runnerVersion: spec.nativeRunner.runnerVersion,
+          connectUrl: connection?.mode === "connect" ? connection.connectUrl : null,
+          runnerVersion: spec.nativeRunner.runnerVersion,
           originPort: origin.port, leaseExpiresAt: bound.expiresAt, scope: { ...scope, projectId },
         }) + "\n");
         return { child, completion: ownerDone, restart: null };
@@ -260,13 +299,38 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "run
       await Promise.race([toolsExecuted, turn.then(() => toolsExecuted)]);
       expect(step).toBe(steps.length);
       expect([...observed]).toEqual(steps.map((_, index) => index));
-      owner?.stdin?.end(kind.startsWith("runner-") ? kind + "\n" : "stop\n");
+      if (wedge) {
+        // A quiet real Runner survives more than one silence window without
+        // tool output. Its stock pong/PRP activity keeps the ingress alive.
+        const failedAndRetired = (async () => {
+          try {
+            for await (const _notification of bundle.transport.notifications()) { /* drain the controller queue */ }
+            throw new Error("PRP notifications ended without native ingress failure");
+          } catch (error) {
+            expect(error).toMatchObject({ code: "runner_ingress_unavailable" });
+            expect(runnerFault).toBe(kind);
+            prpFailure = true;
+            await bundle.transport.close();
+          }
+        })();
+        void failedAndRetired.catch(() => undefined);
+        await Promise.race([delay(10_000), failedAndRetired]);
+        expect(owner?.exitCode).toBe(null);
+        expect(prpFailure || stopDispatched || settled).toBe(false);
+        owner!.stdin.write(kind + "\n");
+        await failedAndRetired;
+        expect(prpFailure && stopDispatched).toBe(true);
+      } else {
+        owner?.stdin?.end(kind === "runner-kill" ? kind + "\n" : "stop\n");
+      }
       expect((await ownerDone)?.code).toBe(0);
       expect(settled).toBe(true);
       if (kind === "fixture") {
         console.info("PASS two native login-shell calls, command stderr, PHP runtime, real Artisan child and >64 KiB Blade compile (1 test / 8 assertions), exact settlement");
         console.info("PASS stock Runner budget above 120 s and exact early Stop with drained executor");
-      } else if (kind.startsWith("runner-")) {
+      } else if (wedge) {
+        console.info("PASS quiet stock Runner survived; native PRP detected SIGSTOP and controller checkpoint drained and settled the original execution");
+      } else if (kind === "runner-kill") {
         expect(runnerFault).toBe(kind);
         console.info(`PASS ${kind} after authenticated PRP: exact Stop drained and settled the original execution`);
       } else {
@@ -281,4 +345,4 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "run
       await bundle.transport.close().catch(() => undefined);
       await rm(workspace, { recursive: true, force: true });
     }
-  }, 55_000);
+  }, 90_000);

@@ -477,6 +477,52 @@ class PendingNativeStartTests(unittest.TestCase):
         self.assertIsNone(pilot.read_settlement(RUN, SID))
         self.assertFalse(self.permit.exists())
 
+    def test_expired_finite_native_run_reconciles_exact_owner_loss_before_settlement(self):
+        guard = ('devstack-paperclip-native@fixture.service', 'a' * 32)
+        marker = {'mode': native.MODE, 'run_id': RUN, 'deadline': fixture_lease_deadline(-1),
+                  'native_host_fence': True, 'native_owner_unit': guard[0], 'native_owner_invocation': guard[1],
+                  'paperclip_binding': self.approval, 'cap_revision': self.cap['revision']}
+        journal = sessions.Journal(self.base)
+        journal.save(SID, {**self.grant, 'state': 'running', 'invocation': 'e' * 32})
+        session = sessions.lookup(journal, SID)
+        session.record.mkdir(exist_ok=True)
+        pilot.claim_run(RUN)
+        sessions.replace_private(session.record / 'paperclip-pc01.json', sessions.encoded(marker))
+        sessions.save_native_host_state(session.record, marker, 'launching')
+        self.assertTrue(pilot.worker_expired(marker))
+
+        with (patch('paperclip_native_lifetime.lifetime_owner_stopped', return_value=True) as owner_dead,
+              patch.object(sessions, 'permitted', return_value=True),
+              patch.object(sessions, 'settle_paperclip') as settle):
+            for ambiguous in (('active', 'e' * 32), sessions.SessionError('Foreign or ambiguous executor unit')):
+                with self.subTest(executor=ambiguous), patch.object(sessions.DurableSession, 'observe') as observe:
+                    if isinstance(ambiguous, Exception):
+                        observe.side_effect = ambiguous
+                    else:
+                        observe.return_value = ambiguous
+                    sessions.refresh(journal, session)
+                    owner_dead.assert_not_called()
+                    self.assertEqual(settle.call_args.kwargs['outcome'], 'timed-out')
+                    self.assertEqual(sessions.native_host_state(session.record, marker), 'launching')
+                    settle.reset_mock()
+            owner_dead.return_value = False
+            sessions.refresh(journal, session)
+            owner_dead.assert_called_once_with(*guard)
+            self.assertEqual(settle.call_args.kwargs['outcome'], 'timed-out')
+            self.assertEqual(sessions.native_host_state(session.record, marker), 'launching')
+            owner_dead.reset_mock()
+            owner_dead.return_value = True
+            settle.reset_mock()
+            # The disposable observer now reports the exact executor absent.
+            result = sessions.refresh(journal, session)
+            owner_dead.assert_called_once_with(*guard)
+            settle.assert_not_called()
+        self.assertEqual(result['state'], 'recovery_required')
+        self.assertEqual(sessions.native_host_state(session.record, marker), 'owner-lost')
+        self.assertEqual(sessions.paperclip_run(session), marker)
+        self.assertFalse(self.permit.exists())
+        self.assertIsNone(pilot.read_settlement(RUN, SID))
+
     def test_preexisting_exact_host_drain_can_settle_after_owner_loss_without_replay(self):
         guard = ('devstack-paperclip-native@fixture.service', 'a' * 32)
         marker = {'mode': native.MODE, 'run_id': RUN, 'deadline': None, 'native_host_fence': True,

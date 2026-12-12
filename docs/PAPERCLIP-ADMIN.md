@@ -85,6 +85,11 @@ after the exact owner. Losing a supervisor fences execution; only a saved
 exact drain witness and the normal settlement path can confirm the result.
 A temporary status-read failure is not a terminal result. Retain the binding
 and use the existing exact recovery path if drain or settlement is unconfirmed.
+Recovery can retire a task with protected proof that it never staged, or with
+an exact saved post-drain witness. If the owner dies after dispatch before
+that witness is written, the controller withdraws the permit and journals
+`recovery_required`. The retained task still blocks readiness. Marking the
+Paperclip run failed or interrupted cannot retire its protected local scope.
 After a Core watchdog restart, restore the optional socket using the existing
 native socket start procedure if it was previously enabled and remains down.
 A fresh authorized assignment is required for new work.

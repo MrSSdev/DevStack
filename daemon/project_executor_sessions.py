@@ -2081,10 +2081,10 @@ def refresh(journal, session):
         if pilot is not None and entry['state'] in TERMINAL:
             settle_paperclip(journal, session, pilot['run_id'])
         return result(entry)
-    if entry['state'] == 'stopping' and pilot is not None and 'native_owner_unit' in pilot:
-        # A concurrent revoke or binding change can persist stopping before
-        # owner loss is observed. Reconcile its exact stopped executor before
-        # retrying Stop or the cap check can hide the owner-loss disposition.
+    if (pilot is not None and 'native_owner_unit' in pilot
+            and (entry['state'] == 'stopping' or worker_expired(pilot))):
+        # Reconcile a stopped executor and its exact lost owner before retrying
+        # Stop or interpreting expiry as a normally drained native execution.
         try:
             state, _ = session.observe()
         except ERRORS:

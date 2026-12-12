@@ -30,6 +30,8 @@ user_created=false
 workspace_created=false
 attempted=()
 ca_created=false
+native_site_changed=false
+native_site=/etc/nginx/sites-available/devstack-manager.conf
 fixture_created=false
 crash_attempted=false
 cleanup() {
@@ -48,6 +50,10 @@ if sys.argv[2] in support['registry']():
 PY
   done
   if [[ $fixture_created == true ]]; then rm -- "$fixture" || result=1; fi
+  if [[ $native_site_changed == true ]]; then
+    sudo install -o root -g root -m 0644 "$root/manager-before.conf" "$native_site" &&
+      sudo nginx -t && sudo systemctl reload nginx || result=1
+  fi
   if [[ $root_created == true ]]; then sudo rm -rf -- "$root" || result=1; fi
   if [[ $user_created == true ]]; then sudo userdel "$account" || result=1; fi
   if [[ $workspace_created == true ]]; then sudo rmdir /workspace || result=1; fi
@@ -83,6 +89,23 @@ fi
 
 sudo mkdir -m 0755 -- "$root"
 root_created=true
+# Install the exact existing private Runner location inside the disposable
+# VM's DevStack TLS site. Never use a plaintext or externally routed endpoint.
+sudo install -o root -g root -m 0644 "$native_site" "$root/manager-before.conf"
+python3 - "$root/manager-before.conf" <<'PY' | sudo install -o root -g root -m 0644 /dev/stdin "$root/manager-fixture.conf"
+from pathlib import Path
+import sys
+
+config = Path(sys.argv[1]).read_text()
+needle = '    if ($http_host != devstack.test) { return 421; }\n'
+fragment = '/opt/devstack/scripts/devstack-paperclip-native-nginx.conf'
+assert config.count(needle) == 1 and fragment not in config
+sys.stdout.write(config.replace(needle, needle + f'    include {fragment};\n'))
+PY
+native_site_changed=true
+sudo install -o root -g root -m 0644 "$root/manager-fixture.conf" "$native_site"
+sudo nginx -t
+sudo systemctl reload nginx
 sudo useradd --system --user-group --no-create-home --home-dir "$root/fixture/private" --shell /usr/sbin/nologin "$account"
 user_created=true
 sudo install -o root -g root -m 0755 "$runner" "$root/paperclip-runnerd"
@@ -166,7 +189,7 @@ cmp tests/fixtures/paperclip-pc01/native-php-login.test.ts "$fixture"
   pnpm --filter @paperclipai/paperclip-eval-kernel build
   report="$(mktemp)"
   trap 'rm -- "$report"' EXIT
-  DEVSTACK_INSTALLED_NATIVE_CI=1 pnpm exec vitest run src/live/devstack-installed-php-login.test.ts \
+  NODE_EXTRA_CA_CERTS="$ca" DEVSTACK_INSTALLED_NATIVE_CI=1 pnpm exec vitest run src/live/devstack-installed-php-login.test.ts \
     --maxWorkers 1 --reporter=default --reporter=json --outputFile.json="$report"
   python3 - "$report" <<'PY'
 import json
