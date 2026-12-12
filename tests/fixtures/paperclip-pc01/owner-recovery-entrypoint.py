@@ -1,11 +1,13 @@
 """Run the shipped owner recovery entrypoint against a socket-only fixture."""
 from contextlib import ExitStack, contextmanager, nullcontext
+import datetime
 import json
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import os
 from pathlib import Path
 import pwd
+import secrets
 import stat
 import subprocess
 import sys
@@ -16,42 +18,37 @@ from types import SimpleNamespace
 HTTPS_HOST = 'owner-recovery-fixture.invalid'
 HTTPS_PORT = 29443
 HTTP_PORT = 29080
+BROWSER_FIXTURE = Path(__file__).with_name('paperclip-browser-domain-ci.sh')
 
 
 def prepare_https(root, account):
-    def openssl(*args):
-        subprocess.run(['/usr/bin/openssl', *args], cwd=root, stdin=subprocess.DEVNULL,
-                       capture_output=True, check=True, timeout=10)
+    subprocess.run(['/usr/bin/bash', str(BROWSER_FIXTURE), '--fixture-certificates', str(root), HTTPS_HOST],
+                   check=True, timeout=15)
+    (root / f'{HTTPS_HOST}.pem').chmod(0o644)
+    os.chown(root / f'{HTTPS_HOST}.key', account.pw_uid, account.pw_gid)
 
-    key_args = ('-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-noenc')
-    openssl('req', '-x509', *key_args, '-days', '1', '-subj', '/CN=Disposable owner recovery CA',
-            '-addext', 'basicConstraints=critical,CA:TRUE', '-keyout', 'ca.key', '-out', 'ca.pem')
-    openssl('req', '-new', *key_args, '-subj', f'/CN={HTTPS_HOST}',
-            '-keyout', 'https.key', '-out', 'https.csr')
-    (root / 'https.ext').write_text(f'subjectAltName=DNS:{HTTPS_HOST}\nextendedKeyUsage=serverAuth\n')
-    openssl('x509', '-req', '-days', '1', '-in', 'https.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key',
-            '-extfile', 'https.ext', '-out', 'https.pem')
-    for path in (root / 'ca.key', root / 'https.key'):
-        path.chmod(0o600)
-    (root / 'https.pem').chmod(0o644)
-    os.chown(root / 'https.key', account.pw_uid, account.pw_gid)
-    http = root / 'fixture-health.py'
-    http.write_text('''from http.server import BaseHTTPRequestHandler, HTTPServer
-import sys
 
-class Health(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200 if self.path == '/api/health' else 404)
-        self.send_header('Content-Length', '0')
-        self.end_headers()
-
-    def log_message(self, *args):
-        pass
-
-with HTTPServer(('127.0.0.1', int(sys.argv[1])), Health) as server:
-    server.serve_forever()
-''')
-    http.chmod(0o644)
+def prepare_core(root, account, env_file, commit):
+    home = root / 'core-home'
+    home.mkdir(mode=0o700)
+    os.chown(home, account.pw_uid, account.pw_gid)
+    config = root / 'core.json'
+    config.write_text(json.dumps({
+        '$meta': {'version': 1, 'source': 'configure', 'updatedAt': datetime.datetime.now(datetime.UTC).isoformat()},
+        'database': {'mode': 'postgres', 'backup': {'enabled': False}},
+        'logging': {'mode': 'file'},
+        'server': {'deploymentMode': 'authenticated', 'exposure': 'private', 'bind': 'loopback',
+                   'host': '127.0.0.1', 'port': HTTP_PORT, 'serveUi': False, 'allowedHostnames': [HTTPS_HOST]},
+        'auth': {'baseUrlMode': 'explicit', 'publicBaseUrl': f'https://{HTTPS_HOST}:{HTTPS_PORT}', 'disableSignUp': True},
+        'telemetry': {'enabled': False}, 'updates': {'checkEnabled': False},
+    }))
+    config.chmod(0o644)
+    with env_file.open('a') as stream:
+        stream.write(f'HOME={home}\nPAPERCLIP_HOME={home}/.paperclip\nPAPERCLIP_INSTANCE_ID=owner-recovery-fixture\n'
+                     f'PAPERCLIP_CONFIG={config}\nPAPERCLIP_BUILD_COMMIT={commit}\n'
+                     'NODE_ENV=production\nHEARTBEAT_SCHEDULER_ENABLED=false\n'
+                     'PAPERCLIP_ANNOUNCEMENTS_ENABLED=false\nPAPERCLIP_MIGRATION_PROMPT=never\n'
+                     f'BETTER_AUTH_SECRET={secrets.token_hex(32)}\nPAPERCLIP_AGENT_JWT_SECRET={secrets.token_hex(32)}\n')
 
 
 def bridge_socket(root):
@@ -63,6 +60,7 @@ def fixture_https_command(args, root, database_pid):
     assert args[:2] == ['/usr/bin/curl', '--disable'] and args[-1] == 'https://paperclip.local/api/health'
     args[args.index('--resolve') + 1] = f'{HTTPS_HOST}:{HTTPS_PORT}:127.0.0.1'
     args[args.index('--cacert') + 1] = str(root / 'ca.pem')
+    args[args.index('--output') + 1] = str(root / 'health.json')
     args[-1] = f'https://{HTTPS_HOST}:{HTTPS_PORT}/api/health'
     args[2:2] = ['--unix-socket', bridge_socket(root)]
     return ['/usr/bin/nsenter', '--target', database_pid, '--net', '--', *args]
@@ -84,13 +82,15 @@ def check_hosted_paths(launcher, root, app, postgres_bin):
 
 
 @contextmanager
-def hosted_units(launcher, root, app, postgres_bin, data, socket, port, env_files):
+def hosted_units(launcher, root, app, node, postgres_bin, data, socket, port, env_files, commit):
     units = {role: f'{root.name}-{role}.service' for role in ('core', 'db', 'bridge', 'tls')}
     launcher.bind_units(units)
     unit_dir = Path('/etc/systemd/system')
     bridge_dir = units['bridge'].removesuffix('.service')
     relay_socket = bridge_socket(root)
-    prepare_https(root, pwd.getpwnam('nobody'))
+    account = pwd.getpwnam('nobody')
+    prepare_https(root, account)
+    prepare_core(root, account, env_files[1], commit)
     created = []
 
     def wait_for_listener(listener_port):
@@ -113,8 +113,8 @@ def hosted_units(launcher, root, app, postgres_bin, data, socket, port, env_file
             if role == 'db':
                 start = f"{postgres_bin / 'postgres'} -D {data} -c listen_addresses= -k {socket} -p {port}"
             elif role == 'core':
-                start = f'/usr/bin/python3 -I -S -B {root}/fixture-health.py {HTTP_PORT}'
-                config = (f'WorkingDirectory={app}\nTimeoutStartSec=3s\n'
+                start = f'{node} {app}/server/dist-runtime/index.mjs'
+                config = (f'WorkingDirectory={app}\nTimeoutStartSec=20s\n'
                           + ''.join(f'EnvironmentFile={path}\n' for path in env_files)
                           + wait_for_listener(HTTP_PORT))
             elif role == 'bridge':
@@ -124,7 +124,7 @@ def hosted_units(launcher, root, app, postgres_bin, data, socket, port, env_file
             elif role == 'tls':
                 # The client authenticates the synthetic TLS server using its private CA.
                 start = (f'/usr/bin/socat OPENSSL-LISTEN:{HTTPS_PORT},bind=127.0.0.1,pf=ip4,reuseaddr,fork,'
-                         f'cert={root}/https.pem,key={root}/https.key,verify=0 TCP4:127.0.0.1:{HTTP_PORT}')
+                         f'cert={root}/{HTTPS_HOST}.pem,key={root}/{HTTPS_HOST}.key,verify=0 TCP4:127.0.0.1:{HTTP_PORT}')
                 config = 'TimeoutStartSec=3s\nTimeoutStopSec=3s\n' + wait_for_listener(HTTPS_PORT)
             path = unit_dir / name
             with path.open('x') as stream:
@@ -133,7 +133,7 @@ def hosted_units(launcher, root, app, postgres_bin, data, socket, port, env_file
                              f'KillMode=control-group\n{config}ExecStart={start}\n')
             path.chmod(0o644)
         launcher.systemctl('daemon-reload')
-        launcher.systemctl('start', units['core'], units['bridge'], units['tls'])
+        launcher.systemctl('start', units['db'])
         yield
     finally:
         if created:
@@ -143,12 +143,13 @@ def hosted_units(launcher, root, app, postgres_bin, data, socket, port, env_file
             launcher.systemctl('daemon-reload')
 
 
-def orchestrate(launcher, root, config):
+def orchestrate(launcher, root, config, commit):
     runtime = root / 'runtime'
     runtime.mkdir(mode=0o700)
     launcher.RUNTIME = runtime
     launcher.WITNESS = runtime / 'restore.json'
     config = {**config, 'tls_user': 'nobody'}
+    launcher.systemctl('start', *launcher.RESTARTABLE, seconds=23)
     graph = launcher.capture(config)
     relays = (launcher.TLS, launcher.BRIDGE)
     assert all(launcher.running_socat(unit, graph[unit]) for unit in relays)
@@ -192,6 +193,13 @@ def orchestrate(launcher, root, config):
         if args[0] == '/usr/bin/curl':
             https = fixture_https_command(args, root, database_pid)
             result = original_run(https, seconds=seconds, request=request)
+            subprocess.run(['/usr/bin/bash', str(BROWSER_FIXTURE), '--fixture-health', '/usr/bin/python3',
+                            str(root / 'health.json'), commit], check=True, timeout=3)
+            if not https_checks:
+                wrong_sni = [v.replace(HTTPS_HOST, 'other-owner-fixture.invalid') for v in https]
+                refused = subprocess.run(wrong_sni, cwd='/', env=launcher.ENV, stdin=subprocess.DEVNULL,
+                                         capture_output=True, timeout=3)
+                assert refused.returncode == 60 and refused.stdout == b'000'
             https_checks.append((state['mode'], result))
             return result
         return original_run(args, seconds=seconds, request=request)
@@ -257,6 +265,8 @@ def main():
         args = args[:-1]
     app, node, postgres_bin = (Path(arg).resolve(strict=True) for arg in args)
     repo = Path(__file__).resolve().parents[3]
+    commit, = (line.split()[1] for line in (repo / 'integrations/paperclip/native-readiness.pin').read_text().splitlines()
+               if line.startswith('upstream '))
     loader = SourceFileLoader('recovery_entrypoint_fixture', str(repo / 'integrations/paperclip/recover-owner'))
     launcher = module_from_spec(spec_from_loader(loader.name, loader))
     loader.exec_module(launcher)
@@ -307,7 +317,8 @@ def main():
             extra_env.chmod(0o600)
             env_files = [main_env, extra_env]
             if orchestration:
-                cleanup.enter_context(hosted_units(launcher, root, app, postgres_bin, data, socket, port, env_files))
+                cleanup.enter_context(hosted_units(launcher, root, app, node, postgres_bin, data, socket, port,
+                                                   env_files, commit))
             else:
                 pg('pg_ctl', '-D', data, '-l', db_root / 'pg.log', '-w', '-t', '10', 'start',
                    '-o', f"-c listen_addresses= -c unix_socket_directories={socket} -c unix_socket_permissions=0700 -p {port}")
@@ -380,7 +391,7 @@ try {
                       'environment_files': [str(main_env), str(extra_env)]}
             before = snapshot()
             if orchestration:
-                orchestrate(launcher, root, config)
+                orchestrate(launcher, root, config, commit)
             else:
                 receipt = launcher.native_job(config, b'{"email":"new@example.invalid"}\n', preflight=True)
                 assert receipt == launcher.READY

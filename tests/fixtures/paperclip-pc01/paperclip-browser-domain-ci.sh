@@ -55,6 +55,47 @@ assert_vhost_config() {
   [[ "$count" == 2 ]]
 }
 
+fixture_certificates() (
+  local work=$1 host
+  shift
+  umask 077
+  openssl req -x509 -nodes -newkey rsa:2048 -days 1 -subj '/CN=Disposable Paperclip fixture CA' \
+    -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+    -keyout "$work/ca.key" -out "$work/ca.pem" >/dev/null 2>&1
+  for host; do
+    [[ "$host" =~ ^[a-z0-9][a-z0-9.-]+$ ]]
+    openssl req -nodes -newkey rsa:2048 -subj "/CN=$host" -keyout "$work/$host.key" \
+      -out "$work/$host.csr" >/dev/null 2>&1
+    printf 'subjectAltName=DNS:%s\n' "$host" >"$work/$host.ext"
+    openssl x509 -req -in "$work/$host.csr" -CA "$work/ca.pem" -CAkey "$work/ca.key" \
+      -CAcreateserial -days 1 -extfile "$work/$host.ext" -out "$work/$host.pem" >/dev/null 2>&1
+    openssl verify -x509_strict -purpose sslserver -verify_hostname "$host" \
+      -CAfile "$work/ca.pem" "$work/$host.pem" >/dev/null 2>&1
+  done
+)
+
+fixture_health() {
+  "$1" -B - "$2" "$3" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    data = json.load(f)
+sys.exit(not (data.get("status") == "ok" and data.get("commit") == sys.argv[2]
+              and data.get("deploymentMode") == "authenticated"
+              and data.get("deploymentExposure") == "private"))
+PY
+}
+
+if [[ ${1:-} == --fixture-certificates && $# -ge 3 ]]; then
+  shift
+  fixture_certificates "$@"
+  exit
+fi
+if [[ ${1:-} == --fixture-health && $# == 4 ]]; then
+  shift
+  fixture_health "$@"
+  exit
+fi
+
 if [[ ${1:-} == --check-config && $# == 1 ]]; then
   python3 -B "$script_root/tests/test_paperclip_browser_route.py"
   assert_vhost_config "$private_host" 17443 17310
@@ -142,20 +183,7 @@ new_origin="https://$browser_host:$browser_port"
 [[ "$backend $db_port $private_port $browser_port" =~ ^[0-9]+\ [0-9]+\ [0-9]+\ [0-9]+$ ]]
 
 stage=tls-config
-openssl req -x509 -nodes -newkey rsa:2048 -days 1 -subj '/CN=Disposable Paperclip fixture CA' \
-  -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' \
-  -keyout "$work/ca.key" -out "$work/ca.pem" >/dev/null 2>&1
-for host in "$private_host" "$browser_host"; do
-  openssl req -nodes -newkey rsa:2048 -subj "/CN=$host" -keyout "$work/$host.key" \
-    -out "$work/$host.csr" >/dev/null 2>&1
-  printf 'subjectAltName=DNS:%s\n' "$host" >"$work/$host.ext"
-  openssl x509 -req -in "$work/$host.csr" -CA "$work/ca.pem" -CAkey "$work/ca.key" \
-    -CAcreateserial -days 1 -extfile "$work/$host.ext" -out "$work/$host.pem" >/dev/null 2>&1
-  # Newer Python ssl defaults include strict verification; prove both leaves
-  # before starting nginx or beginning the authenticated browser phases.
-  openssl verify -x509_strict -purpose sslserver -verify_hostname "$host" \
-    -CAfile "$work/ca.pem" "$work/$host.pem" >/dev/null 2>&1
-done
+fixture_certificates "$work" "$private_host" "$browser_host"
 certutil -d "sql:$work/home/.pki/nssdb" -N --empty-password >/dev/null 2>&1
 certutil -d "sql:$work/home/.pki/nssdb" -A -n paperclip-fixture-ca -t 'C,,' -i "$work/ca.pem" >/dev/null 2>&1
 assert_vhost_config "$private_host" "$private_port" "$backend"
@@ -250,14 +278,7 @@ wait_for_health() {
   for _ in {1..120}; do
     kill -0 "$server_pid" 2>/dev/null || return 1
     if private_curl "$old_origin/api/health" -o "$work/health.json" &&
-       "$python" -B - "$work/health.json" "$pin" <<'PY'
-import json, sys
-with open(sys.argv[1]) as f:
-    data = json.load(f)
-sys.exit(not (data.get("status") == "ok" and data.get("commit") == sys.argv[2]
-              and data.get("deploymentMode") == "authenticated"
-              and data.get("deploymentExposure") == "private"))
-PY
+       fixture_health "$python" "$work/health.json" "$pin"
     then return 0; fi
     sleep 1
   done
