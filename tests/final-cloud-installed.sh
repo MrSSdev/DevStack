@@ -215,15 +215,65 @@ restore_unit() {
 }
 trap restore_unit EXIT
 printf '\n# Disposable rollback acceptance fixture\n' | sudo tee -a "$unit" >/dev/null
-if bash scripts/update.sh --expected-sha "$CORE_TARGET" > "$RUNNER_TEMP/update-failure.log" 2>&1; then
+update_failure_log="$RUNNER_TEMP/update-failure.log"
+if bash scripts/update.sh --expected-sha "$CORE_TARGET" > "$update_failure_log" 2>&1; then
   echo 'The owned post-swap unit mismatch did not cause rollback.' >&2
   exit 1
+else
+  update_failure_status=$?
 fi
-tail -30 "$RUNNER_TEMP/update-failure.log"
+# Retain fixed classifications even if the updater refused before the intended
+# trigger. Never echo log lines or upload the raw log.
+python3 -I -S -B - "$update_failure_log" "$update_failure_status" <<'PYTHON' | tee "$evidence/update-failure-stage.txt"
+from pathlib import Path
+import sys
+
+stages = {
+    '[1/5] Verify source code...': 'verify_source',
+    '[2/5] Running Python and PHP unit tests and security scan...': 'unit_tests',
+    '[3/5] Checking syntax...': 'syntax',
+    '[4/5] Building frontend as non-root...': 'frontend',
+    '[update] Backing up existing installed code (root-only)...': 'protected_backup',
+    '[update] Staging updated application without changing live files...': 'stage_payload',
+    '[update] Validating staged code and active web server configuration...': 'validate_stage',
+    '[update] Swapping installed code and restarting the helper...': 'swap_attempt',
+    'UPDATE FAILED — restoring previous installed application...': 'restore_previous',
+    '[update] Checking the live HTTPS dashboard...': 'https_acceptance',
+}
+refusals = {
+    'Code swap refused because executor session state could not be confirmed idle.': 'executor_idle',
+    'Installed Python cache changed after the protected backup': 'source_changed',
+    'Unexpected DevStack helper unit location or protection; refusing update.': 'helper_protection',
+    'Missing or unprotected previous DevStack helper template; refusing update.': 'previous_helper_template',
+    'DevStack helper unit has custom changes; review them before upgrading.': 'helper_fragment',
+    'DevStack helper launch differs from the cache-free command; review local systemd overrides.': 'helper_launch',
+    'DevStack helper still depends on an optional project service; review local systemd overrides.': 'helper_dependencies',
+    'Notification unit differs: devstack-notifications.service': 'notification_fragment',
+    'CRITICAL: previous Core directory identity is unconfirmed; inspect the protected backup.': 'rollback_identity',
+}
+seen = []
+first_refusal = 'unclassified'
+for line in Path(sys.argv[1]).read_text(errors='replace').splitlines():
+    stage = stages.get(line)
+    if stage and stage not in seen:
+        seen.append(stage)
+    if first_refusal == 'unclassified':
+        if seen[-1:] == ['unit_tests'] and line.startswith(('FAIL: ', 'ERROR: ', 'FAILED (failures=', 'FAILED (errors=')):
+            first_refusal = 'python_unittest'
+        elif line.startswith('Expected Core SHA ') and line.endswith('; no deployment attempted.'):
+            first_refusal = 'pin_mismatch'
+        else:
+            first_refusal = refusals.get(line, first_refusal)
+
+print('update_exit=' + str(int(sys.argv[2])))
+print('stages=' + (','.join(seen) or 'none'))
+print('first_refusal=' + first_refusal)
+PYTHON
 check_pin_cleanup
 test "$(git rev-parse HEAD)" = "$CORE_TARGET"
 for marker in 'Notification unit differs: devstack-notifications.service' 'restoring previous installed application'; do
-  grep -F "$marker" "$RUNNER_TEMP/update-failure.log" | tee -a "$evidence/rollback-trigger.txt"
+  grep -Fq "$marker" "$update_failure_log"
+  printf '%s\n' "$marker" | tee -a "$evidence/rollback-trigger.txt"
 done
 restore_unit
 trap - EXIT
