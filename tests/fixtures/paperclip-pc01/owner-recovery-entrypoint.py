@@ -1,4 +1,6 @@
-"""Run the shipped check-idle command against a new, socket-only fixture."""
+"""Run the shipped owner recovery entrypoint against a socket-only fixture."""
+from contextlib import ExitStack, contextmanager, nullcontext
+import json
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 import os
@@ -8,10 +10,122 @@ import stat
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
+
+
+@contextmanager
+def hosted_units(launcher, root, app, postgres_bin, data, socket, port, env_files):
+    assert all(launcher.SAFE_PATH.fullmatch(str(path)) for path in (root, app, postgres_bin))
+    units = {role: f'{root.name}-{role}.service' for role in ('core', 'db', 'bridge', 'tls')}
+    launcher.bind_units(units)
+    unit_dir = Path('/etc/systemd/system')
+    created = []
+    try:
+        for role, name in units.items():
+            deps = {
+                'db': '',
+                'core': f'Requires={units["db"]}\nAfter={units["db"]}\n',
+                'bridge': f'BindsTo={units["core"]}\nAfter={units["core"]}\n',
+                'tls': f'BindsTo={units["core"]}\nAfter={units["core"]}\n',
+            }[role]
+            start = '/usr/bin/sleep infinity'
+            config = ''
+            if role == 'db':
+                start = f"{postgres_bin / 'postgres'} -D {data} -c listen_addresses= -k {socket} -p {port}"
+            elif role == 'core':
+                config = f'WorkingDirectory={app}\n' + ''.join(f'EnvironmentFile={path}\n' for path in env_files)
+            path = unit_dir / name
+            with path.open('x') as stream:
+                created.append(path)
+                stream.write(f'[Unit]\n{deps}[Service]\nType=exec\nUser=nobody\nPrivateNetwork=yes\n'
+                             f'KillMode=control-group\n{config}ExecStart={start}\n')
+            path.chmod(0o644)
+        launcher.systemctl('daemon-reload')
+        launcher.systemctl('start', units['core'], units['bridge'])
+        yield
+    finally:
+        if created:
+            launcher.systemctl('stop', *[path.name for path in created])
+            for path in created:
+                path.unlink()
+            launcher.systemctl('daemon-reload')
+
+
+def orchestrate(launcher, root, config):
+    runtime = root / 'runtime'
+    runtime.mkdir(mode=0o700)
+    launcher.RUNTIME = runtime
+    launcher.WITNESS = runtime / 'restore.json'
+    config = {**config, 'tls_user': 'nobody'}
+    graph = launcher.capture(config)
+    endpoint = launcher.database_endpoint(config, graph[launcher.DB])
+    admission = SimpleNamespace(
+        operation_lock=lambda _: nullcontext(),
+        read=lambda: {'mode': 'off', 'revision': '4' * 32, 'targets': []},
+        inventory=lambda _: [],
+    )
+    sessions = SimpleNamespace(
+        update_read_lock=nullcontext,
+        private_directory=lambda path: launcher.require(path == runtime and path.is_dir()),
+        replace_private=lambda path, value: path.write_bytes(value),
+        private_file=lambda path, size: os.open(path, os.O_RDONLY | os.O_NOFOLLOW),
+        sync_directory=lambda path: None,
+        encoded=lambda value: json.dumps(value).encode(),
+        Journal=lambda **kwargs: object(),
+    )
+    pilot = SimpleNamespace(load_policy=dict, json_object=json.loads)
+    diagnostics, receipts = [], []
+    original_native_job = launcher.native_job
+
+    def observe_native_job(cfg, payload, preflight):
+        if not preflight:
+            assert receipts == [launcher.READY, launcher.READY]
+            assert all(launcher.properties(unit)['ActiveState'] == 'inactive'
+                       and launcher.cgroup_empty('/system.slice/' + unit) for unit in launcher.STOPPABLE)
+            assert launcher.database_endpoint(cfg, launcher.properties(launcher.DB)) == endpoint
+        result = original_native_job(cfg, payload, preflight)
+        receipts.append(result)
+        return result
+
+    # Exercise the real compiled worker, with input it must reject before any
+    # transaction. Keep the fixture TLS service inactive: no browser or HTTPS.
+    launcher.payload_from_pipe = lambda: b'{"email":"new@example.invalid","new_password":""}\n'
+    launcher.read_runtime = lambda: config
+    launcher.native_job = observe_native_job
+    launcher.report_failure = lambda stage, write: diagnostics.append((stage, write))
+    try:
+        launcher.execute(admission, sessions, pilot)
+    except launcher.Refused:
+        pass
+    else:
+        raise AssertionError('The synthetic write payload should have been refused.')
+    assert receipts == [launcher.READY, launcher.READY]
+    assert diagnostics == [('write_dispatch_or_receipt', 'unconfirmed')]
+    # Started is systemd's UNIT_STARTED message. A failed exec or a reused
+    # invocation cannot satisfy the third distinct start.
+    journal = subprocess.check_output(
+        ['/usr/bin/journalctl', '-b', '--no-pager', '-o', 'json',
+         'UNIT=' + launcher.NATIVE_JOB, 'MESSAGE_ID=39f53479d3a045ac8e11786248231fbf'], text=True)
+    starts = [json.loads(row)['INVOCATION_ID'] for row in journal.splitlines()]
+    assert len(starts) == len(set(starts)) == 3
+    restored = launcher.capture(config)
+    assert launcher.database_endpoint(config, restored[launcher.DB]) == endpoint
+    for role in (launcher.CORE, launcher.BRIDGE):
+        assert restored[role]['InvocationID'] != graph[role]['InvocationID']
+    assert restored[launcher.TLS]['ActiveState'] == 'inactive'
+    assert not launcher.WITNESS.exists()
+    print('Two read-only receipts, three native starts, stable database, and real systemd restore: PASS')
 
 
 def main():
-    app, node, postgres_bin = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
+    args = sys.argv[1:]
+    orchestration = args[-1:] == ['--orchestration']
+    if orchestration:
+        if (os.environ.get('GITHUB_ACTIONS') != 'true' or os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted'
+                or 'microsoft' in Path('/proc/sys/kernel/osrelease').read_text().lower()):
+            raise SystemExit('Orchestration requires a disposable hosted systemd runner.')
+        args = args[:-1]
+    app, node, postgres_bin = (Path(arg).resolve(strict=True) for arg in args)
     repo = Path(__file__).resolve().parents[3]
     loader = SourceFileLoader('recovery_entrypoint_fixture', str(repo / 'integrations/paperclip/recover-owner'))
     launcher = module_from_spec(spec_from_loader(loader.name, loader))
@@ -38,7 +152,7 @@ def main():
             cwd='/', stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=25,
         )
 
-    with tempfile.TemporaryDirectory(prefix='pc214-owner-', dir='/run') as temp:
+    with tempfile.TemporaryDirectory(prefix='pc214-owner-', dir='/run') as temp, ExitStack() as cleanup:
         root = Path(temp)
         root.chmod(0o755)
         db_root = root / 'pg'
@@ -52,9 +166,6 @@ def main():
         started = False
         try:
             pg('initdb', '-D', data, '--no-locale', '--encoding=UTF8', '-A', 'trust', '-U', 'pc214_fixture')
-            pg('pg_ctl', '-D', data, '-l', db_root / 'pg.log', '-w', '-t', '10', 'start',
-               '-o', f"-c listen_addresses= -c unix_socket_directories={socket} -c unix_socket_permissions=0700 -p {port}")
-            started = True
             main_env, extra_env = root / 'core.env', root / 'core-extra.env'
             main_env.write_text(f'DATABASE_URL=postgresql:///postgres\nPGHOST={socket}\nPGPORT={port}\nPGUSER=pc214_fixture\n')
             extra_env.write_text('TZ=UTC\n'
@@ -62,16 +173,31 @@ def main():
                                  f'ESBUILD_BINARY_PATH={root}/unused-esbuild\n')
             main_env.chmod(0o640)
             extra_env.chmod(0o600)
+            env_files = [main_env, extra_env]
+            if orchestration:
+                cleanup.enter_context(hosted_units(launcher, root, app, postgres_bin, data, socket, port, env_files))
+            else:
+                pg('pg_ctl', '-D', data, '-l', db_root / 'pg.log', '-w', '-t', '10', 'start',
+                   '-o', f"-c listen_addresses= -c unix_socket_directories={socket} -c unix_socket_permissions=0700 -p {port}")
+                started = True
             seed = root / 'seed.mts'
             seed.write_text('''
 import { migratePostgresIfEmpty } from "'''+str(app)+'''/packages/db/src/client.ts";
 import postgres from "'''+str(app)+'''/packages/db/node_modules/postgres/src/index.js";
 const url = process.env.DATABASE_URL;
-if (!(await migratePostgresIfEmpty(url)).migrated) process.exit(1);
-const db = postgres(url, { max: 1 });
+const db = postgres(url, { max: 1, connect_timeout: 2 });
 try {
-  const [check] = await db`select inet_server_addr() is null and current_setting('listen_addresses') = '' as isolated`;
-  if (!check.isolated) process.exit(1);
+  const deadline = Date.now() + 10_000;
+  let check;
+  while (!check) {
+    try {
+      [check] = await db`select inet_server_addr() is null and current_setting('listen_addresses') = '' as isolated`;
+    } catch (error) {
+      if (Date.now() >= deadline) throw error;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
+  if (!check.isolated || !(await migratePostgresIfEmpty(url)).migrated) process.exit(1);
   await db.begin(async tx => {
     await tx`insert into "user"(id,name,email,created_at,updated_at)
       values ('fixture_owner','Fixture owner','old@example.invalid',now(),now())`;
@@ -98,9 +224,12 @@ try {
                       'node': str(node), 'module': str(module), 'pg_socket': str(socket),
                       'pg_port': port, 'socket_id': f'{inode.st_dev}:{inode.st_ino}',
                       'environment_files': [str(main_env), str(extra_env)]}
-            receipt = launcher.native_job(config, b'{"email":"new@example.invalid"}\n', preflight=True)
-            assert receipt == launcher.READY
-            print('Protected released owner-recovery entrypoint: ready')
+            if orchestration:
+                orchestrate(launcher, root, config)
+            else:
+                receipt = launcher.native_job(config, b'{"email":"new@example.invalid"}\n', preflight=True)
+                assert receipt == launcher.READY
+                print('Protected released owner-recovery entrypoint: ready')
         finally:
             if started:
                 pg('pg_ctl', '-D', data, '-w', '-t', '10', '-m', 'fast', 'stop')

@@ -108,8 +108,9 @@ jobs:
           done
           pg_bin=$(find "$fixture/app/node_modules/.pnpm" -path '*/native/bin/initdb' -type f -print -quit)
           test -n "$pg_bin"
-          sudo /usr/bin/python3 -I -S -B tests/fixtures/paperclip-pc01/owner-recovery-entrypoint.py \
-            "$fixture/app" "$node" "$(dirname "$pg_bin")"
+          sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            /usr/bin/python3 -I -S -B tests/fixtures/paperclip-pc01/owner-recovery-entrypoint.py \
+            "$fixture/app" "$node" "$(dirname "$pg_bin")" --orchestration
       - name: Restore and verify the stock pinned Paperclip source
         run: |
           paperclip="$RUNNER_TEMP/paperclip"
