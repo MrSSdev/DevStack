@@ -27,7 +27,8 @@ def main():
     import paperclip_native_exec as native
     from paperclip_project_cap import read as read_cap
     from project_executor_sessions import (
-        Journal, PendingNativeStart, SESSION_STATE, identifier, lookup, paperclip_run, permit_path, registry_lock
+        Journal, PendingNativeStart, SESSION_STATE, identifier, lookup, paperclip_run, permit_path,
+        read_permit, registry_lock
     )
 
     fixture = pilot.json_object(pilot.protected_bytes(ROOT / 'installed.json', 4096))
@@ -58,7 +59,14 @@ def main():
 
     permit = permit_path(project, pilot.AGENT)
     def permit_digest():
-        return hashlib.sha256(pilot.protected_bytes(permit, 8192)).hexdigest()
+        # The real systemd launcher republishes the permit with the current
+        # invocation. Compare exactly the authorization fields permitted()
+        # checks, not the execution bookkeeping in the whole file.
+        entry = read_permit(permit)
+        assert entry is not None, 'The fixture grant disappeared'
+        keys = ('request', 'nonce', 'identity', 'binding', 'paperclip_binding')
+        grant_identity = {key: entry.get(key) for key in keys}
+        return hashlib.sha256(json.dumps(grant_identity, sort_keys=True).encode()).hexdigest()
 
     if phase == 'setup':
         assert not grant_file.exists() and not permit.exists()

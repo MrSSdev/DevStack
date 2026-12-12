@@ -115,6 +115,8 @@ const runNativeTurn = async (fixtureScope: FixtureScope, index: 1 | 2) => {
     const origin = model.address();
     if (!origin || typeof origin === "string") throw new Error("No local model socket");
 
+    let ready!: () => void;
+    const ownerReady = new Promise<void>(resolve => { ready = resolve; });
     let owner: ChildProcessByStdio<Writable, Readable, null> | undefined;
     let ownerDone: Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }> | undefined;
     const receipts: unknown[] = [];
@@ -218,13 +220,15 @@ const runNativeTurn = async (fixtureScope: FixtureScope, index: 1 | 2) => {
         owner = child;
         const receipt = createInterface({ input: child.stdout });
         receipt.on("line", line => {
-        try {
-          receipts.push(JSON.parse(line));
-        } catch (error) {
-          fail(error);
-        }
-      });
-      ownerDone = new Promise((resolve, reject) => {
+          try {
+            const event = JSON.parse(line);
+            receipts.push(event);
+            if (event.kind === "runner" && event.runId === identity.runId) ready();
+          } catch (error) {
+            fail(error);
+          }
+        });
+        ownerDone = new Promise((resolve, reject) => {
           child.once("error", reject);
           child.once("close", (code, signal) => {
             resolve({ code, signal, stdout: "", stderr: "" });
@@ -242,6 +246,9 @@ const runNativeTurn = async (fixtureScope: FixtureScope, index: 1 | 2) => {
 
     try {
       await bundle.transport.request("thread/start", { cwd: "/workspace", dynamicTools: [], model: "gpt-5.4" });
+      // In B the owner acknowledges its live executor only after the
+      // historical Stop check. The next tool result must come after it.
+      await Promise.race([ownerReady, toolsExecuted]);
       const turn = bundle.transport.request("turn/start", {
         input: [{ type: "text", text: "Run the local PHP and Laravel check requested for this turn." }],
       });
