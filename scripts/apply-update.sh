@@ -296,8 +296,11 @@ rollback() {
     before_swap=1
   else
     echo 'CRITICAL: previous Core directory identity is unconfirmed; inspect the protected backup.' >&2
-    hosts_ready=0
-    helper_unit_restored=0
+    # Browser rollback and the notification worker can load code from these paths.
+    echo 'Browser recovery and notification timer restart deferred; retaining update evidence.' >&2
+    flock -u "$executor_lock_fd"
+    echo "Previous-code backup: $backup_dir/installed" >&2
+    exit "$status"
   fi
   if [[ "$core_unit_changed" -eq 1 ]]; then
     # The old daemon does not report watchdog progress. Restore the prior

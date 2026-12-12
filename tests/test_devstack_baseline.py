@@ -18,7 +18,7 @@ protected_path = baseline.protected
 
 
 class CoreUpdateRenameRollbackTests(unittest.TestCase):
-    def test_exact_previous_payload_is_required_before_restoring_the_helper(self):
+    def test_exact_previous_payload_is_required_before_resuming_rollback_operations(self):
         updater = (Path(__file__).resolve().parents[1] / 'scripts/apply-update.sh').read_text()
         functions = ('payload_identity', 'helper_unit_is_protected', 'restore_helper_unit', 'rollback')
         rollback = '\n'.join(re.search(rf'^{name}\(\) \{{\n.*?^\}}', updater, re.M | re.S)[0]
@@ -28,9 +28,10 @@ class CoreUpdateRenameRollbackTests(unittest.TestCase):
         # entirely simulated service manager, ownership and source verifier.
         harness = r'''
 backup_dir=$fixture/backup; unit_path=$fixture/unit; baseline_tool=$fixture/verify.py; source_snapshot=verified
-stage_dir=$fixture/stage; prior_dir=$fixture/prior; clean_prior_dir=$fixture/clean
+stage_dir=$fixture/stage; prior_dir=$fixture/prior; clean_prior_dir=$fixture/clean; baseline_id=''
 old_moved=1; helper_stopped=1; core_unit_changed=0; notice_units_created=0; notice_timer_was_active=0
 browser_disarm_started=0; unit_tmp=''; project_lock_fd=7; executor_lock_fd=8
+browser_publication_release=''; browser_migration_receipt=$backup_dir/browser-local.pending
 payload_before_rename=$(payload_identity "$fixture/current")
 staged_payload_before_rename=$(payload_identity "$stage_dir")
 next_unit_digest=$(sha256sum < "$backup_dir/devstackd.service.next")
@@ -46,6 +47,16 @@ case "$scenario" in
   changed-unit) printf tampered > "$unit_path";;
   changed-backup) printf tampered > "$backup_dir/devstackd.service.rollback";;
 esac
+case "$scenario" in
+  refused|foreign-target|symlink-prior|changed-source)
+    browser_disarm_started=1; notice_timer_was_active=1
+    printf 'prior browser witness' > "$backup_dir/panel-domains.before.json"
+    ;;
+esac
+if [[ "$scenario" == symlink-prior ]]; then
+  baseline_id=legacy
+  printf 'prior local route' > "$backup_dir/devstack-manager.before.conf"
+fi
 flock() { :; }
 stat() {
   if [[ "$2" != '%u:%g:%a:%h' ]]; then command stat "$@"
@@ -58,13 +69,14 @@ systemctl() {
     'show -p ActiveState --value devstackd.service') echo inactive;;
     'show -p MainPID --value devstackd.service'|'show -p ControlPID --value devstackd.service') echo 0;;
     'stop devstackd'|'reload php8.5-fpm') :;;
+    'start devstack-notifications.timer') echo timer-start >> "$fixture/events";;
     *) echo unexpected-service-operation >> "$fixture/events"; return 1;;
   esac
 }
 helper_unit_changed() { cat "$1" > "$unit_path"; echo normalized >> "$fixture/events"; }
 restart_helper() { [[ $(cat "$unit_path") == safe ]] || return 1; echo restart >> "$fixture/events"; }
 restore_native_socket() { :; }
-browser_step() { :; }
+browser_step() { printf 'browser:%s\n' "$2" >> "$fixture/events"; }
 rollback 71
 '''
         for scenario in ('refused', 'moved', 'swapped', 'foreign-target', 'symlink-prior', 'changed-source',
@@ -86,10 +98,19 @@ rollback 71
                 self.assertEqual(proc.returncode, 71, proc.stderr)
                 events = (root / 'events').read_text().splitlines() if (root / 'events').exists() else []
                 if scenario in ('refused', 'moved', 'swapped'):
-                    self.assertEqual(events, ['normalized', 'restart'], proc.stderr)
+                    expected = ['normalized', 'restart']
+                    if scenario == 'refused':
+                        expected += ['browser:restore', 'timer-start']
+                    expected += ['browser:notify']
+                    self.assertEqual(events, expected, proc.stderr)
                     self.assertEqual((root / 'current/revision').read_text(), 'known')
                 else:
                     self.assertEqual(events, [], proc.stderr)
+                    if scenario in ('foreign-target', 'symlink-prior', 'changed-source'):
+                        self.assertIn('previous Core directory identity is unconfirmed', proc.stderr)
+                        self.assertIn('Previous-code backup:', proc.stderr)
+                        self.assertTrue((root / 'stage/revision').is_file())
+                        self.assertTrue((root / 'backup/panel-domains.before.json').is_file())
 
 
 class BaselineTests(unittest.TestCase):
