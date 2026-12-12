@@ -45,6 +45,13 @@ a generic account or database editor, or an available feature by default.
   handler, socket activation or public ingress. DB must remain active and
   independent when those exact three units stop. The launcher fails closed
   on unsupported service graphs, unit identity, filesystem path or state.
+- Some `socat` builds turn SIGTERM into numerical exit status 143. The
+  launcher recognizes that status only for an enrolled TLS or Unix bridge
+  service when the protected `socat` executable, systemd invocation and main
+  PID match the service observed before its explicit Stop and the exit is fresh.
+  Both PIDs must be zero, the cgroup empty and the DB invocation unchanged.
+  Leave the unit's normal failure reporting intact. Other exits, stale stop
+  records and surviving processes still block recovery.
 - Verify with a disposable copy that systemd correctly passes the one
   read-only root-owned enrollment FD to the nonroot helper, protected
   EnvironmentFile bindings resolve the same private existing PostgreSQL

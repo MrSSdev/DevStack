@@ -113,13 +113,15 @@ def systemctl(*args, seconds=5):
     return run(['/usr/bin/systemctl', '--no-ask-password', *args], seconds=seconds)
 
 
-def properties(unit):
+def properties(unit, *, stop_result=False):
     fields = (
         'Id', 'LoadState', 'ActiveState', 'SubState', 'MainPID', 'ControlPID', 'ControlGroup',
         'InvocationID', 'User', 'WorkingDirectory', 'Requires', 'Wants', 'BindsTo',
         'PartOf', 'PropagatesStopTo', 'StopWhenUnneeded', 'KillMode', 'Triggers',
         'TriggeredBy', 'EnvironmentFiles', 'FragmentPath', 'DropInPaths',
     )
+    if stop_result:
+        fields += ('Result', 'ExecMainPID', 'ExecMainCode', 'ExecMainStatus', 'ExecMainExitTimestampMonotonic')
     output = systemctl('show', '--no-pager', '-p', ','.join(fields), unit).decode('utf-8')
     data = {}
     for line in output.splitlines():
@@ -363,13 +365,47 @@ def unchanged_db(expected):
             and item['InvocationID'] == expected)
 
 
-def quiesce(saved, mark=lambda stage: None):
+def running_socat(unit, item):
+    if (unit not in (TLS, BRIDGE) or item['ActiveState'] != 'active' or item['SubState'] != 'running'
+            or item['ControlGroup'] != '/system.slice/' + unit
+            or not re.fullmatch(r'[1-9][0-9]*', item['MainPID'])
+            or not re.fullmatch(r'[0-9a-f]{32}', item['InvocationID'])
+            or item['InvocationID'] == '0' * 32):
+        return False
+    try:
+        # Ubuntu may resolve socat through an alternatives symlink.
+        executable = Path('/usr/bin/socat').resolve(strict=True)
+        info = require_safe_file(executable, owner_limit=0, maximum=8 * 1024 * 1024)
+        running = Path('/proc') / item['MainPID'] / 'exe'
+        return running.readlink() == executable and os.path.samestat(info, running.stat())
+    except (OSError, Refused):
+        return False
+
+
+def require_socat_stop(unit, before, stop_started):
+    require(unit in (TLS, BRIDGE))
+    after = properties(unit, stop_result=True)
+    finished = after['ExecMainExitTimestampMonotonic']
+    require(after['LoadState'] == 'loaded' and after['ActiveState'] == after['SubState'] == 'failed'
+            and after['MainPID'] == after['ControlPID'] == '0'
+            and after['InvocationID'] == before['InvocationID'] and after['ExecMainPID'] == before['MainPID']
+            and after['Result'] == 'exit-code' and after['ExecMainCode'] == str(os.CLD_EXITED)
+            and after['ExecMainStatus'] == '143' and re.fullmatch(r'[0-9]{1,20}', finished)
+            and stop_started < int(finished) <= time.monotonic_ns() // 1000)
+
+
+def quiesce(saved, before, mark=lambda stage: None):
     mark('stop_request')
+    socat = {unit: before[unit] for unit in (TLS, BRIDGE) if running_socat(unit, before[unit])}
+    stop_started = time.monotonic_ns() // 1000
     systemctl('stop', *STOPPABLE, seconds=10)
     for unit, role in ((TLS, 'tls'), (BRIDGE, 'bridge'), (CORE, 'core')):
         mark(role + '_inactive')
         item = properties(unit)
-        require(item['ActiveState'] == 'inactive' and item['MainPID'] == item['ControlPID'] == '0')
+        require(item['MainPID'] == item['ControlPID'] == '0')
+        if item['ActiveState'] != 'inactive':
+            require(unit in socat and item['ActiveState'] == 'failed')
+            require_socat_stop(unit, socat[unit], stop_started)
         mark(role + '_cgroup')
         require(cgroup_empty('/system.slice/' + unit))
     mark('database_invocation')
@@ -538,7 +574,7 @@ def execute(admission, sessions, pilot):
             require_owned_fence(saved, admission)
             mark('graph_before_stop')
             require(capture(config) == values)
-            quiesce(saved, mark)
+            quiesce(saved, values, mark)
             mark('fence_after_stop')
             require_owned_fence(saved, admission)
             mark('database_endpoint_before_write')
