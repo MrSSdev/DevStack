@@ -175,7 +175,7 @@ def orchestrate(launcher, root, config, commit):
     admission = SimpleNamespace(
         operation_lock=lambda _: nullcontext(),
         read=lambda: state.copy(), save=save,
-        inventory=lambda _: [],
+        inventory=lambda _, **kwargs: [],
     )
     sessions = SimpleNamespace(
         update_read_lock=nullcontext,

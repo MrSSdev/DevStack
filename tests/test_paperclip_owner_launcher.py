@@ -4,9 +4,15 @@ import io
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
+import paperclip_maintenance as maintenance
 
 SOURCE = Path(__file__).resolve().parents[1] / 'integrations/paperclip/recover-owner'
 spec = spec_from_loader('fixed_recovery', SourceFileLoader('fixed_recovery', str(SOURCE)))
@@ -224,7 +230,7 @@ class Model(unittest.TestCase):
         self.diagnostic = Mock()
         self.board = type('Board', (), {
             'operation_lock': self.bridge.lock,
-            'inventory': lambda _, __: [1] if self.bridge.pending else [],
+            'inventory': lambda _, __, **kwargs: [1] if self.bridge.pending else [],
             'read': self.bridge.read, 'save': self.bridge.save,
         })()
         self.sessions = type('Sessions', (), {
@@ -479,6 +485,36 @@ class Model(unittest.TestCase):
               patch.object(self.board, 'operation_lock', late_lock)):
             with self.assertRaises(launcher.Refused):
                 launcher.restore(self.board, self.sessions, self.pilot)
+        self.assertEqual(self.bridge.admission_state['mode'], 'off')
+        self.assertTrue(self.witness.exists())
+
+    def test_inventory_uses_time_left_after_final_policy_read(self):
+        launcher.fence_and_record(launcher.capture(), self.board, self.sessions, self.pilot)
+        now = 0
+        executor = maintenance.sessions
+
+        def late_policy():
+            nonlocal now
+            now = launcher.RESTORE_SECONDS - .01
+            return {}
+
+        def busy_manager(argv, *, timeout):
+            raise subprocess.TimeoutExpired(argv, timeout)
+
+        with (patch.object(launcher.time, 'monotonic', side_effect=lambda: now),
+              patch.object(self.pilot, 'load_policy', late_policy),
+              patch.object(self.board, 'inventory', maintenance.inventory),
+              patch.object(self.sessions, 'Journal', return_value=SimpleNamespace(records={})) as journal,
+              patch.object(executor, 'boot_receipts', return_value=[]),
+              patch.object(executor, 'run', side_effect=busy_manager)):
+            with self.assertRaises(subprocess.TimeoutExpired) as bounded:
+                launcher.restore(self.board, self.sessions, self.pilot)
+            self.assertAlmostEqual(bounded.exception.timeout, .01)
+            self.assertIn('list-units', bounded.exception.cmd)
+            journal.assert_called_once_with(recover=False, deadline=launcher.RESTORE_SECONDS)
+            with self.assertRaises(subprocess.TimeoutExpired) as ordinary:
+                maintenance.inventory(SimpleNamespace(records={}))
+            self.assertEqual(ordinary.exception.timeout, 5)
         self.assertEqual(self.bridge.admission_state['mode'], 'off')
         self.assertTrue(self.witness.exists())
 

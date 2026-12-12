@@ -478,9 +478,11 @@ def restore_services(saved, deadline):
         require_healthy_before_reopen(deadline)
 
 
-def gate_idle(admission, sessions, pilot):
+def gate_idle(admission, sessions, pilot, *, deadline=None):
     policy = pilot.load_policy()
-    require('codex_subscription' not in policy and not admission.inventory(sessions.Journal(recover=False)))
+    require('codex_subscription' not in policy)
+    scope = {} if deadline is None else {'deadline': deadline}
+    require(not admission.inventory(sessions.Journal(recover=False, **scope), **scope))
 
 
 def fence_and_record(values, admission, sessions, pilot):
@@ -533,8 +535,12 @@ def restore(admission, sessions, pilot):
         require(time.monotonic() < deadline)
         original, own = saved['prior_fence'], saved['temporary_revision']
         present = admission.read()
-        if own is not None and present == {'mode': 'off', 'revision': own, 'targets': []}:
-            gate_idle(admission, sessions, pilot)
+        reopen = own is not None and present == {'mode': 'off', 'revision': own, 'targets': []}
+        # A previous attempt may have saved the open revision but left the
+        # witness holding admissions closed. Recheck before releasing it.
+        if reopen or present['mode'] == 'open':
+            gate_idle(admission, sessions, pilot, deadline=deadline)
+        if reopen:
             require(time.monotonic() < deadline)
             # Never revive queued requests holding the old open revision.
             opened = {'mode': 'open', 'revision': secrets.token_hex(16), 'targets': []}
@@ -544,7 +550,7 @@ def restore(admission, sessions, pilot):
             if present != original:
                 # Somebody else changed admission independently: never overwrite it.
                 require(present['revision'] != own)
-            require(time.monotonic() < deadline)
+        require(time.monotonic() < deadline)
         WITNESS.unlink()
         sessions.sync_directory(RUNTIME)
 
