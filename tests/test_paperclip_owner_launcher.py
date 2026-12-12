@@ -281,21 +281,24 @@ class Model(unittest.TestCase):
         self.assertFalse(self.witness.exists())
 
     def test_socat_stop_requires_fresh_same_invocation_and_zero_resources(self):
+        relays = {launcher.TLS: ('21', '1' * 32), launcher.BRIDGE: ('22', '2' * 32)}
         cases = (
-            ({}, True, True, None, None),
-            ({'ExecMainStatus': '17'}, True, False, None, 'tls_inactive'),
-            ({'InvocationID': 'b' * 32}, True, False, None, 'tls_inactive'),
-            ({'ExecMainPID': '2'}, True, False, None, 'tls_inactive'),
-            ({'ExecMainExitTimestampMonotonic': '1000'}, True, False, None, 'tls_inactive'),
-            ({'ExecMainExitTimestampMonotonic': '1003'}, True, False, None, 'tls_inactive'),
-            ({'ControlPID': '8'}, True, False, None, 'tls_inactive'),
-            ({}, False, False, None, 'tls_inactive'),
-            ({}, True, False, launcher.TLS, 'tls_cgroup'),
+            (launcher.TLS, {}, True, None, None),
+            (launcher.TLS, {'ExecMainStatus': '17'}, True, None, 'tls_inactive'),
+            (launcher.BRIDGE, {'ExecMainStatus': '17'}, True, None, 'bridge_inactive'),
+            (launcher.BRIDGE, {'InvocationID': relays[launcher.TLS][1]}, True, None, 'bridge_inactive'),
+            (launcher.BRIDGE, {'ExecMainPID': relays[launcher.TLS][0]}, True, None, 'bridge_inactive'),
+            (launcher.TLS, {'ExecMainExitTimestampMonotonic': '1000'}, True, None, 'tls_inactive'),
+            (launcher.BRIDGE, {'ExecMainExitTimestampMonotonic': '1003'}, True, None, 'bridge_inactive'),
+            (launcher.BRIDGE, {'ControlPID': '8'}, True, None, 'bridge_inactive'),
+            (launcher.BRIDGE, {}, False, None, 'bridge_inactive'),
+            (launcher.BRIDGE, {}, True, launcher.BRIDGE, 'bridge_cgroup'),
+            (launcher.CORE, {}, True, None, 'core_inactive'),
         )
-        end = {'Result': 'exit-code', 'ExecMainPID': '1', 'ExecMainCode': '1', 'ExecMainStatus': '143',
-               'ExecMainExitTimestampMonotonic': '1001'}
-        for result, socat, accepted, stale_cgroup, refusal in cases:
-            with self.subTest(result=result, socat=socat, stale_cgroup=stale_cgroup):
+        end = {'Result': 'exit-code', 'ExecMainCode': '1', 'ExecMainStatus': '143',
+               'ExecMainExitTimestampMonotonic': '1001', 'LoadState': 'loaded'}
+        for target, result, socat, stale_cgroup, refusal in cases:
+            with self.subTest(target=target, result=result, socat=socat, stale_cgroup=stale_cgroup):
                 self.bridge.actions.clear()
                 self.bridge.admission_state = INITIAL.copy()
                 self.bridge.stale_cgroup = stale_cgroup
@@ -303,23 +306,32 @@ class Model(unittest.TestCase):
 
                 def properties(unit, *, stop_result=False):
                     item = self.bridge.properties(unit)
-                    if unit == launcher.TLS and item['ActiveState'] == 'inactive':
-                        item.update(ActiveState='failed', SubState='failed', LoadState='loaded')
-                        if stop_result:
-                            item.update(end | result)
+                    if unit in relays:
+                        pid, invocation = relays[unit]
+                        item['InvocationID'] = invocation
+                        if item['ActiveState'] == 'active':
+                            item['MainPID'] = pid
+                        else:
+                            item.update(ActiveState='failed', SubState='failed')
+                            if stop_result:
+                                item.update(end | {'ExecMainPID': pid} | (result if unit == target else {}))
+                    elif target == unit and item['ActiveState'] == 'inactive':
+                        item.update(ActiveState='failed', SubState='failed')
                     return item
 
                 with (patch.object(launcher, 'properties', side_effect=properties),
-                      patch.object(launcher, 'running_socat', return_value=socat),
-                      patch.object(launcher.time, 'monotonic_ns', side_effect=[1_000_000, 1_002_000])):
-                    if accepted:
+                      patch.object(launcher, 'capture', side_effect=lambda *_: {
+                          unit: properties(unit) for unit in (*launcher.RESTARTABLE, launcher.DB)}),
+                      patch.object(launcher, 'running_socat', side_effect=lambda unit, _: unit != target or socat),
+                      patch.object(launcher.time, 'monotonic_ns', side_effect=[1_000_000, 1_002_000, 1_002_000])):
+                    if refusal is None:
                         self.assertEqual(self.perform(), launcher.CONFIRMED)
                     else:
                         with self.assertRaises(launcher.Refused):
                             self.perform()
                         self.diagnostic.assert_called_once_with(refusal, 'not_started')
-                self.assertEqual(('db-update', 'local') in self.bridge.actions, accepted)
-                self.assertEqual(self.bridge.state[launcher.TLS], 'active')
+                self.assertEqual(('db-update', 'local') in self.bridge.actions, refusal is None)
+                self.assertTrue(all(self.bridge.state[unit] == 'active' for unit in relays))
                 self.assertFalse(self.witness.exists())
 
     def test_post_stop_admission_refusal_does_not_dispatch_write(self):
@@ -375,7 +387,7 @@ class Model(unittest.TestCase):
 
     def test_independent_restore_uses_saved_witness_after_abrupt_interruption(self):
         saved = launcher.fence_and_record(launcher.capture(), self.board, self.sessions, self.pilot)
-        launcher.quiesce(saved, self.bridge.properties(launcher.TLS))
+        launcher.quiesce(saved, {unit: self.bridge.properties(unit) for unit in launcher.RESTARTABLE})
         self.assertTrue(self.witness.exists())
         self.bridge.state[launcher.NATIVE_JOB] = 'active'
         self.bridge.admission_state = {'mode': 'off', 'revision': '5' * 32, 'targets': []}

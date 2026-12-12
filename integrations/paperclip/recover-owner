@@ -365,9 +365,9 @@ def unchanged_db(expected):
             and item['InvocationID'] == expected)
 
 
-def running_socat(item):
-    if (item['ActiveState'] != 'active' or item['SubState'] != 'running'
-            or item['ControlGroup'] != '/system.slice/' + TLS
+def running_socat(unit, item):
+    if (unit not in (TLS, BRIDGE) or item['ActiveState'] != 'active' or item['SubState'] != 'running'
+            or item['ControlGroup'] != '/system.slice/' + unit
             or not re.fullmatch(r'[1-9][0-9]*', item['MainPID'])
             or not re.fullmatch(r'[0-9a-f]{32}', item['InvocationID'])
             or item['InvocationID'] == '0' * 32):
@@ -382,8 +382,9 @@ def running_socat(item):
         return False
 
 
-def require_socat_stop(before, stop_started):
-    after = properties(TLS, stop_result=True)
+def require_socat_stop(unit, before, stop_started):
+    require(unit in (TLS, BRIDGE))
+    after = properties(unit, stop_result=True)
     finished = after['ExecMainExitTimestampMonotonic']
     require(after['LoadState'] == 'loaded' and after['ActiveState'] == after['SubState'] == 'failed'
             and after['MainPID'] == after['ControlPID'] == '0'
@@ -393,9 +394,9 @@ def require_socat_stop(before, stop_started):
             and stop_started < int(finished) <= time.monotonic_ns() // 1000)
 
 
-def quiesce(saved, tls_before, mark=lambda stage: None):
+def quiesce(saved, before, mark=lambda stage: None):
     mark('stop_request')
-    socat = running_socat(tls_before)
+    socat = {unit: before[unit] for unit in (TLS, BRIDGE) if running_socat(unit, before[unit])}
     stop_started = time.monotonic_ns() // 1000
     systemctl('stop', *STOPPABLE, seconds=10)
     for unit, role in ((TLS, 'tls'), (BRIDGE, 'bridge'), (CORE, 'core')):
@@ -403,8 +404,8 @@ def quiesce(saved, tls_before, mark=lambda stage: None):
         item = properties(unit)
         require(item['MainPID'] == item['ControlPID'] == '0')
         if item['ActiveState'] != 'inactive':
-            require(unit == TLS and socat and item['ActiveState'] == 'failed')
-            require_socat_stop(tls_before, stop_started)
+            require(unit in socat and item['ActiveState'] == 'failed')
+            require_socat_stop(unit, socat[unit], stop_started)
         mark(role + '_cgroup')
         require(cgroup_empty('/system.slice/' + unit))
     mark('database_invocation')
@@ -573,7 +574,7 @@ def execute(admission, sessions, pilot):
             require_owned_fence(saved, admission)
             mark('graph_before_stop')
             require(capture(config) == values)
-            quiesce(saved, values[TLS], mark)
+            quiesce(saved, values, mark)
             mark('fence_after_stop')
             require_owned_fence(saved, admission)
             mark('database_endpoint_before_write')

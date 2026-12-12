@@ -13,6 +13,61 @@ import tempfile
 from types import SimpleNamespace
 
 
+HTTPS_HOST = 'owner-recovery-fixture.invalid'
+HTTPS_PORT = 29443
+HTTP_PORT = 29080
+
+
+def prepare_https(root, account):
+    def openssl(*args):
+        subprocess.run(['/usr/bin/openssl', *args], cwd=root, stdin=subprocess.DEVNULL,
+                       capture_output=True, check=True, timeout=10)
+
+    key_args = ('-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-noenc')
+    openssl('req', '-x509', *key_args, '-days', '1', '-subj', '/CN=Disposable owner recovery CA',
+            '-addext', 'basicConstraints=critical,CA:TRUE', '-keyout', 'ca.key', '-out', 'ca.pem')
+    openssl('req', '-new', *key_args, '-subj', f'/CN={HTTPS_HOST}',
+            '-keyout', 'https.key', '-out', 'https.csr')
+    (root / 'https.ext').write_text(f'subjectAltName=DNS:{HTTPS_HOST}\nextendedKeyUsage=serverAuth\n')
+    openssl('x509', '-req', '-days', '1', '-in', 'https.csr', '-CA', 'ca.pem', '-CAkey', 'ca.key',
+            '-extfile', 'https.ext', '-out', 'https.pem')
+    for path in (root / 'ca.key', root / 'https.key'):
+        path.chmod(0o600)
+    (root / 'https.pem').chmod(0o644)
+    os.chown(root / 'https.key', account.pw_uid, account.pw_gid)
+    http = root / 'fixture-health.py'
+    http.write_text('''from http.server import BaseHTTPRequestHandler, HTTPServer
+import sys
+
+class Health(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200 if self.path == '/api/health' else 404)
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+with HTTPServer(('127.0.0.1', int(sys.argv[1])), Health) as server:
+    server.serve_forever()
+''')
+    http.chmod(0o644)
+
+
+def bridge_socket(root):
+    return f'/run/{root.name}-bridge/health.sock'
+
+
+def fixture_https_command(args, root, database_pid):
+    args = list(args)
+    assert args[:2] == ['/usr/bin/curl', '--disable'] and args[-1] == 'https://paperclip.local/api/health'
+    args[args.index('--resolve') + 1] = f'{HTTPS_HOST}:{HTTPS_PORT}:127.0.0.1'
+    args[args.index('--cacert') + 1] = str(root / 'ca.pem')
+    args[-1] = f'https://{HTTPS_HOST}:{HTTPS_PORT}/api/health'
+    args[2:2] = ['--unix-socket', bridge_socket(root)]
+    return ['/usr/bin/nsenter', '--target', database_pid, '--net', '--', *args]
+
+
 def check_hosted_paths(launcher, root, app, postgres_bin):
     for label, path in (('runtime', root), ('app', app), ('postgres-bin', postgres_bin)):
         if not launcher.SAFE_PATH.fullmatch(str(path)):
@@ -33,27 +88,44 @@ def hosted_units(launcher, root, app, postgres_bin, data, socket, port, env_file
     units = {role: f'{root.name}-{role}.service' for role in ('core', 'db', 'bridge', 'tls')}
     launcher.bind_units(units)
     unit_dir = Path('/etc/systemd/system')
+    bridge_dir = units['bridge'].removesuffix('.service')
+    relay_socket = bridge_socket(root)
+    prepare_https(root, pwd.getpwnam('nobody'))
     created = []
+
+    def wait_for_listener(listener_port):
+        return ("ExecStartPost=/usr/bin/sh -c 'while ! /usr/bin/ss -Hltn "
+                f"sport = :{listener_port} | /usr/bin/grep -Fq 127.0.0.1:{listener_port}; "
+                "do /usr/bin/sleep 0.02; done'\n")
+
     try:
         for role, name in units.items():
             deps = {
                 'db': '',
-                'core': f'Requires={units["db"]}\nAfter={units["db"]}\n',
-                'bridge': f'BindsTo={units["core"]}\nAfter={units["core"]}\n',
-                'tls': f'BindsTo={units["core"]}\nAfter={units["core"]}\n',
+                'core': f'Requires={units["db"]}\nAfter={units["db"]}\nJoinsNamespaceOf={units["db"]}\n',
+                'bridge': (f'BindsTo={units["core"]}\nAfter={units["core"]} {units["db"]}\n'
+                           f'JoinsNamespaceOf={units["db"]}\n'),
+                'tls': (f'BindsTo={units["core"]}\nAfter={units["core"]} {units["db"]}\n'
+                        f'JoinsNamespaceOf={units["db"]}\n'),
             }[role]
             start = '/usr/bin/sleep infinity'
             config = ''
             if role == 'db':
                 start = f"{postgres_bin / 'postgres'} -D {data} -c listen_addresses= -k {socket} -p {port}"
             elif role == 'core':
-                config = f'WorkingDirectory={app}\n' + ''.join(f'EnvironmentFile={path}\n' for path in env_files)
+                start = f'/usr/bin/python3 -I -S -B {root}/fixture-health.py {HTTP_PORT}'
+                config = (f'WorkingDirectory={app}\nTimeoutStartSec=3s\n'
+                          + ''.join(f'EnvironmentFile={path}\n' for path in env_files)
+                          + wait_for_listener(HTTP_PORT))
+            elif role == 'bridge':
+                start = f'/usr/bin/socat UNIX-LISTEN:{relay_socket},fork TCP4:127.0.0.1:{HTTPS_PORT}'
+                config = (f'RuntimeDirectory={bridge_dir}\nTimeoutStartSec=3s\nTimeoutStopSec=3s\n'
+                          f"ExecStartPost=/usr/bin/sh -c 'while ! test -S {relay_socket}; do /usr/bin/sleep 0.02; done'\n")
             elif role == 'tls':
-                runtime_name = name.removesuffix('.service')
-                relay = f'/run/{runtime_name}/relay.sock'
-                start = f'/usr/bin/socat UNIX-LISTEN:{relay} OPEN:/dev/null'
-                config = (f'RuntimeDirectory={runtime_name}\nTimeoutStartSec=3s\nTimeoutStopSec=3s\n'
-                          f"ExecStartPost=/usr/bin/sh -c 'while ! test -S {relay}; do /usr/bin/sleep 0.02; done'\n")
+                # The client authenticates the synthetic TLS server using its private CA.
+                start = (f'/usr/bin/socat OPENSSL-LISTEN:{HTTPS_PORT},bind=127.0.0.1,pf=ip4,reuseaddr,fork,'
+                         f'cert={root}/https.pem,key={root}/https.key,verify=0 TCP4:127.0.0.1:{HTTP_PORT}')
+                config = 'TimeoutStartSec=3s\nTimeoutStopSec=3s\n' + wait_for_listener(HTTPS_PORT)
             path = unit_dir / name
             with path.open('x') as stream:
                 created.append(path)
@@ -78,11 +150,26 @@ def orchestrate(launcher, root, config):
     launcher.WITNESS = runtime / 'restore.json'
     config = {**config, 'tls_user': 'nobody'}
     graph = launcher.capture(config)
-    assert launcher.running_socat(graph[launcher.TLS])
+    relays = (launcher.TLS, launcher.BRIDGE)
+    assert all(launcher.running_socat(unit, graph[unit]) for unit in relays)
     endpoint = launcher.database_endpoint(config, graph[launcher.DB])
+    database_pid = graph[launcher.DB]['MainPID']
+    namespace = f'/proc/{database_pid}/ns/net'
+    assert all(os.path.samefile(namespace, f'/proc/{graph[unit]["MainPID"]}/ns/net')
+               for unit in (*relays, launcher.CORE))
+    assert not os.path.samefile(namespace, '/proc/self/ns/net')
+    https_checks = []
+    state = {'mode': 'open', 'revision': '4' * 32, 'targets': []}
+
+    def save(next_state):
+        nonlocal state
+        if next_state['mode'] == 'open':
+            assert https_checks == [('open', b'200'), ('off', b'000'), ('off', b'200')]
+        state = next_state
+
     admission = SimpleNamespace(
         operation_lock=lambda _: nullcontext(),
-        read=lambda: {'mode': 'off', 'revision': '4' * 32, 'targets': []},
+        read=lambda: state.copy(), save=save,
         inventory=lambda _: [],
     )
     sessions = SimpleNamespace(
@@ -97,22 +184,39 @@ def orchestrate(launcher, root, config):
     pilot = SimpleNamespace(load_policy=dict, json_object=json.loads)
     diagnostics, receipts = [], []
     original_native_job = launcher.native_job
+    original_run = launcher.run
+    https = None
+
+    def run(args, *, seconds=5, request=None):
+        nonlocal https
+        if args[0] == '/usr/bin/curl':
+            https = fixture_https_command(args, root, database_pid)
+            result = original_run(https, seconds=seconds, request=request)
+            https_checks.append((state['mode'], result))
+            return result
+        return original_run(args, seconds=seconds, request=request)
 
     def observe_native_job(cfg, payload, preflight):
         if not preflight:
             assert receipts == [launcher.READY, launcher.READY]
-            assert all(launcher.properties(unit)['ActiveState'] == 'inactive' for unit in (launcher.CORE, launcher.BRIDGE))
-            tls = launcher.properties(launcher.TLS, stop_result=True)
-            assert (tls['ActiveState'], tls['Result'], tls['ExecMainStatus']) == ('failed', 'exit-code', '143')
+            assert launcher.properties(launcher.CORE)['ActiveState'] == 'inactive'
+            for unit in relays:
+                relay = launcher.properties(unit, stop_result=True)
+                assert (relay['ActiveState'], relay['Result'], relay['ExecMainStatus']) == ('failed', 'exit-code', '143')
+                assert relay['InvocationID'] == graph[unit]['InvocationID'] and relay['ExecMainPID'] == graph[unit]['MainPID']
+                assert relay['MainPID'] == relay['ControlPID'] == '0'
             assert all(launcher.cgroup_empty('/system.slice/' + unit) for unit in launcher.STOPPABLE)
             assert launcher.database_endpoint(cfg, launcher.properties(launcher.DB)) == endpoint
+            assert https_checks == [('open', b'200')] and state['mode'] == 'off' and https is not None
+            result = subprocess.run(https, cwd='/', env=launcher.ENV, stdin=subprocess.DEVNULL,
+                                    capture_output=True, timeout=3)
+            assert result.returncode == 7 and result.stdout == b'000'
+            https_checks.append((state['mode'], result.stdout))
         result = original_native_job(cfg, payload, preflight)
         receipts.append(result)
         return result
 
-    # Observe the synthetic Unix relay; browser HTTPS is tested separately.
-    relay = Path('/run') / launcher.TLS.removesuffix('.service') / 'relay.sock'
-    launcher.healthy = lambda: launcher.require(relay.is_socket())
+    launcher.run = run
     # The real compiled worker must reject this input before any transaction.
     launcher.payload_from_pipe = lambda: b'{"email":"new@example.invalid","new_password":""}\n'
     launcher.read_runtime = lambda: config
@@ -137,7 +241,9 @@ def orchestrate(launcher, root, config):
     assert launcher.database_endpoint(config, restored[launcher.DB]) == endpoint
     for role in launcher.RESTARTABLE:
         assert restored[role]['InvocationID'] != graph[role]['InvocationID']
-    assert launcher.running_socat(restored[launcher.TLS])
+    assert all(launcher.running_socat(unit, restored[unit]) for unit in relays)
+    assert https_checks == [('open', b'200'), ('off', b'000'), ('off', b'200')]
+    assert state['mode'] == 'open' and state['revision'] != '4' * 32
     assert not launcher.WITNESS.exists()
 
 
@@ -280,7 +386,8 @@ try {
                 assert receipt == launcher.READY
             assert snapshot() == before, 'Owner recovery modified a synthetic record.'
             if orchestration:
-                print('Two read-only receipts, three PID1 starts, stable DB, restore, and unchanged fixture: PASS')
+                print('Verified HTTPS: 200 before Stop, connection refused during Stop, 200 before reopening admission')
+                print('Two read-only receipts, three PID1 starts, stable DB, restored relays and unchanged records: PASS')
             else:
                 print('Protected released owner-recovery entrypoint: ready, synthetic records unchanged')
         finally:
