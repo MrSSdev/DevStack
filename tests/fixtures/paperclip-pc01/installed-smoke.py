@@ -1603,6 +1603,26 @@ with registry_lock():
         self.paperclip.cancel(run)
         observed = {}
         receipt = None
+        marker = Path(CONTROLLER_STATE) / ('session-' + self.session) / 'paperclip-pc01.json'
+
+        def marker_removed():
+            result = admin('/usr/bin/python3', '-I', '-S', '-B', '-c', '''
+import json, os, stat, sys
+from pathlib import Path
+
+marker = Path(sys.argv[1])
+assert stat.S_ISDIR(marker.parent.lstat().st_mode)
+try:
+    fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+except FileNotFoundError:
+    print('removed')
+else:
+    with os.fdopen(fd, 'rb') as stream:
+        assert stat.S_ISREG(os.fstat(stream.fileno()).st_mode)
+        assert json.loads(stream.read(1025))['run_id'] == sys.argv[2], 'Foreign Paperclip marker'
+    print('pending')
+''', marker, run)
+            return result.stdout.strip() == 'removed'
 
         def independently_settled():
             nonlocal receipt
@@ -1624,11 +1644,10 @@ with registry_lock():
                     if row['settlement'] == 'confirmed':
                         receipt = row
                         observed['controller_settled_ms'] = round((time.monotonic() - requested) * 1000)
-            return len(observed) == 3
+            return len(observed) == 3 and marker_removed()
 
-        # cgroup collection and Paperclip cancellation can both precede the
-        # controller's durable return to the grant. Observe publication without
-        # issuing a second Stop that could complete it on behalf of this test.
+        # Publishing a confirmed receipt precedes unlinking the invocation.
+        # Status can reconcile the remaining marker, so wait passively for both.
         until(independently_settled, 'Paperclip cancellation, worker drain and exact controller settlement', 12)
         status = self.status()
         scope = ('session_id', 'project_id', 'agent_id', 'profile', 'generation', 'state')
