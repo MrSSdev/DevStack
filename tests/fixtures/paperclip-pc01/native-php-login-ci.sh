@@ -152,13 +152,34 @@ PY
     '{revision:$revision,project:$project,digest:$digest,slug:$slug,developer_uid:$developer_uid}' \
     | sudo install -o root -g root -m 0600 /dev/stdin "$case_root/installed.json"
 done
+# Reuse the same disposable mapped checkout, but never a Runner home or run.
+for fault in runner-kill runner-wedge; do
+  sudo install -d -o root -g root -m 0755 "$root/$fault"
+  sudo install -d -o "$account" -g "$account" -m 0700 \
+    "$root/$fault/private" "$root/$fault/private/codex" "$root/$fault/private/runner"
+done
 cp tests/fixtures/paperclip-pc01/native-php-login.test.ts "$fixture"
 fixture_created=true
 cmp tests/fixtures/paperclip-pc01/native-php-login.test.ts "$fixture"
 (
   cd "$paperclip/packages/paperclip-runner"
   pnpm --filter @paperclipai/paperclip-eval-kernel build
-  DEVSTACK_INSTALLED_NATIVE_CI=1 pnpm exec vitest run src/live/devstack-installed-php-login.test.ts --maxWorkers 1
+  report="$(mktemp)"
+  trap 'rm -- "$report"' EXIT
+  DEVSTACK_INSTALLED_NATIVE_CI=1 pnpm exec vitest run src/live/devstack-installed-php-login.test.ts \
+    --maxWorkers 1 --reporter=default --reporter=json --outputFile.json="$report"
+  python3 - "$report" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+results = json.loads(Path(sys.argv[1]).read_text())['testResults']
+cases = [case for result in results if result['name'].endswith('/devstack-installed-php-login.test.ts')
+         for case in result['assertionResults']]
+expected = {f'runs the installed native Codex path and settles ({kind})'
+            for kind in ('fixture', 'mapped', 'runner-kill', 'runner-wedge')}
+assert len(cases) == len(expected) and {case['title'] for case in cases if case['status'] == 'passed'} == expected
+PY
 )
 
 # Exercise hard owner death last; its non-settled journal must survive until

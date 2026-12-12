@@ -253,7 +253,7 @@ PYTHON
 }
 
 rollback() {
-  local status="$1" code_restored=0 hosts_ready=1 browser_restored=0 browser_tools
+  local status="$1" code_restored=0 hosts_ready=1 helper_unit_restored=1 browser_restored=0 browser_tools
   trap - ERR INT TERM
   set +e
   # The first rename can fail while this descriptor still owns the project
@@ -262,7 +262,13 @@ rollback() {
   flock -u "$project_lock_fd"
   if [[ -n "$unit_tmp" ]]; then rm -f -- "$unit_tmp"; fi
   if [[ "$core_unit_changed" -eq 1 ]]; then
-    echo 'The compatible cache-free helper unit is retained; the prior unit is in the protected backup.' >&2
+    # The old daemon does not report watchdog progress. Restore the prior
+    # configuration before starting it, but retain the cache-free entrypoint.
+    if ! restore_helper_unit; then
+      echo 'CRITICAL: previous helper unit restoration failed; inspect the protected backup.' >&2
+      hosts_ready=0
+      helper_unit_restored=0
+    fi
   fi
   if [[ "$notice_units_created" -eq 1 ]]; then
     systemctl disable --now devstack-notifications.timer
@@ -319,7 +325,7 @@ rollback() {
     fi
   fi
   if [[ "$helper_stopped" -eq 1 ]]; then
-    if ! restart_helper || ! systemctl reload php8.5-fpm; then
+    if [[ "$helper_unit_restored" -ne 1 ]] || ! restart_helper || ! systemctl reload php8.5-fpm; then
       hosts_ready=0
       echo 'CRITICAL: previous-code service restart failed; inspect the protected backup.' >&2
     elif ! restore_native_socket; then
@@ -443,16 +449,16 @@ PY
 nginx -t
 php-fpm8.5 -t
 
-# Only replace the exact unit previously shipped by DevStack. Do not
-# overwrite administrator customizations or follow a symlink. This change
-# is compatible with the old Python daemon and deliberately survives code
-# rollback or an abort before the swap, so the old daemon starts from source.
+# Only replace an exact previously shipped unit. Stage its watchdog and code
+# together, so rollback never starts an old daemon under a new watchdog.
 unit_path=/etc/systemd/system/devstackd.service
 new_unit="$stage_dir/scripts/devstackd.service"
 if [[ -n "$baseline_id" ]]; then
   # A sealed #57 tree keeps its original unit file for exact verification.
-  new_unit=/opt/devstack/scripts/devstackd.service
-  protected_code_file "$new_unit"
+  protected_code_file /opt/devstack/scripts/devstackd.service
+  new_unit="$backup_dir/devstackd.baseline.service"
+  sed -e '/^NotifyAccess=main$/d' -e '/^WatchdogSec=180s$/d' -e '/^WatchdogSignal=SIGKILL$/d' \
+    /opt/devstack/scripts/devstackd.service > "$new_unit"
 fi
 grep -Fxq "ExecStart=$helper_command" "$new_unit"
 if [[ ! -f "$unit_path" || -L "$unit_path" ||
@@ -460,32 +466,37 @@ if [[ ! -f "$unit_path" || -L "$unit_path" ||
   echo 'Unexpected DevStack helper unit location; refusing update.' >&2
   false
 fi
+helper_unit_changed() {
+  local source="$1"
+  unit_tmp="$(mktemp /etc/systemd/system/.devstackd-XXXXXXXX)" || return 1
+  install -m 0644 -o root -g root "$source" "$unit_tmp" && mv -T -- "$unit_tmp" "$unit_path" || return 1
+  unit_tmp=''
+  systemctl daemon-reload
+}
+
+restore_helper_unit() {
+  local restore="$backup_dir/devstackd.restore.service"
+  sed "s|^ExecStart=.*|ExecStart=$helper_command|" "$backup_dir/devstackd.service.before" > "$restore" &&
+    helper_unit_changed "$restore"
+}
+
 if ! cmp -s "$unit_path" "$new_unit"; then
   old_launch='s|^ExecStart=.*|ExecStart=/usr/bin/python3 /opt/devstack/daemon/devstackd.py|'
-  if ! cmp -s "$unit_path" <(sed -e "$old_launch" "$new_unit") &&
+  prior_unit="$backup_dir/devstackd.pre-watchdog.service"
+  sed -e '/^NotifyAccess=main$/d' -e '/^WatchdogSec=180s$/d' -e '/^WatchdogSignal=SIGKILL$/d' "$new_unit" > "$prior_unit"
+  if ! cmp -s "$unit_path" "$prior_unit" &&
+     ! cmp -s "$unit_path" <(sed -e "$old_launch" "$prior_unit") &&
      ! cmp -s "$unit_path" <(sed -e "$old_launch" \
        -e '/^After=local-fs.target nginx.service php8.5-fpm.service$/s/$/ mariadb.service/' \
-       -e '/^Wants=nginx.service php8.5-fpm.service$/s/$/ mariadb.service/' "$new_unit"); then
+       -e '/^Wants=nginx.service php8.5-fpm.service$/s/$/ mariadb.service/' "$prior_unit") &&
+     { [[ -z "$baseline_id" ]] || ! cmp -s "$unit_path" /opt/devstack/scripts/devstackd.service; }; then
     echo 'DevStack helper unit has custom changes; review them before upgrading.' >&2
     false
   fi
   cp -a -- "$unit_path" "$backup_dir/devstackd.service.before"
-  unit_tmp="$(mktemp /etc/systemd/system/.devstackd-XXXXXXXX)"
-  install -m 0644 -o root -g root "$new_unit" "$unit_tmp"
-  mv -T -- "$unit_tmp" "$unit_path"
-  core_unit_changed=1
-  unit_tmp=''
+  # Retain this copy across the payload rename.
+  install -m 0600 -o root -g root "$new_unit" "$backup_dir/devstackd.service.next"
 fi
-systemctl daemon-reload
-check_helper_launch
-# Also catch a local drop-in or dependency symlink that would undo the
-# correction. Inspect the effective unit before any helper restart.
-dependencies="$(systemctl show --value -p Wants -p Requires -p Requisite -p BindsTo -p Upholds devstackd.service)"
-if grep -Eq '(^|[[:space:]])(mariadb|mysql|mysqld|redis|redis-server)(@[^[:space:]]*)?\.service([[:space:]]|$)' <<< "$dependencies"; then
-  echo 'DevStack helper still depends on an optional project service; review local systemd overrides.' >&2
-  false
-fi
-
 # Capture an already verified browser for rollback and re-witness it rather
 # than rebuilding its certificates. The legacy migration happens last.
 if [[ -e "$browser_inventory" || -L "$browser_inventory" ]]; then
@@ -541,6 +552,22 @@ old_moved=1
 mv -T -- /opt/devstack "$prior_dir"
 mv -T -- "$stage_dir" /opt/devstack
 flock -u "$project_lock_fd"
+if [[ -f "$backup_dir/devstackd.service.next" ]]; then
+  cmp -s "$unit_path" "$backup_dir/devstackd.service.before"
+  core_unit_changed=1
+  helper_unit_changed "$backup_dir/devstackd.service.next"
+else
+  systemctl daemon-reload
+fi
+check_helper_launch
+# Also catch a local drop-in or dependency symlink that would undo the
+# correction. Inspect the effective unit before any helper restart.
+dependencies="$(systemctl show --value -p Wants -p Requires -p Requisite -p BindsTo -p Upholds devstackd.service)"
+if grep -Eq '(^|[[:space:]])(mariadb|mysql|mysqld|redis|redis-server)(@[^[:space:]]*)?\.service([[:space:]]|$)' <<< "$dependencies"; then
+  echo 'DevStack helper still depends on an optional project service; review local systemd overrides.' >&2
+  false
+fi
+
 restart_helper
 # The historical Core-only baseline does not provide the native owner.
 if [[ -z "$baseline_id" ]] && ! restore_native_socket; then

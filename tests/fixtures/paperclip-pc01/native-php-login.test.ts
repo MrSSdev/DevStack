@@ -29,7 +29,7 @@ const phpSteps = [
   probe + " && php artisan test --filter=test_exec_server_php_runtime --no-ansi",
 ];
 
-it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "mapped"] as const)(
+it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "runner-kill", "runner-wedge", "mapped"] as const)(
   "runs the installed native Codex path and settles (%s)", async kind => {
     const home = join(root, kind, "private");
     const steps = kind === "fixture" ? phpSteps : ["cat native-mapping-proof.txt"];
@@ -66,7 +66,7 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "map
           expect(previous?.output).toContain("Process exited with code 0");
           expect(typeof previous?.output).toBe("string");
           const output = String(previous?.output).replace(/\x1b\[[0-9;]*m/g, "");
-          if (kind === "mapped") {
+          if (kind !== "fixture") {
             expect(output.split(/\r?\n/)).toContain("native-mapped-workspace-only");
           } else {
             expect(output).toContain("php-runtime-ok");
@@ -120,6 +120,7 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "map
     let ownerDone: Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }> | undefined;
     let settled = false;
     let mappingFenced = false;
+    let runnerFault: string | undefined;
     const digest = "sha256:" + createHash("sha256").update(readFileSync(executable)).digest("hex");
     const scope = { companyId: randomUUID(), environmentId: randomUUID(), issueId: randomUUID(),
       runId: identity.runId, agentId: randomUUID() };
@@ -217,13 +218,14 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "map
           throw new Error("Expected a single local native Runner launch");
         }
         const launcher = ["/usr/bin/python3", "-I", "-S", join(root, "owner.py"), kind];
-        const managedUnit = kind === "mapped" ? [
+        const managedUnit = kind !== "fixture" ? [
           "/usr/bin/systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--service-type=exec",
           `--unit=devstack-paperclip-native@ci-${identity.runId}.service`,
           String.raw`--slice=system-devstack\x2dpaperclip\x2dnative.slice`,
           "--property=KillMode=control-group", "--property=SendSIGKILL=yes", "--property=Restart=no",
           "--property=LimitCORE=0", "--property=NotifyAccess=main", "--property=WatchdogSec=60s",
           "--property=WatchdogSignal=SIGKILL", "--property=TimeoutStopSec=15s",
+          "--property=BindsTo=devstackd.service", "--property=After=devstackd.service",
         ] : [];
         const child = spawn("sudo", ["-n", ...managedUnit, ...launcher], { stdio: ["pipe", "pipe", "inherit"] });
         owner = child;
@@ -232,6 +234,7 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "map
           const event = JSON.parse(line);
           if (event.kind === "settled") settled = true;
           if (event.kind === "mapping-fenced") mappingFenced = true;
+          if (event.kind === "runner-fault-observed") runnerFault = event.fault;
         });
         ownerDone = new Promise((resolve, reject) => {
           child.once("error", reject);
@@ -257,12 +260,15 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "map
       await Promise.race([toolsExecuted, turn.then(() => toolsExecuted)]);
       expect(step).toBe(steps.length);
       expect([...observed]).toEqual(steps.map((_, index) => index));
-      owner?.stdin?.end("stop\n");
+      owner?.stdin?.end(kind.startsWith("runner-") ? kind + "\n" : "stop\n");
       expect((await ownerDone)?.code).toBe(0);
       expect(settled).toBe(true);
       if (kind === "fixture") {
         console.info("PASS two native login-shell calls, command stderr, PHP runtime, real Artisan child and >64 KiB Blade compile (1 test / 8 assertions), exact settlement");
         console.info("PASS stock Runner budget above 120 s and exact early Stop with drained executor");
+      } else if (kind.startsWith("runner-")) {
+        expect(runnerFault).toBe(kind);
+        console.info(`PASS ${kind} after authenticated PRP: exact Stop drained and settled the original execution`);
       } else {
         expect(mappingFenced).toBe(true);
         console.info("PASS uncapped stock Runner read in the exact mapped ordinary checkout; exact early Stop, settlement, cgroup drain and remap deny confirmed");

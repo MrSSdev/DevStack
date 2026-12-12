@@ -13,6 +13,8 @@ import time
 OWNER_UNIT = re.compile(r'devstack-paperclip-native@[A-Za-z0-9._:-]{1,120}\.service\Z', re.ASCII)
 INVOCATION = re.compile(r'[0-9a-f]{32}\Z', re.ASCII)
 OWNER_WATCHDOG_US = 60_000_000
+CORE_WATCHDOG_US = 180_000_000
+CORE_UNIT = "devstackd.service"
 CGROUP_ROOT = Path('/sys/fs/cgroup')
 OWNER_SLICE = r'/system.slice/system-devstack\x2dpaperclip\x2dnative.slice/'
 
@@ -27,7 +29,7 @@ def owner_invocation_id(value):
 
 def _show_owner(unit):
     query = ('Id,LoadState,ActiveState,MainPID,InvocationID,ControlGroup,KillMode,'
-             'SendSIGKILL,NotifyAccess,WatchdogUSec,WatchdogSignal,Restart')
+             'SendSIGKILL,NotifyAccess,WatchdogUSec,WatchdogSignal,Restart,BindsTo,After')
     result = subprocess.run(['/usr/bin/systemctl', 'show', '--no-pager', '--all',
                              '--property=' + query, '--', unit], check=False,
                             timeout=3, encoding='ascii', stdout=subprocess.PIPE,
@@ -53,7 +55,8 @@ def verify_lifetime_owner(unit, invocation, *, pid=None, cgroup=None):
             or (pid is not None and main != str(pid)) or (cgroup is not None and group != cgroup)
             or fields.get('KillMode') != 'control-group' or fields.get('SendSIGKILL') != 'yes'
             or fields.get('NotifyAccess') != 'main' or fields.get('WatchdogUSec') not in ('1min', '60s')
-            or fields.get('WatchdogSignal') not in ('9', 'KILL', 'SIGKILL') or fields.get('Restart') != 'no'):
+            or fields.get('WatchdogSignal') not in ('9', 'KILL', 'SIGKILL') or fields.get('Restart') != 'no'
+            or any(CORE_UNIT not in fields.get(key, '').split() for key in ('BindsTo', 'After'))):
         raise ValueError('The exact watchdog-owned native service is unavailable')
 
 
@@ -99,6 +102,18 @@ def lifetime_owner_stopped(unit, invocation):
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
 
+def require_controller_watchdog():
+    status, core = _show_owner(CORE_UNIT)
+    if (status or core.get('LoadState') != 'loaded' or core.get('ActiveState') != 'active'
+            or not owner_invocation_id(core.get('InvocationID'))
+            or not re.fullmatch(r'[1-9][0-9]{0,15}', core.get('MainPID', ''))
+            or core.get('ControlGroup') != '/system.slice/' + CORE_UNIT
+            or core.get('NotifyAccess') != 'main' or core.get('WatchdogUSec') not in ('3min', '180s')
+            or core.get('WatchdogSignal') not in ('9', 'KILL', 'SIGKILL')
+            or core.get('KillMode') != 'control-group' or core.get('SendSIGKILL') != 'yes'):
+        raise ValueError('The Core watchdog witness is unavailable')
+
+
 def require_lifetime_owner():
     records = Path('/proc/self/cgroup').read_text(encoding='ascii').splitlines()
     if len(records) != 1 or not records[0].startswith('0::/system.slice/'):
@@ -107,34 +122,35 @@ def require_lifetime_owner():
     unit, invocation = group.rsplit('/', 1)[-1], os.environ.get('INVOCATION_ID')
     Watchdog.from_environment(required=True)
     verify_lifetime_owner(unit, invocation, pid=os.getpid(), cgroup=group)
+    require_controller_watchdog()
     return unit, invocation
 
 
 class Watchdog:
-    """Only call from the protected owner's main event loop at healthy boundaries."""
-    def __init__(self, address):
+    """Notify only from the supervised service main loop at healthy boundaries."""
+    def __init__(self, address, watchdog_usec=OWNER_WATCHDOG_US):
         self.address = address
-        self.poll_seconds = OWNER_WATCHDOG_US / 4_000_000
+        self.poll_seconds = watchdog_usec / 4_000_000
         self.last = None
 
     @classmethod
-    def from_environment(cls, *, required=False):
+    def from_environment(cls, *, required=False, watchdog_usec=OWNER_WATCHDOG_US):
         address = os.environ.get('NOTIFY_SOCKET')
         watchdog_pid = os.environ.get('WATCHDOG_PID')
-        watchdog_usec = os.environ.get('WATCHDOG_USEC')
+        configured_usec = os.environ.get('WATCHDOG_USEC')
         if (address and address.startswith(('/', '@')) and len(os.fsencode(address)) < 108
                 and watchdog_pid in (None, str(os.getpid()))
-                and watchdog_usec == str(OWNER_WATCHDOG_US)):
-            return cls('\x00' + address[1:] if address.startswith('@') else address)
+                and configured_usec == str(watchdog_usec)):
+            return cls('\x00' + address[1:] if address.startswith('@') else address, watchdog_usec)
         if required:
             raise ValueError('Native owner watchdog is unconfirmed')
         return None
 
-    def heartbeat(self, *, can_kick=True):
+    def heartbeat(self, *, can_kick=True, force=False):
         if not can_kick:
             return False
         now = time.monotonic()
-        if self.last is not None and now - self.last < self.poll_seconds:
+        if not force and self.last is not None and now - self.last < self.poll_seconds:
             return False
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as notify:
             notify.sendto(b'WATCHDOG=1', self.address)

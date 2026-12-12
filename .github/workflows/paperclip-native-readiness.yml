@@ -15,6 +15,7 @@ on:
       - 'tests/fixtures/paperclip-pc01/standard-ro-app.py'
       - 'tests/fixtures/paperclip-pc01/standard_ro.rs'
       - 'tests/fixtures/paperclip-pc01/native-php-login*'
+      - 'tests/fixtures/paperclip-pc01/native-watchdog-ci.py'
       - 'tests/fixtures/paperclip-pc01/paperclip-browser-domain*'
 
 permissions:
@@ -158,6 +159,7 @@ jobs:
             sleep 1
           done
           test -S "$XDG_RUNTIME_DIR/bus"
+          python3 -I -S -B tests/fixtures/paperclip-pc01/native-watchdog-ci.py
           cd "$RUNNER_TEMP/paperclip/server"
           pnpm exec vitest run src/__tests__/devstack-native-worker-channel.test.ts src/__tests__/devstack-projectless-qualification.test.ts src/__tests__/environment-task-runtime.test.ts src/__tests__/task-admission-deadline.test.ts \
             --maxWorkers 1 --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/native-readiness-tests.json"

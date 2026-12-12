@@ -74,3 +74,17 @@ admission revision with the protected integration policy present. Accepted
 connections from a prior revision cannot reserve or release work under the new
 revision. Project caps and optional service consents remain in their own stores.
 The controller does not change the Paperclip board or the listening socket.
+
+### Native supervision and confirmed drain
+
+The installed Core and native owner send systemd watchdog notifications from
+actual main-loop progress. The Core watchdog is a service liveness check. It
+places no total-time limit on an admitted Paperclip task. The native owner is
+bound and ordered after Core, and the isolated executor is bound and ordered
+after the exact owner. Losing a supervisor fences execution; only a saved
+exact drain witness and the normal settlement path can confirm the result.
+A temporary status-read failure is not a terminal result. Retain the binding
+and use the existing exact recovery path if drain or settlement is unconfirmed.
+After a Core watchdog restart, restore the optional socket using the existing
+native socket start procedure if it was previously enabled and remains down.
+A fresh authorized assignment is required for new work.

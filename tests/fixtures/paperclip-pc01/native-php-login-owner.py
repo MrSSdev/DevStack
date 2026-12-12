@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import signal
 import subprocess
 import sys
 import time
@@ -25,9 +26,10 @@ def write_policy(path, policy):
 def main():
     assert os.geteuid() == 0 and sys.flags.isolated and sys.flags.no_site
     assert Path(__file__).resolve() == ROOT / 'owner.py'
-    assert len(sys.argv) == 2 and sys.argv[1] in ('fixture', 'mapped')
-    kind = sys.argv[1]
-    case_root = ROOT / kind
+    assert len(sys.argv) == 2 and sys.argv[1] in ('fixture', 'mapped', 'runner-kill', 'runner-wedge')
+    scenario = sys.argv[1]
+    kind = 'fixture' if scenario == 'fixture' else 'mapped'
+    case_root = ROOT / scenario
     assert Path('/proc/1/comm').read_text().strip() == 'systemd'
     assert 'VERSION_ID="26.04"' in Path('/etc/os-release').read_text()
     sys.path.insert(0, str(INSTALLED / 'daemon'))
@@ -40,7 +42,7 @@ def main():
     )
     from project_pilot import registered
 
-    fixture = pilot.json_object(pilot.protected_bytes(case_root / 'installed.json', 4096))
+    fixture = pilot.json_object(pilot.protected_bytes(ROOT / kind / 'installed.json', 4096))
     assert pilot.json_object((INSTALLED / 'core-release.json').read_bytes())['revision'] == fixture['revision']
     project = identifier(fixture['project'])
     developer = pwd.getpwuid(fixture['developer_uid'])
@@ -198,8 +200,28 @@ def main():
                     import select
                     while not select.select([sys.stdin], [], [], watchdog.poll_seconds)[0]:
                         watchdog.heartbeat()
-                assert sys.stdin.buffer.readline(16) in (b'stop\n', b'')
+                command = sys.stdin.buffer.readline(24)
                 assert 'populated 1' in (cgroup / 'cgroup.events').read_text().splitlines()
+                if scenario in ('runner-kill', 'runner-wedge'):
+                    assert command == scenario.encode('ascii') + b'\n'
+                    assert runner.poll() is None and witnessed.is_set()
+                    fault = signal.SIGKILL if scenario == 'runner-kill' else signal.SIGSTOP
+                    pidfd = os.pidfd_open(runner.pid)
+                    try:
+                        process = Path('/proc') / str(runner.pid)
+                        assert (process / 'exe').samefile(host.binary)
+                        assert (process / 'cgroup').read_bytes() == Path('/proc/self/cgroup').read_bytes()
+                        signal.pidfd_send_signal(pidfd, fault)
+                        if fault == signal.SIGSTOP:
+                            until = time.monotonic() + 2
+                            while not any(row.startswith('State:\tT') for row in (process / 'status').read_text().splitlines()):
+                                assert time.monotonic() < until
+                                time.sleep(0.01)
+                    finally:
+                        os.close(pidfd)
+                    print(json.dumps({'kind': 'runner-fault-observed', 'fault': scenario}), flush=True)
+                else:
+                    assert command in (b'stop\n', b'')
 
         # The production launcher reaps its exact App Server and fences the
         # executor first. Only then may the owner acknowledge settlement.
@@ -212,7 +234,9 @@ def main():
         assert runner.poll() is not None and count == 1
         assert witnessed.is_set(), 'synthetic input was not confirmed in the stock App Server'
         assert not (host.codex_home / 'auth.json').exists()
-        if kind == 'mapped':
+        if scenario.startswith('runner-'):
+            assert runner.returncode == -signal.SIGKILL
+        if scenario == 'mapped':
             # Replace only the disposable protected config. Do not update the
             # old cap and permit: a different UUID must not inherit them.
             replacement = str(uuid4())

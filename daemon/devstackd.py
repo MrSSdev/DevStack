@@ -2426,10 +2426,14 @@ def serve() -> None:
     from project_executor_sessions import (ERRORS as SESSION_ERRORS, reconcile as reconcile_sessions,
                                            recovery_registry_lock)
     from project_pilot import registry_lock
+    from paperclip_native_lifetime import CORE_WATCHDOG_US, Watchdog
 
     import windows_widgets_version
     from panel_routing import remember_private_runner_host
 
+    watchdog = Watchdog.from_environment(required='WATCHDOG_USEC' in os.environ, watchdog_usec=CORE_WATCHDOG_US)
+    if watchdog is not None:
+        watchdog.heartbeat(force=True)
     developer_name = config()['dev_user']
     try:
         remember_private_runner_host()
@@ -2488,6 +2492,10 @@ def serve() -> None:
                 poll_engine_results()
             manager.dirty |= not engine_busy()
         manager.tick()
+        # A healthy boundary of the actual control loop. Never acknowledge
+        # watchdog progress from a detached thread or across a stuck request.
+        if watchdog is not None:
+            watchdog.heartbeat(force=True)
         server.settimeout(1 if engine_busy() else 3)
         try:
             conn, _ = server.accept()

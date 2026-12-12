@@ -16,7 +16,8 @@ INV = '8' * 32
 GROUP = '/system.slice/system-devstack\\x2dpaperclip\\x2dnative.slice/' + UNIT
 FIELDS = dict(Id=UNIT, LoadState='loaded', ActiveState='active', InvocationID=INV,
               ControlGroup=GROUP, MainPID='123', KillMode='control-group', SendSIGKILL='yes',
-              NotifyAccess='main', WatchdogUSec='1min', WatchdogSignal='9', Restart='no')
+              NotifyAccess='main', WatchdogUSec='1min', WatchdogSignal='9', Restart='no',
+              BindsTo=life.CORE_UNIT, After='sysinit.target ' + life.CORE_UNIT)
 
 
 class LifetimeWitness(unittest.TestCase):
@@ -36,7 +37,8 @@ class LifetimeWitness(unittest.TestCase):
                 ('reused id', {'InvocationID': '2' * 32}), ('stalled', {'ActiveState': 'deactivating'}),
                 ('foreign', {'ControlGroup': '/elsewhere/' + UNIT}), ('different peer', {'MainPID': '124'}),
                 ('unbounded fallback', {'WatchdogUSec': '0'}), ('partial process kill', {'KillMode': 'process'}),
-                ('not main', {'NotifyAccess': 'all'}), ('restart', {'Restart': 'on-failure'}),
+                ('not main', {'NotifyAccess': 'all'}), ('restart', {'Restart': 'on-failure'}), ('not bound', {'BindsTo': ''}),
+                ('not ordered', {'After': 'sysinit.target'}),
                 ('not escalated', {'SendSIGKILL': 'no'}), ('not core-free', {'WatchdogSignal': 'ABRT'}),
         ]:
             with self.subTest(label=label), self.assertRaises(ValueError):
@@ -77,11 +79,24 @@ class LifetimeWitness(unittest.TestCase):
         env = {'INVOCATION_ID': INV, 'WATCHDOG_USEC': '60000000', 'NOTIFY_SOCKET': '@fixture',
                'WATCHDOG_PID': str(os.getpid())}
         with patch.dict(os.environ, env, clear=True), patch.object(Path, 'read_text', return_value='0::' + GROUP + '\n'), \
-             patch.object(life, 'verify_lifetime_owner') as verify:
+             patch.object(life, 'verify_lifetime_owner') as verify, \
+             patch.object(life, 'require_controller_watchdog') as core:
             self.assertEqual(life.require_lifetime_owner(), (UNIT, INV))
             verify.assert_called_once_with(UNIT, INV, pid=os.getpid(), cgroup=GROUP)
+            core.assert_called_once_with()
         with patch.dict(os.environ, {'WATCHDOG_USEC': '10000'}, clear=True), self.assertRaises(ValueError):
             life.Watchdog.from_environment(required=True)
+
+    def test_core_witness_requires_the_effective_main_loop_watchdog(self):
+        core = {**FIELDS, 'Id': life.CORE_UNIT, 'ControlGroup': '/system.slice/' + life.CORE_UNIT,
+                'WatchdogUSec': '3min', 'Restart': 'on-failure'}
+        with patch.object(life, '_show_owner', return_value=(0, core)) as show:
+            life.require_controller_watchdog()
+            show.assert_called_once_with(life.CORE_UNIT)
+        for fields in ({'WatchdogUSec': '0'}, {'NotifyAccess': 'all'}, {'MainPID': '0'},
+                       {'ActiveState': 'deactivating'}, {'WatchdogSignal': 'SIGTERM'}):
+            with patch.object(life, '_show_owner', return_value=(0, core | fields)), self.assertRaises(ValueError):
+                life.require_controller_watchdog()
 
     def test_only_healthy_main_loop_ticks_send_datagram(self):
         daemon = life.Watchdog('/run/fixture')
