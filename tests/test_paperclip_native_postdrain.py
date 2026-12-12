@@ -24,7 +24,9 @@ class PostDrain(unittest.TestCase):
         self.task, self.lease = str(uuid4()), str(uuid4())
         self.scope = {key: str(uuid4()) for key in recovery.SCOPE}
         self.root = self.runtime / ('task-' + self.task)
-        self.root.mkdir(mode=0o711)
+        self.root.mkdir(mode=0o700)
+        # Match the protected owner: mkdir obeys the installer's umask 077.
+        self.root.chmod(0o711)
         self.account = 'synthetic-connection-account'
         self.settings = {'runner_user': 'fixture-runner', 'runner': '/fixture/runner',
                          'digest': 'sha256:' + 'b' * 64}

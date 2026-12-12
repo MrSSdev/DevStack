@@ -20,14 +20,16 @@ class NativeNeverStagedTests(unittest.TestCase):
         stack.enter_context(patch.object(owner, 'RUNTIME', self.runtime))
         stack.enter_context(patch.object(owner, 'protected_parents'))
         stack.enter_context(patch.object(owner.postdrain, 'protected_parents'))
-        # This temporary test is not run as root. The fixture emulates only
-        # root file ownership; the atomic write, files, inodes and deletion are real.
+        # Model protected ownership under both installer and developer tests;
+        # atomic writes, files, modes, inodes and deletion are real.
         stack.enter_context(patch.object(owner, 'private_file',
             side_effect=lambda path, _: os.open(path, os.O_RDONLY | os.O_NOFOLLOW)))
         original_stat = Path.lstat
         task = self.task = str(uuid4())
         self.root = self.runtime / ('task-' + task)
-        self.root.mkdir(mode=0o711)
+        self.root.mkdir(mode=0o700)
+        # Match the protected owner: mkdir obeys the installer's umask 077.
+        self.root.chmod(0o711)
         real_stat = self.root.lstat()
         def fixture_stat(path):
             result = original_stat(path)

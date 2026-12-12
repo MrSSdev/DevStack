@@ -2718,10 +2718,10 @@ index 00000000..c1970499
 +});
 diff --git a/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs b/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs
 new file mode 100644
-index 0000000000000000000000000000000000000000..545bfb4df612b334a5e5d23a1bf0634b902fed74
+index 00000000..3516dbbf
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs
-@@ -0,0 +1,365 @@
+@@ -0,0 +1,376 @@
 +import assert from "node:assert/strict";
 +import { createRunnerProviderLaunch } from "@paperclipai/paperclip-runner";
 +import { spawn } from "node:child_process";
@@ -3037,7 +3037,6 @@ index 0000000000000000000000000000000000000000..545bfb4df612b334a5e5d23a1bf0634b
 +  const interrupted = { ...lease, creationOperationId: randomUUID(), runId: randomUUID() };
 +  const probe = { companyId: scope.companyId, environmentId: scope.environmentId, config: {}, driverKey: lease.driverKey };
 +  const gotInterrupted = Promise.withResolvers();
-+  let reacquisitions = 0;
 +  const first = await listener((op, params) => {
 +    if (op === "check_readiness") {
 +      assert.deepEqual(params, { companyId: scope.companyId });
@@ -3070,21 +3069,33 @@ index 0000000000000000000000000000000000000000..545bfb4df612b334a5e5d23a1bf0634b
 +  await new Promise(resolve => first.server.close(resolve));
 +  assert.match((await failed).error?.message, /protected Runner handoff is unavailable/);
 +  if (!requests.length) await onRequest.promise;
-+  // The first reconnect observes an unavailable listener. Do not send an
-+  // acknowledgement or replay any request; hand over a socket on the retry.
++  // Reconnecting only restores transport. A separately requested status on
++  // the old task may query protected termination, but cannot replay work.
++  const ownerOps = [];
++  const taskId = lease.creationOperationId;
++  const coreLeaseId = randomUUID();
++  const task = { ...lease, taskId,
++    lease: { providerLeaseId: taskId, metadata: { runnerTaskIdentity: { leaseId: coreLeaseId } } } };
 +  const second = await listener((op, params) => {
-+    if (op === "acquire") reacquisitions++;
-+    assert.equal(op, "check_readiness", "only a new readiness RPC may cross the replacement socket");
-+    assert.deepEqual(params, { companyId: scope.companyId });
-+    return { ready: true };
++    ownerOps.push(op);
++    if (op === "check_readiness") {
++      assert.deepEqual(params, { companyId: scope.companyId });
++      return { ready: true };
++    }
++    assert.equal(op, "settle_prior_termination", "no old execution RPC may cross the replacement socket");
++    assert.deepEqual(params, { operation: "status", taskId, scope, leaseId: coreLeaseId });
++    return { taskId, runId: randomUUID(), proof: "post_drain", phase: "interrupted",
++      executionStopped: true, preparationStopped: true, retired: true };
 +  });
 +  if (requests.length < 2) { onRequest = Promise.withResolvers(); await onRequest.promise; }
 +  await second.passSocket();
 +  assert.equal((await call("environmentProbe", probe)).result?.ok, true);
-+  assert.match((await call("environmentTask", { ...lease, taskId: lease.creationOperationId,
-+    lease: { providerLeaseId: lease.creationOperationId }, operation: { kind: "status" } })).error?.message,
++  assert.deepEqual(ownerOps, ["check_readiness"], "transport reconnect must not replay the lost acquire");
++  assert.match((await call("environmentTask", { ...task, operation: { kind: "status" } })).error?.message,
++    /prior termination is unconfirmed/);
++  assert.match((await call("environmentTask", { ...task, operation: { kind: "connection" } })).error?.message,
 +    /does not match the protected allocation/);
-+  assert.equal(reacquisitions, 0);
++  assert.deepEqual(ownerOps, ["check_readiness", "settle_prior_termination"]);
 +  assert.equal(requests.length, 2);
 +});
 diff --git a/packages/plugins/sdk/src/environment-tasks.ts b/packages/plugins/sdk/src/environment-tasks.ts
