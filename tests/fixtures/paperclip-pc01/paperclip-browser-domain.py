@@ -2,12 +2,14 @@
 """Check a disposable pinned Paperclip instance through two real local TLS hosts."""
 
 import argparse
+from base64 import b64encode
 from contextlib import closing
 import http.client
 import json
 import os
 from pathlib import Path
 import re
+from secrets import token_bytes
 import socket
 import ssl
 import sys
@@ -129,7 +131,31 @@ def assert_no_private_browser_panel(private_origin, ca):
 
 
 
-def assert_board(browser_origin, company_id, password, chromium=None):
+def assert_event_upgrade_origins(browser, disallowed_origin, ca, path, cookies):
+    origin, host, port = browser
+    tls = ssl.create_default_context(cafile=str(ca))
+    headers = {
+        "Connection": "Upgrade",
+        "Upgrade": "websocket",
+        "Sec-WebSocket-Version": "13",
+        "Cookie": "; ".join(f"{cookie['name']}={cookie['value']}" for cookie in cookies),
+    }
+    for request_origin, expected in ((origin, 101), (disallowed_origin, 403)):
+        with closing(LoopbackHttps(host, port, tls)) as conn:
+            conn.request("GET", path, headers={
+                **headers,
+                "Sec-WebSocket-Key": b64encode(token_bytes(16)).decode("ascii"),
+                "Origin": request_origin,
+            })
+            response = conn.getresponse()
+            require(response.status == expected,
+                    f"live-events upgrade expected HTTP {expected}, received {response.status}")
+            upgraded = response.headers.get("Upgrade", "").lower() == "websocket"
+            require(upgraded == (expected == 101), "unexpected live-events Upgrade response header")
+
+
+def assert_board(browser, company_id, password, chromium=None, *, ca, disallowed_origin=None):
+    browser_origin = browser[0]
     from playwright.sync_api import sync_playwright  # stdlib checks need no Playwright
 
     with sync_playwright() as pw:
@@ -201,6 +227,11 @@ def assert_board(browser_origin, company_id, password, chromium=None):
                 })""", company_id,
             )
             require(opened, "authenticated Paperclip live-events WebSocket did not open")
+            if disallowed_origin is not None:
+                path = f"/api/companies/{company_id}/events/ws"
+                assert_event_upgrade_origins(
+                    browser, disallowed_origin, ca, path, context.cookies(browser_origin + path),
+                )
         finally:
             browser.close()
 
@@ -267,7 +298,8 @@ def main():
                         "invalid expected browser route witness")
             assert_https(browser, args.ca, pin, route_witness=args.browser_route_witness, canonical_ui=True)
             assert_no_private_browser_panel(private, args.ca)
-        assert_board(browser[0], company, password, args.chromium)
+        assert_board(browser, company, password, args.chromium, ca=args.ca,
+                     disallowed_origin=private[0] if browser != private else None)
     except CheckFailure as error:
         print(f"Paperclip disposable browser-domain check failed: {error}", file=sys.stderr)
         return 1
@@ -278,6 +310,7 @@ def main():
     print(f"Paperclip {args.phase}: pinned private TLS, synthetic board login, company and live events PASS")
     if args.phase == "migrated":
         print("Paperclip private machine ingress no longer serves the panel HTML")
+        print("Paperclip live-events upgrade: canonical Origin 101, machine Origin 403")
     return 0
 
 
