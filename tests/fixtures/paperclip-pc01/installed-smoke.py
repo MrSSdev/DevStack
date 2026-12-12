@@ -1602,8 +1602,10 @@ with registry_lock():
         requested = time.monotonic()
         self.paperclip.cancel(run)
         observed = {}
+        receipt = None
 
         def independently_settled():
+            nonlocal receipt
             now = time.monotonic()
             if 'worker_drained_ms' not in observed and not Path('/sys/fs/cgroup' + cgroup).exists():
                 observed['worker_drained_ms'] = round((now - requested) * 1000)
@@ -1611,11 +1613,26 @@ with registry_lock():
                 row = self.paperclip.request('heartbeat-runs/' + run)
                 if row['status'] == 'cancelled':
                     observed['paperclip_cancelled_ms'] = round((time.monotonic() - requested) * 1000)
-            return len(observed) == 2
+            if receipt is None:
+                ledger = admin('cat', LEDGER / run, check=False)
+                if ledger.returncode == 0 and ledger.stdout.strip():
+                    row = json.loads(ledger.stdout)
+                    assert (row['run_id'], row['session_id'], row['project_id'], row['agent_id']) == (
+                        run, self.session, self.local[A], AGENT)
+                    assert (row['state'], row['outcome']) == ('authorized', 'stopped')
+                    assert row['settlement'] in ('prepared', 'confirmed')
+                    if row['settlement'] == 'confirmed':
+                        receipt = row
+                        observed['controller_settled_ms'] = round((time.monotonic() - requested) * 1000)
+            return len(observed) == 3
 
-        until(independently_settled, 'Paperclip cancellation and independent worker drain', 12)
-        assert self.status()['state'] == 'authorized'
-        self.settlement(self.session, run, 'authorized', 'stopped')
+        # cgroup collection and Paperclip cancellation can both precede the
+        # controller's durable return to the grant. Observe publication without
+        # issuing a second Stop that could complete it on behalf of this test.
+        until(independently_settled, 'Paperclip cancellation, worker drain and exact controller settlement', 12)
+        status = self.status()
+        scope = ('session_id', 'project_id', 'agent_id', 'profile', 'generation', 'state')
+        assert tuple(status[key] for key in scope) == tuple(receipt[key] for key in scope)
         self.release()
         assert not (self.root / CONTROL_FILES[2]).exists()
         verify_drain(self.session, cgroup)

@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
 import signal
 import socket
 import ssl
@@ -1086,6 +1087,46 @@ class PaperclipSettlementRecovery(unittest.TestCase):
                 pilot.claim_run(COMMENT)
         self.stop_from_cli()
         self.assertEqual({p.name for p in path.parent.iterdir()}, {RUN, OTHER})
+
+
+class InstalledCancellationWitness(unittest.TestCase):
+    def test_worker_and_paperclip_can_finish_before_controller_publication(self):
+        fixture = runpy.run_path(str(ROOT / 'tests/fixtures/paperclip-pc01/installed-smoke.py'))
+        cancel = fixture['Cases'].cancel
+        cgroup = '/fixture-cancel-group'
+        grant = {'session_id': SID, 'project_id': LOCAL, 'agent_id': pilot.AGENT, 'profile': 'developer',
+                 'generation': GENERATION, 'state': 'authorized'}
+        prepared = {**grant, 'run_id': RUN, 'outcome': 'stopped', 'settlement': 'prepared'}
+        confirmed = {**prepared, 'settlement': 'confirmed'}
+        with tempfile.TemporaryDirectory() as work:
+            case = SimpleNamespace(arm=Mock(return_value=(ISSUE, RUN, cgroup)), session=SID, agent=AGENT,
+                                   local={fixture['A']: LOCAL}, root=Path(work), release=Mock(), record=Mock(),
+                                   status=Mock(), settlement=Mock(), paperclip=Mock())
+            case.paperclip.request.return_value = {'status': 'cancelled'}
+            case.paperclip.receipts.return_value = []
+            ledger = Mock(side_effect=[SimpleNamespace(returncode=0, stdout=data)
+                                      for data in ('', json.dumps(prepared), json.dumps(confirmed))])
+            case.status.side_effect = lambda: grant if ledger.call_count == 3 else {**grant, 'state': 'running'}
+
+            def poll(observe, _label, timeout=30):
+                self.assertEqual(timeout, 12)
+                for _ in range(3):
+                    case.status.assert_not_called()
+                    case.settlement.assert_not_called()
+                    case.release.assert_not_called()
+                    if observe():
+                        return
+                self.fail('The exact confirmed receipt did not end polling')
+
+            with patch.dict(cancel.__globals__, {'until': poll, 'admin': ledger, 'verify_drain': Mock()}):
+                cancel(case)
+            case.paperclip.cancel.assert_called_once_with(RUN)
+            self.assertEqual(ledger.call_count, 3)
+            ledger.assert_called_with('cat', fixture['LEDGER'] / RUN, check=False)
+            case.status.assert_called_once_with()
+            case.settlement.assert_not_called()
+            case.release.assert_called_once_with()
+            self.assertIn('controller_settled_ms', case.record.call_args.kwargs)
 
 
 class PaperclipWorkerLease(unittest.TestCase):
