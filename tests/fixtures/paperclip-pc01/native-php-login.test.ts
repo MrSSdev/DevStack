@@ -15,7 +15,6 @@ import { createCapabilityRunnerdCodexTransport } from "./runnerd-codex-transport
 
 const root = "/run/devstack-native-php-ci";
 const executable = join(root, "paperclip-runnerd");
-const home = join(root, "private");
 const code = 'if (getenv("PATH") !== "/usr/bin:/bin" '
   + '|| getenv("PHP_INI_SCAN_DIR") !== "/etc/php/devstack-cli" || PHP_BINARY === "" '
   + '|| !is_executable(PHP_BINARY) || realpath(PHP_BINARY) !== realpath("/usr/bin/php") '
@@ -30,8 +29,13 @@ const steps = [
   probe + " && php artisan test --filter=test_exec_server_php_runtime --no-ansi",
 ];
 
-it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
-  "runs normal login-shell PHP and Artisan through the installed native Codex path and settles", async () => {
+type FixtureScope = { companyId: string; environmentId: string; agentId: string; projectId: string };
+
+const runNativeTurn = async (fixtureScope: FixtureScope, index: 1 | 2) => {
+    // Fresh identities, model protocol state and private Runner directories
+    // are distinct; the same controller owns the one persistent grant.
+    const home = join(root, `private-${index}`);
+    const commands = index === 1 ? steps : [probe];
     const workspace = await mkdtemp(join(tmpdir(), "native-runner-controller-"));
     const identity = {
       runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(), runId: randomUUID(),
@@ -66,8 +70,8 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
           expect(typeof previous?.output).toBe("string");
           const output = String(previous?.output).replace(/\x1b\[[0-9;]*m/g, "");
           expect(output).toContain("php-runtime-ok");
-          if (step === 1) expect(output.split(/\r?\n/)).toContain("native-command-stderr-ok");
-          if (step === 2) {
+          if (index === 1 && step === 1) expect(output.split(/\r?\n/)).toContain("native-command-stderr-ok");
+          if (index === 1 && step === 2) {
             // Artisan runs Pest non-interactively in this fixture. Require
             // exactly one real machine report, not prose echoed by a tool.
             const reports = output.split(/\r?\n/).map(line => line.trim()).filter(line => line.startsWith("{"));
@@ -79,12 +83,12 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
           expect(observed.has(step - 1)).toBe(false);
           observed.add(step - 1);
         }
-        if (step === steps.length) {
+        if (step === commands.length) {
           // Keep the real turn active until its exact reservation is stopped.
           finished();
           return;
         }
-        const command = steps[step]!;
+        const command = commands[step]!;
         const response = { id: `installed-native-response-${step}` };
         const item = {
           type: "function_call", name: "exec_command", call_id: `installed-native-${step}`,
@@ -111,15 +115,16 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
     const origin = model.address();
     if (!origin || typeof origin === "string") throw new Error("No local model socket");
 
+    let ready!: () => void;
+    const ownerReady = new Promise<void>(resolve => { ready = resolve; });
     let owner: ChildProcessByStdio<Writable, Readable, null> | undefined;
     let ownerDone: Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }> | undefined;
-    let settled = false;
+    const receipts: unknown[] = [];
     const digest = "sha256:" + createHash("sha256").update(readFileSync(executable)).digest("hex");
-    const scope = { companyId: randomUUID(), environmentId: randomUUID(), issueId: randomUUID(),
-      runId: identity.runId, agentId: randomUUID() };
+    const { projectId, ...binding } = fixtureScope;
+    const scope = { ...binding, issueId: randomUUID(), runId: identity.runId };
     const placement = { configurationId: "native-login-fixture", home, codexHome: join(home, "codex"),
       state: join(home, "runner"), cwd: "/workspace", command: "/opt/devstack-pc01-codex/codex" };
-    const projectId = randomUUID();
     const { bound, prepared } = await (async () => {
       // Supply only synthetic placement metadata over an actual private Unix
       // socket. OwnerChannel and BoundTask still execute the production RPC
@@ -208,15 +213,20 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
       externallySandboxed: true,
       runnerProcessLauncher: spec => {
         if (owner || spec.command !== executable || spec.nativeRunner?.connection?.mode !== "connect") {
-          throw new Error("Expected a single local native Runner launch");
+          throw new Error("Expected one local native Runner launch per turn");
         }
-        const child = spawn("sudo", ["-n", "/usr/bin/python3", "-I", "-S", join(root, "owner.py")],
+        const child = spawn("sudo", ["-n", "/usr/bin/python3", "-I", "-S", join(root, "owner.py"), `run-${index}`],
           { stdio: ["pipe", "pipe", "inherit"] });
         owner = child;
         const receipt = createInterface({ input: child.stdout });
         receipt.on("line", line => {
-          const event = JSON.parse(line);
-          if (event.kind === "settled") settled = true;
+          try {
+            const event = JSON.parse(line);
+            receipts.push(event);
+            if (event.kind === "runner" && event.runId === identity.runId) ready();
+          } catch (error) {
+            fail(error);
+          }
         });
         ownerDone = new Promise((resolve, reject) => {
           child.once("error", reject);
@@ -228,7 +238,7 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
         child.stdin.write(JSON.stringify({
           identity: spec.nativeRunner.identity, ticket: spec.nativeRunner.ticket,
           connectUrl: spec.nativeRunner.connection.connectUrl, runnerVersion: spec.nativeRunner.runnerVersion,
-          originPort: origin.port, leaseExpiresAt: bound.expiresAt,
+          originPort: origin.port, leaseExpiresAt: bound.expiresAt, issueId: scope.issueId,
         }) + "\n");
         return { child, completion: ownerDone, restart: null };
       },
@@ -236,22 +246,37 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
 
     try {
       await bundle.transport.request("thread/start", { cwd: "/workspace", dynamicTools: [], model: "gpt-5.4" });
+      // In B the owner acknowledges its live executor only after the
+      // historical Stop check. The next tool result must come after it.
+      await Promise.race([ownerReady, toolsExecuted]);
       const turn = bundle.transport.request("turn/start", {
-        input: [{ type: "text", text: "Run the two local PHP environment and Laravel checks." }],
+        input: [{ type: "text", text: "Run the local PHP and Laravel check requested for this turn." }],
       });
       await Promise.race([toolsExecuted, turn.then(() => toolsExecuted)]);
-      expect(step).toBe(2);
-      expect([...observed]).toEqual([0, 1]);
-      owner?.stdin?.end("stop\n");
+      expect(step).toBe(commands.length);
+      expect([...observed]).toEqual(commands.map((_, i) => i));
+      owner?.stdin.end("stop\n");
       expect((await ownerDone)?.code).toBe(0);
-      expect(settled).toBe(true);
-      console.info("PASS two native login-shell calls, command stderr, PHP runtime, real Artisan child and >64 KiB Blade compile (1 test / 8 assertions), exact settlement");
+      expect(receipts).toEqual([
+        { kind: "runner", runId: identity.runId },
+        { kind: "settled", runId: identity.runId },
+      ]);
     } finally {
-      owner?.stdin?.end();
+      owner?.stdin.end();
       model.closeAllConnections();
       model.close();
       await ownerDone?.catch(() => undefined);
       await bundle.transport.close().catch(() => undefined);
       await rm(workspace, { recursive: true, force: true });
     }
-  }, 55_000);
+};
+
+it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
+  "runs native PHP and reuses the same installed project grant on the next distinct Runner", async () => {
+    const fixtureScope = JSON.parse(process.env.DEVSTACK_INSTALLED_NATIVE_SCOPE ?? "") as FixtureScope;
+    expect(Object.keys(fixtureScope).sort()).toEqual(["agentId", "companyId", "environmentId", "projectId"]);
+    await runNativeTurn(fixtureScope, 1);
+    await runNativeTurn(fixtureScope, 2);
+    console.info("PASS login-shell PHP, stderr, real Artisan child and >64 KiB Blade compile (1 test / 8 assertions)");
+    console.info("PASS two distinct installed Runner launches; one unchanged grant, stale Stop is inert, both exact settlements");
+  }, 100_000);

@@ -1216,14 +1216,14 @@ class PendingNativeStartTests(unittest.TestCase):
                     native.receive_app_descriptor(receiver)
 
 
-    def stop_from_admin(self):
+    def stop_from_admin(self, run_id=None):
         def controller(argv, *, timeout):
             return sessions.main(argv[4:])
 
         with (patch.object(admin, 'require_admin_mode'),
               patch.object(pilot, 'protected_bytes', side_effect=lambda path, limit: path.read_bytes()),
               patch.object(sessions, 'run', side_effect=controller)):
-            return admin.stop({'project_id': LOCAL, 'session_id': SID, 'run_id': self.assignment.run_id})
+            return admin.stop({'project_id': LOCAL, 'session_id': SID, 'run_id': run_id or self.assignment.run_id})
 
     @contextmanager
     def disposable_controller(self):
@@ -1240,6 +1240,67 @@ class PendingNativeStartTests(unittest.TestCase):
             record.mkdir(exist_ok=True)
             (record / 'identity-s.json').touch()
             yield
+
+    def test_two_native_dispatches_reuse_the_grant_and_stale_stop_is_inert(self):
+        # Exercise admission, the actual journal/permit/lease-marker lifecycle
+        # and the operator Stop. Only the socket and systemd process are
+        # substitutes; the installed Runner is a separate acceptance gate.
+        first = self.assignment
+        second = replace(first, task_id='next-native-task', run_id=OTHER,
+                         lease_id=str(uuid4()), issue_id=str(uuid4()))
+        permit_before = self.permit.read_bytes()
+        receipts = []
+
+        def fixture_lease(marker):
+            path = sessions.native_lease_path(marker)
+            return path if path.exists() else None
+
+        for task in (first, second):
+            self.assignment = task
+            self.generation = str(uuid4())
+            self.drain.reset_mock()
+            effective, prepared = self.prepare_standard()
+            self.assertEqual(prepared, (SID, GENERATION, self.grant['nonce'], self.cap['revision']))
+            self.assertEqual((effective.task_id, effective.run_id, effective.lease_id),
+                             (task.task_id, task.run_id, task.lease_id))
+            deadline = fixture_lease_deadline()
+            pending = sessions.PendingNativeStart(effective, self.generation, deadline=time.monotonic() + 10,
+                                                  lease_deadline_ns=deadline, prepared_grant=prepared)
+            listener = Mock()
+            listener.bind.side_effect = lambda path: Path(path).touch(mode=0o600, exist_ok=False)
+            marker = {'run_id': task.run_id, 'mode': native.MODE, 'native_host_fence': True,
+                      'paperclip_binding': self.approval, 'cap_revision': self.cap['revision'],
+                      'deadline': deadline}
+            with (patch.object(sessions, 'enqueue', side_effect=self.enqueue_impl),
+                  patch.object(sessions.DurableSession, 'enqueue', return_value=SimpleNamespace(returncode=0)) as unit,
+                  patch.object(sessions, 'native_lease_socket', side_effect=fixture_lease),
+                  patch.object(sessions, 'wait_for_cleanup')):
+                with pending.admit(self.approve) as (journal, session):
+                    session.record.mkdir(exist_ok=True)
+                    req = session.request()
+                    started = sessions.dispatch(journal, req['session_id'], req['project_id'], req['generation'],
+                                                req['agent_id'], req['profile'], listener=listener, paperclip=marker)
+                    self.assertEqual(started['state'], 'starting')
+                unit.assert_called_once()
+                self.assertEqual(sessions.read_paperclip_marker(session.record), marker)
+                self.assertTrue(sessions.native_lease_path(marker).exists())
+                if receipts:
+                    old_stop = self.stop_from_admin(first.run_id)
+                    self.assertEqual((old_stop['run_id'], old_stop['settlement'], old_stop['outcome']),
+                                     (first.run_id, 'confirmed', 'stopped'))
+                    self.assertEqual(sessions.read_paperclip_marker(session.record), marker)
+                    self.assertTrue(sessions.native_lease_path(marker).exists())
+                    self.assertIsNone(pilot.read_settlement(task.run_id, SID))
+                    self.drain.assert_not_called()
+                self.assertEqual(self.stop_from_admin()['settlement'], 'confirmed')
+                self.assertFalse(sessions.native_lease_path(marker).exists())
+            receipt = pilot.read_settlement(task.run_id, SID)
+            self.assertEqual((receipt['run_id'], receipt['session_id'], receipt['generation'], receipt['state']),
+                             (task.run_id, SID, GENERATION, 'authorized'))
+            self.assertEqual(self.permit.read_bytes(), permit_before)
+            self.assertIsNone(sessions.paperclip_run(sessions.lookup(sessions.Journal(self.base), SID)))
+            receipts.append(receipt)
+        self.assertEqual(pilot.read_settlement(first.run_id, SID), receipts[0])
 
     def test_admin_stop_before_host_claim_fences_delayed_runner(self):
         pending = self.reserve()
