@@ -98,6 +98,23 @@ class PendingNativeStartTests(unittest.TestCase):
         self.drain.assert_not_called()
         self.assertFalse((self.base / ('session-' + SID) / 'paperclip-pc01.json').exists())
 
+    def test_native_task_refuses_without_current_exact_project_scope(self):
+        for task in (replace(self.assignment, project_id=OTHER),
+                     replace(self.assignment, company_id=OTHER),
+                     replace(self.assignment, agent_id=OTHER)):
+            with self.subTest(task=task), self.assertRaisesRegex(sessions.SessionError, 'outside the approved mapping'):
+                sessions.PendingNativeStart.project_grant(task)
+        # Remapping the same local checkout does not transfer an existing cap
+        # or permit to the newly mapped Paperclip project.
+        moved = {**POLICY, 'projects': {OTHER: LOCAL}}
+        with patch.object(pilot, 'load_policy', return_value=moved):
+            with self.assertRaisesRegex(sessions.SessionError, 'outside the approved mapping'):
+                self.reserve()
+            with self.assertRaisesRegex(sessions.SessionError, 'cap does not allow'):
+                sessions.PendingNativeStart.project_grant(replace(self.assignment, project_id=OTHER))
+        self.assertFalse(pilot.ledger_path(RUN).exists())
+        self.assert_no_worker()
+
     def test_one_exact_authorization_holds_registry_until_handoff(self):
         pending = self.reserve()
         with pending.admit(self.approve) as (_, session):

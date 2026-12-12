@@ -15,7 +15,6 @@ import { createCapabilityRunnerdCodexTransport } from "./runnerd-codex-transport
 
 const root = "/run/devstack-native-php-ci";
 const executable = join(root, "paperclip-runnerd");
-const home = join(root, "private");
 const code = 'if (getenv("PATH") !== "/usr/bin:/bin" '
   + '|| getenv("PHP_INI_SCAN_DIR") !== "/etc/php/devstack-cli" || PHP_BINARY === "" '
   + '|| !is_executable(PHP_BINARY) || realpath(PHP_BINARY) !== realpath("/usr/bin/php") '
@@ -25,13 +24,15 @@ const code = 'if (getenv("PATH") !== "/usr/bin:/bin" '
   + '$limits = posix_getrlimit(); if (($limits["soft filesize"] ?? null) !== 1073741824 '
   + '|| ($limits["hard filesize"] ?? null) !== 1073741824) { exit(18); } echo "php-runtime-ok\n";';
 const probe = "shopt -q login_shell && php -r '" + code + "'";
-const steps = [
+const phpSteps = [
   probe + " && printf '%s%s\\n' 'native-command-' 'stderr-ok' >&2",
   probe + " && php artisan test --filter=test_exec_server_php_runtime --no-ansi",
 ];
 
-it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
-  "runs normal login-shell PHP and Artisan through the installed native Codex path and settles", async () => {
+it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "mapped"] as const)(
+  "runs the installed native Codex path and settles (%s)", async kind => {
+    const home = join(root, kind, "private");
+    const steps = kind === "fixture" ? phpSteps : ["cat native-mapping-proof.txt"];
     const workspace = await mkdtemp(join(tmpdir(), "native-runner-controller-"));
     const identity = {
       runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(), runId: randomUUID(),
@@ -65,9 +66,13 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
           expect(previous?.output).toContain("Process exited with code 0");
           expect(typeof previous?.output).toBe("string");
           const output = String(previous?.output).replace(/\x1b\[[0-9;]*m/g, "");
-          expect(output).toContain("php-runtime-ok");
-          if (step === 1) expect(output.split(/\r?\n/)).toContain("native-command-stderr-ok");
-          if (step === 2) {
+          if (kind === "mapped") {
+            expect(output.split(/\r?\n/)).toContain("native-mapped-workspace-only");
+          } else {
+            expect(output).toContain("php-runtime-ok");
+          }
+          if (kind === "fixture" && step === 1) expect(output.split(/\r?\n/)).toContain("native-command-stderr-ok");
+          if (kind === "fixture" && step === 2) {
             // Artisan runs Pest non-interactively in this fixture. Require
             // exactly one real machine report, not prose echoed by a tool.
             const reports = output.split(/\r?\n/).map(line => line.trim()).filter(line => line.startsWith("{"));
@@ -114,6 +119,7 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
     let owner: ChildProcessByStdio<Writable, Readable, null> | undefined;
     let ownerDone: Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }> | undefined;
     let settled = false;
+    let mappingFenced = false;
     const digest = "sha256:" + createHash("sha256").update(readFileSync(executable)).digest("hex");
     const scope = { companyId: randomUUID(), environmentId: randomUUID(), issueId: randomUUID(),
       runId: identity.runId, agentId: randomUUID() };
@@ -210,13 +216,14 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
         if (owner || spec.command !== executable || spec.nativeRunner?.connection?.mode !== "connect") {
           throw new Error("Expected a single local native Runner launch");
         }
-        const child = spawn("sudo", ["-n", "/usr/bin/python3", "-I", "-S", join(root, "owner.py")],
+        const child = spawn("sudo", ["-n", "/usr/bin/python3", "-I", "-S", join(root, "owner.py"), kind],
           { stdio: ["pipe", "pipe", "inherit"] });
         owner = child;
         const receipt = createInterface({ input: child.stdout });
         receipt.on("line", line => {
           const event = JSON.parse(line);
           if (event.kind === "settled") settled = true;
+          if (event.kind === "mapping-fenced") mappingFenced = true;
         });
         ownerDone = new Promise((resolve, reject) => {
           child.once("error", reject);
@@ -228,7 +235,7 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
         child.stdin.write(JSON.stringify({
           identity: spec.nativeRunner.identity, ticket: spec.nativeRunner.ticket,
           connectUrl: spec.nativeRunner.connection.connectUrl, runnerVersion: spec.nativeRunner.runnerVersion,
-          originPort: origin.port, leaseExpiresAt: bound.expiresAt,
+          originPort: origin.port, leaseExpiresAt: bound.expiresAt, scope: { ...scope, projectId },
         }) + "\n");
         return { child, completion: ownerDone, restart: null };
       },
@@ -237,15 +244,20 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
     try {
       await bundle.transport.request("thread/start", { cwd: "/workspace", dynamicTools: [], model: "gpt-5.4" });
       const turn = bundle.transport.request("turn/start", {
-        input: [{ type: "text", text: "Run the two local PHP environment and Laravel checks." }],
+        input: [{ type: "text", text: kind === "fixture" ? "Run the local PHP and Laravel checks." : "Read the mapped workspace marker." }],
       });
       await Promise.race([toolsExecuted, turn.then(() => toolsExecuted)]);
-      expect(step).toBe(2);
-      expect([...observed]).toEqual([0, 1]);
+      expect(step).toBe(steps.length);
+      expect([...observed]).toEqual(steps.map((_, index) => index));
       owner?.stdin?.end("stop\n");
       expect((await ownerDone)?.code).toBe(0);
       expect(settled).toBe(true);
-      console.info("PASS two native login-shell calls, command stderr, PHP runtime, real Artisan child and >64 KiB Blade compile (1 test / 8 assertions), exact settlement");
+      if (kind === "fixture") {
+        console.info("PASS two native login-shell calls, command stderr, PHP runtime, real Artisan child and >64 KiB Blade compile (1 test / 8 assertions), exact settlement");
+      } else {
+        expect(mappingFenced).toBe(true);
+        console.info("PASS native tool read in the exact mapped ordinary checkout; settlement and remap deny confirmed");
+      }
     } finally {
       owner?.stdin?.end();
       model.closeAllConnections();

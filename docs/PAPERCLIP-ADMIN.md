@@ -12,6 +12,14 @@ Only a confirmed inventory can contain active entries. An idle grant is absent f
 
 ## Change a project cap
 
+For native Runner tasks, a normal registered isolated project can use a cap
+when its DevStack ID is explicitly paired with a Paperclip project UUID in the
+existing protected policy. No particular checkout name is required and the
+mapping may be empty (deny all). A new or changed binding starts at `none` and
+needs a fresh cap and matching grant. The existing supported executor project
+requirements still apply. Legacy PC-01 workloads and their optional services
+remain restricted to the disposable fixtures; this does not add a mapping API.
+
 `POST /api/paperclip/admin/access` accepts exactly `project_id`, `profile`, and `previous_revision`. It uses the same administrator login, exact origin and CSRF boundary as Stop. The installed controller makes the compare-and-set decision and confirms drain when required. Its dedicated stale exit maps to HTTP `409`. Any unsettlement, unreadable controller response or invalid receipt maps to HTTP `503`. While a validated pending change fences admission, the panel exposes `recovery_required` and the controller's exact retry profile. A failed observation supplies no writable profiles.
 
 Confirming an existing `none` cap rechecks withdrawal even if a managed grant was enrolled after the last revoke. The controller keeps the same revision and reports confirmed drain only after withdrawing any remaining managed grants and verifying cleanup. A project removed from the protected mapping is omitted from the panel. A root operator can use the protected cap read and exact controller command to narrow a previously enrolled project to `none` using its current revision. Malformed protected state requires local recovery before the controller can confirm that operation.
