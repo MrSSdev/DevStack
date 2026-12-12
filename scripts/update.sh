@@ -195,19 +195,18 @@ if [[ "$windows_local" -eq 1 ]]; then
   [[ -f "$ps" ]] || { echo 'Windows PowerShell 5.1 not found.' >&2; exit 1; }
   sudo -n true || sudo -v
   # Avoid swapping the launcher while the one-shot collector is using it.
-  # The existing Linux updater also pauses/restarts its timer; restore the
-  # prior timer on failure before it gets to that stage.
+  # This wrapper owns restoration only until the root updater takes over.
   timer_was_active=0
-  if systemctl is-active --quiet devstack-notifications.timer; then
-    timer_was_active=1
-    sudo systemctl stop devstack-notifications.timer
-  fi
   restore_timer() {
     if [[ "$timer_was_active" -eq 1 ]]; then
       sudo systemctl start devstack-notifications.timer || true
     fi
   }
   trap restore_timer EXIT
+  if systemctl is-active --quiet devstack-notifications.timer; then
+    timer_was_active=1
+    sudo systemctl stop devstack-notifications.timer
+  fi
   for ((attempt=0; attempt<50; attempt++)); do
     active="$(systemctl show -p ActiveState --value devstack-notifications.service)"
     [[ "$active" == inactive || "$active" == failed ]] && break
@@ -220,6 +219,14 @@ if [[ "$windows_local" -eq 1 ]]; then
 fi
 
 echo '[5/5] Applying staged update with root-controlled rollback...'
+if [[ "$windows_local" -eq 1 ]]; then
+  if [[ "$timer_was_active" -eq 1 ]]; then
+    apply_args=(--notification-timer-paused "${apply_args[@]}")
+  fi
+  # The child may refuse before it can verify the installed payload. No
+  # status or output from a failed handoff authorizes a restart here.
+  trap - EXIT
+fi
 if ! sudo bash scripts/apply-update.sh "${apply_args[@]}"; then
   if [[ "$windows_local" -eq 1 ]]; then
     echo 'Linux deployment failed. The Windows component may be installed, but the transport marker has not been changed. Retry or uninstall as described in docs/LOCAL-WINDOWS-NOTIFICATIONS.md.' >&2
@@ -236,7 +243,6 @@ if [[ "$windows_local" -eq 1 ]]; then
     echo 'Local transport enabled; legacy cleanup failed. Inspect the old LocalNotifications directory before manually removing it.' >&2
     exit 1
   fi
-  trap - EXIT
   echo 'Windows local notifications enabled at C:\\DevStack\\LocalNotifications.'
 fi
 echo 'DevStack update complete. Check https://devstack.local and an existing disposable project.'

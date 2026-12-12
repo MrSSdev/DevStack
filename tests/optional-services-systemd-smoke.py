@@ -28,11 +28,15 @@ PROJECTS = Path(CFG['projects_dir'])
 OPTIONAL = ('mariadb.service', 'redis-server.service')
 UNIT = Path('/etc/systemd/system/devstackd.service')
 CORE_UNIT = (ROOT/'scripts/devstackd.service').read_text()
-LEGACY_UNIT = CORE_UNIT.replace(' -B -X pycache_prefix=/dev/null ', ' ').replace(
+LEGACY_HYBRID_UNIT = CORE_UNIT.replace(' -B -X pycache_prefix=/dev/null ', ' ').replace(
                                'After=local-fs.target nginx.service php8.5-fpm.service\n',
                                'After=local-fs.target nginx.service php8.5-fpm.service mariadb.service\n').replace(
                                'Wants=nginx.service php8.5-fpm.service\n',
                                'Wants=nginx.service php8.5-fpm.service mariadb.service\n')
+WATCHDOG_LINES = ('NotifyAccess=main\n', 'WatchdogSec=180s\n', 'WatchdogSignal=SIGKILL\n')
+assert all(line in LEGACY_HYBRID_UNIT for line in WATCHDOG_LINES)
+LEGACY_UNIT = ''.join(line for line in LEGACY_HYBRID_UNIT.splitlines(keepends=True)
+                      if line not in WATCHDOG_LINES)
 SLUG = 'core-sqlite-fixture'
 DB_SLUG = 'core-mariadb-fixture'
 LARAVEL = 'core-laravel-fixture'
@@ -349,6 +353,34 @@ def upgrade():
     wait_rpc()
     ctl('stop',*OPTIONAL)
     before=optional_snapshot('stopped')
+    # A legacy MariaDB dependency paired with the new watchdog was never
+    # shipped. The updater must refuse it before swapping any code.
+    UNIT.write_text(LEGACY_HYBRID_UNIT)
+    try:
+        result=update()
+        assert result.returncode != 0 and 'DevStack helper unit has custom changes' in result.stderr
+        assert 'Swapping installed code' not in result.stdout
+        assert UNIT.read_text() == LEGACY_HYBRID_UNIT
+        assert installed_core(previous_sha) == original_version
+        assert optional_snapshot('stopped') == before
+    finally:
+        UNIT.write_text(LEGACY_UNIT)
+    # Identical on-disk files alone are not proof that the unit was shipped.
+    packaged_unit = Path('/opt/devstack/scripts/devstackd.service')
+    packaged_before = packaged_unit.read_bytes()
+    custom = packaged_before + b'\n# disposable custom fragment in both locations\n'
+    UNIT.write_bytes(custom)
+    packaged_unit.write_bytes(custom)
+    try:
+        result = update()
+        assert result.returncode != 0
+        assert 'Swapping installed code' not in result.stdout
+        assert UNIT.read_bytes() == packaged_unit.read_bytes() == custom
+        assert installed_core(previous_sha) == original_version
+        assert optional_snapshot('stopped') == before
+    finally:
+        packaged_unit.write_bytes(packaged_before)
+        UNIT.write_text(LEGACY_UNIT)
     # Trigger the real updater's existing late-stage failure (unit mismatch)
     # after a code swap. The previous code must return, without the old
     # MariaDB dependency or any wake of either project service.
@@ -371,6 +403,36 @@ def upgrade():
         ctl('daemon-reload')
     wait_rpc()
     assert dashboard()['projects']
+    # A local drop-in can reintroduce a dependency even when both shipped
+    # unit fragments are safe. Neither update nor rollback may start it.
+    dropins = UNIT.with_name(UNIT.name + '.d')
+    created_dropins = not dropins.exists()
+    dropins.mkdir(exist_ok=True)
+    dropin = dropins / '99-disposable-optional-service.conf'
+    override = '[Unit]\nWants=mariadb.service\n'
+    with dropin.open('x') as stream:
+        stream.write(override)
+    try:
+        ctl('daemon-reload')
+        assert 'mariadb.service' in ctl('show', '-p', 'Wants', '--value', UNIT.name).stdout.split()
+        assert optional_snapshot('stopped') == before
+        result = update()
+        refusal = 'DevStack helper still depends on an optional project service'
+        assert result.returncode != 0 and result.stderr.count(refusal) == 2, result.stderr[-2500:]
+        assert 'restoring previous installed application' in result.stderr
+        assert 'previous-code service restart failed' in result.stderr
+        assert ctl('show', '-p', 'ActiveState', '--value', UNIT.name).stdout.strip() == 'inactive'
+        assert marker.is_file() and Path('/opt/devstack/core-release.json').read_bytes() == original_version
+        assert dropin.read_text() == override
+        assert optional_snapshot('stopped') == before
+    finally:
+        dropin.unlink()
+        if created_dropins:
+            dropins.rmdir()
+        ctl('daemon-reload')
+    ctl('start', UNIT.name)
+    wait_rpc()
+    assert optional_snapshot('stopped') == before
     # Repeat from the exact legacy unit with the DBs still stopped.
     # daemon-reload itself must not start either one.
     UNIT.write_text(LEGACY_UNIT)

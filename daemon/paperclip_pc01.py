@@ -58,9 +58,7 @@ OPERATIONS = {'late write verified', 'write denied (EROFS)', 'create, edit and d
 
 
 def worker_seconds(mode):
-    # Native Runner tasks share the subscription execution budget, not the
-    # short budget for synthetic probes and fixtures.
-    return SUBSCRIPTION_WORKER_SECONDS if mode in (CODEX_SUBSCRIPTION, 'native-exec') else WORKER_SECONDS
+    return SUBSCRIPTION_WORKER_SECONDS if mode == CODEX_SUBSCRIPTION else WORKER_SECONDS
 
 
 class Refused(ValueError):
@@ -129,12 +127,14 @@ def load_policy():
             or type(policy['api_port']) is not int or not 1024 <= policy['api_port'] <= 65535
             or not isinstance(policy['api_cert_sha256'], str)
             or not re.fullmatch(r'[0-9a-f]{64}', policy['api_cert_sha256'])
-            or not isinstance(policy['projects'], dict) or not 1 <= len(policy['projects']) <= 2
+            or not isinstance(policy['projects'], dict)
             or any(not isinstance(issues, list) or len(issues) > 16 for issues in (
                 policy['late_write_issue_ids'], policy.get('browser_issue_ids', []), policy.get('mail_issue_ids', [])))):
         raise Refused('Invalid Paperclip pilot configuration')
     from project_executor import identifier
 
+    # The protected config's existing size limit bounds the mapping. Native
+    # tasks are scoped by each exact UUID pair, not by the PC-01 fixture count.
     for remote, local in policy['projects'].items():
         uuid(remote)
         identifier(local)
@@ -431,15 +431,29 @@ print('complete', completed, flush=True)
 """
 
 
+def worker_expired(invocation):
+    deadline = invocation['deadline']
+    return deadline is not None and time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= deadline
+
+
 def require_worker_window(invocation):
-    remaining_ns = invocation['deadline'] - time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    deadline = invocation['deadline']
+    if deadline is None:
+        if (invocation['mode'] != 'native-exec' or invocation.get('native_host_fence') is not True
+                or not invocation.get('native_owner_unit') or not invocation.get('native_owner_invocation')):
+            raise Refused('Paperclip worker deadline missing')
+        return None
+    remaining_ns = deadline - time.clock_gettime_ns(time.CLOCK_BOOTTIME)
     if remaining_ns <= 0:
         raise Refused('Paperclip worker deadline elapsed')
     return remaining_ns
 
 
 def worker_runtime_ms(invocation):
-    remaining_ms = require_worker_window(invocation) // 1_000_000
+    remaining_ns = require_worker_window(invocation)
+    if remaining_ns is None:
+        return 0  # Pinned Runner capability: no whole-task lifetime.
+    remaining_ms = remaining_ns // 1_000_000
     if not remaining_ms:
         raise Refused('Paperclip worker deadline elapsed')
     return remaining_ms

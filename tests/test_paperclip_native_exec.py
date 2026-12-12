@@ -145,7 +145,8 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         }})
         for case, read_only, limits, lease_ms, runtime_ms in (
             ('ro', True, {}, 120_000, '120000'),
-            ('rw', False, {'maxRuntimeMs': 180_000, 'maxLifetimeMs': 180_000}, 120_000, '120000'),
+            ('rw', False, {'maxRuntimeMs': 180_000, 'maxLifetimeMs': 0}, 240_000, '180000'),
+            ('rw_lease', False, {}, 240_000, '240000'),
             ('short_runtime', False, {'maxRuntimeMs': 45_000, 'maxLifetimeMs': 90_000}, 120_000, '45000'),
             ('short_lifetime', False, {'maxRuntimeMs': 90_000, 'maxLifetimeMs': 45_000}, 120_000, '45000'),
             ('short_lease', False, {'maxRuntimeMs': 90_000, 'maxLifetimeMs': 45_000}, 30_999, '30999'),
@@ -230,7 +231,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         task = SimpleNamespace(run_id='00000000-0000-4000-8000-000000000001', lease_id='fixture', read_only=True)
         identity['runId'] = task.run_id
         binding = {'developer': [1200, 1201], 'pilot': [1202, 1203], 'executor': [None, 1204, 1205]}
-        for outcome in ('success', 'reap_failed', 'spawn_failed', 'credential_stage_failed'):
+        for outcome in ('success', 'reap_failed', 'checkpoint_failed', 'spawn_failed', 'credential_stage_failed'):
             with self.subTest(outcome=outcome):
                 home = root / outcome
                 home.mkdir()
@@ -254,6 +255,11 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                     if outcome == 'reap_failed':
                         raise subprocess.CalledProcessError(1, 'fixture-reap')
 
+                def checkpoint_reap():
+                    events.append('lineage checkpoint')
+                    if outcome == 'checkpoint_failed':
+                        raise OSError('synthetic checkpoint failure')
+
                 reservation = SimpleNamespace(_assignment=task, _grant_binding=(None, binding), exec_server=exec_server,
                                               launch_native_runner=lambda _app, spawn, **_: spawn(120_000),
                                               fence=lambda: events.append('fence'),
@@ -271,7 +277,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                         raise PermissionError('private fixture path')
 
                     auth.stage = refused
-                error = {'reap_failed': subprocess.CalledProcessError, 'spawn_failed': FileNotFoundError,
+                error = {'reap_failed': subprocess.CalledProcessError, 'checkpoint_failed': OSError, 'spawn_failed': FileNotFoundError,
                          'credential_stage_failed': PermissionError}.get(outcome)
                 failure = self.assertRaises(error) if error else nullcontext()
                 spawn_observations = []
@@ -283,14 +289,15 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                     with native.launch_runner(reservation, None, host, ticket='fixture', identity=identity,
                                               version='fixture', managed_auth=auth,
                                               connect_url=None if auth else 'ws://127.0.0.1:1/durableRecovery/connect',
-                                              observe_spawn=spawn_observations.append, observe_pre_spawn=pre_spawn.append):
+                                              observe_spawn=spawn_observations.append, observe_pre_spawn=pre_spawn.append,
+                                              checkpoint_reap=checkpoint_reap):
                         self.assertEqual(events, [])
                 self.assertEqual(spawn_observations, [] if auth else [None if spawn_error else runner])
                 expected = [] if spawn_error or auth else ['fence', 'runner wait', 'lineage reap']
                 if auth:
                     self.assertIsNone(auth._input)
-                if outcome == 'success':
-                    expected.append('host proof')
+                if outcome in ('success', 'checkpoint_failed'):
+                    expected.extend(('lineage checkpoint', 'host proof'))
                 self.assertEqual(events, [*expected, 'executor settlement'])
 
     @unittest.skipIf(os.geteuid() == 0, 'requires an unprivileged test peer')

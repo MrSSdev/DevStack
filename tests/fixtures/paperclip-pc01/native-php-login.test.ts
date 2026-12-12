@@ -1,21 +1,24 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
 import { createHash, randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { createConnection, createServer as createUnixServer } from "node:net";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { OwnerChannel } from "../../../plugins/sandbox-providers/devstack-native/src/owner-channel.js";
+import { connectRunnerPrpIngress } from "../../../../server/src/realtime/runner-prp-outbound.js";
+import { NativeSessionCloseUnrecoverableError } from "../contracts/native-session-backend.js";
+import { waitForProcess, type RunnerProcessHandle } from "../control-plane/durable-prp-control-plane.js";
 import { createCapabilityRunnerdCodexTransport } from "./runnerd-codex-transport.js";
 
 const root = "/run/devstack-native-php-ci";
 const executable = join(root, "paperclip-runnerd");
-const home = join(root, "private");
 const code = 'if (getenv("PATH") !== "/usr/bin:/bin" '
   + '|| getenv("PHP_INI_SCAN_DIR") !== "/etc/php/devstack-cli" || PHP_BINARY === "" '
   + '|| !is_executable(PHP_BINARY) || realpath(PHP_BINARY) !== realpath("/usr/bin/php") '
@@ -25,13 +28,61 @@ const code = 'if (getenv("PATH") !== "/usr/bin:/bin" '
   + '$limits = posix_getrlimit(); if (($limits["soft filesize"] ?? null) !== 1073741824 '
   + '|| ($limits["hard filesize"] ?? null) !== 1073741824) { exit(18); } echo "php-runtime-ok\n";';
 const probe = "shopt -q login_shell && php -r '" + code + "'";
-const steps = [
+const phpSteps = [
   probe + " && printf '%s%s\\n' 'native-command-' 'stderr-ok' >&2",
   probe + " && php artisan test --filter=test_exec_server_php_runtime --no-ansi",
 ];
 
-it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
-  "runs normal login-shell PHP and Artisan through the installed native Codex path and settles", async () => {
+function wedgeProcessOwner(
+  completion: RunnerProcessHandle["completion"], canStop: () => boolean,
+  signalOwner: () => void, isExitConfirmed: () => boolean,
+) {
+  let dispatched = false;
+  const stop = () => {
+    if (dispatched) return true;
+    if (!canStop()) return false;
+    dispatched = true;
+    signalOwner();
+    return true;
+  };
+  const handle: RunnerProcessHandle = {
+    // The local systemd-run client reports the owner receipt. Like the stock
+    // plugin launcher, route kill to the owner, never to the local client PID.
+    child: { get exitCode() { return isExitConfirmed() ? 0 : null; }, kill: stop },
+    completion, isExitConfirmed, restart: null,
+  };
+  return { handle, stop, get dispatched() { return dispatched; } };
+}
+
+it("routes a wedge close deadline through one scoped owner stop without killing the receipt client", async () => {
+  const exit = Promise.withResolvers<Awaited<RunnerProcessHandle["completion"]>>();
+  const rawClient = { exitCode: null, kill: vi.fn(() => true) };
+  await expect(waitForProcess({ child: rawClient, completion: exit.promise }, 0))
+    .rejects.toThrow("Durable recovery runner timed out");
+  expect(rawClient.kill).toHaveBeenCalledExactlyOnceWith("SIGKILL");
+  rawClient.kill.mockClear();
+  let prpFailed = false;
+  let confirmed = false;
+  const request = vi.fn();
+  const owner = wedgeProcessOwner(exit.promise, () => prpFailed, request, () => confirmed);
+  expect(owner.handle.child.kill("SIGKILL")).toBe(false);
+  expect(request).not.toHaveBeenCalled();
+  prpFailed = true;
+  // Stock close can run this timeout before its checkpoint callback.
+  await expect(waitForProcess(owner.handle, 0)).rejects.toThrow("Durable recovery runner timed out");
+  expect(rawClient.kill).not.toHaveBeenCalled();
+  expect(owner.handle.child.exitCode).toBeNull();
+  expect(owner.stop()).toBe(true); // The checkpoint must not send a second Stop.
+  expect(request).toHaveBeenCalledOnce();
+  confirmed = true;
+  exit.resolve({ code: 0, signal: null, stdout: "", stderr: "" });
+  await expect(waitForProcess(owner.handle)).resolves.toMatchObject({ code: 0, signal: null });
+});
+
+it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "runner-kill", "runner-wedge", "mapped"] as const)(
+  "runs the installed native Codex path and settles (%s)", async kind => {
+    const home = join(root, kind, "private");
+    const steps = kind === "fixture" ? phpSteps : ["cat native-mapping-proof.txt"];
     const workspace = await mkdtemp(join(tmpdir(), "native-runner-controller-"));
     const identity = {
       runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(), runId: randomUUID(),
@@ -65,9 +116,13 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
           expect(previous?.output).toContain("Process exited with code 0");
           expect(typeof previous?.output).toBe("string");
           const output = String(previous?.output).replace(/\x1b\[[0-9;]*m/g, "");
-          expect(output).toContain("php-runtime-ok");
-          if (step === 1) expect(output.split(/\r?\n/)).toContain("native-command-stderr-ok");
-          if (step === 2) {
+          if (kind !== "fixture") {
+            expect(output.split(/\r?\n/)).toContain("native-mapped-workspace-only");
+          } else {
+            expect(output).toContain("php-runtime-ok");
+          }
+          if (kind === "fixture" && step === 1) expect(output.split(/\r?\n/)).toContain("native-command-stderr-ok");
+          if (kind === "fixture" && step === 2) {
             // Artisan runs Pest non-interactively in this fixture. Require
             // exactly one real machine report, not prose echoed by a tool.
             const reports = output.split(/\r?\n/).map(line => line.trim()).filter(line => line.startsWith("{"));
@@ -114,6 +169,18 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
     let owner: ChildProcessByStdio<Writable, Readable, null> | undefined;
     let ownerDone: Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }> | undefined;
     let settled = false;
+    let mappingFenced = false;
+    let runnerFault: string | undefined;
+    const wedge = kind === "runner-wedge";
+    const listenPath = `/api/runner/v1/connect/${identity.runId}`;
+    let markListenerReady!: () => void;
+    const listenerReady = new Promise<void>(resolve => { markListenerReady = resolve; });
+    let prpFailure = false;
+    let wedgeOwner: ReturnType<typeof wedgeProcessOwner> | undefined;
+    let checkpointUnsettled = false;
+    let ownerExitedCleanly = false;
+    let expectedCloseFailureConfirmed = false;
+    const ownerUnit = `devstack-paperclip-native@ci-${identity.runId}.service`;
     const digest = "sha256:" + createHash("sha256").update(readFileSync(executable)).digest("hex");
     const scope = { companyId: randomUUID(), environmentId: randomUUID(), issueId: randomUUID(),
       runId: identity.runId, agentId: randomUUID() };
@@ -152,7 +219,7 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
             let result;
             if (op === "acquire") {
               expect(params).toEqual({ scope, creationId: identity.normalizedSessionId, expiresAt: null });
-              result = { taskId: identity.normalizedSessionId, expiresAt: Date.now() + 60_000,
+              result = { taskId: identity.normalizedSessionId, expiresAt: kind === "fixture" ? Date.now() + 240_000 : null,
                 runner: { version: "0.0.0-devstack-ci", digest } };
             } else if (op === "prepare") {
               expect(params).toEqual({ taskId: identity.normalizedSessionId, projectId, identity,
@@ -206,30 +273,80 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
       homeMode: "preconfigured",
       environment: { HOME: home, CODEX_HOME: placement.codexHome, PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" },
       externallySandboxed: true,
+      ...(wedge ? { controlPlaneRegistration: async authority => {
+        const endpoint: Parameters<typeof connectRunnerPrpIngress>[0]["endpoint"] = { kind: "authenticated_websocket",
+          websocketUrl: `wss://devstack.test${listenPath}`, generation: randomUUID(), secretHeaders: [],
+          refresh: async () => endpoint, close: async () => {} };
+        let ingress: ReturnType<typeof connectRunnerPrpIngress> | undefined;
+        return {
+          connection: { mode: "listen" as const, listenAddress: "127.0.0.1", listenPort: 43127, listenPath },
+          startupFailureCode: "runner_ingress_unavailable" as const,
+          activate: async () => {
+            await listenerReady;
+            ingress = connectRunnerPrpIngress({ authority, endpoint,
+              livenessIntervalMs: 2_000, livenessTimeoutMs: 8_000, recoveryGraceMs: 5_000 });
+          },
+          ready: async () => { await ingress!.ready; },
+          get failure() { return ingress?.failure; },
+          checkpoint: async (settlement: "settled" | "unsettled") => {
+            // Fixture adapter for the controller's existing cleanup checkpoint.
+            // Nothing sends Stop on the fault-injection command or on silence.
+            expect(settlement).toBe("unsettled");
+            expect(prpFailure && runnerFault === kind && !checkpointUnsettled).toBe(true);
+            checkpointUnsettled = true;
+            expect(wedgeOwner!.stop()).toBe(true);
+            expect(await ownerDone, "protected owner receipt client termination")
+              .toMatchObject({ code: 0, signal: null });
+            expect(settled).toBe(true);
+          },
+          release: async () => { await ingress?.close(); },
+        };
+      } } : {}),
       runnerProcessLauncher: spec => {
-        if (owner || spec.command !== executable || spec.nativeRunner?.connection?.mode !== "connect") {
+        const connection = spec.nativeRunner?.connection;
+        if (owner || spec.command !== executable || !spec.nativeRunner ||
+            (wedge ? connection?.mode !== "listen" || connection.listenPath !== listenPath : connection?.mode !== "connect")) {
           throw new Error("Expected a single local native Runner launch");
         }
-        const child = spawn("sudo", ["-n", "/usr/bin/python3", "-I", "-S", join(root, "owner.py")],
-          { stdio: ["pipe", "pipe", "inherit"] });
+        const launcher = ["/usr/bin/python3", "-I", "-S", join(root, "owner.py"), kind];
+        const managedUnit = kind !== "fixture" ? [
+          "/usr/bin/systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--service-type=exec",
+          `--unit=${ownerUnit}`,
+          String.raw`--slice=system-devstack\x2dpaperclip\x2dnative.slice`,
+          "--property=KillMode=control-group", "--property=SendSIGKILL=yes", "--property=Restart=no",
+          "--property=LimitCORE=0", "--property=NotifyAccess=main", "--property=WatchdogSec=60s",
+          "--property=WatchdogSignal=SIGKILL", "--property=TimeoutStopSec=15s",
+          "--property=BindsTo=devstackd.service", "--property=After=devstackd.service",
+        ] : [];
+        const child = spawn("sudo", ["-n", ...managedUnit, ...launcher], { stdio: ["pipe", "pipe", "inherit"] });
         owner = child;
         const receipt = createInterface({ input: child.stdout });
         receipt.on("line", line => {
           const event = JSON.parse(line);
           if (event.kind === "settled") settled = true;
+          if (event.kind === "mapping-fenced") mappingFenced = true;
+          if (event.kind === "runner-fault-observed") runnerFault = event.fault;
+          if (event.kind === "ingress-ready") markListenerReady();
         });
         ownerDone = new Promise((resolve, reject) => {
           child.once("error", reject);
           child.once("close", (code, signal) => {
+            ownerExitedCleanly = code === 0 && signal === null;
             resolve({ code, signal, stdout: "", stderr: "" });
             if (code !== 0) fail(new Error("Installed Runner owner failed"));
           });
         });
         child.stdin.write(JSON.stringify({
           identity: spec.nativeRunner.identity, ticket: spec.nativeRunner.ticket,
-          connectUrl: spec.nativeRunner.connection.connectUrl, runnerVersion: spec.nativeRunner.runnerVersion,
-          originPort: origin.port, leaseExpiresAt: bound.expiresAt,
+          connectUrl: connection?.mode === "connect" ? connection.connectUrl : null,
+          runnerVersion: spec.nativeRunner.runnerVersion,
+          originPort: origin.port, leaseExpiresAt: bound.expiresAt, scope: { ...scope, projectId },
         }) + "\n");
+        if (wedge) {
+          wedgeOwner = wedgeProcessOwner(ownerDone, () => prpFailure && runnerFault === kind,
+            () => child.stdin.end("ingress-failed\n"), () => ownerExitedCleanly && settled);
+          return wedgeOwner.handle;
+        }
         return { child, completion: ownerDone, restart: null };
       },
     });
@@ -237,21 +354,65 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
     try {
       await bundle.transport.request("thread/start", { cwd: "/workspace", dynamicTools: [], model: "gpt-5.4" });
       const turn = bundle.transport.request("turn/start", {
-        input: [{ type: "text", text: "Run the two local PHP environment and Laravel checks." }],
+        input: [{ type: "text", text: kind === "fixture" ? "Run the local PHP and Laravel checks." : "Read the mapped workspace marker." }],
       });
       await Promise.race([toolsExecuted, turn.then(() => toolsExecuted)]);
-      expect(step).toBe(2);
-      expect([...observed]).toEqual([0, 1]);
-      owner?.stdin?.end("stop\n");
-      expect((await ownerDone)?.code).toBe(0);
+      expect(step).toBe(steps.length);
+      expect([...observed]).toEqual(steps.map((_, index) => index));
+      if (wedge) {
+        // A quiet real Runner survives more than one silence window without
+        // tool output. Its stock pong/PRP activity keeps the ingress alive.
+        const failedAndRetired = (async () => {
+          try {
+            for await (const _notification of bundle.transport.notifications()) { /* drain the controller queue */ }
+            throw new Error("PRP notifications ended without native ingress failure");
+          } catch (error) {
+            expect(error).toMatchObject({ code: "runner_ingress_unavailable" });
+            expect(runnerFault).toBe(kind);
+            prpFailure = true;
+            // Physical drain cannot invent a suspension ACK or a successful turn.
+            await expect(bundle.transport.close()).rejects.toBeInstanceOf(NativeSessionCloseUnrecoverableError);
+            expectedCloseFailureConfirmed = true;
+          }
+        })();
+        void failedAndRetired.catch(() => undefined);
+        await Promise.race([delay(10_000), failedAndRetired]);
+        expect(owner?.exitCode).toBe(null);
+        expect(prpFailure || wedgeOwner?.dispatched || settled).toBe(false);
+        owner!.stdin.write(kind + "\n");
+        await failedAndRetired;
+        expect(prpFailure && wedgeOwner?.dispatched && checkpointUnsettled).toBe(true);
+        // The helper already proved exact Runner exit and executor cgroup
+        // cleanup. The returned systemd-run and kernel group witness the owner.
+        const ownerGroup = join(String.raw`/sys/fs/cgroup/system.slice/system-devstack\x2dpaperclip\x2dnative.slice`, ownerUnit);
+        try {
+          expect(readFileSync(join(ownerGroup, "cgroup.events"), "utf8").split("\n")).toContain("populated 0");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT" || statSync(ownerGroup, { throwIfNoEntry: false })) throw error;
+        }
+      } else {
+        owner?.stdin?.end(kind === "runner-kill" ? kind + "\n" : "stop\n");
+      }
+      expect(await ownerDone, "protected owner receipt client termination").toMatchObject({ code: 0, signal: null });
       expect(settled).toBe(true);
-      console.info("PASS two native login-shell calls, command stderr, PHP runtime, real Artisan child and >64 KiB Blade compile (1 test / 8 assertions), exact settlement");
+      if (kind === "fixture") {
+        console.info("PASS two native login-shell calls, command stderr, PHP runtime, real Artisan child and >64 KiB Blade compile (1 test / 8 assertions), exact settlement");
+        console.info("PASS stock Runner budget above 120 s and exact early Stop with drained executor");
+      } else if (wedge) {
+        console.info("PASS quiet stock Runner survived; native PRP detected SIGSTOP, the checkpoint stayed unsettled, and the owner confirmed physical drain");
+      } else if (kind === "runner-kill") {
+        expect(runnerFault).toBe(kind);
+        console.info(`PASS ${kind} after authenticated PRP: exact Stop drained and settled the original execution`);
+      } else {
+        expect(mappingFenced).toBe(true);
+        console.info("PASS uncapped stock Runner read in the exact mapped ordinary checkout; exact early Stop, settlement, cgroup drain and remap deny confirmed");
+      }
     } finally {
       owner?.stdin?.end();
       model.closeAllConnections();
       model.close();
       await ownerDone?.catch(() => undefined);
-      await bundle.transport.close().catch(() => undefined);
+      if (!expectedCloseFailureConfirmed) await bundle.transport.close().catch(() => undefined);
       await rm(workspace, { recursive: true, force: true });
     }
-  }, 55_000);
+  }, 90_000);

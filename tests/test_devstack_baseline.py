@@ -3,6 +3,8 @@ import importlib.util
 import os
 from pathlib import Path
 import py_compile
+import re
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -13,6 +15,179 @@ spec = importlib.util.spec_from_file_location(
 baseline = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(baseline)
 protected_path = baseline.protected
+
+
+class CoreUpdateRenameRollbackTests(unittest.TestCase):
+    def test_exact_previous_payload_is_required_before_resuming_rollback_operations(self):
+        updater = (Path(__file__).resolve().parents[1] / 'scripts/apply-update.sh').read_text()
+        functions = ('payload_identity', 'helper_unit_is_protected', 'restore_helper_unit', 'rollback')
+        rollback = '\n'.join(re.search(rf'^{name}\(\) \{{\n.*?^\}}', updater, re.M | re.S)[0]
+                             for name in functions).replace('/opt/devstack', '"$fixture/current"')
+        self.assertIn('old_moved=1\nmv -T -- /opt/devstack "$prior_dir"', updater)
+        # Run the actual rollback with real temporary directory renames and an
+        # entirely simulated service manager, ownership and source verifier.
+        harness = r'''
+backup_dir=$fixture/backup; unit_path=$fixture/unit; baseline_tool=$fixture/verify.py; source_snapshot=verified
+stage_dir=$fixture/stage; prior_dir=$fixture/prior; clean_prior_dir=$fixture/clean; baseline_id=''
+old_moved=1; helper_stopped=1; core_unit_changed=0; notice_units_created=0; notice_timer_was_active=0
+browser_disarm_started=0; unit_tmp=''; project_lock_fd=7; executor_lock_fd=8
+browser_publication_release=''; browser_migration_receipt=$backup_dir/browser-local.pending
+payload_before_rename=$(payload_identity "$fixture/current")
+notice_payload_before_update=$payload_before_rename
+staged_payload_before_rename=$(payload_identity "$stage_dir")
+next_unit_digest=$(sha256sum < "$backup_dir/devstackd.service.next")
+rollback_unit_digest=$(sha256sum < "$backup_dir/devstackd.service.rollback")
+case "$scenario" in
+  moved|swapped|foreign-target) mv "$fixture/current" "$prior_dir";;
+esac
+case "$scenario" in
+  swapped) mv "$stage_dir" "$fixture/current"; core_unit_changed=1;;
+  foreign-target) mkdir "$fixture/current";;
+  symlink-prior) ln -s "$fixture/missing" "$prior_dir";;
+  changed-source) printf tampered > "$fixture/current/revision";;
+  changed-unit) printf tampered > "$unit_path";;
+  changed-backup) printf tampered > "$backup_dir/devstackd.service.rollback";;
+esac
+case "$scenario" in
+  refused|moved|foreign-target|symlink-prior|changed-source|staging-failed|no-snapshot|unsafe-notifier)
+    browser_disarm_started=1; notice_timer_was_active=1
+    printf 'prior browser witness' > "$backup_dir/panel-domains.before.json"
+    ;;
+esac
+case "$scenario" in
+  staging-failed|no-snapshot|unsafe-notifier) old_moved=0; helper_stopped=0;;
+esac
+if [[ "$scenario" == no-snapshot ]]; then unset source_snapshot; fi
+if [[ "$scenario" == symlink-prior ]]; then
+  baseline_id=legacy
+  printf 'prior local route' > "$backup_dir/devstack-manager.before.conf"
+fi
+flock() { :; }
+stat() {
+  if [[ "$2" != '%u:%g:%a:%h' ]]; then command stat "$@"
+  elif [[ "${*: -1}" == "$unit_path" ]]; then echo 0:0:644:1
+  else echo 0:0:600:1; fi
+}
+systemctl() {
+  case "$*" in
+    'show -p FragmentPath --value devstackd.service') echo "$unit_path";;
+    'show -p ActiveState --value devstackd.service') echo inactive;;
+    'show -p MainPID --value devstackd.service'|'show -p ControlPID --value devstackd.service') echo 0;;
+    'stop devstackd'|'reload php8.5-fpm') :;;
+    'start devstack-notifications.timer') echo timer-start >> "$fixture/events";;
+    *) echo unexpected-service-operation >> "$fixture/events"; return 1;;
+  esac
+}
+helper_unit_changed() { cat "$1" > "$unit_path"; echo normalized >> "$fixture/events"; }
+restart_helper() { [[ $(cat "$unit_path") == safe ]] || return 1; echo restart >> "$fixture/events"; }
+restore_native_socket() { :; }
+protected_code_file() { [[ "$scenario" != unsafe-notifier ]]; }
+browser_step() { printf 'browser:%s\n' "$2" >> "$fixture/events"; }
+rollback 71
+'''
+        for scenario in ('refused', 'moved', 'swapped', 'foreign-target', 'symlink-prior', 'changed-source',
+                         'changed-unit', 'changed-backup', 'staging-failed', 'no-snapshot', 'unsafe-notifier'):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                for directory in ('current', 'stage', 'backup'):
+                    (root / directory).mkdir()
+                for name, value in {'current/revision': 'known', 'stage/revision': 'candidate', 'unit': 'legacy',
+                                    'backup/devstackd.service.before': 'legacy', 'backup/devstackd.service.next': 'next',
+                                    'backup/devstackd.service.rollback': 'safe'}.items():
+                    (root / name).write_text(value)
+                (root / 'verify.py').write_text('import os, sys\nfrom pathlib import Path\n'
+                                              'assert sys.argv[1:] == ["verify-update-source", "verified"]\n'
+                                              'assert (Path(os.environ["fixture"]) / "current/revision").read_text() == "known"\n')
+                proc = subprocess.run(['/bin/bash', '-s'], input=rollback + '\n' + harness, text=True,
+                                      env={**os.environ, 'fixture': work, 'scenario': scenario},
+                                      capture_output=True, timeout=5)
+                self.assertEqual(proc.returncode, 71, proc.stderr)
+                events = (root / 'events').read_text().splitlines() if (root / 'events').exists() else []
+                if scenario in ('refused', 'moved', 'swapped'):
+                    expected = ['normalized', 'restart']
+                    if scenario in ('refused', 'moved'):
+                        expected += ['browser:restore', 'timer-start']
+                    expected += ['browser:notify']
+                    self.assertEqual(events, expected, proc.stderr)
+                    self.assertEqual((root / 'current/revision').read_text(), 'known')
+                elif scenario == 'staging-failed':
+                    self.assertEqual(events, ['browser:restore', 'timer-start', 'browser:notify'], proc.stderr)
+                elif scenario in ('no-snapshot', 'unsafe-notifier'):
+                    self.assertEqual(events, ['browser:restore', 'browser:notify'], proc.stderr)
+                    self.assertIn('previous payload was not verified', proc.stderr)
+                else:
+                    self.assertEqual(events, [], proc.stderr)
+                    if scenario in ('foreign-target', 'symlink-prior', 'changed-source'):
+                        self.assertIn('previous Core directory identity is unconfirmed', proc.stderr)
+                        self.assertIn('Previous-code backup:', proc.stderr)
+                        self.assertTrue((root / 'stage/revision').is_file())
+                        self.assertTrue((root / 'backup/panel-domains.before.json').is_file())
+
+    def test_windows_wrapper_transfers_ownership_only_at_root_handoff(self):
+        updater = (Path(__file__).resolve().parents[1] / 'scripts/update.sh').read_text()
+        start = updater.index('if [[ "$windows_local" -eq 1 ]]; then\n  echo \'[Windows] Preparing')
+        wrapper = updater[start:].replace('/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe',
+                                          '$fixture/powershell').replace(
+                                              '/mnt/c/DevStack/LocalNotifications/DevStack.Notifications.exe',
+                                              '$fixture/launcher')
+        harness = r'''
+set -Eeuo pipefail
+windows_local=1; root=$fixture; apply_args=(--expected-sha 1111111111111111111111111111111111111111)
+wslpath() { printf '%s\n' "$2"; }
+systemctl() {
+  case "$1" in
+    is-active) [[ "$scenario" != inactive ]];;
+    show) echo inactive;;
+    *) return 99;;
+  esac
+}
+sudo() {
+  case "$*" in
+    '-n true') :;;
+    'systemctl stop devstack-notifications.timer')
+      echo stop >> "$fixture/events"
+      [[ "$scenario" != stop-failed ]];;
+    'systemctl start devstack-notifications.timer') echo wrapper-start >> "$fixture/events";;
+    'bash scripts/apply-update.sh '*)
+      printf 'root:%s\n' "$3" >> "$fixture/events"
+      if [[ "$3" == --notification-timer-paused ]]; then shift 3; else shift 2; fi
+      [[ "$*" == '--expected-sha 1111111111111111111111111111111111111111' ]] || return 99
+      case "$scenario" in
+        root-ok) echo root-start >> "$fixture/events";;
+        root-rollback) echo root-start >> "$fixture/events"; return 71;;
+        root-unknown|sudo-refused|inactive) return 71;;
+        *) return 99;;
+      esac;;
+    'bash scripts/enable-windows-local-notifications.sh') echo opt-in >> "$fixture/events";;
+    *) return 99;;
+  esac
+}
+'''
+        paused = 'root:--notification-timer-paused'
+        cases = {
+            'stop-failed': (1, ['stop', 'wrapper-start']),
+            'installer-failed': (1, ['stop', 'installer', 'wrapper-start']),
+            'sudo-refused': (1, ['stop', 'installer', paused]),
+            'root-unknown': (1, ['stop', 'installer', paused]),
+            'root-rollback': (1, ['stop', 'installer', paused, 'root-start']),
+            'root-ok': (0, ['stop', 'installer', paused, 'root-start', 'opt-in', 'cleanup']),
+            'inactive': (1, ['installer', 'root:--expected-sha']),
+        }
+        for scenario, (code, events) in cases.items():
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                launcher = root / 'powershell'
+                launcher.write_text('#!/bin/bash\nif [[ "$*" == *CleanupLegacy ]]; then\n'
+                                    '  echo cleanup >> "$fixture/events"\nelse\n'
+                                    '  echo installer >> "$fixture/events"\n'
+                                    '  [[ "$scenario" != installer-failed ]] || exit 1\n'
+                                    '  touch "$fixture/launcher"\nfi\n')
+                launcher.chmod(0o700)
+                proc = subprocess.run(['/bin/bash', '-s'], input=harness + wrapper, text=True,
+                                      env={**os.environ, 'fixture': work, 'scenario': scenario},
+                                      capture_output=True, timeout=5)
+                self.assertEqual(proc.returncode, code, proc.stderr)
+                self.assertEqual((root / 'events').read_text().splitlines(), events, proc.stderr)
 
 
 class BaselineTests(unittest.TestCase):

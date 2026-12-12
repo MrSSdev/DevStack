@@ -1,8 +1,11 @@
 """Credential-free installed PC-01 native PHP regression; disposable CI only."""
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
 import pwd
+import select
+import signal
 import subprocess
 import sys
 import time
@@ -13,47 +16,85 @@ from uuid import uuid4
 ROOT = Path('/run/devstack-native-php-ci')
 INSTALLED = Path('/opt/devstack')
 POLICY = Path('/etc/devstack/paperclip-pc01.json')
-SLUG = 'executor-accept-paperclip-a'
+
+
+def write_policy(path, policy):
+    with path.open('x') as file:
+        os.fchmod(file.fileno(), 0o600)
+        json.dump(policy, file)
 
 
 def main():
     assert os.geteuid() == 0 and sys.flags.isolated and sys.flags.no_site
     assert Path(__file__).resolve() == ROOT / 'owner.py'
+    assert len(sys.argv) == 2 and sys.argv[1] in ('fixture', 'mapped', 'runner-kill', 'runner-wedge')
+    scenario = sys.argv[1]
+    kind = 'fixture' if scenario == 'fixture' else 'mapped'
+    case_root = ROOT / scenario
     assert Path('/proc/1/comm').read_text().strip() == 'systemd'
     assert 'VERSION_ID="26.04"' in Path('/etc/os-release').read_text()
     sys.path.insert(0, str(INSTALLED / 'daemon'))
     import paperclip_pc01 as pilot
     import paperclip_native_exec as native
-    from paperclip_project_cap import read as read_cap
-    from project_executor_sessions import Journal, PendingNativeStart, SESSION_STATE, identifier, lookup, paperclip_run, registry_lock
+    from paperclip_project_cap import project_binding, read as read_cap
+    from project_executor_sessions import (
+        Journal, PendingNativeStart, SESSION_STATE, SessionError, identifier, lookup,
+        paperclip_run, permit_path, read_permit, registry_lock,
+    )
+    from project_pilot import registered
 
-    fixture = pilot.json_object(pilot.protected_bytes(ROOT / 'installed.json', 4096))
+    fixture = pilot.json_object(pilot.protected_bytes(ROOT / kind / 'installed.json', 4096))
     assert pilot.json_object((INSTALLED / 'core-release.json').read_bytes())['revision'] == fixture['revision']
     project = identifier(fixture['project'])
     developer = pwd.getpwuid(fixture['developer_uid'])
-    checkout = Path(developer.pw_dir) / 'projects' / SLUG
+    slug = fixture['slug']
+    assert (slug in pilot.CHECKOUTS) == (kind == 'fixture')
+    with registry_lock():
+        spec, registered_id, registry_owner = registered(None, project_id=project)
+        assert spec['isolated'] and spec['slug'] == slug and registered_id == project and registry_owner == developer
+    checkout = Path(developer.pw_dir) / 'projects' / slug
     assert not checkout.is_symlink() and (checkout / 'artisan').is_file()
     assert next(Path('/workspace').iterdir(), None) is None
 
     requested = pilot.json_object(sys.stdin.buffer.readline(16_385))
-    assert set(requested) == {'identity', 'ticket', 'connectUrl', 'runnerVersion', 'originPort', 'leaseExpiresAt'}
+    assert set(requested) == {'identity', 'ticket', 'connectUrl', 'runnerVersion', 'originPort', 'leaseExpiresAt', 'scope'}
     # Preserve the already acquired fixture lease, including time spent preparing.
     expiry = requested['leaseExpiresAt']
-    assert type(expiry) is int
-    boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
-    remaining_ns = expiry * 1_000_000 - time.time_ns()
-    assert 0 < remaining_ns <= 60 * 10**9
-    lease_deadline_ns = boot_ns + remaining_ns
+    lifetime_owner = None
+    watchdog = None
+    if kind == 'mapped':
+        from paperclip_native_lifetime import Watchdog, require_lifetime_owner
+        assert expiry is None
+        lifetime_owner = require_lifetime_owner()
+        watchdog = Watchdog.from_environment(required=True)
+        watchdog.heartbeat()
+        lease_deadline_ns = None
+    else:
+        assert type(expiry) is int
+        boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        remaining_ns = expiry * 1_000_000 - time.time_ns()
+        assert 120 * 10**9 < remaining_ns <= 240 * 10**9
+        lease_deadline_ns = boot_ns + remaining_ns
     identity = requested['identity']
-    task = pilot.NativeTaskAssignment(str(uuid4()), str(uuid4()), identity['environmentLeaseId'],
-                                      'installed-native-php', identity['runId'], str(uuid4()),
-                                      str(uuid4()), str(uuid4()), read_only=False)
+    scope = requested['scope']
+    assert set(scope) == {'companyId', 'environmentId', 'issueId', 'runId', 'agentId', 'projectId'}
+    assert scope['runId'] == identity['runId']
+    task = pilot.NativeTaskAssignment(pilot.uuid(scope['companyId']), pilot.uuid(scope['environmentId']),
+                                      identity['environmentLeaseId'], 'installed-native-php', scope['runId'],
+                                      pilot.uuid(scope['issueId']), pilot.uuid(scope['agentId']),
+                                      pilot.uuid(scope['projectId']), read_only=False)
     generation = str(uuid4())
     port = requested['originPort']
     assert type(port) is int and 1024 < port < 65536
+    wedge = scenario == 'runner-wedge'
+    assert (requested['connectUrl'] is None) == wedge
+    # Keep launch_runner's synthetic-only contract. In the wedge case replace
+    # its unused fixture dial arguments below with the existing private listener.
+    connect_url = (f'ws://127.0.0.1:{port}/durableRecovery/connect' if wedge else requested['connectUrl'])
     account = pwd.getpwnam('devstack-native-php-ci')
+    home = case_root / 'private'
     host = native.RunnerHost(ROOT / 'paperclip-runnerd', fixture['digest'], account.pw_uid, account.pw_gid,
-                      ROOT / 'private', ROOT / 'private/codex', ROOT / 'private/runner')
+                            home, home / 'codex', home / 'runner')
     assert not (host.codex_home / 'auth.json').exists()
     config = ('model_provider = "native-ci"\nmodel = "gpt-5.4"\nweb_search = "disabled"\n'
               'check_for_update_on_startup = false\nallow_login_shell = true\nproject_doc_max_bytes = 0\n'
@@ -74,17 +115,23 @@ def main():
 
     policy = {'api_port': 3443, 'api_cert_sha256': '0' * 64, 'company_id': task.company_id,
               'agent_id': task.agent_id, 'projects': {task.project_id: project}, 'late_write_issue_ids': []}
-    with POLICY.open('x') as file:
-        os.fchmod(file.fileno(), 0o600)
-        json.dump(policy, file)
+    write_policy(POLICY, policy)
     try:
         granted = controller('grant', 'developer', project, uuid4().hex, pilot.AGENT, '--services', '')
         sid = granted['session_id']
         with registry_lock():
             revision = read_cap(project)['revision']
-        controller('set-paperclip-project-cap', project, revision, 'developer')
+        capped = controller('set-paperclip-project-cap', project, revision, 'developer')
+        with registry_lock():
+            bound = project_binding(project, pilot.load_policy())
+            cap = read_cap(project)
+            permit = read_permit(permit_path(project, pilot.AGENT))
+            assert bound and cap['binding'] == bound and cap['profile'] == 'developer'
+            assert cap['revision'] == capped['cap']['revision']
+            assert permit['paperclip_binding'] == bound and permit['binding']['path'] == str(checkout)
+            assert (permit['request']['project_id'], permit['request']['session_id']) == (project, sid)
         reservation = PendingNativeStart(task, generation, deadline=time.monotonic() + 15,
-                                         lease_deadline_ns=lease_deadline_ns)
+                                         lease_deadline_ns=lease_deadline_ns, lifetime_owner=lifetime_owner)
         count = 0
 
         def synthetic_start(current, *, deadline):
@@ -103,7 +150,17 @@ def main():
 
         def spawn_fixture(argv, cwd, environment, runner_account):
             nonlocal runner_pid
+            # Use the real stock Runner with remaining budget beyond the old
+            # ceiling, but stop it immediately after the normal smoke.
+            runtime_ms = int(argv[argv.index('--max-runtime-ms') + 1])
+            assert (runtime_ms == 0 if kind == 'mapped' else 120_000 < runtime_ms <= 240_000)
             assert 'PAPERCLIP_CONFIGURED_ENV_KEYS' not in environment and sentinel not in environment
+            if wedge:
+                native.require_local_prp_name()
+                switch = argv.index('--connect-url')
+                assert argv[switch + 1] == connect_url
+                argv = [*argv[:switch], '--listen-address', '127.0.0.1', '--listen-port', str(native.PRIVATE_PRP_PORT),
+                        '--listen-path', native.private_prp_path(task.run_id), *argv[switch + 2:]]
             child = spawn(argv, cwd, {**environment, sentinel: sentinel_value,
                                     'PAPERCLIP_CONFIGURED_ENV_KEYS': json.dumps([sentinel])}, runner_account)
             runner_pid = child.pid
@@ -132,9 +189,16 @@ def main():
 
         # No managed auth: the existing synthetic transport only accepts the
         # exact loopback PRP connect route.
+        def wait_command():
+            until = time.monotonic() + 65
+            while watchdog is not None and not select.select([sys.stdin], [], [], watchdog.poll_seconds)[0]:
+                assert time.monotonic() < until, 'No disposition from fixture controller'
+                watchdog.heartbeat()
+            return sys.stdin.buffer.readline(24)
+
         with patch.object(native, 'spawn_runner', spawn_fixture):
             with native.launch_runner(reservation, synthetic_start, host, ticket=requested['ticket'],
-                                      connect_url=requested['connectUrl'], identity=identity,
+                                      connect_url=connect_url, identity=identity,
                                       version=requested['runnerVersion'], observe_handoff=confirm_app_environment) as runner:
                 with registry_lock():
                     session = lookup(Journal(), sid)
@@ -142,9 +206,50 @@ def main():
                     assert marker is not None and marker['run_id'] == task.run_id
                     assert marker['deadline'] == lease_deadline_ns
                     cgroup = Path('/sys/fs/cgroup' + session.cgroup)
+                    if lifetime_owner is not None:
+                        owner_unit, invocation = lifetime_owner
+                        assert (marker['native_owner_unit'], marker['native_owner_invocation']) == lifetime_owner
+                        output = subprocess.check_output(['/usr/bin/systemctl', 'show', session.unit,
+                            '--property=BindsTo,After,RuntimeMaxUSec'], text=True, timeout=3)
+                        properties = dict(line.split('=', 1) for line in output.splitlines())
+                        assert properties['RuntimeMaxUSec'] == 'infinity'
+                        assert owner_unit in properties['BindsTo'].split() and owner_unit in properties['After'].split()
                 print(json.dumps({'kind': 'runner', 'pid': runner.pid}), flush=True)
-                assert sys.stdin.buffer.readline(16) in (b'stop\n', b'')
+                if wedge:
+                    until = time.monotonic() + 6
+                    while not native.owns_prp_listener(runner):
+                        assert runner.poll() is None and time.monotonic() < until
+                        time.sleep(0.025)
+                    print(json.dumps({'kind': 'ingress-ready'}), flush=True)
+                command = wait_command()
                 assert 'populated 1' in (cgroup / 'cgroup.events').read_text().splitlines()
+                if scenario in ('runner-kill', 'runner-wedge'):
+                    assert command == scenario.encode('ascii') + b'\n'
+                    assert runner.poll() is None and witnessed.is_set()
+                    fault = signal.SIGKILL if scenario == 'runner-kill' else signal.SIGSTOP
+                    pidfd = os.pidfd_open(runner.pid)
+                    try:
+                        process = Path('/proc') / str(runner.pid)
+                        assert (process / 'exe').samefile(host.binary)
+                        assert (process / 'cgroup').read_bytes() == Path('/proc/self/cgroup').read_bytes()
+                        signal.pidfd_send_signal(pidfd, fault)
+                        if fault == signal.SIGSTOP:
+                            until = time.monotonic() + 2
+                            while not any(row.startswith('State:\tT') for row in (process / 'status').read_text().splitlines()):
+                                assert time.monotonic() < until
+                                time.sleep(0.01)
+                    finally:
+                        os.close(pidfd)
+                    print(json.dumps({'kind': 'runner-fault-observed', 'fault': scenario}), flush=True)
+                    if wedge:
+                        # SIGSTOP is just the fault injection. Keep the scope,
+                        # process and executor alive until the controller's
+                        # authenticated ingress reports failure and retires it.
+                        assert wait_command() == b'ingress-failed\n'
+                        assert runner.poll() is None
+                        assert 'populated 1' in (cgroup / 'cgroup.events').read_text().splitlines()
+                else:
+                    assert command in (b'stop\n', b'')
 
         # The production launcher reaps its exact App Server and fences the
         # executor first. Only then may the owner acknowledge settlement.
@@ -157,6 +262,33 @@ def main():
         assert runner.poll() is not None and count == 1
         assert witnessed.is_set(), 'synthetic input was not confirmed in the stock App Server'
         assert not (host.codex_home / 'auth.json').exists()
+        if scenario.startswith('runner-'):
+            assert runner.returncode == -signal.SIGKILL
+        if scenario == 'mapped':
+            # Replace only the disposable protected config. Do not update the
+            # old cap and permit: a different UUID must not inherit them.
+            replacement = str(uuid4())
+            scratch = POLICY.with_name('.native-map-ci-' + uuid4().hex)
+            write_policy(scratch, {**policy, 'projects': {replacement: project}})
+            try:
+                scratch.replace(POLICY)
+            finally:
+                scratch.unlink(missing_ok=True)
+            with registry_lock():
+                assert read_cap(project)['profile'] == 'none'
+            for remote, reason in ((task.project_id, 'outside the approved mapping'),
+                                   (replacement, 'cap does not allow')):
+                run = str(uuid4())
+                try:
+                    PendingNativeStart(replace(task, project_id=remote, run_id=run), str(uuid4()),
+                                       deadline=time.monotonic() + 5,
+                                       lease_deadline_ns=time.clock_gettime_ns(time.CLOCK_BOOTTIME) + 5 * 10**9)
+                except SessionError as exc:
+                    assert reason in str(exc), str(exc)
+                else:
+                    raise AssertionError('Remapped native task gained access without a new cap')
+                assert not pilot.ledger_path(run).exists()
+            print(json.dumps({'kind': 'mapping-fenced'}), flush=True)
         print(json.dumps({'kind': 'settled'}), flush=True)
     finally:
         try:

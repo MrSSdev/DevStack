@@ -35,6 +35,48 @@ the check. The same operation must report the configured model and confirmed
 release, with no project lease or project worker. Use this readiness check as
 the smoke for that bundle after its version change.
 
+## Ordinary task timing
+
+Paperclip controls the native turn timeout (`timeoutSec=0` means no turn
+timer). For an ordinary acquisition without an explicit expiry, DevStack does
+not add a whole-task deadline: its native executor uses systemd
+`RuntimeMaxSec=infinity` and passes `--max-runtime-ms 0` to the pinned
+Runner. An explicit lease expiry or a positive SDK runtime/lifetime remains
+finite and is checked against the same monotonic bound without resetting it.
+
+Deployed native tasks require the protected systemd owner instance with a main-loop
+watchdog and control-group kill, and the executor is bound to that exact owner
+invocation. Startup authorization, the initial authenticated PRP handshake,
+the relay, authenticated connection lease/renewal, disconnect and cleanup all
+retain separate bounds. Owner loss fences access immediately; an unsettled task
+or a staged credential after a crash requires protected recovery and does not
+become a successful receipt. Stop/revocation, resource limits, and sandbox
+isolation are unchanged. The ordinary Developer terminal, synthetic pilots and
+projectless readiness keep their existing finite limits.
+
+The optional systemd template is deployed by the documented native integration
+installation procedure, not overwritten by an ordinary Core update. Enroll the
+matching protected owner template before using the nullable lease contract.
+Do not start a task if the protected systemd witness cannot be verified.
+
+## Interrupted owner and credential copyback
+
+A replacement owner can settle a prior allocation only for the exact saved
+Core task and lease. The protected pre-dispatch record proves a never-staged
+task. For a dispatched task, the stock Runner must already have been reaped
+and the exact DevStack executor settlement recorded before the prior owner
+sealed the private snapshot. Only the normal Paperclip credential copyback
+reads that unchanged snapshot. An authenticated Complete authorizes its
+deletion, and that authorization is recorded before removing the directory
+so a lost response can be retried without re-running the task.
+
+A disappeared process, missing lineage receipt, missing /run state after a
+host restart or changed snapshot does not constitute a clean drain or a
+credential copyback. Those cases remain blocked for protected recovery.
+The settlement records contain identity bindings and hashes, not credential
+contents; the original private credential file stays inaccessible to the
+project executor.
+
 ## After an ordinary Core update
 
 Core restores the already-active optional native listener after restarting

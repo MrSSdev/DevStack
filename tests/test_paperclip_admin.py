@@ -28,6 +28,99 @@ CAP_REQUEST = {'project_id': PROJECT, 'profile': 'read-only', 'previous_revision
 RECHECK_BOUND_WORKER = panel.recheck_bound_worker
 
 
+class PaperclipMappingTest(unittest.TestCase):
+    def setUp(self):
+        scope = self.enterContext(ExitStack())
+        self.admin = scope.enter_context(patch.object(panel, 'require_admin_mode'))
+        scope.enter_context(patch.object(panel.sessions, 'update_read_lock', return_value=nullcontext()))
+        scope.enter_context(patch.object(maintenance, 'operation_lock', return_value=nullcontext()))
+        self.fence = {'mode': 'off', 'revision': REVISION, 'targets': []}
+        scope.enter_context(patch.object(maintenance, 'read', return_value=self.fence))
+        self.inventory = scope.enter_context(patch.object(maintenance, 'inventory', return_value=[]))
+        scope.enter_context(patch.object(panel.sessions, 'Journal'))
+        self.receipts = scope.enter_context(patch.object(panel.sessions, 'boot_receipts', return_value=[]))
+        self.permits = scope.enter_context(patch.object(panel.sessions, 'read_permit', return_value=GRANT))
+        self.caps = scope.enter_context(patch.object(panel, 'cap_controller')).return_value
+        self.caps.records.return_value = (project_caps.INITIAL, None)
+        self.policy = {'projects': {}, 'company_id': SUCCESSOR, 'agent_id': RUN,
+                       'config_stamp': (1, 2, 3, 4, 5), 'api_port': 17443, 'api_cert_sha256': BINDING}
+        self.loader = scope.enter_context(patch.object(panel.pc01, 'load_policy', side_effect=lambda: self.policy))
+        self.isolated = {'project_id': PROJECT, 'isolation_id': PROJECT, 'engine': 'laravel',
+                         'engine_status': 'ready', 'db_name': '', 'db_user': ''}
+        scope.enter_context(patch.object(panel, 'read_control_json', return_value={'new-project': self.isolated}))
+        scope.enter_context(patch.object(panel, 'registered', return_value=(
+            {'slug': 'new-project', 'isolated': True}, PROJECT, None)))
+        self.saved = scope.enter_context(patch.object(panel.sessions, 'replace_private', side_effect=self.replace))
+
+    def replace(self, path, payload):
+        self.assertEqual(path, panel.pc01.CONFIG)
+        self.policy = {**json.loads(payload), 'config_stamp': (1, 1 + self.policy['config_stamp'][1], 3, 4, len(payload))}
+
+    def change(self, remote=RUN, revision=None):
+        return panel.mapping({'project_id': PROJECT, 'paperclip_project_id': remote,
+                              'previous_revision': revision or panel.mapping_revision(self.policy, self.fence)})
+
+    def test_create_unlink_and_old_revision_rejected_without_grant(self):
+        base = self.policy.copy()
+        prior = panel.mapping_revision(base, self.fence)
+        self.assertEqual('confirmed', self.change()['state'])
+        self.assertEqual({RUN: PROJECT}, self.policy['projects'])
+        self.assertEqual({k: v for k, v in base.items() if k not in ('projects', 'config_stamp')},
+                         {k: v for k, v in self.policy.items() if k not in ('projects', 'config_stamp')})
+        previous_binding = project_caps.project_binding(PROJECT, self.policy)
+        self.assertIsNotNone(previous_binding)
+        self.assertEqual({'state': 'stale'}, self.change(SUCCESSOR, prior))
+        self.assertEqual('confirmed', self.change(SUCCESSOR)['state'])
+        self.assertNotEqual(previous_binding, project_caps.project_binding(PROJECT, self.policy))
+        self.assertEqual('confirmed', self.change(None)['state'])
+        self.assertIsNone(project_caps.project_binding(PROJECT, self.policy))
+
+    def test_admission_stop_inventory_cap_and_permit_all_must_be_clear(self):
+        self.fence['mode'] = 'open'
+        self.assertEqual({'state': 'blocked'}, self.change())
+        self.fence['mode'] = 'off'
+        self.inventory.return_value = [TARGET]
+        self.assertEqual({'state': 'blocked'}, self.change())
+        self.inventory.return_value = []
+        self.caps.records.return_value = ({'profile': 'developer'}, None)
+        self.assertEqual({'state': 'blocked'}, self.change())
+        self.caps.records.return_value = (project_caps.INITIAL, {})
+        self.assertEqual({'state': 'blocked'}, self.change())
+        self.caps.records.return_value = (project_caps.INITIAL, None)
+        self.receipts.return_value = [Path(PROJECT + '.' + panel.pc01.AGENT + '.permit')]
+        self.assertEqual({'state': 'blocked'}, self.change())
+        self.saved.assert_not_called()
+
+    def test_noop_after_possible_failed_directory_sync_confirms_only_after_resync(self):
+        self.policy['projects'][RUN] = PROJECT
+        with patch.object(panel.sessions, 'sync_directory', side_effect=[OSError('fsync'), None]) as sync:
+            self.assertEqual({'state': 'unconfirmed'}, self.change())
+            self.assertEqual('confirmed', self.change()['state'])
+        self.assertEqual([call.args for call in sync.call_args_list], [(panel.pc01.CONFIG.parent,)] * 2)
+        self.saved.assert_not_called()
+
+    def test_mapping_requires_protected_native_policy_and_ready_isolation(self):
+        self.isolated['isolation_publish_pending'] = True
+        self.assertEqual({'state': 'blocked'}, self.change())
+        self.isolated.pop('isolation_publish_pending')
+        self.policy['codex_subscription'] = {}
+        self.assertEqual({'state': 'blocked'}, self.change())
+        del self.policy['codex_subscription']
+        self.policy['projects'][RUN] = SIBLING
+        self.assertEqual({'state': 'duplicate'}, self.change())
+        self.admin.side_effect = ValueError('authentication required')
+        with self.assertRaises(ValueError):
+            self.change()
+        self.saved.assert_not_called()
+
+    def test_panel_mapping_list_contains_only_local_choice_and_remote_id(self):
+        row = panel.mapping_view(self.policy, self.fence, self.caps)
+        self.assertEqual(row['projects'], [{'project_id': PROJECT, 'name': 'new-project', 'paperclip_project_id': None}])
+        self.assertEqual(set(row), {'projects', 'revision', 'needs_revoke'})
+        self.fence['mode'] = 'draining'
+        self.assertIsNone(panel.mapping_view(self.policy, self.fence, self.caps))
+
+
 class PaperclipAdminTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(maintenance, 'read', return_value=maintenance.INITIAL))
@@ -232,6 +325,77 @@ class PaperclipAdminTest(unittest.TestCase):
         self.controller.return_value = subprocess.CompletedProcess([], 0,
                                                                      stdout=json.dumps({**receipt, 'project_id': SIBLING}))
         self.assertEqual(panel.access(CAP_REQUEST), {'state': 'unconfirmed', 'project_id': PROJECT})
+
+    def test_native_activation_uses_only_fixed_revision_bound_controller_path(self):
+        target = {**CAP_REQUEST, 'activation_revision': REVISION}
+        receipt = {'state': 'confirmed', 'project_id': PROJECT, 'cap': {
+            'profile': 'read-only', 'revision': REVISION}, 'drain': 'not_required', 'grant': 'authorized'}
+        self.caps.return_value = Mock()
+        self.controller.return_value = subprocess.CompletedProcess([], 0, stdout=json.dumps(receipt))
+        self.assertEqual(panel.access(target), receipt)
+        self.controller.assert_called_once_with(['/usr/bin/python3', '-I', '-S', str(panel.sessions.INSTALLED),
+                                                'activate-paperclip-project-grant', PROJECT, REVISION, REVISION,
+                                                'read-only'], timeout=24)
+        for received in ({**receipt, 'project_id': SIBLING}, {**receipt, 'grant': 'missing'},
+                         {**receipt, 'cap': {'profile': 'read-only', 'revision': NEXT_REVISION}}):
+            self.controller.return_value = subprocess.CompletedProcess([], 0, stdout=json.dumps(received))
+            self.assertEqual(panel.access(target), {'state': 'unconfirmed', 'project_id': PROJECT})
+        self.controller.reset_mock()
+        for bad in ({**target, 'agent_id': 'other'}, {**target, 'profile': 'none'},
+                    {**target, 'services': []}, {**target, 'activation_revision': 'invalid'}):
+            with self.assertRaises((ValueError, panel.sessions.SessionError)):
+                panel.access(bad)
+        self.controller.assert_not_called()
+
+    def test_native_activation_does_not_replace_active_or_duplicate_idle_grant(self):
+        from types import SimpleNamespace
+        import project_isolation_preflight
+
+        journal = SimpleNamespace(records={}, base=Path('/synthetic-session-state'))
+        fence = {'mode': 'open', 'revision': REVISION}
+        cap = {'profile': 'developer', 'revision': NEXT_REVISION, 'draining': False, 'binding': BINDING}
+        worker = Mock(runtime_directory='not-real', output=Path('/synthetic-session-state/not-real-output'),
+                      record=Path('/synthetic-session-state/not-real-record'))
+        worker.observe.return_value = ('absent', None)
+        entry = {**GRANT, 'binding': {'services': []}, 'paperclip_binding': BINDING}
+        with (patch.object(panel.sessions, 'update_read_lock', nullcontext),
+              patch.object(maintenance, 'read', return_value=fence),
+              patch.object(panel.sessions, 'protected_parents'),
+              patch.object(project_isolation_preflight, 'protected_control'),
+              patch.object(panel.pc01, 'load_policy', return_value=POLICY),
+              patch.object(project_caps, 'read', return_value=cap),
+              patch.object(project_caps, 'project_binding', return_value=BINDING),
+              patch.object(project_caps, 'require_project'),
+              patch.object(panel.sessions, 'Journal', return_value=journal),
+              patch.object(panel.sessions, 'DurableSession', return_value=worker),
+              patch.object(panel.sessions, 'verified_binding'),
+              patch.object(panel.sessions, 'lookup', return_value=worker),
+              patch.object(panel.sessions, 'read_permit', return_value=None) as permit,
+              patch.object(panel.sessions, 'start', return_value={'state': 'authorized', 'session_id': SESSION}) as start):
+            with self.assertRaises(project_caps.StaleRevision):
+                panel.sessions.activate_paperclip_grant(PROJECT, NEXT_REVISION, NEXT_REVISION, 'developer')
+            with self.assertRaises(panel.sessions.SessionError):
+                panel.sessions.activate_paperclip_grant(PROJECT, NEXT_REVISION, REVISION, 'read-only')
+            fence['mode'] = 'off'
+            with self.assertRaisesRegex(panel.sessions.SessionError, 'admissions are closed'):
+                panel.sessions.activate_paperclip_grant(PROJECT, NEXT_REVISION, REVISION, 'developer')
+            fence['mode'] = 'open'
+            start.assert_not_called()
+            self.assertEqual(panel.sessions.activate_paperclip_grant(PROJECT, NEXT_REVISION, REVISION, 'developer')['grant'],
+                             'authorized')
+            self.assertEqual(start.call_args.args[1], PROJECT)
+            self.assertEqual(start.call_args.args[3], panel.pc01.AGENT)
+            self.assertEqual(start.call_args.kwargs, {'profile': 'developer', 'services': []})
+
+            start.reset_mock()
+            permit.return_value = entry
+            journal.records = {SESSION: entry}
+            self.assertEqual(panel.sessions.activate_paperclip_grant(PROJECT, NEXT_REVISION, REVISION, 'developer')['grant'],
+                             'authorized')
+            self.marker.return_value = MARKER
+            with self.assertRaisesRegex(panel.sessions.SessionError, 'already has work'):
+                panel.sessions.activate_paperclip_grant(PROJECT, NEXT_REVISION, REVISION, 'developer')
+            start.assert_not_called()
 
     def test_access_refuses_without_controller_admin_or_exact_fields(self):
         self.assertEqual(panel.access(CAP_REQUEST), {'state': 'unconfirmed', 'project_id': PROJECT})

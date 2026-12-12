@@ -9,12 +9,17 @@ umask 077
 
 baseline_id=''
 expected_sha=''
+notice_timer_was_active=0
 if [[ "$EUID" -ne 0 ]]; then
   echo 'Use sudo through scripts/update.sh or the installed rollback entry point.' >&2
   exit 2
 fi
+if [[ "${1:-}" == --notification-timer-paused ]]; then
+  notice_timer_was_active=1
+  shift
+fi
 if [[ "$#" -eq 2 && "$1" == --rollback-baseline ]]; then
-  if [[ "${BASH_SOURCE[0]}" != /opt/devstack/scripts/apply-update.sh ||
+  if [[ "$notice_timer_was_active" -ne 0 || "${BASH_SOURCE[0]}" != /opt/devstack/scripts/apply-update.sh ||
         ! "$2" =~ ^update-[A-Za-z0-9]{8}$ ]]; then
     echo 'Use the installed rollback entry point with a protected update backup ID.' >&2
     exit 2
@@ -138,7 +143,17 @@ check_helper_launch() {
 }
 
 restart_helper() {
-  check_helper_launch && systemctl restart devstackd
+  local dependencies
+  check_helper_launch || return 1
+  # The effective graph includes local drop-ins and dependency symlinks.
+  # Check it after each daemon-reload, including rollback.
+  dependencies="$(systemctl show --value -p Wants -p Requires -p Requisite -p BindsTo -p Upholds devstackd.service)" ||
+    return 1
+  if grep -Eq '(^|[[:space:]])(mariadb|mysql|mysqld|redis|redis-server)(@[^[:space:]]*)?\.service([[:space:]]|$)' <<< "$dependencies"; then
+    echo 'DevStack helper still depends on an optional project service; review local systemd overrides.' >&2
+    return 1
+  fi
+  systemctl restart devstackd
 }
 
 # The owner socket is BindsTo=devstackd.service, so the code swap stops it.
@@ -174,11 +189,15 @@ stage_dir="$(mktemp -d /opt/.devstack-stage.XXXXXXXX)"
 prior_dir="$stage_dir.previous"
 clean_prior_dir="$stage_dir.previous-clean"
 old_moved=0
+payload_before_rename=''
+staged_payload_before_rename=''
+rollback_unit_digest=''
+next_unit_digest=''
 helper_stopped=0
 notice_units_created=0
 core_unit_changed=0
 unit_tmp=''
-notice_timer_was_active=0
+notice_payload_before_update=''
 native_socket_was_active=0
 if systemctl is-active --quiet devstack-notifications.timer; then notice_timer_was_active=1; fi
 if systemctl is-active --quiet devstack-paperclip-native.socket; then native_socket_was_active=1; fi
@@ -252,8 +271,14 @@ else:
 PYTHON
 }
 
+payload_identity() {
+  local path="$1"
+  [[ -d "$path" && ! -L "$path" ]] && stat -c '%d:%i:%u:%g:%a' -- "$path"
+}
+
 rollback() {
-  local status="$1" code_restored=0 hosts_ready=1 browser_restored=0 browser_tools
+  local status="$1" code_restored=0 hosts_ready=1 helper_unit_restored=1 browser_restored=0 browser_tools
+  local before_swap=0 moved_to_prior=0
   trap - ERR INT TERM
   set +e
   # The first rename can fail while this descriptor still owns the project
@@ -261,8 +286,35 @@ rollback() {
   # directory restore; keep the outer executor lock until acceptance.
   flock -u "$project_lock_fd"
   if [[ -n "$unit_tmp" ]]; then rm -f -- "$unit_tmp"; fi
+  # old_moved is armed before mv so a signal cannot hide a completed rename.
+  # The directory identities distinguish that case from a failed first mv.
+  if [[ "$old_moved" -eq 1 && -n "$payload_before_rename" &&
+        "$(payload_identity "$prior_dir")" == "$payload_before_rename" ]] &&
+     { [[ ! -e /opt/devstack && ! -L /opt/devstack ]] ||
+       [[ -n "$staged_payload_before_rename" &&
+          "$(payload_identity /opt/devstack)" == "$staged_payload_before_rename" ]]; }; then
+    moved_to_prior=1
+  elif [[ ! -e "$prior_dir" && ! -L "$prior_dir" ]] &&
+       { [[ "$old_moved" -eq 0 ]] ||
+         { [[ -n "$payload_before_rename" && "$(payload_identity /opt/devstack)" == "$payload_before_rename" ]] &&
+           /usr/bin/python3 -I -S "$baseline_tool" verify-update-source "$source_snapshot"; }; }; then
+    before_swap=1
+  else
+    echo 'CRITICAL: previous Core directory identity is unconfirmed; inspect the protected backup.' >&2
+    # Browser rollback and the notification worker can load code from these paths.
+    echo 'Browser recovery and notification timer restart deferred; retaining update evidence.' >&2
+    flock -u "$executor_lock_fd"
+    echo "Previous-code backup: $backup_dir/installed" >&2
+    exit "$status"
+  fi
   if [[ "$core_unit_changed" -eq 1 ]]; then
-    echo 'The compatible cache-free helper unit is retained; the prior unit is in the protected backup.' >&2
+    # The old daemon does not report watchdog progress. Restore the prior
+    # configuration before starting it, but retain the cache-free entrypoint.
+    if [[ "$moved_to_prior" -ne 1 ]] || ! restore_helper_unit; then
+      echo 'CRITICAL: previous helper unit restoration failed; inspect the protected backup.' >&2
+      hosts_ready=0
+      helper_unit_restored=0
+    fi
   fi
   if [[ "$notice_units_created" -eq 1 ]]; then
     systemctl disable --now devstack-notifications.timer
@@ -294,7 +346,7 @@ rollback() {
       echo 'Could not restore the previous protected local route; inspect the retained backup.' >&2
     fi
   fi
-  if [[ "$old_moved" -eq 1 && -d "$prior_dir" ]]; then
+  if [[ "$moved_to_prior" -eq 1 ]]; then
     echo 'UPDATE FAILED — restoring previous installed application...' >&2
     # A starting Python helper can recreate the old directory while
     # writing its import cache if it runs between the two renames.
@@ -317,9 +369,33 @@ rollback() {
     if [[ -d "$prior_dir" ]]; then
       echo 'CRITICAL: automatic rollback failed; restore from protected backup!' >&2
     fi
+    if [[ "$code_restored" -ne 1 ]]; then
+      hosts_ready=0
+      helper_unit_restored=0
+    fi
+  fi
+  if [[ "$helper_stopped" -eq 1 && "$core_unit_changed" -eq 0 &&
+        ( "$before_swap" -eq 1 || "$code_restored" -eq 1 ) && -n "$next_unit_digest" ]]; then
+    # Normalize only the exact old unit that we already verified and staged.
+    if helper_unit_is_protected &&
+       cmp -s "$unit_path" "$backup_dir/devstackd.service.before" &&
+       [[ -f "$backup_dir/devstackd.service.next" && ! -L "$backup_dir/devstackd.service.next" &&
+          "$(sha256sum < "$backup_dir/devstackd.service.next")" == "$next_unit_digest" ]] &&
+       [[ "$(systemctl show -p ActiveState --value devstackd.service)" == inactive &&
+          "$(systemctl show -p MainPID --value devstackd.service)" == 0 &&
+          "$(systemctl show -p ControlPID --value devstackd.service)" == 0 ]] &&
+       restore_helper_unit; then
+      if [[ "$before_swap" -eq 1 ]]; then
+        echo 'Restored the verified previous helper unit after a pre-swap abort.' >&2
+      fi
+    else
+      echo 'CRITICAL: previous helper unit restoration failed; inspect the protected backup.' >&2
+      hosts_ready=0
+      helper_unit_restored=0
+    fi
   fi
   if [[ "$helper_stopped" -eq 1 ]]; then
-    if ! restart_helper || ! systemctl reload php8.5-fpm; then
+    if [[ "$helper_unit_restored" -ne 1 ]] || ! restart_helper || ! systemctl reload php8.5-fpm; then
       hosts_ready=0
       echo 'CRITICAL: previous-code service restart failed; inspect the protected backup.' >&2
     elif ! restore_native_socket; then
@@ -343,10 +419,20 @@ rollback() {
       echo 'Previous browser HTTPS is unconfirmed; Windows Hosts Sync was not requested.' >&2
     fi
   fi
-  if [[ "$notice_timer_was_active" -eq 1 ]]; then systemctl start devstack-notifications.timer; fi
+  if [[ "$notice_timer_was_active" -eq 1 ]]; then
+    if { [[ "$code_restored" -eq 1 ]] ||
+         { [[ "$before_swap" -eq 1 && -n "$notice_payload_before_update" && -n "${source_snapshot:-}" &&
+              "$(payload_identity /opt/devstack)" == "$notice_payload_before_update" ]] &&
+           /usr/bin/python3 -I -S "$baseline_tool" verify-update-source "$source_snapshot"; }; } &&
+       protected_code_file /opt/devstack/scripts/notifications-worker.php; then
+      systemctl start devstack-notifications.timer
+    else
+      echo 'Notification timer restart deferred; the previous payload was not verified.' >&2
+    fi
+  fi
   if [[ -d "$stage_dir" ]]; then rm -rf -- "$stage_dir"; fi
   if [[ -d "$stage_dir.failed" ]]; then rm -rf -- "$stage_dir.failed"; fi
-  if [[ ! -d "$prior_dir" && -d "$clean_prior_dir" ]]; then rm -rf -- "$clean_prior_dir"; fi
+  if [[ "$before_swap" -eq 1 && -d "$clean_prior_dir" ]]; then rm -rf -- "$clean_prior_dir"; fi
   flock -u "$executor_lock_fd"
   if [[ "$hosts_ready" -eq 1 && ( "$code_restored" -eq 1 || "$browser_restored" -eq 1 ) ]]; then
     browser_step /opt/devstack notify || echo 'Could not request the existing Windows Hosts task after rollback.' >&2
@@ -360,6 +446,9 @@ trap 'rollback 143' TERM
 
 echo '[update] Backing up existing installed code (root-only)...'
 flock -x "$project_lock_fd"
+if [[ "$notice_timer_was_active" -eq 1 ]]; then
+  notice_payload_before_update="$(payload_identity /opt/devstack)"
+fi
 source_snapshot="$(/usr/bin/python3 -I -S "$baseline_tool" capture-update "${backup_dir##*/}")"
 flock -u "$project_lock_fd"
 if [[ "$source_snapshot" == legacy-* ]]; then
@@ -433,7 +522,7 @@ if not sys.argv[2]:
     files += ('daemon/windows_widgets_version.py', 'daemon/panel_domains.py', 'daemon/panel_routing.py', 'scripts/core-release.py')
     files += ('daemon/project_executor.py', 'daemon/project_registered_executor.py',
               'daemon/project_executor_sessions.py', 'daemon/paperclip_pc01.py', 'daemon/paperclip_admin.py',
-              'daemon/paperclip_project_cap.py', 'daemon/paperclip_maintenance.py', 'daemon/paperclip_codex_fixture.py', 'daemon/paperclip_native_exec.py', 'daemon/paperclip_native_owner.py',
+              'daemon/paperclip_project_cap.py', 'daemon/paperclip_maintenance.py', 'daemon/paperclip_codex_fixture.py', 'daemon/paperclip_native_exec.py', 'daemon/paperclip_native_owner.py', 'daemon/paperclip_native_lifetime.py', 'daemon/paperclip_native_postdrain.py',
               'scripts/devstack-baseline.py')
 for rel in files:
     path = root / rel
@@ -443,49 +532,88 @@ PY
 nginx -t
 php-fpm8.5 -t
 
-# Only replace the exact unit previously shipped by DevStack. Do not
-# overwrite administrator customizations or follow a symlink. This change
-# is compatible with the old Python daemon and deliberately survives code
-# rollback or an abort before the swap, so the old daemon starts from source.
+# Only replace an exact previously shipped unit. Stage its watchdog and code
+# together, so rollback never starts an old daemon under a new watchdog.
 unit_path=/etc/systemd/system/devstackd.service
-new_unit="$stage_dir/scripts/devstackd.service"
+watchdog_unit="$stage_dir/scripts/devstackd.service"
+new_unit="$watchdog_unit"
 if [[ -n "$baseline_id" ]]; then
-  # A sealed #57 tree keeps its original unit file for exact verification.
-  new_unit=/opt/devstack/scripts/devstackd.service
-  protected_code_file "$new_unit"
+  # The sealed #57 tree keeps its original unit file for exact verification.
+  # Authenticate the current unit template before using it as a reference.
+  watchdog_unit=/opt/devstack/scripts/devstackd.service
+  protected_code_file "$watchdog_unit"
+  case "$(sha256sum < "$watchdog_unit")" in
+    'd31d641587958d6f455e7d67c8ecb674f6f8bd5639dab3c70727ae48834760d9  -'|\
+    'd2fe2f4dacd4e481525883df522e9206e4061da5ac966ab481247391fb94a0ab  -') ;;
+    *) echo 'Unknown installed DevStack helper template; refusing baseline rollback.' >&2; false ;;
+  esac
+  new_unit="$backup_dir/devstackd.baseline.service"
+  sed -e '/^NotifyAccess=main$/d' -e '/^WatchdogSec=180s$/d' -e '/^WatchdogSignal=SIGKILL$/d' \
+    "$watchdog_unit" > "$new_unit"
 fi
 grep -Fxq "ExecStart=$helper_command" "$new_unit"
-if [[ ! -f "$unit_path" || -L "$unit_path" ||
-      "$(systemctl show -p FragmentPath --value devstackd.service)" != "$unit_path" ]]; then
-  echo 'Unexpected DevStack helper unit location; refusing update.' >&2
+helper_unit_is_protected() {
+  [[ -f "$unit_path" && ! -L "$unit_path" &&
+     "$(stat -c '%u:%g:%a:%h' -- "$unit_path")" == 0:0:644:1 &&
+     "$(systemctl show -p FragmentPath --value devstackd.service)" == "$unit_path" ]]
+}
+if ! helper_unit_is_protected; then
+  echo 'Unexpected DevStack helper unit location or protection; refusing update.' >&2
   false
 fi
+helper_unit_changed() {
+  local source="$1"
+  unit_tmp="$(mktemp /etc/systemd/system/.devstackd-XXXXXXXX)" || return 1
+  install -m 0644 -o root -g root "$source" "$unit_tmp" && mv -T -- "$unit_tmp" "$unit_path" || return 1
+  unit_tmp=''
+  systemctl daemon-reload
+}
+
+restore_helper_unit() {
+  local source="$backup_dir/devstackd.service.rollback"
+  [[ -f "$source" && ! -L "$source" && "$(stat -c '%u:%g:%a:%h' -- "$source")" == 0:0:600:1 ]] &&
+    [[ -n "$rollback_unit_digest" && "$(sha256sum < "$source")" == "$rollback_unit_digest" ]] &&
+    helper_unit_changed "$source"
+}
+
 if ! cmp -s "$unit_path" "$new_unit"; then
+  previous_unit=/opt/devstack/scripts/devstackd.service
+  if ! protected_code_file "$previous_unit"; then
+    echo 'Missing or unprotected previous DevStack helper template; refusing update.' >&2
+    false
+  fi
   old_launch='s|^ExecStart=.*|ExecStart=/usr/bin/python3 /opt/devstack/daemon/devstackd.py|'
-  if ! cmp -s "$unit_path" <(sed -e "$old_launch" "$new_unit") &&
-     ! cmp -s "$unit_path" <(sed -e "$old_launch" \
+  prior_unit="$backup_dir/devstackd.pre-watchdog.service"
+  sed -e '/^NotifyAccess=main$/d' -e '/^WatchdogSec=180s$/d' -e '/^WatchdogSignal=SIGKILL$/d' \
+    "$new_unit" > "$prior_unit"
+  rollback_unit="$backup_dir/devstackd.service.rollback"
+  if cmp -s "$unit_path" <(sed -e "$old_launch" "$prior_unit") ||
+     cmp -s "$unit_path" <(sed -e "$old_launch" \
        -e '/^After=local-fs.target nginx.service php8.5-fpm.service$/s/$/ mariadb.service/' \
-       -e '/^Wants=nginx.service php8.5-fpm.service$/s/$/ mariadb.service/' "$new_unit"); then
+       -e '/^Wants=nginx.service php8.5-fpm.service$/s/$/ mariadb.service/' "$prior_unit"); then
+    # The known legacy unit may pull in MariaDB. Derive a safe restart from
+    # the previous payload so its watchdog still matches the previous daemon.
+    sed -e "s|^ExecStart=.*|ExecStart=$helper_command|" \
+      -e '/^After=local-fs.target nginx.service php8.5-fpm.service mariadb.service$/s/ mariadb.service$//' \
+      -e '/^Wants=nginx.service php8.5-fpm.service mariadb.service$/s/ mariadb.service$//' \
+      "$previous_unit" > "$rollback_unit"
+    if ! cmp -s "$rollback_unit" "$prior_unit" && ! cmp -s "$rollback_unit" "$watchdog_unit"; then
+      echo 'Unexpected previous DevStack helper unit in the installed payload; refusing update.' >&2
+      false
+    fi
+  elif { cmp -s "$unit_path" "$prior_unit" || cmp -s "$unit_path" "$watchdog_unit"; } &&
+       cmp -s "$unit_path" <(sed "s|^ExecStart=.*|ExecStart=$helper_command|" "$previous_unit"); then
+    install -m 0600 -o root -g root "$unit_path" "$rollback_unit"
+  else
     echo 'DevStack helper unit has custom changes; review them before upgrading.' >&2
     false
   fi
   cp -a -- "$unit_path" "$backup_dir/devstackd.service.before"
-  unit_tmp="$(mktemp /etc/systemd/system/.devstackd-XXXXXXXX)"
-  install -m 0644 -o root -g root "$new_unit" "$unit_tmp"
-  mv -T -- "$unit_tmp" "$unit_path"
-  core_unit_changed=1
-  unit_tmp=''
+  rollback_unit_digest="$(sha256sum < "$rollback_unit")"
+  # Retain this copy across the payload rename.
+  install -m 0600 -o root -g root "$new_unit" "$backup_dir/devstackd.service.next"
+  next_unit_digest="$(sha256sum < "$backup_dir/devstackd.service.next")"
 fi
-systemctl daemon-reload
-check_helper_launch
-# Also catch a local drop-in or dependency symlink that would undo the
-# correction. Inspect the effective unit before any helper restart.
-dependencies="$(systemctl show --value -p Wants -p Requires -p Requisite -p BindsTo -p Upholds devstackd.service)"
-if grep -Eq '(^|[[:space:]])(mariadb|mysql|mysqld|redis|redis-server)(@[^[:space:]]*)?\.service([[:space:]]|$)' <<< "$dependencies"; then
-  echo 'DevStack helper still depends on an optional project service; review local systemd overrides.' >&2
-  false
-fi
-
 # Capture an already verified browser for rollback and re-witness it rather
 # than rebuilding its certificates. The legacy migration happens last.
 if [[ -e "$browser_inventory" || -L "$browser_inventory" ]]; then
@@ -537,10 +665,21 @@ if [[ -z "$baseline_id" ]] && ! /usr/bin/python3 -I -S "$baseline_tool" check-cl
   flock -u "$project_lock_fd"
   false
 fi
+[[ ! -e "$prior_dir" && ! -L "$prior_dir" ]]
+payload_before_rename="$(payload_identity /opt/devstack)"
+staged_payload_before_rename="$(payload_identity "$stage_dir")"
+[[ -n "$payload_before_rename" && -n "$staged_payload_before_rename" ]]
 old_moved=1
 mv -T -- /opt/devstack "$prior_dir"
 mv -T -- "$stage_dir" /opt/devstack
 flock -u "$project_lock_fd"
+if [[ -f "$backup_dir/devstackd.service.next" ]]; then
+  cmp -s "$unit_path" "$backup_dir/devstackd.service.before"
+  core_unit_changed=1
+  helper_unit_changed "$backup_dir/devstackd.service.next"
+else
+  systemctl daemon-reload
+fi
 restart_helper
 # The historical Core-only baseline does not provide the native owner.
 if [[ -z "$baseline_id" ]] && ! restore_native_socket; then

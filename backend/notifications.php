@@ -26,6 +26,7 @@ final class DevStackNotices
     // error title, Windows eligibility, project scope, public RPC message.
     public const POST_OPERATIONS = [
         '/api/paperclip/admin/maintenance' => ['project', '/#/extensions/local-ai', 'Potwierdzono zmianę blokady Paperclip', 'Zmiana blokady Paperclip', false, 'none', false],
+        '/api/paperclip/admin/mapping' => ['project', '/#/extensions/local-ai', 'Potwierdzono powiązanie projektu Paperclip', 'Zmiana powiązania projektu Paperclip', false, 'none', false],
         '/api/paperclip/admin/access' => ['project', '/#/extensions/local-ai', 'Potwierdzono zmianę limitu Paperclip', 'Zmiana limitu Paperclip', false, 'none', false],
         '/api/paperclip/admin/stop' => ['project', '/#/extensions/local-ai', 'Potwierdzono wynik zakończenia uruchomienia Paperclip', 'Zatrzymywanie uruchomienia Paperclip', false, 'none', false],
         '/api/ai/profile' => ['project', '/#/extensions/local-ai', 'Potwierdzono przydział AI', 'Zmiana przydziału AI', false, 'none', false],

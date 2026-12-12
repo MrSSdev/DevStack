@@ -58,6 +58,36 @@ class NativeBootOrdering(unittest.TestCase):
             self.assertEqual(fixed.returncode, 0, fixed.stdout)
             self.assertNotIn('ordering cycle', fixed.stdout.lower(), fixed.stdout)
 
+            # A native executor starts *after* its already active accepted
+            # owner. There is intentionally no owner -> executor or early
+            # sockets target edge. Verify this exact direction alongside the
+            # existing cold boot topology. The runtime verifies both names
+            # and invocation; these fixture IDs never go to actual systemd.
+            owner = 'devstack-paperclip-native@0-123-456.service'
+            execution = 'devstack-executor-fixture.service'
+            owner_path, execution_path = root / owner, root / execution
+            old_owner = (root / 'devstack-paperclip-native@.service').read_text()
+            owner_path.write_text(old_owner)
+            execution_path.write_text(
+                '[Unit]\nBindsTo=' + owner + '\nAfter=' + owner +
+                '\n[Service]\nType=exec\nExecStart=/bin/true\n'
+                'KillMode=control-group\nRuntimeMaxSec=infinity\n')
+            def verify_exec():
+                return subprocess.run(
+                    [SYSTEMD_ANALYZE, 'verify', '--man=no', '--generators=no',
+                     root / 'multi-user.target', root / SOCKET, execution_path],
+                    env={**os.environ, 'LC_ALL': 'C', 'SYSTEMD_UNIT_PATH': str(root)},
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15)
+
+            live = verify_exec()
+            self.assertEqual(live.returncode, 0, live.stdout)
+            self.assertNotIn('ordering cycle', live.stdout.lower(), live.stdout)
+            owner_path.write_text(old_owner.replace('[Service]', f'After={execution}\n\n[Service]'))
+            self.assertIn('ordering cycle', verify_exec().stdout.lower())
+            execution_path.unlink()
+            owner_path.unlink()
+
+
             # Negative control: restore only the original implicit edges.
             # systemd can return success after dropping an optional job, so
             # check diagnostics rather than relying on the exit status alone.

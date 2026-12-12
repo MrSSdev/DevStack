@@ -177,7 +177,37 @@ cd "$RUNNER_TEMP"
 cmp "$evidence/state-before.json" "$evidence/state-mismatch.json"
 cd "$checkout"
 
-unit=/etc/systemd/system/devstack-notifications.service
+systemd_units=/etc/systemd/system
+core_unit="$systemd_units/devstackd.service"
+unit="$systemd_units/devstack-notifications.service"
+
+protected_unit() {
+  local path="$1"
+  test -f "$path" && test ! -L "$path" && test "$(sudo stat -c '%u:%g:%a:%h' "$path")" = 0:0:644:1
+}
+
+watchdog_witness() {
+  local phase="$1" installed_revision="$2" name path
+  for name in devstackd.service devstack-notifications.service devstack-notifications.timer; do
+    path="$systemd_units/$name"
+    protected_unit "$path"
+    test "$(systemctl show -p FragmentPath --value "$name")" = "$path"
+    git -C "$checkout" show "$installed_revision:scripts/$name" | sudo cmp "$path" -
+  done
+  test -z "$(systemctl show -p DropInPaths --value devstackd.service)"
+  test "$(systemctl show -p NeedDaemonReload --value devstackd.service)" = no
+  systemctl is-active --quiet devstackd.service
+  systemctl show -p NotifyAccess -p WatchdogUSec -p WatchdogSignal devstackd.service |
+    LC_ALL=C sort > "$evidence/watchdog-$phase.txt"
+  for name in NotifyAccess WatchdogUSec WatchdogSignal; do
+    test "$(grep -c "^$name=." "$evidence/watchdog-$phase.txt")" = 1
+  done
+  sudo sha256sum "$core_unit" "$unit" "$systemd_units/devstack-notifications.timer" \
+    > "$evidence/protected-units-$phase.txt"
+}
+
+watchdog_witness before "$CORE_PREVIOUS"
+grep -Fxq 'WatchdogUSec=0' "$evidence/watchdog-before.txt"
 cp "$unit" "$RUNNER_TEMP/notification-unit"
 restore_unit() {
   sudo install -m 0644 "$RUNNER_TEMP/notification-unit" "$unit"
@@ -185,15 +215,65 @@ restore_unit() {
 }
 trap restore_unit EXIT
 printf '\n# Disposable rollback acceptance fixture\n' | sudo tee -a "$unit" >/dev/null
-if bash scripts/update.sh --expected-sha "$CORE_TARGET" > "$RUNNER_TEMP/update-failure.log" 2>&1; then
+update_failure_log="$RUNNER_TEMP/update-failure.log"
+if bash scripts/update.sh --expected-sha "$CORE_TARGET" > "$update_failure_log" 2>&1; then
   echo 'The owned post-swap unit mismatch did not cause rollback.' >&2
   exit 1
+else
+  update_failure_status=$?
 fi
-tail -30 "$RUNNER_TEMP/update-failure.log"
+# Retain fixed classifications even if the updater refused before the intended
+# trigger. Never echo log lines or upload the raw log.
+python3 -I -S -B - "$update_failure_log" "$update_failure_status" <<'PYTHON' | tee "$evidence/update-failure-stage.txt"
+from pathlib import Path
+import sys
+
+stages = {
+    '[1/5] Verify source code...': 'verify_source',
+    '[2/5] Running Python and PHP unit tests and security scan...': 'unit_tests',
+    '[3/5] Checking syntax...': 'syntax',
+    '[4/5] Building frontend as non-root...': 'frontend',
+    '[update] Backing up existing installed code (root-only)...': 'protected_backup',
+    '[update] Staging updated application without changing live files...': 'stage_payload',
+    '[update] Validating staged code and active web server configuration...': 'validate_stage',
+    '[update] Swapping installed code and restarting the helper...': 'swap_attempt',
+    'UPDATE FAILED — restoring previous installed application...': 'restore_previous',
+    '[update] Checking the live HTTPS dashboard...': 'https_acceptance',
+}
+refusals = {
+    'Code swap refused because executor session state could not be confirmed idle.': 'executor_idle',
+    'Installed Python cache changed after the protected backup': 'source_changed',
+    'Unexpected DevStack helper unit location or protection; refusing update.': 'helper_protection',
+    'Missing or unprotected previous DevStack helper template; refusing update.': 'previous_helper_template',
+    'DevStack helper unit has custom changes; review them before upgrading.': 'helper_fragment',
+    'DevStack helper launch differs from the cache-free command; review local systemd overrides.': 'helper_launch',
+    'DevStack helper still depends on an optional project service; review local systemd overrides.': 'helper_dependencies',
+    'Notification unit differs: devstack-notifications.service': 'notification_fragment',
+    'CRITICAL: previous Core directory identity is unconfirmed; inspect the protected backup.': 'rollback_identity',
+}
+seen = []
+first_refusal = 'unclassified'
+for line in Path(sys.argv[1]).read_text(errors='replace').splitlines():
+    stage = stages.get(line)
+    if stage and stage not in seen:
+        seen.append(stage)
+    if first_refusal == 'unclassified':
+        if seen[-1:] == ['unit_tests'] and line.startswith(('FAIL: ', 'ERROR: ', 'FAILED (failures=', 'FAILED (errors=')):
+            first_refusal = 'python_unittest'
+        elif line.startswith('Expected Core SHA ') and line.endswith('; no deployment attempted.'):
+            first_refusal = 'pin_mismatch'
+        else:
+            first_refusal = refusals.get(line, first_refusal)
+
+print('update_exit=' + str(int(sys.argv[2])))
+print('stages=' + (','.join(seen) or 'none'))
+print('first_refusal=' + first_refusal)
+PYTHON
 check_pin_cleanup
 test "$(git rev-parse HEAD)" = "$CORE_TARGET"
 for marker in 'Notification unit differs: devstack-notifications.service' 'restoring previous installed application'; do
-  grep -F "$marker" "$RUNNER_TEMP/update-failure.log" | tee -a "$evidence/rollback-trigger.txt"
+  grep -Fq "$marker" "$update_failure_log"
+  printf '%s\n' "$marker" | tee -a "$evidence/rollback-trigger.txt"
 done
 restore_unit
 trap - EXIT
@@ -203,6 +283,9 @@ cd "$RUNNER_TEMP"
 "$py" "$fixture" installed restored "$CORE_PREVIOUS"
 "$py" "$fixture" state restored
 cmp "$evidence/state-before.json" "$evidence/state-restored.json"
+watchdog_witness restored "$CORE_PREVIOUS"
+cmp "$evidence/protected-units-before.txt" "$evidence/protected-units-restored.txt"
+cmp "$evidence/watchdog-before.txt" "$evidence/watchdog-restored.txt"
 # The previous, rolled-back releases never gained the browser vhost.
 sudo test ! -e /var/lib/devstack/panel-domains.json
 sudo test ! -e /etc/nginx/sites-enabled/devstack-browser-local.conf
@@ -213,6 +296,10 @@ legacy_leaf="$(sudo sha256sum /etc/devstack/certs/devstack.pem)"
 # Disposable Linux DNS only; production Windows entries come from Hosts Event Sync.
 printf '127.0.0.1 devstack.local\n' | sudo tee -a /etc/hosts
 "$py" "$fixture" installed upgraded "$CORE_TARGET"
+watchdog_witness upgraded "$CORE_TARGET"
+grep -Fxq 'NotifyAccess=main' "$evidence/watchdog-upgraded.txt"
+grep -Exq 'WatchdogUSec=(3min|180s)' "$evidence/watchdog-upgraded.txt"
+grep -Exq 'WatchdogSignal=(9|KILL|SIGKILL)' "$evidence/watchdog-upgraded.txt"
 sudo test -L /etc/nginx/sites-enabled/devstack-browser-local.conf
 sudo /usr/bin/python3 -I -B /opt/devstack/scripts/list-domains.py --panel-domains-v2 > "$evidence/legacy-migrated-domains.txt"
 grep -Fx 'devstack.local' "$evidence/legacy-migrated-domains.txt"
@@ -253,6 +340,10 @@ if [[ -f /opt/devstack/scripts/devstack-paperclip-instance.service ]]; then
   systemctl is-active --quiet "$native_socket"
   test -S /run/devstack-paperclip-native.sock
   test "$(systemctl is-enabled "$native_socket")" = static
+  protected_unit "$native_unit/$native_socket"
+  protected_unit "$native_unit/devstack-paperclip-native@.service"
+  sudo cmp "$native_unit/$native_socket" /opt/devstack/scripts/devstack-paperclip-native.socket
+  sudo cmp "$native_unit/devstack-paperclip-native@.service" /opt/devstack/scripts/devstack-paperclip-native-instance.service
   after_socket="$(systemctl show -p ActiveEnterTimestampMonotonic --value "$native_socket")"
   [[ "$after_socket" =~ ^[1-9][0-9]*$ ]]
   (( after_socket > before_socket ))

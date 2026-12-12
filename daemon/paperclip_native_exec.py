@@ -138,6 +138,7 @@ class ManagedCodexAuth:
         self._account_identity = account_identity
         self._account = subscription_account(content)
         self._input = content
+        self._stage_attempted = False
         self._staged = False
         self._launching = False
 
@@ -155,6 +156,7 @@ class ManagedCodexAuth:
             os.close(fd)
 
     def stage(self, *, native_executor=False):
+        self._stage_attempted = True
         content, self._input = self._input, None
         if content is None:
             raise ValueError('Managed Codex credential was already consumed')
@@ -219,10 +221,23 @@ class ManagedCodexAuth:
             self._staged = False
 
 
+def runner_runtime_cap_ms(limits):
+    positive = []
+    for key in ('maxRuntimeMs', 'maxLifetimeMs'):
+        if key in limits:
+            limit = limits[key]
+            if type(limit) is not int or not 0 <= limit <= 2**53 - 1:
+                raise ValueError('Invalid native launch limit')
+            if limit:
+                positive.append(limit)
+    return min(positive) if positive else None
+
+
 @contextmanager
 def launch_runner(reservation, authorize_start, host, *, ticket, identity, version,
                   connect_url=None, managed_auth=None, launch_limits=None,
-                  observe_spawn=None, observe_handoff=None, observe_pre_spawn=None):
+                  observe_spawn=None, observe_handoff=None, observe_pre_spawn=None,
+                  checkpoint_dispatch=None, checkpoint_reap=None):
     """Launch stock runnerd without inheriting the Exec Server descriptor.
 
     The inputs come from the trusted process owner, never from checkout code
@@ -262,7 +277,7 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
             '--runner-version', version, '--runner-digest', host.digest,
             '--lifecycle-mode', 'per_turn', '--reconnect-grace-ms', '1000']
     limits = launch_limits or {}
-    runtime_caps = [limits[k] for k in ('maxRuntimeMs', 'maxLifetimeMs') if limits.get(k)]
+    runtime_cap_ms = runner_runtime_cap_ms(limits)
     for key, flag, ceiling in (('maxOutboxBytes', '--max-outbox-bytes', 16 * 1024 * 1024),
                                ('p0ReserveBytes', '--p0-reserve-bytes', 1024 * 1024)):
         if key in limits:
@@ -284,7 +299,10 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
                 stream.write(app_environment(relay_path))
                 stream.flush()
                 os.fchown(stream.fileno(), host.uid, host.gid)
-            with reservation.exec_server(authorize_start, observe_pre_spawn=observe_pre_spawn) as app:
+            callbacks = {'observe_pre_spawn': observe_pre_spawn}
+            if checkpoint_dispatch is not None:
+                callbacks['checkpoint_dispatch'] = checkpoint_dispatch
+            with reservation.exec_server(authorize_start, **callbacks) as app:
                 if task.read_only:
                     # exec_server has confirmed this exact RO invocation and grant.
                     environment['PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR'] = '1'
@@ -299,7 +317,10 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
                 def spawn(remaining_ms):
                     # The protected launch gate supplies the remaining worker
                     # budget after credential staging and its durable claim.
-                    runtime_ms = min([remaining_ms, *runtime_caps])
+                    # A zero remainder denotes the stream-owned, uncapped
+                    # case, not an expired finite deadline (that raises).
+                    runtime_ms = remaining_ms if runtime_cap_ms is None else (
+                        min(remaining_ms, runtime_cap_ms) if remaining_ms else runtime_cap_ms)
                     if managed_auth is not None:
                         try:
                             managed_auth.launching()
@@ -329,7 +350,13 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
                         reservation.fence()
                     finally:
                         drain_native_runner(process, host, account)
-                        reservation.native_host_drained()
+                        try:
+                            if checkpoint_reap is not None:
+                                checkpoint_reap()
+                        finally:
+                            # A checkpoint write failure must not hold up Stop
+                            # after the native lineage was actually reaped.
+                            reservation.native_host_drained()
     finally:
         if managed_auth is not None and not managed_auth._launching:
             managed_auth.forget()
@@ -510,6 +537,9 @@ def prepare_checkout(resources, view_fd, mapping, marker, *, readonly):
 
     def launch():
         require_worker_window(marker)
+        if 'native_owner_unit' in marker:
+            from paperclip_native_lifetime import verify_lifetime_owner
+            verify_lifetime_owner(marker['native_owner_unit'], marker['native_owner_invocation'])
         endpoint = native_lease_socket(marker)
         if endpoint is None:
             raise ValueError('Native Exec Server lease is unavailable')

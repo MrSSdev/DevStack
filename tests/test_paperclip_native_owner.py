@@ -108,7 +108,8 @@ class NativeOwnerTests(unittest.TestCase):
                         child.wait(timeout=3)
                         yield child
 
-                with patch.object(native, 'launch_runner', launch):
+                with (patch.object(native, 'launch_runner', launch),
+                      patch.object(installed, 'protected_never_staged', return_value=None)):
                     target.decide_start(target.generation, True)
                     target.worker.join(4)
                     self.assertFalse(target.worker.is_alive())
@@ -252,11 +253,14 @@ class NativeOwnerTests(unittest.TestCase):
         accounts = {'fixture-agent': SimpleNamespace(pw_uid=1200, pw_gid=1200),
                     'fixture-core': SimpleNamespace(pw_uid=1201, pw_gid=1201)}
         expiry = 1_045_000
-        with (patch.object(installed, 'RUNTIME', root),
+        guard = ('devstack-paperclip-native@fixture.service', 'a' * 32)
+        with (patch.object(installed, 'require_lifetime_owner', return_value=guard) as safe_owner,
+              patch.object(installed, 'RUNTIME', root),
               patch.object(installed, 'load_policy', return_value={
                   'company_id': scope['companyId'], 'agent_id': scope['agentId']}),
               patch.object(installed, 'verify_local_profile'), patch.object(installed, 'protected_parents'),
               patch.object(installed, 'protected_control'), patch.object(installed, 'native_resources_present', return_value=False),
+              patch.object(installed.postdrain, 'protected_parents'),
               patch.object(installed.pwd, 'getpwnam', side_effect=accounts.__getitem__),
               patch.object(installed.os, 'chown'),
               patch.object(installed.time, 'time_ns', return_value=1_000_000_500_000) as wall,
@@ -269,6 +273,27 @@ class NativeOwnerTests(unittest.TestCase):
             boot.return_value += 14_000_000_000
             self.assertEqual(allocation.lease_deadline_ns - boot.return_value, 30_999_500_000)
             boot.assert_called_once_with(time.CLOCK_BOOTTIME)
+            wall.return_value, boot.return_value = 1_000_000_500_000, 500_000_000_000
+            # Honor explicit finite values above and below the former host cap.
+            for requested in (1_300_000, 3_000_000):
+                with self.subTest(requested=requested):
+                    bounded = installed.Allocation(settings, scope, str(uuid4()), requested)
+                    self.assertEqual(bounded.expiry, requested)
+                    self.assertEqual(bounded.lease_deadline_ns,
+                                     boot.return_value + requested * 1_000_000 - wall.return_value)
+                    self.assertEqual(bounded._lifetime_owner, guard)
+            uncapped = installed.Allocation(settings, scope, str(uuid4()), None)
+            self.assertIsNone(uncapped.expiry)
+            self.assertIsNone(uncapped.lease_deadline_ns)
+            self.assertEqual(uncapped._lifetime_owner, guard)
+            self.assertEqual(safe_owner.call_count, 4)
+            safe_owner.side_effect = ValueError('bad owner')
+            before = set(root.iterdir())
+            for requested in (None, 1_045_000, 91_000_000):
+                with self.subTest(unprotected=requested), self.assertRaisesRegex(ValueError, 'bad owner'):
+                    installed.Allocation(settings, scope, str(uuid4()), requested)
+                self.assertEqual(set(root.iterdir()), before)
+            self.assertEqual(safe_owner.call_count, 7)
 
     def test_private_owner_refuses_missing_and_incomplete_subscription_before_reservation(self):
         import hashlib
@@ -284,6 +309,7 @@ class NativeOwnerTests(unittest.TestCase):
         target.host = None
         target.prepared = task, {'runId': str(uuid4())}, account, config, object(), False
         target.expiry = int(time.time() * 1000) + 10_000
+        target._lifetime_owner = None
         target.lease_deadline_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) + 10**10
         target.settings = {'version': 'fixture-runner', 'digest': 'fixture-digest'}
         request = {'identity': target.prepared[1], 'ticket': 'fixture-ticket', 'readOnly': True,
@@ -307,11 +333,26 @@ class NativeOwnerTests(unittest.TestCase):
                 target.request_start(request)
             reserve.assert_not_called()
             request['managed']['credential']['content'] = synthetic_auth()
+            request['launch'].update(maxRuntimeMs=240_000, maxLifetimeMs=2**53)
+            with self.assertRaisesRegex(ValueError, 'Invalid native launch limit'):
+                target.request_start(request)
+            reserve.assert_not_called()
+            request['launch']['maxLifetimeMs'] = 300_000
             self.assertEqual(target.request_start(request), {'generation': request['gate']['generation']})
             self.assertIs(reserve.call_args.args[0], task)
             self.assertTrue(reserve.call_args.args[0].read_only)
             self.assertIs(reserve.call_args.kwargs['prepared_grant'], target.prepared[4])
             self.assertEqual(reserve.call_args.kwargs['lease_deadline_ns'], target.lease_deadline_ns)
+            self.assertEqual(reserve.call_args.kwargs['runtime_limit_ms'], 240_000)
+
+    def test_only_secure_native_welcome_counts_as_authenticated(self):
+        target = object.__new__(installed.Allocation)
+        for version in (True, '2', 0, None, 1, 2):
+            with self.subTest(version=version), patch.object(target, '_runner_state', return_value={
+                    'lastConnectionProtocolVersion': version}):
+                self.assertEqual(target.prp_authenticated(), type(version) is int and version in (1, 2))
+        with patch.object(target, '_runner_state', side_effect=ValueError('wrong run')):
+            self.assertFalse(target.prp_authenticated())
 
     def test_confirmed_stop_avails_exact_snapshot_but_retirement_waits_for_complete(self):
         target = object.__new__(installed.Allocation)
@@ -359,11 +400,15 @@ class NativeOwnerTests(unittest.TestCase):
         policy = {'company_id': scope['companyId'], 'agent_id': scope['agentId']}
         settings = {'runner_user': 'fixture-runner', 'core_user': 'fixture-core'}
         accounts = {'fixture-runner': SimpleNamespace(pw_uid=1200), 'fixture-core': SimpleNamespace(pw_uid=1201)}
-        with (patch.object(installed, 'RUNTIME', root), patch.object(installed, 'load_policy', return_value=policy),
+        guard = ('devstack-paperclip-native@fixture.service', 'a' * 32)
+        with (patch.object(installed, 'require_lifetime_owner', return_value=guard),
+              patch.object(installed, 'RUNTIME', root), patch.object(installed, 'load_policy', return_value=policy),
+              patch.object(installed.postdrain, 'load', return_value=None) as retired,
               patch.object(installed, 'verify_local_profile'), patch.object(installed, 'protected_parents'),
               patch.object(installed, 'protected_control'), patch.object(installed.pwd, 'getpwnam', side_effect=accounts.get)):
             with self.assertRaisesRegex(ValueError, 'requires reconciliation'):
                 installed.Allocation(settings, scope, str(uuid4()), None)
+        retired.assert_called_once_with(root / installed.postdrain.RETIRED)
         self.assertEqual(list(root.iterdir()), [abandoned])
         self.assertEqual(saved.read_text(), synthetic_auth())
 
@@ -502,6 +547,7 @@ with socket.socket() as listener:
         target.id = str(uuid4())
         target.scope = {key: str(uuid4()) for key in installed.SCOPE}
         target.expiry = int(time.time() * 1000) + 10_000
+        target._lifetime_owner = None
         target.lease_deadline_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) + 10**10
         target.settings = {'version': 'fixture-runner', 'digest': 'fixture-digest'}
         target.stopped, target.drained = threading.Event(), threading.Event()
@@ -530,6 +576,7 @@ with socket.socket() as listener:
         server, client = socket.socketpair()
         client.settimeout(2)
         with (server, client, patch.object(installed, 'expected_core') as expected_core,
+              patch.object(installed, 'protected_never_staged', return_value=None),
               patch.object(installed, 'Allocation', return_value=target),
               patch.object(installed, 'PendingNativeStart') as reserve,
               patch.object(installed, 'native_registry_lock', side_effect=[BlockingIOError('synthetic-private-lock'),
@@ -631,7 +678,9 @@ with socket.socket() as listener:
             return allocation
 
         settings = {'digest': 'fixture-artifact', 'version': 'fixture-version'}
-        with server, client, patch.object(installed, 'expected_core'), patch.object(installed, 'Allocation', fresh):
+        with (server, client, patch.object(installed, 'expected_core'),
+              patch.object(installed, 'protected_never_staged', return_value=None),
+              patch.object(installed, 'Allocation', fresh)):
             thread = threading.Thread(target=installed.serve, args=(server, settings))
             thread.start()
             try:

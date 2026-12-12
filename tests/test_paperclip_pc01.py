@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
 import signal
 import socket
 import ssl
@@ -169,6 +170,28 @@ class PaperclipAuthority(unittest.TestCase):
                                 pilot.load_policy()
                         else:
                             self.assertEqual(pilot.load_policy()['complete_read_only_issue_id'], ISSUE)
+
+    def test_project_mapping_allows_empty_and_three_projects_with_strict_unique_ids(self):
+        base = {key: value for key, value in POLICY.items() if key != 'config_stamp'}
+        mapped = {PROJECT: LOCAL, OTHER: 'd' * 32, COMMENT: 'e' * 32}
+        sandbox = {'issue_id': ISSUE, 'account_sha256': 'a' * 64}
+        with tempfile.TemporaryDirectory() as work, \
+                patch.object(pilot, 'CONFIG', Path(work) / 'policy.json'), \
+                patch.object(sessions, 'private_file', side_effect=lambda path, _: os.open(path, os.O_RDONLY)), \
+                patch('project_isolation_preflight.protected_parents'):
+            for projects in ({}, mapped):
+                pilot.CONFIG.write_text(json.dumps({**base, 'projects': projects}))
+                self.assertEqual(pilot.load_policy()['projects'], projects)
+            for projects in ('not-a-map', {**mapped, AGENT: LOCAL}, {**mapped, 'bad-uuid': 'f' * 32},
+                             {**mapped, AGENT: 'bad-local-id'}):
+                with self.subTest(projects=projects):
+                    pilot.CONFIG.write_text(json.dumps({**base, 'projects': projects}))
+                    with self.assertRaises(ValueError):
+                        pilot.load_policy()
+            for projects in ({}, mapped):
+                pilot.CONFIG.write_text(json.dumps({**base, 'projects': projects, 'codex_subscription': sandbox}))
+                with self.assertRaisesRegex(pilot.Refused, 'Invalid subscription pilot enrollment'):
+                    pilot.load_policy()
 
     def test_subscription_policy_accepts_one_native_business_pro_lite_workspace(self):
         base = {key: value for key, value in POLICY.items() if key != 'config_stamp'}
@@ -465,7 +488,7 @@ class PaperclipDispatch(unittest.TestCase):
 
     def test_paperclip_worker_budget_preserves_wsl_network_and_fixture_isolated_loopback(self):
         cases = ((pilot.CODEX_SUBSCRIPTION, False, '120s', 122_000_000_000),
-                 (native.MODE, False, '120000ms', 122_000_000_000),
+                 (native.MODE, False, '240000ms', 242_000_000_000),
                  (native.MODE, False, '30999ms', 32_999_900_000),
                  (pilot.CODEX_MODE, True, '25s', 27_000_000_000),
                  ('probe', False, '25s', 27_000_000_000))
@@ -1064,6 +1087,69 @@ class PaperclipSettlementRecovery(unittest.TestCase):
                 pilot.claim_run(COMMENT)
         self.stop_from_cli()
         self.assertEqual({p.name for p in path.parent.iterdir()}, {RUN, OTHER})
+
+
+class InstalledCancellationWitness(unittest.TestCase):
+    def test_status_and_release_wait_for_confirmed_receipt_and_passive_marker_removal(self):
+        fixture = runpy.run_path(str(ROOT / 'tests/fixtures/paperclip-pc01/installed-smoke.py'))
+        cancel = fixture['Cases'].cancel
+        cgroup = '/fixture-cancel-group'
+        grant = {'session_id': SID, 'project_id': LOCAL, 'agent_id': pilot.AGENT, 'profile': 'developer',
+                 'generation': GENERATION, 'state': 'authorized'}
+        prepared = {**grant, 'run_id': RUN, 'outcome': 'stopped', 'settlement': 'prepared'}
+        confirmed = {**prepared, 'settlement': 'confirmed'}
+        with tempfile.TemporaryDirectory() as work:
+            state = Path(work) / 'sessions'
+            marker = state / ('session-' + SID) / 'paperclip-pc01.json'
+            marker.parent.mkdir(parents=True)
+            marker.write_text(json.dumps({'run_id': RUN}))
+            case = SimpleNamespace(arm=Mock(return_value=(ISSUE, RUN, cgroup)), session=SID, agent=AGENT,
+                                   local={fixture['A']: LOCAL}, root=Path(work), release=Mock(), record=Mock(),
+                                   status=Mock(), settlement=Mock(), paperclip=Mock())
+            case.paperclip.request.return_value = {'status': 'cancelled'}
+            case.paperclip.receipts.return_value = []
+            ledger = Mock(side_effect=[SimpleNamespace(returncode=0, stdout=data)
+                                      for data in ('', json.dumps(prepared), json.dumps(confirmed))])
+            probes = Mock(wraps=subprocess.run)
+
+            def admin(*args, **kwargs):
+                if args[0] == 'cat':
+                    return ledger(*args, **kwargs)
+                self.assertEqual(args[:5], ('/usr/bin/python3', '-I', '-S', '-B', '-c'))
+                self.assertEqual(args[-2:], (marker, RUN))
+                return probes(args, text=True, capture_output=True, check=True)
+
+            def status():
+                self.assertFalse(marker.exists(), 'status must not reconcile a still-present marker')
+                return grant if ledger.call_count == 3 else {**grant, 'state': 'running'}
+
+            case.status.side_effect = status
+
+            def poll(observe, _label, timeout=30):
+                self.assertEqual(timeout, 12)
+                for _ in range(3):
+                    case.status.assert_not_called()
+                    case.settlement.assert_not_called()
+                    case.release.assert_not_called()
+                    self.assertFalse(observe())
+                self.assertEqual(ledger.call_count, 3)
+                self.assertEqual(probes.call_count, 1)
+                case.status.assert_not_called()
+                case.release.assert_not_called()
+                marker.unlink()
+                self.assertTrue(observe())
+
+            with patch.dict(cancel.__globals__, {'until': poll, 'admin': admin, 'verify_drain': Mock(),
+                                                'CONTROLLER_STATE': state}):
+                cancel(case)
+            case.paperclip.cancel.assert_called_once_with(RUN)
+            self.assertEqual(ledger.call_count, 3)
+            ledger.assert_called_with('cat', fixture['LEDGER'] / RUN, check=False)
+            self.assertEqual(probes.call_count, 2)
+            case.status.assert_called_once_with()
+            case.settlement.assert_not_called()
+            case.release.assert_called_once_with()
+            self.assertIn('controller_settled_ms', case.record.call_args.kwargs)
 
 
 class PaperclipWorkerLease(unittest.TestCase):

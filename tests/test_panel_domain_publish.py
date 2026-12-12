@@ -421,15 +421,22 @@ class PanelUpdateTests(unittest.TestCase):
         content = updater.read_text()
         start = content.index('rollback() {')
         stop = content.index("trap 'rollback ", start)
-        rollback = content[start:stop]
+        identity = content[content.index('payload_identity() {'):start]
+        rollback = content[start:stop].replace('/opt/devstack', '$scratch/installed')
         setup = r"""
 set -Eeuo pipefail
 scratch="$1"
 stage_dir="$scratch/stage"
-mkdir "$stage_dir"
+mkdir "$stage_dir" "$scratch/installed"
+touch "$scratch/installed/previous"
 prior_dir="$scratch/not-moved"
 clean_prior_dir="$scratch/no-clean-copy"
 backup_dir="$scratch/backups"
+baseline_tool="$scratch/verify.py"
+source_snapshot=fixture-source
+payload_before_rename="$(payload_identity "$scratch/installed")"
+staged_payload_before_rename="$(payload_identity "$stage_dir")"
+next_unit_digest=''
 old_moved=1
 helper_stopped=1
 browser_disarm_started=1
@@ -446,8 +453,9 @@ flock -x "$project_lock_fd"
 require_project_is_free() { flock -x -n "$scratch/project" true; }
 require_executor_is_held() { ! flock -x -n "$scratch/executor" true; }
 restart_helper() {
-  require_executor_is_held && require_project_is_free && echo restarted
+  [[ -f "$scratch/source-verified" ]] && require_executor_is_held && require_project_is_free && echo restarted
 }
+restore_native_socket() { :; }
 systemctl() { [[ "$*" == 'reload php8.5-fpm' ]]; }
 browser_step() {
   case "$2" in
@@ -466,8 +474,15 @@ browser_step() {
 }
 """
         with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'verify.py').write_text(
+                'import sys\nfrom pathlib import Path\n'
+                'assert sys.argv[1:] == ["verify-update-source", "fixture-source"]\n'
+                'root = Path(__file__).parent\n'
+                'assert (root / "installed/previous").is_file()\n'
+                '(root / "source-verified").touch()\n'
+            )
             result = subprocess.run(['bash', '-s', '--', tmp],
-                                    input=setup + rollback + '\nrollback 9\n',
+                                    input=identity + setup + rollback + '\nrollback 9\n',
                                     text=True, capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 9, result.stderr)
         self.assertEqual(result.stdout.splitlines(), ['restarted', 'restored', 'notified'])
