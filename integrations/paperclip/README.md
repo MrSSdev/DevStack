@@ -35,6 +35,18 @@ the check. The same operation must report the configured model and confirmed
 release, with no project lease or project worker. Use this readiness check as
 the smoke for that bundle after its version change.
 
+## Ordinary task timing
+
+Paperclip retains control of the agent's native turn timeout (its existing
+`timeoutSec` setting, where 0 means no turn timer). The DevStack host fence
+is not a task timeout setting: it uses the existing 30-minute Developer
+session ceiling, or a shorter expiry requested by Paperclip at acquisition.
+A positive SDK Runner maximum runtime or lifetime can shorten that fence.
+The protected executor and the Runner share the remaining bound; staging
+does not reset it. Stop and revoke still take effect without waiting for any
+timeout. The SDK start-authorization window, confirmed cleanup, and synthetic
+pilot timeouts are unchanged.
+
 ## After an ordinary Core update
 
 Core restores the already-active optional native listener after restarting

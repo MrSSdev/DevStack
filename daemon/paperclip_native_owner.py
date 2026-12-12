@@ -39,7 +39,7 @@ if __name__ == '__main__':
 
 import paperclip_native_exec as native
 from paperclip_pc01 import NativeTaskAssignment, admission_time_left, json_object, load_policy, peer_gone, uuid
-from project_executor_sessions import (ERRORS, PendingNativeStart, encoded, native_registry_lock,
+from project_executor_sessions import (DEVELOPER_RUNTIME_SECONDS, ERRORS, PendingNativeStart, encoded, native_registry_lock,
                                        private_file, replace_private)
 from project_isolation_preflight import protected_control, protected_parents
 
@@ -178,7 +178,11 @@ class Allocation:
         now = now_ns // 1_000_000
         if expiry is not None and (type(expiry) is not int or expiry <= now):
             raise ValueError('The SDK lease expired')
-        self.expiry = min(expiry or now + 120_000, now + 120_000)
+        # Paperclip controls the task's turn timeout. A per-lease host fence
+        # still protects the checkout if Core disappears, using the existing
+        # Developer session ceiling when no shorter expiry was requested.
+        host_expiry = now + DEVELOPER_RUNTIME_SECONDS * 1000
+        self.expiry = host_expiry if expiry is None else min(expiry, host_expiry)
         self.lease_deadline_ns = boot_ns + (self.expiry * 1_000_000 - now_ns)
         self.scope = scope.copy()
         self.id = creation
@@ -231,11 +235,13 @@ class Allocation:
         row = NativeTaskAssignment(self.scope['companyId'], self.scope['environmentId'], identity['environmentLeaseId'],
                                    self.id, self.scope['runId'], self.scope['issueId'], self.scope['agentId'], project_id,
                                    read_only=read_only)
-        deadline = time.monotonic() + (self.expiry - time.time_ns() // 1_000_000) / 1000
+        deadline = time.monotonic() + (self.lease_deadline_ns - time.clock_gettime_ns(time.CLOCK_BOOTTIME)) / 1e9
 
         def check_prepare():
             if self.stopped.is_set() or self.reservation is not None:
                 raise ValueError('Protected preparation is unavailable')
+            if time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= self.lease_deadline_ns:
+                raise ValueError('The SDK lease expired')
 
         self.admission_phase = 'prepare_registry'
         with native_registry_lock(deadline, check=check_prepare, check_wait=check_channel,
@@ -288,7 +294,8 @@ class Allocation:
         if not isinstance(ticket, str) or not 0 < len(ticket) <= 65_536 or '\x00' in ticket:
             raise ValueError('Invalid PRP bootstrap input')
         self.admission_phase = 'start_budget'
-        for key in ('maxRuntimeMs', 'maxLifetimeMs', 'maxOutboxBytes', 'p0ReserveBytes'):
+        runtime_limit_ms = native.runner_runtime_cap_ms(launch)
+        for key in ('maxOutboxBytes', 'p0ReserveBytes'):
             if key in launch and (type(launch[key]) is not int or launch[key] < 0):
                 raise ValueError('Invalid native launch limit')
         if not 0 < launch['p0ReserveBytes'] < launch['maxOutboxBytes'] <= 16 * 1024 * 1024 or launch['p0ReserveBytes'] > 1024 * 1024:
@@ -313,7 +320,8 @@ class Allocation:
 
         self.admission_phase = 'start_reservation'
         self.reservation = PendingNativeStart(assignment, self.generation, deadline=self.deadline,
-                                              lease_deadline_ns=self.lease_deadline_ns, prepared_grant=grant,
+                                              lease_deadline_ns=self.lease_deadline_ns, runtime_limit_ms=runtime_limit_ms,
+                                              prepared_grant=grant,
                                               check_start=check_start, check_wait=check_channel,
                                               wait_seconds=OWNER_REGISTRY_WAIT_SECONDS)
         self.launch_spec = ticket, launch
