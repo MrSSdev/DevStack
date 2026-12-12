@@ -89,10 +89,10 @@ jobs:
           set -Eeuo pipefail
           paperclip="$RUNNER_TEMP/paperclip"
           node="$(command -v node)"
-          fixture="$(sudo mktemp -d /opt/pc214-owner-ci.XXXXXXXX)"
+          # Hosted tool directories can have a non-root owner even after chmod.
+          fixture="$(sudo mktemp -d /var/lib/pc214-owner-ci.XXXXXXXX)"
           tsconfig="$(mktemp "$paperclip/server/tsconfig.owner-recovery.XXXXXXXX.json")"
           trap 'unlink "$tsconfig"; sudo find "$fixture" -xdev -depth -delete' EXIT
-          sudo chmod go-w /opt
           sudo chmod 0755 "$fixture"
           # Protect staged directories even when the runner checkout has group-write bits.
           # Preserve symlinks without changing ownership of the pnpm store.

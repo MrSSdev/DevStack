@@ -4,6 +4,7 @@ from importlib.util import module_from_spec, spec_from_loader
 import os
 from pathlib import Path
 import pwd
+import stat
 import subprocess
 import sys
 import tempfile
@@ -16,6 +17,16 @@ def main():
     launcher = module_from_spec(spec_from_loader(loader.name, loader))
     loader.exec_module(launcher)
     assert os.geteuid() == 0
+    module = app / 'server/dist/devstack-recover-owner.js'
+    try:
+        launcher.require_safe_file(module, owner_limit=0, maximum=4 * 1024 * 1024, exact_mode=0o644)
+    except launcher.Refused:
+        for index, path in enumerate((module, *module.parents)):
+            info = path.lstat()
+            print(f'fixture path[{index}]: uid={info.st_uid}, gid={info.st_gid}, '
+                  f'mode={stat.S_IMODE(info.st_mode):04o}, type={stat.S_IFMT(info.st_mode):o}',
+                  file=sys.stderr)
+        raise
     account = pwd.getpwnam('nobody')
     safe_env = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'HOME': '/nonexistent'}
     port = '28214'
@@ -83,8 +94,6 @@ try {
             launcher.ENROLLMENT = enrollment
             launcher.NATIVE_JOB = root.name + '.service'
             inode = (socket / ('.s.PGSQL.' + port)).stat()
-            module = app / 'server/dist/devstack-recover-owner.js'
-            launcher.require_safe_file(module, owner_limit=0, maximum=4 * 1024 * 1024, exact_mode=0o644)
             config = {'working_directory': str(app), 'service_user': account.pw_name,
                       'node': str(node), 'module': str(module), 'pg_socket': str(socket),
                       'pg_port': port, 'socket_id': f'{inode.st_dev}:{inode.st_ino}',
