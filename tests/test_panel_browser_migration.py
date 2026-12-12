@@ -372,8 +372,10 @@ touch "$browser_migration_receipt"
 exec {executor_lock_fd}<>"$scratch/executor"
 flock -x "$executor_lock_fd"
 rm() {
-    [[ "$(trap -p ERR INT TERM)" == '' ]] || return 1
-    command rm "$@"
+    case "$(trap -p ERR INT TERM)" in
+        ''|"trap -- '' SIGINT") command rm "$@" ;;
+        *) return 1 ;;
+    esac
 }
 browser_step() {
     [[ "$2" == notify && ! -e "$browser_migration_receipt" ]] || return 1
@@ -381,10 +383,15 @@ browser_step() {
     echo notify
 }
 """
-        result = subprocess.run(['bash', '-s'], input=setup + finish, env={**os.environ, 'ROOT': str(self.root)},
-                                check=False, text=True, capture_output=True, timeout=5)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), 'notify')
+        # A Bash process started asynchronously can inherit SIGINT ignored.
+        # Resetting traps must remove the rollback handler in either case.
+        for disposition in ('default', 'ignore'):
+            with self.subTest(sigint=disposition):
+                result = subprocess.run(['env', '--default-signal=TERM', f'--{disposition}-signal=INT', 'bash', '-s'],
+                                        input=setup + finish, env={**os.environ, 'ROOT': str(self.root)},
+                                        check=False, text=True, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), 'notify')
 
 
 if __name__ == '__main__':
