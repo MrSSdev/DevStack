@@ -229,6 +229,9 @@ sys.stdout.write('{"state":"available"}\n')
             args = run.call_args.args[0]
             options = run.call_args.kwargs
             self.assertEqual(args[:3], ['/usr/bin/php8.5', '-n', '-r'])
+            self.assertEqual(args[4:], ['--', '/opt/devstack/security.php'])
+            self.assertEqual(Path(args[5]), panel.RECOVERY_SECURITY)
+            self.assertIn('require $argv[1];', args[3])
             self.assertIn('devstack_password_valid($password)', args[3])
             self.assertIn('devstack_login_limit(reserve: true, path: $limit)', args[3])
             self.assertNotIn(CURRENT, repr(args) + repr(options['env']))

@@ -74,11 +74,12 @@ RECOVERY_EMAIL_LOCAL = re.compile(r'[a-z0-9_+%-]+(?:\.[a-z0-9_+%-]+)*\Z')
 # root-owned timestamp file (never open the web UID's writable throttle as
 # root). The candidate is read only from its private anonymous stdin.
 RECOVERY_PHP = Path('/usr/bin/php8.5')
-RECOVERY_SECURITY = Path('/opt/devstack/backend/security.php')
+# Core staging flattens backend/security.php into the installation root.
+RECOVERY_SECURITY = Path('/opt/devstack/security.php')
 RECOVERY_ROOT_LIMIT = Path('/var/lib/devstack/paperclip-owner-recovery-attempts.json')
 RECOVERY_VERIFIER = '''
 umask(0077);
-require '/opt/devstack/backend/security.php';
+require $argv[1];
 $limit = '/var/lib/devstack/paperclip-owner-recovery-attempts.json';
 if (!devstack_login_limit(reserve: true, path: $limit)) exit(3);
 $password = stream_get_contents(STDIN, 301);
@@ -103,7 +104,8 @@ def recovery_verifier_available():
 
 def verify_recovery_password(password):
     recovery_verifier_available()
-    result = subprocess.run([str(RECOVERY_PHP), '-n', '-r', RECOVERY_VERIFIER], input=password,
+    result = subprocess.run([str(RECOVERY_PHP), '-n', '-r', RECOVERY_VERIFIER, '--', str(RECOVERY_SECURITY)],
+                            input=password,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd='/',
                             env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}, timeout=4, check=False)
     return {0: 'confirmed', 2: 'fresh-auth-required', 3: 'throttled'}.get(result.returncode, 'unconfirmed')

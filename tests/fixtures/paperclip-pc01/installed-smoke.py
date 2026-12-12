@@ -259,12 +259,33 @@ class AdminPanel:
             'unexpected settlement', result.get('settlement'), result.get('outcome'))
 
 
+def verify_installed_owner_password(password):
+    # Exercise the protected verifier from the installed payload, not the
+    # source checkout or a mocked PHP process. This fixture never enrolls an
+    # owner and never invokes the recovery launcher or Paperclip account API.
+    verifier = '''
+import sys
+sys.path.insert(0, '/opt/devstack/daemon')
+import paperclip_admin
+paperclip_admin.recovery_verifier_available()
+password = sys.stdin.buffer.read(301)
+assert 0 < len(password) < 300
+assert paperclip_admin.verify_recovery_password(password + b'x') == 'fresh-auth-required'
+assert paperclip_admin.verify_recovery_password(password) == 'confirmed'
+'''
+    admin('/usr/bin/python3', '-I', '-S', '-B', '-X', 'pycache_prefix=/dev/null',
+          '-c', verifier, input=password)
+    print('PASS installed Paperclip owner password verifier rejects wrong and accepts correct fixture proof',
+          flush=True)
+
+
 def setup_panel(panel):
     panel.request(panel.state_path, 403)
     password = secrets.token_urlsafe(24)
     admin('/usr/bin/php', '/opt/devstack/scripts/configure-auth.php', '--password', input=(password + '\n') * 2)
     panel.request(panel.state_path, 401)
     panel.login(password)
+    verify_installed_owner_password(password)
     state = panel.state()
     assert state['integration'] == {'state': 'blocked', 'reason': 'disabled'}, state
     assert state['active'] == {'state': 'confirmed', 'runs': []} and state['projects'] == []
