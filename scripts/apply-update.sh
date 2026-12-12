@@ -454,10 +454,10 @@ flock -u "$project_lock_fd"
 if [[ "$source_snapshot" == legacy-* ]]; then
   echo '[update] Recorded legacy Python cache and prepared a source-only backup.'
   cp -a -- "$backup_dir/installed" "$clean_prior_dir"
-elif [[ "$source_snapshot" == reviewed-cache-* ]]; then
+elif [[ "$source_snapshot" == reviewed-source-* ]]; then
   # Retain the original directory for rollback so the existing browser
   # receipt still matches the same release inode. The helper is cache-free.
-  echo '[update] Verified cached predecessor and prepared a source-only backup.'
+  echo '[update] Verified reviewed predecessor and prepared a protected source backup.'
 fi
 
 if [[ -n "$baseline_id" ]]; then

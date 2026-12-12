@@ -242,8 +242,9 @@ def legacy_snapshot(tree):
     release_record = None
     if os.path.lexists(tree / 'core-release.json') or os.path.lexists(tree / 'scripts/core-release.py'):
         release_record = read_release_record(tree)
+    reviewed = release_record is not None and release_record[1]['revision'] == CORE_702
     paths = cache_paths(tree)
-    if not paths:
+    if not paths and not reviewed:
         return None
     if paths - CACHE_MODULES.keys():
         raise ValueError('Unrecognized Python cache path in installed code')
@@ -304,7 +305,7 @@ def legacy_snapshot(tree):
     if cache_paths(tree) != paths:
         raise ValueError('Installed Python cache inventory changed while being checked')
     code = fingerprint(entries)
-    prefix = 'reviewed-cache-' if release == CORE_702 else 'legacy-'
+    prefix = 'reviewed-source-' if release == CORE_702 else 'legacy-'
     token = prefix + fingerprint([('installed-tree', bytes.fromhex(code)), *cache_entries])
     return release, paths, code, token
 

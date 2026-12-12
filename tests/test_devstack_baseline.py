@@ -84,7 +84,7 @@ next_unit_digest=$(sha256sum < "$backup_dir/devstackd.service.next")
 rollback_unit_digest=$(sha256sum < "$backup_dir/devstackd.service.rollback")
 case "$scenario" in
   reviewed-cache-swapped)
-    source_snapshot=reviewed-cache-fixture
+    source_snapshot=reviewed-source-fixture
     eval "$cache_capture" || exit 99
     [[ ! -e "$clean_prior_dir" ]] || exit 99
     ;;
@@ -169,7 +169,7 @@ rollback 71
                     self.assertEqual(events, expected, proc.stderr)
                     self.assertEqual((root / 'current/revision').read_text(), 'known')
                     if scenario == 'reviewed-cache-swapped':
-                        self.assertIn('Verified cached predecessor', proc.stdout)
+                        self.assertIn('Verified reviewed predecessor', proc.stdout)
                 elif scenario == 'staging-failed':
                     self.assertEqual(events, ['browser:restore', 'timer-start', 'browser:notify'], proc.stderr)
                 elif scenario in ('no-snapshot', 'unsafe-notifier'):
@@ -369,7 +369,7 @@ class BaselineTests(unittest.TestCase):
         old_cache = bytecode.read_bytes()
         target = self.backup / 'source-only'
         token = baseline.capture_update(self.tree, target)
-        self.assertTrue(token.startswith('reviewed-cache-'))
+        self.assertTrue(token.startswith('reviewed-source-'))
         baseline.verify_update_source(self.tree, token)
         baseline.require_clean(target)
         self.assertTrue(os.path.samestat(before, record.stat()))
@@ -428,7 +428,7 @@ class BaselineTests(unittest.TestCase):
     def test_cache_free_release_record_is_checked_by_preflight_and_snapshot_verifier(self):
         record = self.tree / 'core-release.json'
         index = self.tree / 'public/index.html'
-        release = {'schema': 1, 'version': '0.2.0', 'source': 'git', 'revision': baseline.CORE_702,
+        release = {'schema': 1, 'version': '0.2.0', 'source': 'git', 'revision': 'a' * 40,
                    'indexSha256': hashlib.sha256(index.read_bytes()).hexdigest()}
         flags = SimpleNamespace(isolated=1, no_site=1)
         with (patch.object(baseline, 'INSTALLED', self.tree), patch.object(baseline.os, 'geteuid', return_value=1000),
@@ -458,6 +458,28 @@ class BaselineTests(unittest.TestCase):
             companion.write_text('# cache-free release requires its record\n')
             with self.assertRaises(FileNotFoundError):
                 baseline.main(['validate-update-source'])
+
+    def test_reviewed_cache_free_payload_is_bound_before_copy_and_before_swap(self):
+        record, bytecode = self.reviewed_fixture()
+        bytecode.unlink()
+        bytecode.parent.rmdir()
+        target = self.backup / 'known-source'
+        token = baseline.capture_update(self.tree, target)
+        self.assertTrue(token.startswith('reviewed-source-'))
+        baseline.verify_update_source(self.tree, token)
+        self.assertEqual((target / 'core-release.json').read_bytes(), record.read_bytes())
+
+        # A still-valid record and index cannot vouch for a changed payload.
+        changed = self.tree / 'daemon/paperclip_pc01.py'
+        changed.write_text('# different synthetic source bytes\n')
+        baseline.read_release_record(self.tree)
+        with self.assertRaisesRegex(ValueError, 'payload does not match'):
+            baseline.legacy_snapshot(self.tree)
+        with self.assertRaisesRegex(ValueError, 'payload does not match'):
+            baseline.capture_update(self.tree, self.backup / 'unverified-source')
+        self.assertFalse((self.backup / 'unverified-source').exists())
+        with self.assertRaisesRegex(ValueError, 'payload does not match'):
+            baseline.verify_update_source(self.tree, token)
 
     def test_validate_legacy_and_capture_only_source_without_modifying_input(self):
         artifact = self.cache()
