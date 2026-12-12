@@ -46,7 +46,9 @@ def main():
             started = True
             main_env, extra_env = root / 'core.env', root / 'core-extra.env'
             main_env.write_text(f'DATABASE_URL=postgresql:///postgres\nPGHOST={socket}\nPGPORT={port}\nPGUSER=pc214_fixture\n')
-            extra_env.write_text('TZ=UTC\n')
+            extra_env.write_text('TZ=UTC\n'
+                                 f'TSX_TSCONFIG_PATH={root}/unused-tsconfig.json\n'
+                                 f'ESBUILD_BINARY_PATH={root}/unused-esbuild\n')
             main_env.chmod(0o640)
             extra_env.chmod(0o600)
             seed = root / 'seed.mts'

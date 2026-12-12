@@ -239,7 +239,8 @@ def native_job(config, payload, preflight):
         '--property=NoNewPrivileges=yes', '--property=LimitCORE=0',
         '--property=UMask=0077', '--property=ProtectSystem=strict',
         '--property=PrivateTmp=yes',
-        '--property=UnsetEnvironment=NODE_OPTIONS NODE_PATH DEBUG NODE_DEBUG PGOPTIONS',
+        '--property=UnsetEnvironment=NODE_OPTIONS NODE_PATH DEBUG NODE_DEBUG PGOPTIONS'
+        ' TSX_TSCONFIG_PATH ESBUILD_BINARY_PATH',
         '--property=OpenFile=' + str(ENROLLMENT) + ':owner-enrollment:read-only',
         '--setenv=DEVSTACK_OWNER_RECOVERY_ENROLLMENT_FD=3',
         '--setenv=DEVSTACK_OWNER_RECOVERY_PGHOST=' + config['pg_socket'],
