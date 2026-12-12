@@ -98,6 +98,10 @@ jobs:
         timeout-minutes: 5
         run: |
           set -Eeuo pipefail
+          if [[ ! -x /usr/bin/socat ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends socat
+          fi
           paperclip="$RUNNER_TEMP/paperclip"
           node="$(command -v node)"
           # Hosted tool directories can have a non-root owner even after chmod.

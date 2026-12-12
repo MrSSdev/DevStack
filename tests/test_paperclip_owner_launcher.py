@@ -155,6 +155,7 @@ class Bridge:
         return {
             'ActiveState': active,
             'SubState': 'running' if active == 'active' else 'dead',
+            'ControlGroup': '/system.slice/' + name if active == 'active' else '',
             'InvocationID': DB_WITNESS,
             'MainPID': '1' if active == 'active' else '0',
             'ControlPID': '0',
@@ -279,6 +280,48 @@ class Model(unittest.TestCase):
                          list(launcher.RESTARTABLE))
         self.assertFalse(self.witness.exists())
 
+    def test_socat_stop_requires_fresh_same_invocation_and_zero_resources(self):
+        cases = (
+            ({}, True, True, None, None),
+            ({'ExecMainStatus': '17'}, True, False, None, 'tls_inactive'),
+            ({'InvocationID': 'b' * 32}, True, False, None, 'tls_inactive'),
+            ({'ExecMainPID': '2'}, True, False, None, 'tls_inactive'),
+            ({'ExecMainExitTimestampMonotonic': '1000'}, True, False, None, 'tls_inactive'),
+            ({'ExecMainExitTimestampMonotonic': '1003'}, True, False, None, 'tls_inactive'),
+            ({'ControlPID': '8'}, True, False, None, 'tls_inactive'),
+            ({}, False, False, None, 'tls_inactive'),
+            ({}, True, False, launcher.TLS, 'tls_cgroup'),
+        )
+        end = {'Result': 'exit-code', 'ExecMainPID': '1', 'ExecMainCode': '1', 'ExecMainStatus': '143',
+               'ExecMainExitTimestampMonotonic': '1001'}
+        for result, socat, accepted, stale_cgroup, refusal in cases:
+            with self.subTest(result=result, socat=socat, stale_cgroup=stale_cgroup):
+                self.bridge.actions.clear()
+                self.bridge.admission_state = INITIAL.copy()
+                self.bridge.stale_cgroup = stale_cgroup
+                self.diagnostic.reset_mock()
+
+                def properties(unit, *, stop_result=False):
+                    item = self.bridge.properties(unit)
+                    if unit == launcher.TLS and item['ActiveState'] == 'inactive':
+                        item.update(ActiveState='failed', SubState='failed', LoadState='loaded')
+                        if stop_result:
+                            item.update(end | result)
+                    return item
+
+                with (patch.object(launcher, 'properties', side_effect=properties),
+                      patch.object(launcher, 'running_socat', return_value=socat),
+                      patch.object(launcher.time, 'monotonic_ns', side_effect=[1_000_000, 1_002_000])):
+                    if accepted:
+                        self.assertEqual(self.perform(), launcher.CONFIRMED)
+                    else:
+                        with self.assertRaises(launcher.Refused):
+                            self.perform()
+                        self.diagnostic.assert_called_once_with(refusal, 'not_started')
+                self.assertEqual(('db-update', 'local') in self.bridge.actions, accepted)
+                self.assertEqual(self.bridge.state[launcher.TLS], 'active')
+                self.assertFalse(self.witness.exists())
+
     def test_post_stop_admission_refusal_does_not_dispatch_write(self):
         require_fence = launcher.require_owned_fence
 
@@ -332,7 +375,7 @@ class Model(unittest.TestCase):
 
     def test_independent_restore_uses_saved_witness_after_abrupt_interruption(self):
         saved = launcher.fence_and_record(launcher.capture(), self.board, self.sessions, self.pilot)
-        launcher.quiesce(saved)
+        launcher.quiesce(saved, self.bridge.properties(launcher.TLS))
         self.assertTrue(self.witness.exists())
         self.bridge.state[launcher.NATIVE_JOB] = 'active'
         self.bridge.admission_state = {'mode': 'off', 'revision': '5' * 32, 'targets': []}

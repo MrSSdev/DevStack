@@ -48,6 +48,12 @@ def hosted_units(launcher, root, app, postgres_bin, data, socket, port, env_file
                 start = f"{postgres_bin / 'postgres'} -D {data} -c listen_addresses= -k {socket} -p {port}"
             elif role == 'core':
                 config = f'WorkingDirectory={app}\n' + ''.join(f'EnvironmentFile={path}\n' for path in env_files)
+            elif role == 'tls':
+                runtime_name = name.removesuffix('.service')
+                relay = f'/run/{runtime_name}/relay.sock'
+                start = f'/usr/bin/socat UNIX-LISTEN:{relay} OPEN:/dev/null'
+                config = (f'RuntimeDirectory={runtime_name}\nTimeoutStartSec=3s\nTimeoutStopSec=3s\n'
+                          f"ExecStartPost=/usr/bin/sh -c 'while ! test -S {relay}; do /usr/bin/sleep 0.02; done'\n")
             path = unit_dir / name
             with path.open('x') as stream:
                 created.append(path)
@@ -55,7 +61,7 @@ def hosted_units(launcher, root, app, postgres_bin, data, socket, port, env_file
                              f'KillMode=control-group\n{config}ExecStart={start}\n')
             path.chmod(0o644)
         launcher.systemctl('daemon-reload')
-        launcher.systemctl('start', units['core'], units['bridge'])
+        launcher.systemctl('start', units['core'], units['bridge'], units['tls'])
         yield
     finally:
         if created:
@@ -72,6 +78,7 @@ def orchestrate(launcher, root, config):
     launcher.WITNESS = runtime / 'restore.json'
     config = {**config, 'tls_user': 'nobody'}
     graph = launcher.capture(config)
+    assert launcher.running_socat(graph[launcher.TLS])
     endpoint = launcher.database_endpoint(config, graph[launcher.DB])
     admission = SimpleNamespace(
         operation_lock=lambda _: nullcontext(),
@@ -94,15 +101,19 @@ def orchestrate(launcher, root, config):
     def observe_native_job(cfg, payload, preflight):
         if not preflight:
             assert receipts == [launcher.READY, launcher.READY]
-            assert all(launcher.properties(unit)['ActiveState'] == 'inactive'
-                       and launcher.cgroup_empty('/system.slice/' + unit) for unit in launcher.STOPPABLE)
+            assert all(launcher.properties(unit)['ActiveState'] == 'inactive' for unit in (launcher.CORE, launcher.BRIDGE))
+            tls = launcher.properties(launcher.TLS, stop_result=True)
+            assert (tls['ActiveState'], tls['Result'], tls['ExecMainStatus']) == ('failed', 'exit-code', '143')
+            assert all(launcher.cgroup_empty('/system.slice/' + unit) for unit in launcher.STOPPABLE)
             assert launcher.database_endpoint(cfg, launcher.properties(launcher.DB)) == endpoint
         result = original_native_job(cfg, payload, preflight)
         receipts.append(result)
         return result
 
-    # Exercise the real compiled worker, with input it must reject before any
-    # transaction. Keep the fixture TLS service inactive: no browser or HTTPS.
+    # Observe the synthetic Unix relay; browser HTTPS is tested separately.
+    relay = Path('/run') / launcher.TLS.removesuffix('.service') / 'relay.sock'
+    launcher.healthy = lambda: launcher.require(relay.is_socket())
+    # The real compiled worker must reject this input before any transaction.
     launcher.payload_from_pipe = lambda: b'{"email":"new@example.invalid","new_password":""}\n'
     launcher.read_runtime = lambda: config
     launcher.native_job = observe_native_job
@@ -124,9 +135,9 @@ def orchestrate(launcher, root, config):
     assert len(starts) == len(set(starts)) == 3
     restored = launcher.capture(config)
     assert launcher.database_endpoint(config, restored[launcher.DB]) == endpoint
-    for role in (launcher.CORE, launcher.BRIDGE):
+    for role in launcher.RESTARTABLE:
         assert restored[role]['InvocationID'] != graph[role]['InvocationID']
-    assert restored[launcher.TLS]['ActiveState'] == 'inactive'
+    assert launcher.running_socat(restored[launcher.TLS])
     assert not launcher.WITNESS.exists()
 
 
