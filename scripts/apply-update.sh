@@ -475,21 +475,40 @@ helper_unit_changed() {
 }
 
 restore_helper_unit() {
-  local restore="$backup_dir/devstackd.restore.service"
-  sed "s|^ExecStart=.*|ExecStart=$helper_command|" "$backup_dir/devstackd.service.before" > "$restore" &&
-    helper_unit_changed "$restore"
+  helper_unit_changed "$backup_dir/devstackd.service.rollback"
 }
 
 if ! cmp -s "$unit_path" "$new_unit"; then
+  previous_unit=/opt/devstack/scripts/devstackd.service
+  protected_code_file "$previous_unit"
   old_launch='s|^ExecStart=.*|ExecStart=/usr/bin/python3 /opt/devstack/daemon/devstackd.py|'
   prior_unit="$backup_dir/devstackd.pre-watchdog.service"
-  sed -e '/^NotifyAccess=main$/d' -e '/^WatchdogSec=180s$/d' -e '/^WatchdogSignal=SIGKILL$/d' "$new_unit" > "$prior_unit"
-  if ! cmp -s "$unit_path" "$prior_unit" &&
-     ! cmp -s "$unit_path" <(sed -e "$old_launch" "$prior_unit") &&
-     ! cmp -s "$unit_path" <(sed -e "$old_launch" \
+  sed -e '/^NotifyAccess=main$/d' -e '/^WatchdogSec=180s$/d' -e '/^WatchdogSignal=SIGKILL$/d' \
+    "$new_unit" > "$prior_unit"
+  rollback_unit="$backup_dir/devstackd.service.rollback"
+  if cmp -s "$unit_path" <(sed -e "$old_launch" "$prior_unit") ||
+     cmp -s "$unit_path" <(sed -e "$old_launch" \
        -e '/^After=local-fs.target nginx.service php8.5-fpm.service$/s/$/ mariadb.service/' \
-       -e '/^Wants=nginx.service php8.5-fpm.service$/s/$/ mariadb.service/' "$prior_unit") &&
-     { [[ -z "$baseline_id" ]] || ! cmp -s "$unit_path" /opt/devstack/scripts/devstackd.service; }; then
+       -e '/^Wants=nginx.service php8.5-fpm.service$/s/$/ mariadb.service/' "$prior_unit"); then
+    # The known legacy unit may pull in MariaDB. Derive a safe restart from
+    # the previous payload so its watchdog still matches the previous daemon.
+    sed -e "s|^ExecStart=.*|ExecStart=$helper_command|" \
+      -e '/^After=local-fs.target nginx.service php8.5-fpm.service mariadb.service$/s/ mariadb.service$//' \
+      -e '/^Wants=nginx.service php8.5-fpm.service mariadb.service$/s/ mariadb.service$//' \
+      "$previous_unit" > "$rollback_unit"
+    if ! cmp -s "$rollback_unit" "$prior_unit" && ! cmp -s "$rollback_unit" "$new_unit"; then
+      echo 'Unexpected previous DevStack helper unit in the installed payload; refusing update.' >&2
+      false
+    fi
+  elif cmp -s "$unit_path" "$previous_unit" ||
+       { cmp -s "$unit_path" "$prior_unit" &&
+         cmp -s "$unit_path" <(sed "s|^ExecStart=.*|ExecStart=$helper_command|" "$previous_unit"); }; then
+    if grep -Eq '^(Wants|Requires|Requisite|BindsTo|Upholds)=([[:space:]]*|.*[[:space:]])(mariadb|mysql|mysqld|redis|redis-server)(@[^[:space:]]*)?\.service([[:space:]]|$)' "$unit_path"; then
+      echo 'Unexpected previous DevStack helper service dependency; refusing update.' >&2
+      false
+    fi
+    install -m 0600 -o root -g root "$unit_path" "$rollback_unit"
+  else
     echo 'DevStack helper unit has custom changes; review them before upgrading.' >&2
     false
   fi

@@ -28,11 +28,15 @@ PROJECTS = Path(CFG['projects_dir'])
 OPTIONAL = ('mariadb.service', 'redis-server.service')
 UNIT = Path('/etc/systemd/system/devstackd.service')
 CORE_UNIT = (ROOT/'scripts/devstackd.service').read_text()
-LEGACY_UNIT = CORE_UNIT.replace(' -B -X pycache_prefix=/dev/null ', ' ').replace(
+LEGACY_HYBRID_UNIT = CORE_UNIT.replace(' -B -X pycache_prefix=/dev/null ', ' ').replace(
                                'After=local-fs.target nginx.service php8.5-fpm.service\n',
                                'After=local-fs.target nginx.service php8.5-fpm.service mariadb.service\n').replace(
                                'Wants=nginx.service php8.5-fpm.service\n',
                                'Wants=nginx.service php8.5-fpm.service mariadb.service\n')
+WATCHDOG_LINES = ('NotifyAccess=main\n', 'WatchdogSec=180s\n', 'WatchdogSignal=SIGKILL\n')
+assert all(line in LEGACY_HYBRID_UNIT for line in WATCHDOG_LINES)
+LEGACY_UNIT = ''.join(line for line in LEGACY_HYBRID_UNIT.splitlines(keepends=True)
+                      if line not in WATCHDOG_LINES)
 SLUG = 'core-sqlite-fixture'
 DB_SLUG = 'core-mariadb-fixture'
 LARAVEL = 'core-laravel-fixture'
@@ -349,6 +353,18 @@ def upgrade():
     wait_rpc()
     ctl('stop',*OPTIONAL)
     before=optional_snapshot('stopped')
+    # A legacy MariaDB dependency paired with the new watchdog was never
+    # shipped. The updater must refuse it before swapping any code.
+    UNIT.write_text(LEGACY_HYBRID_UNIT)
+    try:
+        result=update()
+        assert result.returncode != 0 and 'DevStack helper unit has custom changes' in result.stderr
+        assert 'Swapping installed code' not in result.stdout
+        assert UNIT.read_text() == LEGACY_HYBRID_UNIT
+        assert installed_core(previous_sha) == original_version
+        assert optional_snapshot('stopped') == before
+    finally:
+        UNIT.write_text(LEGACY_UNIT)
     # Trigger the real updater's existing late-stage failure (unit mismatch)
     # after a code swap. The previous code must return, without the old
     # MariaDB dependency or any wake of either project service.
