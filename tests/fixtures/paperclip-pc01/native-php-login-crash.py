@@ -20,10 +20,11 @@ EXEC = '/usr/bin/python3'
 SYS = '/usr/bin/systemctl'
 
 
-def controller(*args):
-    return json.loads(subprocess.check_output(
-        [EXEC, '-I', '-S', str(INSTALLED / 'daemon/project_executor_sessions.py'), *args],
-        timeout=20))
+def controller(*args, expected_exit=0):
+    completed = subprocess.run([EXEC, '-I', '-S', str(INSTALLED / 'daemon/project_executor_sessions.py'), *args],
+                               stdout=subprocess.PIPE, timeout=20)
+    assert completed.returncode == expected_exit, f'Unexpected controller exit: {completed.returncode}'
+    return json.loads(completed.stdout)
 
 
 def fixture():
@@ -162,8 +163,12 @@ def check():
                 assert frames.read(1) == b''
         bounded(lambda: not populated(owner_group) and not populated(executor_group), 10)
         bounded(lambda: lifetime_owner_stopped(owner_unit, invocation))
-        result = controller('status', info['sid'])
-        assert result['state'] == 'recovery_required' and result['reason'] == 'cleanup-unconfirmed'
+        # The CLI returns a JSON result and exits 2 for an intentionally
+        # fenced recovery_required session. Exit 2 alone is also a generic
+        # error, so require JSON for this exact session and project.
+        result = controller('status', info['sid'], expected_exit=2)
+        assert (result['session_id'], result['project_id'], result['agent_id'], result['state'], result['reason']) == (
+            info['sid'], fixture(), AGENT, 'recovery_required', 'cleanup-unconfirmed')
         with registry_lock():
             session = lookup(Journal(), info['sid'])
             marker = paperclip_run(session)

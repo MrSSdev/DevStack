@@ -59,6 +59,24 @@ installation procedure, not overwritten by an ordinary Core update. Enroll the
 matching protected owner template before using the nullable lease contract.
 Do not start a task if the protected systemd witness cannot be verified.
 
+## Interrupted owner and credential copyback
+
+A replacement owner can settle a prior allocation only for the exact saved
+Core task and lease. The protected pre-dispatch record proves a never-staged
+task. For a dispatched task, the stock Runner must already have been reaped
+and the exact DevStack executor settlement recorded before the prior owner
+sealed the private snapshot. Only the normal Paperclip credential copyback
+reads that unchanged snapshot. An authenticated Complete authorizes its
+deletion, and that authorization is recorded before removing the directory
+so a lost response can be retried without re-running the task.
+
+A disappeared process, missing lineage receipt, missing /run state after a
+host restart or changed snapshot does not constitute a clean drain or a
+credential copyback. Those cases remain blocked for protected recovery.
+The settlement records contain identity bindings and hashes, not credential
+contents; the original private credential file stays inaccessible to the
+project executor.
+
 ## After an ordinary Core update
 
 Core restores the already-active optional native listener after restarting

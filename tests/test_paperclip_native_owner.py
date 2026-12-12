@@ -108,7 +108,8 @@ class NativeOwnerTests(unittest.TestCase):
                         child.wait(timeout=3)
                         yield child
 
-                with patch.object(native, 'launch_runner', launch):
+                with (patch.object(native, 'launch_runner', launch),
+                      patch.object(installed, 'protected_never_staged', return_value=None)):
                     target.decide_start(target.generation, True)
                     target.worker.join(4)
                     self.assertFalse(target.worker.is_alive())
@@ -259,6 +260,7 @@ class NativeOwnerTests(unittest.TestCase):
                   'company_id': scope['companyId'], 'agent_id': scope['agentId']}),
               patch.object(installed, 'verify_local_profile'), patch.object(installed, 'protected_parents'),
               patch.object(installed, 'protected_control'), patch.object(installed, 'native_resources_present', return_value=False),
+              patch.object(installed.postdrain, 'protected_parents'),
               patch.object(installed.pwd, 'getpwnam', side_effect=accounts.__getitem__),
               patch.object(installed.os, 'chown'),
               patch.object(installed.time, 'time_ns', return_value=1_000_000_500_000) as wall,
@@ -401,10 +403,12 @@ class NativeOwnerTests(unittest.TestCase):
         guard = ('devstack-paperclip-native@fixture.service', 'a' * 32)
         with (patch.object(installed, 'require_lifetime_owner', return_value=guard),
               patch.object(installed, 'RUNTIME', root), patch.object(installed, 'load_policy', return_value=policy),
+              patch.object(installed.postdrain, 'load', return_value=None) as retired,
               patch.object(installed, 'verify_local_profile'), patch.object(installed, 'protected_parents'),
               patch.object(installed, 'protected_control'), patch.object(installed.pwd, 'getpwnam', side_effect=accounts.get)):
             with self.assertRaisesRegex(ValueError, 'requires reconciliation'):
                 installed.Allocation(settings, scope, str(uuid4()), None)
+        retired.assert_called_once_with(root / installed.postdrain.RETIRED)
         self.assertEqual(list(root.iterdir()), [abandoned])
         self.assertEqual(saved.read_text(), synthetic_auth())
 
@@ -572,6 +576,7 @@ with socket.socket() as listener:
         server, client = socket.socketpair()
         client.settimeout(2)
         with (server, client, patch.object(installed, 'expected_core') as expected_core,
+              patch.object(installed, 'protected_never_staged', return_value=None),
               patch.object(installed, 'Allocation', return_value=target),
               patch.object(installed, 'PendingNativeStart') as reserve,
               patch.object(installed, 'native_registry_lock', side_effect=[BlockingIOError('synthetic-private-lock'),
@@ -673,7 +678,9 @@ with socket.socket() as listener:
             return allocation
 
         settings = {'digest': 'fixture-artifact', 'version': 'fixture-version'}
-        with server, client, patch.object(installed, 'expected_core'), patch.object(installed, 'Allocation', fresh):
+        with (server, client, patch.object(installed, 'expected_core'),
+              patch.object(installed, 'protected_never_staged', return_value=None),
+              patch.object(installed, 'Allocation', fresh)):
             thread = threading.Thread(target=installed.serve, args=(server, settings))
             thread.start()
             try:

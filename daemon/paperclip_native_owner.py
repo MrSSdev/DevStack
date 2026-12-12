@@ -38,10 +38,12 @@ if __name__ == '__main__':
     sys.path.append(str(entrypoint.parent))
 
 import paperclip_native_exec as native
+import paperclip_native_postdrain as postdrain
 from paperclip_native_lifetime import Watchdog, require_lifetime_owner
 from paperclip_pc01 import NativeTaskAssignment, admission_time_left, json_object, load_policy, peer_gone, uuid
 from project_executor_sessions import (ERRORS, PendingNativeStart, encoded, native_registry_lock,
-                                       private_file, replace_private)
+                                       private_file, replace_private, sync_directory)
+from project_registered_executor import current_boot_id, valid_boot_id
 from project_isolation_preflight import protected_control, protected_parents
 
 
@@ -201,6 +203,7 @@ class Allocation:
         self.drained = threading.Event()
         self.completed = False
         self.credential_observed = False
+        self._postdrain_retired = False
         self.exit_code = None
         self.startup = None
         account = pwd.getpwnam(settings['runner_user'])
@@ -212,7 +215,11 @@ class Allocation:
         # by an interrupted owner is not an authority to read or start anew.
         if native_resources_present():
             raise ValueError('Prior native allocation requires reconciliation')
-        self.root = Path(tempfile.mkdtemp(prefix='task-', dir=RUNTIME))
+        for old in (protected_never_staged(RUNTIME / NEVER_STAGED_RETIRED), postdrain.load(RUNTIME / postdrain.RETIRED)):
+            if old is not None and old['taskId'] == self.id:
+                raise ValueError('Native allocation was already retired')
+        self.root = RUNTIME / ('task-' + self.id)
+        self.root.mkdir(mode=0o700)
         self.root.chmod(0o711)
         home = self.root / 'private'
         self.host = native.RunnerHost(Path(settings['runner']), settings['digest'], account.pw_uid, account.pw_gid,
@@ -221,6 +228,13 @@ class Allocation:
             for path in (home, self.host.codex_home, self.host.state):
                 path.mkdir(mode=0o700)
                 os.chown(path, account.pw_uid, account.pw_gid)
+            info = self.root.lstat()
+            witness = {'schema': 1, 'taskId': self.id, 'scope': self.scope, 'boot': current_boot_id(),
+                                 'pid': os.getpid(), 'start': owner_start_ticks(os.getpid()),
+                                 'rootIdentity': [info.st_dev, info.st_ino], 'prepared': None,
+                                 'phase': 'never-staged'}
+            replace_private(self.root / NEVER_STAGED_RECORD, encoded(witness))
+            sync_directory(RUNTIME)
         except BaseException:
             shutil.rmtree(self.root)
             raise
@@ -377,6 +391,7 @@ class Allocation:
                     self.exit_code = runner.poll()
                     if self.exit_code is not None:
                         startup.note('firstStop', 'runner_exit')
+                self.seal_postdrain()
                 self.drained.set()
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                 startup.note('firstStop', 'owner_failure')
@@ -453,6 +468,23 @@ class Allocation:
         _, identity, *_ = self.prepared
         return {**identity, 'schema': disk['schema'], 'lifecycle': disk['lifecycle']}
 
+    def postdrain_scope(self):
+        owner = getattr(self, '_lifetime_owner', None)
+        if owner is None or self.prepared is None:
+            return None
+        return {'task_id': self.id, 'lease_id': self.prepared[1]['environmentLeaseId'], 'scope': self.scope, 'owner': owner}
+
+    def seal_postdrain(self):
+        # Called only after the actual stock launch context exited and
+        # confirmed both native lineage reap and exact executor settlement.
+        authority = self.postdrain_scope()
+        if authority is not None and self.reservation._native_host_reaped and self.managed._launching:
+            receipt = self.reservation.stop()
+            owner = authority.pop('owner')
+            account = self.prepared[2]
+            postdrain.seal(RUNTIME, **authority, original_owner=owner, host=self.host, receipt=receipt,
+                           account_identity=account, snapshot=self.managed.snapshot(account))
+
     def credentials(self, account_identity):
         if (not self.drained.is_set() or self.prepared is None or not account_identity
                 or self.prepared[2] != account_identity):
@@ -460,6 +492,9 @@ class Allocation:
         if self.completed or self.managed is None or not self.managed._launching:
             return None
         snapshot = self.managed.snapshot(account_identity)
+        authority = self.postdrain_scope()
+        if authority is not None:
+            postdrain.mark_live_offered(RUNTIME, **authority, account_identity=account_identity, snapshot=snapshot)
         self.credential_observed = True
         return snapshot
 
@@ -493,7 +528,11 @@ class Allocation:
         if self.managed is not None and not self.completed:
             if self.managed._launching and not self.credential_observed:
                 raise ValueError('Managed Codex writeback is unconfirmed')
-            self.managed.forget(writeback_complete=True)
+            authority = self.postdrain_scope()
+            if authority is not None and postdrain.complete_live(RUNTIME, **authority, settings=self.settings):
+                self._postdrain_retired = True
+            else:
+                self.managed.forget(writeback_complete=True)
         self.completed = True
 
     def retire(self):
@@ -511,8 +550,12 @@ class Allocation:
     def cleanup(self):
         try:
             self.stop(initiator='owner_cleanup')
-            if self.can_retire():
-                shutil.rmtree(self.root)
+            if self.can_retire() and not getattr(self, '_postdrain_retired', False):
+                saved = protected_never_staged(self.root / NEVER_STAGED_RECORD)
+                if saved is not None:
+                    retire_never_staged(saved)
+                else:
+                    shutil.rmtree(self.root)
         finally:
             self.journal_startup()
 
@@ -622,10 +665,149 @@ def save_qualification_record(record):
     replace_private(RUNTIME / QUALIFICATION_RECORD, encoded(record))
 
 
+# Only this versioned witness can attest that a lost owner never handed a
+# task to the executor or staged its subscription. V1/unknown allocations
+# still require recovery; discovering a directory or zero PIDs is not proof.
+NEVER_STAGED_RECORD = 'never-staged.json'
+NEVER_STAGED_RETIRED = 'never-staged-retirement.json'
+
+
+def protected_never_staged(path):
+    try:
+        protected_parents(path)
+        fd = private_file(path, 4096)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, 'rb') as stream:
+        saved = json_object(stream.read(4096))
+    if (set(saved) != {'schema', 'taskId', 'scope', 'boot', 'pid', 'start', 'rootIdentity', 'prepared', 'phase'}
+            or type(saved['schema']) is not int or saved['schema'] != 1
+            or uuid(saved['taskId']) != saved['taskId'] or not valid_boot_id(saved['boot'])
+            or type(saved['pid']) is not int or saved['pid'] <= 1
+            or type(saved['start']) is not int or saved['start'] <= 0
+            or type(saved['rootIdentity']) is not list or len(saved['rootIdentity']) != 2
+            or any(type(n) is not int or n <= 0 for n in saved['rootIdentity'])
+            or saved['phase'] not in ('never-staged', 'retiring', 'retired')
+            or type(saved['scope']) is not dict or set(saved['scope']) != SCOPE):
+        raise ValueError('Invalid native no-stage checkpoint')
+    for value in saved['scope'].values():
+        uuid(value)
+    prepared = saved['prepared']
+    if prepared is not None:
+        if (type(prepared) is not dict or set(prepared) != {'leaseId', 'accountDigest'}
+                or uuid(prepared['leaseId']) != prepared['leaseId']
+                or not isinstance(prepared['accountDigest'], str)
+                or re.fullmatch(r'[0-9a-f]{64}', prepared['accountDigest']) is None):
+            raise ValueError('Invalid native no-stage preparation')
+    return saved
+
+
+def owner_start_ticks(pid):
+    try:
+        stat_line = Path(f'/proc/{pid}/stat').read_text(encoding='ascii')
+    except FileNotFoundError:
+        return None
+    ticks = int(stat_line.rsplit(')', 1)[1].split()[19])
+    if ticks <= 0:
+        raise ValueError('Native owner identity unavailable')
+    return ticks
+
+
+def no_stage_root(saved):
+    return RUNTIME / ('task-' + saved['taskId'])
+
+
+def checked_no_stage_root(root, saved, *, allow_missing=False):
+    try:
+        info = root.lstat()
+    except FileNotFoundError:
+        if allow_missing:
+            return False
+        raise
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid or info.st_gid or stat.S_IMODE(info.st_mode) != 0o711
+            or [info.st_dev, info.st_ino] != saved['rootIdentity']):
+        raise ValueError('Native no-stage directory identity changed')
+    if any(os.path.lexists(root / relative) for relative in (
+            'private/codex/auth.json', 'private/codex/environments.toml',
+            'private/runner/runner-state.json', native.RELAY_SOCKET)):
+        raise ValueError('Native no-stage proof conflicts with runtime residue')
+    return True
+
+
+def retire_never_staged(saved):
+    root = no_stage_root(saved)
+    path = RUNTIME / NEVER_STAGED_RETIRED
+    if saved['phase'] == 'retired':
+        if os.path.lexists(root):
+            raise ValueError('Retired native no-stage directory reappeared')
+        return
+    if checked_no_stage_root(root, saved, allow_missing=saved['phase'] == 'retiring'):
+        # The protected receipt must be durable before the only deletion.
+        replace_private(path, encoded({**saved, 'phase': 'retiring'}))
+        shutil.rmtree(root)
+        sync_directory(RUNTIME)
+    replace_private(path, encoded({**saved, 'phase': 'retired'}))
+
+
+def settle_never_staged(params):
+    operation = params.get('operation')
+    fields = {'operation', 'taskId', 'scope', 'leaseId'}
+    if operation == 'credentials':
+        fields.add('accountIdentity')
+    if set(params) != fields or operation not in ('status', 'stop', 'credentials', 'complete', 'retire'):
+        raise ValueError('Native no-stage settlement requires an exact termination request')
+    task_id = uuid(params['taskId'])
+    old = protected_never_staged(RUNTIME / NEVER_STAGED_RETIRED)
+    if old is not None and old['taskId'] == task_id:
+        if old['phase'] not in ('retiring', 'retired'):
+            raise ValueError('Native no-stage retirement is unconfirmed')
+        saved = old
+    else:
+        saved = protected_never_staged(RUNTIME / ('task-' + task_id) / NEVER_STAGED_RECORD)
+        if saved is None or saved['phase'] != 'never-staged':
+            raise ValueError('Native no-stage evidence is unavailable')
+    if (saved['taskId'] != task_id or saved['scope'] != params['scope']
+            or saved['boot'] != current_boot_id() or owner_start_ticks(saved['pid']) == saved['start']):
+        raise ValueError('Native prior owner or task scope is unconfirmed')
+    prepared = saved['prepared']
+    if params['leaseId'] is not None and (prepared is None or uuid(params['leaseId']) != prepared['leaseId']):
+        raise ValueError('Native no-stage Core lease changed')
+    if operation == 'credentials':
+        identity = params['accountIdentity']
+        if (prepared is None or params['leaseId'] is None or not isinstance(identity, str)
+                or hashlib.sha256(identity.encode()).hexdigest() != prepared['accountDigest']):
+            raise ValueError('Native no-stage managed account changed')
+    root_exists = checked_no_stage_root(no_stage_root(saved), saved, allow_missing=saved['phase'] != 'never-staged')
+    if saved['phase'] == 'retired' and root_exists:
+        raise ValueError('Retired native no-stage directory reappeared')
+    # No credential bytes are read: the pre-dispatch proof is the authority
+    # for returning no credentials. Status never executes or grants access.
+    if operation in ('complete', 'retire'):
+        retire_never_staged(saved)
+    return {'phase': 'interrupted', 'taskId': task_id, 'runId': saved['scope']['runId'],
+            'executionStopped': True, 'preparationStopped': True,
+            'retired': saved['phase'] == 'retired' or operation in ('complete', 'retire')}
+
+
+def settle_prior_termination(params, settings):
+    if postdrain.witness_exists(RUNTIME, params['taskId']):
+        assert_qualification_cgroup_idle()
+        return {**postdrain.restore_termination(RUNTIME, params, settings), 'proof': 'post_drain'}
+    return {**settle_never_staged(params), 'proof': 'never_staged'}
+
+
+def native_task_resources_present():
+    for retired in (protected_never_staged(RUNTIME / NEVER_STAGED_RETIRED), postdrain.load(RUNTIME / postdrain.RETIRED)):
+        if retired is not None and retired['phase'] != 'retired':
+            return True
+    return any(path.name not in (QUALIFICATION_RECORD, NEVER_STAGED_RETIRED, postdrain.RETIRED)
+               for path in RUNTIME.iterdir())
+
+
 def native_resources_present():
     record = load_qualification_record()
     return ((record is not None and record.get('state') != 'settled')
-            or any(path.name != QUALIFICATION_RECORD for path in RUNTIME.iterdir()))
+            or native_task_resources_present())
 
 
 def qualification_settlement(settings, params):
@@ -674,7 +856,7 @@ def qualification_settlement(settings, params):
         raise ValueError('Native qualification teardown unconfirmed')
     if root.exists():
         shutil.rmtree(root)
-    if any(path.name != QUALIFICATION_RECORD for path in RUNTIME.iterdir()):
+    if native_task_resources_present():
         raise ValueError('Native qualification resources still exist')
     save_qualification_record({key: record[key] for key in ('admission', 'accountIdentity', 'runnerDigest')}
                               | {'state': 'settled', 'receipt': record.get('receipt'),
@@ -967,6 +1149,12 @@ def serve(conn, settings, *, watchdog=None):
                             raise ValueError('A different native allocation is active')
                         value = {'taskId': allocation.id, 'expiresAt': allocation.expiry, 'runner': {
                             'digest': settings['digest'], 'version': settings['version']}}
+                    elif operation == 'settle_prior_termination':
+                        expected_core(conn, settings)
+                        if (load_settings() != settings or allocation is not None and not allocation_cleaned
+                                or qualification is not None):
+                            raise ValueError('Native replacement owner is not idle')
+                        value = settle_prior_termination(params, settings)
                     elif retired and params.get('taskId') == retired['taskId'] and operation in ('stop', 'complete', 'retire', 'status'):
                         value = retired if operation == 'status' else None
                     elif allocation is None or params.pop('taskId', None) != allocation.id:
@@ -981,9 +1169,22 @@ def serve(conn, settings, *, watchdog=None):
                         allocation.admission_phase = 'prepare_parameters'
                         value = allocation.prepare(params['projectId'], params['identity'], params.get('accountIdentity'),
                                                    params['readOnly'], check_channel=check_channel)
+                        # Persist exact Core lease and opaque account binding before
+                        # returning the preparation which Core may later settle.
+                        proof = protected_never_staged(allocation.root / NEVER_STAGED_RECORD)
+                        if proof is not None:
+                            proof['prepared'] = {
+                                'leaseId': uuid(params['identity']['environmentLeaseId']),
+                                'accountDigest': hashlib.sha256(params['accountIdentity'].encode()).hexdigest(),
+                            }
+                            replace_private(allocation.root / NEVER_STAGED_RECORD, encoded(proof))
                     elif operation == 'request_start':
                         admission_allocation = allocation
                         allocation.admission_phase = 'start_scope'
+                        # Consume proof irreversibly before any dispatch, project
+                        # reservation or possible subscription staging.
+                        (allocation.root / NEVER_STAGED_RECORD).unlink(missing_ok=True)
+                        sync_directory(allocation.root)
                         value = allocation.request_start(params, check_channel=check_channel)
                     elif operation == 'decide_start':
                         value = allocation.decide_start(params['generation'], params['allowed'])

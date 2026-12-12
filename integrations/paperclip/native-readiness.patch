@@ -1490,10 +1490,10 @@ index 00000000..cdd725e8
 +}
 diff --git a/packages/plugins/sandbox-providers/devstack-native/src/lifecycle.ts b/packages/plugins/sandbox-providers/devstack-native/src/lifecycle.ts
 new file mode 100644
-index 00000000..2122e693
+index 00000000..0ea34f3c
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/devstack-native/src/lifecycle.ts
-@@ -0,0 +1,362 @@
+@@ -0,0 +1,437 @@
 +import { createHash } from "node:crypto";
 +import { definePlugin } from "@paperclipai/plugin-sdk";
 +import type {
@@ -1527,6 +1527,36 @@ index 00000000..2122e693
 +  | { phase: "preparing" | "running" }
 +  | { phase: TerminalPhase; taskId: string; runId: string; executionStopped: true;
 +      preparationStopped: true; exitCode?: number };
++
++export type PriorTerminationSettlement = {
++  operation: "status" | "stop" | "credentials" | "complete" | "retire";
++  taskId: string;
++  scope: Scope;
++  leaseId: string | null;
++  accountIdentity?: string;
++};
++type PriorTerminationReceipt = Extract<Observation, { phase: TerminalPhase }> & {
++  proof: "never_staged" | "post_drain"; retired: boolean; credential?: CodexCredential | null;
++};
++
++function teardownScope(metadata: unknown): (Omit<Scope, "companyId"> & { taskId: string }) | undefined {
++  if (!metadata || typeof metadata !== "object" || !("runnerTaskTeardownScope" in metadata)) return;
++  const raw = metadata.runnerTaskTeardownScope;
++  if (!raw || typeof raw !== "object") return;
++  const { taskId, issueId, agentId, runId, environmentId } = raw as Record<string, unknown>;
++  return [taskId, issueId, agentId, runId, environmentId].every(value => typeof value === "string" && UUID.test(value))
++    ? { taskId, issueId, agentId, runId, environmentId } as Omit<Scope, "companyId"> & { taskId: string } : undefined;
++}
++
++function savedCoreLease(metadata: unknown) {
++  if (!metadata || typeof metadata !== "object" || !("runnerTaskIdentity" in metadata)) return null;
++  const identity = metadata.runnerTaskIdentity;
++  if (!identity || typeof identity !== "object" || !("leaseId" in identity)
++      || typeof identity.leaseId !== "string" || !UUID.test(identity.leaseId)) {
++    throw new Error("DevStack teardown lease identity is unavailable");
++  }
++  return identity.leaseId;
++}
 +
 +interface Preparation {
 +  projectId: string;
@@ -1579,6 +1609,7 @@ index 00000000..2122e693
 +   * the same task or fail closed; no grant or process is started here. */
 +  acquire(scope: Readonly<Scope>, creationId: string, expiresAt: number | null): Promise<ProtectedRunnerTask>;
 +  find(taskId: string): ProtectedRunnerTask | undefined;
++  settlePriorTermination?(input: PriorTerminationSettlement): Promise<PriorTerminationReceipt>;
 +}
 +
 +function unavailable(): never {
@@ -1665,8 +1696,7 @@ index 00000000..2122e693
 +export function createDevStackNativePlugin(owner?: ProtectedRunnerOwner) {
 +  let authorizeCore: ((input: { generation: string }) => Promise<boolean>) | undefined;
 +  const getOwner = () => owner && owner.ready?.() !== false ? owner : unavailable();
-+  function taskFor(params: PluginEnvironmentTaskParams) {
-+    const task = getOwner().find(params.taskId);
++  function taskFor(params: PluginEnvironmentTaskParams, task: ProtectedRunnerTask | undefined) {
 +    if (!task || params.driverKey !== DRIVER_KEY || params.lease.providerLeaseId !== task.id
 +        || params.taskId !== task.id || !matches(task, { companyId: params.companyId, environmentId: params.environmentId,
 +          issueId: params.issueId, agentId: params.agentId, runId: params.runId })) {
@@ -1674,10 +1704,39 @@ index 00000000..2122e693
 +    }
 +    return task;
 +  }
++  async function recoverPriorTermination(installed: ProtectedRunnerOwner, input: PriorTerminationSettlement) {
++    if (!installed.settlePriorTermination || !UUID.test(input.taskId) ||
++        !Object.values(input.scope).every(value => UUID.test(value))) unavailable();
++    const receipt = await installed.settlePriorTermination(input);
++    if (receipt.taskId !== input.taskId || receipt.runId !== input.scope.runId
++        || receipt.phase !== "interrupted" || receipt.executionStopped !== true || receipt.preparationStopped !== true
++        || (receipt.proof !== "never_staged" && receipt.proof !== "post_drain")
++        || receipt.proof === "post_drain" && input.leaseId === null
++        || ((input.operation === "complete" || input.operation === "retire") && receipt.retired !== true)
++        || (input.operation !== "credentials" || receipt.proof === "never_staged"
++          ? receipt.credential !== undefined
++          : receipt.credential !== null && !subscriptionFile(receipt.credential))) {
++      throw new Error("DevStack prior termination is unconfirmed");
++    }
++    return receipt;
++  }
++
 +  async function retire(params: PluginEnvironmentReleaseLeaseParams | PluginEnvironmentDestroyLeaseParams,
 +    release: boolean) {
 +    const owner = getOwner();
 +    const task = params.providerLeaseId && owner.find(params.providerLeaseId);
++    if (!task && params.providerLeaseId && params.driverKey === DRIVER_KEY) {
++      const metadata = params.leaseMetadata;
++      const scope = teardownScope(metadata);
++      if (scope?.taskId === params.providerLeaseId
++          && scope.environmentId === params.environmentId && scope.issueId === params.issueId) {
++        await recoverPriorTermination(owner, { operation: release ? "retire" : "stop",
++          taskId: params.providerLeaseId, scope: { companyId: params.companyId, environmentId: scope.environmentId,
++            issueId: scope.issueId, agentId: scope.agentId, runId: scope.runId },
++          leaseId: savedCoreLease(metadata) });
++        return { providerLeaseId: params.providerLeaseId, state: "stopped" as const };
++      }
++    }
 +    if (!task || task.id !== params.providerLeaseId || params.driverKey !== DRIVER_KEY
 +        || !matches(task, { companyId: params.companyId, environmentId: params.environmentId, issueId: params.issueId })) {
 +      throw new Error("DevStack teardown does not match the protected allocation");
@@ -1757,7 +1816,23 @@ index 00000000..2122e693
 +    async onEnvironmentTask(params) {
 +      const { operation } = params;
 +      const gate = operation.kind === "submit" ? checkFreshSubmit(params, operation) : undefined;
-+      const task = taskFor(params);
++      const installed = getOwner();
++      const currentTask = installed.find(params.taskId);
++      if (!currentTask && params.driverKey === DRIVER_KEY && params.lease.providerLeaseId === params.taskId
++          && params.environmentId && params.issueId && params.agentId && params.runId
++          && (operation.kind === "status" || operation.kind === "stop" ||
++              operation.kind === "complete" || operation.kind === "credentials")) {
++        const { companyId, environmentId, issueId, agentId, runId, taskId } = params;
++        const scope = { companyId, environmentId, issueId, agentId, runId };
++        const receipt = await recoverPriorTermination(installed, { operation: operation.kind, taskId, scope,
++          leaseId: savedCoreLease(params.lease.metadata),
++          ...(operation.kind === "credentials" ? { accountIdentity: operation.accountIdentity } : {}) });
++        if (operation.kind === "status") return { kind: "status", taskId, phase: receipt.phase,
++          executionStopped: true, preparationStopped: true, sessionStateAvailable: false };
++        if (operation.kind === "credentials") return { kind: "credentials", taskId, credential: receipt.credential ?? null };
++        return { kind: "accepted", taskId };
++      }
++      const task = taskFor(params, currentTask);
 +      const taskId = task.id;
 +      switch (operation.kind) {
 +        case "describe":
@@ -1899,10 +1974,10 @@ index 00000000..6d9f132d
 +export default manifest;
 diff --git a/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts b/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts
 new file mode 100644
-index 00000000..d45cc922
+index 00000000..ee0105b9
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,267 @@
 +import { Socket } from "node:net";
 +import type { PluginEnvironmentPreparedLaunch, PluginEnvironmentRunnerLaunchRequirements, PluginRunnerQualification,
 +  PluginRunnerQualificationResult } from "@paperclipai/plugin-sdk";
@@ -2106,6 +2181,11 @@ index 00000000..d45cc922
 +  find(taskId: string) {
 +    return [this.#current, this.#previous].find(task => task?.id === taskId);
 +  }
++
++  settlePriorTermination(input: Parameters<NonNullable<ProtectedRunnerOwner["settlePriorTermination"]>>[0]) {
++    return this.request<Awaited<ReturnType<NonNullable<ProtectedRunnerOwner["settlePriorTermination"]>>>>(
++      "settle_prior_termination", input);
++  }
 +}
 +
 +class BoundTask implements ProtectedRunnerTask {
@@ -2223,10 +2303,10 @@ index 0000000000000000000000000000000000000000..a75b6f2b3b3ae0e4abf0648cdbc1a8fd
 +runWorker(createDevStackNativePlugin(owner), import.meta.url);
 diff --git a/packages/plugins/sandbox-providers/devstack-native/test/lifecycle.test.mjs b/packages/plugins/sandbox-providers/devstack-native/test/lifecycle.test.mjs
 new file mode 100644
-index 00000000..49e86b34
+index 00000000..3dab59ce
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/devstack-native/test/lifecycle.test.mjs
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,345 @@
 +import assert from "node:assert/strict";
 +import { createHash, randomUUID } from "node:crypto";
 +import { mkdtemp, rm } from "node:fs/promises";
@@ -2266,11 +2346,18 @@ index 00000000..49e86b34
 +      configurationId, projectIds: [projectId], provider: "openai",
 +    })).digest("hex") };
 +  const calls = { authorize: 0, launches: 0, stops: 0, completes: 0 };
++  const recovered = [];
 +  let phase = "preparing";
 +  let confirmed = true;
 +  let receiptId = taskId;
 +  let checkpoint = "ready";
 +  let ownerReady = true;
++  let lostTask = false;
++  let recoveredRetired = true;
++  let recoveryProof = "never_staged";
++  let recoveredCredential;
++  let receivedPostDrainSnapshot = false;
++  let completedPostDrainCopyback = false;
 +  const task = {
 +    id: taskId, scope, expiresAt: Date.now() + 15_000, prepared: null,
 +    async prepare(project, requirements, accountIdentity) {
@@ -2326,7 +2413,30 @@ index 00000000..49e86b34
 +      if (cap !== null) task.expiresAt = cap;
 +      return task;
 +    },
-+    find(id) { return task.id === id ? task : undefined; },
++    find(id) { return !lostTask && task.id === id ? task : undefined; },
++    async settlePriorTermination(input) {
++      assert.equal(lostTask, true);
++      assert.equal(input.taskId, taskId);
++      assert.equal(input.leaseId, leaseId);
++      assert.deepEqual(input.scope, scope);
++      if (input.operation === "credentials") assert.equal(input.accountIdentity, "fixture-account");
++      recovered.push(input.operation);
++      const receipt = { phase: "interrupted", taskId, runId: scope.runId, proof: recoveryProof,
++        executionStopped: true, preparationStopped: true, retired: recoveredRetired };
++      if (recoveryProof === "post_drain") {
++        if (input.operation === "credentials") {
++          receivedPostDrainSnapshot ||= recoveredCredential?.content === managedFile("fixture-rotated").content;
++          return { ...receipt, credential: recoveredCredential };
++        }
++        if (input.operation === "complete") {
++          if (!receivedPostDrainSnapshot) throw new Error("Fixture writeback is pending");
++          completedPostDrainCopyback = true;
++        }
++        if (input.operation === "retire" && !completedPostDrainCopyback) throw new Error("Fixture writeback is pending");
++        return { ...receipt, retired: completedPostDrainCopyback };
++      }
++      return receipt;
++    },
 +  };
 +  const stdin = new PassThrough(), stdout = new PassThrough();
 +  const host = startWorkerRpcHost({ plugin: createDevStackNativePlugin(owner), stdin, stdout });
@@ -2384,8 +2494,14 @@ index 00000000..49e86b34
 +    assert.ok(response.result, JSON.stringify(response.error));
 +    return parseEnvironmentTaskResult(operation, taskId, response.result);
 +  };
-+  const retire = method => call(method, { ...base, providerLeaseId: taskId });
-+  return { result, invoke, retire, submit, identity, taskId, gate, calls,
++  const retire = (method, patch) => call(method, { ...base, providerLeaseId: taskId, ...patch });
++  const metadata = { runnerTaskTeardownScope: {
++    taskId, issueId: scope.issueId, agentId: scope.agentId, runId: scope.runId, environmentId: scope.environmentId,
++  }, runnerTaskIdentity: { leaseId } };
++  return { result, invoke, retire, submit, identity, taskId, gate, calls, metadata, recovered,
++    loseTask: () => { lostTask = true; },
++    setRecoveredRetirement: confirmed => { recoveredRetired = confirmed; },
++    setPostDrainCredential: credential => { recoveryProof = "post_drain"; recoveredCredential = credential; },
 +    setReceipt: (id, ok = true) => { receiptId = id; confirmed = ok; },
 +    suspend: () => { checkpoint = "suspended"; } };
 +}
@@ -2481,6 +2597,60 @@ index 00000000..49e86b34
 +  assert.deepEqual((await f.result({ kind: "credentials", accountIdentity })).credential, managedFile("fixture-rotated"));
 +  await f.result({ kind: "complete" });
 +  assert.equal((await f.retire("environmentReleaseLease")).result.state, "stopped");
++});
++
++test("a replacement owner destroys an exact unstarted lease without submitting or inventing cleanup", { timeout: 15000 }, async t => {
++  const f = await installedFixture(t);
++  f.loseTask();
++  // Core may already know an undispatched task never started. It can go
++  // directly to Destroy; that operation must really confirm retirement.
++  f.setRecoveredRetirement(false);
++  assert.match((await f.retire("environmentDestroyLease", { leaseMetadata: f.metadata })).error.message,
++    /prior termination is unconfirmed/);
++  f.setRecoveredRetirement(true);
++  for (let attempt = 0; attempt < 2; attempt++) {
++    assert.deepEqual((await f.retire("environmentDestroyLease", { leaseMetadata: f.metadata })).result,
++      { providerLeaseId: f.taskId, state: "stopped" });
++  }
++  assert.equal((await f.result({ kind: "status" }, {
++    lease: { providerLeaseId: f.taskId, metadata: f.metadata },
++  })).executionStopped, true);
++  assert.equal((await f.result({ kind: "credentials", accountIdentity: "fixture-account" }, {
++    lease: { providerLeaseId: f.taskId, metadata: f.metadata },
++  })).credential, null);
++  assert.ok((await f.invoke({ kind: "connection" })).error);
++  assert.ok((await f.retire("environmentDestroyLease", { leaseMetadata: {
++    ...f.metadata, runnerTaskTeardownScope: { ...f.metadata.runnerTaskTeardownScope, taskId: randomUUID() },
++  } })).error);
++  assert.deepEqual(f.recovered, ["retire", "retire", "retire", "status", "credentials"]);
++  assert.equal(f.calls.launches, 0);
++  assert.equal(f.calls.authorize, 0);
++});
++
++
++test("the replacement SDK returns only an exact post-drain credential before Complete and Destroy", { timeout: 15000 }, async t => {
++  const f = await installedFixture(t);
++  const scope = { lease: { providerLeaseId: f.taskId, metadata: f.metadata } };
++  const expected = managedFile("fixture-rotated");
++  const credentials = { kind: "credentials", accountIdentity: "fixture-account" };
++  f.loseTask();
++  f.setPostDrainCredential({ ...expected, content: '{"OPENAI_API_KEY":"synthetic"}' });
++  assert.equal((await f.result({ kind: "status" }, scope)).phase, "interrupted");
++  assert.match((await f.invoke(credentials, scope)).error.message, /prior termination is unconfirmed/);
++  assert.match((await f.invoke({ kind: "complete" }, scope)).error.message, /writeback is pending/);
++  assert.match((await f.retire("environmentDestroyLease", { leaseMetadata: f.metadata })).error.message,
++    /writeback is pending/);
++  f.setPostDrainCredential(expected);
++  assert.ok((await f.invoke(credentials)).error, "a missing saved Core lease must not expose the snapshot");
++  assert.ok((await f.invoke({ ...credentials, accountIdentity: "different-account" }, scope)).error);
++  assert.deepEqual((await f.result(credentials, scope)).credential, expected);
++  assert.deepEqual(await f.result({ kind: "complete" }, scope), { kind: "accepted", taskId: f.taskId });
++  for (let attempt = 0; attempt < 2; attempt++) {
++    assert.equal((await f.retire("environmentDestroyLease", { leaseMetadata: f.metadata })).result.state, "stopped");
++  }
++  assert.ok((await f.invoke({ kind: "connection" }, scope)).error);
++  assert.equal(f.calls.launches, 0);
++  assert.equal(f.calls.authorize, 0);
 +});
 diff --git a/packages/plugins/sandbox-providers/devstack-native/test/project-id.test.mjs b/packages/plugins/sandbox-providers/devstack-native/test/project-id.test.mjs
 new file mode 100644

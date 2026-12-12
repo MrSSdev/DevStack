@@ -52,9 +52,33 @@ class InstalledPanel:
         if request.method == 'POST' and path == MAINTENANCE:
             self.maintenance_posts.append(request)
         elif request.method == 'POST' and path in (STOP, ACCESS, MAPPING):
-            self.mutations.append((path, request.post_data_json,
-                                   request.header_value('origin') == ORIGIN,
-                                   request.header_value('x-csrf-token') == self.csrf))
+            # header_value() asks the driver for raw headers and can yield to
+            # the response waiter. Capture the request before any such wait.
+            self.mutations.append(request)
+
+    def verify_mutation(self, start, response, path, target):
+        request = response.request
+        sent = self.mutations[start:]
+        try:
+            body = request.post_data_json
+        except (PlaywrightError, ValueError):
+            body = None
+        fields = {key: isinstance(body, dict) and key in body and body[key] == expected
+                  for key, expected in target.items()}
+        observed = {
+            'path': path,
+            'status': response.status,
+            'post_count': len(sent),
+            'response_is_observed_request': len(sent) == 1 and sent[0] is request,
+            'post_path_verified': request.method == 'POST' and urlsplit(request.url).path == path,
+            'body_fields_verified': fields,
+            'body_keys_verified': isinstance(body, dict) and body.keys() == target.keys(),
+            'origin_verified': request.header_value('origin') == ORIGIN,
+            'csrf_verified': request.header_value('x-csrf-token') == self.csrf,
+        }
+        assert (observed['response_is_observed_request'] and observed['post_path_verified']
+                and observed['body_keys_verified'] and all(fields.values())
+                and observed['origin_verified'] and observed['csrf_verified']), observed
 
     def record(self, event):
         self.events.append(event)
@@ -118,7 +142,7 @@ class InstalledPanel:
         assert reply['ok'] is True
         keys = (*target, 'settlement', 'outcome')
         assert {key: reply['result'][key] for key in keys} == {**target, 'settlement': 'confirmed', 'outcome': 'stopped'}
-        assert self.mutations[start:] == [(STOP, target, True, True)]
+        self.verify_mutation(start, response, STOP, target)
         expect(self.dialog).to_have_count(0)
         expect(self.sessions.get_by_role('heading', name='Sesje agentów', exact=True)).to_be_focused()
         expect(self.sessions.get_by_text(target['run_id'], exact=True)).to_have_count(0)
@@ -187,7 +211,7 @@ class InstalledPanel:
         assert result['drain'] in ('confirmed', 'not_required')
         if repeating:
             assert result['drain'] == 'confirmed'
-        assert self.mutations[start:] == [(ACCESS, target, True, True)]
+        self.verify_mutation(start, response, ACCESS, target)
         expect(saved).to_contain_text(PROFILE_LABELS[target['profile']])
         self.record({'case': 'keyboard-cap', 'width': width, 'target': target,
                      'cap': result['cap'], 'drain': result['drain'], 'csrf_verified': True, 'origin_verified': True})
@@ -250,7 +274,7 @@ class InstalledPanel:
         assert result['cap']['profile'] == 'developer' and result['cap']['services'] == target['services']
         assert result['cap']['revision'] != target['previous_revision']
         assert result['drain'] == ('not_required' if enabled else 'confirmed')
-        assert self.mutations[start:] == [(ACCESS, target, True, True)]
+        self.verify_mutation(start, response, ACCESS, target)
         expect(saved).to_contain_text(PROFILE_LABELS['developer'])
         if enabled:
             self.service_state(target['project_id'], service, True, 'Nieaktywne', width)
@@ -320,7 +344,7 @@ class InstalledPanel:
                 button.press('Enter')
             response = received.value
             target = {'project_id': project, 'paperclip_project_id': remote_id, 'previous_revision': revision}
-            assert self.mutations[before:] == [(MAPPING, target, True, True)]
+            self.verify_mutation(before, response, MAPPING, target)
             assert response.status == 200 and response.json()['ok'] is True
             result = response.json()['result']
             assert {key: result[key] for key in ('state', 'project_id', 'paperclip_project_id')} == {
@@ -342,7 +366,8 @@ class InstalledPanel:
                                        and response.request.method == 'POST') as received:
             dialog.get_by_role('button', name='Potwierdź przydział', exact=True).press('Enter')
         response = received.value
-        assert response.status == 200 and self.mutations[before:] == [(ACCESS, target, True, True)]
+        self.verify_mutation(before, response, ACCESS, target)
+        assert response.status == 200, ('native activation', response.status)
         receipt = response.json()['result']
         assert receipt['state'] == 'confirmed' and receipt['grant'] == 'authorized' and receipt['cap'] == cap
         expect(self.access.get_by_text('Przydział lokalny: aktywny.', exact=True)).to_be_visible()

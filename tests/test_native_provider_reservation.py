@@ -890,6 +890,7 @@ class PendingNativeStartTests(unittest.TestCase):
         client.settimeout(3)
         with (server, client, client.makefile('rb') as replies, ThreadPoolExecutor(max_workers=1) as pool,
               patch.object(owner, 'expected_core'), patch.object(owner, 'Allocation', return_value=target),
+              patch.object(owner, 'protected_never_staged', return_value=None),
               patch.object(owner, 'journal_event'), patch.object(native, 'launch_runner') as launch):
             worker = pool.submit(owner.serve, server, target.settings)
 
