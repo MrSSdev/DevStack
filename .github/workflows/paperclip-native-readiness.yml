@@ -82,6 +82,25 @@ jobs:
               throw new Error("Every scoped owner-recovery assertion must run and pass: " + name);
           }
           JS
+      - name: Restore and verify the stock pinned Paperclip source
+        run: |
+          paperclip="$RUNNER_TEMP/paperclip"
+          stock_pin=integrations/paperclip/native-readiness.pin
+          owner_pin=integrations/paperclip/owner-recovery.pin
+          owner_patch=integrations/paperclip/owner-recovery.patch
+          stock_tree=$(awk '$1 == "tree" { print $2 }' "$stock_pin")
+          owner_base=$(awk '$1 == "native_base_tree" { print $2 }' "$owner_pin")
+          owner_tree=$(awk '$1 == "tree" { print $2 }' "$owner_pin")
+          owner_digest=$(awk '$1 == "overlay_sha256" { print $2 }' "$owner_pin")
+          test "$owner_base" = "$stock_tree"
+          printf '%s  %s\n' "$owner_digest" "$owner_patch" | sha256sum --check
+          test "$(git -C "$paperclip" write-tree)" = "$owner_tree"
+          git -C "$paperclip" diff --quiet --
+          # Keep the built Runner/dependencies; only remove the verified owner-only source files.
+          git -C "$paperclip" apply --reverse --index "$GITHUB_WORKSPACE/$owner_patch"
+          test "$(git -C "$paperclip" write-tree)" = "$stock_tree"
+          git -C "$paperclip" diff --quiet --
+          printf 'Verified stock Paperclip source tree %s\n' "$stock_tree"
       - name: Run stock StdIO RO and installed native PHP login-shell regressions
         run: |
           set -Eeuo pipefail
