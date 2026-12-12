@@ -88,7 +88,46 @@ function Get-DevStackInstalledPanelHost {
     } catch { return $null }
 }
 
-function New-DevStackToastXml($Event, [string]$PanelHost = (Get-DevStackInstalledPanelHost)) {
+# The installed Edge AppX manifest identifies the origin by Chromium's
+# double-SHA256 app ID for https://devstack.local/ (the existing manifest id).
+# The name only narrows discovery; it does not identify a trusted origin.
+function Test-DevStackCanonicalPwa([xml]$Manifest, [string]$Name) {
+    if ($Name -cnotmatch '\Adevstack\.local-[a-fA-F0-9]{8}\z') { return $false }
+    $namespaces = [Xml.XmlNamespaceManager]::new($Manifest.NameTable)
+    $namespaces.AddNamespace('p', 'http://schemas.microsoft.com/appx/manifest/foundation/windows10')
+    $namespaces.AddNamespace('u', 'http://schemas.microsoft.com/appx/manifest/uap/windows10/10')
+    $identity = $Manifest.SelectSingleNode('/p:Package/p:Identity', $namespaces)
+    $hostDependency = $Manifest.SelectSingleNode('/p:Package/p:Dependencies/u:HostRuntimeDependency[@Name="Microsoft.MicrosoftEdge.Stable"][@Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US"]', $namespaces)
+    $apps = $Manifest.SelectNodes('/p:Package/p:Applications/p:Application', $namespaces)
+    if ($null -eq $identity -or $identity.GetAttribute('Name') -cne $Name -or
+        $null -eq $hostDependency -or $apps.Count -ne 1) { return $false }
+    $app = $apps.Item(0)
+    $uap10 = $namespaces.LookupNamespace('u')
+    if ($app.GetAttribute('HostId', $uap10) -cne 'PWA') { return $false }
+    $ids = @(($app.GetAttribute('Parameters', $uap10) -split '\s+') | Where-Object { $_ -clike '--app-id*' })
+    if ($ids.Count -ne 1 -or $ids[0] -cne '--app-id=onaepklmjokdbcpklnlobddmigncphki') { return $false }
+    return $null -ne $app.SelectSingleNode('p:Extensions/*[local-name()="Extension"][@Category="windows.protocol"]/*[local-name()="Protocol"][@Name="web+devstack"]', $namespaces)
+}
+
+function Get-DevStackCanonicalPwaTarget {
+    try {
+        $targets = @(
+            foreach ($package in Get-AppxPackage -Name 'devstack.local-*' -ErrorAction Stop) {
+                if ($package.Status.ToString() -cne 'Ok' -or
+                    $package.PackageFamilyName -cnotmatch '\Adevstack\.local-[a-fA-F0-9]{8}_[a-z0-9]{13}\z') { continue }
+                if ((($package.PackageFamilyName -split '_', 2)[0]) -cne $package.Name) { continue }
+                try {
+                    $manifest = Get-AppxPackageManifest -Package $package.PackageFullName -ErrorAction Stop
+                    if (Test-DevStackCanonicalPwa $manifest $package.Name) { $package.PackageFamilyName }
+                } catch { <# Unverifiable package is not a launch target. #> }
+            }
+        )
+        if ($targets.Count -eq 1) { return $targets[0] }
+    } catch { <# Rendering still works if no local AppX query is available. #> }
+    return $null
+}
+
+function New-DevStackToastXml($Event, [string]$PanelHost = (Get-DevStackInstalledPanelHost), [AllowEmptyString()][string]$PwaTarget = '') {
     if ($PanelHost -cne 'devstack.local') { throw 'DevStack panel origin is not available.' }
     $route = switch -CaseSensitive ($Event.category) {
         'mail' {
@@ -114,13 +153,18 @@ function New-DevStackToastXml($Event, [string]$PanelHost = (Get-DevStackInstalle
     } else {
         'Zobacz szczegoly w DevStack.'
     }
-    # The shared PWA scheme cannot prove which origin Windows will open.
-    $launch = 'https://devstack.local/#' + $route + '?notice=' + $Event.id
-
-    # Use protocol activation so Windows can open the URL after this process exits.
+    $suffix = $route + '?notice=' + $Event.id
+    $launch = 'https://devstack.local/#' + $suffix
+    $targetAttribute = ''
+    if ($PwaTarget -cmatch '\Adevstack\.local-[a-fA-F0-9]{8}_[a-z0-9]{13}\z') {
+        # Windows activates the exact installed PWA on a body click, after
+        # this process exits. Never emit an unqualified shared protocol.
+        $launch = 'web+devstack://open' + $suffix
+        $targetAttribute = ' protocolActivationTargetApplicationPfn="' + [Security.SecurityElement]::Escape($PwaTarget) + '"'
+    }
     return (
-        '<toast activationType="protocol" launch="{0}"><visual><binding template="ToastGeneric"><text>{1}</text><text>{2}</text></binding></visual></toast>' -f
-        [Security.SecurityElement]::Escape($launch), [Security.SecurityElement]::Escape($title), [Security.SecurityElement]::Escape($message)
+        '<toast activationType="protocol" launch="{0}"{1}><visual><binding template="ToastGeneric"><text>{2}</text><text>{3}</text></binding></visual></toast>' -f
+        [Security.SecurityElement]::Escape($launch), $targetAttribute, [Security.SecurityElement]::Escape($title), [Security.SecurityElement]::Escape($message)
     )
 }
 
@@ -160,7 +204,9 @@ if (-not (Test-Path -LiteralPath $registration)) {
 
 $event = Read-DevStackNotice
 $xml = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime]::new()
-$xml.LoadXml((New-DevStackToastXml $event))
+$panel = Get-DevStackInstalledPanelHost
+if ($panel -cne 'devstack.local') { throw 'DevStack panel origin is not available.' }
+$xml.LoadXml((New-DevStackToastXml $event $panel (Get-DevStackCanonicalPwaTarget)))
 $toast = [Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType = WindowsRuntime]::new($xml)
 
 # Reuse the same tag for the same journal event without sharing tags across categories.
