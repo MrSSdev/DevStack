@@ -184,6 +184,10 @@ stage_dir="$(mktemp -d /opt/.devstack-stage.XXXXXXXX)"
 prior_dir="$stage_dir.previous"
 clean_prior_dir="$stage_dir.previous-clean"
 old_moved=0
+payload_before_rename=''
+staged_payload_before_rename=''
+rollback_unit_digest=''
+next_unit_digest=''
 helper_stopped=0
 notice_units_created=0
 core_unit_changed=0
@@ -262,8 +266,14 @@ else:
 PYTHON
 }
 
+payload_identity() {
+  local path="$1"
+  [[ -d "$path" && ! -L "$path" ]] && stat -c '%d:%i:%u:%g:%a' -- "$path"
+}
+
 rollback() {
   local status="$1" code_restored=0 hosts_ready=1 helper_unit_restored=1 browser_restored=0 browser_tools
+  local before_swap=0 moved_to_prior=0
   trap - ERR INT TERM
   set +e
   # The first rename can fail while this descriptor still owns the project
@@ -271,27 +281,29 @@ rollback() {
   # directory restore; keep the outer executor lock until acceptance.
   flock -u "$project_lock_fd"
   if [[ -n "$unit_tmp" ]]; then rm -f -- "$unit_tmp"; fi
+  # old_moved is armed before mv so a signal cannot hide a completed rename.
+  # The directory identities distinguish that case from a failed first mv.
+  if [[ "$old_moved" -eq 1 && -n "$payload_before_rename" &&
+        "$(payload_identity "$prior_dir")" == "$payload_before_rename" ]] &&
+     { [[ ! -e /opt/devstack && ! -L /opt/devstack ]] ||
+       [[ -n "$staged_payload_before_rename" &&
+          "$(payload_identity /opt/devstack)" == "$staged_payload_before_rename" ]]; }; then
+    moved_to_prior=1
+  elif [[ ! -e "$prior_dir" && ! -L "$prior_dir" ]] &&
+       { [[ "$old_moved" -eq 0 ]] ||
+         { [[ -n "$payload_before_rename" && "$(payload_identity /opt/devstack)" == "$payload_before_rename" ]] &&
+           /usr/bin/python3 -I -S "$baseline_tool" verify-update-source "$source_snapshot"; }; }; then
+    before_swap=1
+  else
+    echo 'CRITICAL: previous Core directory identity is unconfirmed; inspect the protected backup.' >&2
+    hosts_ready=0
+    helper_unit_restored=0
+  fi
   if [[ "$core_unit_changed" -eq 1 ]]; then
     # The old daemon does not report watchdog progress. Restore the prior
     # configuration before starting it, but retain the cache-free entrypoint.
-    if ! restore_helper_unit; then
+    if [[ "$moved_to_prior" -ne 1 ]] || ! restore_helper_unit; then
       echo 'CRITICAL: previous helper unit restoration failed; inspect the protected backup.' >&2
-      hosts_ready=0
-      helper_unit_restored=0
-    fi
-  elif [[ "$helper_stopped" -eq 1 && "$old_moved" -eq 0 &&
-          -f "$backup_dir/devstackd.service.next" && -f "$backup_dir/devstackd.service.rollback" ]]; then
-    # The stop succeeded but the final pre-swap check refused the update.
-    # Normalize only the exact old unit that we already verified and staged.
-    if helper_unit_is_protected &&
-       cmp -s "$unit_path" "$backup_dir/devstackd.service.before" &&
-       [[ "$(systemctl show -p ActiveState --value devstackd.service)" == inactive &&
-          "$(systemctl show -p MainPID --value devstackd.service)" == 0 &&
-          "$(systemctl show -p ControlPID --value devstackd.service)" == 0 ]] &&
-       restore_helper_unit; then
-      echo 'Restored the verified previous helper unit after a pre-swap abort.' >&2
-    else
-      echo 'CRITICAL: previous helper unit restoration failed before code swap; inspect the protected backup.' >&2
       hosts_ready=0
       helper_unit_restored=0
     fi
@@ -326,7 +338,7 @@ rollback() {
       echo 'Could not restore the previous protected local route; inspect the retained backup.' >&2
     fi
   fi
-  if [[ "$old_moved" -eq 1 && -d "$prior_dir" ]]; then
+  if [[ "$moved_to_prior" -eq 1 ]]; then
     echo 'UPDATE FAILED — restoring previous installed application...' >&2
     # A starting Python helper can recreate the old directory while
     # writing its import cache if it runs between the two renames.
@@ -348,6 +360,30 @@ rollback() {
     flock -u "$project_lock_fd"
     if [[ -d "$prior_dir" ]]; then
       echo 'CRITICAL: automatic rollback failed; restore from protected backup!' >&2
+    fi
+    if [[ "$code_restored" -ne 1 ]]; then
+      hosts_ready=0
+      helper_unit_restored=0
+    fi
+  fi
+  if [[ "$helper_stopped" -eq 1 && "$core_unit_changed" -eq 0 &&
+        ( "$before_swap" -eq 1 || "$code_restored" -eq 1 ) && -n "$next_unit_digest" ]]; then
+    # Normalize only the exact old unit that we already verified and staged.
+    if helper_unit_is_protected &&
+       cmp -s "$unit_path" "$backup_dir/devstackd.service.before" &&
+       [[ -f "$backup_dir/devstackd.service.next" && ! -L "$backup_dir/devstackd.service.next" &&
+          "$(sha256sum < "$backup_dir/devstackd.service.next")" == "$next_unit_digest" ]] &&
+       [[ "$(systemctl show -p ActiveState --value devstackd.service)" == inactive &&
+          "$(systemctl show -p MainPID --value devstackd.service)" == 0 &&
+          "$(systemctl show -p ControlPID --value devstackd.service)" == 0 ]] &&
+       restore_helper_unit; then
+      if [[ "$before_swap" -eq 1 ]]; then
+        echo 'Restored the verified previous helper unit after a pre-swap abort.' >&2
+      fi
+    else
+      echo 'CRITICAL: previous helper unit restoration failed; inspect the protected backup.' >&2
+      hosts_ready=0
+      helper_unit_restored=0
     fi
   fi
   if [[ "$helper_stopped" -eq 1 ]]; then
@@ -378,7 +414,7 @@ rollback() {
   if [[ "$notice_timer_was_active" -eq 1 ]]; then systemctl start devstack-notifications.timer; fi
   if [[ -d "$stage_dir" ]]; then rm -rf -- "$stage_dir"; fi
   if [[ -d "$stage_dir.failed" ]]; then rm -rf -- "$stage_dir.failed"; fi
-  if [[ ! -d "$prior_dir" && -d "$clean_prior_dir" ]]; then rm -rf -- "$clean_prior_dir"; fi
+  if [[ "$before_swap" -eq 1 && -d "$clean_prior_dir" ]]; then rm -rf -- "$clean_prior_dir"; fi
   flock -u "$executor_lock_fd"
   if [[ "$hosts_ready" -eq 1 && ( "$code_restored" -eq 1 || "$browser_restored" -eq 1 ) ]]; then
     browser_step /opt/devstack notify || echo 'Could not request the existing Windows Hosts task after rollback.' >&2
@@ -515,6 +551,7 @@ helper_unit_changed() {
 restore_helper_unit() {
   local source="$backup_dir/devstackd.service.rollback"
   [[ -f "$source" && ! -L "$source" && "$(stat -c '%u:%g:%a:%h' -- "$source")" == 0:0:600:1 ]] &&
+    [[ -n "$rollback_unit_digest" && "$(sha256sum < "$source")" == "$rollback_unit_digest" ]] &&
     helper_unit_changed "$source"
 }
 
@@ -551,8 +588,10 @@ if ! cmp -s "$unit_path" "$new_unit"; then
     false
   fi
   cp -a -- "$unit_path" "$backup_dir/devstackd.service.before"
+  rollback_unit_digest="$(sha256sum < "$rollback_unit")"
   # Retain this copy across the payload rename.
   install -m 0600 -o root -g root "$new_unit" "$backup_dir/devstackd.service.next"
+  next_unit_digest="$(sha256sum < "$backup_dir/devstackd.service.next")"
 fi
 # Capture an already verified browser for rollback and re-witness it rather
 # than rebuilding its certificates. The legacy migration happens last.
@@ -605,6 +644,10 @@ if [[ -z "$baseline_id" ]] && ! /usr/bin/python3 -I -S "$baseline_tool" check-cl
   flock -u "$project_lock_fd"
   false
 fi
+[[ ! -e "$prior_dir" && ! -L "$prior_dir" ]]
+payload_before_rename="$(payload_identity /opt/devstack)"
+staged_payload_before_rename="$(payload_identity "$stage_dir")"
+[[ -n "$payload_before_rename" && -n "$staged_payload_before_rename" ]]
 old_moved=1
 mv -T -- /opt/devstack "$prior_dir"
 mv -T -- "$stage_dir" /opt/devstack
