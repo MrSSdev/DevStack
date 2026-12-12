@@ -94,8 +94,9 @@ jobs:
           trap 'unlink "$tsconfig"; sudo find "$fixture" -xdev -depth -delete' EXIT
           sudo chmod go-w /opt
           sudo chmod 0755 "$fixture"
-          # Copy fixture dependencies without changing ownership of the pnpm store.
-          sudo rsync -rlpt --chown=root:root --exclude=.git --exclude=target "$paperclip/" "$fixture/app/"
+          # Protect staged directories even when the runner checkout has group-write bits.
+          # Preserve symlinks without changing ownership of the pnpm store.
+          sudo rsync -rlpt --chown=root:root --chmod=Dgo-w --exclude=.git --exclude=target "$paperclip/" "$fixture/app/"
           cat >"$tsconfig" <<'JSON'
           {"extends":"./tsconfig.build.json","include":["src/devstack-recover-owner.ts","src/auth/devstack-owner-recovery.ts","src/auth/devstack-owner-recovery-input.ts"],"compilerOptions":{"outDir":"./dist-owner-recovery-fixture"}}
           JSON
