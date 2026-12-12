@@ -6,7 +6,7 @@ from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 SOURCE = Path(__file__).resolve().parents[1] / 'integrations/paperclip/recover-owner'
 spec = spec_from_loader('fixed_recovery', SourceFileLoader('fixed_recovery', str(SOURCE)))
@@ -100,6 +100,24 @@ class NativeJobCommand(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs['request'], payload)
 
 
+class DiagnosticSink(unittest.TestCase):
+    def test_fixed_fields_and_nonblocking_sink_failure(self):
+        journal = Mock()
+        with patch.object(launcher.socket, 'socket') as create:
+            create.return_value.__enter__.return_value = journal
+            launcher.report_failure('core_cgroup', 'not_started')
+            create.assert_called_once_with(launcher.socket.AF_UNIX,
+                                           launcher.socket.SOCK_DGRAM | launcher.socket.SOCK_NONBLOCK)
+            journal.sendto.assert_called_once_with(
+                b'SYSLOG_IDENTIFIER=devstack-paperclip-owner-recovery\n'
+                b'MESSAGE=Paperclip owner recovery failed\n'
+                b'DEVSTACK_RECOVERY_STAGE=core_cgroup\nDEVSTACK_RECOVERY_WRITE=not_started\n',
+                '/run/systemd/journal/socket',
+            )
+            journal.sendto.side_effect = BlockingIOError
+            launcher.report_failure('core_cgroup', 'not_started')
+
+
 class Bridge:
     def __init__(self):
         self.admission_state = INITIAL.copy()
@@ -181,6 +199,7 @@ class Model(unittest.TestCase):
         base = Path(self.tmp.name)
         self.witness = base / 'restore.json'
         self.bridge = Bridge()
+        self.diagnostic = Mock()
         self.board = type('Board', (), {
             'operation_lock': self.bridge.lock,
             'inventory': lambda _, __: [1] if self.bridge.pending else [],
@@ -200,7 +219,7 @@ class Model(unittest.TestCase):
         })()
         patches = patch.multiple(
             launcher,
-            WITNESS=self.witness, RUNTIME=base, read_runtime=lambda: {'test': 'fixture'},
+            WITNESS=self.witness, RUNTIME=base, report_failure=self.diagnostic, read_runtime=lambda: {'test': 'fixture'},
             capture=lambda *_: {name: self.bridge.properties(name) for name in (*launcher.RESTARTABLE, launcher.DB)},
             native_job=self.bridge.native, database_endpoint=self.bridge.endpoint, quiesce=launcher.quiesce, properties=self.bridge.properties,
             systemctl=self.bridge.system, cgroup_empty=self.bridge.group, healthy=self.bridge.health,
@@ -241,8 +260,39 @@ class Model(unittest.TestCase):
         with self.assertRaises(launcher.Refused):
             self.perform()
         self.assertNotIn(('db-update', 'local'), self.bridge.actions)
+        self.diagnostic.assert_called_once_with('core_cgroup', 'not_started')
         self.assertEqual(self.bridge.state[launcher.CORE], 'active')
         self.assertEqual(self.bridge.admission_state['mode'], 'open')
+
+    def test_stopped_core_with_nonzero_control_pid_refuses_and_restores(self):
+        def properties(unit):
+            item = self.bridge.properties(unit)
+            if unit == launcher.CORE and item['ActiveState'] == 'inactive':
+                item['ControlPID'] = '8'
+            return item
+
+        with patch.object(launcher, 'properties', side_effect=properties), self.assertRaises(launcher.Refused):
+            self.perform()
+        self.diagnostic.assert_called_once_with('core_inactive', 'not_started')
+        self.assertNotIn(('db-update', 'local'), self.bridge.actions)
+        self.assertEqual([unit for action, unit in self.bridge.actions if action == 'start'],
+                         list(launcher.RESTARTABLE))
+        self.assertFalse(self.witness.exists())
+
+    def test_post_stop_admission_refusal_does_not_dispatch_write(self):
+        require_fence = launcher.require_owned_fence
+
+        def check(saved, board):
+            if self.bridge.state[launcher.CORE] == 'inactive':
+                raise launcher.Refused('synthetic post-stop refusal')
+            require_fence(saved, board)
+
+        with patch.object(launcher, 'require_owned_fence', side_effect=check), self.assertRaises(launcher.Refused):
+            self.perform()
+        self.diagnostic.assert_called_once_with('fence_after_stop', 'not_started')
+        self.assertNotIn(('db-update', 'local'), self.bridge.actions)
+        self.assertEqual(self.bridge.state[launcher.CORE], 'active')
+        self.assertFalse(self.witness.exists())
 
     def test_database_listener_is_observed_only_in_verified_mainpid_namespace(self):
         fixture = Path(self.tmp.name)
@@ -265,6 +315,7 @@ class Model(unittest.TestCase):
         with self.assertRaises(launcher.Refused):
             self.perform()
         self.assertNotIn(('db-update', 'local'), self.bridge.actions)
+        self.diagnostic.assert_called_once_with('database_endpoint_before_write', 'not_started')
         self.assertEqual(self.bridge.state[launcher.CORE], 'active')
 
     def test_unknown_commit_restores_exact_subset_and_previously_off_stays_off(self):
@@ -273,6 +324,7 @@ class Model(unittest.TestCase):
         self.bridge.refuse_after_quiescence = True
         with self.assertRaises(launcher.Refused):
             self.perform()
+        self.diagnostic.assert_called_once_with('write_dispatch_or_receipt', 'unconfirmed')
         self.assertNotIn(('start', launcher.BRIDGE), self.bridge.actions)
         self.assertIn(('start', launcher.CORE), self.bridge.actions)
         self.assertEqual(self.bridge.admission_state['revision'], '4' * 32)
@@ -295,6 +347,7 @@ class Model(unittest.TestCase):
         self.bridge.unhealthy = True
         with self.assertRaises(launcher.Refused):
             self.perform()
+        self.diagnostic.assert_called_once_with('restore', 'confirmed')
         self.assertTrue(self.witness.exists())
         self.assertEqual(self.bridge.admission_state['mode'], 'off')
         self.bridge.unhealthy = False

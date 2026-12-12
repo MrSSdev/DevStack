@@ -8,6 +8,7 @@ import pwd
 from pathlib import Path
 import re
 import secrets
+import socket
 import stat
 import subprocess
 import sys
@@ -362,13 +363,31 @@ def unchanged_db(expected):
             and item['InvocationID'] == expected)
 
 
-def quiesce(saved):
+def quiesce(saved, mark=lambda stage: None):
+    mark('stop_request')
     systemctl('stop', *STOPPABLE, seconds=10)
-    for unit in STOPPABLE:
+    for unit, role in ((TLS, 'tls'), (BRIDGE, 'bridge'), (CORE, 'core')):
+        mark(role + '_inactive')
         item = properties(unit)
-        require(item['ActiveState'] == 'inactive' and item['MainPID'] == item['ControlPID'] == '0'
-                and cgroup_empty('/system.slice/' + unit))
+        require(item['ActiveState'] == 'inactive' and item['MainPID'] == item['ControlPID'] == '0')
+        mark(role + '_cgroup')
+        require(cgroup_empty('/system.slice/' + unit))
+    mark('database_invocation')
     unchanged_db(saved['database_invocation'])
+
+
+def report_failure(stage, write):
+    # The attached client may discard stderr. Use the existing local journal
+    # directly, without blocking recovery or including runtime values.
+    event = ('SYSLOG_IDENTIFIER=devstack-paperclip-owner-recovery\n'
+             'MESSAGE=Paperclip owner recovery failed\n'
+             f'DEVSTACK_RECOVERY_STAGE={stage}\n'
+             f'DEVSTACK_RECOVERY_WRITE={write}\n').encode('ascii')
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as journal:
+            journal.sendto(event, '/run/systemd/journal/socket')
+    except OSError:
+        pass
 
 
 def require_healthy_before_reopen():
@@ -502,23 +521,45 @@ def execute(admission, sessions, pilot):
         if values[TLS]['ActiveState'] == 'active':
             healthy()
         require(native_job(config, read_only_request, preflight=True) == READY)
+        stage, write = 'record_fence', 'not_started'
+
+        def mark(next_stage):
+            nonlocal stage
+            stage = next_stage
+
         try:
             saved = fence_and_record(values, admission, sessions, pilot)
             # Authoritative queue witness after closing admissions. The
             # offline transaction also rechecks in case Paperclip queued a
             # local job during shutdown. No action replays while the job runs.
+            mark('fenced_preflight')
             require(native_job(config, read_only_request, preflight=True) == READY)
+            mark('fence_before_stop')
             require_owned_fence(saved, admission)
+            mark('graph_before_stop')
             require(capture(config) == values)
-            quiesce(saved)
+            quiesce(saved, mark)
+            mark('fence_after_stop')
             require_owned_fence(saved, admission)
+            mark('database_endpoint_before_write')
             require(database_endpoint(config, properties(DB)) == endpoint)
+            mark('write_dispatch_or_receipt')
+            write = 'unconfirmed'
             require(native_job(config, payload, preflight=False) == CONFIRMED)
+            write = 'confirmed'
+            mark('database_endpoint_after_write')
             require(database_endpoint(config, properties(DB)) == endpoint)
+        except Exception:
+            report_failure(stage, write)
+            raise
         finally:
             # Must restore after either a known refusal or an unknown commit.
             # ExecStopPost repeats idempotently if the client or this process dies.
-            restore(admission, sessions, pilot)
+            try:
+                restore(admission, sessions, pilot)
+            except Exception:
+                report_failure('restore', write)
+                raise
     sys.stdout.buffer.write(CONFIRMED)
     sys.stdout.buffer.flush()
 
