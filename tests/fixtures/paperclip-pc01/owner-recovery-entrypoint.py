@@ -105,7 +105,7 @@ def orchestrate(launcher, root, config):
     # invocation cannot satisfy the third distinct start.
     journal = subprocess.check_output(
         ['/usr/bin/journalctl', '-b', '--no-pager', '-o', 'json',
-         'UNIT=' + launcher.NATIVE_JOB, 'MESSAGE_ID=39f53479d3a045ac8e11786248231fbf'], text=True)
+         '_PID=1', 'UNIT=' + launcher.NATIVE_JOB, 'MESSAGE_ID=39f53479d3a045ac8e11786248231fbf'], text=True)
     starts = [json.loads(row)['INVOCATION_ID'] for row in journal.splitlines()]
     assert len(starts) == len(set(starts)) == 3
     restored = launcher.capture(config)
@@ -114,7 +114,6 @@ def orchestrate(launcher, root, config):
         assert restored[role]['InvocationID'] != graph[role]['InvocationID']
     assert restored[launcher.TLS]['ActiveState'] == 'inactive'
     assert not launcher.WITNESS.exists()
-    print('Two read-only receipts, three native starts, stable database, and real systemd restore: PASS')
 
 
 def main():
@@ -191,28 +190,50 @@ try {
   let check;
   while (!check) {
     try {
-      [check] = await db`select inet_server_addr() is null and current_setting('listen_addresses') = '' as isolated`;
+      [check] = await db`select inet_server_addr() is null and current_setting('listen_addresses') = ''
+        and current_user = 'pc214_fixture' as isolated`;
     } catch (error) {
       if (Date.now() >= deadline) throw error;
       await new Promise(resolve => setTimeout(resolve, 100));
     }
   }
-  if (!check.isolated || !(await migratePostgresIfEmpty(url)).migrated) process.exit(1);
-  await db.begin(async tx => {
-    await tx`insert into "user"(id,name,email,created_at,updated_at)
-      values ('fixture_owner','Fixture owner','old@example.invalid',now(),now())`;
-    await tx`insert into instance_user_roles(user_id,role) values ('fixture_owner','instance_admin')`;
-    await tx`insert into account(id,account_id,provider_id,user_id,password,created_at,updated_at)
-      values ('fixture_credential','fixture_owner','credential','fixture_owner','synthetic-presence-marker',now(),now())`;
-  });
+  if (!check.isolated) process.exit(1);
+  if (process.argv[2] === '--snapshot') {
+    const snapshot = await db.begin('read only', async tx => {
+      const [row] = await tx`select
+        (select to_jsonb(u) from "user" u where id = 'fixture_owner') as owner,
+        (select to_jsonb(r) from instance_user_roles r where user_id = 'fixture_owner') as role,
+        (select to_jsonb(a) from account a where id = 'fixture_credential') as credential,
+        (select to_jsonb(s) from "session" s where id = 'fixture_browser_session') as browser_session`;
+      if (Object.values(row).some(value => value === null)) throw new Error('Missing fixture record');
+      return row;
+    });
+    console.log(JSON.stringify(snapshot));
+  } else {
+    if (!(await migratePostgresIfEmpty(url)).migrated) process.exit(1);
+    await db.begin(async tx => {
+      await tx`insert into "user"(id,name,email,created_at,updated_at)
+        values ('fixture_owner','Fixture owner','old@example.invalid',now(),now())`;
+      await tx`insert into instance_user_roles(user_id,role) values ('fixture_owner','instance_admin')`;
+      await tx`insert into account(id,account_id,provider_id,user_id,password,created_at,updated_at)
+        values ('fixture_credential','fixture_owner','credential','fixture_owner','synthetic-presence-marker',now(),now())`;
+      await tx`insert into "session"(id,user_id,token,expires_at,created_at,updated_at)
+        values ('fixture_browser_session','fixture_owner','synthetic-session-marker',now()+interval '1 hour',now(),now())`;
+    });
+  }
 } finally { await db.end(); }
 ''')
             seed.chmod(0o644)
             ctl = ['/usr/bin/systemd-run', '--quiet', '--pipe', '--wait', '--collect', '--no-ask-password',
                    '--uid=nobody', '--property=PrivateNetwork=yes', '--property=RuntimeMaxSec=90s',
                    '--property=EnvironmentFile=' + str(main_env)]
-            subprocess.run([*ctl, str(node), '--import', str(launcher.recovery_loader({'working_directory': str(app)})),
-                            str(seed)], stdin=subprocess.DEVNULL, check=True, timeout=95)
+            seed_command = [*ctl, str(node), '--import',
+                            str(launcher.recovery_loader({'working_directory': str(app)})), str(seed)]
+            subprocess.run(seed_command, stdin=subprocess.DEVNULL, check=True, timeout=95)
+
+            def snapshot():
+                return json.loads(subprocess.check_output([*seed_command, '--snapshot'],
+                                                         stdin=subprocess.DEVNULL, timeout=95))
 
             enrollment = root / 'enrollment.json'
             enrollment.write_text('{"owner_user_id":"fixture_owner"}\n')
@@ -224,12 +245,17 @@ try {
                       'node': str(node), 'module': str(module), 'pg_socket': str(socket),
                       'pg_port': port, 'socket_id': f'{inode.st_dev}:{inode.st_ino}',
                       'environment_files': [str(main_env), str(extra_env)]}
+            before = snapshot()
             if orchestration:
                 orchestrate(launcher, root, config)
             else:
                 receipt = launcher.native_job(config, b'{"email":"new@example.invalid"}\n', preflight=True)
                 assert receipt == launcher.READY
-                print('Protected released owner-recovery entrypoint: ready')
+            assert snapshot() == before, 'Owner recovery modified a synthetic record.'
+            if orchestration:
+                print('Two read-only receipts, three PID1 starts, stable DB, restore, and unchanged fixture: PASS')
+            else:
+                print('Protected released owner-recovery entrypoint: ready, synthetic records unchanged')
         finally:
             if started:
                 pg('pg_ctl', '-D', data, '-w', '-t', '10', '-m', 'fast', 'stop')
