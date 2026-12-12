@@ -14,7 +14,7 @@ case "$1" in
   current-rollback)
     test "${GITHUB_EVENT_NAME:-}" = pull_request
     test "${GITHUB_REF:-}" = refs/pull/242/merge
-    test "$CORE_TARGET" = 30f4b9e60158535bd42671f4684c7946ef618f76
+    test "$CORE_TARGET" = c2b249b855d8fd3dcb45b8196c326e8de19f028b
     test "$CORE_PREVIOUS" = 702005bf1b4afca44397b1a50339b3b41b5c542c
     git merge-base --is-ancestor "$CORE_TARGET" "$GITHUB_SHA"
     ;;
