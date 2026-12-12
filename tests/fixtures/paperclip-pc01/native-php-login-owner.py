@@ -6,6 +6,8 @@ from pathlib import Path
 import pwd
 import select
 import signal
+import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -262,6 +264,19 @@ def main():
         assert runner.poll() is not None and count == 1
         assert witnessed.is_set(), 'synthetic input was not confirmed in the stock App Server'
         assert not (host.codex_home / 'auth.json').exists()
+        if scenario == 'fixture':
+            setting = checkout / 'config/devstack_native_fixture.php'
+            database = checkout / 'database/devstack-native-fixture.sqlite'
+            for restored in (setting, database):
+                info = restored.lstat()
+                assert stat.S_ISREG(info.st_mode)
+                assert (info.st_uid, info.st_gid) == (developer.pw_uid, developer.pw_gid)
+            assert setting.read_bytes() == b"<?php return ['label' => 'native-edited'];\n"
+            sqlite = sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)
+            try:
+                assert sqlite.execute('SELECT value FROM fixture').fetchall() == [(203,)]
+            finally:
+                sqlite.close()
         if scenario.startswith('runner-'):
             assert runner.returncode == -signal.SIGKILL
         if scenario == 'mapped':

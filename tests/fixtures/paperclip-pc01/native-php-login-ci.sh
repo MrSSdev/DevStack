@@ -120,6 +120,7 @@ for kind in "${cases[@]}"; do
   attempted+=("$slug")
   project=$(python3 - "$source_root/tests/project-activation-smoke.py" "$slug" "$kind" <<'PY'
 import runpy
+import subprocess
 import sys
 
 support = runpy.run_path(sys.argv[1])
@@ -136,7 +137,17 @@ if sys.argv[3] == 'mapped':
         witness.write('native-mapped-workspace-only\n')
     print(project)
     raise SystemExit(0)
-# Exercise standard Artisan/Collision and stock Laravel Blade compilation.
+# Commit only the synthetic application setting, never scaffold credentials.
+assert not (checkout / '.git').exists()
+setting = 'config/devstack_native_fixture.php'
+with (checkout / setting).open('x') as config:
+    config.write("<?php return ['label' => 'baseline'];\n")
+subprocess.run(['git', 'init', '-q'], cwd=checkout, check=True)
+subprocess.run(['git', 'add', '--', setting], cwd=checkout, check=True)
+subprocess.run(['git', '-c', 'user.name=DevStack fixture', '-c', 'user.email=fixture@example.invalid',
+                '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Native PHP fixture'],
+               cwd=checkout, check=True)
+# Exercise standard Artisan/Collision, Laravel configuration, SQLite and Blade.
 with (checkout / 'resources/views/devstack-native-large.blade.php').open('x') as view:
     view.write('<p>DevStack native Blade fixture row</p>\n' * 1800 + '{{ $proof }}')
 with (checkout / 'tests/Feature/DevStackNativePhpEnvironmentTest.php').open('x') as fixture:
@@ -153,6 +164,14 @@ final class DevStackNativePhpEnvironmentTest extends TestCase
             && realpath(PHP_BINARY) === realpath('/usr/bin/php'));
         $this->assertSame('/etc/php/devstack-cli', getenv('PHP_INI_SCAN_DIR'));
         $this->assertTrue(extension_loaded('iconv'));
+        $this->assertSame('native-edited', config('devstack_native_fixture.label'));
+        $database = database_path('devstack-native-fixture.sqlite');
+        $this->assertFileDoesNotExist($database);
+        $sqlite = new \PDO('sqlite:' . $database);
+        $sqlite->exec('CREATE TABLE fixture (value INTEGER NOT NULL)');
+        $sqlite->exec('INSERT INTO fixture VALUES (203)');
+        $this->assertSame(203, (int) $sqlite->query('SELECT value FROM fixture')->fetchColumn());
+        $this->assertFileExists($database);
 
         $source = resource_path('views/devstack-native-large.blade.php');
         $compiled = app('blade.compiler')->getCompiledPath($source);

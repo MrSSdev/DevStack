@@ -28,9 +28,14 @@ const code = 'if (getenv("PATH") !== "/usr/bin:/bin" '
   + '$limits = posix_getrlimit(); if (($limits["soft filesize"] ?? null) !== 1073741824 '
   + '|| ($limits["hard filesize"] ?? null) !== 1073741824) { exit(18); } echo "php-runtime-ok\n";';
 const probe = "shopt -q login_shell && php -r '" + code + "'";
+const setting = "config/devstack_native_fixture.php";
 const phpSteps = [
-  probe + " && printf '%s%s\\n' 'native-command-' 'stderr-ok' >&2",
-  probe + " && php artisan test --filter=test_exec_server_php_runtime --no-ansi",
+  probe + ' && test -z "$(git status --porcelain --untracked-files=no)"'
+    + " && printf '%s%s\\n' 'native-command-' 'stderr-ok' >&2",
+  probe + ` && printf '%s\\n' "<?php return ['label' => 'native-edited'];" > ${setting}`
+    + ` && test "$(git status --porcelain --untracked-files=no)" = ' M ${setting}'`
+    + ` && git diff --no-ext-diff -- ${setting}`
+    + " && php artisan test --filter=test_exec_server_php_runtime --no-ansi",
 ];
 
 function wedgeProcessOwner(
@@ -123,12 +128,13 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "run
           }
           if (kind === "fixture" && step === 1) expect(output.split(/\r?\n/)).toContain("native-command-stderr-ok");
           if (kind === "fixture" && step === 2) {
+            expect(output.split(/\r?\n/)).toContain("+<?php return ['label' => 'native-edited'];");
             // Artisan runs Pest non-interactively in this fixture. Require
             // exactly one real machine report, not prose echoed by a tool.
             const reports = output.split(/\r?\n/).map(line => line.trim()).filter(line => line.startsWith("{"));
             expect(reports).toHaveLength(1);
             const summary: unknown = JSON.parse(reports[0]!);
-            expect(summary).toEqual({ tool: "pest", result: "passed", tests: 1, passed: 1, assertions: 8,
+            expect(summary).toEqual({ tool: "pest", result: "passed", tests: 1, passed: 1, assertions: 12,
               duration_ms: expect.any(Number) });
           }
           expect(observed.has(step - 1)).toBe(false);
@@ -396,7 +402,7 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "run
       expect(await ownerDone, "protected owner receipt client termination").toMatchObject({ code: 0, signal: null });
       expect(settled).toBe(true);
       if (kind === "fixture") {
-        console.info("PASS two native login-shell calls, command stderr, PHP runtime, real Artisan child and >64 KiB Blade compile (1 test / 8 assertions), exact settlement");
+        console.info("PASS two native login-shell calls, command stderr, Git status/diff, PHP runtime, real Artisan child, SQLite and >64 KiB Blade compile (1 test / 12 assertions), exact settlement");
         console.info("PASS stock Runner budget above 120 s and exact early Stop with drained executor");
       } else if (wedge) {
         console.info("PASS quiet stock Runner survived; native PRP detected SIGSTOP, the checkpoint stayed unsettled, and the owner confirmed physical drain");
