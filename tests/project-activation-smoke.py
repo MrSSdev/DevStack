@@ -1531,9 +1531,13 @@ source scripts/apply-update.sh
     assert failed.returncode and 'Observed stopped helper' in failed.stdout, (failed.stdout, failed.stderr)
     assert 'Verified #58 source and recognized legacy Python cache' in failed.stdout, failed.stdout
     assert 'Installed Python cache changed after the protected backup' in failed.stderr, failed.stderr
+    assert 'Restored the verified previous helper unit after a pre-swap abort.' in failed.stderr, failed.stderr
+    assert 'restoring previous installed application' not in failed.stderr
     assert Path('/opt/devstack').stat().st_ino == installed
     assert run('sudo', 'sha256sum', stale).stdout == cached_bytes
     wait_manager(legacy=True)
+    run('systemctl', 'is-active', '--quiet', 'devstackd')
+    assert run('systemctl', 'show', '-p', 'WatchdogUSec', '--value', 'devstackd').stdout.strip() == '0'
     pid = run('systemctl', 'show', '-p', 'MainPID', '--value', 'devstackd').stdout.strip()
     assert pid not in ('0', previous_pid)
     argv = run('sudo', 'cat', f'/proc/{pid}/cmdline').stdout.split('\0')

@@ -279,6 +279,22 @@ rollback() {
       hosts_ready=0
       helper_unit_restored=0
     fi
+  elif [[ "$helper_stopped" -eq 1 && "$old_moved" -eq 0 &&
+          -f "$backup_dir/devstackd.service.next" && -f "$backup_dir/devstackd.service.rollback" ]]; then
+    # The stop succeeded but the final pre-swap check refused the update.
+    # Normalize only the exact old unit that we already verified and staged.
+    if helper_unit_is_protected &&
+       cmp -s "$unit_path" "$backup_dir/devstackd.service.before" &&
+       [[ "$(systemctl show -p ActiveState --value devstackd.service)" == inactive &&
+          "$(systemctl show -p MainPID --value devstackd.service)" == 0 &&
+          "$(systemctl show -p ControlPID --value devstackd.service)" == 0 ]] &&
+       restore_helper_unit; then
+      echo 'Restored the verified previous helper unit after a pre-swap abort.' >&2
+    else
+      echo 'CRITICAL: previous helper unit restoration failed before code swap; inspect the protected backup.' >&2
+      hosts_ready=0
+      helper_unit_restored=0
+    fi
   fi
   if [[ "$notice_units_created" -eq 1 ]]; then
     systemctl disable --now devstack-notifications.timer
@@ -479,9 +495,12 @@ if [[ -n "$baseline_id" ]]; then
     "$watchdog_unit" > "$new_unit"
 fi
 grep -Fxq "ExecStart=$helper_command" "$new_unit"
-if [[ ! -f "$unit_path" || -L "$unit_path" ||
-      "$(stat -c '%u:%g:%a:%h' -- "$unit_path")" != 0:0:644:1 ||
-      "$(systemctl show -p FragmentPath --value devstackd.service)" != "$unit_path" ]]; then
+helper_unit_is_protected() {
+  [[ -f "$unit_path" && ! -L "$unit_path" &&
+     "$(stat -c '%u:%g:%a:%h' -- "$unit_path")" == 0:0:644:1 &&
+     "$(systemctl show -p FragmentPath --value devstackd.service)" == "$unit_path" ]]
+}
+if ! helper_unit_is_protected; then
   echo 'Unexpected DevStack helper unit location or protection; refusing update.' >&2
   false
 fi
@@ -494,7 +513,9 @@ helper_unit_changed() {
 }
 
 restore_helper_unit() {
-  helper_unit_changed "$backup_dir/devstackd.service.rollback"
+  local source="$backup_dir/devstackd.service.rollback"
+  [[ -f "$source" && ! -L "$source" && "$(stat -c '%u:%g:%a:%h' -- "$source")" == 0:0:600:1 ]] &&
+    helper_unit_changed "$source"
 }
 
 if ! cmp -s "$unit_path" "$new_unit"; then

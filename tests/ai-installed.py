@@ -544,6 +544,52 @@ def exact_chat_upgrade(panel, project, password):
         print(result.stdout + result.stderr, end='', flush=True)
         return result
 
+    def apply_historical():
+        unit = '/etc/systemd/system/devstackd.service'
+        tracked = 'scripts/devstackd.service'
+        current = subprocess.check_output(['git', 'show', f'{target}:{tracked}'], cwd=source)
+        historical = subprocess.check_output(['git', 'show', f'{CHAT_ENABLED_BASE}:{tracked}'], cwd=source)
+        flags = (b'NotifyAccess=main\n', b'WatchdogSec=180s\n', b'WatchdogSignal=SIGKILL\n')
+        assert all(current.splitlines(keepends=True).count(line) == 1 for line in flags)
+        assert b''.join(line for line in current.splitlines(keepends=True) if line not in flags) == historical
+
+        def verify_unit(expected):
+            sudo('test', '-f', unit)
+            sudo('test', '!', '-L', unit)
+            assert sudo('stat', '-c', '%u:%g:%a:%h', unit, capture_output=True).stdout == b'0:0:644:1\n'
+            assert sudo('cat', unit, capture_output=True).stdout == expected
+            assert sudo('systemctl', 'show', '-p', 'FragmentPath', '--value', 'devstackd.service',
+                        capture_output=True).stdout.strip() == unit.encode()
+
+        def replace_unit(content):
+            temp = sudo('mktemp', '/etc/systemd/system/.devstackd-chat-ci.XXXXXXXX',
+                        capture_output=True, text=True).stdout.strip()
+            try:
+                sudo('tee', temp, input=content, capture_output=True)
+                sudo('chmod', '0644', temp)
+                sudo('mv', '-T', '--', temp, unit)
+            finally:
+                sudo('rm', '-f', '--', temp)
+            sudo('systemctl', 'daemon-reload')
+
+        verify_unit(current)
+        assert sudo('cat', '/opt/devstack/' + tracked, capture_output=True).stdout == current
+        assert sudo('systemctl', 'show', '-p', 'DropInPaths', '--value', 'devstackd.service',
+                    capture_output=True).stdout.strip() == b''
+        try:
+            replace_unit(historical)
+            verify_unit(historical)
+            apply(CHAT_ENABLED_BASE).check_returncode()
+        except BaseException:
+            installed_revision(target)
+            observed = sudo('cat', unit, capture_output=True).stdout
+            if observed == historical:
+                verify_unit(historical)
+                replace_unit(current)
+            verify_unit(current)
+            sudo('systemctl', 'start', 'devstackd.service')
+            raise
+
     installed_revision(target)
     assert panel.browser_status(legacy_base, '/api/session') == 404
     print(f'Checking exact direct-chat upgrade {CHAT_ENABLED_BASE} -> {target}', flush=True)
@@ -553,7 +599,7 @@ def exact_chat_upgrade(panel, project, password):
                          cwd=source, check=True)
         build(CHAT_ENABLED_BASE)
         private_before = cleanup.enter_context(historical_chat_vhost())
-        apply(CHAT_ENABLED_BASE).check_returncode()
+        apply_historical()
         installed_revision(CHAT_ENABLED_BASE)
         legacy = Panel(legacy_base)
         legacy.login(password)
