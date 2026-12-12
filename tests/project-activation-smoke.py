@@ -1,11 +1,15 @@
 """Real acceptance of the installed isolated HTTPS and Mailpit integration."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
 import secrets
 import socket
+import sqlite3
+import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -872,7 +876,7 @@ def auto_isolation_job(slug, *, https=True, expect='succeeded'):
     return until(completed, timeout=650)
 
 
-def assert_no_paperclip_grant(project, *, pending=False):
+def assert_no_paperclip_grant(project, *, pending=False, unmapped=False):
     assert not project.get('agent_grants')
     code = '''
 import sys
@@ -894,12 +898,123 @@ with registry_lock():
     current, intent = caps.records(project)
     assert current['profile'] == 'none' and intent is None
     cap = caps.read(project)
+    if sys.argv[3] == 'unmapped':
+        assert cap['binding'] is None
     assert cap['profile'] == 'none'
     assert not any(caps.allows(cap, mode, binding=cap['binding']) for mode in ('read-only', 'developer'))
     assert sessions.read_permit(sessions.permit_path(project, AGENT)) is None
 '''
     run('sudo', '/usr/bin/python3', '-I', '-S', '-B', '-c', code, project['project_id'],
-        'pending' if pending else 'settled')
+        'pending' if pending else 'settled', 'unmapped' if unmapped else 'unchecked')
+
+
+def backup_sqlite(source, target):
+    with (closing(sqlite3.connect(source.resolve().as_uri() + '?mode=ro', uri=True)) as original,
+          closing(sqlite3.connect(target)) as restored):
+        original.backup(restored)
+        assert restored.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
+
+
+def check_project_only_restore(source_slug):
+    target_slug = 'isolation-project-restore'
+    source, target = PROJECTS / source_slug, PROJECTS / target_slug
+    route = 'routes/web.php'
+    executable = 'restore-probe.sh'
+    database = 'database/database.sqlite'
+    extra = 'restore-note.txt'
+    config = 'config/restore_probe.php'
+    ref = 'refs/heads/backup-approved'
+    assert target_slug not in registry() and not target.exists()
+    assert not (source / '.git').exists()
+    (source / executable).write_bytes(b'#!/bin/sh\nexit 0\n')
+    (source / executable).chmod(0o755)
+    (source / extra).write_bytes(b'project-only fixture\n')
+    (source / config).write_text("<?php return ['label' => 'restored'];\n")
+    with (source / route).open('a') as routes:
+        routes.write(r"""
+\Illuminate\Support\Facades\Route::get('/project-restore', static fn () => response()->json([
+    'value' => \Illuminate\Support\Facades\DB::table('restore_probe')->value('value'),
+    'label' => config('restore_probe.label'),
+    'uid' => posix_geteuid(),
+    'gid' => posix_getegid(),
+    'host' => request()->getHost(),
+]));
+""")
+    with closing(sqlite3.connect(source / database)) as db:
+        with db:
+            db.execute('CREATE TABLE restore_probe (value TEXT NOT NULL)')
+            db.execute('INSERT INTO restore_probe VALUES (?)', ('snapshot-row',))
+    run('git', 'init', '-b', 'backup-approved', cwd=source)
+    run('git', 'add', '--', route, executable, cwd=source)
+    run('git', 'commit', '-m', 'Approved synthetic restore fixture', cwd=source)
+    revision = run('git', 'rev-parse', ref, cwd=source).stdout.strip()
+
+    with TemporaryDirectory(prefix='devstack-project-backup-') as scratch:
+        package = Path(scratch)
+        assert stat.S_IMODE(package.stat().st_mode) == 0o700
+        bundle, snapshot = package / 'approved.bundle', package / 'snapshot.sqlite'
+        run('git', 'bundle', 'create', bundle, ref, cwd=source)
+        backup_sqlite(source / database, snapshot)
+        for relative in (extra, config):
+            (package / Path(relative).name).write_bytes((source / relative).read_bytes())
+        artifacts = [bundle, snapshot, package / extra, package / Path(config).name]
+        for artifact in artifacts:
+            artifact.chmod(0o600)
+        manifest = package / 'SHA256SUMS'
+        with manifest.open('x') as output:
+            manifest.chmod(0o600)
+            for artifact in artifacts:
+                output.write(f'{sha256(artifact.read_bytes()).hexdigest()}  {artifact.name}\n')
+        run('sha256sum', '--strict', '-c', manifest, cwd=package)
+        assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in [*artifacts, manifest])
+
+        try:
+            auto_isolation_job(target_slug)
+            original, fresh = registry()[source_slug], registry()[target_slug]
+            assert fresh['project_id'] != original['project_id']
+            assert pilot('deactivate', target_slug)['status'] == 'ordinary'
+            assert not (target / '.git').exists()
+            run('git', 'init', '-b', 'backup-approved', cwd=target)
+            run('git', 'bundle', 'verify', bundle, cwd=target)
+            run('git', 'fetch', bundle, ref, cwd=target)
+            assert run('git', 'rev-parse', 'FETCH_HEAD', cwd=target).stdout.strip() == revision
+            run('git', 'reset', '--mixed', revision, cwd=target)
+            run('git', 'restore', '--', route, executable, cwd=target)
+            for relative in (route, executable):
+                assert (target / relative).read_bytes() == (source / relative).read_bytes()
+            assert run('git', 'ls-files', '--stage', '--', executable, cwd=target).stdout.startswith('100755 ')
+            for relative in (extra, config):
+                restored = target / relative
+                artifact = package / Path(relative).name
+                restored.write_bytes(artifact.read_bytes())
+                assert restored.read_bytes() == artifact.read_bytes()
+            for relative in (database, extra):
+                (target / relative).chmod(0o600)
+            backup_sqlite(snapshot, target / database)
+            with closing(sqlite3.connect(target / database)) as db:
+                assert db.execute('SELECT value FROM restore_probe').fetchall() == [('snapshot-row',)]
+            assert pilot('activate', target_slug)['isolated_https']
+            pilot('start', target_slug)
+            restored = registry()[target_slug]
+            assert restored['isolation_id'] == restored['project_id'] == fresh['project_id']
+            assert_no_paperclip_grant(restored, unmapped=True)
+            result = json.loads(wait_http('/project-restore', slug=target_slug))
+            assert (result['value'], result['label'], result['host']) == (
+                'snapshot-row', 'restored', f'{target_slug}.test')
+            assert result['uid'] > 0 and result['uid'] != os.getuid()
+            assert result['gid'] > 0 and result['gid'] != os.getgid()
+            for relative in (route, executable, database, extra, config):
+                owner = (target / relative).stat()
+                assert (owner.st_uid, owner.st_gid) == (os.getuid(), os.getgid())
+            for relative in (database, extra):
+                assert stat.S_IMODE((target / relative).stat().st_mode) == 0o600
+            assert (target / executable).stat().st_mode & stat.S_IXUSR
+            assert not (target / route).stat().st_mode & stat.S_IXUSR
+        finally:
+            if target_slug in registry():
+                delete(target_slug)
+    print('PASS: project-only Laravel/SQLite restore under a new isolated identity without a grant',
+          flush=True)
 
 
 def check_new_project_isolation():
@@ -935,6 +1050,7 @@ def check_new_project_isolation():
     assert supported['engine_status'] == 'ready' and 'Izolowane HTTPS aktywne.' in job['message']
     publish_probe(ready)
     isolated_host(ready, supported)
+    check_project_only_restore(ready)
     delete(ready)
     print('PASS: new Laravel HTTPS creation uses the same certified host and no Paperclip grant', flush=True)
 

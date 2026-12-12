@@ -15,6 +15,10 @@ a generic account or database editor, or an available feature by default.
   Build with the installed pinned Better Auth/Drizzle dependencies. Place the
   normal compiled entry plus its dependencies in the same root protection
   boundary as the Paperclip app. Never execute that JavaScript as root.
+  Keep the lockfile-pinned `tsx` package in the protected app's pnpm
+  layout. The launcher checks its exact loader and invokes Node with an
+  explicit `--import` path, since the workspace DB package exposes
+  TypeScript sources. Existing runtime enrollment fields stay the same.
 - Install the reviewed launcher root:root at
   `/opt/devstack/paperclip-native/recover-owner`, mode 0755, and deploy its
   accompanying admission guard. Do not copy deployment-specific values into
