@@ -32,6 +32,7 @@ STATUSES = {'active', 'inactive'}
 UNIT = re.compile(r'[a-z0-9][a-z0-9_-]{0,80}\.service\Z', re.ASCII)
 ACCOUNT = re.compile(r'[a-z_][a-z0-9_-]{0,30}\Z', re.ASCII)
 SAFE_PATH = re.compile(r'/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\Z', re.ASCII)
+RESTORE_HEALTH_SECONDS = 16
 
 
 class Refused(RuntimeError):
@@ -204,13 +205,13 @@ def database_endpoint(config, item):
     }
 
 
-def healthy():
+def healthy(*, seconds=3):
     result = run([
         '/usr/bin/curl', '--disable', '--silent', '--fail', '--noproxy', '*',
         '--max-time', '2', '--max-filesize', '4096', '--resolve', 'paperclip.local:443:127.0.0.1',
         '--cacert', '/var/lib/devstack/ca/rootCA.pem',
         '--output', '/dev/null', '--write-out', '%{response_code}', 'https://paperclip.local/api/health',
-    ], seconds=3)
+    ], seconds=seconds)
     require(result == b'200')
 
 
@@ -427,15 +428,19 @@ def report_failure(stage, write):
 
 
 def require_healthy_before_reopen():
-    deadline = time.monotonic() + 8
+    deadline = time.monotonic() + RESTORE_HEALTH_SECONDS
     while True:
+        remaining = deadline - time.monotonic()
+        require(remaining > 0)
         try:
-            healthy()
-            return
+            healthy(seconds=min(3, remaining))
         except (Refused, subprocess.TimeoutExpired):
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(.15)
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(.15, remaining))
+        else:
+            require(time.monotonic() < deadline)
+            return
 
 
 def require_owned_fence(saved, admission):

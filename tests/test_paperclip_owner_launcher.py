@@ -17,6 +17,26 @@ DB_WITNESS = 'a' * 32
 launcher.bind_units({key: f'fixture-{key}.service' for key in ('core', 'db', 'bridge', 'tls')})
 
 
+class RestoreHealthDeadline(unittest.TestCase):
+    def test_last_attempt_is_bounded_and_late_success_is_refused(self):
+        deadline = launcher.RESTORE_HEALTH_SECONDS
+        with (patch.object(launcher.time, 'monotonic', side_effect=[0, deadline - .5, deadline]),
+              patch.object(launcher, 'healthy') as healthy):
+            with self.assertRaises(launcher.Refused):
+                launcher.require_healthy_before_reopen()
+        healthy.assert_called_once_with(seconds=.5)
+
+    def test_failed_attempt_cannot_sleep_past_the_deadline(self):
+        deadline = launcher.RESTORE_HEALTH_SECONDS
+        with (patch.object(launcher.time, 'monotonic', side_effect=[0, deadline - 1, deadline - .125, deadline]),
+              patch.object(launcher.time, 'sleep') as sleep,
+              patch.object(launcher, 'healthy', side_effect=launcher.Refused) as healthy):
+            with self.assertRaises(launcher.Refused):
+                launcher.require_healthy_before_reopen()
+        healthy.assert_called_once_with(seconds=1)
+        sleep.assert_called_once_with(.125)
+
+
 class SystemdProperties(unittest.TestCase):
     APP = '/opt/fixture-core'
     FILES = ['/etc/fixture-core.env', '/etc/fixture-secret.env']

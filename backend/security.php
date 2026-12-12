@@ -120,7 +120,8 @@ function devstack_rpc(string $op, #[\SensitiveParameter] array $data): array
     if ($stream === false) {
         throw new RuntimeException('Pomocnik systemowy DevStack jest niedostępny.');
     }
-    stream_set_timeout($stream, 30);
+    // Owner recovery waits up to 4 seconds for fresh proof and 50 for the receipt.
+    stream_set_timeout($stream, $op === 'paperclip_admin_recover_owner' ? 57 : 30);
     $wire = devstack_rpc_wire($op, $data);
     if (strlen($wire) > 65536) {
         fclose($stream);
