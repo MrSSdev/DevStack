@@ -1,9 +1,11 @@
 """Model-free coverage of exact post-drain credential recovery."""
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
+from threading import Event
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -87,6 +89,92 @@ class PostDrain(unittest.TestCase):
         if op == 'credentials':
             request['accountIdentity'] = self.account
         return recovery.restore_termination(self.runtime, {**request, **changes}, self.settings)
+
+    def unlaunched_allocation(self):
+        target = object.__new__(installed.Allocation)
+        target._lifetime_owner = OWNER
+        target.scope, target.id, target.host = self.scope, self.task, self.host
+        target.root, target.settings = self.root, self.settings
+        target.prepared = (None, {'environmentLeaseId': self.lease}, self.account, None, None, False)
+        target.reservation = SimpleNamespace(_runner_launched=False, fence=lambda: None, stop=lambda: self.receipt)
+        target.managed = recovery.ManagedCodexAuth(self.host, self.account, 'fixture-revision', self.content)
+        target.process = target.worker = target.startup = None
+        target.stopped, target.drained = Event(), Event()
+        target.completed = target.credential_observed = target._postdrain_retired = False
+        target._dispatch_checkpoint_attempted = True
+        return target
+
+    def test_exact_live_refusal_before_staging_completes_and_leaves_room_for_new_allocation(self):
+        self.bind_dispatch()
+        target = self.unlaunched_allocation()
+
+        @contextmanager
+        def private_codex(host):
+            self.assertEqual(host, self.host)
+            fd = os.open(host.codex_home, os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                yield fd
+            finally:
+                os.close(fd)
+
+        with (patch.object(installed, 'RUNTIME', self.runtime),
+              patch.object(recovery.ManagedCodexAuth, 'directory', side_effect=private_codex),
+              patch.object(installed, 'protected_never_staged', return_value=None)):
+            self.read.return_value = None
+            with self.assertRaisesRegex(ValueError, 'exact drain receipt'):
+                target.complete()
+            self.assertFalse(target.completed)
+            self.read.return_value = self.receipt
+            target.stop()
+            self.assertFalse(target.can_retire())
+            target.complete()
+            self.assertTrue(target.completed)
+            self.assertTrue(target.can_retire())
+            self.assertFalse(target._postdrain_retired)
+            with self.assertRaisesRegex(ValueError, 'scope or owner is unconfirmed'):
+                self.settle('complete')  # Replacement has no live no-launch witness.
+            self.assertTrue(installed.native_task_resources_present())
+            target.cleanup()
+            self.assertFalse(installed.native_task_resources_present())
+            next_id, next_run = str(uuid4()), str(uuid4())
+            with (patch.object(installed, 'require_lifetime_owner', return_value=OWNER),
+                  patch.object(installed, 'verify_local_profile'),
+                  patch.object(installed, 'protected_parents'), patch.object(installed, 'protected_control'),
+                  patch.object(installed, 'load_policy', return_value={
+                      'company_id': self.scope['companyId'], 'agent_id': self.scope['agentId']}),
+                  patch.object(installed.pwd, 'getpwnam', side_effect=lambda user: SimpleNamespace(
+                      pw_uid=123 if user == self.settings['runner_user'] else 124, pw_gid=123)),
+                  patch.object(installed, 'owner_start_ticks', return_value=1), patch.object(installed.os, 'chown')):
+                successor = installed.Allocation({**self.settings, 'core_user': 'fixture-core'},
+                                                 {**self.scope, 'runId': next_run}, next_id, None)
+                self.assertEqual(successor.id, next_id)
+                self.assertEqual(successor.scope['runId'], next_run)
+                self.assertFalse(successor.stopped.is_set())
+        self.verified.assert_called_with(*OWNER, pid=os.getpid())
+        self.staged.assert_not_called()
+
+    def test_live_launching_witness_without_positive_no_spawn_or_staging_remains_fenced(self):
+        self.bind_dispatch()
+        with patch.object(installed, 'RUNTIME', self.runtime):
+            for ambiguous in ('staging-attempted', 'fork-attempted', 'runner-launched'):
+                with self.subTest(ambiguous=ambiguous):
+                    target = self.unlaunched_allocation()
+                    if ambiguous == 'staging-attempted':
+                        with (patch.object(recovery.ManagedCodexAuth, 'directory', side_effect=OSError('fixture staging failure')),
+                              self.assertRaises(OSError)):
+                            target.managed.stage()
+                    elif ambiguous == 'fork-attempted':
+                        target.managed._launching = True
+                    else:
+                        target.reservation._runner_launched = True
+                    with self.assertRaisesRegex(ValueError, 'allocation changed|writeback is unconfirmed'):
+                        target.complete()
+                    self.assertFalse(target.completed)
+                    self.assertFalse(target.can_retire())
+                    target.cleanup()
+                    self.assertTrue(self.root.is_dir())
+                    self.assertEqual(recovery.load(self.root / recovery.RECORD)['phase'], 'launching')
+        self.staged.assert_not_called()
 
     def test_live_owner_seals_only_after_exact_native_reap_and_existing_stop_receipt(self):
         target = object.__new__(installed.Allocation)

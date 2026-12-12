@@ -138,6 +138,7 @@ class ManagedCodexAuth:
         self._account_identity = account_identity
         self._account = subscription_account(content)
         self._input = content
+        self._stage_attempted = False
         self._staged = False
         self._launching = False
 
@@ -155,6 +156,7 @@ class ManagedCodexAuth:
             os.close(fd)
 
     def stage(self, *, native_executor=False):
+        self._stage_attempted = True
         content, self._input = self._input, None
         if content is None:
             raise ValueError('Managed Codex credential was already consumed')

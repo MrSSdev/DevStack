@@ -268,7 +268,7 @@ def retire(runtime, root, row, settings, *, complete, present):
     replace_private(tombstone, encoded({**row, 'phase': 'retired'}))
 
 
-def live_witness(runtime, task_id, lease_id, scope, owner):
+def live_witness(runtime, task_id, lease_id, scope, owner, *, allow_unlaunched=False):
     # The caller is the same healthy owner still serving its live Allocation.
     task_id, lease_id, scope = uuid(task_id), uuid(lease_id), exact_scope(scope)
     root = runtime / ('task-' + task_id)
@@ -280,9 +280,10 @@ def live_witness(runtime, task_id, lease_id, scope, owner):
     row = previous if previous is not None and previous['taskId'] == task_id else load(root / RECORD)
     if row is None:
         return root, None, False
+    allowed = ('reaped', 'drained', 'offered', 'launching') if allow_unlaunched else ('reaped', 'drained', 'offered')
     if (row['taskId'] != task_id or row['leaseId'] != lease_id or row['scope'] != scope
             or row['owner'] != list(owner) or row['boot'] != current_boot_id()
-            or (row is not previous and row['phase'] not in ('reaped', 'drained', 'offered'))):
+            or (row is not previous and row['phase'] not in allowed)):
         raise ValueError('The live native post-drain allocation changed')
     verify_lifetime_owner(*owner, pid=os.getpid())
     proof(scope, row['session'])
@@ -306,10 +307,25 @@ def mark_live_offered(runtime, *, task_id, lease_id, scope, owner, account_ident
         replace_private(root / RECORD, encoded({**row, 'phase': 'offered'}))
 
 
-def complete_live(runtime, *, task_id, lease_id, scope, owner, settings):
-    root, row, present = live_witness(runtime, task_id, lease_id, scope, owner)
+def complete_live(runtime, *, task_id, lease_id, scope, owner, settings, unlaunched_host=None):
+    root, row, present = live_witness(runtime, task_id, lease_id, scope, owner,
+                                      allow_unlaunched=unlaunched_host is not None)
     if row is None:
         return False  # Existing live managed credential handling remains the authority.
+    if row['phase'] == 'launching':
+        host = unlaunched_host
+        if (host.home != root / 'private' or host.codex_home != host.home / 'codex'
+                or row['artifact'] != [host.digest, host.uid, host.gid]):
+            raise ValueError('Native unlaunched credential home changed')
+        home_identity(host, row['homeIdentity'])
+        with ManagedCodexAuth.directory(host) as directory:
+            for name in ('config.toml', 'auth.json', 'auth.json.lock'):
+                try:
+                    os.stat(name, dir_fd=directory, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                raise ValueError('Native unlaunched credential home is not empty')
+        return False  # Ordinary live cleanup can retire this unstarted allocation.
     retire(runtime, root, row, settings, complete=True, present=present)
     return True
 

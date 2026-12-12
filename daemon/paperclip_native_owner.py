@@ -204,6 +204,7 @@ class Allocation:
         self.completed = False
         self.credential_observed = False
         self._postdrain_retired = False
+        self._dispatch_checkpoint_attempted = False
         self.exit_code = None
         self.startup = None
         account = pwd.getpwnam(settings['runner_user'])
@@ -369,6 +370,7 @@ class Allocation:
             checkpoint.update(host=self.host, account_identity=account, subscription=self.managed._account)
 
             def checkpoint_dispatch(session):
+                self._dispatch_checkpoint_attempted = True
                 checkpoint['session'] = session
                 postdrain.bind_dispatch(RUNTIME, **checkpoint)
 
@@ -545,7 +547,15 @@ class Allocation:
             if self.managed._launching and not self.credential_observed:
                 raise ValueError('Managed Codex writeback is unconfirmed')
             authority = self.postdrain_scope()
-            if authority is not None and postdrain.complete_live(RUNTIME, **authority, settings=self.settings):
+            unlaunched_host = None
+            if (authority is not None and self.managed._launching is False and self.managed._stage_attempted is False
+                    and self.managed._staged is False and self.process is None and self.reservation is not None
+                    and self.reservation._runner_launched is False):
+                # Stop has joined the launch worker and confirmed this run.
+                # Forgetting a staged file never clears the attempt witness.
+                unlaunched_host = self.host
+            if authority is not None and postdrain.complete_live(
+                    RUNTIME, **authority, settings=self.settings, unlaunched_host=unlaunched_host):
                 self._postdrain_retired = True
             else:
                 self.managed.forget(writeback_complete=True)
@@ -557,7 +567,15 @@ class Allocation:
             raise ValueError('Managed Codex writeback is unconfirmed')
 
     def can_retire(self):
-        return self.drained.is_set() and (self.completed or self.managed is None or not self.managed._launching)
+        if not self.drained.is_set():
+            return False
+        if self.completed or self.managed is None:
+            return True
+        if self.managed._launching:
+            return False
+        # A dispatch checkpoint must pass live Complete before cleanup can
+        # remove it, even when the owner believes credentials were never used.
+        return not getattr(self, '_dispatch_checkpoint_attempted', False)
 
     def journal_startup(self):
         if self.startup is not None:
