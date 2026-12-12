@@ -269,6 +269,16 @@ class NativeOwnerTests(unittest.TestCase):
             boot.return_value += 14_000_000_000
             self.assertEqual(allocation.lease_deadline_ns - boot.return_value, 30_999_500_000)
             boot.assert_called_once_with(time.CLOCK_BOOTTIME)
+            # Ordinary upstream acquisition omits expiry. Preserve the existing
+            # 30-minute Developer host fence as fallback, not the pilot cap.
+            wall.return_value, boot.return_value = 1_000_000_500_000, 500_000_000_000
+            for requested, accepted in ((None, 2_800_000), (1_300_000, 1_300_000),
+                                        (3_000_000, 2_800_000)):
+                with self.subTest(requested=requested):
+                    long = installed.Allocation(settings, scope, str(uuid4()), requested)
+                    self.assertEqual(long.expiry, accepted)
+                    self.assertEqual(long.lease_deadline_ns,
+                                     boot.return_value + accepted * 1_000_000 - wall.return_value)
 
     def test_private_owner_refuses_missing_and_incomplete_subscription_before_reservation(self):
         import hashlib
@@ -307,11 +317,17 @@ class NativeOwnerTests(unittest.TestCase):
                 target.request_start(request)
             reserve.assert_not_called()
             request['managed']['credential']['content'] = synthetic_auth()
+            request['launch'].update(maxRuntimeMs=240_000, maxLifetimeMs=2**53)
+            with self.assertRaisesRegex(ValueError, 'Invalid native launch limit'):
+                target.request_start(request)
+            reserve.assert_not_called()
+            request['launch']['maxLifetimeMs'] = 300_000
             self.assertEqual(target.request_start(request), {'generation': request['gate']['generation']})
             self.assertIs(reserve.call_args.args[0], task)
             self.assertTrue(reserve.call_args.args[0].read_only)
             self.assertIs(reserve.call_args.kwargs['prepared_grant'], target.prepared[4])
             self.assertEqual(reserve.call_args.kwargs['lease_deadline_ns'], target.lease_deadline_ns)
+            self.assertEqual(reserve.call_args.kwargs['runtime_limit_ms'], 240_000)
 
     def test_confirmed_stop_avails_exact_snapshot_but_retirement_waits_for_complete(self):
         target = object.__new__(installed.Allocation)

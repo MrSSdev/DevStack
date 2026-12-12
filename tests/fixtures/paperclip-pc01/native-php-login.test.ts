@@ -152,7 +152,7 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
             let result;
             if (op === "acquire") {
               expect(params).toEqual({ scope, creationId: identity.normalizedSessionId, expiresAt: null });
-              result = { taskId: identity.normalizedSessionId, expiresAt: Date.now() + 60_000,
+              result = { taskId: identity.normalizedSessionId, expiresAt: Date.now() + 240_000,
                 runner: { version: "0.0.0-devstack-ci", digest } };
             } else if (op === "prepare") {
               expect(params).toEqual({ taskId: identity.normalizedSessionId, projectId, identity,
@@ -246,6 +246,7 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
       expect((await ownerDone)?.code).toBe(0);
       expect(settled).toBe(true);
       console.info("PASS two native login-shell calls, command stderr, PHP runtime, real Artisan child and >64 KiB Blade compile (1 test / 8 assertions), exact settlement");
+      console.info("PASS stock Runner budget above 120 s and exact early Stop with drained executor");
     } finally {
       owner?.stdin?.end();
       model.closeAllConnections();

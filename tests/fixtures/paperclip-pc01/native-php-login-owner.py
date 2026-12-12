@@ -42,7 +42,7 @@ def main():
     assert type(expiry) is int
     boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
     remaining_ns = expiry * 1_000_000 - time.time_ns()
-    assert 0 < remaining_ns <= 60 * 10**9
+    assert 120 * 10**9 < remaining_ns <= 240 * 10**9
     lease_deadline_ns = boot_ns + remaining_ns
     identity = requested['identity']
     task = pilot.NativeTaskAssignment(str(uuid4()), str(uuid4()), identity['environmentLeaseId'],
@@ -103,6 +103,9 @@ def main():
 
         def spawn_fixture(argv, cwd, environment, runner_account):
             nonlocal runner_pid
+            # Use the real stock Runner with remaining budget beyond the old
+            # ceiling, but stop it immediately after the normal smoke.
+            assert 120_000 < int(argv[argv.index('--max-runtime-ms') + 1]) <= 240_000
             assert 'PAPERCLIP_CONFIGURED_ENV_KEYS' not in environment and sentinel not in environment
             child = spawn(argv, cwd, {**environment, sentinel: sentinel_value,
                                     'PAPERCLIP_CONFIGURED_ENV_KEYS': json.dumps([sentinel])}, runner_account)
