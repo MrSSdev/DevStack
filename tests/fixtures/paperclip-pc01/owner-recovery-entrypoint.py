@@ -13,9 +13,23 @@ import tempfile
 from types import SimpleNamespace
 
 
+def check_hosted_paths(launcher, root, app, postgres_bin):
+    for label, path in (('runtime', root), ('app', app), ('postgres-bin', postgres_bin)):
+        if not launcher.SAFE_PATH.fullmatch(str(path)):
+            raise SystemExit(f'fixture unit paths: unsupported {label} path')
+        for folder in (path, *path.parents):
+            info = folder.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                raise SystemExit(f'fixture unit paths: unprotected {label} directory')
+    for command in ('postgres', 'initdb', 'pg_ctl'):
+        try:
+            launcher.require_safe_file(postgres_bin / command, owner_limit=0, maximum=128 * 1024 * 1024)
+        except (OSError, launcher.Refused):
+            raise SystemExit('fixture postgres staging: missing or unprotected executable') from None
+
+
 @contextmanager
 def hosted_units(launcher, root, app, postgres_bin, data, socket, port, env_files):
-    assert all(launcher.SAFE_PATH.fullmatch(str(path)) for path in (root, app, postgres_bin))
     units = {role: f'{root.name}-{role}.service' for role in ('core', 'db', 'bridge', 'tls')}
     launcher.bind_units(units)
     unit_dir = Path('/etc/systemd/system')
@@ -154,6 +168,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix='pc214-owner-', dir='/run') as temp, ExitStack() as cleanup:
         root = Path(temp)
         root.chmod(0o755)
+        if orchestration:
+            check_hosted_paths(launcher, root, app, postgres_bin)
         db_root = root / 'pg'
         db_root.mkdir(mode=0o700)
         os.chown(db_root, account.pw_uid, account.pw_gid)

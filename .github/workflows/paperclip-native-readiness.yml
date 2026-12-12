@@ -106,11 +106,15 @@ jobs:
           for file in devstack-owner-recovery-input.js devstack-owner-recovery.js; do
             sudo install -m 0644 "$paperclip/server/dist-owner-recovery-fixture/auth/$file" "$fixture/app/server/dist/auth/$file"
           done
-          pg_bin=$(find "$fixture/app/node_modules/.pnpm" -path '*/native/bin/initdb' -type f -print -quit)
-          test -n "$pg_bin"
+          pg_initdb=$(find "$fixture/app/node_modules/.pnpm" -path '*/native/bin/initdb' -type f -print -quit)
+          test -n "$pg_initdb" || { echo 'fixture postgres staging: pinned initdb missing' >&2; exit 1; }
+          # The pnpm directory contains @ and +, outside the unit path grammar.
+          # Stage the exact hydrated distribution, including relative library links.
+          pg_native="$(dirname "$(dirname "$pg_initdb")")"
+          sudo rsync -rlpt --safe-links --chown=root:root --chmod=go-w "$pg_native/" "$fixture/postgres/"
           sudo env GITHUB_ACTIONS="$GITHUB_ACTIONS" RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
             /usr/bin/python3 -I -S -B tests/fixtures/paperclip-pc01/owner-recovery-entrypoint.py \
-            "$fixture/app" "$node" "$(dirname "$pg_bin")" --orchestration
+            "$fixture/app" "$node" "$fixture/postgres/bin" --orchestration
       - name: Restore and verify the stock pinned Paperclip source
         run: |
           paperclip="$RUNNER_TEMP/paperclip"
