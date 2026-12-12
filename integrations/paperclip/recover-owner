@@ -211,6 +211,25 @@ def healthy():
     require(result == b'200')
 
 
+def recovery_loader(config):
+    app = Path(config['working_directory'])
+    # pnpm exposes tsx through a symlink. Trust only the root-owned link and
+    # the exact pinned file beneath this same protected application tree.
+    server = app / 'server'
+    modules = server / 'node_modules'
+    for folder in (app, server, modules):
+        entry = folder.lstat()
+        require(stat.S_ISDIR(entry.st_mode) and entry.st_uid == 0 and not entry.st_mode & 0o022)
+    alias = modules / 'tsx'
+    link = alias.lstat()
+    require(stat.S_ISLNK(link.st_mode) and link.st_uid == 0)
+    package = app / 'node_modules/.pnpm/tsx@4.23.15/node_modules/tsx'
+    require(alias.resolve(strict=True) == package)
+    loader = package / 'dist/loader.mjs'
+    protected_module(loader, '17e2a92c5f1f70065b01c65d5ee9ac260839d4fc0ea78fdbb4db7b1155ccd32f', 65536)
+    return loader
+
+
 def native_job(config, payload, preflight):
     args = [
         '/usr/bin/systemd-run', '--quiet', '--pipe', '--wait', '--collect', '--no-ask-password',
@@ -227,7 +246,7 @@ def native_job(config, payload, preflight):
         '--setenv=DEVSTACK_OWNER_RECOVERY_PGPORT=' + config['pg_port'],
         '--setenv=DEVSTACK_OWNER_RECOVERY_PG_SOCKET_ID=' + config['socket_id'],
         *('--property=EnvironmentFile=' + str(path) for path in config['environment_files']),
-        config['node'], config['module'],
+        config['node'], '--import', str(recovery_loader(config)), config['module'],
     ]
     if preflight:
         args.append('--check-idle')
@@ -274,6 +293,7 @@ def read_runtime():
     node = require_safe_file(Path(config['node']), owner_limit=0, maximum=128 * 1024 * 1024)
     require(bool(node.st_mode & stat.S_IXOTH))
     protected_module(Path(config['module']), config['sha256'])
+    recovery_loader(config)
     files = config['environment_files']
     require(isinstance(files, list) and len(files) == 2 and files[0] != files[1])
     for raw, mode in zip(files, (0o640, 0o600)):
