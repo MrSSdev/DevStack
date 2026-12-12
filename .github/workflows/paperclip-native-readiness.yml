@@ -150,17 +150,46 @@ jobs:
         working-directory: ${{ runner.temp }}/paperclip/server
         run: |
           report="$RUNNER_TEMP/native-credential-writeback-tests.json"
-          env -u DATABASE_URL -u DATABASE_MIGRATION_URL -u PAPERCLIP_TEST_POSTGRES_ADMIN_URL \
+          env -u DATABASE_URL -u DATABASE_MIGRATION_URL -u PAPERCLIP_TEST_POSTGRES_ADMIN_URL -u TEST_DATABASE_URL \
             pnpm exec vitest run src/__tests__/plugin-task-credential-writeback.test.ts --maxWorkers 1 \
             --reporter=default --reporter=json --outputFile.json="$report"
           node --input-type=module - "$report" <<'JS'
           import fs from "node:fs";
+          import { resolve } from "node:path";
           const { testResults } = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
-          const cases = testResults.find(file => file.name.endsWith("/plugin-task-credential-writeback.test.ts"))?.assertionResults ?? [];
-          const nativeCase = "settles a DevStack subscription refresh only after confirmed drain";
-          if (cases.length < 2 || cases.some(test => test.status !== "passed") ||
-              cases.filter(test => test.title === nativeCase).length !== 1)
-            throw new Error("The DevStack drain case and every stock credential writeback case must run and pass");
+          const expectedFile = resolve("src/__tests__/plugin-task-credential-writeback.test.ts");
+          if (!Array.isArray(testResults) || testResults.length !== 1 || testResults[0]?.name !== expectedFile)
+            throw new Error("Expected one exact credential writeback test file");
+          // The pinned suite has 25 expanded upstream cases and one DevStack drain case.
+          const providers = ["codex", "grok"];
+          const remaining = new Set([
+            "completes a moved task's saved credential handoff after confirming stop",
+            "settles a DevStack subscription refresh only after confirmed drain",
+            "writes a Grok task's refreshed sign-in file back to its account",
+            ...providers.map(provider => `writes managed ${provider} refreshes without any plugin or invocation home`),
+            ...providers.flatMap(provider => ["{partial", "{}"].map(snapshot =>
+              `rejects unusable ${provider} snapshots for retry: ${snapshot}`)),
+            ...providers.map(provider => `rechecks ${provider} authority after the exporter yields`),
+            "replays a validated PRP refresh into the tenant secret after export failure",
+            "writes repeated live refreshes without stopping or completing the warm task",
+            "keeps live export failures replayable and rejects missing snapshots",
+            "fences live writeback after explicit reconnect and physical task replacement",
+            "records a null retirement export without treating it as a secret rotation",
+            "exports a dispatched stopped task even after the dispatch flag was cleared",
+            "persists refreshed credentials before completing a stopped task, after controller files disappear",
+            "writes back credentials before completing a task whose stop was already observed, without stopping it again",
+            "leaves an observed-stop task for cleanup when credential writeback fails",
+            "keeps a failed transfer pending and recovers through a fresh cleanup after run and environment deletion",
+            "retains the Runner credential after a database save failure until a fresh receiver commits",
+            "does not overwrite an explicit account replacement",
+            "allows concurrent cleanup to complete the same durable handoff",
+            "does not mark a replacement task's identical credential handoff complete",
+            "retires an undispatched task without exporting credentials and blocks a late submit",
+          ]);
+          const cases = testResults[0].assertionResults;
+          if (!Array.isArray(cases) || cases.length !== remaining.size ||
+              !cases.every(test => test?.status === "passed" && remaining.delete(test.title)))
+            throw new Error("Every distinct pinned credential writeback case must run and pass");
           JS
       - name: Run stock StdIO RO and installed native PHP login-shell regressions
         run: |
