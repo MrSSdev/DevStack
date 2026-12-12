@@ -85,6 +85,7 @@ MAX_PROOFS = 4
 MAX_LIVE = 8
 PAPERCLIP_CAP_STALE_EXIT = 3
 RUNTIME_SECONDS = 35
+DEVELOPER_RUNTIME_SECONDS = 1800
 MAX_JOURNAL = 128 * 1024
 UNIT_PREFIX = 'devstack-executor-session-'
 BROWSER_PREFIX = 'devstack-browser-'
@@ -622,7 +623,7 @@ class DurableSession(RegisteredSession):
                 from paperclip_codex_fixture import APP_FILE_BYTES
 
                 file_limit += ':' + str(APP_FILE_BYTES)
-        limits = (['--property=RuntimeMaxSec=1800s', '--property=MemoryMax=3G',
+        limits = ([f'--property=RuntimeMaxSec={DEVELOPER_RUNTIME_SECONDS}s', '--property=MemoryMax=3G',
                    '--property=LimitFSIZE=' + str(DEVELOPER_FILE_BYTES), '--property=TasksMax=512',
                    '--property=CPUQuota=200%']
                   if terminal else [f'--property=RuntimeMaxSec={runtime}',
@@ -1290,15 +1291,18 @@ class PendingNativeStart:
     reconstruct start authority. No existing Process or CLI route uses this.
     """
 
-    def __init__(self, assignment, core_generation, *, deadline, lease_deadline_ns, prepared_grant=None,
-                 check_start=None, check_wait=None, wait_seconds=None):
+    def __init__(self, assignment, core_generation, *, deadline, lease_deadline_ns, runtime_limit_ms=None,
+                 prepared_grant=None, check_start=None, check_wait=None, wait_seconds=None):
         from paperclip_maintenance import require_open
         from paperclip_pc01 import NativeTaskAssignment, RUN_ADMISSION_SECONDS, admission_time_left, claim_run, uuid
 
         if (type(assignment) is not NativeTaskAssignment or type(deadline) not in (int, float)
-                or not math.isfinite(deadline) or type(lease_deadline_ns) is not int):
+                or not math.isfinite(deadline) or type(lease_deadline_ns) is not int
+                or (runtime_limit_ms is not None
+                    and (type(runtime_limit_ms) is not int or runtime_limit_ms <= 0))):
             raise SessionError('Invalid native Runner reservation')
         self._lease_deadline_ns = lease_deadline_ns
+        self._runtime_limit_ms = runtime_limit_ms
         self._require_lease()
         self._assignment = assignment
         self._core_generation = uuid(core_generation)
@@ -1439,7 +1443,7 @@ class PendingNativeStart:
         """
         from paperclip_maintenance import require_open
         from paperclip_native_exec import MODE, app_stream, close_stream, peer_cgroup
-        from paperclip_pc01 import admission_time_left, require_worker_window, worker_seconds
+        from paperclip_pc01 import admission_time_left, require_worker_window
         from paperclip_project_cap import allows, read
 
         committed = False
@@ -1447,8 +1451,12 @@ class PendingNativeStart:
             phase = 'exec_setup'
             try:
                 with self.admit(authorize_start, mark_handoff=False) as (journal, session):
-                    deadline = min(self._lease_deadline_ns,
-                                   time.clock_gettime_ns(time.CLOCK_BOOTTIME) + worker_seconds(MODE) * 10**9)
+                    deadline = self._lease_deadline_ns
+                    if self._runtime_limit_ms is not None:
+                        # The acquired lease and authenticated SDK limits
+                        # bound both the executor and the Runner, once.
+                        deadline = min(deadline, time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+                                       + self._runtime_limit_ms * 1_000_000)
                     marker = {'run_id': self._assignment.run_id, 'mode': MODE, 'native_host_fence': True,
                               'paperclip_binding': session.entry['paperclip_binding'],
                               'cap_revision': self._cap_revision, 'deadline': deadline}

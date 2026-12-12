@@ -81,10 +81,11 @@ class PendingNativeStartTests(unittest.TestCase):
             raise ValueError('Unexpected test file size')
         return fd
 
-    def reserve(self, *, lease_deadline_ns=None):
+    def reserve(self, *, lease_deadline_ns=None, runtime_limit_ms=None):
         return sessions.PendingNativeStart(
             self.assignment, self.generation, deadline=time.monotonic() + 10,
-            lease_deadline_ns=fixture_lease_deadline() if lease_deadline_ns is None else lease_deadline_ns)
+            lease_deadline_ns=fixture_lease_deadline() if lease_deadline_ns is None else lease_deadline_ns,
+            runtime_limit_ms=runtime_limit_ms)
 
     def approve(self, generation, *, deadline):
         self.assertEqual(generation, self.generation)
@@ -376,7 +377,7 @@ class PendingNativeStartTests(unittest.TestCase):
                 yield checkout, dispatched, drain
 
     def test_native_dispatch_does_not_restart_a_partly_elapsed_lease(self):
-        lease_deadline = 47_000_000_000
+        lease_deadline = 247_000_000_000
         with (patch.object(sessions.socket, 'socket') as listener,
               patch.object(sessions.time, 'clock_gettime_ns', return_value=2_000_000_000) as clock,
               patch.object(sessions, 'dispatch', return_value={'state': 'failed'}) as dispatch):
@@ -395,10 +396,38 @@ class PendingNativeStartTests(unittest.TestCase):
             with (patch.object(pending, '_native_state', return_value='launching'),
                   patch.object(sessions, 'native_lease_socket', return_value=Path('/fixture')),
                   patch.object(sessions, 'permitted', return_value=True)):
-                self.assertEqual(pilot.worker_runtime_ms(marker), 31_000)
+                self.assertEqual(pilot.worker_runtime_ms(marker), 231_000)
                 self.assertFalse(pending.native_stop_requested())
                 clock.return_value = lease_deadline
                 self.assertTrue(pending.native_stop_requested())
+
+    def test_long_lease_and_sdk_runtime_cap_are_shared_without_reset(self):
+        boot_ns = 2_000_000_000
+        sdk_runtime_ms = 240_000
+        expires = boot_ns + sdk_runtime_ms * 1_000_000
+        with (patch.object(sessions.socket, 'socket') as listener,
+              patch.object(sessions.time, 'clock_gettime_ns', return_value=boot_ns) as boot,
+              patch.object(sessions, 'dispatch', return_value={'state': 'failed'}) as dispatch):
+            pending = self.reserve(lease_deadline_ns=boot_ns + 1_800_000_000_000,
+                                   runtime_limit_ms=sdk_runtime_ms)
+            with self.assertRaisesRegex(sessions.SessionError, 'launch was not confirmed'):
+                with pending.exec_server(self.approve):
+                    self.fail('Unconfirmed dispatch returned a stream')
+            dispatch.assert_called_once()
+            marker = dispatch.call_args.kwargs['paperclip']
+            self.assertEqual(marker['deadline'], expires)
+            listener.return_value.__enter__.return_value.accept.assert_not_called()
+
+            pending._native_marker = marker
+            with (patch.object(pending, '_native_state', return_value='launching'),
+                  patch.object(sessions, 'native_lease_socket', return_value=Path('/fixture')),
+                  patch.object(sessions, 'permitted', return_value=True)):
+                boot.return_value += 121_000_000_000  # past the old pilot cap
+                self.assertEqual(pilot.worker_runtime_ms(marker), 119_000)
+                self.assertFalse(pending.native_stop_requested())
+                boot.return_value = expires
+                self.assertTrue(pending.native_stop_requested())
+                self.assertEqual(marker['deadline'], expires)
 
     def test_expired_lease_is_refused_before_claim_or_late_dispatch(self):
         lease_deadline = 47_000_000_000

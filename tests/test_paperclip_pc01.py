@@ -487,7 +487,7 @@ class PaperclipDispatch(unittest.TestCase):
 
     def test_paperclip_worker_budget_preserves_wsl_network_and_fixture_isolated_loopback(self):
         cases = ((pilot.CODEX_SUBSCRIPTION, False, '120s', 122_000_000_000),
-                 (native.MODE, False, '120000ms', 122_000_000_000),
+                 (native.MODE, False, '240000ms', 242_000_000_000),
                  (native.MODE, False, '30999ms', 32_999_900_000),
                  (pilot.CODEX_MODE, True, '25s', 27_000_000_000),
                  ('probe', False, '25s', 27_000_000_000))
