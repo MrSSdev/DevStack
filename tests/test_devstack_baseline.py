@@ -3,6 +3,8 @@ import importlib.util
 import os
 from pathlib import Path
 import py_compile
+import re
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -13,6 +15,81 @@ spec = importlib.util.spec_from_file_location(
 baseline = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(baseline)
 protected_path = baseline.protected
+
+
+class CoreUpdateRenameRollbackTests(unittest.TestCase):
+    def test_exact_previous_payload_is_required_before_restoring_the_helper(self):
+        updater = (Path(__file__).resolve().parents[1] / 'scripts/apply-update.sh').read_text()
+        functions = ('payload_identity', 'helper_unit_is_protected', 'restore_helper_unit', 'rollback')
+        rollback = '\n'.join(re.search(rf'^{name}\(\) \{{\n.*?^\}}', updater, re.M | re.S)[0]
+                             for name in functions).replace('/opt/devstack', '"$fixture/current"')
+        self.assertIn('old_moved=1\nmv -T -- /opt/devstack "$prior_dir"', updater)
+        # Run the actual rollback with real temporary directory renames and an
+        # entirely simulated service manager, ownership and source verifier.
+        harness = r'''
+backup_dir=$fixture/backup; unit_path=$fixture/unit; baseline_tool=$fixture/verify.py; source_snapshot=verified
+stage_dir=$fixture/stage; prior_dir=$fixture/prior; clean_prior_dir=$fixture/clean
+old_moved=1; helper_stopped=1; core_unit_changed=0; notice_units_created=0; notice_timer_was_active=0
+browser_disarm_started=0; unit_tmp=''; project_lock_fd=7; executor_lock_fd=8
+payload_before_rename=$(payload_identity "$fixture/current")
+staged_payload_before_rename=$(payload_identity "$stage_dir")
+next_unit_digest=$(sha256sum < "$backup_dir/devstackd.service.next")
+rollback_unit_digest=$(sha256sum < "$backup_dir/devstackd.service.rollback")
+case "$scenario" in
+  moved|swapped|foreign-target) mv "$fixture/current" "$prior_dir";;
+esac
+case "$scenario" in
+  swapped) mv "$stage_dir" "$fixture/current"; core_unit_changed=1;;
+  foreign-target) mkdir "$fixture/current";;
+  symlink-prior) ln -s "$fixture/missing" "$prior_dir";;
+  changed-source) printf tampered > "$fixture/current/revision";;
+  changed-unit) printf tampered > "$unit_path";;
+  changed-backup) printf tampered > "$backup_dir/devstackd.service.rollback";;
+esac
+flock() { :; }
+stat() {
+  if [[ "$2" != '%u:%g:%a:%h' ]]; then command stat "$@"
+  elif [[ "${*: -1}" == "$unit_path" ]]; then echo 0:0:644:1
+  else echo 0:0:600:1; fi
+}
+systemctl() {
+  case "$*" in
+    'show -p FragmentPath --value devstackd.service') echo "$unit_path";;
+    'show -p ActiveState --value devstackd.service') echo inactive;;
+    'show -p MainPID --value devstackd.service'|'show -p ControlPID --value devstackd.service') echo 0;;
+    'stop devstackd'|'reload php8.5-fpm') :;;
+    *) echo unexpected-service-operation >> "$fixture/events"; return 1;;
+  esac
+}
+helper_unit_changed() { cat "$1" > "$unit_path"; echo normalized >> "$fixture/events"; }
+restart_helper() { [[ $(cat "$unit_path") == safe ]] || return 1; echo restart >> "$fixture/events"; }
+restore_native_socket() { :; }
+browser_step() { :; }
+rollback 71
+'''
+        for scenario in ('refused', 'moved', 'swapped', 'foreign-target', 'symlink-prior', 'changed-source',
+                         'changed-unit', 'changed-backup'):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as work:
+                root = Path(work)
+                for directory in ('current', 'stage', 'backup'):
+                    (root / directory).mkdir()
+                for name, value in {'current/revision': 'known', 'stage/revision': 'candidate', 'unit': 'legacy',
+                                    'backup/devstackd.service.before': 'legacy', 'backup/devstackd.service.next': 'next',
+                                    'backup/devstackd.service.rollback': 'safe'}.items():
+                    (root / name).write_text(value)
+                (root / 'verify.py').write_text('import os, sys\nfrom pathlib import Path\n'
+                                              'assert sys.argv[1:] == ["verify-update-source", "verified"]\n'
+                                              'assert (Path(os.environ["fixture"]) / "current/revision").read_text() == "known"\n')
+                proc = subprocess.run(['/bin/bash', '-s'], input=rollback + '\n' + harness, text=True,
+                                      env={**os.environ, 'fixture': work, 'scenario': scenario},
+                                      capture_output=True, timeout=5)
+                self.assertEqual(proc.returncode, 71, proc.stderr)
+                events = (root / 'events').read_text().splitlines() if (root / 'events').exists() else []
+                if scenario in ('refused', 'moved', 'swapped'):
+                    self.assertEqual(events, ['normalized', 'restart'], proc.stderr)
+                    self.assertEqual((root / 'current/revision').read_text(), 'known')
+                else:
+                    self.assertEqual(events, [], proc.stderr)
 
 
 class BaselineTests(unittest.TestCase):

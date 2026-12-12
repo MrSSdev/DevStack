@@ -1090,7 +1090,7 @@ class PaperclipSettlementRecovery(unittest.TestCase):
 
 
 class InstalledCancellationWitness(unittest.TestCase):
-    def test_worker_and_paperclip_can_finish_before_controller_publication(self):
+    def test_status_and_release_wait_for_confirmed_receipt_and_passive_marker_removal(self):
         fixture = runpy.run_path(str(ROOT / 'tests/fixtures/paperclip-pc01/installed-smoke.py'))
         cancel = fixture['Cases'].cancel
         cgroup = '/fixture-cancel-group'
@@ -1099,6 +1099,10 @@ class InstalledCancellationWitness(unittest.TestCase):
         prepared = {**grant, 'run_id': RUN, 'outcome': 'stopped', 'settlement': 'prepared'}
         confirmed = {**prepared, 'settlement': 'confirmed'}
         with tempfile.TemporaryDirectory() as work:
+            state = Path(work) / 'sessions'
+            marker = state / ('session-' + SID) / 'paperclip-pc01.json'
+            marker.parent.mkdir(parents=True)
+            marker.write_text(json.dumps({'run_id': RUN}))
             case = SimpleNamespace(arm=Mock(return_value=(ISSUE, RUN, cgroup)), session=SID, agent=AGENT,
                                    local={fixture['A']: LOCAL}, root=Path(work), release=Mock(), record=Mock(),
                                    status=Mock(), settlement=Mock(), paperclip=Mock())
@@ -1106,7 +1110,20 @@ class InstalledCancellationWitness(unittest.TestCase):
             case.paperclip.receipts.return_value = []
             ledger = Mock(side_effect=[SimpleNamespace(returncode=0, stdout=data)
                                       for data in ('', json.dumps(prepared), json.dumps(confirmed))])
-            case.status.side_effect = lambda: grant if ledger.call_count == 3 else {**grant, 'state': 'running'}
+            probes = Mock(wraps=subprocess.run)
+
+            def admin(*args, **kwargs):
+                if args[0] == 'cat':
+                    return ledger(*args, **kwargs)
+                self.assertEqual(args[:5], ('/usr/bin/python3', '-I', '-S', '-B', '-c'))
+                self.assertEqual(args[-2:], (marker, RUN))
+                return probes(args, text=True, capture_output=True, check=True)
+
+            def status():
+                self.assertFalse(marker.exists(), 'status must not reconcile a still-present marker')
+                return grant if ledger.call_count == 3 else {**grant, 'state': 'running'}
+
+            case.status.side_effect = status
 
             def poll(observe, _label, timeout=30):
                 self.assertEqual(timeout, 12)
@@ -1114,15 +1131,21 @@ class InstalledCancellationWitness(unittest.TestCase):
                     case.status.assert_not_called()
                     case.settlement.assert_not_called()
                     case.release.assert_not_called()
-                    if observe():
-                        return
-                self.fail('The exact confirmed receipt did not end polling')
+                    self.assertFalse(observe())
+                self.assertEqual(ledger.call_count, 3)
+                self.assertEqual(probes.call_count, 1)
+                case.status.assert_not_called()
+                case.release.assert_not_called()
+                marker.unlink()
+                self.assertTrue(observe())
 
-            with patch.dict(cancel.__globals__, {'until': poll, 'admin': ledger, 'verify_drain': Mock()}):
+            with patch.dict(cancel.__globals__, {'until': poll, 'admin': admin, 'verify_drain': Mock(),
+                                                'CONTROLLER_STATE': state}):
                 cancel(case)
             case.paperclip.cancel.assert_called_once_with(RUN)
             self.assertEqual(ledger.call_count, 3)
             ledger.assert_called_with('cat', fixture['LEDGER'] / RUN, check=False)
+            self.assertEqual(probes.call_count, 2)
             case.status.assert_called_once_with()
             case.settlement.assert_not_called()
             case.release.assert_called_once_with()
