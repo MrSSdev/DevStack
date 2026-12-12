@@ -232,7 +232,7 @@ if [[ ${PC01_WORKLOAD_MAIL:-} == 1 ]]; then
   }
 fi
 py=/usr/bin/python3
-if [[ ${PC01_PANEL_BROWSER:-} == 1 ]]; then
+if [[ ${PC01_PANEL_BROWSER:-} == 1 || ${PC01_NATIVE_PANEL_BROWSER:-} == 1 ]]; then
   sudo apt-get install -y --no-install-recommends python3-venv
   python3 -m venv "$work/browser"
   py="$work/browser/bin/python"

@@ -37,11 +37,14 @@ def browser_runtime_available(policy):
 
 def fixed_browser_checkout(spec, account):
     from ai_project_tools import FIXTURE_HOMEPAGE
+    from paperclip_pc01 import CHECKOUTS
     from project_access import PATH_FLAGS, descriptor_path
     from project_isolation_preflight import directory_chain
     from project_mounts import mount_id
     from project_registered_executor import check_source_node, checkout_descriptor
 
+    if spec['slug'] not in CHECKOUTS:
+        return False
     owner = (account.pw_uid, account.pw_gid)
     path = Path(account.pw_dir) / 'projects' / spec['slug']
     expected = FIXTURE_HOMEPAGE.encode('utf-8')
@@ -227,10 +230,8 @@ def allows_running(project, profile, binding, *, service=None):
 
 
 def require_project(project, binding, *, allow_previous):
-    from paperclip_pc01 import CHECKOUTS
-
     spec, _, _ = registered(None, project_id=project)
-    if not spec['isolated'] or spec['slug'] not in CHECKOUTS:
+    if not spec['isolated']:
         raise ValueError('Paperclip project requires a registered isolated checkout')
     if binding is None and not allow_previous:
         raise ValueError('Project is outside the managed Paperclip mapping')
@@ -238,8 +239,30 @@ def require_project(project, binding, *, allow_previous):
 
 def prepare(project, intent):
     directory = state_directory()
-    directory.parent.mkdir(mode=0o700, exist_ok=True)
-    sessions.private_directory(directory.parent)
+    base = directory.parent
+    if not os.path.lexists(base):
+        from paperclip_maintenance import read as admission
+
+        # First use under the controller registry lock. Publishing a cap
+        # must not create the state root ahead of its authoritative journal.
+        sessions.private_directory(base.parent)
+        journal = sessions.Journal(base, recover=False)
+        fence = admission()
+        if fence['mode'] == 'draining' or fence['targets'] != []:
+            raise sessions.SessionError('Paperclip admission evidence requires administrator recovery')
+        sessions.require_tracked_resources(journal)
+        journal.commit(journal.hot, journal.archive)
+    else:
+        from paperclip_admin import hot_records
+
+        # No backfill or recovery in cap preparation. The hot reader checks
+        # the file without publishing a prepared index or parking evidence.
+        sessions.private_directory(base)
+        try:
+            os.close(sessions.private_file(base / 'journal.json', sessions.MAX_JOURNAL))
+        except FileNotFoundError:
+            raise sessions.SessionError('Executor journal requires administrator recovery') from None
+        hot_records()
     directory.mkdir(mode=0o700, exist_ok=True)
     sessions.private_directory(directory)
     sessions.sync_directory(directory.parent)

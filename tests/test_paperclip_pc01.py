@@ -170,6 +170,28 @@ class PaperclipAuthority(unittest.TestCase):
                         else:
                             self.assertEqual(pilot.load_policy()['complete_read_only_issue_id'], ISSUE)
 
+    def test_project_mapping_allows_empty_and_three_projects_with_strict_unique_ids(self):
+        base = {key: value for key, value in POLICY.items() if key != 'config_stamp'}
+        mapped = {PROJECT: LOCAL, OTHER: 'd' * 32, COMMENT: 'e' * 32}
+        sandbox = {'issue_id': ISSUE, 'account_sha256': 'a' * 64}
+        with tempfile.TemporaryDirectory() as work, \
+                patch.object(pilot, 'CONFIG', Path(work) / 'policy.json'), \
+                patch.object(sessions, 'private_file', side_effect=lambda path, _: os.open(path, os.O_RDONLY)), \
+                patch('project_isolation_preflight.protected_parents'):
+            for projects in ({}, mapped):
+                pilot.CONFIG.write_text(json.dumps({**base, 'projects': projects}))
+                self.assertEqual(pilot.load_policy()['projects'], projects)
+            for projects in ('not-a-map', {**mapped, AGENT: LOCAL}, {**mapped, 'bad-uuid': 'f' * 32},
+                             {**mapped, AGENT: 'bad-local-id'}):
+                with self.subTest(projects=projects):
+                    pilot.CONFIG.write_text(json.dumps({**base, 'projects': projects}))
+                    with self.assertRaises(ValueError):
+                        pilot.load_policy()
+            for projects in ({}, mapped):
+                pilot.CONFIG.write_text(json.dumps({**base, 'projects': projects, 'codex_subscription': sandbox}))
+                with self.assertRaisesRegex(pilot.Refused, 'Invalid subscription pilot enrollment'):
+                    pilot.load_policy()
+
     def test_subscription_policy_accepts_one_native_business_pro_lite_workspace(self):
         base = {key: value for key, value in POLICY.items() if key != 'config_stamp'}
         enrollment = {'issue_id': ISSUE, 'account_sha256': 'a' * 64}
@@ -465,7 +487,7 @@ class PaperclipDispatch(unittest.TestCase):
 
     def test_paperclip_worker_budget_preserves_wsl_network_and_fixture_isolated_loopback(self):
         cases = ((pilot.CODEX_SUBSCRIPTION, False, '120s', 122_000_000_000),
-                 (native.MODE, False, '120000ms', 122_000_000_000),
+                 (native.MODE, False, '240000ms', 242_000_000_000),
                  (native.MODE, False, '30999ms', 32_999_900_000),
                  (pilot.CODEX_MODE, True, '25s', 27_000_000_000),
                  ('probe', False, '25s', 27_000_000_000))

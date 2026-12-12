@@ -1,6 +1,7 @@
 """Sanitized administrator operations for the installed PC-01 pilot."""
 
 from contextlib import ExitStack, contextmanager
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,8 @@ import time
 import paperclip_pc01 as pc01
 import paperclip_maintenance as admission
 import project_executor_sessions as sessions
-from project_isolation_preflight import protected_control, protected_parents
+from project_isolation_preflight import REGISTRY, SLUG, protected_control, protected_parents, read_control_json
+from project_registered_executor import ready_laravel_checkout
 from project_pilot import registered
 
 AUTH_MODE = Path('/etc/devstack/auth.mode')
@@ -89,6 +91,7 @@ def pilot_records():
 
 
 def live_worker(worker, marker, *, timeout=5):
+    from paperclip_pc01 import worker_expired
     entry = worker.entry
     if entry['state'] not in ('starting', 'running') or entry['invocation'] is None:
         return False
@@ -100,7 +103,7 @@ def live_worker(worker, marker, *, timeout=5):
     worker.identity()
     events = (sessions.CGROUP / worker.cgroup.lstrip('/') / 'cgroup.events').read_text().splitlines()
     return (worker.proof() == 'ready' and 'populated 1' in events
-            and time.clock_gettime_ns(time.CLOCK_BOOTTIME) < marker['deadline'])
+            and not worker_expired(marker))
 
 
 def cap_controller():
@@ -256,6 +259,138 @@ def mail_capture_live(worker, deadline):
     return False
 
 
+def native_grant_status(project, profile, binding, records, markers):
+    """Observe the permit only; this does not assert that a run can start."""
+    from paperclip_native_owner import CONFIG as NATIVE_CONFIG
+
+    try:
+        protected_parents(NATIVE_CONFIG)
+        protected_control(NATIVE_CONFIG, directory=False)
+        rows = [(sid, entry) for sid, entry in records.items()
+                if entry['state'] not in sessions.TERMINAL and
+                (entry['request']['agent_id'], entry['request']['project_id']) == (pc01.AGENT, project)]
+        permit = sessions.read_permit(sessions.permit_path(project, pc01.AGENT))
+        if not rows and permit is None:
+            return 'inactive'
+        if len(rows) == 1 and permit is not None:
+            sid, entry = rows[0]
+            if sid in markers or entry['state'] != 'authorized':
+                return 'unknown'
+            worker = sessions.DurableSession(sessions.SESSION_STATE, sid, entry)
+            saved = (entry['binding'] or {})
+            old_profile = entry['request']['profile']
+            if (saved.get('boot') == sessions.current_boot_id()
+                    and saved.get('services', [] if old_profile == 'read-only' else None) == []
+                    and entry.get('paperclip_binding') == binding and sessions.permitted(worker)):
+                return 'authorized' if old_profile == profile else 'inactive'
+    except sessions.ERRORS:
+        return None
+    return 'unknown'
+
+
+def mapping_eligible(record, project):
+    return (isinstance(record, dict) and record.get('project_id') == project
+            and record.get('isolation_id') == project and not record.get('isolation_publish_pending')
+            and ready_laravel_checkout(record))
+
+
+def mapping_revision(policy, fence):
+    return sha256(sessions.encoded([policy['config_stamp'], fence['revision']])).hexdigest()
+
+
+def mapping_view(policy, fence, caps):
+    if not policy or 'codex_subscription' in policy or fence['mode'] != 'off':
+        return None
+    bindings = {local: remote for remote, local in policy['projects'].items()}
+    projects = []
+    for slug, record in sorted(read_control_json(REGISTRY).items()):
+        if not SLUG.fullmatch(slug) or not isinstance(record, dict):
+            continue
+        try:
+            local = sessions.identifier(record.get('project_id'))
+        except ValueError:
+            continue
+        if mapping_eligible(record, local) or local in bindings:
+            projects.append({'project_id': local, 'name': slug, 'paperclip_project_id': bindings.get(local)})
+    active_caps = any(current['profile'] != 'none' or intent is not None
+                      for current, intent in (caps.records(local) for local in bindings))
+    return {'revision': mapping_revision(policy, fence), 'projects': projects, 'needs_revoke': active_caps}
+
+
+def mapping(data):
+    require_admin_mode()
+    if set(data) != {'project_id', 'paperclip_project_id', 'previous_revision'}:
+        raise ValueError('Paperclip mapping requires exact project and revision')
+    project = sessions.identifier(data['project_id'])
+    remote = data['paperclip_project_id']
+    if remote is not None:
+        pc01.uuid(remote)
+    revision = data['previous_revision']
+    if not isinstance(revision, str) or not pc01.SCOPE.fullmatch(revision):
+        raise ValueError('Invalid Paperclip mapping revision')
+
+    try:
+        # Keep the existing update/admission lock order; the off fence also
+        # invalidates all outstanding start requests from before the drain.
+        with sessions.update_read_lock(), admission.operation_lock(time.monotonic() + 4):
+            policy, fence = pilot_policy(), admission.read()
+            if not policy or 'codex_subscription' in policy or fence['mode'] != 'off':
+                return {'state': 'blocked'}
+            if revision != mapping_revision(policy, fence):
+                return {'state': 'stale'}
+            bindings = policy['projects']
+            previous = next((key for key, local in bindings.items() if local == project), None)
+            if remote is not None:
+                if remote in bindings and bindings[remote] != project:
+                    return {'state': 'duplicate'}
+                spec, registered_id, _ = registered(None, project_id=project)
+                if (registered_id != project or not spec['isolated']
+                        or not mapping_eligible(read_control_json(REGISTRY)[spec['slug']], project)):
+                    return {'state': 'blocked'}
+            elif previous is None:
+                return {'state': 'stale'}
+            caps = cap_controller()
+            if caps is None or admission.inventory(sessions.Journal(recover=False)):
+                return {'state': 'blocked'}
+            for local in {*bindings.values(), project}:
+                current, intent = caps.records(local)
+                if current['profile'] != 'none' or intent is not None:
+                    return {'state': 'blocked'}
+            # The permit is distinct from the project ceiling; even an idle
+            # boot-local authorization must have been withdrawn, not retained.
+            for path in sessions.boot_receipts():
+                if path.suffix == '.permit':
+                    entry = sessions.read_permit(path)
+                    if entry and entry['request']['agent_id'] == pc01.AGENT:
+                        return {'state': 'blocked'}
+
+            if previous == remote:
+                # A previous rename could have succeeded before fsync failed.
+                sessions.sync_directory(pc01.CONFIG.parent)
+                return {'state': 'confirmed', 'project_id': project, 'paperclip_project_id': remote}
+
+            changed = {key: value for key, value in bindings.items() if key != previous}
+            if remote is not None:
+                changed[remote] = project
+            raw = {key: value for key, value in policy.items() if key != 'config_stamp'}
+            raw['projects'] = changed
+            payload = sessions.encoded(raw)
+            if len(payload) > 4096:
+                return {'state': 'blocked'}
+            # This is the existing root-owned policy. No other state or grant
+            # is created, and no policy/tenant/account value is returned.
+            if pilot_policy() != policy or admission.read() != fence:
+                return {'state': 'stale'}
+            sessions.replace_private(pc01.CONFIG, payload)
+            saved = pc01.load_policy()
+            if saved['config_stamp'] == policy['config_stamp'] or {
+                    key: value for key, value in saved.items() if key != 'config_stamp'} != raw:
+                return {'state': 'unconfirmed'}
+            return {'state': 'confirmed', 'project_id': project, 'paperclip_project_id': remote}
+    except sessions.ERRORS:
+        return {'state': 'unconfirmed'}
+
+
 def snapshot(data):
     require_admin_mode()
     if data:
@@ -323,14 +458,25 @@ def snapshot(data):
                 return view
             current_caps = observe_projects(view, current_policy, caps, browser_available and policy == current_policy)
             if (policy != current_policy or (records, markers) != pilot_records()
-                    or any(time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= marker['deadline']
-                           for marker in markers.values())):
+                    or any(pc01.worker_expired(marker) for marker in markers.values())):
                 return view
             verified = verified_profiles(active, records, markers, current_caps, caps,
                                          min(deadline, time.monotonic() + 2.5))
             if current_policy != pilot_policy():
                 return view
+            if caps and mode == 'off' and not active:
+                try:
+                    view['mapping'] = mapping_view(current_policy, fence, caps)
+                except sessions.ERRORS:
+                    pass
             for row in view['projects']:
+                native_cap = current_caps.get(row['project_id'])
+                if (fence['mode'] == 'open' and current_policy and 'codex_subscription' not in current_policy
+                        and native_cap and not native_cap['draining'] and native_cap['profile'] in sessions.AGENT_PROFILES):
+                    activation = native_grant_status(row['project_id'], native_cap['profile'], native_cap['binding'],
+                                                     records, markers)
+                    if activation is not None:
+                        row['native_grant'] = activation
                 runs = [run for run in active if run['project_id'] == row['project_id']]
                 profiles = {run['profile'] for run in runs}
                 exact = all(run['session_id'] in verified for run in runs)
@@ -391,12 +537,16 @@ def access(data):
     require_admin_mode()
     services = data.get('services')
     explicit = 'services' in data
-    if (set(data) != CAP_FIELDS | ({'services'} if explicit else set()) or data['profile'] not in CAP_PROFILES
+    activation = 'activation_revision' in data
+    extra = {'services'} if explicit else {'activation_revision'} if activation else set()
+    if (set(data) != CAP_FIELDS | extra or data['profile'] not in CAP_PROFILES
+            or activation and data['profile'] not in sessions.AGENT_PROFILES
             or explicit and (data['profile'] != 'developer' or not isinstance(services, list)
                              or services not in ([], ['browser'], ['private_mail'], list(SERVICES)))):
         raise ValueError('Paperclip access requires a project, profile and previous revision')
     project = sessions.identifier(data['project_id'])
     revision = sessions.identifier(data['previous_revision'])
+    activation_revision = sessions.identifier(data['activation_revision']) if activation else None
     profile = data['profile']
     unconfirmed = {'state': 'unconfirmed', 'project_id': project}
     caps = cap_controller()
@@ -429,8 +579,12 @@ def access(data):
                     browser_available = service == 'browser' and caps.browser_runtime_available(policy)
                     if service_supported(caps, service, policy, spec, account, browser_available) is not True:
                         return unconfirmed
-        argv = ['/usr/bin/python3', '-I', '-S', str(sessions.INSTALLED),
-                'set-paperclip-project-cap', project, revision, profile]
+        argv = ['/usr/bin/python3', '-I', '-S', str(sessions.INSTALLED)]
+        if activation:
+            argv.extend(('activate-paperclip-project-grant', project, revision,
+                         activation_revision, profile))
+        else:
+            argv.extend(('set-paperclip-project-cap', project, revision, profile))
         if explicit:
             argv.extend(('--services', ','.join(services)))
         response = sessions.run(argv, timeout=21 if explicit else 24)
@@ -439,12 +593,17 @@ def access(data):
         if response.returncode or len(response.stdout) > 1024:
             return unconfirmed
         result = pc01.json_object(response.stdout)
-        if (set(result) != {'state', 'project_id', 'cap', 'drain'} or result['state'] != 'confirmed'
-                or result['project_id'] != project or result['drain'] not in ('confirmed', 'not_required')):
+        fields = {'state', 'project_id', 'cap', 'drain'}
+        if activation:
+            fields.add('grant')
+        if (set(result) != fields or result['state'] != 'confirmed'
+                or result['project_id'] != project or result['drain'] not in ('confirmed', 'not_required')
+                or activation and (result['grant'] != 'authorized' or result['drain'] != 'not_required')):
             return unconfirmed
         cap = result['cap']
         fields = {'profile', 'revision'} | ({'services'} if explicit else set())
         if (not isinstance(cap, dict) or set(cap) != fields or cap['profile'] != profile
+                or activation and cap['revision'] != revision
                 or explicit and (cap['services'] != services
                                  or set(before) - set(services) and result['drain'] != 'confirmed')):
             return unconfirmed

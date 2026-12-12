@@ -38,6 +38,7 @@ LEDGER = Path('/var/lib/devstack/paperclip-pc01-runs')
 UNIT = 'devstack-pc01-paperclip-ci.service'
 SOCKET = 'devstack-paperclip.socket'
 POLICY = Path('/etc/devstack/paperclip-pc01.json')
+NATIVE_POLICY = Path('/etc/devstack/paperclip-native.json')
 PROXY = Path('/etc/nginx/conf.d/devstack-paperclip-pc01-ci.conf')
 TLS_DIR = Path('/etc/devstack/certs/paperclip-pc01-ci')
 PIN = '1ffe1fecb0d2dab06987d89069fe502842f75d9b'
@@ -232,7 +233,10 @@ class AdminPanel:
         response = self.request(self.state_path, 200)
         assert response['ok'] is True
         result = response['result']
-        assert set(result) == {'integration', 'admission', 'projects', 'active', 'default_project_access', 'executors', 'capabilities'}
+        required = {'integration', 'admission', 'projects', 'active', 'default_project_access', 'executors', 'capabilities'}
+        assert required <= result.keys() <= required | {'mapping'}
+        if result.get('mapping') is not None:
+            assert result['admission']['mode'] == 'off'
         assert result['default_project_access'] == 'none'
         assert result['executors']['qwen'] == result['executors']['codex'] == 'unknown'
         assert result['capabilities'] == {
@@ -2367,6 +2371,67 @@ def run_codex_cases(paperclip, company, local, panel, tls_port, cert_pin, fixtur
         raise AssertionError('The Codex application and output fixture did not complete successfully')
 
 
+def native_activation_witness():
+    # Keep only allowlisted metadata; never attach raw controller output,
+    # session identifiers or journal contents. The disposable observer cannot
+    # issue, settle, repair, revoke or repeat the failed browser operation.
+    report = {'observation': 'unavailable', 'causes': [], 'paths': {}}
+    try:
+        result = admin('/usr/bin/python3', '-I', '-S', '-B', HERE / 'native-journal-observer.py',
+                       check=False, timeout=4)
+        if result.returncode == 0 and len(result.stdout) <= 4096:
+            saved = json.loads(result.stdout)
+            if set(saved) == set(report) and saved['observation'] in ('accepted', 'refused', 'busy', 'unavailable'):
+                report = saved
+        (Path(os.environ['PC01_EVIDENCE_DIR']) / 'native-activation-journal.json').write_text(
+            json.dumps(report, sort_keys=True) + '\n')
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        print('Native activation journal witness unavailable', flush=True)
+
+
+def revoke_grant_without_masking_fixture_failure(project):
+    primary = sys.exc_info()[0] is not None
+    try:
+        SUPPORT['session_command']('grant', 'none', project, AGENT)
+    except (AssertionError, OSError, subprocess.SubprocessError):
+        if not primary:
+            raise
+        # The existing controller still refused the cleanup. Retain the
+        # original failing operation instead of elevating a cleanup symptom.
+        print('Native fixture cleanup: grant revocation unconfirmed', flush=True)
+
+
+def exercise_native_admin_browser(browser, panel, project, remote, company, agent, tls_port, cert_pin):
+    # This proves the installed controller's idle native-grant contract, not
+    # connectivity or Runner binary enrollment; the separate native job tests those.
+    assert not os.path.lexists(NATIVE_POLICY) and not os.path.lexists(POLICY)
+    write_config(NATIVE_POLICY, json.dumps({
+        'core_user': ACCOUNT, 'core_unit': UNIT, 'runner_user': ACCOUNT, 'version': 'installed-ci-idle-only',
+        'runner': '/opt/devstack/paperclip-native/paperclip-runnerd', 'digest': 'sha256:' + '0' * 64,
+    }))
+    permit_path = f'/run/devstack-agent-permits/{project}.{AGENT}.permit'
+
+    def permit():
+        if admin('test', '!', '-e', permit_path, check=False).returncode == 0:
+            return None
+        return json.loads(admin('cat', permit_path).stdout)
+
+    try:
+        install_policy(tls_port, cert_pin, company, agent, {}, [])
+        browser.native_mapping_flow(project, remote, panel.state, permit)
+        assert json.loads(admin('cat', POLICY).stdout)['projects'] == {}
+        assert not admin('systemctl', 'list-units', '--state=active,activating,deactivating', '--no-legend',
+                         'devstack-executor-session-*').stdout.strip()
+    except Exception:
+        native_activation_witness()
+        raise
+    finally:
+        try:
+            revoke_grant_without_masking_fixture_failure(project)
+        finally:
+            admin('rm', '-f', NATIVE_POLICY, POLICY)
+
+
 def main(work, node):
     assert (os.environ.get('GITHUB_ACTIONS'), os.environ.get('RUNNER_ENVIRONMENT')) == ('true', 'github-hosted')
     local = {}
@@ -2384,6 +2449,10 @@ def main(work, node):
         browser = None
         if os.environ.get('PC01_PANEL_BROWSER') == '1':
             browser = runpy.run_path(str(HERE / 'installed-panel.py'))['InstalledPanel'](browsers, password)
+        native_browser = None
+        if os.environ.get('PC01_NATIVE_PANEL_BROWSER') == '1':
+            assert os.environ.get('INSTALL_MODE') == 'fresh' and not WORKLOAD_CODEX
+            native_browser = runpy.run_path(str(HERE / 'installed-panel.py'))['InstalledPanel'](browsers, password)
         del password
         fixtures = [(A, 'project-a')] if WORKLOAD_CODEX else [(A, 'project-a'), (B, 'project-b')]
         for slug, marker in fixtures:
@@ -2449,6 +2518,8 @@ def main(work, node):
             assert len(late_write) <= 16, 'The installed policy bounds the late-write issue list'
             workloads = [late[name] for name in sorted(browser_workloads)]
             mail = [late[name] for name in sorted(mail_workloads)]
+            if native_browser is not None:
+                exercise_native_admin_browser(native_browser, panel, local[A], projects[A], company, agent, tls_port, cert_pin)
             install_policy(tls_port, cert_pin, company, agent, {projects[slug]: key for slug, key in local.items()},
                            late_write, workloads, mail, complete_read_only_issue=completion_issue)
             admin('systemctl', 'start', SOCKET)
@@ -2463,7 +2534,7 @@ def main(work, node):
     finally:
         browsers.close()
         for project in local.values():
-            SUPPORT['session_command']('grant', 'none', project, AGENT)
+            revoke_grant_without_masking_fixture_failure(project)
         admin('systemctl', 'stop', SOCKET)
         admin('systemctl', 'stop', 'devstack-paperclip@*.service')
         assert not Path('/run/devstack-paperclip.sock').exists()

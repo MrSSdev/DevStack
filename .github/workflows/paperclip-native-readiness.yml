@@ -61,10 +61,18 @@ jobs:
           mkdir -p "$provider_modules"
           ln -s "$PWD/packages/plugins/sdk" "$provider_modules/plugin-sdk"
           ln -s "$PWD/packages/paperclip-runner" "$provider_modules/paperclip-runner"
-          (cd packages/plugins/sandbox-providers/devstack-native && node build.mjs && node --test test/worker.test.mjs)
+          (cd packages/plugins/sandbox-providers/devstack-native && node build.mjs && node --test test/worker.test.mjs test/project-id.test.mjs test/lifecycle.test.mjs)
           (cd packages/paperclip-runner && cargo test --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --test projectless_qualification)
           (cd packages/paperclip-runner && cargo test --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --test codex_provider external_sandbox)
           (cd packages/paperclip-runner && cargo test --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --lib qualification::tests::preserves_observed_exit_failure_when_reap_fails -- --exact)
+          (cd packages/paperclip-runner && cargo test --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --lib durable::runner::tests::unlimited_lifetime_keeps_attempts_bounded_after_weeks_of_work -- --exact)
+          (cd packages/paperclip-runner && cargo build --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --bin paperclip-runnerd --bin fake-codex-app-server)
+          (cd packages/paperclip-runner && pnpm exec vitest run src/control-plane/durable-prp-control-plane.test.ts \
+            -t 'renews one authenticated connection for three weeks without replacing its authority')
+          (cd server && pnpm exec vitest run src/realtime/runner-prp-outbound.test.ts \
+            -t 'detects a half-open authenticated ingress|keeps a quiet but live runner attached')
+          (cd packages/paperclip-runner && PAPERCLIP_ATTACH_TRANSITION_RUNNER="$PWD/runner/target/debug/paperclip-runnerd" \
+            pnpm exec vitest run src/live/runnerd-codex-transport-lease-expiry.test.ts)
       - name: Run stock StdIO RO and installed native PHP login-shell regressions
         run: |
           set -Eeuo pipefail

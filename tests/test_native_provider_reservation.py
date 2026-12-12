@@ -81,10 +81,11 @@ class PendingNativeStartTests(unittest.TestCase):
             raise ValueError('Unexpected test file size')
         return fd
 
-    def reserve(self, *, lease_deadline_ns=None):
+    def reserve(self, *, lease_deadline_ns=None, runtime_limit_ms=None):
         return sessions.PendingNativeStart(
             self.assignment, self.generation, deadline=time.monotonic() + 10,
-            lease_deadline_ns=fixture_lease_deadline() if lease_deadline_ns is None else lease_deadline_ns)
+            lease_deadline_ns=fixture_lease_deadline() if lease_deadline_ns is None else lease_deadline_ns,
+            runtime_limit_ms=runtime_limit_ms)
 
     def approve(self, generation, *, deadline):
         self.assertEqual(generation, self.generation)
@@ -97,6 +98,23 @@ class PendingNativeStartTests(unittest.TestCase):
         self.enqueue.assert_not_called()
         self.drain.assert_not_called()
         self.assertFalse((self.base / ('session-' + SID) / 'paperclip-pc01.json').exists())
+
+    def test_native_task_refuses_without_current_exact_project_scope(self):
+        for task in (replace(self.assignment, project_id=OTHER),
+                     replace(self.assignment, company_id=OTHER),
+                     replace(self.assignment, agent_id=OTHER)):
+            with self.subTest(task=task), self.assertRaisesRegex(sessions.SessionError, 'outside the approved mapping'):
+                sessions.PendingNativeStart.project_grant(task)
+        # Remapping the same local checkout does not transfer an existing cap
+        # or permit to the newly mapped Paperclip project.
+        moved = {**POLICY, 'projects': {OTHER: LOCAL}}
+        with patch.object(pilot, 'load_policy', return_value=moved):
+            with self.assertRaisesRegex(sessions.SessionError, 'outside the approved mapping'):
+                self.reserve()
+            with self.assertRaisesRegex(sessions.SessionError, 'cap does not allow'):
+                sessions.PendingNativeStart.project_grant(replace(self.assignment, project_id=OTHER))
+        self.assertFalse(pilot.ledger_path(RUN).exists())
+        self.assert_no_worker()
 
     def test_one_exact_authorization_holds_registry_until_handoff(self):
         pending = self.reserve()
@@ -209,6 +227,8 @@ class PendingNativeStartTests(unittest.TestCase):
         target.stopped, target.reservation, target.prepared = Event(), None, None
         target.expiry = int(time.time() * 1000) + 10_000
         target.lease_deadline_ns = fixture_lease_deadline(10)
+        target._lifetime_owner = ('devstack-paperclip-native@fixture.service', 'a' * 32)
+        self.enterContext(patch('paperclip_native_lifetime.verify_lifetime_owner'))
         task = self.assignment
         target.scope = dict(companyId=task.company_id, environmentId=task.environment_id,
                             issueId=task.issue_id, agentId=task.agent_id, runId=task.run_id)
@@ -358,8 +378,132 @@ class PendingNativeStartTests(unittest.TestCase):
                   stop_fixture as drain):
                 yield checkout, dispatched, drain
 
+    def test_only_guarded_uncapped_marker_can_pass_weeks_without_a_job_deadline(self):
+        guard = ('devstack-paperclip-native@fixture.service', 'a' * 32)
+        with (patch('paperclip_native_lifetime.verify_lifetime_owner') as verify,
+              patch.object(sessions.socket, 'socket') as listener,
+              patch.object(sessions.time, 'clock_gettime_ns', return_value=2_000_000_000) as clock,
+              patch.object(sessions, 'dispatch', return_value={'state': 'failed'}) as dispatch):
+            pending = sessions.PendingNativeStart(
+                self.assignment, self.generation, deadline=time.monotonic() + 10,
+                lease_deadline_ns=None, lifetime_owner=guard)
+            with self.assertRaisesRegex(sessions.SessionError, 'launch was not confirmed'):
+                with pending.exec_server(self.approve):
+                    self.fail('Unconfirmed dispatch returned a stream')
+            verify.assert_called_once_with(*guard)
+            dispatch.assert_called_once()
+            marker = dispatch.call_args.kwargs['paperclip']
+            self.assertIsNone(marker['deadline'])
+            self.assertEqual((marker['native_owner_unit'], marker['native_owner_invocation']), guard)
+            clock.return_value += 21 * 86400 * 10**9
+            self.assertFalse(pilot.worker_expired(marker))
+            self.assertEqual(pilot.worker_runtime_ms(marker), 0)
+            for incorrect in ({**marker, 'native_owner_unit': None}, {**marker, 'mode': 'probe'}):
+                with self.assertRaisesRegex(pilot.Refused, 'deadline missing'):
+                    pilot.worker_runtime_ms(incorrect)
+            listener.return_value.__enter__.return_value.accept.assert_not_called()
+
+    def test_uncapped_reservation_stays_bound_to_start_deadline(self):
+        guard = ('devstack-paperclip-native@fixture.service', 'a' * 32)
+        with self.assertRaisesRegex(sessions.SessionError, 'Invalid native Runner reservation'):
+            sessions.PendingNativeStart(self.assignment, self.generation, deadline=time.monotonic() + 10,
+                                        lease_deadline_ns=None)
+        with (patch('paperclip_native_lifetime.verify_lifetime_owner'),
+              patch.object(sessions.time, 'monotonic', return_value=500) as clock):
+            pending = sessions.PendingNativeStart(self.assignment, self.generation, deadline=510,
+                                                  lease_deadline_ns=None, lifetime_owner=guard)
+
+            def late(_generation, *, deadline):
+                clock.return_value = deadline
+                return True
+
+            with self.assertRaisesRegex(pilot.Refused, 'deadline expired'), pending.admit(late):
+                self.fail('Expired initial authorization was reused')
+        self.assert_no_worker()
+
+    def test_lost_owner_is_a_durable_recovery_fence_not_a_success_receipt(self):
+        guard = ('devstack-paperclip-native@fixture.service', 'a' * 32)
+        marker = {'mode': native.MODE, 'run_id': RUN, 'deadline': None, 'native_host_fence': True,
+                  'native_owner_unit': guard[0], 'native_owner_invocation': guard[1],
+                  'paperclip_binding': self.approval, 'cap_revision': self.cap['revision']}
+        journal = sessions.Journal(self.base)
+        session = sessions.lookup(journal, SID)
+        session.record.mkdir(exist_ok=True)
+        sessions.replace_private(session.record / 'paperclip-pc01.json', sessions.encoded(marker))
+        sessions.save_native_host_state(session.record, marker, 'launching')
+        with patch('paperclip_native_lifetime.lifetime_owner_stopped', return_value=False):
+            self.assertIsNone(sessions.reconcile_lost_native_owner(journal, session, marker))
+        self.assertEqual(sessions.native_host_state(session.record, marker), 'launching')
+        with patch('paperclip_native_lifetime.lifetime_owner_stopped', return_value=True) as verify:
+            result = sessions.reconcile_lost_native_owner(journal, session, marker)
+            verify.assert_called_once_with(*guard)
+        self.assertEqual(result['state'], 'recovery_required')
+        self.assertEqual(sessions.native_host_state(session.record, marker), 'owner-lost')
+        self.assertFalse(self.permit.exists())
+        self.assertIsNone(pilot.read_settlement(RUN, SID))
+        self.assertEqual(sessions.paperclip_run(session), marker)
+
+    def test_refresh_reconciles_exact_owner_loss_after_a_concurrent_revoke(self):
+        guard = ('devstack-paperclip-native@fixture.service', 'a' * 32)
+        marker = {'mode': native.MODE, 'run_id': RUN, 'deadline': None, 'native_host_fence': True,
+                  'native_owner_unit': guard[0], 'native_owner_invocation': guard[1],
+                  'paperclip_binding': self.approval, 'cap_revision': self.cap['revision']}
+        journal = sessions.Journal(self.base)
+        session = sessions.lookup(journal, SID)
+        session.record.mkdir(exist_ok=True)
+        pilot.claim_run(RUN)
+        sessions.replace_private(session.record / 'paperclip-pc01.json', sessions.encoded(marker))
+        sessions.save_native_host_state(session.record, marker, 'launching')
+        # Real refresh takes its ordinary revoke path and cannot receive the
+        # native drain callback while the exact owner is no longer available.
+        self.cap['profile'] = 'none'
+        with patch.object(sessions, 'permitted', return_value=False):
+            with self.assertRaisesRegex(sessions.SessionError, 'host drain is unconfirmed'):
+                sessions.refresh(journal, session)
+        self.assertEqual(session.entry['state'], 'stopping')
+        self.assertEqual(session.entry['stop_reason'], 'revoked')
+        self.assertEqual(sessions.native_host_state(session.record, marker), 'stopping')
+
+        with patch('paperclip_native_lifetime.lifetime_owner_stopped', return_value=True) as verify:
+            with patch.object(sessions.DurableSession, 'observe', return_value=('active', 'a' * 32)):
+                with self.assertRaisesRegex(sessions.SessionError, 'host drain is unconfirmed'):
+                    sessions.refresh(journal, session)
+            verify.assert_not_called()
+            recovered = sessions.refresh(journal, session)  # exact executor now absent
+            verify.assert_called_once_with(*guard)
+        self.assertEqual(recovered['state'], 'recovery_required')
+        self.assertEqual(session.entry['stop_reason'], 'revoked')
+        self.assertEqual(sessions.native_host_state(session.record, marker), 'owner-lost')
+        self.assertIsNone(pilot.read_settlement(RUN, SID))
+        self.assertFalse(self.permit.exists())
+
+    def test_preexisting_exact_host_drain_can_settle_after_owner_loss_without_replay(self):
+        guard = ('devstack-paperclip-native@fixture.service', 'a' * 32)
+        marker = {'mode': native.MODE, 'run_id': RUN, 'deadline': None, 'native_host_fence': True,
+                  'native_owner_unit': guard[0], 'native_owner_invocation': guard[1],
+                  'paperclip_binding': self.approval, 'cap_revision': self.cap['revision']}
+        journal = sessions.Journal(self.base)
+        session = sessions.lookup(journal, SID)
+        session.record.mkdir(exist_ok=True)
+        pilot.claim_run(RUN)
+        sessions.replace_private(session.record / 'paperclip-pc01.json', sessions.encoded(marker))
+        sessions.save_native_host_state(session.record, marker, 'launching')
+        # This is the exact witness previously published by the healthy owner,
+        # not data invented by the restarted one based on zero processes.
+        sessions.record_native_host_drain(session.record, marker)
+        with (patch('paperclip_native_lifetime.lifetime_owner_stopped', return_value=True),
+              self.disposable_controller(), patch.object(sessions, 'wait_response_reader')):
+            ended = sessions.reconcile_lost_native_owner(journal, session, marker)
+        self.assertIn(ended['state'], sessions.TERMINAL, ended)
+        receipt = pilot.read_settlement(RUN, SID)
+        self.assertEqual((receipt['run_id'], receipt['session_id'], receipt['outcome']), (RUN, SID, 'stopped'))
+        self.assertIsNone(sessions.paperclip_run(session))
+        with self.assertRaisesRegex(pilot.Refused, 'already claimed'):
+            pilot.claim_run(RUN)
+        self.assertFalse(self.permit.exists())
+
     def test_native_dispatch_does_not_restart_a_partly_elapsed_lease(self):
-        lease_deadline = 47_000_000_000
+        lease_deadline = 247_000_000_000
         with (patch.object(sessions.socket, 'socket') as listener,
               patch.object(sessions.time, 'clock_gettime_ns', return_value=2_000_000_000) as clock,
               patch.object(sessions, 'dispatch', return_value={'state': 'failed'}) as dispatch):
@@ -378,10 +522,38 @@ class PendingNativeStartTests(unittest.TestCase):
             with (patch.object(pending, '_native_state', return_value='launching'),
                   patch.object(sessions, 'native_lease_socket', return_value=Path('/fixture')),
                   patch.object(sessions, 'permitted', return_value=True)):
-                self.assertEqual(pilot.worker_runtime_ms(marker), 31_000)
+                self.assertEqual(pilot.worker_runtime_ms(marker), 231_000)
                 self.assertFalse(pending.native_stop_requested())
                 clock.return_value = lease_deadline
                 self.assertTrue(pending.native_stop_requested())
+
+    def test_long_lease_and_sdk_runtime_cap_are_shared_without_reset(self):
+        boot_ns = 2_000_000_000
+        sdk_runtime_ms = 240_000
+        expires = boot_ns + sdk_runtime_ms * 1_000_000
+        with (patch.object(sessions.socket, 'socket') as listener,
+              patch.object(sessions.time, 'clock_gettime_ns', return_value=boot_ns) as boot,
+              patch.object(sessions, 'dispatch', return_value={'state': 'failed'}) as dispatch):
+            pending = self.reserve(lease_deadline_ns=boot_ns + 1_800_000_000_000,
+                                   runtime_limit_ms=sdk_runtime_ms)
+            with self.assertRaisesRegex(sessions.SessionError, 'launch was not confirmed'):
+                with pending.exec_server(self.approve):
+                    self.fail('Unconfirmed dispatch returned a stream')
+            dispatch.assert_called_once()
+            marker = dispatch.call_args.kwargs['paperclip']
+            self.assertEqual(marker['deadline'], expires)
+            listener.return_value.__enter__.return_value.accept.assert_not_called()
+
+            pending._native_marker = marker
+            with (patch.object(pending, '_native_state', return_value='launching'),
+                  patch.object(sessions, 'native_lease_socket', return_value=Path('/fixture')),
+                  patch.object(sessions, 'permitted', return_value=True)):
+                boot.return_value += 121_000_000_000  # past the old pilot cap
+                self.assertEqual(pilot.worker_runtime_ms(marker), 119_000)
+                self.assertFalse(pending.native_stop_requested())
+                boot.return_value = expires
+                self.assertTrue(pending.native_stop_requested())
+                self.assertEqual(marker['deadline'], expires)
 
     def test_expired_lease_is_refused_before_claim_or_late_dispatch(self):
         lease_deadline = 47_000_000_000
@@ -718,6 +890,7 @@ class PendingNativeStartTests(unittest.TestCase):
         client.settimeout(3)
         with (server, client, client.makefile('rb') as replies, ThreadPoolExecutor(max_workers=1) as pool,
               patch.object(owner, 'expected_core'), patch.object(owner, 'Allocation', return_value=target),
+              patch.object(owner, 'protected_never_staged', return_value=None),
               patch.object(owner, 'journal_event'), patch.object(native, 'launch_runner') as launch):
             worker = pool.submit(owner.serve, server, target.settings)
 

@@ -5,7 +5,7 @@ import { createServer } from 'vite'
 const server = await createServer({ server: { middlewareMode: true, ws: false } })
 after(() => server.close())
 const { paperclipServiceState, selectedServiceChange, isPaperclipSnapshot, paperclipExecutionObserved,
-  confirmsCapChange, confirmedStopOutcome } =
+  confirmsCapChange, confirmedStopOutcome, paperclipMapping, confirmsMapping, nativeGrantChange, confirmsNativeGrant } =
   await server.ssrLoadModule('/src/lib/paperclip-panel.ts')
 
 const browserConsentControl = (candidate, integration) => {
@@ -131,4 +131,39 @@ test('accepts Stop outcomes only for the exact observed run and confirmed settle
   assert.equal(confirmedStopOutcome({ ...receipt, outcome: 'passed' }, target)?.stopped, false)
   assert.equal(confirmedStopOutcome({ ...receipt, settlement: 'unconfirmed' }, target), undefined)
   assert.equal(confirmedStopOutcome({ ...receipt, run_id: '40000000-0000-4000-8000-000000000002' }, target), undefined)
+})
+
+test('mapping requires a confirmed stopped fence and exact project and receipt identifiers', () => {
+  const local = { project_id: target.project_id, name: 'New Laravel project', paperclip_project_id: target.run_id }
+  const mapping = { revision: 'f'.repeat(64), needs_revoke: false, projects: [local] }
+  const admissible = { ...snapshot, admission: { mode: 'off', revision: 'e'.repeat(32), action: 'enable' },
+    active: { state: 'confirmed', runs: [] }, mapping }
+  assert.deepEqual(paperclipMapping(admissible), mapping)
+  assert.equal(paperclipMapping({ ...admissible, active: { state: 'unknown' } }), undefined)
+  assert.equal(paperclipMapping({ ...admissible, active: snapshot.active }), undefined)
+  assert.equal(paperclipMapping({ ...admissible, admission: { ...admissible.admission, mode: 'open' } }), undefined)
+  assert.equal(paperclipMapping({ ...admissible, mapping: { ...mapping, projects: [local, local] } }), undefined)
+  assert.equal(paperclipMapping({ ...admissible, mapping: { ...mapping,
+    projects: [{ ...local, paperclip_project_id: 'a-project-slug' }] } }), undefined)
+  const unlink = { project_id: local.project_id, paperclip_project_id: null, previous_revision: mapping.revision }
+  assert.ok(confirmsMapping({ state: 'confirmed', ...unlink }, unlink))
+  assert.equal(confirmsMapping({ state: 'confirmed', project_id: local.project_id }, unlink), false)
+  assert.equal(confirmsMapping({ state: 'confirmed', ...unlink, project_id: target.session_id }, unlink), false)
+})
+
+test('native activation is the exact current cap and open fence, not a pending or active run', () => {
+  const cap = {profile:'developer', revision:'d'.repeat(32)}
+  const candidate = {...project,cap,native_grant:'inactive'}
+  const admission = {mode:'open',revision:'f'.repeat(32)}
+  const ready = {...snapshot,admission,active:{state:'confirmed',runs:[]}}
+  const change = nativeGrantChange(ready,candidate)
+  assert.deepEqual(change,{project_id:project.project_id,profile:cap.profile,previous_revision:cap.revision,
+    activation_revision:admission.revision})
+  assert.equal(nativeGrantChange({...ready,admission:{...admission,mode:'off'}},candidate),undefined)
+  assert.equal(nativeGrantChange({...ready,active:snapshot.active},candidate),undefined)
+  assert.equal(nativeGrantChange(ready,{...candidate,native_grant:'authorized'}),undefined)
+  const receipt = {state:'confirmed',project_id:project.project_id,cap,drain:'not_required',grant:'authorized'}
+  assert.ok(confirmsNativeGrant(receipt,change))
+  assert.equal(confirmsNativeGrant({...receipt,cap:{...cap,revision:'e'.repeat(32)}},change),false)
+  assert.equal(confirmsNativeGrant({...receipt,grant:'unknown'},change),false)
 })

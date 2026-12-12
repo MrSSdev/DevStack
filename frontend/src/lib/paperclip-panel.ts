@@ -5,6 +5,7 @@ export const paperclipRoutes = {
   access: '/api/paperclip/admin/access',
   stop: '/api/paperclip/admin/stop',
   maintenance: '/api/paperclip/admin/maintenance',
+  mapping: '/api/paperclip/admin/mapping',
 } as const
 
 export const paperclipServices = ['browser', 'private_mail'] as const
@@ -23,16 +24,24 @@ export type PaperclipProject = {
   cap: PaperclipCap | null
   access: { state: 'confirmed'; profile: AccessProfile } | { state: 'unknown' | 'recovery_required' }
   set_cap_profiles: AccessProfile[]
+  native_grant?: 'inactive' | 'authorized' | 'unknown'
   browser?: unknown
   private_mail?: unknown
 }
 export type RunTarget = Readonly<{ project_id: string; session_id: string; run_id: string }>
 export type PaperclipRun = RunTarget & { state: 'starting' | 'running' | 'stopping' | 'recovery_required'; can_stop: boolean }
 export type ProjectCapChange = Readonly<{ project_id: string; previous_revision: string } & (
-  { profile: AccessProfile; services?: never } | { profile: 'developer'; services: readonly PaperclipService[] }
+  { profile: AccessProfile; services?: never; activation_revision?: never } |
+  { profile: 'developer'; services: readonly PaperclipService[]; activation_revision?: never } |
+  { profile: 'read-only' | 'developer'; services?: never; activation_revision: string }
 )>
 export type AdmissionChange = Readonly<{ action: 'enable' | 'disable'; previous_revision: string }>
+export type MappingChange = Readonly<{ project_id: string; paperclip_project_id: string | null; previous_revision: string }>
+export type PaperclipMapping = Readonly<{ revision: string; needs_revoke: boolean; projects: readonly {
+  project_id: string; name: string; paperclip_project_id: string | null
+}[] }>
 export type PaperclipSnapshot = {
+  mapping?: unknown
   admission?: unknown
   integration: { state: 'blocked' | 'unknown' | 'verified'; reason?: unknown }
   projects: PaperclipProject[]
@@ -46,6 +55,24 @@ const localId = (value: unknown): value is string => typeof value === 'string' &
 const runId = (value: unknown): value is string =>
   typeof value === 'string' && value !== '00000000-0000-0000-0000-000000000000' &&
   /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value)
+export const isPaperclipProjectId = runId
+
+export function paperclipMapping(snapshot: PaperclipSnapshot | undefined): PaperclipMapping | undefined {
+  if (paperclipAdmission(snapshot)?.mode !== 'off' || snapshot?.active.state !== 'confirmed' || snapshot.active.runs.length) return
+  const mapping = snapshot.mapping
+  if (!record(mapping) || typeof mapping.revision !== 'string' || !/^[0-9a-f]{64}$/.test(mapping.revision) ||
+      typeof mapping.needs_revoke !== 'boolean' || !Array.isArray(mapping.projects) ||
+      !mapping.projects.every(item => record(item) && localId(item.project_id) && nonempty(item.name) &&
+        (item.paperclip_project_id === null || isPaperclipProjectId(item.paperclip_project_id))) ||
+      !distinct(mapping.projects.map(item => item.project_id))) return
+  return { revision: mapping.revision, needs_revoke: mapping.needs_revoke, projects: mapping.projects }
+}
+
+export function confirmsMapping(value: unknown, change: MappingChange): boolean {
+  return record(value) && value.state === 'confirmed' && value.project_id === change.project_id &&
+    value.paperclip_project_id === change.paperclip_project_id
+}
+
 const profile = (value: unknown): value is AccessProfile =>
   value === 'none' || value === 'read-only' || value === 'developer'
 const cap = (value: unknown): value is PaperclipCap => record(value) && profile(value.profile) && nonempty(value.revision)
@@ -71,6 +98,8 @@ function project(value: unknown): value is PaperclipProject {
   if (!record(value) || !localId(value.project_id) || !nonempty(value.name) ||
       (value.cap !== null && !cap(value.cap)) || !record(value.access) ||
       !Array.isArray(value.set_cap_profiles) || !value.set_cap_profiles.every(profile) || !distinct(value.set_cap_profiles)) return false
+  if (value.native_grant !== undefined && value.native_grant !== 'inactive' &&
+      value.native_grant !== 'authorized' && value.native_grant !== 'unknown') return false
   const access = value.access
   return access.state === 'unknown' || access.state === 'recovery_required' || (access.state === 'confirmed' && profile(access.profile))
 }
@@ -106,6 +135,22 @@ export function paperclipAdmission(snapshot: PaperclipSnapshot | undefined):
   if ((action === 'enable' && mode === 'off') || (action === 'disable' && mode !== 'off')) {
     return { mode, change: { action, previous_revision: state.revision } }
   }
+}
+
+export function nativeGrantChange(snapshot: PaperclipSnapshot, project: PaperclipProject): ProjectCapChange | undefined {
+  const { cap } = project
+  const admission = snapshot.admission
+  if (project.native_grant !== 'inactive' || !cap || !localId(cap.revision) || cap.profile === 'none' ||
+      !record(admission) || admission.mode !== 'open' || !localId(admission.revision) ||
+      snapshot.active.state !== 'confirmed' || snapshot.active.runs.some(run => run.project_id === project.project_id)) return
+  return { project_id: project.project_id, previous_revision: cap.revision, profile: cap.profile,
+    activation_revision: admission.revision }
+}
+
+export function confirmsNativeGrant(value: unknown, change: ProjectCapChange) {
+  return typeof change.activation_revision === 'string' && record(value) && value.state === 'confirmed' &&
+    value.project_id === change.project_id && cap(value.cap) && value.cap.profile === change.profile &&
+    value.cap.revision === change.previous_revision && value.drain === 'not_required' && value.grant === 'authorized'
 }
 
 export function confirmsAdmission(value: unknown, change: AdmissionChange) {

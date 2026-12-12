@@ -126,6 +126,9 @@ try {
     if ($method === 'POST' && $path === '/api/paperclip/admin/maintenance') {
         devstack_paperclip_maintenance($body, $origin, $respond);
     }
+    if ($method === 'POST' && $path === '/api/paperclip/admin/mapping') {
+        devstack_paperclip_mapping($body, $origin, $respond);
+    }
     if ($method === 'POST' && $path === '/api/paperclip/admin/access') {
         devstack_paperclip_access($body, $origin, $respond);
     }

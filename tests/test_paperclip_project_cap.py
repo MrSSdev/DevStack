@@ -4,6 +4,7 @@ from io import StringIO
 import os
 from pathlib import Path
 import socket
+import stat
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
 import paperclip_pc01 as pilot
+import paperclip_maintenance as admission
 import paperclip_project_cap as caps
 import project_executor_sessions as sessions
 import project_isolation_preflight as preflight
@@ -34,15 +36,27 @@ class ProjectCap(unittest.TestCase):
     def setUp(self):
         self.base = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'sessions'
         self.enterContext(patch.object(sessions, 'SESSION_STATE', self.base))
-        self.enterContext(patch.object(sessions, 'private_directory', side_effect=Path.lstat))
+        self.enterContext(patch.object(sessions, 'private_directory', side_effect=self.directory))
+        self.enterContext(patch.object(sessions, 'PERMITS', self.base.parent / 'permits'))
+        self.enterContext(patch.object(sessions, 'resource_units', return_value=set()))
+        self.enterContext(patch.object(sessions, 'read_control_json', side_effect=lambda path: json.loads(path.read_bytes())))
+        self.enterContext(patch.object(admission, 'STATE', self.base.parent / 'admission.json'))
+        self.enterContext(patch.object(admission, 'protected_parents'))
         self.enterContext(patch.object(sessions, 'private_file', side_effect=self.open_file))
         self.enterContext(patch.object(pilot, 'load_policy', return_value=POLICY))
         self.enterContext(patch.object(caps, 'registered', return_value=(
             {'isolated': True, 'slug': 'executor-accept-paperclip-a'}, PROJECT, None)))
         self.browser_enrollment = caps.browser_enrollment
+        self.fixed_browser_checkout = caps.fixed_browser_checkout
         self.mail_enrolled = caps.mail_enrolled
         self.enterContext(patch.object(caps, 'mail_enrolled', return_value=True))
         self.enterContext(patch.object(caps, 'browser_enrollment', side_effect=lambda *_: nullcontext()))
+
+    @staticmethod
+    def directory(path):
+        mode = path.lstat().st_mode
+        if not stat.S_ISDIR(mode) or stat.S_IMODE(mode) != 0o700:
+            raise sessions.SessionError('Invalid protected session directory')
 
     @staticmethod
     def open_file(path, _maximum):
@@ -51,6 +65,163 @@ class ProjectCap(unittest.TestCase):
     def configure(self, profile='developer', project=PROJECT):
         expected = caps.read(project)['revision']
         return caps.set_cap(project, expected, profile)['cap']['revision']
+
+    def test_first_cap_publishes_journal_before_native_grant_gate(self):
+        path = self.base / 'journal.json'
+        self.assertFalse(self.base.exists())
+        revision = self.configure()
+        self.assertEqual(sessions.Journal(self.base, recover=False).records, {})
+        self.assertEqual(path.read_bytes(), sessions.encoded({'schema': 1, 'records': {}}))
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(sessions.boot_receipts(), [])
+
+        class ReachedStart(Exception):
+            pass
+
+        def start(journal, project, _, agent, *, profile, services):
+            self.assertEqual(journal.records, {})
+            self.assertEqual(journal.path, path)
+            self.assertEqual((project, agent, profile, services), (PROJECT, pilot.AGENT, 'developer', []))
+            raise ReachedStart
+
+        real_journal = sessions.Journal
+        with (patch.object(sessions, 'native_registry_lock', return_value=nullcontext()),
+              patch.object(sessions, 'protected_parents'),
+              patch.object(preflight, 'protected_control'),
+              patch.object(sessions, 'Journal', side_effect=lambda: real_journal(self.base)),
+              patch.object(sessions, 'start', side_effect=start) as requested):
+            with self.assertRaises(caps.StaleRevision):
+                sessions.activate_paperclip_grant(PROJECT, caps.INITIAL_REVISION, caps.INITIAL_REVISION, 'developer')
+            requested.assert_not_called()
+            with self.assertRaises(ReachedStart):
+                sessions.activate_paperclip_grant(PROJECT, revision, caps.INITIAL_REVISION, 'developer')
+            requested.assert_called_once()
+        self.assertEqual(sessions.boot_receipts(), [])
+
+    def test_first_cap_never_initializes_over_untracked_evidence(self):
+        unchanged = self.base.parent / 'admission.json'
+        boot = sessions.PERMITS / 'withdrawn-fixture'
+        boot.parent.mkdir(mode=0o700)
+        boot.write_bytes(b'protected boot evidence')
+        with self.assertRaisesRegex(sessions.SessionError, 'boot-local permissions remain'):
+            self.configure()
+        self.assertEqual(boot.read_bytes(), b'protected boot evidence')
+        self.assertFalse(self.base.exists())
+        boot.unlink()
+
+        pending = {**admission.INITIAL, 'mode': 'draining', 'revision': 'a' * 32, 'targets': None}
+        payload = sessions.encoded(pending)
+        unchanged.write_bytes(payload)
+        with self.assertRaisesRegex(sessions.SessionError, 'admission evidence'):
+            self.configure()
+        self.assertEqual(unchanged.read_bytes(), payload)
+        self.assertFalse(self.base.exists())
+        unchanged.unlink()
+
+        with patch.object(sessions, 'resource_units', return_value={sessions.UNIT_PREFIX + SESSION + '.service'}):
+            with self.assertRaisesRegex(sessions.SessionError, 'Untracked executor resources'):
+                self.configure()
+        self.assertFalse(self.base.exists())
+
+    def test_existing_orphan_or_unsafe_root_is_not_reinitialized(self):
+        self.base.mkdir(mode=0o700)
+        caps.state_directory().mkdir(mode=0o700)
+        prior = caps.state_path(SIBLING, '.json')
+        prior.write_bytes(sessions.encoded(caps.INITIAL))
+        with self.assertRaisesRegex(sessions.SessionError, 'journal requires administrator recovery'):
+            self.configure()
+        self.assertEqual(prior.read_bytes(), sessions.encoded(caps.INITIAL))
+        self.assertEqual(list(self.base.iterdir()), [caps.state_directory()])
+        self.base.chmod(0o755)
+        with self.assertRaisesRegex(sessions.SessionError, 'Invalid protected session directory'):
+            self.configure()
+        self.assertFalse((self.base / 'journal.json').exists())
+
+    def test_unparseable_protected_journal_does_not_allow_a_new_cap(self):
+        journal = sessions.Journal(self.base)
+        journal.commit(journal.hot, journal.archive)
+        journal.path.write_bytes(b'{malformed fixture')
+        self.assertEqual(journal.path.stat().st_mode & 0o777, 0o600)
+        prior = journal.path.stat().st_ino, journal.path.read_bytes()
+        with self.assertRaises(json.JSONDecodeError):
+            self.configure()
+        self.assertFalse(caps.state_directory().exists())
+        self.assertEqual((journal.path.stat().st_ino, journal.path.read_bytes()), prior)
+
+    def test_cap_preparation_does_not_recover_a_prepared_index(self):
+        journal = sessions.Journal(self.base)
+        journal.allocate_number()
+        journal.index.rename(journal.prepared)
+        prior = journal.prepared.stat().st_ino, journal.prepared.read_bytes()
+        with self.assertRaisesRegex(sessions.SessionError, 'journal requires administrator recovery'):
+            sessions.Journal(self.base, recover=False)
+        self.configure()
+        self.assertFalse(journal.index.exists())
+        self.assertEqual((journal.prepared.stat().st_ino, journal.prepared.read_bytes()), prior)
+
+    def test_first_cap_preserves_established_hot_and_index_checkpoint(self):
+        journal = sessions.Journal(self.base)
+        journal.commit(journal.hot, journal.archive)
+        journal.allocate_number()
+        journal.save(SESSION, {'request': REQUEST, 'nonce': '1' * 32, 'state': 'reserved', 'binding': None,
+                               'invocation': None, 'identity': None, 'reason': None})
+        saved = {path: (path.stat().st_ino, path.read_bytes()) for path in (journal.path, journal.index)}
+        self.configure()
+        for path, (inode, bytes_) in saved.items():
+            self.assertEqual((path.stat().st_ino, path.read_bytes()), (inode, bytes_))
+        loaded = sessions.Journal(self.base, recover=False)
+        self.assertEqual(loaded.next_id, sessions.AGENT_FIRST + 1)
+        self.assertEqual(loaded.records[SESSION]['request'], REQUEST)
+
+    def test_mapped_ordinary_checkout_cap_without_fixture_services(self):
+        import paperclip_admin as panel
+
+        ordinary = {'isolated': True, 'slug': 'ordinary-workspace', 'settings': {'local_mail': True}}
+        account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir='/home/test')
+        with patch.object(caps, 'registered', return_value=(ordinary, PROJECT, account)), \
+                patch.object(panel, 'registered', return_value=(ordinary, PROJECT, account)), \
+                patch.object(caps, 'fixed_browser_checkout', side_effect=self.fixed_browser_checkout), \
+                patch.object(caps, 'mail_enrolled', side_effect=self.mail_enrolled):
+            policy = {**POLICY, 'browser_issue_ids': [ISSUE], 'mail_issue_ids': [RUN]}
+            view = {'capabilities': {}}
+            with patch.object(pilot, 'load_policy', return_value=policy):
+                revision = self.configure()
+                cap = caps.read(PROJECT)
+                self.assertTrue(caps.allows(cap, 'developer', binding=BINDING, revision=revision))
+                panel.observe_projects(view, policy, caps, browser_available=True)
+                row = next(row for row in view['projects'] if row['project_id'] == PROJECT)
+                self.assertEqual(row['cap']['profile'], 'developer')
+                self.assertEqual(row['set_cap_profiles'], list(panel.CAP_PROFILES))
+                for field in ('browser', 'private_mail'):
+                    self.assertIs(row[field]['supported'], False)
+                    self.assertFalse(row[field]['set_consent'])
+                with self.assertRaisesRegex(ValueError, 'outside the managed Paperclip mapping'):
+                    self.configure(project=UNKNOWN)
+                with patch.object(caps, 'drain') as drain:
+                    self.assertEqual(caps.set_cap(PROJECT, revision, 'none')['drain'], 'confirmed')
+                drain.assert_called_once_with(PROJECT, 'none', BINDING)
+        with patch.object(caps, 'registered', return_value=({**ordinary, 'isolated': False}, PROJECT, account)), \
+                self.assertRaisesRegex(ValueError, 'registered isolated checkout'):
+            self.configure()
+
+    def test_real_remap_disables_old_cap_while_leaving_unmapped_checkout_denied(self):
+        original = self.configure()
+        moved = {**POLICY, 'projects': {ISSUE: PROJECT, RUN: SIBLING}}
+        with patch.object(pilot, 'load_policy', return_value=moved):
+            cap = caps.read(PROJECT)
+            self.assertEqual(cap['profile'], 'none')
+            self.assertNotEqual(cap['revision'], original)
+            self.assertFalse(caps.allows_running(PROJECT, 'developer', BINDING))
+            self.assertFalse(caps.allows(cap, 'developer', binding=cap['binding']))
+        with patch.object(pilot, 'load_policy', return_value={**POLICY, 'projects': {}}):
+            cap = caps.read(PROJECT)
+            self.assertIsNone(cap['binding'])
+            self.assertEqual(cap['profile'], 'none')
+            with self.assertRaisesRegex(ValueError, 'outside the managed Paperclip mapping'):
+                self.configure()
+            with patch.object(caps, 'drain') as drain:
+                self.assertEqual(caps.set_cap(PROJECT, cap['revision'], 'none')['drain'], 'confirmed')
+            drain.assert_called_once_with(PROJECT, 'none', None)
 
     def test_browser_consent_is_explicit_and_scope_bound(self):
         default_revision = self.configure()
