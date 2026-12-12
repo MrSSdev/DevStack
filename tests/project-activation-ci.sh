@@ -34,7 +34,7 @@ sudo bash scripts/install-mailpit.sh
 sudo install -m 0644 /var/lib/devstack/ca/rootCA.pem /usr/local/share/ca-certificates/devstack-activation.crt
 sudo update-ca-certificates
 # The isolated CI guest exercises the exact historical and current browser phases.
-printf '127.0.0.1 devstack.local devstack.test isolation-livewire.test isolation-sibling.test isolation-auto.test isolation-ordinary.test isolation-failed.test\n' |
+printf '127.0.0.1 devstack.local devstack.test isolation-livewire.test isolation-sibling.test isolation-auto.test isolation-ordinary.test isolation-failed.test isolation-project-restore.test\n' |
     sudo tee -a /etc/hosts
 mkdir -p "$HOME/.pki/nssdb"
 certutil -N --empty-password -d "sql:$HOME/.pki/nssdb"

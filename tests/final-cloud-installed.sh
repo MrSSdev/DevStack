@@ -177,7 +177,37 @@ cd "$RUNNER_TEMP"
 cmp "$evidence/state-before.json" "$evidence/state-mismatch.json"
 cd "$checkout"
 
-unit=/etc/systemd/system/devstack-notifications.service
+systemd_units=/etc/systemd/system
+core_unit="$systemd_units/devstackd.service"
+unit="$systemd_units/devstack-notifications.service"
+
+protected_unit() {
+  local path="$1"
+  test -f "$path" && test ! -L "$path" && test "$(sudo stat -c '%u:%g:%a:%h' "$path")" = 0:0:644:1
+}
+
+watchdog_witness() {
+  local phase="$1" installed_revision="$2" name path
+  for name in devstackd.service devstack-notifications.service devstack-notifications.timer; do
+    path="$systemd_units/$name"
+    protected_unit "$path"
+    test "$(systemctl show -p FragmentPath --value "$name")" = "$path"
+    git -C "$checkout" show "$installed_revision:scripts/$name" | sudo cmp "$path" -
+  done
+  test -z "$(systemctl show -p DropInPaths --value devstackd.service)"
+  test "$(systemctl show -p NeedDaemonReload --value devstackd.service)" = no
+  systemctl is-active --quiet devstackd.service
+  systemctl show -p NotifyAccess -p WatchdogUSec -p WatchdogSignal devstackd.service |
+    LC_ALL=C sort > "$evidence/watchdog-$phase.txt"
+  for name in NotifyAccess WatchdogUSec WatchdogSignal; do
+    test "$(grep -c "^$name=." "$evidence/watchdog-$phase.txt")" = 1
+  done
+  sudo sha256sum "$core_unit" "$unit" "$systemd_units/devstack-notifications.timer" \
+    > "$evidence/protected-units-$phase.txt"
+}
+
+watchdog_witness before "$CORE_PREVIOUS"
+grep -Fxq 'WatchdogUSec=0' "$evidence/watchdog-before.txt"
 cp "$unit" "$RUNNER_TEMP/notification-unit"
 restore_unit() {
   sudo install -m 0644 "$RUNNER_TEMP/notification-unit" "$unit"
@@ -203,6 +233,9 @@ cd "$RUNNER_TEMP"
 "$py" "$fixture" installed restored "$CORE_PREVIOUS"
 "$py" "$fixture" state restored
 cmp "$evidence/state-before.json" "$evidence/state-restored.json"
+watchdog_witness restored "$CORE_PREVIOUS"
+cmp "$evidence/protected-units-before.txt" "$evidence/protected-units-restored.txt"
+cmp "$evidence/watchdog-before.txt" "$evidence/watchdog-restored.txt"
 # The previous, rolled-back releases never gained the browser vhost.
 sudo test ! -e /var/lib/devstack/panel-domains.json
 sudo test ! -e /etc/nginx/sites-enabled/devstack-browser-local.conf
@@ -213,6 +246,10 @@ legacy_leaf="$(sudo sha256sum /etc/devstack/certs/devstack.pem)"
 # Disposable Linux DNS only; production Windows entries come from Hosts Event Sync.
 printf '127.0.0.1 devstack.local\n' | sudo tee -a /etc/hosts
 "$py" "$fixture" installed upgraded "$CORE_TARGET"
+watchdog_witness upgraded "$CORE_TARGET"
+grep -Fxq 'NotifyAccess=main' "$evidence/watchdog-upgraded.txt"
+grep -Exq 'WatchdogUSec=(3min|180s)' "$evidence/watchdog-upgraded.txt"
+grep -Exq 'WatchdogSignal=(9|KILL|SIGKILL)' "$evidence/watchdog-upgraded.txt"
 sudo test -L /etc/nginx/sites-enabled/devstack-browser-local.conf
 sudo /usr/bin/python3 -I -B /opt/devstack/scripts/list-domains.py --panel-domains-v2 > "$evidence/legacy-migrated-domains.txt"
 grep -Fx 'devstack.local' "$evidence/legacy-migrated-domains.txt"
@@ -253,6 +290,10 @@ if [[ -f /opt/devstack/scripts/devstack-paperclip-instance.service ]]; then
   systemctl is-active --quiet "$native_socket"
   test -S /run/devstack-paperclip-native.sock
   test "$(systemctl is-enabled "$native_socket")" = static
+  protected_unit "$native_unit/$native_socket"
+  protected_unit "$native_unit/devstack-paperclip-native@.service"
+  sudo cmp "$native_unit/$native_socket" /opt/devstack/scripts/devstack-paperclip-native.socket
+  sudo cmp "$native_unit/devstack-paperclip-native@.service" /opt/devstack/scripts/devstack-paperclip-native-instance.service
   after_socket="$(systemctl show -p ActiveEnterTimestampMonotonic --value "$native_socket")"
   [[ "$after_socket" =~ ^[1-9][0-9]*$ ]]
   (( after_socket > before_socket ))
