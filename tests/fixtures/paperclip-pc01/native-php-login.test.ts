@@ -10,10 +10,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { OwnerChannel } from "../../../plugins/sandbox-providers/devstack-native/src/owner-channel.js";
 import { connectRunnerPrpIngress } from "../../../../server/src/realtime/runner-prp-outbound.js";
 import { NativeSessionCloseUnrecoverableError } from "../contracts/native-session-backend.js";
+import { waitForProcess, type RunnerProcessHandle } from "../control-plane/durable-prp-control-plane.js";
 import { createCapabilityRunnerdCodexTransport } from "./runnerd-codex-transport.js";
 
 const root = "/run/devstack-native-php-ci";
@@ -31,6 +32,52 @@ const phpSteps = [
   probe + " && printf '%s%s\\n' 'native-command-' 'stderr-ok' >&2",
   probe + " && php artisan test --filter=test_exec_server_php_runtime --no-ansi",
 ];
+
+function wedgeProcessOwner(
+  completion: RunnerProcessHandle["completion"], canStop: () => boolean,
+  signalOwner: () => void, isExitConfirmed: () => boolean,
+) {
+  let dispatched = false;
+  const stop = () => {
+    if (dispatched) return true;
+    if (!canStop()) return false;
+    dispatched = true;
+    signalOwner();
+    return true;
+  };
+  const handle: RunnerProcessHandle = {
+    // The local systemd-run client reports the owner receipt. Like the stock
+    // plugin launcher, route kill to the owner, never to the local client PID.
+    child: { get exitCode() { return isExitConfirmed() ? 0 : null; }, kill: stop },
+    completion, isExitConfirmed, restart: null,
+  };
+  return { handle, stop, get dispatched() { return dispatched; } };
+}
+
+it("routes a wedge close deadline through one scoped owner stop without killing the receipt client", async () => {
+  const exit = Promise.withResolvers<Awaited<RunnerProcessHandle["completion"]>>();
+  const rawClient = { exitCode: null, kill: vi.fn(() => true) };
+  await expect(waitForProcess({ child: rawClient, completion: exit.promise }, 0))
+    .rejects.toThrow("Durable recovery runner timed out");
+  expect(rawClient.kill).toHaveBeenCalledExactlyOnceWith("SIGKILL");
+  rawClient.kill.mockClear();
+  let prpFailed = false;
+  let confirmed = false;
+  const request = vi.fn();
+  const owner = wedgeProcessOwner(exit.promise, () => prpFailed, request, () => confirmed);
+  expect(owner.handle.child.kill("SIGKILL")).toBe(false);
+  expect(request).not.toHaveBeenCalled();
+  prpFailed = true;
+  // Stock close can run this timeout before its checkpoint callback.
+  await expect(waitForProcess(owner.handle, 0)).rejects.toThrow("Durable recovery runner timed out");
+  expect(rawClient.kill).not.toHaveBeenCalled();
+  expect(owner.handle.child.exitCode).toBeNull();
+  expect(owner.stop()).toBe(true); // The checkpoint must not send a second Stop.
+  expect(request).toHaveBeenCalledOnce();
+  confirmed = true;
+  exit.resolve({ code: 0, signal: null, stdout: "", stderr: "" });
+  await expect(waitForProcess(owner.handle)).resolves.toMatchObject({ code: 0, signal: null });
+});
 
 it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "runner-kill", "runner-wedge", "mapped"] as const)(
   "runs the installed native Codex path and settles (%s)", async kind => {
@@ -129,7 +176,9 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "run
     let markListenerReady!: () => void;
     const listenerReady = new Promise<void>(resolve => { markListenerReady = resolve; });
     let prpFailure = false;
-    let stopDispatched = false;
+    let wedgeOwner: ReturnType<typeof wedgeProcessOwner> | undefined;
+    let checkpointUnsettled = false;
+    let ownerExitedCleanly = false;
     let expectedCloseFailureConfirmed = false;
     const ownerUnit = `devstack-paperclip-native@ci-${identity.runId}.service`;
     const digest = "sha256:" + createHash("sha256").update(readFileSync(executable)).digest("hex");
@@ -243,10 +292,11 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "run
             // Fixture adapter for the controller's existing cleanup checkpoint.
             // Nothing sends Stop on the fault-injection command or on silence.
             expect(settlement).toBe("unsettled");
-            expect(prpFailure && runnerFault === kind && !stopDispatched && !settled).toBe(true);
-            stopDispatched = true;
-            owner!.stdin.end("ingress-failed\n");
-            expect((await ownerDone)?.code).toBe(0);
+            expect(prpFailure && runnerFault === kind && !checkpointUnsettled).toBe(true);
+            checkpointUnsettled = true;
+            expect(wedgeOwner!.stop()).toBe(true);
+            expect(await ownerDone, "protected owner receipt client termination")
+              .toMatchObject({ code: 0, signal: null });
             expect(settled).toBe(true);
           },
           release: async () => { await ingress?.close(); },
@@ -281,6 +331,7 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "run
         ownerDone = new Promise((resolve, reject) => {
           child.once("error", reject);
           child.once("close", (code, signal) => {
+            ownerExitedCleanly = code === 0 && signal === null;
             resolve({ code, signal, stdout: "", stderr: "" });
             if (code !== 0) fail(new Error("Installed Runner owner failed"));
           });
@@ -291,6 +342,11 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "run
           runnerVersion: spec.nativeRunner.runnerVersion,
           originPort: origin.port, leaseExpiresAt: bound.expiresAt, scope: { ...scope, projectId },
         }) + "\n");
+        if (wedge) {
+          wedgeOwner = wedgeProcessOwner(ownerDone, () => prpFailure && runnerFault === kind,
+            () => child.stdin.end("ingress-failed\n"), () => ownerExitedCleanly && settled);
+          return wedgeOwner.handle;
+        }
         return { child, completion: ownerDone, restart: null };
       },
     });
@@ -322,10 +378,10 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "run
         void failedAndRetired.catch(() => undefined);
         await Promise.race([delay(10_000), failedAndRetired]);
         expect(owner?.exitCode).toBe(null);
-        expect(prpFailure || stopDispatched || settled).toBe(false);
+        expect(prpFailure || wedgeOwner?.dispatched || settled).toBe(false);
         owner!.stdin.write(kind + "\n");
         await failedAndRetired;
-        expect(prpFailure && stopDispatched).toBe(true);
+        expect(prpFailure && wedgeOwner?.dispatched && checkpointUnsettled).toBe(true);
         // The helper already proved exact Runner exit and executor cgroup
         // cleanup. The returned systemd-run and kernel group witness the owner.
         const ownerGroup = join(String.raw`/sys/fs/cgroup/system.slice/system-devstack\x2dpaperclip\x2dnative.slice`, ownerUnit);
@@ -337,13 +393,13 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "run
       } else {
         owner?.stdin?.end(kind === "runner-kill" ? kind + "\n" : "stop\n");
       }
-      expect((await ownerDone)?.code).toBe(0);
+      expect(await ownerDone, "protected owner receipt client termination").toMatchObject({ code: 0, signal: null });
       expect(settled).toBe(true);
       if (kind === "fixture") {
         console.info("PASS two native login-shell calls, command stderr, PHP runtime, real Artisan child and >64 KiB Blade compile (1 test / 8 assertions), exact settlement");
         console.info("PASS stock Runner budget above 120 s and exact early Stop with drained executor");
       } else if (wedge) {
-        console.info("PASS quiet stock Runner survived; native PRP detected SIGSTOP and controller checkpoint drained and settled the original execution");
+        console.info("PASS quiet stock Runner survived; native PRP detected SIGSTOP, the checkpoint stayed unsettled, and the owner confirmed physical drain");
       } else if (kind === "runner-kill") {
         expect(runnerFault).toBe(kind);
         console.info(`PASS ${kind} after authenticated PRP: exact Stop drained and settled the original execution`);

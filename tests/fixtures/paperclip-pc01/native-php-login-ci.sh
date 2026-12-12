@@ -201,6 +201,7 @@ cases = [case for result in results if result['name'].endswith('/devstack-instal
          for case in result['assertionResults']]
 expected = {f'runs the installed native Codex path and settles ({kind})'
             for kind in ('fixture', 'mapped', 'runner-kill', 'runner-wedge')}
+expected.add('routes a wedge close deadline through one scoped owner stop without killing the receipt client')
 assert len(cases) == len(expected) and {case['title'] for case in cases if case['status'] == 'passed'} == expected
 PY
 )
