@@ -138,7 +138,17 @@ check_helper_launch() {
 }
 
 restart_helper() {
-  check_helper_launch && systemctl restart devstackd
+  local dependencies
+  check_helper_launch || return 1
+  # The effective graph includes local drop-ins and dependency symlinks.
+  # Check it after each daemon-reload, including rollback.
+  dependencies="$(systemctl show --value -p Wants -p Requires -p Requisite -p BindsTo -p Upholds devstackd.service)" ||
+    return 1
+  if grep -Eq '(^|[[:space:]])(mariadb|mysql|mysqld|redis|redis-server)(@[^[:space:]]*)?\.service([[:space:]]|$)' <<< "$dependencies"; then
+    echo 'DevStack helper still depends on an optional project service; review local systemd overrides.' >&2
+    return 1
+  fi
+  systemctl restart devstackd
 }
 
 # The owner socket is BindsTo=devstackd.service, so the code swap stops it.
@@ -452,18 +462,27 @@ php-fpm8.5 -t
 # Only replace an exact previously shipped unit. Stage its watchdog and code
 # together, so rollback never starts an old daemon under a new watchdog.
 unit_path=/etc/systemd/system/devstackd.service
-new_unit="$stage_dir/scripts/devstackd.service"
+watchdog_unit="$stage_dir/scripts/devstackd.service"
+new_unit="$watchdog_unit"
 if [[ -n "$baseline_id" ]]; then
-  # A sealed #57 tree keeps its original unit file for exact verification.
-  protected_code_file /opt/devstack/scripts/devstackd.service
+  # The sealed #57 tree keeps its original unit file for exact verification.
+  # Authenticate the current unit template before using it as a reference.
+  watchdog_unit=/opt/devstack/scripts/devstackd.service
+  protected_code_file "$watchdog_unit"
+  case "$(sha256sum < "$watchdog_unit")" in
+    'd31d641587958d6f455e7d67c8ecb674f6f8bd5639dab3c70727ae48834760d9  -'|\
+    'd2fe2f4dacd4e481525883df522e9206e4061da5ac966ab481247391fb94a0ab  -') ;;
+    *) echo 'Unknown installed DevStack helper template; refusing baseline rollback.' >&2; false ;;
+  esac
   new_unit="$backup_dir/devstackd.baseline.service"
   sed -e '/^NotifyAccess=main$/d' -e '/^WatchdogSec=180s$/d' -e '/^WatchdogSignal=SIGKILL$/d' \
-    /opt/devstack/scripts/devstackd.service > "$new_unit"
+    "$watchdog_unit" > "$new_unit"
 fi
 grep -Fxq "ExecStart=$helper_command" "$new_unit"
 if [[ ! -f "$unit_path" || -L "$unit_path" ||
+      "$(stat -c '%u:%g:%a:%h' -- "$unit_path")" != 0:0:644:1 ||
       "$(systemctl show -p FragmentPath --value devstackd.service)" != "$unit_path" ]]; then
-  echo 'Unexpected DevStack helper unit location; refusing update.' >&2
+  echo 'Unexpected DevStack helper unit location or protection; refusing update.' >&2
   false
 fi
 helper_unit_changed() {
@@ -480,7 +499,10 @@ restore_helper_unit() {
 
 if ! cmp -s "$unit_path" "$new_unit"; then
   previous_unit=/opt/devstack/scripts/devstackd.service
-  protected_code_file "$previous_unit"
+  if ! protected_code_file "$previous_unit"; then
+    echo 'Missing or unprotected previous DevStack helper template; refusing update.' >&2
+    false
+  fi
   old_launch='s|^ExecStart=.*|ExecStart=/usr/bin/python3 /opt/devstack/daemon/devstackd.py|'
   prior_unit="$backup_dir/devstackd.pre-watchdog.service"
   sed -e '/^NotifyAccess=main$/d' -e '/^WatchdogSec=180s$/d' -e '/^WatchdogSignal=SIGKILL$/d' \
@@ -496,17 +518,12 @@ if ! cmp -s "$unit_path" "$new_unit"; then
       -e '/^After=local-fs.target nginx.service php8.5-fpm.service mariadb.service$/s/ mariadb.service$//' \
       -e '/^Wants=nginx.service php8.5-fpm.service mariadb.service$/s/ mariadb.service$//' \
       "$previous_unit" > "$rollback_unit"
-    if ! cmp -s "$rollback_unit" "$prior_unit" && ! cmp -s "$rollback_unit" "$new_unit"; then
+    if ! cmp -s "$rollback_unit" "$prior_unit" && ! cmp -s "$rollback_unit" "$watchdog_unit"; then
       echo 'Unexpected previous DevStack helper unit in the installed payload; refusing update.' >&2
       false
     fi
-  elif cmp -s "$unit_path" "$previous_unit" ||
-       { cmp -s "$unit_path" "$prior_unit" &&
-         cmp -s "$unit_path" <(sed "s|^ExecStart=.*|ExecStart=$helper_command|" "$previous_unit"); }; then
-    if grep -Eq '^(Wants|Requires|Requisite|BindsTo|Upholds)=([[:space:]]*|.*[[:space:]])(mariadb|mysql|mysqld|redis|redis-server)(@[^[:space:]]*)?\.service([[:space:]]|$)' "$unit_path"; then
-      echo 'Unexpected previous DevStack helper service dependency; refusing update.' >&2
-      false
-    fi
+  elif { cmp -s "$unit_path" "$prior_unit" || cmp -s "$unit_path" "$watchdog_unit"; } &&
+       cmp -s "$unit_path" <(sed "s|^ExecStart=.*|ExecStart=$helper_command|" "$previous_unit"); then
     install -m 0600 -o root -g root "$unit_path" "$rollback_unit"
   else
     echo 'DevStack helper unit has custom changes; review them before upgrading.' >&2
@@ -578,15 +595,6 @@ if [[ -f "$backup_dir/devstackd.service.next" ]]; then
 else
   systemctl daemon-reload
 fi
-check_helper_launch
-# Also catch a local drop-in or dependency symlink that would undo the
-# correction. Inspect the effective unit before any helper restart.
-dependencies="$(systemctl show --value -p Wants -p Requires -p Requisite -p BindsTo -p Upholds devstackd.service)"
-if grep -Eq '(^|[[:space:]])(mariadb|mysql|mysqld|redis|redis-server)(@[^[:space:]]*)?\.service([[:space:]]|$)' <<< "$dependencies"; then
-  echo 'DevStack helper still depends on an optional project service; review local systemd overrides.' >&2
-  false
-fi
-
 restart_helper
 # The historical Core-only baseline does not provide the native owner.
 if [[ -z "$baseline_id" ]] && ! restore_native_socket; then
