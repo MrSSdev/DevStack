@@ -130,7 +130,7 @@ def check_panel(browser, origin, width):
         snapshot["active"] = {"state": "unknown"}
         project["cap"] = {"profile": "developer", "revision": "stored-rw"}
         project["access"] = {"state": "unknown"}
-        expect(integration.get_by_text("Bez blokady administracyjnej", exact=True)).to_be_visible()
+        expect(integration.get_by_text("Brak lokalnej blokady", exact=True)).to_be_visible()
         expect(integration.get_by_text("Niepotwierdzone", exact=True)).to_be_visible()
         expect(access.get_by_role("status").filter(has_text="Zapisany limit")).to_contain_text("Odczyt i zapis")
         expect(confirmed).to_have_count(0)

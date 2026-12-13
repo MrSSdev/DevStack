@@ -1189,6 +1189,7 @@ with pilot.registry_lock():
 
     def test_04d_ai_panel_separates_connection_execution_and_local_admission(self):
         path = '/api/paperclip/admin/state'
+        maintenance = '/api/paperclip/admin/maintenance'
         result = {
             'integration': {'state': 'unknown'},
             'admission': {'mode': 'off', 'revision': 'a' * 32, 'action': None},
@@ -1196,18 +1197,29 @@ with pilot.registry_lock():
             'projects': [],
             'executors': {'model_free': 'unknown', 'codex': 'unknown', 'qwen': 'unknown'},
         }
-        seen = []
+        seen, changes, queue_requests = [], [], []
         unavailable = False
 
         def respond(route):
-            record = (route.request.method, urllib.parse.urlparse(route.request.url).path)
+            request = route.request
+            record = (request.method, urllib.parse.urlparse(request.url).path)
             seen.append(record)
+            if not unavailable and record == ('POST', maintenance):
+                changes.append((request.headers.get('x-csrf-token') == self.csrf, request.post_data_json))
+                result['admission'] = {'mode': 'open', 'revision': 'e' * 32, 'action': None}
+                route.fulfill(json={'ok': True, 'result': {'state': 'confirmed', 'mode': 'open', 'revision': 'e' * 32}})
+                return
             if unavailable or record != ('GET', path):
                 route.fulfill(status=503, json={'ok': False})
                 return
             route.fulfill(json={'ok': True, 'result': result})
 
+        def refuse_queue_request(route):
+            queue_requests.append(route.request.method)
+            route.abort()
+
         self.page.route(BASE + '/api/paperclip/admin/**', respond)
+        self.page.route('**/api/instance/task-drain**', refuse_queue_request)
         self.page.set_viewport_size({'width': 1280, 'height': 900})
         self.goto('extensions/local-ai')
         panel = self.page.get_by_role('region', name='Integracja Paperclip')
@@ -1223,6 +1235,18 @@ with pilot.registry_lock():
         expect(execution).to_contain_text('Brak aktywnych sesji')
         expect(models).to_contain_text('Stan nieznany')
         expect(admission).to_contain_text('Wstrzymane, zatrzymanie potwierdzone')
+        expect(panel.get_by_text('Paperclip może nadal osobno wstrzymywać swoją kolejkę.')).to_be_visible()
+        unblock = panel.get_by_role('button', name='Zdejmij lokalną blokadę DevStack', exact=True)
+        expect(unblock).to_have_count(0)
+        result['admission']['action'] = 'enable'
+        unblock.click()
+        dialog = self.page.get_by_role('alertdialog', name='Zdjąć lokalną blokadę DevStack?', exact=True)
+        expect(dialog.get_by_text('Ta zmiana nie wznawia kolejki Paperclip.', exact=False)).to_be_visible()
+        self.assertEqual(changes, [])
+        dialog.get_by_role('button', name='Potwierdź zdjęcie lokalnej blokady', exact=True).click()
+        expect(admission).to_contain_text('Brak lokalnej blokady')
+        expect(self.page.get_by_text('Zdjęto lokalną blokadę DevStack. Nie zmieniono kolejki Paperclip.', exact=True)).to_be_visible()
+        self.assertEqual(changes, [(True, {'action': 'enable', 'previous_revision': 'a' * 32})])
 
         self.page.set_viewport_size({'width': 360, 'height': 720})
         result['integration'] = {'state': 'verified'}
@@ -1235,7 +1259,7 @@ with pilot.registry_lock():
         expect(execution).to_contain_text('Wykonanie potwierdzone')
         expect(models).to_contain_text('Stan nieznany')
         expect(admission).to_contain_text('Wstrzymane, zatrzymanie niepotwierdzone')
-        expect(panel.get_by_role('button', name='Ponów zatrzymanie Paperclip')).to_be_visible()
+        expect(panel.get_by_role('button', name='Ponów zatrzymanie sesji w DevStack')).to_be_visible()
         self.assertTrue(self.page.evaluate('document.documentElement.scrollWidth <= window.innerWidth'))
 
         # The next outside observation is a failed state read, not an idle one.
@@ -1243,8 +1267,10 @@ with pilot.registry_lock():
         expect(panel.get_by_text('Stan połączenia i blokady niedostępny.', exact=True)).to_be_visible()
         expect(link).to_be_visible()
         expect(execution).to_have_count(0)
-        expect(panel.get_by_role('button', name='Ponów zatrzymanie Paperclip')).to_have_count(0)
-        self.assertTrue(seen and all(record == ('GET', path) for record in seen))
+        expect(panel.get_by_role('button', name='Ponów zatrzymanie sesji w DevStack')).to_have_count(0)
+        self.assertEqual(seen.count(('POST', maintenance)), 1)
+        self.assertTrue(all(record in {('GET', path), ('POST', maintenance)} for record in seen))
+        self.assertEqual(queue_requests, [])
 
     def test_05b_password_change_invalidates_two_browser_contexts(self):
         endpoint = BASE + '/api/admin/change-password'
