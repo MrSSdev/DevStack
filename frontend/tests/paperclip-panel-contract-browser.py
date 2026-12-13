@@ -26,7 +26,7 @@ def app_responses():
         "/api/session": {"authenticated": True, "csrf": "panel-fixture", "password_required": True},
         "/api/state": {"services": {}, "projects": [], "preferences": {"theme": "light"}},
         "/api/extensions": [{"id": "local-ai", "menu": {"label": "AI", "icon": "package", "order": 90}}],
-        "/api/notifications/poll": {"items": [], "unread": 0, "categories": []},
+        "/api/notifications/poll": {"items": [], "unread": 0, "categories": [], "push_categories": []},
     }
 
 
