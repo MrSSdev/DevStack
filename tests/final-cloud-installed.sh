@@ -315,28 +315,78 @@ cmp "$evidence/state-before.json" "$evidence/state-upgraded.json"
 echo "PASS: SHA mismatch left $CORE_PREVIOUS installed, rollback restored it, and pinned retry installed $CORE_TARGET with preserved state" |
   tee "$evidence/upgrade-result.txt"
 
-# Exercise the ordinary updater with PC-01 already installed. The later
-# source commit and upstream ref exist only in this disposable runner.
-if [[ -f /opt/devstack/scripts/devstack-paperclip-instance.service ]]; then
-  later="$(git -C "$GITHUB_WORKSPACE" -c user.name='Core acceptance' -c user.email='fixture@example.invalid' \
-    commit-tree "$CORE_TARGET^{tree}" -p "$CORE_TARGET" -m 'Fixture later Core revision')"
-  git -C "$GITHUB_WORKSPACE" update-ref refs/heads/final-acceptance-upstream "$later" "$CORE_TARGET"
-  # The first update above must not activate a socket that was absent.
-  native_socket=devstack-paperclip-native.socket
-  native_unit=/etc/systemd/system
-  ! systemctl is-active --quiet "$native_socket"
-  test ! -S /run/devstack-paperclip-native.sock
-  if ! getent group devstack-paperclip >/dev/null; then sudo groupadd --system devstack-paperclip; fi
-  sudo install -m 0644 "/opt/devstack/scripts/$native_socket" "$native_unit/$native_socket"
-  sudo install -m 0644 /opt/devstack/scripts/devstack-paperclip-native-instance.service \
-    "$native_unit/devstack-paperclip-native@.service"
-  sudo systemctl daemon-reload
-  sudo systemctl start "$native_socket"
-  test "$(systemctl is-enabled "$native_socket")" = static
+# Only this isolated VM contains the two verified a4c7 backups (failed
+# attempt and legacy upgrade). Add an unmarked manual neighbour as a canary.
+sudo mkdir -m 0700 /var/backups/devstack/update-Manual01
+sudo install -m 0600 /opt/devstack/core-release.json /var/backups/devstack/update-Manual01/manual.json
+retention_witness() {
+  sudo /usr/bin/python3 -I -S -B -X pycache_prefix=/dev/null - "$@" <<'PYTHON'
+import hashlib, json, runpy, sys
+
+check = runpy.run_path('/opt/devstack/scripts/devstack-baseline.py')
+store = check['BACKUPS']
+check['reject_mounts'](store)
+stamp = lambda path: check['cache_stamp'](path.lstat())
+children = set(store.iterdir())
+if len(sys.argv) > 1:
+    identifier, revision = sys.argv[1:]
+    base = check['backup_path'](identifier)
+    marker = store / '.automatic-core-v1'
+    check['protected'](marker, directory=False, mode=0o600)
+    tree = base / 'installed'
+    panel = base / 'panel-domains.before.json'
+    assert set(base.iterdir()) == {tree, panel}
+    check['protected'](panel, directory=False, mode=0o600)
+    record, release = check['read_release_record'](tree)
+    assert release['source'] == 'git' and release['revision'] == revision
+    assert json.loads(panel.read_bytes())['coreReleaseSha256'] == hashlib.sha256(record).hexdigest()
+    _, entries = check['protected_tree'](tree)
+    code = check['fingerprint'](entries)
+    identity = [stamp(base), stamp(tree), stamp(panel), *(stamp(tree / name) for name, _ in sorted(entries))]
+    details = [hashlib.sha256(panel.read_bytes()).hexdigest() + '  ' + panel.name]
+    digest = hashlib.sha256(repr((identity, code, details)).encode()).hexdigest()
+    assert marker.read_bytes() == f'{identifier} {digest}\n'.encode()
+    children.remove(marker)
+    children.remove(base)
+assert len(children) == 3 and store / 'update-Manual01' in children
+history = hashlib.sha256()
+for base in sorted(children):
+    assert check['backup_path'](base.name) == base
+    for path in [base, *sorted(base.rglob('*'))]:
+        assert not path.is_symlink()
+        history.update(repr((path.relative_to(store), stamp(path))).encode())
+        if path.is_file():
+            history.update(hashlib.sha256(path.read_bytes()).digest())
+print(history.hexdigest())
+PYTHON
+}
+history="$(retention_witness)"
+[[ "$history" =~ ^[0-9a-f]{64}$ ]]
+test -f /opt/devstack/scripts/devstack-paperclip-instance.service
+# The first update above must not activate a socket that was absent.
+native_socket=devstack-paperclip-native.socket
+native_unit=/etc/systemd/system
+if systemctl is-active --quiet "$native_socket"; then exit 1; fi
+test ! -S /run/devstack-paperclip-native.sock
+if ! getent group devstack-paperclip >/dev/null; then sudo groupadd --system devstack-paperclip; fi
+sudo install -m 0644 "/opt/devstack/scripts/$native_socket" "$native_unit/$native_socket"
+sudo install -m 0644 /opt/devstack/scripts/devstack-paperclip-native-instance.service \
+  "$native_unit/devstack-paperclip-native@.service"
+sudo systemctl daemon-reload
+sudo systemctl start "$native_socket"
+test "$(systemctl is-enabled "$native_socket")" = static
+
+# Real same-tree updates from the disposable upstream. Each build record
+# binds its own revision, so run the ordinary pinned updater for both.
+parent="$CORE_TARGET"
+for phase in later later2; do
+  revision="$(git -C "$GITHUB_WORKSPACE" -c user.name='Core acceptance' -c user.email='fixture@example.invalid' \
+    commit-tree "$CORE_TARGET^{tree}" -p "$parent" -m "Fixture $phase Core revision")"
+  git -C "$GITHUB_WORKSPACE" update-ref refs/heads/final-acceptance-upstream "$revision" "$parent"
   before_socket="$(systemctl show -p ActiveEnterTimestampMonotonic --value "$native_socket")"
   [[ "$before_socket" =~ ^[1-9][0-9]*$ ]]
-  (cd "$checkout" && bash scripts/update.sh --expected-sha "$later" && check_pin_cleanup) |
-    tee "$evidence/pc01-later-update.log"
+  (cd "$checkout" && bash scripts/update.sh --expected-sha "$revision" && check_pin_cleanup) |
+    tee "$evidence/pc01-$phase-update.log"
   systemctl is-active --quiet "$native_socket"
   test -S /run/devstack-paperclip-native.sock
   test "$(systemctl is-enabled "$native_socket")" = static
@@ -354,15 +404,29 @@ if [[ -f /opt/devstack/scripts/devstack-paperclip-instance.service ]]; then
   response="$(curl -fsS -D - -o /dev/null --noproxy '*' --cacert "$ca" --resolve devstack.local:443:127.0.0.1 https://devstack.local/)"
   release_witness="$(sha256sum /opt/devstack/core-release.json | cut -d' ' -f1)"
   grep -Fxi "X-DevStack-Core: $release_witness" <<< "${response//$'\r'/}"
-  sudo systemctl stop "$native_socket"
-  sudo rm -- "$native_unit/$native_socket" "$native_unit/devstack-paperclip-native@.service"
-  sudo systemctl daemon-reload
-  printf '%s\n' 'PASS: Core update restored only the previously active native socket; no owner or Runner was launched' |
-    tee "$evidence/paperclip-native-socket-update.txt"
   previous_backup="$(sed -nE 's|^Previous-code backup kept at: /var/backups/devstack/(update-[A-Za-z0-9]{8})/installed$|\1|p' \
-    "$evidence/pc01-later-update.log")"
-  CORE_TARGET="$later" "$py" "$fixture" installed later "$later"
-  "$py" "$fixture" state later
-  cmp "$evidence/state-upgraded.json" "$evidence/state-later.json"
-  "$py" "$fixture" pc01-backup "$previous_backup"
-fi
+    "$evidence/pc01-$phase-update.log")"
+  [[ "$previous_backup" =~ ^update-[A-Za-z0-9]{8}$ ]]
+  witness="$(retention_witness "$previous_backup" "$parent")"
+  test "$witness" = "$history"
+  if [[ "$phase" == later ]]; then
+    first_backup="$previous_backup"
+    later="$revision"
+  else
+    test "$previous_backup" != "$first_backup"
+    sudo test ! -e "/var/backups/devstack/$first_backup"
+    sudo test ! -L "/var/backups/devstack/$first_backup"
+  fi
+  CORE_TARGET="$revision" "$py" "$fixture" installed "$phase" "$revision"
+  "$py" "$fixture" state "$phase"
+  cmp "$evidence/state-upgraded.json" "$evidence/state-$phase.json"
+  "$py" "$fixture" pc01-backup "$phase" "$previous_backup"
+  parent="$revision"
+done
+printf 'PASS: %s -> %s -> %s retained only the newest automatic Core backup and preserved all three unrelated entries\n' \
+  "$CORE_TARGET" "$later" "$revision" | tee "$evidence/core-retention.txt"
+sudo systemctl stop "$native_socket"
+sudo rm -- "$native_unit/$native_socket" "$native_unit/devstack-paperclip-native@.service"
+sudo systemctl daemon-reload
+printf '%s\n' 'PASS: Core update restored only the previously active native socket; no owner or Runner was launched' |
+  tee "$evidence/paperclip-native-socket-update.txt"

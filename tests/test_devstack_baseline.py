@@ -207,6 +207,13 @@ else:
                                            'cache_capture': cache_capture},
                                       capture_output=True, timeout=5)
                 self.assertEqual(proc.returncode, 71, proc.stderr)
+                self.assertTrue((root / 'backup/devstackd.service.before').is_file())
+                if scenario in ('changed-unit', 'changed-backup'):
+                    self.assertIn('Rollback incomplete', proc.stderr)
+                    self.assertTrue((root / 'stage/revision').is_file())
+                elif scenario in ('swapped', 'staging-failed'):
+                    self.assertFalse((root / 'stage').exists())
+                    self.assertFalse((root / 'stage.failed').exists())
                 events = (root / 'events').read_text().splitlines() if (root / 'events').exists() else []
                 if scenario in ('refused', 'moved', 'swapped', 'reviewed-cache-swapped',
                                 'a231-pre-swap', 'a231-swapped'):
@@ -240,6 +247,24 @@ else:
 
     def test_windows_wrapper_transfers_ownership_only_at_root_handoff(self):
         updater = (Path(__file__).resolve().parents[1] / 'scripts/update.sh').read_text()
+        privileged = (Path(__file__).resolve().parents[1] / 'scripts/apply-update.sh').read_text()
+        commit = privileged[privileged.index('if [[ "$healthy" -ne 1 ]]'):]
+        root_fixture = r'''
+set -Eeuo pipefail
+healthy=1; baseline_id=''; backup_dir=$fixture/backup; core_unit_changed=0
+browser_migration_receipt=$fixture/pending; prior_dir=$fixture/prior; clean_prior_dir=$fixture/clean
+exec {executor_lock_fd}<>"$fixture/lock"
+flock -x "$executor_lock_fd"
+echo root-start >> "$fixture/events"
+retention_source_verified() { return 0; }
+retain_core_backup() { [[ "$scenario" != *-retention ]]; }
+rm() {
+    if [[ "$1" == -f ]]; then [[ "$scenario" != a231-browser-blocked ]]
+    else [[ "$scenario" != a231-temp-cleanup ]]; fi
+}
+browser_step() { :; }
+trap 'echo rollback >> "$fixture/events"; exit 71' ERR INT TERM
+''' + commit
         start = updater.index('prepare_windows_notifications() {')
         preflight = updater[updater.index('defer_windows=0\n'):updater.index("echo '[2/5]")]
         self.assertLess(updater.index(preflight), updater.index("echo '[2/5]"))
@@ -280,6 +305,7 @@ sudo() {
       if [[ "$3" == --notification-timer-paused ]]; then shift 3; else shift 2; fi
       [[ "$*" == '--expected-sha 1111111111111111111111111111111111111111' ]] || return 99
       case "$scenario" in
+        root-retention|a231-retention|a231-temp-cleanup|a231-browser-blocked) bash "$fixture/root-tail";;
         root-rollback) echo root-start >> "$fixture/events"; return 71;;
         root-unknown|sudo-refused|inactive|a231-refused) return 71;;
         root-ok|a231-*) echo root-start >> "$fixture/events";;
@@ -304,6 +330,10 @@ sudo() {
             'inactive': (1, ['installer', 'root:--expected-sha']),
             'a231-refused': (1, ['root:--expected-sha']),
             'a231-deferred': (0, windows_complete),
+            'a231-retention': (0, windows_complete),
+            'a231-temp-cleanup': (0, windows_complete),
+            'root-retention': (0, ['stop', 'installer', paused, 'root-start', 'opt-in', 'cleanup']),
+            'a231-browser-blocked': (1, ['root:--expected-sha', 'root-start']),
             'a231-timer-start-failed': (75, windows_complete),
             'a231-timer-inactive': (3, windows_complete),
             'a231-installer-failed': (42, [*deferred, 'wrapper-start']),
@@ -311,6 +341,7 @@ sudo() {
         for scenario, (code, events) in cases.items():
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as work:
                 root = Path(work)
+                (root / 'root-tail').write_text(root_fixture)
                 preflight_python = root / 'preflight-python'
                 preflight_python.write_text('#!/bin/bash\n'
                                             '[[ "$*" == "-I -S -B $fixture/scripts/devstack-baseline.py validate-update-source" ]] || exit 99\n'
@@ -332,7 +363,14 @@ sudo() {
                 self.assertEqual(proc.returncode, code, proc.stderr)
                 self.assertEqual((root / 'events').read_text().splitlines(), ['source-preflight', *events],
                                  proc.stderr)
-                self.assertEqual('DevStack update complete.' in proc.stdout, code == 0)
+                self.assertEqual('DevStack Core deployed.' in proc.stdout, code == 0)
+                if scenario in ('a231-retention', 'a231-temp-cleanup', 'root-retention'):
+                    self.assertIn('WARNING: The new Core is active', proc.stderr)
+                    self.assertNotIn('Linux deployment failed', proc.stderr)
+                    self.assertNotIn('update successful', proc.stdout)
+                    self.assertNotIn('update complete', proc.stdout)
+                elif scenario == 'a231-browser-blocked':
+                    self.assertIn('could not retire its protected browser preparation record', proc.stderr)
                 if scenario in ('a231-timer-start-failed', 'a231-timer-inactive'):
                     self.assertIn('Core is deployed, but the Windows notification timer needs to be restored.',
                                   proc.stderr)
