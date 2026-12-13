@@ -323,6 +323,12 @@ def receipt(base, source=None, config=None):
         require(record['source'] == 'git')
         required = release['files'](release['inventory'](tree / 'public'))
         optional = files.keys() & baseline['CORE_702_OPTIONAL'].keys()
+        # The pinned native provider bundles src/ui/index.ts alongside its manifest.
+        ui = 'paperclip-native/dist/ui/index.js'
+        if ui in files:
+            require('paperclip-native/dist/manifest.js' in files)
+            require(files[ui].hex() == 'c16b2166cc0d5e6faca27f95074641435ddecf5b1a70599e1ccf24e4dff114d6')
+            optional.add(ui)
         require(files.keys() == required.keys() | optional | {'core-release.json'})
         dirs = {str(d) + '/' for name in files for d in Path(name).parents if d != Path('.')}
         require(all(not name.endswith('/') or name in dirs or name == 'backend/' for name, _ in entries))
