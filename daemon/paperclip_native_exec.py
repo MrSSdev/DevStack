@@ -518,7 +518,7 @@ def checkout_command(view_fd, filter_fd, *, readonly):
     return sandbox_argv(view_fd, None, None, filter_fd, {
         'profile': 'read' if readonly else 'write-cli',
         'argv': [EXEC_CODEX, 'exec-server', '--listen', 'stdio'],
-    }, extra_mounts=('--ro-bind', str(CODEX), EXEC_CODEX))
+    }, extra_mounts=('--ro-bind', str(CODEX), EXEC_CODEX), developer_tmp=not readonly)
 
 
 def prepare_checkout(resources, view_fd, mapping, marker, *, readonly):
