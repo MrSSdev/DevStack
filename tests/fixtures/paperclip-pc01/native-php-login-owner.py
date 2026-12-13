@@ -42,7 +42,7 @@ def main():
     import paperclip_native_exec as native
     from paperclip_project_cap import project_binding, read as read_cap
     from project_executor_sessions import (
-        Journal, PendingNativeStart, SESSION_STATE, SessionError, identifier, lookup,
+        Journal, PendingNativeStart, SESSION_STATE, SessionError, encoded, identifier, lookup,
         native_lease_path, paperclip_run, permit_path, read_permit, registry_lock,
     )
     from project_pilot import registered
@@ -143,8 +143,15 @@ def main():
     previous = None
     permit_file = permit_path(project, pilot.AGENT)
 
-    def permit_digest():
-        return sha256(pilot.protected_bytes(permit_file, 65_536)).hexdigest()
+    def grant_authority_digest():
+        permit = read_permit(permit_file)
+        assert permit is not None, 'The fixture grant disappeared'
+        # Match the controller's permitted() contract. A launch republishes
+        # its transient state and systemd invocation without changing authority.
+        fields = ('request', 'nonce', 'identity', 'binding', 'paperclip_binding')
+        authority = {'cap_revision': read_cap(project)['revision'],
+                     'permit': {key: permit[key] for key in fields}}
+        return sha256(encoded(authority)).hexdigest()
 
     if scenario == 'mapped-next':
         previous = saved_sequence()
@@ -176,10 +183,10 @@ def main():
             assert cap['revision'] == cap_revision
             assert permit['paperclip_binding'] == bound and permit['binding']['path'] == str(checkout)
             assert (permit['request']['project_id'], permit['request']['session_id']) == (project, sid)
-            permit_fingerprint = permit_digest()
+            expected_authority = grant_authority_digest()
             grant_generation = permit['request']['generation']
             if previous is not None:
-                assert permit_fingerprint == previous['permit_digest']
+                assert expected_authority == previous['grant_authority']
                 assert grant_generation == previous['generation']
         reservation = PendingNativeStart(task, generation, deadline=time.monotonic() + 15,
                                          lease_deadline_ns=lease_deadline_ns, lifetime_owner=lifetime_owner)
@@ -282,7 +289,7 @@ def main():
                     assert controller('stop-paperclip', sid, previous['run_id']) == previous['receipt']
                     with registry_lock():
                         assert paperclip_run(lookup(Journal(), sid)) == marker
-                        assert permit_digest() == permit_fingerprint
+                        assert grant_authority_digest() == expected_authority
                     assert runner.poll() is None and lease_path.is_socket()
                     assert 'populated 1' in (cgroup / 'cgroup.events').read_text().splitlines()
                     assert pilot.read_settlement(task.run_id, sid) is None
@@ -345,7 +352,8 @@ def main():
             assert runner.returncode == -signal.SIGKILL
         if scenario == 'mapped-next':
             assert pilot.read_settlement(previous['run_id'], sid) == previous['receipt']
-            assert permit_digest() == permit_fingerprint
+            with registry_lock():
+                assert grant_authority_digest() == expected_authority
             # Replace only the disposable protected config. Do not update the
             # old cap and permit: a different UUID must not inherit them.
             replacement = str(uuid4())
@@ -373,11 +381,11 @@ def main():
         if scenario == 'mapped':
             with registry_lock():
                 assert read_cap(project)['revision'] == cap_revision
-                assert permit_digest() == permit_fingerprint
+                assert grant_authority_digest() == expected_authority
             write_policy(SEQUENCE, {
                 'project_id': project, 'company_id': task.company_id, 'agent_id': task.agent_id,
                 'environment_id': task.environment_id, 'session_id': sid, 'generation': grant_generation,
-                'cap_revision': cap_revision, 'permit_digest': permit_fingerprint, 'receipt': receipt,
+                'cap_revision': cap_revision, 'grant_authority': expected_authority, 'receipt': receipt,
                 'run_id': task.run_id, 'task_id': task.task_id, 'lease_id': task.lease_id,
                 'issue_id': task.issue_id, 'runner_id': identity['runnerInstanceId'],
             })
