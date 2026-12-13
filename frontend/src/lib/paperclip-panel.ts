@@ -10,7 +10,7 @@ export const paperclipRoutes = {
   mapping: '/api/paperclip/admin/mapping',
 } as const
 
-export const paperclipServices = ['browser', 'private_mail', 'mariadb'] as const
+export const paperclipServices = ['browser', 'private_mail', 'dependencies', 'mariadb'] as const
 export type PaperclipService = typeof paperclipServices[number]
 export type PaperclipCap = { profile: AccessProfile; revision: string; services?: readonly PaperclipService[] }
 type Consent = 'on' | 'off'
@@ -29,6 +29,7 @@ export type PaperclipProject = {
   native_grant?: 'inactive' | 'authorized' | 'unknown'
   browser?: unknown
   private_mail?: unknown
+  dependencies?: unknown
   mariadb?: unknown
 }
 export type RunTarget = Readonly<{ project_id: string; session_id: string; run_id: string }>
@@ -97,7 +98,8 @@ function sameSelection(value: unknown, selection: readonly PaperclipService[]) {
 }
 
 function serviceSelection(value: unknown): value is readonly PaperclipService[] {
-  return Array.isArray(value) && (!value.includes('mariadb') || value.length === 1) &&
+  return Array.isArray(value) && (!(value.includes('mariadb') || value.includes('dependencies')) ||
+    !(value.includes('browser') || value.includes('private_mail'))) &&
     sameSelection(value, paperclipServices.filter(service => value.includes(service)))
 }
 

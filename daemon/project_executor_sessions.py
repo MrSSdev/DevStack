@@ -25,6 +25,7 @@ import time
 INSTALLED = Path('/opt/devstack/daemon/project_executor_sessions.py')
 MODULES = (
     'project_executor_sessions.py', 'project_registered_executor.py', 'project_executor.py', 'project_workspace.py', 'project_browser.py',
+    'extension_manifest.py',
     'programmer_browser.cjs', 'programmer_browser_client.cjs',
     'project_pilot.py', 'project_isolation_preflight.py', 'project_runtime_identity.py',
     'project_idmap.py', 'project_mounts.py', 'project_access.py', 'project_data_views.py',
@@ -223,7 +224,7 @@ def validate_record(session_id, record):
         if isinstance(binding, dict) and 'services' in binding:
             fields_required.add('services')
             if (binding['services'] is None or
-                    (binding['services'] == ['mariadb'] and 'database_owner' not in binding) or
+                    (isinstance(binding['services'], list) and 'mariadb' in binding['services'] and 'database_owner' not in binding) or
                     binding['services'] != grant_services(request['profile'], binding['services'])):
                 raise SessionError('Invalid bound service selection')
     count, fields = (3, 8) if request['profile'] == PROFILE else (1, 5)
@@ -1921,8 +1922,10 @@ def worker_service(entry, mode):
     from paperclip_native_exec import MODE as NATIVE_EXEC
     from paperclip_pc01 import SERVICE_WORKLOADS
 
-    if mode == NATIVE_EXEC and (entry.get('binding') or {}).get('services') == ['mariadb']:
-        return 'mariadb'
+    if mode == NATIVE_EXEC:
+        services = (entry.get('binding') or {}).get('services')
+        if services:
+            return tuple(services) if len(services) > 1 else services[0]
     return SERVICE_WORKLOADS.get(mode)
 
 
@@ -2402,11 +2405,13 @@ def issue(journal, project_id, generation, agent_id, profile, *, services=None, 
     registration = current_registration(project_id)
     if registration.database_owner is not None and (not agent or not paperclip_binding):
         raise SessionError('Isolated MariaDB checkout requires a managed grant')
-    if services == ['mariadb']:
-        from paperclip_project_cap import allows, read
-        if (registration.database_owner is None or not paperclip_binding
-                or not allows(read(project_id), profile, binding=paperclip_binding, service='mariadb')):
-            raise SessionError('MariaDB requires an explicit project consent')
+    if services and ('mariadb' in services or paperclip_binding and 'dependencies' in services):
+        from paperclip_project_cap import allows, native_services, read
+        cap = read(project_id)
+        if (('mariadb' in services and registration.database_owner is None)
+                or services != native_services(cap)
+                or not allows(cap, profile, binding=paperclip_binding, service=tuple(services))):
+            raise SessionError('Native services require explicit project consent')
     if not agent and not FIXTURE.fullmatch(registration.path.name):
         raise SessionError('Expected an explicitly named disposable Laravel registration')
     if installed_core().managed_services.action_pending():
@@ -2563,7 +2568,8 @@ def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listene
         binding = paperclip.get('paperclip_binding')
         service = worker_service(session.entry, paperclip.get('mode'))
         if (agent_id not in MANAGED_GRANT_AGENTS or binding != session.entry.get('paperclip_binding')
-                or service is not None and session.entry['binding'].get('services') != [service]
+                or service is not None and session.entry['binding'].get('services') != (
+                    list(service) if isinstance(service, tuple) else [service])
                 or not allows(read(project_id), profile, revision=cap_revision, binding=binding, service=service)):
             raise SessionError('Paperclip project cap does not permit this dispatch')
     if session.observe()[0] != 'absent':
@@ -2832,8 +2838,8 @@ def activate_paperclip_grant(project, revision, admission_revision, profile):
     from paperclip_native_owner import CONFIG as NATIVE_CONFIG
     from paperclip_pc01 import AGENT as PAPERCLIP_AGENT, REGISTRY_WAIT_SECONDS, load_policy
     from project_isolation_preflight import protected_control
-    from paperclip_project_cap import (StaleRevision, allows, native_services, project_binding, read,
-                                       require_database, require_project)
+    from paperclip_project_cap import (NATIVE_SELECTIONS, StaleRevision, allows, native_services, project_binding,
+                                       read, require_database, require_dependencies, require_project)
 
     project, revision, admission_revision = map(identifier, (project, revision, admission_revision))
     if profile not in AGENT_PROFILES:
@@ -2859,7 +2865,10 @@ def activate_paperclip_grant(project, revision, admission_revision, profile):
             raise SessionError('Paperclip grant requires the matching current native project cap')
         require_project(project, binding, allow_previous=False)
         services = native_services(cap)
-        if services:
+        if 'dependencies' in services:
+            with require_dependencies(project, binding):
+                pass
+        if 'mariadb' in services:
             require_database(project, binding)
         journal = Journal()
         candidates = [
@@ -2881,7 +2890,7 @@ def activate_paperclip_grant(project, revision, admission_revision, profile):
             verified_binding(current, identity_slot='s', expected_binding=entry['binding'])
             old_profile = entry['request']['profile']
             old_services = entry['binding'].get('services', [] if old_profile == 'read-only' else None)
-            if old_services not in ([], ['mariadb']) or entry.get('paperclip_binding') != binding:
+            if old_services not in NATIVE_SELECTIONS or entry.get('paperclip_binding') != binding:
                 raise SessionError('Withdraw the previous Paperclip grant before activating native access')
             matching = old_profile == profile and old_services == services
 

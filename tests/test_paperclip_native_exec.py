@@ -306,6 +306,39 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         with self.assertRaisesRegex(ValueError, 'Unverified native Exec Server peer'):
             native.root_peer(worker)
 
+    def test_packages_use_existing_workspace_and_cleanup_borrowed_descriptors(self):
+        binding = {'path': '/projects/demo', 'routing': ('demo.test', False)}
+        work = Path('/unused')
+        mapping = object()
+        mounts = ('--ro-bind', 'codex', native.EXEC_CODEX)
+        with open(os.devnull, 'rb') as view, ExitStack() as stack:
+            descriptors = []
+
+            def build(pinned, view_fd, actual, bound, tools, cert, *, private_mail, native_mounts):
+                self.assertEqual((view_fd, actual, bound, tools, cert),
+                                 (pinned.fds[0], mapping, binding, 'tools', 'leaf'))
+                self.assertFalse(private_mail)
+                self.assertEqual(native_mounts, mounts)
+                pinned.fds.append(os.dup(view_fd))
+                descriptors.extend(pinned.fds)
+                raise ValueError('workspace failure')
+
+            network = stack.enter_context(patch('project_workspace.prepare_network', return_value=(None, 'leaf')))
+            stack.enter_context(patch.object(native, 'checkout_mounts', return_value=mounts))
+            stack.enter_context(patch('project_workspace.workspace_args', side_effect=build))
+            for readonly, release in ((True, 'tools'), (False, None)):
+                with self.assertRaisesRegex(ValueError, 'Tools'):
+                    native.prepare_checkout(stack, view.fileno(), mapping, {}, readonly=readonly,
+                                            dependencies=(work, binding, release, 12))
+            network.assert_not_called()
+            with self.assertRaisesRegex(ValueError, 'workspace failure'):
+                native.prepare_checkout(stack, view.fileno(), mapping, {}, readonly=False,
+                                        dependencies=(work, binding, 'tools', 12))
+            network.assert_called_once_with(mapping, 'demo', 'demo.test', 12, work, browser=False, dependencies=True)
+        for fd in descriptors:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
     def test_only_writable_checkout_adopts_developer_limit_without_inherited_log(self):
         from project_executor import DEVELOPER_FILE_BYTES as developer, EXECUTOR_FILE_BYTES as small
 

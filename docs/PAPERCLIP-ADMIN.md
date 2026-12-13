@@ -4,7 +4,7 @@ The loopback DevStack panel uses its existing password-bound administrator sessi
 
 ## Read and exact Stop
 
-For a registered, mapped project, saving the limit is separate from activating the current native permit. An administrator can confirm **Aktywuj przydział Paperclip** on the project with a saved Read-only or Developer cap and open admissions. The same password-bound session, same-origin check and CSRF header apply. The controller checks both observed revisions under its lock, uses the fixed Paperclip identity and only the saved native MariaDB consent, if present (the action does not enable browser or mail), and will not replace any active or unsettled task. An exact idle permit is not duplicated. It is boot-local and does not start a task; each native submission still needs current authenticated Paperclip authorization. A later task can use the existing permit without another click. A reboot or checkout/controller change may require reactivation; the durable cap does not itself revive permission. If the current Core updater requires terminal sessions, withdraw the grant using the supported controls before maintenance.
+For a registered, mapped project, saving the limit is separate from activating the current native permit. An administrator can confirm **Aktywuj przydział Paperclip** on the project with a saved Read-only or Developer cap and open admissions. The same password-bound session, same-origin check and CSRF header apply. The controller checks both observed revisions under its lock, uses the fixed Paperclip identity and the explicitly saved native services (MariaDB and public dependencies) (the action does not enable browser or mail), and will not replace any active or unsettled task. An exact idle permit is not duplicated. It is boot-local and does not start a task; each native submission still needs current authenticated Paperclip authorization. A later task can use the existing permit without another click. A reboot or checkout/controller change may require reactivation; the durable cap does not itself revive permission. If the current Core updater requires terminal sessions, withdraw the grant using the supported controls before maintenance.
 
 `GET /api/paperclip/admin/state` reports `blocked` with reason `disabled` when the protected policy is absent and the controller confirms an empty run inventory. Idle and uncertain observations report `unknown`. A verified observation requires the live worker's readiness, systemd invocation, boot-local permit, cgroup and deadline. The controller must also confirm that the protected grant and worker marker match the current integration and project binding and that the marker's cap revision still allows the grant profile. Legacy markers can still identify exact Stop targets.
 
@@ -77,6 +77,21 @@ TCP projects, Read-only and Developer without consent get no database mount.
    confirmed drain and no remaining permit for the withdrawn service.
    Check the website again. Committed SQL persists after Stop. Verify that
    a fresh Read-only grant has no database socket.
+
+## Public packages in a native Developer session
+
+Use the matching Paperclip provider and a published DevStack Tools release.
+Save **Zezwól na pobieranie zależności** separately, then activate the grant.
+This can be combined with isolated MariaDB. The existing Programmer workspace
+provides package retrieval, certificate trust and the project Vite origin.
+Browser and mail remain outside this selection. An unavailable Tools release
+blocks activation and launch. Removing a service still works without Tools.
+
+On a disposable project use ordinary Composer, npm and Vite commands without
+manual environment exports. Verify a fresh dependency download and built assets.
+Withdraw only package consent during a watch. Confirm that the execution ends,
+MariaDB consent remains saved and a new grant is needed to continue.
+A successful asset build alone does not demonstrate browser HMR.
 
 ## Maintenance and emergency Stop
 

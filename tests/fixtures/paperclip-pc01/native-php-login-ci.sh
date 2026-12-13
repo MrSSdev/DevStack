@@ -74,9 +74,11 @@ trap cleanup EXIT
 mkdir -p "$HOME/projects" "$HOME/.local/bin"
 ln -sf "$(command -v node)" "$HOME/.local/bin/node"
 ln -sf "$(command -v npm)" "$HOME/.local/bin/npm"
+sudo apt-get install -y --no-install-recommends libnss3-tools
 composer global require laravel/installer --no-interaction --no-ansi --no-progress --prefer-dist
 bash scripts/build-frontend.sh
 printf '2\nDISABLE\n' | sudo bash scripts/install.sh --core-only
+bash extensions/devstack-tools/install.sh
 [[ $(jq -er '.revision' /opt/devstack/core-release.json) == "$revision" ]]
 for module in project_executor paperclip_native_exec paperclip_native_lifetime project_executor_sessions paperclip_pc01 paperclip_project_cap; do
   cmp "$source_root/daemon/$module.py" "/opt/devstack/daemon/$module.py"

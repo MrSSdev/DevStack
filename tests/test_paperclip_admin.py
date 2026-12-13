@@ -261,6 +261,7 @@ class PaperclipAdminTest(unittest.TestCase):
     def test_bound_runtime_verification_requires_live_grant_binding_and_cap_revision(self):
         self.bind_run()
         caps = self.caps.return_value = Mock()
+        caps.dependency_tools.return_value = nullcontext()
         caps.project_binding.return_value = BINDING
         cap = {'profile': 'developer', 'revision': REVISION, 'binding': BINDING, 'draining': False}
         caps.records.return_value = (cap, None)
@@ -288,6 +289,7 @@ class PaperclipAdminTest(unittest.TestCase):
 
     def test_cap_projection_omits_profile_recovery_for_pending_service_change(self):
         caps = self.caps.return_value = Mock()
+        caps.dependency_tools.return_value = nullcontext()
         caps.project_binding.return_value = BINDING
         caps.snapshot.side_effect = project_caps.snapshot
         caps.needs_service_selection.side_effect = project_caps.needs_service_selection
@@ -431,6 +433,7 @@ class PaperclipAdminTest(unittest.TestCase):
     def test_mail_status_requires_exact_current_cap_and_live_capture(self):
         self.bind_run()
         caps = self.caps.return_value = Mock()
+        caps.dependency_tools.return_value = nullcontext()
         cap = {'profile': 'developer', 'revision': REVISION, 'binding': BINDING, 'draining': False,
                'services': ['browser', 'private_mail']}
         caps.records.return_value = (cap, None)
@@ -450,8 +453,29 @@ class PaperclipAdminTest(unittest.TestCase):
             self.assertEqual(panel.snapshot({})['projects'][0]['private_mail']['effective'], 'unknown')
             observed.assert_not_called()
 
+    def test_packages_and_database_require_two_separate_confirmations(self):
+        caps = self.caps.return_value = Mock()
+        cap = {'profile': 'developer', 'revision': REVISION, 'binding': BINDING, 'services': []}
+        caps.read.return_value = cap
+        caps.records.return_value = (None, None)
+        caps.project_binding.return_value = BINDING
+        target = {**CAP_REQUEST, 'profile': 'developer', 'services': ['dependencies', 'mariadb']}
+        self.assertEqual(panel.access(target)['state'], 'unconfirmed')
+        cap['services'] = ['mariadb']
+        caps.dependency_tools.side_effect = ValueError('missing release')
+        self.assertEqual(panel.access(target)['state'], 'unconfirmed')
+        self.controller.assert_not_called()
+        caps.dependency_tools.side_effect = None
+        caps.dependency_tools.return_value = nullcontext()
+        receipt = {'state': 'confirmed', 'project_id': PROJECT, 'drain': 'not_required',
+                   'cap': {'profile': 'developer', 'revision': NEXT_REVISION, 'services': target['services']}}
+        self.controller.return_value = subprocess.CompletedProcess([], 0, stdout=json.dumps(receipt))
+        self.assertEqual(panel.access(target), receipt)
+        self.assertEqual(self.controller.call_args.args[0][-2:], ['--services', 'dependencies,mariadb'])
+
     def test_mariadb_consent_only_for_isolated_native_project(self):
         caps = self.caps.return_value = Mock()
+        caps.dependency_tools.return_value = nullcontext()
         caps.read.return_value = {'profile': 'developer', 'revision': REVISION, 'binding': BINDING, 'services': []}
         caps.records.return_value = (None, None)
         caps.project_binding.return_value = BINDING
@@ -470,6 +494,7 @@ class PaperclipAdminTest(unittest.TestCase):
 
     def test_inbox_withdrawal_requires_exact_preserved_selection_and_drain(self):
         caps = self.caps.return_value = Mock()
+        caps.dependency_tools.return_value = nullcontext()
         caps.read.return_value = {'profile': 'developer', 'revision': REVISION,
                                   'services': ['browser', 'private_mail']}
         caps.records.return_value = (None, None)

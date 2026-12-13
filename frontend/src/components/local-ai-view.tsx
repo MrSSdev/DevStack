@@ -114,7 +114,8 @@ export function LocalAiView({ csrf }: { csrf: string }) {
     }
     const selection = change.services ? selectedServiceChange(project, snapshot.integration, change) : undefined
     if (change.services ? !selection : !project.set_cap_profiles.includes(change.profile)) return
-    const serviceName = selection?.service === 'mariadb' ? 'bazę MariaDB projektu' :
+    const serviceName = selection?.service === 'dependencies' ? 'publiczne zależności' :
+      selection?.service === 'mariadb' ? 'bazę MariaDB projektu' :
       selection?.service === 'private_mail' ? 'prywatną skrzynkę testową' : 'przeglądarkę'
     const failure = selection?.action === 'off' ? `Nie potwierdzono cofnięcia zgody na ${serviceName} i zakończenia pracy.` :
       selection?.action === 'on' ? `Nie potwierdzono zgody na ${serviceName}. Sprawdź stan projektu po odświeżeniu.` :

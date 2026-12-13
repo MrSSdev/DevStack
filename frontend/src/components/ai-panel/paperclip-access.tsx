@@ -22,6 +22,13 @@ const serviceLabels = {
     withdraw: 'Cofnij zgodę na przeglądarkę',
     description: 'Zgoda pozwala zadaniu Paperclip otworzyć ustaloną stronę tego projektu.',
   },
+  dependencies: {
+    name: 'Publiczne zależności projektu',
+    allow: 'Zezwól na pobieranie zależności',
+    save: 'Zapisz zgodę na zależności',
+    withdraw: 'Cofnij zgodę na zależności',
+    description: 'Programista może pobierać publiczne pakiety Composer i npm z dozwolonych źródeł. Wymaga DevStack Tools.',
+  },
   mariadb: {
     name: 'MariaDB projektu',
     allow: 'Zezwól na dostęp do MariaDB projektu',

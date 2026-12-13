@@ -70,6 +70,12 @@ test('MariaDB is a separate Developer consent and cannot be combined with a pilo
     mariadb: { supported: true, consent: 'off', effective: 'inactive', set_consent: ['on'] } }
   const action = cap => paperclipServiceState({ ...candidate, cap }, { state: 'unknown' }, 'mariadb')
   assert.deepEqual(action(candidate.cap).selection, ['mariadb'])
+  assert.deepEqual(action({ ...candidate.cap, services: ['dependencies'] }).selection, ['dependencies', 'mariadb'])
+  const withDb = { ...candidate, cap: { ...candidate.cap, services: ['mariadb'] }, dependencies: candidate.mariadb }
+  const packages = input => paperclipServiceState(input, { state: 'unknown' }, 'dependencies')
+  assert.deepEqual(packages(withDb).selection, ['dependencies', 'mariadb'])
+  assert.equal(packages({ ...withDb, dependencies: { ...candidate.mariadb, supported: false } }), undefined)
+  assert.equal(packages({ ...withDb, cap: { ...candidate.cap, services: ['browser'] } }), undefined)
   assert.equal(action({ ...candidate.cap, profile: 'read-only' }), undefined)
   assert.equal(action({ ...candidate.cap, services: ['browser'] }), undefined)
   assert.equal(action({ ...candidate.cap, services: ['private_mail', 'mariadb'] }), undefined)

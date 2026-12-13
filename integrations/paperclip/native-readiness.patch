@@ -2049,10 +2049,10 @@ index 00000000..6d9f132d
 +export default manifest;
 diff --git a/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts b/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts
 new file mode 100644
-index 00000000..ee0105b9
+index 00000000..aa4c016f
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts
-@@ -0,0 +1,267 @@
+@@ -0,0 +1,268 @@
 +import { Socket } from "node:net";
 +import type { PluginEnvironmentPreparedLaunch, PluginEnvironmentRunnerLaunchRequirements, PluginRunnerQualification,
 +  PluginRunnerQualificationResult } from "@paperclipai/plugin-sdk";
@@ -2073,7 +2073,7 @@ index 00000000..ee0105b9
 +  return new Error("DevStack protected Runner handoff is unavailable");
 +}
 +
-+/** Keep the executor-owned PHP runtime values, not the App Server's environment. */
++/** Keep executor-owned PHP, package and Vite settings, not the App Server's environment. */
 +function keepExecutorShellNames(rawArgs: unknown): string[] {
 +  if (!Array.isArray(rawArgs) || rawArgs.some(arg => typeof arg !== "string")) throw unavailable();
 +  const args: string[] = rawArgs;
@@ -2083,12 +2083,13 @@ index 00000000..ee0105b9
 +  const index = positions[0]!;
 +  let names: unknown;
 +  try { names = JSON.parse(args[index]!.slice(prefix.length)); } catch { throw unavailable(); }
-+  if (!Array.isArray(names) || names.length < 1 || names.length > 126
++  if (!Array.isArray(names) || names.length < 1 || names.length > 119
 +      || names.some(name => typeof name !== "string" || name !== name.trim()
 +        || !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(name))
 +      || new Set(names).size !== names.length) throw unavailable();
 +
-+  const projected = Array.from(new Set([...names, "PATH", "PHP_INI_SCAN_DIR"])).sort();
++  const projected = Array.from(new Set([...names, "PATH", "PHP_INI_SCAN_DIR", "DEVSTACK_PROJECT_DOMAIN",
++    "COMPOSER_HOME", "COMPOSER_CAFILE", "npm_config_cache", "npm_config_cafile", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"])).sort();
 +  const result = [...args];
 +  result[index] = prefix + JSON.stringify(projected);
 +  return result;
@@ -2793,10 +2794,10 @@ index 00000000..c1970499
 +});
 diff --git a/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs b/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs
 new file mode 100644
-index 00000000..3516dbbf
+index 00000000..3682976c
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs
-@@ -0,0 +1,376 @@
+@@ -0,0 +1,378 @@
 +import assert from "node:assert/strict";
 +import { createRunnerProviderLaunch } from "@paperclipai/paperclip-runner";
 +import { spawn } from "node:child_process";
@@ -2905,6 +2906,7 @@ index 00000000..3516dbbf
 +  const root = new URL("../", import.meta.url);
 +  const manifest = (await import(new URL("./dist/manifest.js", root))).default;
 +  const ambient = { PATH: "/fixture/ambient", PHP_INI_SCAN_DIR: "/fixture/ambient/php",
++    COMPOSER_HOME: "/fixture/composer", npm_config_cafile: "/fixture/npm-ca", DEVSTACK_PROJECT_DOMAIN: "unrelated.invalid",
 +    DEVSTACK_TEST_UNRELATED: "fixture-environment", OPENAI_API_KEY: "fixture-openai", CODEX_API_KEY: "fixture-codex" };
 +  const worker = fork(fileURLToPath(new URL("./dist/worker.js", root)), [], {
 +    stdio: ["pipe", "pipe", "inherit", "ipc"], env: ambient,
@@ -3016,15 +3018,16 @@ index 00000000..3516dbbf
 +  const preparedShell = provider.args.filter(arg => arg.startsWith(shellPrefix));
 +  assert.equal(baselineShell.length, 1);
 +  assert.equal(preparedShell.length, 1);
-+  const added = ["PATH", "PHP_INI_SCAN_DIR"];
++  const added = ["PATH", "PHP_INI_SCAN_DIR", "DEVSTACK_PROJECT_DOMAIN",
++    "COMPOSER_HOME", "COMPOSER_CAFILE", "npm_config_cache", "npm_config_cafile", "XDG_CACHE_HOME", "XDG_CONFIG_HOME"];
 +  const before = JSON.parse(baselineShell[0].slice(shellPrefix.length));
 +  const after = JSON.parse(preparedShell[0].slice(shellPrefix.length));
-+  assert.deepEqual(after, [...new Set([...before, ...added])].sort(), "only two executor environment names may be added");
++  assert.deepEqual(after, [...new Set([...before, ...added])].sort(), "only executor-owned names may be added");
 +  assert.deepEqual(provider.args.filter(arg => !arg.startsWith(shellPrefix)), baseline.args.filter(arg => !arg.startsWith(shellPrefix)),
 +    "the remainder of the pinned launch policy must not change");
 +  for (const arg of provider.args) {
 +    if (arg.startsWith("shell_environment_policy.set=")) {
-+      assert.doesNotMatch(arg, /(?:[,{])(?:PATH|PHP_INI_SCAN_DIR)=/, "only the executor sets these values");
++      assert.doesNotMatch(arg, /(?:[,{])(?:PATH|PHP_INI_SCAN_DIR|COMPOSER_HOME|COMPOSER_CAFILE|npm_config_cache|npm_config_cafile|DEVSTACK_PROJECT_DOMAIN|XDG_CACHE_HOME|XDG_CONFIG_HOME)=/, "only the executor sets these values");
 +    }
 +    for (const value of Object.values(ambient)) assert.ok(!arg.includes(value), "ambient value must not enter the launch");
 +  }

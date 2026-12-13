@@ -309,6 +309,34 @@ class ProjectCap(unittest.TestCase):
         self.assertEqual(result['drain'], 'confirmed')
         self.assertEqual(caps.read(PROJECT)['services'], ['browser'])
 
+    def test_native_packages_require_tools_and_stop_on_partial_withdrawal(self):
+        revision = self.configure()
+        with patch('project_workspace.tools_release', return_value=nullcontext((None, None))):
+            with self.assertRaisesRegex(ValueError, 'Tools'):
+                caps.set_cap(PROJECT, revision, 'developer', services=['dependencies'])
+        self.assertEqual(caps.read(PROJECT)['revision'], revision)
+        services = ['dependencies', 'mariadb']
+        release = Path('/opt/devstack-tools/releases/release-aaaaaaaa')
+        valid = dict(state='active', publication='releases/release-aaaaaaaa', tools=[{'installed': True}])
+        with (patch('project_workspace.tools_release', return_value=nullcontext((release, 9))),
+              patch('extension_manifest.discover_one', return_value=valid) as check,
+              patch.object(caps, 'require_database')):
+            for invalid in ({'state': 'absent'}, {'state': 'busy'}, {**valid, 'publication': 'releases/release-bbbbbbbb'},
+                            {**valid, 'tools': [{'installed': False}]}):
+                check.return_value = invalid
+                with self.assertRaisesRegex(ValueError, 'Tools'):
+                    caps.set_cap(PROJECT, revision, 'developer', services=services)
+                self.assertEqual(caps.read(PROJECT)['revision'], revision)
+            check.return_value = valid
+            enabled = caps.set_cap(PROJECT, revision, 'developer', services=services)
+        service = sessions.worker_service({'binding': {'services': services}}, 'native-exec')
+        self.assertTrue(caps.allows_running(PROJECT, 'developer', BINDING, service=service))
+        with patch.object(caps, 'drain') as drain:
+            caps.set_cap(PROJECT, enabled['cap']['revision'], 'developer', services=['mariadb'])
+        drain.assert_called_once_with(PROJECT, 'developer', BINDING, removed_services={'dependencies'})
+        self.assertFalse(caps.allows_running(PROJECT, 'developer', BINDING, service=service))
+        self.assertTrue(caps.allows_running(PROJECT, 'developer', BINDING, service='mariadb'))
+
     def test_mariadb_requires_isolated_enrollment_and_withdrawal_fences_native_execution(self):
         revision = self.configure()
         for profile, services in (('read-only', ['mariadb']), ('developer', ['browser', 'mariadb']),

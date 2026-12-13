@@ -131,6 +131,20 @@ class NativeCheckoutTests(unittest.TestCase):
                                       binding=marker['paperclip_binding'], revision=GENERATION)
             core._require_project_fpm_database.assert_called_with('dashboard', KEY, 'witness')
             prepare.assert_called_once_with(resources, 92, mapping, marker, readonly=False, mariadb_fd=44)
+            prepare.reset_mock()
+            binding['services'] = ['dependencies', 'mariadb']
+            cap = dict(profile='developer', binding=marker['paperclip_binding'], revision=GENERATION,
+                       services=['mariadb'], draining=False)
+            with (patch('paperclip_project_cap.read', return_value=cap),
+                  patch('paperclip_project_cap.require_dependencies', return_value=nullcontext(('tools', 42))) as tools):
+                with self.assertRaisesRegex(ValueError, 'Stale native'):
+                    executor.launch_checkout(session, work, binding, 6, paperclip=marker, resources=resources)
+                tools.assert_not_called()
+                prepare.assert_not_called()
+                cap['services'] = binding['services']
+                executor.launch_checkout(session, work, binding, 6, paperclip=marker, resources=resources)
+                prepare.assert_called_once_with(resources, 92, mapping, marker, readonly=False, mariadb_fd=44,
+                                                dependencies=(work, binding, 'tools', 42))
 
     def test_native_developer_requires_an_exact_service_selection(self):
         from paperclip_native_exec import MODE
@@ -144,6 +158,8 @@ class NativeCheckoutTests(unittest.TestCase):
                 ('read-only', {}, True, True),
                 ('developer', {}, True, False),
                 ('developer', {'services': ['browser']}, True, False),
+                ('read-only', {'services': ['dependencies']}, True, False),
+                ('developer', {'services': ['dependencies', 'browser']}, True, False),
                 ('developer', {'services': ['mariadb']}, True, False),
                 ('read-only', {'database_owner': SESSION, 'services': ['mariadb']}, True, False),
                 ('read-only', {'database_owner': SESSION}, True, True),
@@ -171,7 +187,7 @@ class NativeCheckoutTests(unittest.TestCase):
                                                             readonly=readonly, executable=not readonly)
                         prepare.assert_called_once_with(resources, view_fd, mapping, marker, readonly=readonly)
                     else:
-                        with self.assertRaisesRegex(ValueError, 'service-free grant'):
+                        with self.assertRaisesRegex(ValueError, 'exact supported service selection'):
                             executor.launch_checkout(session, work, binding, 6, paperclip=marker, resources=resources)
                         mapped_view.assert_not_called()
                         prepare.assert_not_called()

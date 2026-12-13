@@ -329,6 +329,11 @@ def cap_controller():
 
 def service_supported(caps, service, policy, spec, account, browser_available):
     try:
+        if service == 'dependencies':
+            if 'codex_subscription' in policy:
+                return False
+            with caps.dependency_tools():
+                return True
         if service == 'mariadb':
             return spec.get('isolated_database') is True and 'codex_subscription' not in policy
         if service == 'browser':
@@ -351,6 +356,8 @@ def observe_projects(view, policy, caps, browser_available=False):
             row = {'project_id': project, 'name': spec['slug'], 'cap': None,
                    'access': {'state': 'unknown'}, 'set_cap_profiles': []}
             services = (*SERVICES, 'mariadb') if spec.get('isolated_database') is True else SERVICES
+            if caps is not None and 'codex_subscription' not in policy:
+                services = (*services, 'dependencies')
             for service in services:
                 row[service] = {'consent': 'unknown', 'effective': 'unknown', 'supported': None, 'set_consent': []}
             rows.append(row)
@@ -382,7 +389,7 @@ def observe_projects(view, policy, caps, browser_available=False):
                 state = {'consent': 'on' if allowed else 'off', 'effective': 'unknown',
                          'supported': supported, 'set_consent': []}
                 if cap['profile'] == 'developer':
-                    compatible = not selection or ('mariadb' in selection) == (service == 'mariadb')
+                    compatible = not selection or (selection[0] in SERVICES) == (service in SERVICES)
                     if intent is None and (allowed or supported is True and compatible):
                         state['set_consent'] = ['off' if allowed else 'on']
                     elif recovery == {service}:
@@ -477,6 +484,7 @@ def mail_capture_live(worker, deadline):
 def native_grant_status(project, profile, binding, records, markers, services):
     """Observe the permit only; this does not assert that a run can start."""
     from paperclip_native_owner import CONFIG as NATIVE_CONFIG
+    from paperclip_project_cap import NATIVE_SELECTIONS
 
     try:
         protected_parents(NATIVE_CONFIG)
@@ -495,7 +503,7 @@ def native_grant_status(project, profile, binding, records, markers, services):
             saved = (entry['binding'] or {})
             old_profile = entry['request']['profile']
             previous = saved.get('services', [] if old_profile == 'read-only' else None)
-            if (saved.get('boot') == sessions.current_boot_id() and previous in ([], ['mariadb'])
+            if (saved.get('boot') == sessions.current_boot_id() and previous in NATIVE_SELECTIONS
                     and entry.get('paperclip_binding') == binding and sessions.permitted(worker)):
                 return 'authorized' if old_profile == profile and previous == services else 'inactive'
     except sessions.ERRORS:
@@ -711,6 +719,8 @@ def snapshot(data):
                 if cap is not None and exact and not cap['draining']:
                     browser = any(markers[run['session_id']]['mode'] == pc01.BROWSER_MODE for run in runs)
                     companion = any(sessions.BROWSER_PREFIX + run['session_id'] + '.service' in resources for run in runs)
+                    if 'dependencies' in row and not runs:
+                        row['dependencies']['effective'] = 'inactive'
                     if 'mariadb' in row and not runs:
                         row['mariadb']['effective'] = 'inactive'
                     if browser or not companion:
@@ -769,7 +779,8 @@ def access(data):
     if (set(data) != CAP_FIELDS | extra or data['profile'] not in CAP_PROFILES
             or activation and data['profile'] not in sessions.AGENT_PROFILES
             or explicit and (data['profile'] != 'developer' or not isinstance(services, list)
-                             or services not in ([], ['browser'], ['private_mail'], list(SERVICES), ['mariadb']))):
+                             or services not in ([], ['browser'], ['private_mail'], list(SERVICES),
+                                                 ['mariadb'], ['dependencies'], ['dependencies', 'mariadb']))):
         raise ValueError('Paperclip access requires a project, profile and previous revision')
     project = sessions.identifier(data['project_id'])
     revision = sessions.identifier(data['previous_revision'])

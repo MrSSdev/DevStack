@@ -13,7 +13,8 @@ from project_pilot import registered
 
 PROFILES = {'none': 0, 'read-only': 1, 'developer': 2}
 SERVICES = ('browser', 'private_mail')
-SERVICE_SELECTIONS = ([], ['browser'], ['private_mail'], list(SERVICES), ['mariadb'])
+NATIVE_SELECTIONS = ([], ['mariadb'], ['dependencies'], ['dependencies', 'mariadb'])
+SERVICE_SELECTIONS = (*NATIVE_SELECTIONS, ['browser'], ['private_mail'], list(SERVICES))
 INITIAL_REVISION = '0' * 32
 INITIAL = {'profile': 'none', 'revision': INITIAL_REVISION, 'binding': None, 'services': []}
 
@@ -94,7 +95,34 @@ def mail_enrolled(policy, spec):
 
 def native_services(cap):
     # PC-01 browser/mail consents never grant native access to those services.
-    return ['mariadb'] if cap.get('services') == ['mariadb'] else []
+    selection = cap.get('services', [])
+    return list(selection) if selection in NATIVE_SELECTIONS else []
+
+
+@contextmanager
+def dependency_tools():
+    from extension_manifest import REGISTRY, discover_one
+    from project_workspace import tools_release
+
+    with tools_release() as (release, lock):
+        if release is None or lock is None:
+            raise ValueError('Developer requires installed DevStack Tools')
+        # Verify the same protected publication the workspace helper holds.
+        base, marker = REGISTRY['devstack-tools']
+        info = discover_one('devstack-tools', base, marker)
+        if (info['state'] != 'active' or base / info['publication'] != release
+                or not all(item['installed'] for item in info['tools'])):
+            raise ValueError('DevStack Tools publication is unavailable')
+        yield release, lock
+
+
+def require_dependencies(project, binding):
+    from paperclip_pc01 import load_policy
+
+    policy = load_policy()
+    if not binding or 'codex_subscription' in policy or project_binding(project, policy) != binding:
+        raise ValueError('Dependencies require native project enrollment')
+    return dependency_tools()
 
 
 def require_database(project, binding):
@@ -113,6 +141,8 @@ def require_database(project, binding):
 
 def require_service_increases(readiness, project, before, binding, services):
     added = set(services) - set(before['services'] if before['binding'] == binding else ())
+    if 'dependencies' in added:
+        readiness.enter_context(require_dependencies(project, binding))
     if 'mariadb' in added:
         require_database(project, binding)
     if 'browser' in added:
@@ -228,12 +258,18 @@ def read(project):
     return snapshot(project, current, intent, live_binding(project))
 
 
+def service_allowed(cap, profile, service):
+    required = service if isinstance(service, tuple) else (service,)
+    return service is None or (profile == 'developer' and bool(required) and
+                               all(item in cap.get('services', []) for item in required))
+
+
 def allows(cap, profile, *, revision=None, binding, service=None):
     return (binding is not None and binding == cap['binding'] and not cap['draining']
             and profile in ('read-only', 'developer')
             and (revision is None or cap['revision'] == revision)
             and PROFILES[profile] <= PROFILES[cap['profile']]
-            and (service is None or profile == 'developer' and service in cap.get('services', [])))
+            and service_allowed(cap, profile, service))
 
 
 def allows_running(project, profile, binding, *, service=None):
@@ -241,10 +277,10 @@ def allows_running(project, profile, binding, *, service=None):
     if binding is None or binding != live_binding(project) or binding != current['binding']:
         return False
     maximum = PROFILES[current['profile']]
-    if service is not None and (profile != 'developer' or service not in current['services']):
+    if not service_allowed(current, profile, service):
         return False
     if intent is not None:
-        if binding != intent['after']['binding'] or service is not None and service not in intent['after']['services']:
+        if binding != intent['after']['binding'] or not service_allowed(intent['after'], profile, service):
             return False
         maximum = min(PROFILES[intent['before']['profile']], PROFILES[intent['after']['profile']])
     return PROFILES[profile] <= maximum

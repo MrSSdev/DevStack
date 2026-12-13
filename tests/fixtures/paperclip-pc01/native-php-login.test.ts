@@ -91,6 +91,14 @@ const newAssignment = () => ({ companyId: randomUUID(), environmentId: randomUUI
 const runNative = async (kind: Scenario, assignment = newAssignment()) => {
     const home = join(root, kind, "private");
     const steps = kind === "fixture" ? phpSteps : kind === "mariadb" ? [
+      'test "$DEVSTACK_PROJECT_DOMAIN" = native-db-workspace.test && test -r "$COMPOSER_CAFILE"'
+        + ' && test -r "$npm_config_cafile" && test -d /opt/devstack-tools/bin'
+        + ' && test "$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 -X POST https://registry.npmjs.org/)" = 403'
+        + ' && echo package-policy-ok',
+      'mkdir package-check && cd package-check && composer require psr/log:3.0.2 --prefer-dist --no-interaction'
+        + ' --no-plugins --no-scripts >/dev/null 2>&1 && test -f vendor/psr/log/src/LoggerInterface.php && echo composer-ok',
+      'npm ci --no-audit --no-fund >/dev/null 2>&1 && npm run build >/dev/null 2>&1'
+        + ' && test -s public/build/manifest.json && echo vite-build-ok',
       "php artisan migrate --no-interaction --force >/dev/null 2>&1 && php native-db-test.php >/dev/null 2>&1 && echo native-db-ok",
     ] : ["cat native-mapping-proof.txt"];
     const workspace = await mkdtemp(join(tmpdir(), "native-runner-controller-"));
@@ -127,7 +135,7 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
           expect(typeof previous?.output).toBe("string");
           const output = String(previous?.output).replace(/\x1b\[[0-9;]*m/g, "");
           if (kind === "mariadb") {
-            expect(output.split(/\r?\n/)).toContain("native-db-ok");
+            expect(output.split(/\r?\n/)).toContain(["package-policy-ok", "composer-ok", "vite-build-ok", "native-db-ok"][step - 1]);
           } else if (kind !== "fixture") {
             expect(output.split(/\r?\n/)).toContain("native-mapped-workspace-only");
           } else {
@@ -156,7 +164,8 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
         const response = { id: `installed-native-response-${step}` };
         const item = {
           type: "function_call", name: "exec_command", call_id: `installed-native-${step}`,
-          arguments: JSON.stringify({ cmd: command, workdir: "/workspace", login: true }),
+          arguments: JSON.stringify({ cmd: command, workdir: "/workspace", login: true,
+            ...(kind === "mariadb" ? { yield_time_ms: 30000 } : {}) }),
         };
         step += 1;
         const events = [
@@ -422,7 +431,7 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
         console.info("PASS two native login-shell calls, command stderr, Git status/diff, PHP runtime, real Artisan child, SQLite and >64 KiB Blade compile (1 test / 12 assertions), exact settlement");
         console.info("PASS stock Runner budget above 120 s and exact early Stop with drained executor");
       } else if (kind === "mariadb") {
-        console.info("PASS stock Runner, Laravel migration and MariaDB socket write/read, exact Stop and service withdrawal");
+        console.info("PASS stock Runner, public Composer/npm, Vite build, Laravel migration and MariaDB socket write/read, exact Stop and service withdrawal");
       } else if (wedge) {
         console.info("PASS quiet stock Runner survived; native PRP detected SIGSTOP, the checkpoint stayed unsettled, and the owner confirmed physical drain");
       } else if (kind === "runner-kill") {

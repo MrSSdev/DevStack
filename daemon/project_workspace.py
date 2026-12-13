@@ -435,7 +435,7 @@ def verify_private_test_message():
 
 
 def workspace_args(mounts, view, mapping, binding, release, package_cert, browser_dir=None, *,
-                   private_mail=True, paperclip_deadline=None):
+                   private_mail=True, paperclip_deadline=None, native_mounts=None):
     from project_executor import sandbox_argv, socket_filter
     from project_isolation_preflight import protected_control, protected_parents
     domain, mail = binding['routing']
@@ -512,6 +512,12 @@ return require '/workspace/vendor/laravel/framework/src/Illuminate/Foundation/re
               '--setenv', 'SSL_CERT_FILE', '/etc/ssl/certs/ca-certificates.crt']
     mounts.fds.append(socket_filter(developer=True))
     argv = ['/usr/bin/python3', '-I', '-S', WORKER, 'worker']
+    if native_mounts is not None:
+        if (private_mail or browser_dir is not None or paperclip_deadline is not None
+                or release is None or not package_cert):
+            raise ValueError('Expected native package-only workspace')
+        extra.extend(native_mounts)
+        argv[-1] = 'native-exec'
     if paperclip_deadline is not None:
         from paperclip_pc01 import BROWSER_MODE, WORKER as LEASE_WORKER
 
@@ -554,6 +560,16 @@ def run_command(channel):
         columns, rows = request['tty']
         line = f'stty rows {int(rows)} cols {int(columns)}; exec ' + shlex.join(argv)
         argv = ['/usr/bin/script', '--quiet', '--return', '--flush', '--command', line, '/dev/null']
+    prepare_trust()
+    if Path('/opt/devstack-mailpit/mailpit').is_file():
+        start_private_mail()
+    receipt(f'ready {os.getuid()} {os.getgid()}')
+    status = execute(channel, argv)
+    receipt('PASS: agent checkout rw')
+    return status
+
+
+def prepare_trust():
     ca = Path('/run/programmer/ca.pem')
     bundle = Path('/tmp/programmer-ca.pem')
     certificates = Path('/etc/ssl/certs/ca-certificates.crt').read_bytes() + b'\n' + ca.read_bytes()
@@ -568,12 +584,6 @@ def run_command(channel):
         with open('/run/programmer/ca.pem', 'rb') as pem:
             subprocess.run(['/usr/bin/python3', '-I', '-S', '/run/programmer/trust.py'],
                            stdin=pem, stdout=subprocess.DEVNULL, check=True)
-    if Path('/opt/devstack-mailpit/mailpit').is_file():
-        start_private_mail()
-    receipt(f'ready {os.getuid()} {os.getgid()}')
-    status = execute(channel, argv)
-    receipt('PASS: agent checkout rw')
-    return status
 
 
 def execute(channel, argv):
@@ -665,5 +675,11 @@ def stream_terminal(channel, payload):
         return status if 0 <= status <= 255 else 128 + min(abs(status), 127)
 
 
-if __name__ == '__main__' and sys.argv[1:] == ['worker']:
-    worker()
+if __name__ == '__main__':
+    if sys.argv[1:] == ['worker']:
+        worker()
+    elif sys.argv[1:] == ['native-exec']:
+        private_socket_paths()
+        syscall_ok(ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0))
+        prepare_trust()
+        os.execv('/opt/pc01-codex', ['/opt/pc01-codex', 'exec-server', '--listen', 'stdio'])
