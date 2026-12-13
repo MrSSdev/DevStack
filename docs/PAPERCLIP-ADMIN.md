@@ -17,11 +17,13 @@ Only a confirmed inventory can contain active entries. An idle grant is absent f
 Create a Laravel project using SQLite and let DevStack finish publishing its
 isolated HTTPS registration. In the existing Paperclip project panel, obtain
 the project's UUID, not the slug displayed in its address. In DevStack → AI,
-confirm **Wstrzymaj i zatrzymaj uruchomienia Paperclip**, withdraw any caps for
+confirm **Zablokuj lokalnie i zatrzymaj sesje**, withdraw any caps for
 previously mapped projects, select the local project and paste the UUID. Save
-the mapping, reopen admissions, set the requested cap, then activate the
-native permit. Mapping alone does not grant filesystem or tool access; native
-Core still verifies the actual company, project, issue, agent and run.
+the mapping, select **Zdejmij lokalną blokadę DevStack**, set the requested
+cap, then activate the native permit. The local DevStack controls do not pause
+or resume the separate Paperclip queue. Mapping alone does not grant filesystem
+or tool access; native Core still verifies the actual company, project, issue,
+agent and run.
 
 `POST /api/paperclip/admin/mapping` accepts only `project_id`,
 `paperclip_project_id` (UUID or null to unlink), and the opaque mapping

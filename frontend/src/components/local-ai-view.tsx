@@ -11,7 +11,7 @@ import { paperclipAdmission, paperclipExecutionState, paperclipPanelUrl, confirm
   paperclipMapping, isPaperclipProjectId, confirmsMapping,
   type AdmissionChange, type MappingChange, type PaperclipSnapshot, type ProjectCapChange, type RunTarget } from '@/lib/paperclip-panel'
 
-const admissionLabels = { open: 'Bez blokady administracyjnej', draining: 'Wstrzymane, zatrzymanie niepotwierdzone',
+const admissionLabels = { open: 'Brak lokalnej blokady', draining: 'Wstrzymane, zatrzymanie niepotwierdzone',
   off: 'Wstrzymane, zatrzymanie potwierdzone' }
 const executionLabels = { running: 'Wykonanie potwierdzone', idle: 'Brak aktywnych sesji', unknown: 'Niepotwierdzone' }
 const readTimeoutMs = 10000
@@ -183,14 +183,14 @@ export function LocalAiView({ csrf }: { csrf: string }) {
     if (!currentSelection) return
     const change = currentSelection
     setAdmissionSelection(null)
-    const failure = change.action === 'enable' ? 'Nie potwierdzono zdjęcia blokady Paperclip.' :
-      'Nie potwierdzono zatrzymania wszystkich uruchomień Paperclip. Sprawdź stan blokady po odświeżeniu.'
-    const title = change.action === 'enable' ? 'Zdejmowanie blokady Paperclip' : 'Wstrzymywanie uruchomień Paperclip'
+    const failure = change.action === 'enable' ? 'Nie potwierdzono zdjęcia lokalnej blokady DevStack.' :
+      'Nie potwierdzono zatrzymania sesji Paperclip w DevStack. Odśwież stan lokalnej blokady.'
+    const title = change.action === 'enable' ? 'Zdejmowanie lokalnej blokady DevStack' : 'Zatrzymywanie sesji Paperclip w DevStack'
     void operate(() => runOperation(paperclipRoutes.maintenance, csrf, change, {
       title,
       onResult: reply => {
         if (!confirmsAdmission(reply, change)) throw new Error(failure)
-        return change.action === 'enable' ? 'Zdjęto blokadę Paperclip' : 'Potwierdzono zatrzymanie uruchomień Paperclip'
+        return change.action === 'enable' ? 'Zdjęto lokalną blokadę DevStack. Nie zmieniono kolejki Paperclip.' : 'Potwierdzono zatrzymanie sesji Paperclip w DevStack'
       },
       formatError: () => new Error(failure),
     }), failure)
@@ -240,10 +240,13 @@ export function LocalAiView({ csrf }: { csrf: string }) {
           </div>
         </> : state.state === 'loading' ? <ReadNotice read={state} /> :
           <PanelMessage>Stan połączenia i blokady niedostępny.</PanelMessage>}
+        <p className="text-sm text-muted-foreground">
+          Ta blokada dotyczy tylko uruchomień w DevStack. Paperclip może nadal osobno wstrzymywać swoją kolejkę.
+        </p>
         {admissionChange && <Button type="button" variant="outline" size="sm" disabled={pending}
           className="h-auto min-h-8 max-w-full whitespace-normal py-1" onClick={() => setAdmissionSelection(admissionChange)}>
-          {admissionChange.action === 'enable' ? 'Zdejmij blokadę Paperclip' : admission?.mode === 'draining' ?
-            'Ponów zatrzymanie Paperclip' : 'Wstrzymaj i zatrzymaj uruchomienia Paperclip'}
+          {admissionChange.action === 'enable' ? 'Zdejmij lokalną blokadę DevStack' : admission?.mode === 'draining' ?
+            'Ponów zatrzymanie sesji w DevStack' : 'Zablokuj lokalnie i zatrzymaj sesje'}
         </Button>}
         <AlertDialog.Root open={!!currentSelection} onOpenChange={open => { if (!open) setAdmissionSelection(null) }}>
           <AlertDialog.Portal>
@@ -251,23 +254,23 @@ export function LocalAiView({ csrf }: { csrf: string }) {
             <AlertDialog.Popup initialFocus={cancelAdmission}
               className="fixed left-1/2 top-1/2 z-50 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 space-y-3 rounded-xl border bg-card p-4 shadow-xl">
               <AlertDialog.Title className="font-semibold">
-                {enabling ? 'Zdjąć blokadę Paperclip?' : 'Zatrzymać wszystkie uruchomienia Paperclip?'}
+                {enabling ? 'Zdjąć lokalną blokadę DevStack?' : 'Włączyć lokalną blokadę DevStack?'}
               </AlertDialog.Title>
               <AlertDialog.Description className="text-sm text-muted-foreground">
-                {enabling ? 'Nowe uruchomienia nadal wymagają zgody dla projektu i ważnego uprawnienia.' :
-                  'Panel wstrzyma nowe uruchomienia Paperclip i zweryfikuje zakończenie bieżących.'}
+                {enabling ? 'Ta zmiana nie wznawia kolejki Paperclip. Nowe uruchomienia nadal wymagają dostępu do projektu i ważnego uprawnienia.' :
+                  'DevStack zablokuje nowe uruchomienia integracji i zweryfikuje zakończenie bieżących sesji. Nie zmieni to kolejki Paperclip.'}
               </AlertDialog.Description>
               <div className="flex flex-wrap justify-end gap-2">
                 <AlertDialog.Close render={<Button ref={cancelAdmission} type="button" variant="outline" />}>Anuluj</AlertDialog.Close>
                 <Button type="button" variant={enabling ? 'default' : 'destructive'} disabled={pending}
-                  onClick={changeAdmission}>{enabling ? 'Potwierdź zdjęcie blokady' : 'Potwierdź zatrzymanie'}</Button>
+                  onClick={changeAdmission}>{enabling ? 'Potwierdź zdjęcie lokalnej blokady' : 'Potwierdź zatrzymanie'}</Button>
               </div>
             </AlertDialog.Popup>
           </AlertDialog.Portal>
         </AlertDialog.Root>
         <section className="space-y-2 border-t pt-3" aria-label="Powiązanie projektu Paperclip">
           <h3 className="text-sm font-semibold">Powiązanie projektu Paperclip</h3>
-          {!mapping ? <p className="text-sm text-muted-foreground">Aby zmienić powiązanie, wstrzymaj uruchomienia Paperclip.</p> :
+          {!mapping ? <p className="text-sm text-muted-foreground">Aby zmienić powiązanie, włącz lokalną blokadę DevStack i zakończ aktywne sesje.</p> :
           mapping.needs_revoke ? <p className="text-sm text-muted-foreground">Najpierw cofnij uprawnienia Paperclip dla wszystkich dotychczas powiązanych projektów.</p> :
           mapping.projects.length === 0 ? <p className="text-sm text-muted-foreground">Nie ma jeszcze gotowego, izolowanego projektu Laravel z SQLite.</p> :
           <form className="space-y-2" onSubmit={event => { event.preventDefault(); changeMapping(uuid) }}>

@@ -288,16 +288,16 @@ class InstalledPanel:
     def change_admission(self, target, width, *, before_confirm=None):
         enable = target['action'] == 'enable'
         self.page.set_viewport_size({'width': width, 'height': 640})
-        choice = self.integration.get_by_role('button', name='Zdejmij blokadę Paperclip' if enable else
-                                              'Wstrzymaj i zatrzymaj uruchomienia Paperclip', exact=True)
+        choice = self.integration.get_by_role('button', name='Zdejmij lokalną blokadę DevStack' if enable else
+                                              'Zablokuj lokalnie i zatrzymaj sesje', exact=True)
         choice.press('Enter')
-        dialog = self.page.get_by_role('alertdialog', name='Zdjąć blokadę Paperclip?' if enable else
-                                       'Zatrzymać wszystkie uruchomienia Paperclip?', exact=True)
+        dialog = self.page.get_by_role('alertdialog', name='Zdjąć lokalną blokadę DevStack?' if enable else
+                                       'Włączyć lokalną blokadę DevStack?', exact=True)
         expect(dialog.get_by_role('button', name='Anuluj', exact=True)).to_be_focused()
         if before_confirm:
             before_confirm()
         start = len(self.maintenance_posts)
-        button = dialog.get_by_role('button', name='Potwierdź zdjęcie blokady' if enable else
+        button = dialog.get_by_role('button', name='Potwierdź zdjęcie lokalnej blokady' if enable else
                                     'Potwierdź zatrzymanie', exact=True)
         with self.page.expect_response(lambda response: urlsplit(response.url).path == MAINTENANCE
                                        and response.request.method == 'POST') as received:
@@ -315,7 +315,7 @@ class InstalledPanel:
         }
         assert result['state'] == 'confirmed' and result['mode'] == ('open' if enable else 'off')
         assert result['revision'] != target['previous_revision']
-        label = 'Bez blokady administracyjnej' if enable else 'Wstrzymane, zatrzymanie potwierdzone'
+        label = 'Brak lokalnej blokady' if enable else 'Wstrzymane, zatrzymanie potwierdzone'
         expect(self.integration.get_by_text(label, exact=True)).to_be_visible()
         assert self.page.evaluate('document.documentElement.scrollWidth') <= width
         self.record({'case': 'keyboard-paperclip-maintenance', 'width': width, 'target': target,
