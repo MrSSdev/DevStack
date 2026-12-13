@@ -19,8 +19,20 @@ def check(ok, stage):
         raise RuntimeError(stage)
 
 
+def wsl_mask(usr):
+    # A missing destination cannot be created inside the read-only /usr mount.
+    return ['--tmpfs', '/usr/lib/wsl'] if (usr / 'lib/wsl').is_dir() else []
+
+
 def exercise():
     check(os.getuid() == 61234 and socket.if_nameindex() == [(1, 'lo')], 'namespace')
+    # Exercise both layouts on every runner inside the disposable tmpfs.
+    sample = Path('/tmp/sample-usr')
+    check(wsl_mask(sample) == [], 'plain Ubuntu layout')
+    (sample / 'lib/wsl').mkdir(parents=True)
+    check(wsl_mask(sample) == ['--tmpfs', '/usr/lib/wsl'], 'WSL layout')
+    if Path('/usr/lib/wsl').is_dir():
+        check(os.path.ismount('/usr/lib/wsl'), 'WSL mask')
     sys.path.insert(0, '/src/daemon')
     import devstackd as core
 
@@ -139,7 +151,7 @@ if __name__ == '__main__':
         root = Path(__file__).resolve().parents[1]
         subprocess.run(['bwrap', '--unshare-all', '--uid', '61234', '--gid', '61234', '--cap-drop', 'ALL',
                         '--die-with-parent', '--new-session', '--clearenv', '--setenv', 'PATH', '/usr/sbin:/usr/bin',
-                        '--ro-bind', '/usr', '/usr', '--tmpfs', '/usr/lib/wsl', '--symlink', 'usr/lib', '/lib',
+                        '--ro-bind', '/usr', '/usr', *wsl_mask(Path('/usr')), '--symlink', 'usr/lib', '/lib',
                         '--symlink', 'usr/lib64', '/lib64', '--symlink', 'usr/bin', '/bin', '--proc', '/proc',
                         '--dev', '/dev', '--tmpfs', '/tmp', '--tmpfs', '/run', '--chdir', '/tmp',
                         '--ro-bind', '/etc/ssl/openssl.cnf', '/etc/ssl/openssl.cnf',

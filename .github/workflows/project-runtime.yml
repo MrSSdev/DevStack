@@ -19,6 +19,8 @@ on:
       - 'tests/test_project_mounts.py'
       - 'tests/project-mount-fd-smoke.py'
       - 'daemon/project_http.py'
+      - 'daemon/devstackd.py'
+      - 'tests/project-outer-mail-log-smoke.py'
       - 'daemon/project_lifecycle.py'
       - 'tests/test_project_lifecycle.py'
       - 'tests/project_http_smoke.py'
@@ -57,6 +59,7 @@ jobs:
           python3 -m unittest discover -s tests -p test_project_pilot.py -v
           python3 -m unittest discover -s tests -p test_project_mounts.py -v
           python3 -I tests/project-mount-fd-smoke.py
+          python3 -IB tests/project-outer-mail-log-smoke.py
           sudo env GITHUB_ACTIONS=true DEVSTACK_RUNTIME_CI=1 python3 -I tests/project-runtime-systemd-smoke.py
       - name: Registered project private mount preparation (no package rebuild)
         run: sudo env GITHUB_ACTIONS=true python3 -I tests/project-registered-pilot-smoke.py --mount-only
