@@ -89,6 +89,12 @@ blocks activation and launch. Removing a service still works without Tools.
 
 On a disposable project use ordinary Composer, npm and Vite commands without
 manual environment exports. Verify a fresh dependency download and built assets.
+The package grant does not include third-party font CDNs. For a fresh Laravel
+checkout using Bunny, install `@fontsource/instrument-sans` with npm and use
+the Laravel Vite plugin's `fontsource` provider instead of `bunny` for Instrument
+Sans. Keep the weights and commit the project lockfile. A clean `npm ci` then
+lets Vite build the same font locally without relying on the installer cache.
+
 Withdraw only package consent during a watch. Confirm that the execution ends,
 MariaDB consent remains saved and a new grant is needed to continue.
 A successful asset build alone does not demonstrate browser HMR.
