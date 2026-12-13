@@ -20,8 +20,8 @@ import time
 MODE = 'native-exec'
 ENVIRONMENT = 'devstack'
 INSTALLED_RELAY = '/opt/devstack/daemon/paperclip_native_exec.py'
-CODEX = Path('/opt/devstack-pc01-codex/codex')
-CODEX_DIGEST = '880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971'
+CODEX = Path('/opt/devstack-pc01-codex/0.177.3/codex')
+CODEX_DIGEST = '09896056e5ecc23fa753f5bc300cdde6bf0226f5d09aa2fe9f3e7271bfc72d5e'
 EXEC_CODEX = '/opt/pc01-codex'
 RELAY_SOCKET = 'native-exec.sock'
 RELAY_RECEIVE_SECONDS = 3

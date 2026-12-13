@@ -229,13 +229,14 @@ jobs:
             /usr/bin/python3 -I -S -B tests/fixtures/paperclip-pc01/mariadb-socket-boundary.py || db_status=$?
           sudo systemctl stop mariadb.service
           test "$db_status" -eq 0
-          fetch_ci_stock_codex "$work"
+          fetch_ci_native_codex "$work"
           # Match installed PC-01: the hosted image leaves /opt group-writable.
           sudo chmod go-w /opt
           test ! -e /opt/devstack-pc01-codex && test ! -L /opt/devstack-pc01-codex
-          sudo install -d -o root -g root -m 0755 /opt/devstack-pc01-codex
-          trap 'sudo unlink /opt/devstack-pc01-codex/codex; sudo rmdir /opt/devstack-pc01-codex' EXIT
-          sudo install -o root -g root -m 0555 "$work/codex" /opt/devstack-pc01-codex/codex
+          slot=/opt/devstack-pc01-codex/0.177.3
+          sudo install -d -o root -g root -m 0755 /opt/devstack-pc01-codex "$slot"
+          trap 'sudo unlink "$slot/codex"; sudo rmdir "$slot" /opt/devstack-pc01-codex' EXIT
+          sudo install -o root -g root -m 0555 "$work/codex" "$slot/codex"
           runner="$RUNNER_TEMP/paperclip/packages/paperclip-runner/runner"
           fixture="$runner/crates/runner-core/tests/standard_ro.rs"
           test ! -e "$fixture"

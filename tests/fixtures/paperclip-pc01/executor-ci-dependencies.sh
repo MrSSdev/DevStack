@@ -33,3 +33,14 @@ fetch_ci_stock_codex() {
   tar -xOzf "$work/codex.tgz" package/vendor/x86_64-unknown-linux-musl/bin/codex > "$work/codex"
   printf '%s  %s\n' 880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971 "$work/codex" | sha256sum --check
 }
+
+# The native App Server and isolated Exec Server share one versioned executable.
+fetch_ci_native_codex() {
+  local work=$1 pin=58a34cdec07973026e933ce8ee6d436df11d22b9
+  [[ $(git ls-remote https://github.com/openai/codex.git 'refs/tags/rust-v0.177.3^{}' | cut -f1) == "$pin" ]]
+  curl --fail --silent --show-error --location --proto '=https' --retry 2 \
+    --output "$work/codex.tar.gz" 'https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-x86_64-unknown-linux-musl.tar.gz'
+  printf '%s  %s\n' bd983f2a0525cef736287e86eccc741b51867252eea891ecc2967ad6c83e191a "$work/codex.tar.gz" | sha256sum --check
+  tar -xOzf "$work/codex.tar.gz" codex-x86_64-unknown-linux-musl > "$work/codex"
+  printf '%s  %s\n' 09896056e5ecc23fa753f5bc300cdde6bf0226f5d09aa2fe9f3e7271bfc72d5e "$work/codex" | sha256sum --check
+}

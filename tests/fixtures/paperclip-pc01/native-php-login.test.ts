@@ -196,7 +196,7 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
     const { projectId, ...binding } = assignment;
     const scope = { ...binding, issueId: randomUUID(), runId: identity.runId };
     const placement = { configurationId: "native-login-fixture", home, codexHome: join(home, "codex"),
-      state: join(home, "runner"), cwd: "/workspace", command: "/opt/devstack-pc01-codex/codex" };
+      state: join(home, "runner"), cwd: "/workspace", command: "/opt/devstack-pc01-codex/0.177.3/codex" };
     const { bound, prepared } = await (async () => {
       // Supply only synthetic placement metadata over an actual private Unix
       // socket. OwnerChannel and BoundTask still execute the production RPC

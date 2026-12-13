@@ -12,7 +12,9 @@ paperclip=$(realpath "$1")
 expected_tree=$(awk '$1 == "tree" { print $2 }' integrations/paperclip/native-readiness.pin)
 [[ $(git -C "$paperclip" write-tree) == "$expected_tree" ]]
 runner="$paperclip/packages/paperclip-runner/runner/target/debug/paperclip-runnerd"
-[[ -x $runner && $(sha256sum /opt/devstack-pc01-codex/codex | cut -d' ' -f1) == 880819aab735adcf16f36cd628940b9f1e652a36c01d10a5d32f83cc84902971 ]]
+codex=/opt/devstack-pc01-codex/0.177.3/codex
+[[ -x $runner && ! -L $codex && $(stat -c '%u:%g:%a:%h' "$codex") == 0:0:555:1 ]]
+[[ $(sha256sum "$codex" | cut -d' ' -f1) == 09896056e5ecc23fa753f5bc300cdde6bf0226f5d09aa2fe9f3e7271bfc72d5e ]]
 
 root=/run/devstack-native-php-ci
 account=devstack-native-php-ci
