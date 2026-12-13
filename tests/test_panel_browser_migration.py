@@ -365,6 +365,9 @@ browser_step() {
 set -Eeuo pipefail
 trap 'echo rollback' ERR INT TERM
 scratch="$ROOT"
+baseline_id=''
+retention_source_verified() { return 0; }
+retain_core_backup() { [[ ! -e "$browser_migration_receipt" ]] && ! flock -n "$scratch/executor" true; }
 browser_migration_receipt="$scratch/pending"
 prior_dir="$scratch/previous"
 clean_prior_dir="$scratch/old-copy"

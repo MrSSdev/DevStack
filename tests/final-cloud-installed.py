@@ -83,7 +83,7 @@ def installed(phase, revision):
             footer.get_by_text(f'DevStack {version} · {revision[:7]}', exact=True).click()
             expect(footer.get_by_text(revision, exact=True)).to_be_visible()
         browser_panel = {}
-        if phase in ('fresh', 'fresh-updated', 'upgraded', 'later'):
+        if phase in ('fresh', 'fresh-updated', 'upgraded', 'later', 'later2'):
             for retired in ('/', '/api/session', '/manifest.webmanifest', '/sw.js'):
                 assert page.request.get('https://devstack.test' + retired).status == 404, retired
             assert page.request.get('http://devstack.test/', max_redirects=0).status == 404
@@ -102,7 +102,7 @@ def installed(phase, revision):
 
 
 def state(phase):
-    assert phase in ('before', 'mismatch', 'restored', 'upgraded', 'later'), phase
+    assert phase in ('before', 'mismatch', 'restored', 'upgraded', 'later', 'later2'), phase
     smoke['wait_manager'](legacy=phase in ('before', 'mismatch', 'restored'))
     project = Path.home() / 'projects' / SLUG
     db_file = project / 'baseline.sqlite'
@@ -140,11 +140,13 @@ if __name__ == '__main__':
         case ['backups', count]:
             verified = root_check('verify-backups', count, Path('previous-tree').read_text())
             evidence('backups-' + count + '.json', {'previous': PREVIOUS, 'verified': verified.splitlines()})
-        case ['pc01-backup', identifier]:
-            previous = json.loads((EVIDENCE / 'upgraded.json').read_text())
+        case ['pc01-backup', phase, identifier]:
+            prior, report = {'later': ('upgraded.json', 'pc01-backup.json'),
+                             'later2': ('later.json', 'pc01-backup-later2.json')}[phase]
+            previous = json.loads((EVIDENCE / prior).read_text())
             fingerprint = root_check('fingerprint-backup', identifier)
             assert fingerprint == previous['payloadFingerprint']
-            evidence('pc01-backup.json', {'installedRevision': previous['installedRevision'],
-                                           'payloadFingerprint': fingerprint, 'backup': identifier})
+            evidence(report, {'installedRevision': previous['installedRevision'],
+                              'payloadFingerprint': fingerprint, 'backup': identifier})
         case _:
             sys.exit('Unexpected acceptance command')
