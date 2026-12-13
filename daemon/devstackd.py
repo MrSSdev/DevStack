@@ -2411,7 +2411,7 @@ def _hold_failed_database(job):
                 or project.get('isolated_database_owner') != job['id']
                 or os.path.lexists(site_link_path(slug))):
             return
-        pending_isolated_target(slug, project_id, project_host_configs(slug, project, project_id)[1])
+        pending_isolated_target(slug, project, project_id, project_host_configs(slug, project, project_id)[1])
         if not _absent_database_pair(pair_for(spec, project_id)):
             return
     elif any(os.path.lexists(p) for p in (site_path(slug), site_link_path(slug), pool_path(slug),
