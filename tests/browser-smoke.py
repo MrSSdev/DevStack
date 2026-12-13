@@ -944,6 +944,65 @@ class BrowserAcceptance(unittest.TestCase):
         expect(self.page.get_by_role('heading', name='Integracja Paperclip')).to_be_visible()
         expect(self.page.get_by_role('button', name='Odzyskiwanie konta Paperclip')).to_have_count(0)
 
+    def test_04d_ai_panel_separates_connection_execution_and_local_admission(self):
+        path = '/api/paperclip/admin/state'
+        result = {
+            'integration': {'state': 'unknown'},
+            'admission': {'mode': 'off', 'revision': 'a' * 32, 'action': None},
+            'active': {'state': 'confirmed', 'runs': []},
+            'projects': [],
+            'executors': {'model_free': 'unknown', 'codex': 'unknown', 'qwen': 'unknown'},
+        }
+        seen = []
+        unavailable = False
+
+        def respond(route):
+            record = (route.request.method, urllib.parse.urlparse(route.request.url).path)
+            seen.append(record)
+            if unavailable or record != ('GET', path):
+                route.fulfill(status=503, json={'ok': False})
+                return
+            route.fulfill(json={'ok': True, 'result': result})
+
+        self.page.route(BASE + '/api/paperclip/admin/**', respond)
+        self.page.set_viewport_size({'width': 1280, 'height': 900})
+        self.goto('extensions/local-ai')
+        panel = self.page.get_by_role('region', name='Integracja Paperclip')
+        link = panel.get_by_role('link', name=re.compile(r'^Otwórz panel Paperclip'))
+        expect(link).to_have_attribute('href', 'https://paperclip.local/')
+        expect(link).to_have_attribute('rel', 'noopener noreferrer')
+        expect(link).to_have_attribute('target', '_blank')
+        connection = panel.get_by_role('status', name='Połączenie wykonawcze Paperclip')
+        execution = panel.get_by_role('status', name='Stan wykonania Paperclip')
+        models = panel.get_by_role('status', name='Gotowość modeli')
+        admission = panel.get_by_role('status', name='Blokada lokalna (DevStack)')
+        expect(connection).to_contain_text('Brak potwierdzenia połączenia')
+        expect(execution).to_contain_text('Brak aktywnych sesji')
+        expect(models).to_contain_text('Stan nieznany')
+        expect(admission).to_contain_text('Wstrzymane, zatrzymanie potwierdzone')
+
+        self.page.set_viewport_size({'width': 360, 'height': 720})
+        result['integration'] = {'state': 'verified'}
+        result['active'] = {'state': 'confirmed', 'runs': [{
+            'project_id': 'a' * 32, 'session_id': 'b' * 32,
+            'run_id': '40000000-0000-4000-8000-000000000001', 'state': 'running', 'can_stop': False,
+        }]}
+        result['admission'] = {'mode': 'draining', 'revision': 'c' * 32, 'action': 'disable'}
+        expect(connection).to_contain_text('Potwierdzone dla aktywnej sesji')
+        expect(execution).to_contain_text('Wykonanie potwierdzone')
+        expect(models).to_contain_text('Stan nieznany')
+        expect(admission).to_contain_text('Wstrzymane, zatrzymanie niepotwierdzone')
+        expect(panel.get_by_role('button', name='Ponów zatrzymanie Paperclip')).to_be_visible()
+        self.assertTrue(self.page.evaluate('document.documentElement.scrollWidth <= window.innerWidth'))
+
+        # The next outside observation is a failed state read, not an idle one.
+        unavailable = True
+        expect(panel.get_by_text('Stan połączenia i blokady niedostępny.', exact=True)).to_be_visible()
+        expect(link).to_be_visible()
+        expect(execution).to_have_count(0)
+        expect(panel.get_by_role('button', name='Ponów zatrzymanie Paperclip')).to_have_count(0)
+        self.assertTrue(seen and all(record == ('GET', path) for record in seen))
+
     def test_05b_password_change_invalidates_two_browser_contexts(self):
         endpoint = BASE + '/api/admin/change-password'
         protected = BASE + '/api/services/status'
@@ -1965,6 +2024,7 @@ BROWSER_GROUPS = {
         'test_04a_access_settings_moves_paperclip_recovery',
         'test_04b_live_external_service_status',
         'test_04c_live_unexpected_service_failure',
+        'test_04d_ai_panel_separates_connection_execution_and_local_admission',
         'test_05_login_screen_and_form',
         'test_05b_password_change_invalidates_two_browser_contexts',
         # Rate limiting is deliberately shared by all sessions in this runner.
