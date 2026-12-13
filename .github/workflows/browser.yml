@@ -224,17 +224,21 @@ jobs:
               if len(data) > 1 << 20:
                   raise ValueError('oversized fixture state')
               return json.loads(data)
-          job = fixture_state('engine-job.json')
-          slug = job.get('slug', '')
-          if job.get('state') != 'failed' or not re.fullmatch(r'browser-db-[0-9a-f]{8}', slug):
-              raise SystemExit('No exact failing browser fixture job; no project journal read')
-          project = fixture_state('projects.json').get(slug, {})
-          target = project.get('project_id', '')
-          if (not re.fullmatch(r'[0-9a-f]{32}', target) or project.get('isolation_id') != target
-                  or not re.fullmatch(r'[0-9a-f]{32}', job.get('id', ''))
-                  or project.get('isolated_database_owner') != job['id']
-                  or (project.get('engine'), project.get('database'), project.get('https')) != ('laravel', True, True)):
-              raise SystemExit('No exact scoped failed project registration; no project journal read')
+          try:
+              job = fixture_state('engine-job.json')
+              slug = job.get('slug', '')
+              if job.get('state') != 'failed' or not re.fullmatch(r'browser-db-[0-9a-f]{8}', slug):
+                  raise ValueError
+              project = fixture_state('projects.json').get(slug, {})
+              target = project.get('project_id', '')
+              if (not re.fullmatch(r'[0-9a-f]{32}', target) or project.get('isolation_id') != target
+                      or not re.fullmatch(r'[0-9a-f]{32}', job.get('id', ''))
+                      or project.get('isolated_database_owner') != job['id']
+                      or project.get('engine') != 'laravel' or project.get('database') is not True
+                      or project.get('https') is not True):
+                  raise ValueError
+          except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+              raise SystemExit('Fixture state unavailable or invalid; no project journal read') from None
           stages = re.compile(r'Registered pilot preparation: (backend-and-registration|private-namespace|socket-and-config|pin-source|map-code-readonly|map-data-[a-z_-]{1,32}|runtime-argv|drop-groups|drop-gid|drop-uid|verify-runtime-credentials|exec-bubblewrap)')
           reasons = ('Unsafe runtime mount source', 'Unprotected pilot installation',
                      'Control file or directory is not root-protected', 'Invalid protected control file',
@@ -245,14 +249,21 @@ jobs:
           parser = re.compile(r'(?:Registered pilot refused: )?(ValueError|KeyError|OSError|RuntimeError|PermissionError|FileNotFoundError|ModuleNotFoundError|ImportError|CalledProcessError|TimeoutExpired):')
           for component in ('php', 'http'):
               unit = 'devstack-pilot-' + target + '-' + component + '.service'
-              result = subprocess.run(['/usr/bin/journalctl', '-u', unit, '-n', '60', '--no-pager',
-                                       '-o', 'json', '--output-fields=MESSAGE'],
-                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, check=False)
+              try:
+                  result = subprocess.run(['/usr/bin/journalctl', '-u', unit, '-n', '60', '--no-pager',
+                                           '-o', 'json', '--output-fields=MESSAGE'],
+                                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, check=False)
+              except subprocess.TimeoutExpired:
+                  print(component, 'journal_timeout')
+                  continue
+              except OSError:
+                  print(component, 'journal_unavailable')
+                  continue
               found = []
               for line in result.stdout.splitlines():
                   try:
                       message = json.loads(line).get('MESSAGE', '')
-                  except ValueError:
+                  except (ValueError, AttributeError, RecursionError):
                       continue
                   if not isinstance(message, str):
                       continue
