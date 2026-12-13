@@ -1,8 +1,11 @@
+import io
 import os
+import stat
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
@@ -17,6 +20,30 @@ class PreflightTests(unittest.TestCase):
                         'https': True, 'database': False, 'local_mail': False}
         self.registry = {'sample-app': self.project}
         self.slug = 'sample-app'
+
+    def test_confidential_store_missing_leaf_and_opened_fd_permissions(self):
+        path = Path('/var/credentials.json')
+        root = SimpleNamespace(st_uid=0, st_mode=stat.S_IFDIR | 0o755)
+        def file_info(mode): return SimpleNamespace(st_uid=0, st_mode=stat.S_IFREG | mode,
+                                                     st_nlink=1, st_size=2)
+        with patch.object(p.os, 'open', side_effect=[10, 11, FileNotFoundError()]) as opening, \
+             patch.object(p.os, 'fstat', return_value=root), patch.object(p.os, 'close'):
+            self.assertEqual(p.read_control_json(path, confidential=True, missing_ok=True), {})
+            self.assertEqual(opening.call_args.kwargs['dir_fd'], 11)
+        with patch.object(p.os, 'open', side_effect=[10, FileNotFoundError()]), \
+             patch.object(p.os, 'fstat', return_value=root), patch.object(p.os, 'close'):
+            with self.assertRaises(FileNotFoundError):
+                p.read_control_json(path, confidential=True, missing_ok=True)
+        for mode in (0o644, 0o600):
+            with self.subTest(mode=mode), patch.object(p.os, 'open', side_effect=[10, 11, 12]), \
+                 patch.object(p.os, 'fstat', side_effect=lambda fd: file_info(mode) if fd==12 else root), \
+                 patch.object(p.os, 'fdopen', return_value=io.BytesIO(b'{}')), patch.object(p.os, 'close'), \
+                 patch.object(p, 'mount_id', return_value=99):
+                if mode == 0o600:
+                    self.assertEqual(p.read_control_json(path, confidential=True), {})
+                else:
+                    with self.assertRaisesRegex(ValueError, 'Invalid protected control file'):
+                        p.read_control_json(path, confidential=True, missing_ok=True)
 
     def test_registered_canonical_path_only(self):
         self.assertEqual(p.project_spec(self.config, self.registry, self.slug)['webroot'], 'public')

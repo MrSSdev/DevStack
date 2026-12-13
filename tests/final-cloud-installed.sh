@@ -295,6 +295,12 @@ legacy_leaf="$(sudo sha256sum /etc/devstack/certs/devstack.pem)"
 "$py" "$fixture" backups 2
 # Disposable Linux DNS only; production Windows entries come from Hosts Event Sync.
 printf '127.0.0.1 devstack.local\n' | sudo tee -a /etc/hosts
+# Include an inert optional provider UI in the predecessor fingerprint for both updates.
+provider=/opt/devstack/paperclip-native
+test ! -e "$provider"
+test ! -L "$provider"
+sudo install -d -o root -g root -m 0755 "$provider" "$provider/dist" "$provider/dist/ui"
+printf '%s\n' '// fixture provider UI' | sudo install -o root -g root -m 0644 /dev/stdin "$provider/dist/ui/index.js"
 "$py" "$fixture" installed upgraded "$CORE_TARGET"
 watchdog_witness upgraded "$CORE_TARGET"
 grep -Fxq 'NotifyAccess=main' "$evidence/watchdog-upgraded.txt"

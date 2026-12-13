@@ -39,7 +39,8 @@ if __name__ == '__main__':
 
 import paperclip_native_exec as native
 import paperclip_native_postdrain as postdrain
-from paperclip_native_lifetime import Watchdog, require_lifetime_owner
+from paperclip_native_lifetime import (Watchdog, lifetime_owner_stopped, owner_invocation_id,
+                                       owner_unit_name, require_lifetime_owner)
 from paperclip_pc01 import NativeTaskAssignment, admission_time_left, json_object, load_policy, peer_gone, uuid
 from project_executor_sessions import (ERRORS, PendingNativeStart, encoded, native_registry_lock,
                                        private_file, replace_private, sync_directory)
@@ -230,11 +231,13 @@ class Allocation:
                 path.mkdir(mode=0o700)
                 os.chown(path, account.pw_uid, account.pw_gid)
             info = self.root.lstat()
-            witness = {'schema': 1, 'taskId': self.id, 'scope': self.scope, 'boot': current_boot_id(),
-                                 'pid': os.getpid(), 'start': owner_start_ticks(os.getpid()),
-                                 'rootIdentity': [info.st_dev, info.st_ino], 'prepared': None,
-                                 'phase': 'never-staged'}
-            replace_private(self.root / NEVER_STAGED_RECORD, encoded(witness))
+            self._prelaunch = {
+                'schema': 2, 'taskId': self.id, 'scope': self.scope.copy(), 'boot': current_boot_id(),
+                'pid': os.getpid(), 'start': owner_start_ticks(os.getpid()), 'owner': list(self._lifetime_owner),
+                'rootIdentity': [info.st_dev, info.st_ino], 'prepared': None, 'acceptedGeneration': None,
+                'phase': 'never-staged',
+            }
+            replace_private(self.root / NEVER_STAGED_RECORD, encoded(self._prelaunch))
             sync_directory(RUNTIME)
         except BaseException:
             shutil.rmtree(self.root)
@@ -351,15 +354,62 @@ class Allocation:
         self.launch_spec = ticket, launch
         return {'generation': self.generation}
 
+    def check_prelaunch(self):
+        proof = protected_never_staged(self.root / NEVER_STAGED_RECORD)
+        if (proof is None or proof != self._prelaunch or proof['taskId'] != self.id or proof['scope'] != self.scope
+                or proof['boot'] != current_boot_id() or proof['pid'] != os.getpid()
+                or proof['start'] != owner_start_ticks(os.getpid()) or proof['owner'] != list(self._lifetime_owner)
+                or postdrain.witness_exists(RUNTIME, self.id)):
+            raise ValueError('Native prelaunch witness changed')
+        checked_no_stage_root(self.root, proof)
+        return proof
+
+    def prepared_binding(self):
+        return {'leaseId': uuid(self.prepared[1]['environmentLeaseId']),
+                'accountDigest': postdrain.account_digest(self.prepared[2])}
+
+    def record_prelaunch(self, *, accepted=False):
+        proof = self.check_prelaunch()
+        binding = self.prepared_binding()
+        if accepted and proof['prepared'] != binding:
+            raise ValueError('Native prelaunch binding changed')
+        updated = {**proof, 'prepared': binding,
+                   'acceptedGeneration': uuid(self.generation) if accepted else None}
+        replace_private(self.root / NEVER_STAGED_RECORD, encoded(updated))
+        self._prelaunch = updated
+
+    def withdraw_prelaunch(self):
+        policy = load_policy()
+        proof = self.check_prelaunch()
+        if (proof['acceptedGeneration'] is None or proof['acceptedGeneration'] != self.generation
+                or proof['prepared'] != self.prepared_binding()
+                or (self.scope['companyId'], self.scope['agentId']) != (policy['company_id'], policy['agent_id'])
+                or require_lifetime_owner() != self._lifetime_owner):
+            raise ValueError('Native accepted start changed')
+        # The owner channel serializes decisions. Lose recovery authority durably
+        # before creating even the launch thread, relay or configuration file.
+        def check_deadline():
+            admission_time_left(self.deadline)
+            if (self.lease_deadline_ns is not None
+                    and time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= self.lease_deadline_ns):
+                raise ValueError('The SDK lease expired')
+
+        check_deadline()
+        (self.root / NEVER_STAGED_RECORD).unlink()
+        sync_directory(self.root)
+        self._prelaunch = None
+        check_deadline()
+
     def decide_start(self, generation, allowed):
         if (self.stopped.is_set() or self.reservation is None or self.worker is not None
-                or generation != self.generation):
+                or generation != self.generation or self.launch_spec is None):
             raise ValueError('No matching native start decision')
         ticket, launch = self.launch_spec
         self.launch_spec = None
         if allowed is not True or time.monotonic() >= self.deadline:
             self.stop()
             raise ValueError('Core did not authorize this native launch')
+        self.withdraw_prelaunch()
         _, identity, *_ = self.prepared
         startup = self.startup = RunnerStartupObservation()
         checkpoint = self.postdrain_scope()
@@ -585,9 +635,9 @@ class Allocation:
         try:
             self.stop(initiator='owner_cleanup')
             if self.can_retire() and not getattr(self, '_postdrain_retired', False):
-                saved = protected_never_staged(self.root / NEVER_STAGED_RECORD)
-                if saved is not None:
-                    retire_never_staged(saved)
+                if (getattr(self, '_prelaunch', None) is not None
+                        or protected_never_staged(self.root / NEVER_STAGED_RECORD) is not None):
+                    retire_never_staged(self.check_prelaunch())
                 else:
                     shutil.rmtree(self.root)
         finally:
@@ -714,8 +764,13 @@ def protected_never_staged(path):
         return None
     with os.fdopen(fd, 'rb') as stream:
         saved = json_object(stream.read(4096))
-    if (set(saved) != {'schema', 'taskId', 'scope', 'boot', 'pid', 'start', 'rootIdentity', 'prepared', 'phase'}
-            or type(saved['schema']) is not int or saved['schema'] != 1
+    fields = {'schema', 'taskId', 'scope', 'boot', 'pid', 'start', 'rootIdentity', 'prepared', 'phase'}
+    if saved.get('schema') == 2:
+        fields.update(('owner', 'acceptedGeneration'))
+    elif (saved.get('schema') != 1 or path != RUNTIME / NEVER_STAGED_RETIRED
+          or saved.get('phase') not in ('retiring', 'retired')):
+        raise ValueError('Invalid native no-stage version')
+    if (set(saved) != fields or type(saved['schema']) is not int
             or uuid(saved['taskId']) != saved['taskId'] or not valid_boot_id(saved['boot'])
             or type(saved['pid']) is not int or saved['pid'] <= 1
             or type(saved['start']) is not int or saved['start'] <= 0
@@ -724,6 +779,15 @@ def protected_never_staged(path):
             or saved['phase'] not in ('never-staged', 'retiring', 'retired')
             or type(saved['scope']) is not dict or set(saved['scope']) != SCOPE):
         raise ValueError('Invalid native no-stage checkpoint')
+    if saved['schema'] == 2:
+        original = saved['owner']
+        if (type(original) is not list or len(original) != 2 or not owner_unit_name(original[0])
+                or not owner_invocation_id(original[1])):
+            raise ValueError('Invalid native no-stage owner')
+        if saved['acceptedGeneration'] is not None:
+            uuid(saved['acceptedGeneration'])
+            if saved['prepared'] is None:
+                raise ValueError('Missing accepted native lease')
     for value in saved['scope'].values():
         uuid(value)
     prepared = saved['prepared']
@@ -761,10 +825,20 @@ def checked_no_stage_root(root, saved, *, allow_missing=False):
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid or info.st_gid or stat.S_IMODE(info.st_mode) != 0o711
             or [info.st_dev, info.st_ino] != saved['rootIdentity']):
         raise ValueError('Native no-stage directory identity changed')
-    if any(os.path.lexists(root / relative) for relative in (
-            'private/codex/auth.json', 'private/codex/environments.toml',
-            'private/runner/runner-state.json', native.RELAY_SOCKET)):
-        raise ValueError('Native no-stage proof conflicts with runtime residue')
+    if saved['phase'] == 'retiring':
+        remaining = protected_never_staged(root / NEVER_STAGED_RECORD)
+        if remaining is not None and remaining != {**saved, 'phase': 'never-staged'}:
+            raise ValueError('Native no-stage retirement witness changed')
+    # Only the empty allocation layout can be retired. Never follow a link
+    # or treat an unknown file (including a launch checkpoint) as disposable.
+    for directory, names in ((root, {'private', NEVER_STAGED_RECORD}), (root / 'private', {'codex', 'runner'}),
+                             (root / 'private/codex', set()), (root / 'private/runner', set())):
+        try:
+            if not stat.S_ISDIR(directory.lstat().st_mode) or any(p.name not in names for p in directory.iterdir()):
+                raise ValueError('Native no-stage proof conflicts with runtime residue')
+        except FileNotFoundError:
+            if not allow_missing:
+                raise
     return True
 
 
@@ -774,6 +848,7 @@ def retire_never_staged(saved):
     if saved['phase'] == 'retired':
         if os.path.lexists(root):
             raise ValueError('Retired native no-stage directory reappeared')
+        sync_directory(RUNTIME)
         return
     if checked_no_stage_root(root, saved, allow_missing=saved['phase'] == 'retiring'):
         # The protected receipt must be durable before the only deletion.
@@ -792,6 +867,8 @@ def settle_never_staged(params):
         raise ValueError('Native no-stage settlement requires an exact termination request')
     task_id = uuid(params['taskId'])
     old = protected_never_staged(RUNTIME / NEVER_STAGED_RETIRED)
+    if old is not None and old['phase'] == 'retiring' and old['taskId'] != task_id:
+        raise ValueError('Another native no-stage retirement is unconfirmed')
     if old is not None and old['taskId'] == task_id:
         if old['phase'] not in ('retiring', 'retired'):
             raise ValueError('Native no-stage retirement is unconfirmed')
@@ -800,10 +877,21 @@ def settle_never_staged(params):
         saved = protected_never_staged(RUNTIME / ('task-' + task_id) / NEVER_STAGED_RECORD)
         if saved is None or saved['phase'] != 'never-staged':
             raise ValueError('Native no-stage evidence is unavailable')
+    if saved['schema'] != 2:
+        raise ValueError('Legacy native retirement is not owner evidence')
+    policy = load_policy()
     if (saved['taskId'] != task_id or saved['scope'] != params['scope']
+            or (saved['scope']['companyId'], saved['scope']['agentId']) != (policy['company_id'], policy['agent_id'])
             or saved['boot'] != current_boot_id() or owner_start_ticks(saved['pid']) == saved['start']):
         raise ValueError('Native prior owner or task scope is unconfirmed')
+    current = require_lifetime_owner()
+    if (current[0] == saved['owner'][0] or current[1] == saved['owner'][1]
+            or not lifetime_owner_stopped(*saved['owner'])):
+        raise ValueError('Native prior owner cgroup is unconfirmed')
+    assert_qualification_cgroup_idle()
     prepared = saved['prepared']
+    if saved['acceptedGeneration'] is not None and params['leaseId'] is None:
+        raise ValueError('Native accepted start requires the Core lease')
     if params['leaseId'] is not None and (prepared is None or uuid(params['leaseId']) != prepared['leaseId']):
         raise ValueError('Native no-stage Core lease changed')
     if operation == 'credentials':
@@ -812,6 +900,8 @@ def settle_never_staged(params):
                 or hashlib.sha256(identity.encode()).hexdigest() != prepared['accountDigest']):
             raise ValueError('Native no-stage managed account changed')
     root_exists = checked_no_stage_root(no_stage_root(saved), saved, allow_missing=saved['phase'] != 'never-staged')
+    if saved['phase'] in ('retiring', 'retired') and operation not in ('complete', 'retire'):
+        sync_directory(RUNTIME)
     if saved['phase'] == 'retired' and root_exists:
         raise ValueError('Retired native no-stage directory reappeared')
     # No credential bytes are read: the pre-dispatch proof is the authority
@@ -1203,23 +1293,12 @@ def serve(conn, settings, *, watchdog=None):
                         allocation.admission_phase = 'prepare_parameters'
                         value = allocation.prepare(params['projectId'], params['identity'], params.get('accountIdentity'),
                                                    params['readOnly'], check_channel=check_channel)
-                        # Persist exact Core lease and opaque account binding before
-                        # returning the preparation which Core may later settle.
-                        proof = protected_never_staged(allocation.root / NEVER_STAGED_RECORD)
-                        if proof is not None:
-                            proof['prepared'] = {
-                                'leaseId': uuid(params['identity']['environmentLeaseId']),
-                                'accountDigest': hashlib.sha256(params['accountIdentity'].encode()).hexdigest(),
-                            }
-                            replace_private(allocation.root / NEVER_STAGED_RECORD, encoded(proof))
+                        allocation.record_prelaunch()
                     elif operation == 'request_start':
                         admission_allocation = allocation
                         allocation.admission_phase = 'start_scope'
-                        # Consume proof irreversibly before any dispatch, project
-                        # reservation or possible subscription staging.
-                        (allocation.root / NEVER_STAGED_RECORD).unlink(missing_ok=True)
-                        sync_directory(allocation.root)
                         value = allocation.request_start(params, check_channel=check_channel)
+                        allocation.record_prelaunch(accepted=True)
                     elif operation == 'decide_start':
                         value = allocation.decide_start(params['generation'], params['allowed'])
                     elif operation == 'status':

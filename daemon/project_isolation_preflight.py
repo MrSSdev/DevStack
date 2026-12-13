@@ -105,7 +105,7 @@ def protected_parents(path):
         protected_control(parent, directory=True)
 
 
-def read_control_json(path):
+def read_control_json(path, *, confidential=False, missing_ok=False):
     if not path.is_absolute() or '..' in path.parts or not path.name:
         raise ValueError('Invalid protected control path')
     parent = os.open('/', DIR_FLAGS)
@@ -118,11 +118,19 @@ def read_control_json(path):
                 child = os.open(name, DIR_FLAGS, dir_fd=parent)
                 os.close(parent)
                 parent = child
-        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-                     dir_fd=parent)
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                         dir_fd=parent)
+        except FileNotFoundError:
+            # Only the last component may be absent, after opening and
+            # checking every ancestor. No other error becomes empty state.
+            if missing_ok:
+                return {}
+            raise
         with os.fdopen(fd, 'rb') as stream:
             s = os.fstat(fd)
             if (not stat.S_ISREG(s.st_mode) or s.st_uid or s.st_mode & 0o022
+                    or confidential and stat.S_IMODE(s.st_mode) != 0o600
                     or s.st_nlink != 1 or s.st_size > MAX_JSON
                     or mount_id(fd) != mount_id(parent)):
                 raise ValueError('Invalid protected control file')

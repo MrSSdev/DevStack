@@ -322,7 +322,8 @@ def receipt(base, source=None, config=None):
         _, record = baseline['read_release_record'](tree)
         require(record['source'] == 'git')
         required = release['files'](release['inventory'](tree / 'public'))
-        optional = files.keys() & baseline['CORE_702_OPTIONAL'].keys()
+        # The provider's UI varies by build. The source fingerprint above binds its exact bytes.
+        optional = files.keys() & (baseline['CORE_702_OPTIONAL'].keys() | {'paperclip-native/dist/ui/index.js'})
         require(files.keys() == required.keys() | optional | {'core-release.json'})
         dirs = {str(d) + '/' for name in files for d in Path(name).parents if d != Path('.')}
         require(all(not name.endswith('/') or name in dirs or name == 'backend/' for name, _ in entries))

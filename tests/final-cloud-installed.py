@@ -1,4 +1,5 @@
 """Read installed release and persistent-state evidence on the hosted test VM."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -59,6 +60,8 @@ def installed(phase, revision):
         assert release == {'schema': 1, 'source': 'git', 'version': version, 'revision': revision,
                            'indexSha256': expected['public/index.html']}
         expected['core-release.json'] = sha(LIVE / 'core-release.json')
+        if phase in ('upgraded', 'later', 'later2'):
+            expected['paperclip-native/dist/ui/index.js'] = hashlib.sha256(b'// fixture provider UI\n').hexdigest()
         actual = {str(path.relative_to(LIVE)): sha(path) for path in LIVE.rglob('*') if path.is_file()}
         assert actual == expected, sorted(k for k in actual.keys() | expected.keys() if actual.get(k) != expected.get(k))
 
