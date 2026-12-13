@@ -116,45 +116,43 @@ trap 'echo rollback; exit 19' ERR INT TERM
             self.assertTrue((path / 'installed/core-release.json').is_file())
         self.assertTrue(self.marker.read_text().startswith(last.name + ' '))
 
-    def test_only_exact_provider_ui_with_manifest_rotates(self):
-        # Substitute the digest of synthetic bytes, keeping the real inventory and verifier.
-        pin = 'c16b2166cc0d5e6faca27f95074641435ddecf5b1a70599e1ccf24e4dff114d6'
-        self.assertEqual(self.rotation.count(pin), 1)
-        self.rotation = self.rotation.replace(pin, hashlib.sha256(b'fixture ui').hexdigest())
+    def test_provider_ui_tracks_the_exact_predecessor_and_sealed_copy(self):
+        ui = 'paperclip-native/dist/ui/index.js'
 
         def provider(n):
             base = self.snapshot(n)
-            dist = base / 'installed/paperclip-native/dist'
-            for folder in (dist.parent, dist, dist / 'ui'):
+            path = base / 'installed' / ui
+            for folder in reversed(path.parents[:3]):
                 folder.mkdir()
                 folder.chmod(0o755)
-            for name in ('manifest.js', 'ui/index.js'):
-                (dist / name).write_bytes(b'fixture ui' if name == 'ui/index.js' else b'manifest')
-                (dist / name).chmod(0o644)
+            path.write_text(f'// provider build {n}')
+            path.chmod(0o644)
             return base
 
         old = provider(1)
         self.commit(old)
         marker = self.marker.read_bytes()
         self.assertTrue(marker.startswith(old.name.encode() + b' '))
+        setup = f'file={ui}; ui="$backup_dir/installed/$file"; '
         for n, change in enumerate((
-                'printf changed > "$ui"; printf changed > "$prior"',
                 'printf changed > "$ui"',
-                'rm "$dist/manifest.js" "${prior%/ui/index.js}/manifest.js"',
-                'install -m 0644 "$ui" "$ui.extra"; install -m 0644 "$prior" "$prior.extra"',
+                'install -m 0644 "$ui" "$ui.extra"; install -m 0644 "$ui" "$prior_dir/$file.extra"',
                 'chmod 0755 "$ui"',
                 'ln "$ui" extra-link',
-                'ln -sf "$prior" "$ui"'), 2):
+                'ln -sf "$prior_dir/$file" "$ui"'), 2):
             with self.subTest(change=change):
-                self.commit(provider(n), result='warning', setup='''
-dist="$backup_dir/installed/paperclip-native/dist"
-ui="$dist/ui/index.js"
-prior="$prior_dir/paperclip-native/dist/ui/index.js"
-''' + change)
+                self.commit(provider(n), result='warning', setup=setup + change)
                 self.assertEqual(self.marker.read_bytes(), marker)
                 self.assertTrue(old.is_dir())
-        self.commit(self.snapshot(10))
+        new = provider(7)
+        self.commit(new)
         self.assertFalse(old.exists())
+        marker = self.marker.read_bytes()
+        self.assertTrue(marker.startswith(new.name.encode() + b' '))
+        (new / 'installed' / ui).write_text('// changed after recording')
+        self.commit(self.snapshot(8), result='warning')
+        self.assertEqual(self.marker.read_bytes(), marker)
+        self.assertTrue(new.is_dir())
 
     def test_no_deletion_without_complete_proof(self):
         old = self.snapshot(1)
