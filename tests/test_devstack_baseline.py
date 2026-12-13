@@ -470,7 +470,13 @@ class BaselineTests(unittest.TestCase):
             baseline.verify_update_source(self.tree, token)
 
     def test_a231_private_cache_is_verified_by_root_and_never_used_for_rollback(self):
-        record, bytecode = self.reviewed_fixture('CORE_A231')
+        self.check_private_cache_rollback('CORE_A231')
+
+    def test_e0a6_private_cache_is_verified_by_root_and_never_used_for_rollback(self):
+        self.check_private_cache_rollback('CORE_E0A6')
+
+    def check_private_cache_rollback(self, release):
+        record, bytecode = self.reviewed_fixture(release)
         bytecode.parent.chmod(0o700)
         inode = record.stat()
         launcher = self.tree / baseline.RECOVERY_LAUNCHER
@@ -504,7 +510,13 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(baseline.cache_stamp((prior / 'core-release.json').stat()), baseline.cache_stamp(inode))
 
     def test_a231_refuses_unknown_payload_or_changed_cache_before_rollback(self):
-        record, bytecode = self.reviewed_fixture('CORE_A231')
+        self.check_private_cache_refusals('CORE_A231')
+
+    def test_e0a6_refuses_unknown_payload_or_changed_cache_before_rollback(self):
+        self.check_private_cache_refusals('CORE_E0A6')
+
+    def check_private_cache_refusals(self, release):
+        record, bytecode = self.reviewed_fixture(release)
         token = baseline.legacy_snapshot(self.tree)[3]
         for path in (self.asset, self.tree / 'daemon/paperclip_pc01.py', self.tree / baseline.RECOVERY_LAUNCHER):
             with self.subTest(path=path.name):
@@ -514,7 +526,7 @@ class BaselineTests(unittest.TestCase):
                     baseline.legacy_snapshot(self.tree)
                 path.write_bytes(before)
         original = record.read_bytes()
-        record.write_bytes(original.replace(baseline.CORE_A231.encode(), b'f' * 40))
+        record.write_bytes(original.replace(getattr(baseline, release).encode(), b'f' * 40))
         with self.assertRaisesRegex(ValueError, 'reviewed predecessor'):
             baseline.legacy_snapshot(self.tree)
         record.write_bytes(original)
