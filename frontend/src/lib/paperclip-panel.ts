@@ -1,5 +1,7 @@
 import type { AccessProfile } from '@/components/ai-panel/project-access'
 
+export const paperclipPanelUrl = 'https://paperclip.local/'
+
 export const paperclipRoutes = {
   state: '/api/paperclip/admin/state',
   access: '/api/paperclip/admin/access',
@@ -134,6 +136,11 @@ export function isPaperclipSnapshot(value: unknown): value is PaperclipSnapshot 
 export function paperclipExecutionObserved(snapshot: PaperclipSnapshot | undefined): boolean {
   return snapshot?.integration.state === 'verified' && snapshot.integration.reason !== 'disabled' &&
     snapshot.active.state === 'confirmed' && snapshot.active.runs.some(run => run.state === 'running')
+}
+
+export function paperclipExecutionState(snapshot: PaperclipSnapshot | undefined): 'running' | 'idle' | 'unknown' {
+  if (paperclipExecutionObserved(snapshot)) return 'running'
+  return snapshot?.active.state === 'confirmed' && snapshot.active.runs.length === 0 ? 'idle' : 'unknown'
 }
 
 export function paperclipAdmission(snapshot: PaperclipSnapshot | undefined):

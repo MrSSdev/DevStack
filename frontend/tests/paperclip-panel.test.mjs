@@ -4,7 +4,7 @@ import { createServer } from 'vite'
 
 const server = await createServer({ server: { middlewareMode: true, ws: false } })
 after(() => server.close())
-const { paperclipServiceState, selectedServiceChange, isPaperclipSnapshot, paperclipExecutionObserved,
+const { paperclipServiceState, selectedServiceChange, isPaperclipSnapshot, paperclipExecutionObserved, paperclipExecutionState,
   confirmsCapChange, confirmedStopOutcome, paperclipMapping, confirmsMapping, nativeGrantChange, confirmsNativeGrant, paperclipOwnerRecoveryAvailable, confirmsPaperclipOwnerRecovery } =
   await server.ssrLoadModule('/src/lib/paperclip-panel.ts')
 
@@ -44,6 +44,16 @@ test('shows observed execution only for a verified running session, independent 
     { state: 'verified', reason: 'disabled' }]) {
     assert.equal(paperclipExecutionObserved({ ...snapshot, integration }), false)
   }
+})
+
+test('distinguishes confirmed empty execution from an unknown Paperclip snapshot', () => {
+  const idle = { ...snapshot, integration: { state: 'unknown' }, active: { state: 'confirmed', runs: [] } }
+  assert.equal(paperclipExecutionState(idle), 'idle')
+  assert.equal(paperclipExecutionState({ ...idle, admission: { mode: 'off' } }), 'idle')
+  assert.equal(paperclipExecutionState(snapshot), 'running')
+  assert.equal(paperclipExecutionState({ ...snapshot, integration: { state: 'unknown' } }), 'unknown')
+  assert.equal(paperclipExecutionState({ ...snapshot, active: { state: 'unknown' } }), 'unknown')
+  assert.equal(paperclipExecutionState(undefined), 'unknown')
 })
 
 test('requires the new exact cap and verified drain before confirming withdrawal', () => {

@@ -115,7 +115,8 @@ def check_panel(browser, origin, width):
         expect(integration.get_by_text("Wykonanie potwierdzone", exact=True)).to_have_count(0)
         expect(stop).to_have_count(0)
         read_mode = "snapshot"
-        expect(integration.get_by_text("Niepotwierdzone", exact=True)).to_be_visible()
+        expect(integration.get_by_text("Brak aktywnych sesji", exact=True)).to_be_visible()
+        expect(integration.get_by_text("Brak potwierdzenia połączenia", exact=True)).to_be_visible()
         expect(integration.get_by_text("Wstrzymane, zatrzymanie potwierdzone", exact=True)).to_be_visible()
         expect(sessions.get_by_text("Brak sesji agentów.", exact=True)).to_be_visible()
         access.get_by_label("Projekt", exact=True).select_option(PROJECT)
@@ -320,7 +321,9 @@ def check_browser_consent(browser, origin, width):
         snapshot["admission"] = {"mode": "off", "revision": "c" * 32, "action": None}
         observe("developer", 0, action=("on",))
         expect(integration.get_by_text("Wstrzymane, zatrzymanie potwierdzone", exact=True)).to_be_visible()
-        expect(integration.get_by_text("Niepotwierdzone", exact=True)).to_be_visible()
+        expect(integration.get_by_text("Brak aktywnych sesji", exact=True)).to_be_visible()
+        expect(integration.get_by_text("Brak potwierdzenia połączenia", exact=True)).to_be_visible()
+        expect(integration.get_by_role("status", name="Gotowość modeli")).to_contain_text("Stan nieznany")
         assert_browser_refused()
 
         # Even a server-advertised action cannot make a read-only cap eligible.

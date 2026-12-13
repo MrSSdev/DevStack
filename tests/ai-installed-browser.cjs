@@ -75,8 +75,12 @@ async function exercise(browser, mobile) {
       const access = page.getByRole('region', { name: 'Dostęp do projektu', exact: true });
       const sessions = page.getByRole('region', { name: 'Sesje agentów', exact: true });
       await integration.getByRole('status').getByText(passwordless ?
-        'Stan połączenia i blokady niedostępny.' : 'Niepotwierdzone', { exact: true }).waitFor();
-      if (!passwordless) await integration.getByText('Blokada lokalna (DevStack)', { exact: true }).waitFor();
+        'Stan połączenia i blokady niedostępny.' : 'Brak aktywnych sesji', { exact: true }).waitFor();
+      if (!passwordless) {
+        await integration.getByText('Brak potwierdzenia połączenia', { exact: true }).waitFor();
+        await integration.getByRole('status', { name: 'Gotowość modeli' }).getByText('Stan nieznany', { exact: true }).waitFor();
+        await integration.getByText('Blokada lokalna (DevStack)', { exact: true }).waitFor();
+      }
       await access.getByText(passwordless ? 'Stan nieznany' : 'Brak projektów.', { exact: true }).waitFor();
       await sessions.getByText(passwordless ? 'Stan nieznany' : 'Brak sesji agentów.', { exact: true }).waitFor();
       await assertPanelHasNoControls(page);

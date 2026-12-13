@@ -7,12 +7,13 @@ import { PanelMessage, ReadNotice, StateBadge, type UnavailableRead } from './ai
 import { PaperclipAccess } from './ai-panel/paperclip-access'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { request, runOperation } from '@/lib/api'
-import { paperclipAdmission, paperclipExecutionObserved, confirmsAdmission, selectedServiceChange, capChangeNeedsDrain, confirmsCapChange, confirmsNativeGrant, nativeGrantChange, confirmedStopOutcome, isPaperclipSnapshot, paperclipRoutes, samePaperclipRun,
+import { paperclipAdmission, paperclipExecutionState, paperclipPanelUrl, confirmsAdmission, selectedServiceChange, capChangeNeedsDrain, confirmsCapChange, confirmsNativeGrant, nativeGrantChange, confirmedStopOutcome, isPaperclipSnapshot, paperclipRoutes, samePaperclipRun,
   paperclipMapping, isPaperclipProjectId, confirmsMapping,
   type AdmissionChange, type MappingChange, type PaperclipSnapshot, type ProjectCapChange, type RunTarget } from '@/lib/paperclip-panel'
 
 const admissionLabels = { open: 'Bez blokady administracyjnej', draining: 'Wstrzymane, zatrzymanie niepotwierdzone',
   off: 'Wstrzymane, zatrzymanie potwierdzone' }
+const executionLabels = { running: 'Wykonanie potwierdzone', idle: 'Brak aktywnych sesji', unknown: 'Niepotwierdzone' }
 const readTimeoutMs = 10000
 const snapshotMaxAgeMs = 5000
 type Observation = UnavailableRead | { state: 'ready'; value: PaperclipSnapshot; expiresAt: number }
@@ -171,7 +172,7 @@ export function LocalAiView({ csrf }: { csrf: string }) {
     }), failure)
   }
 
-  const executionObserved = paperclipExecutionObserved(state.state === 'ready' ? state.value : undefined)
+  const execution = paperclipExecutionState(state.state === 'ready' ? state.value : undefined)
   const admission = paperclipAdmission(freshSnapshot())
   const admissionChange = admission?.change
   const currentSelection = admissionSelection && admissionChange?.action === admissionSelection.action &&
@@ -211,17 +212,28 @@ export function LocalAiView({ csrf }: { csrf: string }) {
         <CardTitle id={title} aria-level={2}>Integracja Paperclip</CardTitle>
       </CardHeader>
       <CardContent className="space-y-3">
+        <a className="inline-flex min-h-11 items-center gap-1 text-sm font-medium underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          href={paperclipPanelUrl} target="_blank" rel="noopener noreferrer">
+          Otwórz panel Paperclip <span className="sr-only">(nowa karta)</span>
+        </a>
         {state.state === 'ready' ? <>
-          <div role="status" className="flex flex-wrap items-center gap-2 text-sm">
+          <div role="status" aria-label="Połączenie wykonawcze Paperclip" className="flex flex-wrap items-center gap-2 text-sm">
             <span>Połączenie wykonawcze</span>
-            <StateBadge ready={executionObserved}>
-              {executionObserved ? 'Wykonanie potwierdzone' : 'Niepotwierdzone'}
+            <StateBadge ready={execution === 'running'}>
+              {execution === 'running' ? 'Potwierdzone dla aktywnej sesji' : 'Brak potwierdzenia połączenia'}
             </StateBadge>
           </div>
-          {!executionObserved && <p className="wrap-anywhere text-sm text-muted-foreground">
-            DevStack potwierdza wykonanie na podstawie aktywnej sesji. Brak potwierdzenia nie oznacza rozłączenia Paperclip.
-          </p>}
-          <div role="status" className="flex flex-wrap items-center gap-2 text-sm">
+          <div role="status" aria-label="Stan wykonania Paperclip" className="flex flex-wrap items-center gap-2 text-sm">
+            <span>Stan wykonania</span>
+            <StateBadge ready={execution === 'running'}>{executionLabels[execution]}</StateBadge>
+          </div>
+          <div role="status" aria-label="Gotowość modeli" className="flex flex-wrap items-center gap-2 text-sm">
+            <span>Gotowość modeli Codex i Qwen</span><StateBadge>Stan nieznany</StateBadge>
+          </div>
+          <p className="wrap-anywhere text-sm text-muted-foreground">
+            Ten odczyt nie potwierdza gotowości do nowego zadania. Brak aktywnej sesji nie oznacza rozłączenia Paperclip.
+          </p>
+          <div role="status" aria-label="Blokada lokalna (DevStack)" className="flex flex-wrap items-center gap-2 text-sm">
             <span>Blokada lokalna (DevStack)</span><StateBadge ready={admission?.mode === 'off'}>
               {admission ? admissionLabels[admission.mode] : 'Stan blokady niedostępny'}
             </StateBadge>

@@ -3,10 +3,9 @@ import { Dialog } from '@base-ui/react/dialog'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
-import { confirmsPaperclipOwnerRecovery, isPaperclipSnapshot, paperclipOwnerRecoveryAvailable, paperclipRoutes } from '@/lib/paperclip-panel'
+import { paperclipPanelUrl, confirmsPaperclipOwnerRecovery, isPaperclipSnapshot, paperclipOwnerRecoveryAvailable, paperclipRoutes } from '@/lib/paperclip-panel'
 import { request, submitPaperclipOwnerRecovery, type PaperclipOwnerRecoveryFields } from '@/lib/api'
 
-const paperclipPanel = 'https://paperclip.local/'
 type Outcome = 'idle' | 'pending' | 'confirmed' | 'unconfirmed' | 'passwords-differ' | 'reauth-required'
 type Availability = { state: 'loading' | 'unconfirmed' | 'unavailable' } | { state: 'ready'; expiresAt: number }
 
@@ -137,7 +136,7 @@ export function PaperclipAccountSettings({ csrf, passwordRequired }: { csrf: str
             To konto służy wyłącznie do lokalnego panelu Paperclip. Nie jest kontem subskrypcji Codexa.
           </p>
           <a className="inline-flex min-h-11 items-center gap-1 text-sm font-medium underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            href={paperclipPanel} target="_blank" rel="noopener noreferrer">
+            href={paperclipPanelUrl} target="_blank" rel="noopener noreferrer">
             Otwórz panel Paperclip <span className="sr-only">(nowa karta)</span>
           </a>
         </section>

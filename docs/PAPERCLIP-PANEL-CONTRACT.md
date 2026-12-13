@@ -25,6 +25,8 @@ The browser accepts success from the Paperclip admin routes only with the respon
 | `projects[].set_cap_profiles` | The exact profile changes the backend can enforce for that row now. Each item is `none`, `read-only`, or `developer`. An empty array disables writes. A blocked integration may still advertise `none` when revocation is available. |
 | `active` | `{state: "confirmed", runs: […]}` or `{state: "unknown"}`. Only a confirmed empty array means no active runs. A run is `{project_id, session_id, run_id, state, can_stop}`, with `state` one of `starting`, `running`, `stopping`, or `recovery_required`. |
 
+The fixed local Paperclip link is navigation, not a health probe. A verified running session attests the observed execution path, not availability for the next task or the readiness of Codex or Qwen. Display a confirmed empty run list as idle, even if connection and model readiness are unknown. Never turn an absent/failed/expired snapshot into idle, use local admission as proof of ready or disconnected, or add polling/qualification to populate these labels.
+
 The controller derives active invocations from the bound Paperclip run marker and verified executor lifecycle. A grant in `authorized` state can be idle. An admission lookup that returns no grant during an active invocation is insufficient for building this snapshot. Display the current effective profile independently of the operator's draft. A missing snapshot, passwordless refusal, or unknown row cannot be used to synthesize either a grant or a `none` confirmation.
 
 ## Change a cap or stop a run
