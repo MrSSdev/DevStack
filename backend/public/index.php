@@ -387,7 +387,17 @@ try {
         if ($engine !== 'none' && !devstack_engine_access_allowed()) {
             $respond(403, ['ok' => false, 'error' => 'Instalatory wymagają logowania lub jednorazowej zgody administratora na pracę bez hasła.']);
         }
+        $transport = [];
+        if (array_key_exists('database_transport', $body)) {
+            if ($body['database_transport'] !== 'isolated-unix' || $engine !== 'laravel' ||
+                ($body['database'] ?? false) !== true || ($body['https'] ?? false) !== true ||
+                ($body['local_mail'] ?? false) !== false) {
+                $respond(422, ['ok' => false, 'error' => 'Izolowana MariaDB wymaga Laravel, HTTPS i wyłączonej lokalnej poczty.']);
+            }
+            $transport['database_transport'] = 'isolated-unix';
+        }
         $respond(200, ['ok' => true, 'result' => devstack_rpc('create', [
+            ...$transport,
             'slug' => $body['slug'] ?? null,
             'name' => $body['name'] ?? null,
             'domain' => $body['domain'] ?? null,

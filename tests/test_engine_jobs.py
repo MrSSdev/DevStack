@@ -22,7 +22,8 @@ spec.loader.exec_module(d)
 
 
 class EngineJobTests(unittest.TestCase):
-    def create_installer_project(self, *, database=False, https=True, failure=None, backend_error=None):
+    def create_installer_project(self, *, database=False, https=True, failure=None, backend_error=None,
+                                 isolated_mariadb=False):
         slug = "demo"
         neighbor = {"project_id": "a" * 32, "engine_status": "ready"}
         tool = {"installed": "5.33.0", "starter_kits": [{"id": "none", "label": "Blade"}],
@@ -34,14 +35,22 @@ class EngineJobTests(unittest.TestCase):
             def use(module, name, **options):
                 return stack.enter_context(patch.object(module, name, **options))
 
-            def start_engine_phase(job, state, action, args, message, *_):
+            def start_engine_phase(job, state, action, args, message, settings=None):
+                if isolated_mariadb:
+                    self.assertEqual(settings['database_transport'], 'isolated-unix')
+                    self.assertEqual((settings['db_name'], settings['db_user']), d._isolated_db_identifiers(slug))
                 job.update(state=state, unit=f"devstack-engine-{job['id']}-{action}", message=message)
                 d.write_json_atomic(d.ENGINE_JOB_FILE, job)
 
             def registration(_cfg, state, slug):
                 record = state[slug]
                 self.assertEqual(record["project_id"], record["isolation_id"])
-                self.assertTrue(pilot.supports_isolated_https(record["webroot"], record))
+                if isolated_mariadb:
+                    self.assertIn("isolated_database_owner", record)
+                    self.assertTrue(record['database'])
+                    self.assertEqual(d.read_json(d.SECRET_FILE)[slug]['project_id'], record['project_id'])
+                else:
+                    self.assertTrue(pilot.supports_isolated_https(record["webroot"], record))
                 return {"isolated": True}, record["project_id"], None
 
             def run(args):
@@ -59,9 +68,17 @@ class EngineJobTests(unittest.TestCase):
             use(d, "engine_tool_status", return_value=tool)
             use(d, "start_engine_phase", side_effect=start_engine_phase)
             use(d, "require_mariadb_available")
-            db = (*d.db_identifiers(slug), "fixture")
-            use(d, "reserve_engine_database", return_value=db)
-            use(d, "prepared_engine_database", return_value=db)
+            if isolated_mariadb:
+                import project_isolation_preflight as preflight
+                witness = ['a1b23456-aaaa-bbbb-cccc-a123456789ab', 'b'*32, 436, 21, 7342]
+                use(d, '_isolated_mariadb_pin', side_effect=lambda **_: nullcontext((71, witness)))
+                use(d, '_create_isolated_db', side_effect=lambda slug, fd, password:
+                    (*d._isolated_db_identifiers(slug), password))
+                use(preflight, 'read_control_json', side_effect=lambda path, **options: d.read_json(path))
+            else:
+                db = (*d.db_identifiers(slug), "fixture")
+                use(d, "reserve_engine_database", return_value=db)
+                use(d, "prepared_engine_database", return_value=db)
             use(d, "ensure_project_paths", return_value=root / "projects" / slug / "public")
             public_access = use(d, "grant_public_access")
             use(d, "mkcert_for", return_value=[])
@@ -87,6 +104,9 @@ class EngineJobTests(unittest.TestCase):
 
             payload = {"slug": slug, "name": "Demo", "domain": "demo.test", "webroot": "public",
                        "database": database, "https": https, "engine": "laravel", "starter_kit": "none"}
+            if isolated_mariadb:
+                self.assertFalse(d.SECRET_FILE.exists(), "Cover a first database project with no credentials file")
+                payload['database_transport'] = 'isolated-unix'
             reply = json.loads(d.handle(json.dumps({"op": "create", "data": payload}).encode(), serialize=True))
             self.assertTrue(reply["ok"], reply)
             job = d.engine_job()
@@ -95,10 +115,11 @@ class EngineJobTests(unittest.TestCase):
             source = root / "projects" / slug / "source.txt"
             source.parent.mkdir(parents=True)
             source.write_text("scaffolded source")
-            d.ENGINE_RESULTS.put((job["id"], job["unit"], "scaffold", {
-                "ok": True, "result": {"scaffolded": True, "driver": driver, "webroot": "public",
-                                         "installer_options": {}},
-            }))
+            receipt = {"scaffolded": True, "driver": driver, "webroot": "public", "installer_options": {}}
+            if isolated_mariadb:
+                self.assertEqual(d.engine_database_record(job)['project_id'], job['project_id'])
+                receipt['database_transport'] = 'isolated-unix'
+            d.ENGINE_RESULTS.put((job["id"], job["unit"], "scaffold", {"ok": True, "result": receipt}))
             d.poll_engine_results()
             self.assertEqual(source.read_text(), "scaffolded source")
             registry = d.read_json(d.STATE_FILE)
@@ -106,7 +127,9 @@ class EngineJobTests(unittest.TestCase):
             job = d.public_engine_job()
             site, link, pool = (root / f"{slug}.{suffix}" for suffix in ("site", "enabled", "pool"))
             backend_unsupported = isinstance(backend_error, pilot.UnsupportedIsolationBackend)
-            if database or not https:
+            if isolated_mariadb:
+                self.assertEqual(backend_check.call_count, 2)
+            elif database or not https:
                 backend_check.assert_not_called()
             else:
                 backend_check.assert_called_once_with()
@@ -132,7 +155,7 @@ class EngineJobTests(unittest.TestCase):
                 for profile in ("read-only", "developer"):
                     self.assertFalse(caps.allows(cap, profile, binding=binding))
 
-            if database or not https or backend_unsupported:
+            if database and not isolated_mariadb or not https or backend_unsupported:
                 pair_for.assert_not_called()
                 public_access.assert_called_once()
                 deferred_fpm.assert_called_once()
@@ -177,6 +200,14 @@ class EngineJobTests(unittest.TestCase):
                 self.assertNotIn("isolation_publish_pending", project)
                 self.assertTrue(link.is_symlink())
                 pair.stop.assert_not_called()
+            if isolated_mariadb:
+                self.assertEqual(d.read_json(d.SECRET_FILE)[slug]['project_id'], project_id)
+                self.assertEqual(d.ENGINE_DB_FILE.exists(), bool(failure))
+
+    def test_create_rpc_isolated_mariadb_uses_owned_reservation_for_first_project(self):
+        for failure in (None, "startup"):
+            with self.subTest(failure=failure):
+                self.create_installer_project(database=True, isolated_mariadb=True, failure=failure)
 
     def test_create_rpc_auto_isolates_supported_laravel_and_keeps_paperclip_denied(self):
         self.create_installer_project()
@@ -229,6 +260,23 @@ class EngineJobTests(unittest.TestCase):
                  patch.object(d, "create_environment", return_value={"message":"ok"}) as create:
                 self.assertEqual(d.create({"engine":"none"}), {"message":"ok"})
                 create.assert_called_once_with({"engine":"none"})
+
+    def test_completed_isolated_publication_survives_interrupted_job_finalization(self):
+        slug = 'demo'
+        project, job_id = 'e'*32, 'f'*32
+        job = {'id':job_id, 'project_id':project, 'slug':slug, 'engine':'laravel', 'action':'create'}
+        for actual in (project, 'a'*32):
+            with self.subTest(actual=actual):
+                state = {slug:{'project_id':actual, 'isolation_id':actual, 'engine':'laravel',
+                               'engine_status':'ready', 'isolated_database_owner':job_id}}
+                with patch.object(d, 'read_json', return_value=state), \
+                     patch.object(d, 'write_json_atomic') as write, \
+                     patch.object(d, 'release_engine_database', return_value=''):
+                    d.finish_engine_job(dict(job), success=False, message='Interrupted')
+                    write.assert_called_once()
+                    self.assertEqual(write.call_args.args[0], d.ENGINE_JOB_FILE)
+                    self.assertEqual(write.call_args.args[1]['state'], 'failed')
+                    self.assertEqual(state[slug]['engine_status'], 'ready')
 
     def test_job_state_hides_internal_request(self):
         with tempfile.TemporaryDirectory() as tmp:

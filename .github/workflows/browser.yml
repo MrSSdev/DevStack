@@ -66,7 +66,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [tools, projects, mail, pwa, notifications, platform]
+        group: [tools, projects, mail, pwa, notifications, platform, isolated-mariadb]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -80,6 +80,7 @@ jobs:
           php-version: '8.5'
           coverage: none
           tools: composer
+          extensions: ${{ matrix.group == 'isolated-mariadb' && 'pdo_mysql, pdo_sqlite, sqlite3, mbstring, bcmath, curl, dom, intl, zip' || '' }}
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -114,6 +115,22 @@ jobs:
           with open(os.environ['GITHUB_ENV'], 'a') as f:
               f.write('DEVSTACK_E2E_PASSWORD=' + password + '\n')
           PY
+      - name: Use the reviewed Bubblewrap package for the disposable isolated MariaDB site
+        if: matrix.group == 'isolated-mariadb'
+        run: |
+          set -euo pipefail
+          source tests/fixtures/paperclip-pc01/executor-ci-dependencies.sh
+          sudo apt-get -y --no-remove install \
+            build-essential debhelper devscripts fakeroot bash-completion docbook-xml \
+            docbook-xsl libcap-dev libcap2-bin libipc-run-perl libselinux-dev \
+            meson perl pkgconf xsltproc libseccomp2
+          work=$(mktemp -d "$RUNNER_TEMP/isolated-mariadb.XXXXXXXX")
+          build_ci_bwrap "$work"
+          sudo apt-get -y --no-remove install "$work/bubblewrap_${ci_bwrap_version}_amd64.deb"
+          test "$(stat -c '%a %u %g' /usr/bin/bwrap)" = '755 0 0'
+          test -z "$(getcap /usr/bin/bwrap)"
+          test "$(/usr/bin/bwrap --version)" = 'bubblewrap 0.13.1'
+          systemctl is-active --quiet mariadb.service
       - name: Verify legacy web-state permissions during a real update
         if: matrix.group == 'platform'
         run: |
@@ -158,6 +175,7 @@ jobs:
         env:
           DEVSTACK_BROWSER_GROUP: ${{ matrix.group }}
           DEVSTACK_E2E_ISOLATED: '1'
+          DEVSTACK_E2E_ISOLATED_MARIADB: ${{ matrix.group == 'isolated-mariadb' && '1' || '0' }}
           NODE_EXTRA_CA_CERTS: /usr/local/share/ca-certificates/devstack-browser.crt
         run: /tmp/devstack-browser-venv/bin/python tests/browser-smoke.py --group "$DEVSTACK_BROWSER_GROUP"
       - name: Diagnostics on failure

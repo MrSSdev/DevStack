@@ -266,6 +266,133 @@ class BrowserAcceptance(unittest.TestCase):
     def message_button(self, subject):
         return self.page.locator('main button').filter(has_text=subject)
 
+    @unittest.skipUnless(os.environ.get('DEVSTACK_E2E_ISOLATED_MARIADB') == '1'
+                         and os.environ.get('GITHUB_ACTIONS') == 'true'
+                         and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted',
+                         'Requires a disposable hosted installation with stock MariaDB and the Laravel installer')
+    def test_00_laravel_isolated_mariadb_from_normal_project_form(self):
+        # No shell project provisioning or fake backend. Exact fixture
+        # resources live only for this disposable hosted runner.
+        self.assertNotRegex(pathlib.Path('/proc/sys/kernel/osrelease').read_text().lower(), r'microsoft|wsl')
+        slug = 'browser-db-' + secrets.token_hex(4)
+        self.goto('new')
+        self.page.get_by_role('textbox',name='Nazwa projektu',exact=True).fill(slug)
+        self.page.get_by_role('combobox',name='Framework',exact=True).select_option('laravel')
+        self.page.get_by_role('combobox',name='Baza danych',exact=True).select_option('isolated-mariadb')
+        with self.page.expect_response(lambda r:r.url == BASE + '/api/projects' and r.request.method == 'POST') as sent:
+            self.page.get_by_role('button',name='Utwórz projekt',exact=True).click(timeout=45_000)
+        response = sent.value
+        self.assertEqual(response.status, 200)
+        result = response.json()
+        self.assertTrue(result['ok'])
+        expected_job = result['result']['job_id']
+        self.assertRegex(expected_job, r'^[0-9a-f]{32}$')
+        deadline = time.monotonic() + 780
+        while time.monotonic() < deadline:
+            current = self.context.request.get(BASE + '/api/state').json()['result']
+            job = current['engine_job']
+            if job and job['id'] == expected_job and job['state'] in ('succeeded','failed'):
+                self.assertEqual(job['state'], 'succeeded', 'Normal Laravel installer did not verify migrations')
+                break
+            self.page.wait_for_timeout(500)
+        else:
+            self.fail('No terminal receipt for the job created by the web form')
+        project = next(p for p in current['projects'] if p['slug'] == slug)
+        self.assertEqual((project['isolated_database'], project['isolated_https'], project['engine_status']),
+                         (True, True, 'ready'))
+        self.assertNotIn('isolated_database_owner', project)
+        self.assertNotIn('password', project)
+        check = self.post('/api/projects/test-db', {'slug':slug}).json()
+        self.assertTrue(check['ok'], 'Installed API failed the scoped Unix FPM socket read/write check')
+        self.assertIn('gniazdo izolowanego PHP',check['result']['message'])
+        name = slug + '.test'
+        # The installed API test is not a PHP-FPM query. In this disposable
+        # project only, exercise Laravel's real scoped PDO connection from a
+        # temporary owned PHP entry point, then remove exactly that file.
+        root = pathlib.Path.home() / 'projects' / slug
+        self.assertEqual(root.resolve(strict=True), root)
+        self.assertEqual(root.stat().st_uid, os.geteuid())
+        routes = root / 'routes' / 'web.php'
+        fd = os.open(routes, os.O_RDWR | os.O_NOFOLLOW)
+        route = 'devstack-db-' + secrets.token_hex(8)
+        code = (r"""
+\Illuminate\Support\Facades\Route::get('/__FIXTURE_ROUTE__', static function () {
+    $pdo = \Illuminate\Support\Facades\DB::connection('mariadb')->getPdo();
+    if ((int) $pdo->query('SELECT COUNT(*) FROM migrations')->fetchColumn() < 1) { abort(500); }
+    $pdo->exec('CREATE TEMPORARY TABLE devstack_fpm_acceptance (v INTEGER NOT NULL)');
+    $pdo->exec('INSERT INTO devstack_fpm_acceptance VALUES (73)');
+    if ((int) $pdo->query('SELECT v FROM devstack_fpm_acceptance')->fetchColumn() !== 73) { abort(500); }
+    $pdo->exec('DROP TEMPORARY TABLE devstack_fpm_acceptance');
+    return 'ISOLATED_LARAVEL_DB=PASS';
+});
+""").replace('__FIXTURE_ROUTE__', route).encode()
+        with os.fdopen(fd, 'r+b') as file:
+            self.assertEqual(os.fstat(file.fileno()).st_uid, os.geteuid())
+            original = file.read(1 << 20)
+            self.assertTrue(original.startswith(b'<?php') and b'?>' not in original and len(original) < (1 << 20))
+            file.write(code)
+            file.flush()
+            def assert_pdo_inside_fpm():
+                # Match normal Laravel's public/index.php route, not a second
+                # PHP file. Standard local CA, host, and no redirect fallback.
+                page = subprocess.run(['/usr/bin/curl','--silent','--show-error','--fail','--max-time','15',
+                                       '--resolve',name+':443:127.0.0.1','https://' + name + '/' + route],
+                                      capture_output=True, check=True, timeout=16)
+                self.assertTrue(page.stdout == b'ISOLATED_LARAVEL_DB=PASS',
+                                'Isolated Laravel FPM did not run the scoped MariaDB probe')
+
+            def invocation(service):
+                return subprocess.check_output(['/usr/bin/systemctl','show','--property=InvocationID',
+                                                '--value',service], text=True, timeout=4).strip()
+
+            before = invocation('mariadb.service')
+            core = invocation('devstackd.service')
+            self.assertRegex(before, r'^[0-9a-f]{32}$')
+            self.assertRegex(core, r'^[0-9a-f]{32}$')
+            try:
+                assert_pdo_inside_fpm()
+                stopped = self.post('/api/services/control', {'service':'mariadb','action':'stop','confirmed':True})
+                self.assertEqual(stopped.status, 200)
+                self.assertTrue(stopped.json()['result']['accepted'])
+                for _ in range(120):
+                    status = self.context.request.get(BASE + '/api/services/status')
+                    self.assertEqual(status.status, 200, 'Core must remain available while optional MariaDB is down')
+                    s = status.json()['result']
+                    if s['services']['mariadb'] == 'inactive' and not s['service_action_pending']:
+                        break
+                    self.page.wait_for_timeout(250)
+                else:
+                    self.fail('Optional MariaDB stop was not confirmed')
+                self.assertEqual(invocation('devstackd.service'),core)
+                self.assertFalse(self.post('/api/projects/test-db',{'slug':slug}).json()['ok'])
+                outage = subprocess.run(['/usr/bin/curl','--silent','--max-time','8',
+                                         '--resolve',name+':443:127.0.0.1','--output','/dev/null',
+                                         '--write-out','%{http_code}','https://' + name + '/' + route],
+                                        capture_output=True, check=True, timeout=9)
+                self.assertIn(outage.stdout, (b'500', b'502', b'503', b'504'),
+                              'Registered FPM must not succeed while the optional endpoint is down')
+                started = self.post('/api/services/control', {'service':'mariadb','action':'start','confirmed':True})
+                self.assertEqual(started.status, 200)
+                self.assertTrue(started.json()['result']['accepted'])
+                for _ in range(160):
+                    s = self.context.request.get(BASE + '/api/services/status').json()['result']
+                    current = invocation('mariadb.service')
+                    if (s['services']['mariadb'] == 'active' and not s['service_action_pending']
+                            and re.fullmatch(r'[0-9a-f]{32}', current) and current != before
+                            and self.post('/api/projects/test-db',{'slug':slug}).json()['ok']):
+                        break
+                    self.page.wait_for_timeout(250)
+                else:
+                    self.fail('Registered isolated FPM did not bind the replacement MariaDB invocation')
+                self.assertEqual(invocation('devstackd.service'),core)
+                assert_pdo_inside_fpm()
+            finally:
+                file.seek(0)
+                self.assertTrue(file.read(len(original)+len(code)+1) == original+code,
+                                'Fixture route changed concurrently; will not overwrite it')
+                file.truncate(len(original))
+
+
     def test_01_real_project_and_all_views(self):
         response = self.post('/api/projects', dict(slug='browser-fixture', name='Browser fixture', domain='browser-fixture.test', webroot='public', database=True, https=True, local_mail=True, engine='none', starter_kit='none', installer_options={}))
         self.assertEqual(response.status, 200, response.text())
@@ -1803,6 +1930,7 @@ class BrowserAcceptance(unittest.TestCase):
 
 
 BROWSER_GROUPS = {
+    'isolated-mariadb': ('test_00_laravel_isolated_mariadb_from_normal_project_form',),
     # Installer toast navigation reuses the project created by test_01.
     'projects': (
         'test_01_real_project_and_all_views',
@@ -1851,6 +1979,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--group', choices=BROWSER_GROUPS)
     args = parser.parse_args()
+    if args.group == 'isolated-mariadb' and not (
+            os.environ.get('DEVSTACK_E2E_ISOLATED_MARIADB') == '1'
+            and os.environ.get('GITHUB_ACTIONS') == 'true'
+            and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted'):
+        parser.error('isolated-mariadb requires the disposable hosted database fixture; refusing to skip')
     result = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(select_tests(args.group)))
     (OUT / 'report.json').write_text(json.dumps({'tests':result.testsRun,'failures':[(str(t),msg) for t,msg in result.failures],'errors':[(str(t),msg) for t,msg in result.errors],'success':result.wasSuccessful()},ensure_ascii=False,indent=2))
     raise SystemExit(not result.wasSuccessful())
