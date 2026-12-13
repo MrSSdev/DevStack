@@ -811,7 +811,8 @@ class BrowserAcceptance(unittest.TestCase):
         endpoint = BASE + '/api/admin/change-password'
         protected = BASE + '/api/services/status'
         old = os.environ['DEVSTACK_E2E_PASSWORD']
-        new = secrets.token_urlsafe(24)
+        new = secrets.token_hex(4)
+        too_short = new[:-1]
         payload = {'current_password': old, 'new_password': new, 'confirmation': new}
         other = self.browser.new_context()
         self.addCleanup(other.close)
@@ -826,6 +827,8 @@ class BrowserAcceptance(unittest.TestCase):
         other_csrf = second.json()['csrf']
         headers = {'Origin': BASE, 'X-CSRF-Token': self.csrf}
         self.assertEqual(self.context.request.post(endpoint, data=payload, headers={'Origin': BASE}).status, 403)
+        self.assertEqual(self.context.request.post(endpoint, data={**payload, 'new_password': too_short,
+                                                   'confirmation': too_short}, headers=headers).status, 422)
         self.assertEqual(self.context.request.post(endpoint, data={**payload, 'confirmation': ''}, headers=headers).status, 422)
         self.assertEqual(self.context.request.post(endpoint, data={**payload, 'current_password': secrets.token_urlsafe(24)},
                                                    headers=headers).status, 401)
@@ -859,6 +862,10 @@ class BrowserAcceptance(unittest.TestCase):
         self.goto('settings/access')
         form = self.page.get_by_role('form', name='Zmiana hasła DevStack')
         form.get_by_label('Aktualne hasło DevStack', exact=True).fill(old)
+        form.get_by_label('Nowe hasło DevStack', exact=True).fill(too_short)
+        form.get_by_label('Powtórz nowe hasło DevStack', exact=True).fill(too_short)
+        form.get_by_role('button', name='Zmień hasło DevStack').click()
+        expect(form.get_by_role('alert')).to_contain_text('8–200 bajtów')
         form.get_by_label('Nowe hasło DevStack', exact=True).fill(new)
         form.get_by_label('Powtórz nowe hasło DevStack', exact=True).fill(new)
         with self.page.expect_response(endpoint) as change:

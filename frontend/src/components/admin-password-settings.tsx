@@ -25,8 +25,8 @@ export function AdminPasswordSettings({ csrf, onChanged }: { csrf: string; onCha
       return
     }
     const bytes = new TextEncoder().encode(newPassword).length
-    if (!oldPassword || bytes < 14 || bytes > 200 || oldPassword === newPassword) {
-      setError('Nowe hasło musi być inne od aktualnego i mieć 14–200 bajtów.')
+    if (!oldPassword || bytes < 8 || bytes > 200 || oldPassword === newPassword) {
+      setError('Nowe hasło musi być inne od aktualnego i mieć 8–200 bajtów.')
       return
     }
     inFlight.current = true

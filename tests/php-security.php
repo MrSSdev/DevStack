@@ -74,6 +74,19 @@ check(is_object($statusRpc->data), 'Empty PHP array encoded as JSON object');
 check($statusRpc->op === 'status', 'RPC operation is preserved');
 $createRpc = json_decode(devstack_rpc_wire('create', ['slug' => 'demo']));
 check(is_object($createRpc->data) && $createRpc->data->slug === 'demo', 'Non-empty RPC data is preserved');
+$passwordChange = static fn(string $next, ?string $confirmation = null, ?string $current = null): array => [
+    'current_password' => $current ?? str_repeat('c', 14),
+    'new_password' => $next,
+    'confirmation' => $confirmation ?? $next,
+];
+$minimum = str_repeat('n', 8);
+check(!devstack_password_change_input($passwordChange(str_repeat('n', 7))), 'Seven new password bytes are rejected');
+check(devstack_password_change_input($passwordChange($minimum)), 'Eight new password bytes are accepted');
+check(devstack_password_change_input($passwordChange(str_repeat('ą', 4))), 'New password length counts UTF-8 bytes');
+check(!devstack_password_change_input($passwordChange($minimum, str_repeat('x', 8))), 'Confirmation must match');
+check(!devstack_password_change_input($passwordChange($minimum, $minimum, $minimum)), 'New password must differ');
+check(devstack_password_change_input($passwordChange(str_repeat('n', 200))), 'Maximum of 200 bytes is accepted');
+check(!devstack_password_change_input($passwordChange(str_repeat('n', 201))), 'Over 200 bytes is rejected');
 // First-paint HTML must use the server theme before React renders.
 $htmlTemplate = '<html class="__DEVSTACK_THEME_CLASS__"><head><meta name="color-scheme" content="__DEVSTACK_SCHEME__"><meta name="theme-color" content="__DEVSTACK_THEME_COLOR__"></head></html>';
 $darkHtml = devstack_theme_html($htmlTemplate, 'dark');
