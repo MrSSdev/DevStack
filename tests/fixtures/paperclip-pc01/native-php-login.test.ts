@@ -28,9 +28,14 @@ const code = 'if (getenv("PATH") !== "/usr/bin:/bin" '
   + '$limits = posix_getrlimit(); if (($limits["soft filesize"] ?? null) !== 1073741824 '
   + '|| ($limits["hard filesize"] ?? null) !== 1073741824) { exit(18); } echo "php-runtime-ok\n";';
 const probe = "shopt -q login_shell && php -r '" + code + "'";
+const setting = "config/devstack_native_fixture.php";
 const phpSteps = [
-  probe + " && printf '%s%s\\n' 'native-command-' 'stderr-ok' >&2",
-  probe + " && php artisan test --filter=test_exec_server_php_runtime --no-ansi",
+  probe + ' && git_status=$(git status --porcelain --untracked-files=no) && test -z "$git_status"'
+    + " && printf '%s%s\\n' 'native-command-' 'stderr-ok' >&2",
+  probe + ` && printf '%s\\n' "<?php return ['label' => 'native-edited'];" > ${setting}`
+    + ` && git_status=$(git status --porcelain --untracked-files=no) && test "$git_status" = ' M ${setting}'`
+    + ` && git diff --no-ext-diff -- ${setting}`
+    + " && php artisan test --filter=test_exec_server_php_runtime --no-ansi",
 ];
 
 function wedgeProcessOwner(
@@ -79,8 +84,11 @@ it("routes a wedge close deadline through one scoped owner stop without killing 
   await expect(waitForProcess(owner.handle)).resolves.toMatchObject({ code: 0, signal: null });
 });
 
-it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "runner-kill", "runner-wedge", "mapped"] as const)(
-  "runs the installed native Codex path and settles (%s)", async kind => {
+type Scenario = "fixture" | "runner-kill" | "runner-wedge" | "mapped" | "mapped-next";
+const newAssignment = () => ({ companyId: randomUUID(), environmentId: randomUUID(),
+  agentId: randomUUID(), projectId: randomUUID() });
+
+const runNative = async (kind: Scenario, assignment = newAssignment()) => {
     const home = join(root, kind, "private");
     const steps = kind === "fixture" ? phpSteps : ["cat native-mapping-proof.txt"];
     const workspace = await mkdtemp(join(tmpdir(), "native-runner-controller-"));
@@ -123,12 +131,13 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "run
           }
           if (kind === "fixture" && step === 1) expect(output.split(/\r?\n/)).toContain("native-command-stderr-ok");
           if (kind === "fixture" && step === 2) {
+            expect(output.split(/\r?\n/)).toContain("+<?php return ['label' => 'native-edited'];");
             // Artisan runs Pest non-interactively in this fixture. Require
             // exactly one real machine report, not prose echoed by a tool.
             const reports = output.split(/\r?\n/).map(line => line.trim()).filter(line => line.startsWith("{"));
             expect(reports).toHaveLength(1);
             const summary: unknown = JSON.parse(reports[0]!);
-            expect(summary).toEqual({ tool: "pest", result: "passed", tests: 1, passed: 1, assertions: 8,
+            expect(summary).toEqual({ tool: "pest", result: "passed", tests: 1, passed: 1, assertions: 12,
               duration_ms: expect.any(Number) });
           }
           expect(observed.has(step - 1)).toBe(false);
@@ -170,6 +179,8 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "run
     let ownerDone: Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }> | undefined;
     let settled = false;
     let mappingFenced = false;
+    let markStaleStop!: () => void;
+    const staleStopObserved = new Promise<void>(resolve => { markStaleStop = resolve; });
     let runnerFault: string | undefined;
     const wedge = kind === "runner-wedge";
     const listenPath = `/api/runner/v1/connect/${identity.runId}`;
@@ -182,11 +193,10 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "run
     let expectedCloseFailureConfirmed = false;
     const ownerUnit = `devstack-paperclip-native@ci-${identity.runId}.service`;
     const digest = "sha256:" + createHash("sha256").update(readFileSync(executable)).digest("hex");
-    const scope = { companyId: randomUUID(), environmentId: randomUUID(), issueId: randomUUID(),
-      runId: identity.runId, agentId: randomUUID() };
+    const { projectId, ...binding } = assignment;
+    const scope = { ...binding, issueId: randomUUID(), runId: identity.runId };
     const placement = { configurationId: "native-login-fixture", home, codexHome: join(home, "codex"),
       state: join(home, "runner"), cwd: "/workspace", command: "/opt/devstack-pc01-codex/codex" };
-    const projectId = randomUUID();
     const { bound, prepared } = await (async () => {
       // Supply only synthetic placement metadata over an actual private Unix
       // socket. OwnerChannel and BoundTask still execute the production RPC
@@ -323,7 +333,8 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "run
         const receipt = createInterface({ input: child.stdout });
         receipt.on("line", line => {
           const event = JSON.parse(line);
-          if (event.kind === "settled") settled = true;
+          if (event.kind === "settled" && event.runId === identity.runId) settled = true;
+          if (event.kind === "stale-stop-observed" && event.runId === identity.runId) markStaleStop();
           if (event.kind === "mapping-fenced") mappingFenced = true;
           if (event.kind === "runner-fault-observed") runnerFault = event.fault;
           if (event.kind === "ingress-ready") markListenerReady();
@@ -391,22 +402,32 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "run
           if ((error as NodeJS.ErrnoException).code !== "ENOENT" || statSync(ownerGroup, { throwIfNoEntry: false })) throw error;
         }
       } else {
+        if (kind === "mapped-next") {
+          owner!.stdin.write("check-stale\n");
+          await Promise.race([
+            staleStopObserved,
+            ownerDone!.then(() => { throw new Error("Owner exited without the exact stale Stop receipt"); }),
+            delay(10_000).then(() => { throw new Error("No exact stale Stop receipt"); }),
+          ]);
+        }
         owner?.stdin?.end(kind === "runner-kill" ? kind + "\n" : "stop\n");
       }
       expect(await ownerDone, "protected owner receipt client termination").toMatchObject({ code: 0, signal: null });
       expect(settled).toBe(true);
       if (kind === "fixture") {
-        console.info("PASS two native login-shell calls, command stderr, PHP runtime, real Artisan child and >64 KiB Blade compile (1 test / 8 assertions), exact settlement");
+        console.info("PASS two native login-shell calls, command stderr, Git status/diff, PHP runtime, real Artisan child, SQLite and >64 KiB Blade compile (1 test / 12 assertions), exact settlement");
         console.info("PASS stock Runner budget above 120 s and exact early Stop with drained executor");
       } else if (wedge) {
         console.info("PASS quiet stock Runner survived; native PRP detected SIGSTOP, the checkpoint stayed unsettled, and the owner confirmed physical drain");
       } else if (kind === "runner-kill") {
         expect(runnerFault).toBe(kind);
         console.info(`PASS ${kind} after authenticated PRP: exact Stop drained and settled the original execution`);
-      } else {
+      } else if (kind === "mapped-next") {
         expect(mappingFenced).toBe(true);
         console.info("PASS uncapped stock Runner read in the exact mapped ordinary checkout; exact early Stop, settlement, cgroup drain and remap deny confirmed");
       }
+      return { runId: identity.runId, taskId: identity.normalizedSessionId,
+        leaseId: identity.environmentLeaseId, runnerId: identity.runnerInstanceId, issueId: scope.issueId, home };
     } finally {
       owner?.stdin?.end();
       model.closeAllConnections();
@@ -415,4 +436,18 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "run
       if (!expectedCloseFailureConfirmed) await bundle.transport.close().catch(() => undefined);
       await rm(workspace, { recursive: true, force: true });
     }
-  }, 90_000);
+};
+
+it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "runner-kill", "runner-wedge"] as const)(
+  "runs the installed native Codex path and settles (%s)", async kind => { await runNative(kind); }, 90_000);
+
+it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
+  "reuses the established mapped project grant across two distinct installed Runner tasks", async () => {
+    const assignment = newAssignment();
+    const first = await runNative("mapped", assignment);
+    const second = await runNative("mapped-next", assignment);
+    for (const key of ["runId", "taskId", "leaseId", "runnerId", "issueId", "home"] as const) {
+      expect(first[key]).not.toBe(second[key]);
+    }
+    console.info("PASS two mapped stock Runner tasks on one unchanged grant; historical Stop left the live successor and its lease intact; both exact settlements");
+  }, 160_000);

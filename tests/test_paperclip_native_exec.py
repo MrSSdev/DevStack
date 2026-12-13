@@ -388,8 +388,17 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         self.assertEqual(command[bind:bind + 3], ['--bind-fd', '12', '/workspace'])
         self.assertNotIn('--bind-fd', readonly)
         self.assertEqual(readonly[bind:bind + 3], ['--ro-bind-fd', '12', '/workspace'])
-        self.assertEqual(readonly[:bind], command[:bind])
-        self.assertEqual(readonly[bind + 3:], command[bind + 3:])
+        # The offline profiles differ only in bound checkout access and the
+        # bounded scratch allowance. Network flags, tools and environment match.
+        writable = readonly.copy()
+        tmp = writable.index('/tmp')
+        self.assertEqual(writable[tmp - 3:tmp + 1], ['--size', str(64 * 1024 ** 2), '--tmpfs', '/tmp'])
+        writable[tmp - 2] = str(1024 ** 3)
+        writable[bind] = '--bind-fd'
+        self.assertEqual(command, writable)
+        for key, value in (('COMPOSER_DISABLE_NETWORK', '1'), ('npm_config_offline', 'true')):
+            i = command.index(key)
+            self.assertEqual(command[i - 1:i + 2], ['--setenv', key, value])
         seccomp = command.index('--seccomp')
         self.assertEqual(command[seccomp + 1], '13')
         self.assertEqual(command[-4:], ['/opt/pc01-codex', 'exec-server', '--listen', 'stdio'])

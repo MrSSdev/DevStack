@@ -40,6 +40,11 @@ files or restarting services. `--windows-local-notifications` can accompany
 the SHA option when opting in. With no SHA supplied, the normal update command
 uses its usual fast-forward and deployment behavior.
 
+Before pausing the notification timer or changing the Windows launcher, the
+updater checks the installed source as the ordinary operator. If the inventory
+is unreadable or the check refuses an entry, review the installed release before
+retrying. The deployment step repeats the source check under its own locks.
+
 For an existing installation whose source checkout predates the flag, first
 verify and advance the source checkout while the installed Core remains in
 service. Use the full SHA independently confirmed by the owner for the tip of

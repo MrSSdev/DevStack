@@ -60,7 +60,9 @@ def require_admin_mode():
 # private descriptor because /etc/devstack is not traversable by Paperclip.
 RECOVERY_LAUNCHER = Path('/opt/devstack/paperclip-native/recover-owner')
 RECOVERY_ENROLLMENT = Path('/etc/devstack/paperclip-owner-recovery.json')
-RECOVERY_TIMEOUT = 20
+# Leave the systemd-owned job and ExecStopPost independent of the client.
+# The PHP recovery RPC also allows for the preceding 4-second verifier.
+RECOVERY_TIMEOUT = 45
 RECOVERY_PROBE_TIMEOUT = 3
 RECOVERY_PROBE_SECONDS = 30
 RECOVERY_REPLY_BYTES = 64
@@ -166,7 +168,16 @@ def owner_recovery_available():
                 for info in (RECOVERY_LAUNCHER.lstat(), os.fstat(enrollment_fd)))
             if _recovery_probe[0] == key:
                 return _recovery_probe[1]
-            with subprocess.Popen([str(RECOVERY_LAUNCHER), '--probe'], stdin=subprocess.DEVNULL,
+            # A separately executed probe does not inherit devstackd's Python
+            # flags. Keep its imports out of the protected Core code tree.
+            python = Path('/usr/bin/python3')
+            protected_parents(python)
+            interpreter = python.resolve(strict=True)
+            protected_parents(interpreter)
+            protected_control(interpreter, directory=False)
+            command = [str(interpreter), '-I', '-S', '-B', '-X', 'pycache_prefix=/dev/null',
+                       str(RECOVERY_LAUNCHER), '--probe']
+            with subprocess.Popen(command, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd='/',
                                   env=helper_environment(enrollment_fd), pass_fds=(enrollment_fd,)) as child:
                 try:

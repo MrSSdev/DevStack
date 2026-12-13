@@ -2295,6 +2295,28 @@ def paperclip_admin_recover_owner(data):
     except Exception:
         return {'state': 'unconfirmed'}
 
+def change_panel_password(data):
+    # One fixed root-only operation. No passwords in argv, stdout or log output.
+    try:
+        from project_isolation_preflight import protected_control, protected_parents
+
+        php = pathlib.Path('/usr/bin/php8.5')
+        script = pathlib.Path('/opt/devstack/scripts/set-password.php')
+        for path in (php, script, script.with_name('auth-store.php'), script.parent.parent / 'security.php'):
+            protected_parents(path)
+            protected_control(path, directory=False)
+        payload = json.dumps(data, ensure_ascii=False).encode()
+        if len(payload) > 4096:
+            return {'state': 'unconfirmed'}
+        result = subprocess.run([str(php), '-n', '-d', 'extension=posix', str(script), '--change-current'],
+                                input=payload, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                cwd='/', env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}, timeout=8, check=False)
+        state = {0: 'confirmed', 2: 'incorrect-current', 3: 'throttled', 4: 'stale', 5: 'busy'}
+        return {'state': state.get(result.returncode, 'unconfirmed')}
+    except Exception:
+        return {'state': 'unconfirmed'}
+
+
 def paperclip_admin_mapping(data):
     from paperclip_admin import mapping
 
@@ -2310,6 +2332,7 @@ def paperclip_admin_maintenance(data):
 OPS = {'paperclip_admin_state': paperclip_admin_state, 'paperclip_admin_stop': paperclip_admin_stop,
        'paperclip_admin_access': paperclip_admin_access, 'paperclip_admin_maintenance': paperclip_admin_maintenance,
        'paperclip_admin_recover_owner': paperclip_admin_recover_owner,
+       'change_panel_password': change_panel_password,
 
        'paperclip_admin_mapping': paperclip_admin_mapping,
        'ai_availability': ai_operation('availability', privileged=False), 'ai_state': ai_operation('snapshot'),
@@ -2332,7 +2355,7 @@ OPS = {'paperclip_admin_state': paperclip_admin_state, 'paperclip_admin_stop': p
 PROJECT_WRITERS = {'create', 'delete_project', 'update_config', 'update_full_config', 'engine_tool_action'}
 
 
-def handle(raw: bytes, *, serialize=False, owner_recovery=None) -> bytes | None:
+def handle(raw: bytes, *, serialize=False, owner_recovery=None, password_change=None) -> bytes | None:
     try:
         if len(raw) > 65536:
             raise InputError('Zbyt dlugie zadanie.')
@@ -2344,6 +2367,8 @@ def handle(raw: bytes, *, serialize=False, owner_recovery=None) -> bytes | None:
             raise InputError('Nieobslugiwana operacja.')
         if operation == 'paperclip_admin_recover_owner' and owner_recovery is not None:
             return owner_recovery(request['data'])
+        if operation == 'change_panel_password' and password_change is not None:
+            return password_change(request['data'])
         lock = nullcontext()
         if serialize and operation in PROJECT_WRITERS | {'service_control', 'extension_operation'}:
             from project_pilot import registry_lock
@@ -2363,14 +2388,15 @@ def handle(raw: bytes, *, serialize=False, owner_recovery=None) -> bytes | None:
     return (json.dumps(response, ensure_ascii=True) + '\n').encode('utf-8')
 
 
-# A single, unqueued recovery can wait on the separately supervised systemd
-# job. Ordinary control operations stay on the main loop, including Stop.
+# Credential changes share one unqueued slot. Ordinary control operations
+# stay on the main loop, including Stop.
 OWNER_RECOVERY_UNCONFIRMED = b'{"ok":true,"result":{"state":"unconfirmed"}}\n'
+PASSWORD_CHANGE_BUSY = b'{"ok":true,"result":{"state":"busy"}}\n'
 
 
-def dispatch_owner_recovery(conn, slot, data):
+def dispatch_credential_change(conn, slot, data, *, action, busy):
     if not slot.acquire(blocking=False):
-        return OWNER_RECOVERY_UNCONFIRMED
+        return busy
     owned = None
     try:
         # The accept loop owns the original descriptor. Only the authenticated
@@ -2381,7 +2407,7 @@ def dispatch_owner_recovery(conn, slot, data):
         def reply():
             try:
                 with owned:
-                    result = paperclip_admin_recover_owner(data)
+                    result = action(data)
                     owned.sendall((json.dumps({'ok': True, 'result': result}) + '\n').encode())
             except Exception:
                 # The requesting client can vanish; never log private input.
@@ -2389,7 +2415,7 @@ def dispatch_owner_recovery(conn, slot, data):
             finally:
                 slot.release()
 
-        threading.Thread(target=reply, name='paperclip-owner-recovery', daemon=True).start()
+        threading.Thread(target=reply, name='devstack-credential-change', daemon=True).start()
     except Exception:
         if owned is not None:
             owned.close()
@@ -2415,7 +2441,11 @@ def serve_client(conn, uid, recovery_slot):
                 if b'\n' in part:
                     break
             response = handle(bytes(data).split(b'\n', 1)[0], serialize=True,
-                              owner_recovery=lambda request: dispatch_owner_recovery(conn, recovery_slot, request))
+                              owner_recovery=lambda request: dispatch_credential_change(
+                                  conn, recovery_slot, request, action=paperclip_admin_recover_owner,
+                                  busy=OWNER_RECOVERY_UNCONFIRMED),
+                              password_change=lambda request: dispatch_credential_change(
+                                  conn, recovery_slot, request, action=change_panel_password, busy=PASSWORD_CHANGE_BUSY))
             if response is not None:
                 conn.sendall(response)
         except (OSError, socket.timeout):

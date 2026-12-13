@@ -45,6 +45,13 @@ a generic account or database editor, or an available feature by default.
   handler, socket activation or public ingress. DB must remain active and
   independent when those exact three units stop. The launcher fails closed
   on unsupported service graphs, unit identity, filesystem path or state.
+- Some `socat` builds turn SIGTERM into numerical exit status 143. The
+  launcher recognizes that status only for an enrolled TLS or Unix bridge
+  service when the protected `socat` executable, systemd invocation and main
+  PID match the service observed before its explicit Stop and the exit is fresh.
+  Both PIDs must be zero, the cgroup empty and the DB invocation unchanged.
+  Leave the unit's normal failure reporting intact. Other exits, stale stop
+  records and surviving processes still block recovery.
 - Verify with a disposable copy that systemd correctly passes the one
   read-only root-owned enrollment FD to the nonroot helper, protected
   EnvironmentFile bindings resolve the same private existing PostgreSQL
@@ -70,6 +77,16 @@ the previous active services are restored, and guarded by the same
 admission lock. A lost client never authorizes a second reset.
 `ExecStopPost` independently restores after launcher failure/SIGKILL;
 qualified service recovery is checked before issuing a success receipt.
+Each restore attempt has a shared 30-second monotonic deadline for unit
+inspection and starts, DB checks, verified HTTPS, and final admission.
+Readiness requires HTTPS 200 and a JSON health response with status `ok`.
+The HTTPS check gets at most 16 seconds of that budget, with two seconds
+reserved for admission and the witness. The native transaction keeps its
+8-second runtime limit. The daemon waits up to 45 seconds for the receipt.
+The recovery RPC has 53 seconds for the response plus up to three
+seconds to connect, within the panel's 60-second FastCGI read timeout.
+The systemd coordinator keeps its 52-second runtime and 35-second stop
+budget. A client timeout still allows independent restoration.
 Admission stays closed if restart/health is not proven. A previous manual
 off state stays off; an automatically restored open state receives a
 fresh revision. On a timeout or unknown commit do not retry automatically.

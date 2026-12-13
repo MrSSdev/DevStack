@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import sys
@@ -90,6 +91,49 @@ class RegistrationTests(unittest.TestCase):
                     session.request()
         with patch.object(executor, 'read_control_json', return_value=REQUEST):
             self.assertEqual(session.request(), REQUEST)
+
+
+class NativeCheckoutTests(unittest.TestCase):
+    def test_only_service_free_native_developer_gets_executable_checkout(self):
+        from paperclip_native_exec import MODE
+
+        source_fd, view_fd = 91, 92
+        node = os.stat(os.devnull)
+        work = Path('/unused')
+        mapping, launcher = object(), object()
+        for profile, binding, has_resources, allowed in (
+                ('developer', {'services': []}, True, True),
+                ('read-only', {}, True, True),
+                ('developer', {}, True, False),
+                ('developer', {'services': ['browser']}, True, False),
+                ('developer', {'services': []}, False, False)):
+            with self.subTest(profile=profile, binding=binding, has_resources=has_resources):
+                session = SimpleNamespace(request=lambda: {'profile': profile}, record=work)
+                pinned = SimpleNamespace(fds=[])
+                marker = {'mode': MODE}
+                resources = object() if has_resources else None
+                with (patch.object(executor, 'checkout_binding',
+                                   side_effect=lambda *_: nullcontext((source_fd, binding, mapping))),
+                      patch.object(executor, 'PinnedProject', return_value=nullcontext(pinned)),
+                      patch.object(executor, 'validate_shared_tree'),
+                      patch.object(executor, 'mount_id', return_value=123),
+                      patch.object(executor.os, 'fstat', return_value=node),
+                      patch.object(executor.os.path, 'lexists', return_value=False),
+                      patch.object(executor, 'mapped_view', return_value=view_fd) as mapped_view,
+                      patch('paperclip_pc01.require_worker_window'),
+                      patch('paperclip_native_exec.prepare_checkout', return_value=launcher) as prepare):
+                    if allowed:
+                        readonly = profile == 'read-only'
+                        self.assertIs(executor.launch_checkout(
+                            session, work, binding, 6, paperclip=marker, resources=resources), launcher)
+                        mapped_view.assert_called_once_with(source_fd, work / 'workspace', mapping,
+                                                            readonly=readonly, executable=not readonly)
+                        prepare.assert_called_once_with(resources, view_fd, mapping, marker, readonly=readonly)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'service-free grant'):
+                            executor.launch_checkout(session, work, binding, 6, paperclip=marker, resources=resources)
+                        mapped_view.assert_not_called()
+                        prepare.assert_not_called()
 
 
 class SourceTests(unittest.TestCase):

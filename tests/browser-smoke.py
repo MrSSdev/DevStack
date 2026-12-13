@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import re
+import secrets
 import smtplib
 import subprocess
 import time
@@ -736,6 +737,152 @@ class BrowserAcceptance(unittest.TestCase):
         dialog.get_by_role('button',name='Uruchom',exact=True).click()
         dialog.get_by_role('button',name='Potwierdź',exact=True).click()
         expect(dialog.get_by_text('Działa',exact=True)).to_be_visible(timeout=12000)
+
+    def test_04a_access_settings_moves_paperclip_recovery(self):
+        state_url = BASE + '/api/paperclip/admin/state'
+        recovery_url = BASE + '/api/paperclip/admin/recover-owner'
+        availability = 'omitted'
+        submissions = []
+
+        def state(route):
+            if availability == 'error':
+                route.fulfill(status=503, json={'ok': False})
+                return
+            result = {
+                'integration': {'state': 'unknown'},
+                'projects': [], 'active': {'state': 'unknown'},
+            }
+            if availability == 'ready':
+                result['owner_recovery_available'] = True
+            route.fulfill(json={'ok': True, 'result': result})
+
+        def recover(route):
+            req = route.request
+            submissions.append((req.method, req.headers.get('x-csrf-token') == self.csrf, req.post_data_json))
+            route.fulfill(json={'ok': True, 'result': {'state': 'unconfirmed'}})
+
+        self.page.route(state_url, state)
+        self.page.route(recovery_url, recover)
+        self.page.set_viewport_size({'width': 1280, 'height': 900})
+        self.goto('dashboard')
+        self.page.get_by_role('button', name='Ustawienia', exact=True).click()
+        self.page.get_by_role('button', name='Dostęp', exact=True).click()
+        expect(self.page.get_by_role('heading', name='Dostęp do panelu')).to_be_visible()
+        unavailable = 'Odzyskiwanie konta Paperclip jest niedostępne w tej instalacji.'
+        expect(self.page.get_by_text(unavailable)).to_be_visible()
+        trigger = self.page.get_by_role('button', name='Odzyskiwanie konta Paperclip', exact=True)
+        dialog = self.page.get_by_role('dialog', name='Odzyskiwanie konta Paperclip')
+        trigger.click()
+        expect(dialog.get_by_text(unavailable)).to_be_visible()
+        expect(dialog.locator('form')).to_have_count(0)
+        dialog.get_by_role('button', name='Zamknij').click()
+        expect(dialog).to_be_hidden()
+
+        availability = 'ready'
+        self.page.set_viewport_size({'width': 360, 'height': 720})
+        self.page.reload()
+        expect(self.page).to_have_url(BASE + '/#/settings/access')
+        expect(self.page.get_by_role('button', name='Dostęp', exact=True)).to_have_attribute('aria-pressed', 'true')
+        expect(self.page.get_by_text('Odzyskiwanie konta Paperclip jest dostępne.')).to_be_visible()
+        self.assertTrue(self.page.evaluate('document.documentElement.scrollWidth <= window.innerWidth'))
+        trigger.click()
+        expect(dialog).to_be_visible()
+        dialog.get_by_label('Alias logowania Paperclip (adres e-mail)').fill('fixture@example.invalid')
+        dialog.get_by_label('Nowe hasło Paperclip', exact=True).fill('fixture-new-password')
+        dialog.get_by_label('Powtórz nowe hasło Paperclip').fill('fixture-new-password')
+        dialog.get_by_label('Aktualne hasło administratora DevStack').fill('fixture-admin-password')
+        dialog.get_by_role('button', name='Ustaw nowe dane logowania').click()
+        expect(dialog.get_by_role('alert')).to_contain_text('Nie udało się potwierdzić wyniku.')
+        self.assertEqual(submissions, [('POST', True, {
+            'email': 'fixture@example.invalid', 'new_password': 'fixture-new-password',
+            'devstack_password': 'fixture-admin-password',
+        })])
+        expect(dialog.get_by_label('Aktualne hasło administratora DevStack')).to_have_value('')
+        availability = 'error'
+        expect(dialog.get_by_text('Nie udało się potwierdzić gotowości odzyskiwania konta Paperclip.')).to_be_visible()
+        expect(dialog.get_by_text(unavailable)).to_have_count(0)
+        expect(dialog.locator('form')).to_have_count(0)
+        self.assertEqual(len(submissions), 1)
+        self.goto('extensions/local-ai')
+        expect(self.page.get_by_role('heading', name='Integracja Paperclip')).to_be_visible()
+        expect(self.page.get_by_role('button', name='Odzyskiwanie konta Paperclip')).to_have_count(0)
+
+    def test_05b_password_change_invalidates_two_browser_contexts(self):
+        endpoint = BASE + '/api/admin/change-password'
+        protected = BASE + '/api/services/status'
+        old = os.environ['DEVSTACK_E2E_PASSWORD']
+        new = secrets.token_hex(4)
+        too_short = new[:-1]
+        payload = {'current_password': old, 'new_password': new, 'confirmation': new}
+        other = self.browser.new_context()
+        self.addCleanup(other.close)
+
+        def login(context, password):
+            csrf = context.request.get(BASE + '/api/session').json()['csrf']
+            return context.request.post(BASE + '/api/login', data={'password': password},
+                                        headers={'Origin': BASE, 'X-CSRF-Token': csrf})
+
+        second = login(other, old)
+        self.assertEqual(second.status, 200)
+        other_csrf = second.json()['csrf']
+        headers = {'Origin': BASE, 'X-CSRF-Token': self.csrf}
+        self.assertEqual(self.context.request.post(endpoint, data=payload, headers={'Origin': BASE}).status, 403)
+        self.assertEqual(self.context.request.post(endpoint, data={**payload, 'new_password': too_short,
+                                                   'confirmation': too_short}, headers=headers).status, 422)
+        self.assertEqual(self.context.request.post(endpoint, data={**payload, 'confirmation': ''}, headers=headers).status, 422)
+        self.assertEqual(self.context.request.post(endpoint, data={**payload, 'current_password': secrets.token_urlsafe(24)},
+                                                   headers=headers).status, 401)
+
+        # Narrow the synthetic hash file permissions. Reads still work and the
+        # protected writer must refuse this unexpected store metadata.
+        hash_path = '/etc/devstack/auth.hash'
+        self.assertEqual(subprocess.check_output(['sudo', '-n', 'stat', '-c', '%a', hash_path], text=True).strip(), '640')
+        subprocess.run(['sudo', '-n', 'chmod', '0440', hash_path], check=True)
+        try:
+            self.assertEqual(self.context.request.post(endpoint, data=payload, headers=headers).status, 503)
+            self.assertEqual(self.context.request.get(protected).status, 200)
+            self.assertEqual(other.request.get(protected).status, 200)
+        finally:
+            subprocess.run(['sudo', '-n', 'chmod', '0640', hash_path], check=True)
+
+        # A separate administrator already holds the real shared write lock.
+        with subprocess.Popen(
+            ['sudo', '-n', 'flock', '-w', '3', '-x', '/etc/devstack', 'sh', '-c', 'echo locked; read -r line'],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        ) as writer:
+            try:
+                self.assertEqual(writer.stdout.readline().strip(), 'locked')
+                self.assertEqual(other.request.post(endpoint, data=payload,
+                    headers={'Origin': BASE, 'X-CSRF-Token': other_csrf}).status, 409)
+            finally:
+                writer.stdin.close()
+        self.assertEqual(self.context.request.get(protected).status, 200)
+        self.assertEqual(other.request.get(protected).status, 200)
+
+        self.goto('settings/access')
+        form = self.page.get_by_role('form', name='Zmiana hasła DevStack')
+        form.get_by_label('Aktualne hasło DevStack', exact=True).fill(old)
+        form.get_by_label('Nowe hasło DevStack', exact=True).fill(too_short)
+        form.get_by_label('Powtórz nowe hasło DevStack', exact=True).fill(too_short)
+        form.get_by_role('button', name='Zmień hasło DevStack').click()
+        expect(form.get_by_role('alert')).to_contain_text('8–200 bajtów')
+        form.get_by_label('Nowe hasło DevStack', exact=True).fill(new)
+        form.get_by_label('Powtórz nowe hasło DevStack', exact=True).fill(new)
+        with self.page.expect_response(endpoint) as change:
+            form.get_by_role('button', name='Zmień hasło DevStack').click()
+        reply = change.value
+        self.assertEqual(reply.status, 200)
+        self.assertEqual(reply.json(), {'ok': True, 'result': {'state': 'confirmed'}})
+        # The platform group uses this disposable installation for its later login tests.
+        os.environ['DEVSTACK_E2E_PASSWORD'] = new
+        expect(self.page.get_by_text('Hasło DevStack zostało zmienione. Zaloguj się nowym hasłem.')).to_be_visible()
+        self.assertEqual(self.context.request.get(protected).status, 401)
+        self.assertEqual(other.request.get(protected).status, 401)
+        fresh = self.browser.new_context()
+        self.addCleanup(fresh.close)
+        self.assertEqual(login(fresh, old).status, 401)
+        self.assertEqual(login(fresh, new).status, 200)
+        self.assertEqual(fresh.request.get(protected).status, 200)
 
     def test_04b_live_external_service_status(self):
         # Use real systemd, outside the panel RPC, as the Windows bridge does.
@@ -1677,9 +1824,11 @@ BROWSER_GROUPS = {
     ),
     'platform': (
         'test_01b_wsl_ca_button_installs_only_public_ca',
+        'test_04a_access_settings_moves_paperclip_recovery',
         'test_04b_live_external_service_status',
         'test_04c_live_unexpected_service_failure',
         'test_05_login_screen_and_form',
+        'test_05b_password_change_invalidates_two_browser_contexts',
         # Rate limiting is deliberately shared by all sessions in this runner.
         'test_03_session_csrf_origin_validation_and_rate_limit',
     ),

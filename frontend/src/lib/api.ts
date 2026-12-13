@@ -7,9 +7,11 @@ type Envelope<T> = { notification_id?:string; ok: boolean; result?: T; error?: s
 // the contract test compares it with the server catalogue. All other
 // authenticated POSTs must use runOperation, never a naked request.
 const paperclipOwnerRecoveryPath = '/api/paperclip/admin/recover-owner'
+const adminPasswordChangePath = '/api/admin/change-password'
 export const localPostPaths = [
   '/api/login',
   '/api/logout',
+  adminPasswordChangePath,
   '/api/reveal',
   paperclipOwnerRecoveryPath, // Sensitive fields never enter operation notices.
   '/api/notifications/poll',
@@ -58,16 +60,24 @@ export type PaperclipOwnerRecoveryFields = Readonly<{ devstack_password: string;
 // server error text, automatic retries or ambient capture of form fields.
 export function submitPaperclipOwnerRecovery(csrf: string, fields: PaperclipOwnerRecoveryFields): Promise<Response> {
   const { devstack_password, email, new_password } = fields
-  return fetch(paperclipOwnerRecoveryPath, {
+  return submitCredentialChange(paperclipOwnerRecoveryPath, csrf, { devstack_password, email, new_password })
+}
+
+export function submitAdminPasswordChange(csrf: string, current_password: string, new_password: string, confirmation: string): Promise<Response> {
+  return submitCredentialChange(adminPasswordChangePath, csrf, { current_password, new_password, confirmation })
+}
+
+function submitCredentialChange(path: string, csrf: string, fields: Record<string, string>): Promise<Response> {
+  return fetch(path, {
     method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
     headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
-    body: JSON.stringify({ devstack_password, email, new_password }),
+    body: JSON.stringify(fields),
   })
 }
 
 // Reads and intentionally transient/session/notification operations only.
 export async function request<T>(method:'GET'|'POST',path:string,csrf?:string,data?:unknown,signal?:AbortSignal):Promise<T>{
-  if(path===paperclipOwnerRecoveryPath)throw new Error('Wymagana jest chroniona operacja odzyskiwania konta.')
+  if(path===paperclipOwnerRecoveryPath||path===adminPasswordChangePath)throw new Error('Wymagana jest chroniona operacja zmiany danych logowania.')
   if(method==='POST'&&!localPosts.has(path))throw new Error('Operacja wymaga wspólnego mechanizmu powiadomień.')
   return send<T>(method,path,csrf,data,undefined,signal)
 }

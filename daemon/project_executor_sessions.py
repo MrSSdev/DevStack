@@ -68,7 +68,8 @@ if __name__ == '__main__':
     sys.pycache_prefix = '/dev/null'
     sys.path.append(str(Path(__file__).absolute().parent))
 
-from project_executor import DEVELOPER_FILE_BYTES, EXECUTOR_FILE_BYTES, EXECUTOR_PROPERTIES, close_inherited_fds, identifier
+from project_executor import (DEVELOPER_FILE_BYTES, DEVELOPER_RESOURCE_PROPERTIES, EXECUTOR_FILE_BYTES,
+                              EXECUTOR_PROPERTIES, close_inherited_fds, identifier)
 from project_isolation_preflight import SLUG, USER, mount_id, protected_parents, read_control_json
 from project_lifecycle import LIVE, STOPPED, SYSTEMCTL, SYSTEMD_RUN, run
 from project_pilot import registry_lock, require_backend
@@ -272,9 +273,10 @@ def replace_private(path, payload, *, scratch=None):
 class Journal:
     """The registry lock serializes the hot journal and immutable retirement receipts."""
 
-    def __init__(self, base=SESSION_STATE, *, recover=True):
+    def __init__(self, base=SESSION_STATE, *, recover=True, deadline=None):
         self.base = base
         self.recover = recover
+        self.deadline = deadline
         self.path = base / 'journal.json'
         self.records = {}
         self.hot = {}
@@ -401,7 +403,14 @@ class Journal:
         finally:
             os.close(fd)
         mode = 'rw' if self.recover else 'ro'
-        with closing(sqlite3.connect(self.index.as_uri() + '?mode=' + mode, uri=True)) as db:
+        if self.deadline is not None:
+            inventory_timeout(self.deadline)
+        # A scoped inventory already holds the registry lock. A busy catalog
+        # must fail closed instead of starting another independent wait.
+        with closing(sqlite3.connect(self.index.as_uri() + '?mode=' + mode, uri=True,
+                                     timeout=5 if self.deadline is None else 0)) as db:
+            if self.deadline is not None:
+                db.set_progress_handler(lambda: time.monotonic() >= self.deadline, 1000)
             db.execute('PRAGMA trusted_schema=OFF')
             with db:
                 yield db
@@ -608,7 +617,9 @@ class DurableSession(RegisteredSession):
                 self.session_id, self.entry['nonce']]
 
     def enqueue(self):
-        terminal = self.request()['profile'] == 'developer' and os.path.lexists(self.record / 'terminal.sock')
+        developer = self.request()['profile'] == 'developer'
+        terminal = developer and os.path.lexists(self.record / 'terminal.sock')
+        native_developer = False
         runtime = f'{RUNTIME_SECONDS}s'
         file_limit = str(EXECUTOR_FILE_BYTES)
         paperclip = paperclip_run(self)
@@ -619,10 +630,10 @@ class DurableSession(RegisteredSession):
             if paperclip['mode'] == NATIVE_EXEC:
                 runtime_ms = worker_runtime_ms(paperclip)
                 runtime = f'{runtime_ms}ms' if runtime_ms else 'infinity'
+                native_developer = developer
             else:
                 runtime = f"{worker_seconds(paperclip['mode'])}s"
-            if (paperclip['mode'] == CODEX_MODE
-                    or paperclip['mode'] == NATIVE_EXEC and self.request()['profile'] == 'developer'):
+            if paperclip['mode'] == CODEX_MODE or native_developer:
                 # The trusted launcher keeps the baseline soft limit. Only the
                 # exact Developer checkout adopts the existing write bound.
                 file_limit += ':' + str(DEVELOPER_FILE_BYTES)
@@ -630,18 +641,22 @@ class DurableSession(RegisteredSession):
                 from paperclip_codex_fixture import APP_FILE_BYTES
 
                 file_limit += ':' + str(APP_FILE_BYTES)
-        limits = ([f'--property=RuntimeMaxSec={DEVELOPER_RUNTIME_SECONDS}s', '--property=MemoryMax=3G',
-                   '--property=LimitFSIZE=' + str(DEVELOPER_FILE_BYTES), '--property=TasksMax=512',
-                   '--property=CPUQuota=200%']
-                  if terminal else [f'--property=RuntimeMaxSec={runtime}',
-                                    '--property=MemoryMax=256M', '--property=LimitFSIZE=' + file_limit,
-                                    '--property=CPUQuota=100%'])
+        developer_resources = terminal or native_developer
+        if terminal:
+            runtime = f'{DEVELOPER_RUNTIME_SECONDS}s'
+            file_limit = str(DEVELOPER_FILE_BYTES)
+        # Native Exec shares the existing Programmer resource envelope, not
+        # the terminal's deadline or its dependency/network setup.
+        limits = [f'--property=RuntimeMaxSec={runtime}', '--property=LimitFSIZE=' + file_limit]
+        limits += (DEVELOPER_RESOURCE_PROPERTIES if developer_resources else
+                   ('--property=MemoryMax=256M', '--property=CPUQuota=100%'))
         if terminal:
             project = identifier(self.request()['project_id'])
             services = ' '.join(['devstackd.service',
                                  *(f'devstack-pilot-{project}-{kind}.service' for kind in ('php', 'http'))])
             limits += ['--property=BindsTo=' + services, '--property=After=' + services]
-        properties = [p for p in EXECUTOR_PROPERTIES if not terminal or not p.startswith('--property=TasksMax=')]
+        properties = [p for p in EXECUTOR_PROPERTIES
+                      if not developer_resources or not p.startswith('--property=TasksMax=')]
         if paperclip is not None:
             if paperclip['mode'] == CODEX_MODE:
                 # The synthetic provider stays on the session's private loopback.
@@ -818,8 +833,9 @@ def audit_reservations(journal, *, idle=False, agent=False):
             raise SessionError('Executor update refused: retired credentials remain in use')
 
 
-def confirm_cleanup(session):
-    if session.observe()[0] not in STOPPED:
+def confirm_cleanup(session, *, deadline=None):
+    state, _ = session.observe() if deadline is None else session.observe(timeout=inventory_timeout(deadline))
+    if state not in STOPPED:
         raise CleanupPending('unit-still-active')
     if os.path.lexists(RUNTIME / session.runtime_directory):
         raise CleanupPending('runtime-still-present')
@@ -2511,9 +2527,19 @@ def launch(journal, session, nonce, resources):
         raise
 
 
-def resource_units():
+def inventory_timeout(deadline):
+    if deadline is None:
+        return 5
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise SessionError('Executor inventory timed out')
+    return min(5, remaining)
+
+
+def resource_units(*, deadline=None):
     units = run([SYSTEMCTL, 'list-units', '--all', '--no-legend', '--no-pager',
-                 '--plain', '--full', UNIT_PREFIX + '*.service', BROWSER_PREFIX + '*.service'], timeout=5)
+                 '--plain', '--full', UNIT_PREFIX + '*.service', BROWSER_PREFIX + '*.service'],
+                timeout=inventory_timeout(deadline))
     if units.returncode:
         raise SessionError('Cannot inventory executor units')
     names = {line.split()[0] for line in units.stdout.splitlines() if line.strip()}
@@ -2529,7 +2555,7 @@ def resource_units():
     return names
 
 
-def require_tracked_resources(journal, *, project_id=None):
+def require_tracked_resources(journal, *, project_id=None, deadline=None):
     if getattr(journal, 'ambiguous_dirs', False) is True:
         raise SessionError('Untracked executor resources require administrator recovery')
     for path in boot_receipts():
@@ -2540,7 +2566,7 @@ def require_tracked_resources(journal, *, project_id=None):
         if (record is None or any(record[k] != evidence[k] for k in ('request', 'nonce', 'identity'))
                 or path.suffix == '.permit' and record['state'] in TERMINAL):
             raise SessionError('Untracked executor permissions require administrator recovery')
-    resources = resource_units()
+    resources = resource_units() if deadline is None else resource_units(deadline=deadline)
     for unit in resources:
         prefix = BROWSER_PREFIX if unit.startswith(BROWSER_PREFIX) else UNIT_PREFIX
         match = re.fullmatch(re.escape(prefix) + r'([0-9a-f]{32})\.service', unit)
@@ -2554,7 +2580,11 @@ def require_tracked_resources(journal, *, project_id=None):
                 and (project_id is None or entry['request']['project_id'] == project_id)):
             # A collected unit can still briefly have an inactive manager
             # record. Check its resources, without stopping any terminal unit.
-            confirm_cleanup(DurableSession(journal.base, sid, entry))
+            session = DurableSession(journal.base, sid, entry)
+            if deadline is None:
+                confirm_cleanup(session)
+            else:
+                confirm_cleanup(session, deadline=deadline)
     return resources
 
 
