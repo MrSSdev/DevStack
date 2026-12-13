@@ -171,9 +171,15 @@ sys.stdout.write('{"state":"confirmed"}\n')
             enrollment = root / 'enrollment.json'
             enrollment.write_text('{"owner_user_id":"synthetic-fixed-owner"}')
             helper = root / 'recover-owner'
+            (root / 'probe_dependency.py').write_text('ready = True\n')
             fixture = r'''
 import json, os, sys
 assert sys.argv[1:] == ['--probe']
+assert sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode
+assert sys.pycache_prefix == '/dev/null'
+sys.path.insert(0, os.path.dirname(__file__))
+import probe_dependency
+assert probe_dependency.ready
 assert sys.stdin.read() == ''
 assert json.load(os.fdopen(int(os.environ['DEVSTACK_OWNER_RECOVERY_ENROLLMENT_FD']))) == {
     'owner_user_id': 'synthetic-fixed-owner',
@@ -194,6 +200,7 @@ sys.stdout.write('{"state":"available"}\n')
                   patch.object(panel, '_recovery_probe', (None, False))):
                 self.assertTrue(panel.owner_recovery_available())
                 self.assertTrue(panel.owner_recovery_available())
+                self.assertFalse((root / '__pycache__').exists())
                 helper.write_text('#!' + sys.executable + '\nprint("unconfirmed")\n')
                 self.assertFalse(panel.owner_recovery_available())
 
