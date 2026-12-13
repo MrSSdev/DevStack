@@ -438,9 +438,20 @@ def revoke_registered_sessions(project_id):
 def control(action, target):
     if action == 'stop-id':
         pair = RegisteredPair(target)
+        state = read_control_json(REGISTRY, missing_ok=True)
+        if any(isinstance(p, dict) and p.get('project_id') == target and 'isolated_database_owner' in p
+               for p in state.values()):
+            protected_control(INSTALLED.with_name('devstackd.py'), directory=False)
+            from devstackd import set_database_run_intent
+            set_database_run_intent(target, running=False)
         revoke_registered_sessions(target)
         return {'project_id': target, 'status': pair.stop()}
     spec, project_id, _ = registered(target, for_hosting=action in ('status', 'stop'))
+    if spec.get('isolated_database') and action in ('start', 'stop', 'restart'):
+        protected_control(INSTALLED.with_name('devstackd.py'), directory=False)
+        from devstackd import set_database_run_intent
+        if action in ('stop', 'restart'):
+            set_database_run_intent(project_id, running=False)
     base = journal(project_id)
     if action != 'start' and not os.path.lexists(base):
         return {'project': target, 'project_id': project_id, 'status': 'not-enrolled'}
@@ -454,6 +465,8 @@ def control(action, target):
     if state is None:
         state = {'start': pair.start, 'stop': pair.stop, 'status': pair.status,
                  'restart': pair.restart}[action]()
+    if spec.get('isolated_database') and action in ('start', 'restart') and state == 'running':
+        set_database_run_intent(project_id, running=True)
     return {'project': target, 'project_id': project_id, 'status': state,
             'preview_socket': str(pair.http.endpoint),
             'isolated_https': spec['isolated'],

@@ -575,7 +575,7 @@ export function App() {
   }
   async function deleteProject(e:FormEvent<HTMLFormElement>){
     e.preventDefault()
-    if(!current || deleteConfirmation!==current.slug || (current.database&&!deleteDbConfirm))return
+    if(!current || current.isolated_database || deleteConfirmation!==current.slug || (current.database&&!deleteDbConfirm))return
     setBusy(true)
     try{
       await runOperation<{message:string}>('/api/projects/delete',csrf,{
@@ -731,14 +731,16 @@ export function App() {
             </div>}
           </div>
         </CardContent></Card>
-        <Card className="border-destructive/35"><CardHeader><CardTitle className="text-destructive">Usuwanie projektu</CardTitle><CardDescription>Usuwa konfigurację Nginx, pulę PHP-FPM i certyfikat projektu. Pliki w katalogu projektu pozostają na dysku.</CardDescription></CardHeader><CardContent className="space-y-3">
+        {current.isolated_database?<Card><CardHeader><CardTitle>Usuwanie projektu</CardTitle>
+          <CardDescription>DevStack nie obsługuje jeszcze bezpiecznego usuwania projektów z izolowaną bazą MariaDB. Projekt, baza i konto pozostają zachowane.</CardDescription>
+        </CardHeader></Card>:<Card className="border-destructive/35"><CardHeader><CardTitle className="text-destructive">Usuwanie projektu</CardTitle><CardDescription>Usuwa konfigurację Nginx, pulę PHP-FPM i certyfikat projektu. Pliki w katalogu projektu pozostają na dysku.</CardDescription></CardHeader><CardContent className="space-y-3">
           {!deleteOpen?<Button variant="destructive" disabled={busy} onClick={()=>{setDeleteConfirmation('');setDeleteDbConfirm(false);setDeleteOpen(true)}}><Trash2/>Usuń projekt z DevStack</Button>:<form className="space-y-3" onSubmit={deleteProject}>
             <p className="text-sm">Potwierdź usunięcie projektu <strong>{current.name}</strong> (<code>{current.slug}</code>). Nie dotyczy to plików źródłowych w <code>{current.path}</code>.</p>
             {current.database&&<label className="flex items-start gap-3 rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-sm"><input type="checkbox" className="mt-1 size-4 accent-red-600" checked={deleteDbConfirm} onChange={e=>setDeleteDbConfirm(e.target.checked)}/><span><strong>Rozumiem, że baza MariaDB {current.db_name} i jej użytkownik zostaną trwale usunięci.</strong> Dane bazy nie mogą zostać odzyskane bez kopii zapasowej.</span></label>}
             <Field label={`Wpisz dokładnie: ${current.slug}`}><Input autoComplete="off" spellCheck={false} value={deleteConfirmation} onChange={e=>setDeleteConfirmation(e.target.value)} required/></Field>
             <div className="flex flex-wrap gap-2"><Button type="submit" variant="destructive" disabled={busy||deleteConfirmation!==current.slug||(current.database&&!deleteDbConfirm)}><Trash2/>{busy?'Usuwanie…':'Potwierdź usunięcie'}</Button><Button variant="outline" type="button" disabled={busy} onClick={()=>{setDeleteOpen(false);setDeleteConfirmation('');setDeleteDbConfirm(false)}}>Anuluj</Button></div>
           </form>}
-        </CardContent></Card></div>}
+        </CardContent></Card>}</div>}
       {view==='mail'&&<MailInbox key={mailRoute} initialMessage={mailRoute} status={serviceStatusUnavailable?'unknown':server.mailpit} csrf={csrf} refreshStatus={()=>{void refresh()}}/>}
       {view==='settings'&&<div className="space-y-3">
         

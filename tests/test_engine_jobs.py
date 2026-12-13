@@ -23,7 +23,7 @@ spec.loader.exec_module(d)
 
 class EngineJobTests(unittest.TestCase):
     def create_installer_project(self, *, database=False, https=True, failure=None, backend_error=None,
-                                 isolated_mariadb=False):
+                                 isolated_mariadb=False, scaffold_failure=None):
         slug = "demo"
         neighbor = {"project_id": "a" * 32, "engine_status": "ready"}
         tool = {"installed": "5.33.0", "starter_kits": [{"id": "none", "label": "Blade"}],
@@ -71,7 +71,27 @@ class EngineJobTests(unittest.TestCase):
             if isolated_mariadb:
                 import project_isolation_preflight as preflight
                 witness = ['a1b23456-aaaa-bbbb-cccc-a123456789ab', 'b'*32, 436, 21, 7342]
-                use(d, '_isolated_mariadb_pin', side_effect=lambda **_: nullcontext((71, witness)))
+                def pin(*, expected=None):
+                    if expected is not None and expected != witness:
+                        raise ValueError('stale pin')
+                    return nullcontext((71, witness))
+
+                use(d, '_isolated_mariadb_pin', side_effect=pin)
+                account = use(d.pwd, 'getpwnam', return_value=SimpleNamespace(pw_uid=1234))
+                use(d, '_recorded_project_fpm_socket', return_value=witness)
+                use(d, 'protected_config_matches', side_effect=lambda path, text: path.read_text() == text)
+                import project_lifecycle as lifecycle
+                use(lifecycle, 'unit_state', return_value='absent')
+                use(pilot, 'registered', side_effect=lambda name, **_: registration(None, d.read_json(d.STATE_FILE), name))
+                use(pilot, 'journal', side_effect=lambda key: root / ('pilot-' + key))
+                def show(argv, **kwargs):
+                    self.assertEqual(argv[:2], ['/usr/bin/systemctl', 'show'])
+                    self.assertEqual(argv[-1], 'devstack-engine-' + d.engine_job()['id'] + '-scaffold.service')
+                    if scaffold_failure == 'unit':
+                        return SimpleNamespace(stdout='Id=' + argv[-1] + '\nLoadState=loaded\nActiveState=active\n')
+                    return SimpleNamespace(stdout='Id=' + argv[-1] + '\nLoadState=not-found\nActiveState=inactive\n')
+                use(d.subprocess, 'run', side_effect=show)
+                drop = use(d, 'drop_db')
                 use(d, '_create_isolated_db', side_effect=lambda slug, fd, password:
                     (*d._isolated_db_identifiers(slug), password))
                 use(preflight, 'read_control_json', side_effect=lambda path, **options: d.read_json(path))
@@ -94,6 +114,8 @@ class EngineJobTests(unittest.TestCase):
             backend_check = use(pilot, "require_backend", side_effect=backend_error)
             pair_for = use(pilot, "pair_for")
             pair = pair_for.return_value
+            pair.php.endpoint = root / 'php' / 'sockets' / 'php.sock'
+            pair.http.endpoint = root / 'http' / 'sockets' / 'http.sock'
             pair.start.return_value = "running"
             if failure == "startup":
                 pair.start.side_effect = RuntimeError("private diagnostic")
@@ -119,6 +141,39 @@ class EngineJobTests(unittest.TestCase):
             if isolated_mariadb:
                 self.assertEqual(d.engine_database_record(job)['project_id'], job['project_id'])
                 receipt['database_transport'] = 'isolated-unix'
+            if scaffold_failure:
+                record = d.read_json(d.ENGINE_DB_FILE)
+                if scaffold_failure == 'uid':
+                    account.return_value.pw_uid += 1
+                elif scaffold_failure == 'pin':
+                    witness[1] = 'd' * 32
+                elif scaffold_failure == 'job':
+                    record['id'] = 'f' * 32
+                elif scaffold_failure == 'phase':
+                    record['phase'] = 'preparing'
+                elif scaffold_failure == 'identity':
+                    record['project_id'] = 'b' * 32
+                elif scaffold_failure == 'legacy-record':
+                    del record['installer_uid']
+                d.write_json_atomic(d.ENGINE_DB_FILE, record)
+                original = d.ENGINE_DB_FILE.read_bytes()
+                d.ENGINE_RESULTS.put((job['id'], job['unit'], 'scaffold',
+                                      {'ok': False, 'keep_db': scaffold_failure == 'uncertain'}))
+                d.poll_engine_results()
+                self.assertEqual(d.public_engine_job()['state'], 'failed')
+                self.assertNotIn('installer_uid', d.public_engine_job())
+                self.assertNotIn(slug, d.read_json(d.STATE_FILE))
+                held = d._held_database_path(slug)
+                if scaffold_failure == 'confirmed':
+                    self.assertFalse(d.ENGINE_DB_FILE.exists())
+                    self.assertTrue(held.read_bytes() == original)
+                    with self.assertRaisesRegex(d.InputError, 'rezerwacje'):
+                        d.create({k: v for k, v in payload.items() if k not in ('engine', 'database_transport')})
+                else:
+                    self.assertTrue(d.ENGINE_DB_FILE.read_bytes() == original)
+                    self.assertFalse(held.exists())
+                drop.assert_not_called()
+                return
             d.ENGINE_RESULTS.put((job["id"], job["unit"], "scaffold", {"ok": True, "result": receipt}))
             d.poll_engine_results()
             self.assertEqual(source.read_text(), "scaffolded source")
@@ -175,7 +230,8 @@ class EngineJobTests(unittest.TestCase):
             self.assertFalse(pool.exists())
             public_access.assert_called_once()
             deferred_fpm.assert_not_called()
-            pair_for.assert_called_once_with({"isolated": True}, project_id, provision=True)
+            self.assertEqual(pair_for.call_count, 1 + int(bool(isolated_mariadb and failure)))
+            pair_for.assert_any_call({"isolated": True}, project_id, provision=True)
             pair.start.assert_called_once_with()
             expected_commands = []
             if failure != "startup":
@@ -202,12 +258,148 @@ class EngineJobTests(unittest.TestCase):
                 pair.stop.assert_not_called()
             if isolated_mariadb:
                 self.assertEqual(d.read_json(d.SECRET_FILE)[slug]['project_id'], project_id)
-                self.assertEqual(d.ENGINE_DB_FILE.exists(), bool(failure))
+                self.assertFalse(d.ENGINE_DB_FILE.exists())
+                held = d._held_database_path(slug)
+                self.assertEqual(held.exists(), bool(failure))
+                if not failure:
+                    self.assertEqual(project['isolated_database_run_boot'], witness[0])
+                    return
+                self.assertNotIn('isolated_database_run_boot', project)
+                original = held.read_bytes()
+                credentials = d.SECRET_FILE.read_bytes()
+                legacy = {'id': 'c' * 32, 'slug': 'neighbor-db'}
+                use(d, 'create_db', side_effect=lambda name, password: (*d.db_identifiers(name), password))
+                self.assertEqual(d.reserve_engine_database(legacy)[:2], d.db_identifiers(legacy['slug']))
+                active = d.ENGINE_DB_FILE.read_bytes()
+                self.assertTrue(held.read_bytes() == original)
+                self.assertEqual(d.engine_database_record(legacy)['id'], legacy['id'])
+                account.return_value.pw_uid += 1
+                with self.assertRaises(RuntimeError), d._project_fpm_database_pin(slug, project_id=project_id):
+                    self.fail('Changed installer may not adopt a held claim')
+                account.return_value.pw_uid -= 1
+                witness[1] = 'c' * 32
+                with self.assertRaises(ValueError), d._project_fpm_database_pin(slug, project_id=project_id):
+                    self.fail('Changed database may not adopt a held claim')
+                witness[1] = 'b' * 32
+                self.assertTrue(held.read_bytes() == original)
+                pair.start.side_effect = None
+                d.change_project_isolation(slug, activate=True)
+                self.assertFalse(held.exists())
+                self.assertTrue(link.is_symlink())
+                self.assertEqual(d.read_json(d.STATE_FILE)[slug]['isolated_database_run_boot'], witness[0])
+                self.assertTrue(d.SECRET_FILE.read_bytes() == credentials)
+                self.assertTrue(d.ENGINE_DB_FILE.read_bytes() == active)
+                drop.assert_not_called()
 
     def test_create_rpc_isolated_mariadb_uses_owned_reservation_for_first_project(self):
         for failure in (None, "startup"):
             with self.subTest(failure=failure):
                 self.create_installer_project(database=True, isolated_mariadb=True, failure=failure)
+
+    def test_only_confirmed_failed_scaffold_can_leave_the_global_slot(self):
+        for case in ('confirmed', 'uid', 'pin', 'job', 'phase', 'identity', 'legacy-record', 'unit', 'uncertain'):
+            with self.subTest(case=case):
+                self.create_installer_project(database=True, isolated_mariadb=True, scaffold_failure=case)
+
+    def test_cold_database_pair_requires_changed_boot_and_durable_run_intent(self):
+        import project_isolation_preflight as preflight
+        import project_lifecycle as lifecycle
+
+        slug, key = 'demo', 'a' * 32
+        previous = 'a1b23456-aaaa-bbbb-cccc-a123456789ab'
+        witness = ['b' + previous[1:], 'c' * 32, 436, 21, 7342]
+        name, user = d._isolated_db_identifiers(slug)
+        project = dict(project_id=key, isolation_id=key, isolated_database_owner='e' * 32, engine_status='ready',
+                       database=True, https=True, webroot='public', engine='laravel', db_name=name, db_user=user)
+        spec = dict(isolated_database=True, isolated=True, settings={'local_mail': False})
+        with tempfile.TemporaryDirectory() as work, ExitStack() as stack:
+            root = pathlib.Path(work)
+            def use(module, name, **options):
+                return stack.enter_context(patch.object(module, name, **options))
+            stack.enter_context(patch.dict(sys.modules, {'devstackd': d}))
+            use(d, 'STATE_FILE', new=root / 'projects.json')
+            use(d, 'engine_busy', return_value=False)
+            use(d.managed_services, 'action_pending', return_value=False)
+            use(d, 'SECRET_FILE', new=root / 'credentials.json')
+            credential = dict(project_id=key, reservation_id=project['isolated_database_owner'],
+                              name=name, user=user, password='x' * 48)
+            d.write_json_atomic(d.SECRET_FILE, {slug: credential})
+            use(d, 'project_host_configs', return_value=('', 'canonical', ''))
+            route = use(d, 'isolated_route_matches', return_value=True)
+            use(d, 'legacy_fpm_socket', return_value=root / 'legacy')
+            use(d, '_isolated_mariadb_pin', side_effect=lambda **_: nullcontext((71, witness)))
+            use(d, '_recorded_project_fpm_socket', return_value=witness)
+            revoke = use(d, 'revoke_executor_sessions')
+            use(preflight, 'read_control_json', side_effect=lambda path, **_: d.read_json(path))
+            use(pilot, 'registered', return_value=(spec, key, None))
+            use(pilot, 'read_control_json', side_effect=lambda *a, **k: d.read_json(d.STATE_FILE))
+            use(pilot, 'protected_control')
+            use(pilot, 'journal', return_value=root)
+            use(pilot, 'revoke_registered_sessions')
+            pair = use(pilot, 'pair_for').return_value
+            use(pilot, 'RegisteredPair', return_value=pair)
+            pair.php.endpoint = root / 'php' / 'sockets' / 'php.sock'
+            pair.http.endpoint = root / 'http' / 'sockets' / 'http.sock'
+            unit = use(lifecycle, 'unit_state', return_value='absent')
+            pair.status.return_value = 'stopped'
+            def persist(**changes):
+                d.write_json_atomic(d.STATE_FILE, {slug: {**project, **changes}, 'neighbor': {'engine_status': 'ready'}})
+            def intent():
+                return d.read_json(d.STATE_FILE)[slug]['isolated_database_run_boot']
+            for fields in ({}, {'isolated_database_run_boot': None}, {'isolated_database_run_boot': 'bad'},
+                           {'isolated_database_run_boot': witness[0]},
+                           {'isolated_database_run_boot': previous, 'isolation_publish_pending': True}):
+                persist(**fields)
+                d.recover_registered_mariadb_sites({})
+            persist(isolated_database_run_boot=previous)
+            d.write_json_atomic(d.SECRET_FILE, {slug: dict(credential, reservation_id='f' * 32)})
+            d.recover_registered_mariadb_sites({})
+            d.write_json_atomic(d.SECRET_FILE, {slug: credential})
+            for state in ('inactive', 'failed'):
+                unit.return_value = state
+                d.recover_registered_mariadb_sites({})
+            unit.return_value = 'absent'
+            route.return_value = False
+            d.recover_registered_mariadb_sites({})
+            route.return_value = True
+            pair.http.endpoint.parent.parent.mkdir()
+            d.recover_registered_mariadb_sites({})
+            pair.http.endpoint.parent.parent.rmdir()
+            pair.start.assert_not_called()
+            revoke.assert_not_called()
+
+            def launch():
+                if pair.start.call_count == 1:
+                    self.assertEqual(intent(), witness[0])
+                pair.status.return_value = 'running'
+                return 'running'
+            pair.start.side_effect = launch
+            d.recover_registered_mariadb_sites({})
+            pair.start.assert_called_once_with()
+            revoke.assert_called_once_with(key)
+            self.assertEqual(d.read_json(d.STATE_FILE)['neighbor'], {'engine_status': 'ready'})
+            pair.status.return_value = 'stopped'
+            d.recover_registered_mariadb_sites({})  # Core restarted in the same boot
+            pair.start.assert_called_once_with()
+            for action, target in (('stop', slug), ('stop-id', key)):
+                persist(isolated_database_run_boot=previous)
+                pair.stop.side_effect = RuntimeError('unconfirmed stop')
+                with self.assertRaises(RuntimeError):
+                    pilot.control(action, target)
+                self.assertIsNone(intent())
+                d.recover_registered_mariadb_sites({})
+                pair.start.assert_called_once_with()
+            pair.restart.assert_not_called()
+            pilot.control('start', slug)
+            self.assertEqual(intent(), witness[0])
+            witness[0] = 'c' + previous[1:]
+            pair.status.return_value = 'stopped'
+            pair.start.reset_mock()
+            pair.start.side_effect = RuntimeError('failed cold launch')
+            for _ in range(2):
+                d.recover_registered_mariadb_sites({})
+            pair.start.assert_called_once_with()
+            self.assertEqual(intent(), witness[0])
 
     def test_create_rpc_auto_isolates_supported_laravel_and_keeps_paperclip_denied(self):
         self.create_installer_project()

@@ -419,6 +419,7 @@ def public_projects() -> list[dict[str, Any]]:
         # Internal registration identity is not yet a public API or a grant.
         item.pop('project_id', None)
         item.pop('isolation_publish_pending', None)
+        item.pop('isolated_database_run_boot', None)
         if item.pop('isolated_database_owner', None) is not None:
             item['isolated_database'] = True
         item['isolated_https'] = item.pop('isolation_id', None) is not None
@@ -763,12 +764,19 @@ def publish_new_isolated_route(state, slug, target, pair):
     site, enabled = site_path(slug), site_link_path(slug)
     try:
         pair.start()
+        if 'isolated_database_owner' in state[slug]:
+            project_id = state[slug]['project_id']
+            with _project_fpm_database_pin(slug, project_id=project_id) as (_, witness):
+                if _recorded_project_fpm_socket(project_id, pair) != witness:
+                    raise ValueError('Unconfirmed initial MariaDB runtime')
         replace_host_config(site, link=target)
         replace_host_config(enabled, link=site)
         run(['/usr/sbin/nginx', '-t'])
         run(['/usr/bin/systemctl', 'reload', 'nginx'])
         published = dict(state[slug], engine_status='ready')
         del published['isolation_publish_pending']
+        if 'isolated_database_owner' in published:
+            published['isolated_database_run_boot'] = witness[0]
         write_json_atomic(STATE_FILE, {**state, slug: published})
         state[slug] = published
     except Exception:
@@ -936,9 +944,10 @@ def change_project_isolation(slug: str, *, activate: bool) -> dict[str, Any]:
                 revoke_executor_sessions(project_id)
             if retire_pool:
                 retire_project_pool(slug)
-            return {'project': slug, 'project_id': project_id,
-                    'status': status if status == 'running' else pair.start(),
-                    'isolated_https': True}
+            status = status if status == 'running' else pair.start()
+            if 'isolated_database_owner' in project:
+                set_database_run_intent(project_id, running=True)
+            return {'project': slug, 'project_id': project_id, 'status': status, 'isolated_https': True}
         revoke_executor_sessions(project_id)
         try:
             # An explicit administrator rollback is the only path back to
@@ -1052,6 +1061,39 @@ def recover_isolated_projects() -> None:
             print(f'Isolated project recovery refused for {slug!r}: {exc}', file=sys.stderr)
 
 
+def set_database_run_intent(project_id, *, running):
+    """Called under registry_lock by explicit administrator lifecycle commands."""
+    from project_isolation_preflight import read_control_json
+
+    state = read_control_json(STATE_FILE)
+    matches = [(s, p) for s, p in state.items() if isinstance(p, dict) and p.get('project_id') == project_id]
+    if len(matches) != 1:
+        raise ValueError('Ambiguous project registration')
+    slug, project = matches[0]
+    if running:
+        with _project_fpm_database_pin(slug, project_id=project_id) as (_, witness):
+            _require_project_fpm_database(slug, project_id, witness)
+            project['isolated_database_run_boot'] = witness[0]
+    else:
+        # Fence recovery before Stop, including when the stop itself fails.
+        project['isolated_database_run_boot'] = None
+    write_json_atomic(STATE_FILE, state)
+
+
+def _absent_database_pair(pair):
+    from project_lifecycle import unit_state
+
+    for component in (pair.php, pair.http):
+        if unit_state(component) != 'absent':
+            return False
+        try:
+            component.endpoint.parent.parent.lstat()
+        except FileNotFoundError:
+            continue
+        return False
+    return True
+
+
 def recover_registered_mariadb_sites(snapshot) -> None:
     """Bounded, scoped recovery from the already-running Core check loop.
 
@@ -1067,7 +1109,8 @@ def recover_registered_mariadb_sites(snapshot) -> None:
         eligible = [(slug, project) for slug, project in state.items()
                     if isinstance(project, dict) and isinstance(project.get('isolated_database_owner'), str)
                     and re.fullmatch(r'[0-9a-f]{32}', project['isolated_database_owner'])
-                    and project.get('engine_status') == 'ready' and project.get('isolation_publish_pending') is not True]
+                    and project.get('engine_status') == 'ready' and 'isolation_publish_pending' not in project
+                    and project.get('isolated_database_run_boot', '') is not None]
         if not eligible or engine_busy() or managed_services.action_pending():
             return
         # Merely inspecting the optional endpoint never starts it.
@@ -1093,16 +1136,30 @@ def recover_registered_mariadb_sites(snapshot) -> None:
                     or os.path.lexists(legacy_fpm_socket(slug))):
                 raise ValueError('Unverified isolated MariaDB hosting route')
             pair = pair_for(spec, project_id)
-            # Rediscovering an optional service is not authority to start a
-            # site an administrator deliberately stopped. Only repair an
-            # already running pair with a positively witnessed stale socket.
-            if pair.status() != 'running' or _recorded_project_fpm_socket(project_id, pair) == witness:
-                snapshot['attempted'].add(mark)
-                continue
+            status = pair.status()
             snapshot['attempted'].add(mark)
+            if status == 'running':
+                if _recorded_project_fpm_socket(project_id, pair) == witness:
+                    continue
+            else:
+                # A missing unit on the same boot may be a deliberate stop.
+                previous = project.get('isolated_database_run_boot')
+                if (status != 'stopped' or not isinstance(previous, str) or previous == witness[0]
+                        or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', previous)
+                        or spec.get('isolated_database') is not True or not _absent_database_pair(pair)):
+                    continue
             revoke_executor_sessions(project_id)
             with _isolated_mariadb_pin(expected=witness):
-                pair.restart()
+                if status == 'running':
+                    pair.restart()
+                else:
+                    # Consume the boot transition durably before launch. A
+                    # failed attempt must not loop on a Core or DB restart.
+                    if read_control_json(STATE_FILE) != state or not _absent_database_pair(pair):
+                        raise ValueError('Cold start preconditions changed')
+                    project['isolated_database_run_boot'] = witness[0]
+                    write_json_atomic(STATE_FILE, state)
+                    pair.start()
                 _require_project_fpm_database(slug, project_id, witness)
             return
         except (InputError, OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as exc:
@@ -1375,6 +1432,8 @@ def create_environment(data: dict[str, Any], *, prepared_db: tuple[str, str, str
         raise RuntimeError('Niespojna rezerwacja MariaDB.')
     https = data.get('https') is True
     state = read_json(STATE_FILE)
+    if os.path.lexists(_held_database_path(slug)):
+        raise InputError('Ten projekt ma zachowana rezerwacje izolowanej MariaDB.')
     if selected_db:
         from project_isolation_preflight import read_control_json
         secrets_state = read_control_json(SECRET_FILE, confidential=True, missing_ok=True)
@@ -1382,6 +1441,8 @@ def create_environment(data: dict[str, Any], *, prepared_db: tuple[str, str, str
         secrets_state = read_json(SECRET_FILE) if not auto_isolate else {}
     if slug in state or any(p.get('domain') == domain for p in state.values()):
         raise InputError('Projekt lub domena juz istnieje.')
+    if isinstance(secrets_state.get(slug), dict) and 'reservation_id' in secrets_state[slug]:
+        raise InputError('Ten projekt ma zachowane poswiadczenia izolowanej MariaDB.')
     staged_owner = staged_credential = None
     if selected_db:
         project_id = isolated_job.get('project_id')
@@ -1477,10 +1538,8 @@ def create_environment(data: dict[str, Any], *, prepared_db: tuple[str, str, str
             if slug not in read_json(STATE_FILE):
                 for file in generated:
                     file.unlink(missing_ok=True)
-                if staged_credential is not None:
-                    current = read_control_json(SECRET_FILE, confidential=True)
-                    if current.get(slug) == staged_credential:
-                        write_json_atomic(SECRET_FILE, {key: value for key, value in current.items() if key != slug})
+                # Retain any staged credential with the reservation. It cannot
+                # be reassigned to another project on a failed publication.
             raise
         return {'message': 'Projekt zapisany. Izolowane HTTPS aktywne.' + request_windows_hosts_sync()}
     # Request the silent Windows task only after the project metadata is committed.
@@ -2055,6 +2114,7 @@ def reserve_engine_database(job: dict[str, Any], *, isolated=False) -> tuple[str
                 if not isinstance(project_id, str) or not re.fullmatch(r'[0-9a-f]{32}', project_id):
                     raise InputError('Nieprawidlowa tozsamosc rezerwacji projektu.')
                 record['project_id'] = project_id
+                record['installer_uid'] = job['installer_uid']
             write_json_atomic(ENGINE_DB_FILE, record)
             result = _create_isolated_db(slug, fd, password=password)
             with _isolated_mariadb_pin(expected=witness):
@@ -2084,16 +2144,36 @@ def _valid_database_socket_witness(value):
             and all(type(v) is int and v > 0 for v in value[2:]))
 
 
+def _held_database_path(slug):
+    return ENGINE_DB_FILE.with_name('engine-db-reservation-' + check_slug(slug) + '.json')
+
+
+def _database_record_path(job):
+    if 'project_id' in job:
+        held = _held_database_path(job['slug'])
+        if os.path.lexists(held):
+            return held
+    return ENGINE_DB_FILE
+
+
 def engine_database_record(job: dict[str, Any], *, confidential=False) -> dict[str, Any]:
+    path = _database_record_path(job)
     if confidential:
         from project_isolation_preflight import read_control_json
-        record = read_control_json(ENGINE_DB_FILE, confidential=True, missing_ok=True)
+        record = read_control_json(path, confidential=True, missing_ok=True)
     else:
-        record = read_json(ENGINE_DB_FILE)
+        record = read_json(path)
     if not record or record.get('id') != job.get('id'):
         return {}
     slug = check_slug(job.get('slug'))
     transport = record.get('transport')
+    if 'project_id' in job:
+        if transport != 'isolated-unix' or record.get('project_id') != job['project_id']:
+            raise RuntimeError('Niespojna rezerwacja MariaDB.')
+        if path != ENGINE_DB_FILE or 'installer_uid' in record:
+            uid = record.get('installer_uid')
+            if type(uid) is not int or uid <= 0 or uid != pwd.getpwnam(config()['dev_user']).pw_uid:
+                raise RuntimeError('Niepotwierdzony wlasciciel rezerwacji MariaDB.')
     expected = db_identifiers(slug)
     if transport == 'isolated-unix':
         witness = record.get('socket_witness')
@@ -2270,6 +2350,72 @@ def prepared_engine_database(job: dict[str, Any]) -> tuple[str, str, str]:
     return record['name'], record['user'], record['password']
 
 
+def _hold_failed_database(job):
+    """Keep the original protected claim intact, outside the single active slot.
+
+    Caller owns registry_lock. A held claim is usable only by its pending
+    registration with the original live witness, never by a new installer.
+    """
+    from project_isolation_preflight import read_control_json
+    from project_pilot import journal, pair_for, registered
+
+    slug = check_slug(job['slug'])
+    held = _held_database_path(slug)
+    if (job.get('state') != 'failed' or job.get('action') != 'create' or job.get('engine') != 'laravel'
+            or not re.fullmatch(r'[0-9a-f]{32}', job['id'])
+            or not re.fullmatch(r'[0-9a-f]{32}', job['project_id'])
+            or os.path.lexists(held) or read_control_json(ENGINE_JOB_FILE, confidential=True) != job):
+        return
+    record = engine_database_record(job, confidential=True)
+    if (record.get('phase') != 'ready' or type(job.get('installer_uid')) is not int
+            or record.get('installer_uid') != job['installer_uid']):
+        return
+    # --collect must have removed the exact scaffold unit. Never stop it here.
+    unit = 'devstack-engine-' + job['id'] + '-scaffold.service'
+    status = subprocess.run(['/usr/bin/systemctl', 'show', '--property=Id,LoadState,ActiveState', '--', unit],
+                            capture_output=True, timeout=3, check=False, text=True)
+    if set(status.stdout.splitlines()) != {'Id=' + unit, 'LoadState=not-found', 'ActiveState=inactive'}:
+        return
+    state = read_control_json(STATE_FILE)
+    creds = read_control_json(SECRET_FILE, confidential=True, missing_ok=True)
+    project_id = job['project_id']
+    if any(p.get('project_id') == project_id or p.get('isolated_database_owner') == job['id']
+           or p.get('db_name') == record['name'] or p.get('db_user') == record['user']
+           for other, p in state.items() if other != slug):
+        return
+    if slug in state:
+        _registered_isolated_database(slug, project_id=project_id, allow_publication_pending=True)
+        spec, actual, _ = registered(slug, for_hosting=True)
+        project = state[slug]
+        if (actual != project_id or project.get('engine_status') != 'failed'
+                or project.get('isolation_publish_pending') is not True
+                or project.get('isolated_database_owner') != job['id']
+                or os.path.lexists(site_link_path(slug))):
+            return
+        pending_isolated_target(slug, project_id, project_host_configs(slug, project, project_id)[1])
+        if not _absent_database_pair(pair_for(spec, project_id)):
+            return
+    elif any(os.path.lexists(p) for p in (site_path(slug), site_link_path(slug), pool_path(slug),
+                                          legacy_fpm_socket(slug), isolated_site_path(project_id), journal(project_id))):
+        return
+    expected = {'project_id': project_id, 'reservation_id': job['id'], 'password': record['password'],
+                'name': record['name'], 'user': record['user']}
+    if (slug in state or slug in creds) and creds.get(slug) != expected:
+        return
+    if any(c.get('project_id') == project_id or c.get('reservation_id') == job['id']
+           or c.get('name') == record['name'] or c.get('user') == record['user']
+           for other, c in creds.items() if other != slug):
+        return
+    with _isolated_mariadb_pin(expected=record['socket_witness']):
+        if (read_control_json(ENGINE_DB_FILE, confidential=True) == record
+                and read_control_json(ENGINE_JOB_FILE, confidential=True) == job
+                and read_control_json(STATE_FILE) == state
+                and read_control_json(SECRET_FILE, confidential=True, missing_ok=True) == creds
+                and not os.path.lexists(held)):
+            ENGINE_DB_FILE.rename(held)
+            sync_parent(held)
+
+
 def release_engine_database(job: dict[str, Any], *, allow_cleanup: bool) -> str:
     """Keep the registered database, or roll back only a known fresh reservation."""
     try:
@@ -2287,8 +2433,12 @@ def release_engine_database(job: dict[str, Any], *, allow_cleanup: bool) -> str:
                         (record['id'], record['name'], record['user'])
                         and captured == {**bound, 'password': record['password']}
                         and engine_database_record(job, confidential=True) == record):
-                    ENGINE_DB_FILE.unlink(missing_ok=True)
-                    sync_parent(ENGINE_DB_FILE)
+                    with _isolated_mariadb_pin(expected=record['socket_witness']):
+                        path = _database_record_path(job)
+                        if read_control_json(path, confidential=True) != record:
+                            raise ValueError('MariaDB reservation changed')
+                        path.unlink()
+                        sync_parent(path)
                     return ''
             return ' Rezerwacja MariaDB wymaga sprawdzenia przez administratora.'
         slug = job['slug']
@@ -2378,6 +2528,8 @@ def create(data: dict[str, Any]) -> dict[str, Any]:
     state = read_json(STATE_FILE)
     if slug in state or any(p.get('domain') == domain for p in state.values()):
         raise InputError('Projekt lub domena juz istnieje.')
+    if os.path.lexists(_held_database_path(slug)):
+        raise InputError('Ten projekt ma zachowana rezerwacje izolowanej MariaDB.')
     root = pathlib.Path(cfg['projects_dir']) / slug
     if root.exists() or root.is_symlink():
         raise InputError('Katalog juz istnieje. Instalator nie nadpisuje plikow.')
@@ -2414,8 +2566,9 @@ def create(data: dict[str, Any]) -> dict[str, Any]:
     if selected_db:
         request['database_transport'] = 'isolated-unix'
         job['project_id'] = new_project_id(state)
+        job['installer_uid'] = pwd.getpwnam(cfg['dev_user']).pw_uid
     if request['database']:
-        if ENGINE_DB_FILE.exists():
+        if os.path.lexists(ENGINE_DB_FILE):
             raise InputError('Poprzednia rezerwacja MariaDB wymaga sprawdzenia przez administratora.')
         require_mariadb_available()
     driver = 'mariadb' if request['database'] else 'sqlite'
@@ -2480,12 +2633,28 @@ def finish_engine_job(job: dict[str, Any], *, success: bool, message: str,
                 project['engine_status'] = 'failed'
                 write_json_atomic(STATE_FILE, state)
         message += release_engine_database(job, allow_cleanup=allow_db_cleanup)
+    hold = False
+    if (not success and allow_db_cleanup and 'project_id' in job and job.get('state') == 'scaffolding'
+            and job.get('unit') == 'devstack-engine-' + job['id'] + '-scaffold'
+            and _explicit_isolated_database_request(job.get('request')) and job['request'].get('slug') == job['slug']):
+        from project_isolation_preflight import read_control_json
+        try:
+            hold = read_control_json(ENGINE_JOB_FILE, confidential=True) == job
+        except (OSError, ValueError, RuntimeError):
+            pass
     job.update(state='succeeded' if success else 'failed', message=message)
     if log:
         job['log'] = log
     job.pop('unit', None)
     job.pop('request', None)
     write_json_atomic(ENGINE_JOB_FILE, job)
+    if hold:
+        try:
+            _hold_failed_database(job)
+        except (InputError, OSError, RuntimeError, ValueError, TypeError, AttributeError,
+                KeyError, subprocess.SubprocessError):
+            # Uncertain ownership, service or publication: retain the active fence.
+            print('Isolated MariaDB reservation requires administrator review', file=sys.stderr)
 
 
 def poll_engine_results() -> None:
@@ -2995,14 +3164,29 @@ def serve() -> None:
     recovery_slot = threading.BoundedSemaphore(1)
     mariadb_sites = {}
     allow_database_recovery = False
+    database_worker = None
+
+    def recover_database_sites():
+        try:
+            with recovery_registry_lock(blocking=False):
+                recover_registered_mariadb_sites(mariadb_sites)
+        except BlockingIOError:
+            pass
+        except SESSION_ERRORS as exc:
+            print('MariaDB site recovery deferred: ' + type(exc).__name__, file=sys.stderr)
+
     while True:
         if time.monotonic() >= next_session_check:
             next_session_check = time.monotonic() + 3
             try:
                 with recovery_registry_lock(blocking=False):
                     reconcile_sessions()
-                    if allow_database_recovery:
-                        recover_registered_mariadb_sites(mariadb_sites)
+                # Optional runtime startup must not stall Core's accept loop or watchdog.
+                if (allow_database_recovery and (database_worker is None or not database_worker.is_alive())
+                        and any(isinstance(p, dict) and 'isolated_database_owner' in p
+                                for p in read_json(STATE_FILE).values())):
+                    database_worker = threading.Thread(target=recover_database_sites, daemon=True)
+                    database_worker.start()
                 allow_database_recovery = True
                 previous_session_error = None
             except BlockingIOError:
