@@ -13,24 +13,17 @@ $dir = '/etc/devstack';
 $modeFile = $dir . '/auth.mode';
 $hashFile = $dir . '/auth.hash';
 $engineModeFile = $dir . '/engine-access.mode';
+require_once __DIR__ . '/auth-store.php';
 if (!is_dir($dir) || !is_dir('/opt/devstack')) {
     fwrite(STDERR, "DevStack must be at least partially installed.\n");
     exit(1);
 }
 function save_policy(string $target, string $mode): void {
-    $tmp = tempnam(dirname($target), '.auth-');
-    if ($tmp === false) throw new RuntimeException('Cannot create temporary auth mode.');
-    try {
-        if (file_put_contents($tmp, $mode . "\n", LOCK_EX) === false) {
-            throw new RuntimeException('Cannot write auth mode.');
-        }
-        if (!chown($tmp, 'root') || !chgrp($tmp, 'devstackweb') || !chmod($tmp, 0640)) {
-            throw new RuntimeException('Cannot secure the administrator policy file.');
-        }
-        if (!rename($tmp, $target)) throw new RuntimeException('Cannot activate administrator policy.');
-    } finally {
-        if (is_file($tmp)) unlink($tmp);
-    }
+    $written = devstack_auth_lock(dirname($target), static function($lock, int $group) use ($target, $mode) {
+        devstack_auth_replace($lock, $group, $target, $mode . "\n");
+        return true;
+    });
+    if ($written !== true) throw new RuntimeException('Administrator store busy.');
 }
 function save_mode(string $mode): void {
     global $modeFile;

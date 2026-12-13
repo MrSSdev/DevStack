@@ -63,7 +63,7 @@ if ($method === 'POST') {
     if (!devstack_csrf_valid($token)) {
         devstack_json(403, ['ok' => false, 'error' => 'Nieprawidłowy token CSRF. Odśwież stronę.']);
     }
-    if ($path === '/api/paperclip/admin/recover-owner') {
+    if ($path === '/api/paperclip/admin/recover-owner' || $path === '/api/admin/change-password') {
         if (($_SERVER['REQUEST_URI'] ?? '') !== $path || !devstack_is_panel_origin($origin)) {
             devstack_json(403, ['ok' => false, 'error' => 'Wymagane lokalne żądanie z panelu DevStack.']);
         }
@@ -81,15 +81,16 @@ if ($method === 'POST') {
         }
         $password = $body['password'] ?? null;
         // A concurrent policy or password change must require a fresh login.
-        $aiBinding = devstack_ai_login_binding();
-        if (!is_string($password) || strlen($password) > 300 || !devstack_password_valid($password)) {
+        $binding = devstack_login_binding();
+        if ($binding === null || !is_string($password) || strlen($password) > 300 ||
+            !devstack_password_valid($password) || $binding !== devstack_login_binding()) {
             devstack_login_limit(failure: true);
             devstack_json(401, ['ok' => false, 'error' => 'Nieprawidłowe hasło.']);
         }
         devstack_login_limit(reset: true);
         session_regenerate_id(true);
         $_SESSION['authenticated'] = true;
-        $_SESSION['password_login'] = $aiBinding;
+        $_SESSION['password_login'] = $binding;
         $_SESSION['last_seen'] = time();
         $_SESSION['csrf'] = bin2hex(random_bytes(32));
         devstack_json(200, ['ok' => true, 'authenticated' => true, 'csrf' => $_SESSION['csrf']]);
@@ -115,6 +116,9 @@ $_SESSION['last_seen'] = time();
 // one boundary; a new registered operation cannot forget its journal call.
 if ($method === 'POST' && DevStackNotices::postPolicy($path)===null) {
     devstack_json(404, ['ok' => false, 'error' => 'Nieznana operacja API.']);
+}
+if ($method === 'POST' && $path === '/api/admin/change-password') {
+    devstack_change_panel_password($body);
 }
 if ($method === 'POST' && $path === '/api/paperclip/admin/recover-owner') {
     // Separate secret-bearing path: never capture the body in the ordinary

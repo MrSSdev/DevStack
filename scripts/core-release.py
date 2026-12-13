@@ -34,7 +34,7 @@ SCRIPTS = ('notifications-worker.php', 'devstack-notifications.service', 'devsta
            'devstackd.service', 'devstack-paperclip.socket', 'devstack-paperclip-instance.service',
            'devstack-paperclip-native.socket', 'devstack-paperclip-native-instance.service', 'devstack-paperclip-native-nginx.conf',
            'apply-update.sh', 'devstack-baseline.py', 'list-domains.py',
-           'watch-domains.py', 'set-password.php', 'configure-auth.php', 'core-release.py',
+           'watch-domains.py', 'set-password.php', 'configure-auth.php', 'auth-store.php', 'core-release.py',
            'read-windows-widgets.ps1', 'devstack-browser-local-nginx.conf', 'install-browser-local.sh')
 INSTALLERS = ('README.md', 'catalog.json', 'common.py', 'registry.py', 'runner.py',
               'laravel/README.md', 'laravel/__init__.py', 'laravel/adapter.py')
