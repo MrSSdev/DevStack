@@ -1,15 +1,57 @@
-import { useId, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
 import { Dialog } from '@base-ui/react/dialog'
-import { Settings2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
-import { confirmsPaperclipOwnerRecovery } from '@/lib/paperclip-panel'
-import { submitPaperclipOwnerRecovery, type PaperclipOwnerRecoveryFields } from '@/lib/api'
+import { confirmsPaperclipOwnerRecovery, isPaperclipSnapshot, paperclipOwnerRecoveryAvailable, paperclipRoutes } from '@/lib/paperclip-panel'
+import { request, submitPaperclipOwnerRecovery, type PaperclipOwnerRecoveryFields } from '@/lib/api'
 
 const paperclipPanel = 'https://paperclip.local/'
 type Outcome = 'idle' | 'pending' | 'confirmed' | 'unconfirmed' | 'passwords-differ' | 'reauth-required'
+type Availability = { state: 'loading' | 'unconfirmed' | 'unavailable' } | { state: 'ready'; expiresAt: number }
 
-export function PaperclipSettings({ csrf, recoveryAvailable }: { csrf: string; recoveryAvailable: boolean }) {
+export function PaperclipAccountSettings({ csrf, passwordRequired }: { csrf: string; passwordRequired: boolean }) {
+  const [availability, setAvailability] = useState<Availability>({ state: 'loading' })
+  const expiresAt = availability.state === 'ready' ? availability.expiresAt : 0
+  const recoveryAvailable = passwordRequired && expiresAt > performance.now()
+  useEffect(() => {
+    if (!passwordRequired) return
+    let active = true
+    let controller: AbortController
+    let next: ReturnType<typeof setTimeout>
+    let expiry: ReturnType<typeof setTimeout>
+    async function readAvailability() {
+      const read = new AbortController()
+      controller = read
+      const timeout = setTimeout(() => read.abort(), 10000)
+      try {
+        const reply = await request<unknown>('GET', paperclipRoutes.state, undefined, undefined, read.signal)
+        if (!active) return
+        clearTimeout(expiry)
+        if (read.signal.aborted || !isPaperclipSnapshot(reply)) {
+          setAvailability({ state: 'unconfirmed' })
+        } else if (paperclipOwnerRecoveryAvailable(reply)) {
+          setAvailability({ state: 'ready', expiresAt: performance.now() + 5000 })
+          expiry = setTimeout(() => setAvailability({ state: 'unconfirmed' }), 5000)
+        } else {
+          setAvailability({ state: 'unavailable' })
+        }
+      } catch {
+        if (active) setAvailability({ state: 'unconfirmed' })
+      } finally {
+        clearTimeout(timeout)
+        if (active) next = setTimeout(readAvailability, 3000)
+      }
+    }
+    void readAvailability()
+    return () => {
+      active = false
+      controller?.abort()
+      clearTimeout(next)
+      clearTimeout(expiry)
+    }
+  }, [passwordRequired, csrf])
+
   const trigger = useRef<HTMLButtonElement>(null)
   const close = useRef<HTMLButtonElement>(null)
   const form = useRef<HTMLFormElement>(null)
@@ -32,7 +74,7 @@ export function PaperclipSettings({ csrf, recoveryAvailable }: { csrf: string; r
 
   async function recover(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!recoveryAvailable || !csrf || inFlight.current) return
+    if (!recoveryAvailable || expiresAt <= performance.now() || !csrf || inFlight.current) return
     const email = emailField.current?.value
     const new_password = newPasswordField.current?.value
     const devstack_password = devstackPasswordField.current?.value
@@ -66,16 +108,24 @@ export function PaperclipSettings({ csrf, recoveryAvailable }: { csrf: string; r
     }
   }
 
-  return <Dialog.Root onOpenChange={openChanged}>
+  return <Card><CardHeader><CardTitle>Konto Paperclip</CardTitle></CardHeader><CardContent className="space-y-2">
+    <p role="status" className="text-sm text-muted-foreground">
+      {!passwordRequired ? 'Odzyskiwanie wymaga logowania hasłem do DevStack.' :
+        availability.state === 'loading' ? 'Sprawdzanie gotowości odzyskiwania…' :
+        recoveryAvailable ? 'Odzyskiwanie konta Paperclip jest dostępne.' :
+        availability.state === 'unavailable' ? 'Odzyskiwanie konta Paperclip jest niedostępne w tej instalacji.' :
+        'Nie udało się potwierdzić gotowości odzyskiwania konta Paperclip.'}
+    </p>
+    <Dialog.Root onOpenChange={openChanged}>
     <Dialog.Trigger ref={trigger} render={<Button type="button" variant="outline" className="min-h-11" />}>
-      <Settings2 aria-hidden="true" />Ustawienia
+      Odzyskiwanie konta Paperclip
     </Dialog.Trigger>
     <Dialog.Portal>
       <Dialog.Backdrop className="fixed inset-0 z-50 bg-black/50" />
       <Dialog.Popup initialFocus={close} finalFocus={trigger}
         className="fixed left-1/2 top-1/2 z-50 max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 space-y-4 overflow-y-auto rounded-xl border bg-card p-4 text-card-foreground shadow-xl">
         <div className="space-y-1">
-          <Dialog.Title className="font-semibold">Ustawienia Paperclip</Dialog.Title>
+          <Dialog.Title className="font-semibold">Odzyskiwanie konta Paperclip</Dialog.Title>
           <Dialog.Description className="text-sm text-muted-foreground">
             Konto lokalnego panelu Paperclip i opcje administracyjne. Dostęp do projektów i sesje pozostają w zakładce AI.
           </Dialog.Description>
@@ -150,5 +200,6 @@ export function PaperclipSettings({ csrf, recoveryAvailable }: { csrf: string; r
         </div>
       </Dialog.Popup>
     </Dialog.Portal>
-  </Dialog.Root>
+    </Dialog.Root>
+  </CardContent></Card>
 }
