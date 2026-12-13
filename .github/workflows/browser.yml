@@ -61,7 +61,7 @@ jobs:
   browser:
     name: Installed stack, Chromium (${{ matrix.group }})
     needs: frontend
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.group == 'isolated-mariadb' && 'ubuntu-26.04' || 'ubuntu-24.04' }}
     timeout-minutes: 18
     strategy:
       fail-fast: false
@@ -76,19 +76,19 @@ jobs:
           name: devstack-browser-ui
           path: backend
       - uses: shivammathur/setup-php@v2
+        if: matrix.group != 'isolated-mariadb'
         with:
           php-version: '8.5'
           coverage: none
           tools: composer
-          extensions: ${{ matrix.group == 'isolated-mariadb' && 'pdo_mysql, pdo_sqlite, sqlite3, mbstring, bcmath, curl, dom, intl, zip' || '' }}
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
       - name: Install real stack in the disposable runner
         run: |
-          # The product targets Ubuntu 26.04. The 24.04 CI image needs the
-          # upstream PHP packaging repository for the same 8.5 FPM packages.
-          sudo add-apt-repository -y ppa:ondrej/php
+          if [[ '${{ matrix.group }}' != isolated-mariadb ]]; then
+            sudo add-apt-repository -y ppa:ondrej/php
+          fi
           # Hosted runner images may relax /opt for preinstalled developer SDKs.
           # The disposable product fixture uses standard protected /opt.
           stat -c 'Fixture /opt: uid=%u mode=%a type=%F' /opt
@@ -96,10 +96,21 @@ jobs:
           test ! -L /opt
           sudo chmod go-w /opt
           mkdir -p "$HOME/projects"
-          printf '2\nDISABLE\n' | sudo bash tests/noble-fixture-apt.sh bash scripts/install.sh
+          if [[ '${{ matrix.group }}' == isolated-mariadb ]]; then
+            . /etc/os-release
+            [[ $ID == ubuntu && $VERSION_ID == 26.04 && $(dpkg --print-architecture) == amd64 ]]
+            # Full install provides stock PHP 8.5 CLI/FPM, MySQL, MariaDB and NSS tools.
+            printf '2\nDISABLE\n' | sudo bash scripts/install.sh
+            sudo apt-get install -y --no-install-recommends \
+              composer php8.5-bcmath php8.5-curl php8.5-intl php8.5-zip python3-venv
+          else
+            printf '2\nDISABLE\n' | sudo bash tests/noble-fixture-apt.sh bash scripts/install.sh
+          fi
           sudo bash scripts/install-mailpit.sh
           composer global require laravel/installer:^5.33 --no-interaction --no-progress
-          sudo bash tests/noble-fixture-apt.sh apt-get install -y libnss3-tools
+          if [[ '${{ matrix.group }}' != isolated-mariadb ]]; then
+            sudo bash tests/noble-fixture-apt.sh apt-get install -y libnss3-tools
+          fi
           echo '127.0.0.1 devstack.local' | sudo tee -a /etc/hosts
           sudo cp /var/lib/devstack/ca/rootCA.pem /usr/local/share/ca-certificates/devstack-browser.crt
           sudo update-ca-certificates
@@ -150,7 +161,8 @@ jobs:
         run: |
           set -euo pipefail
           source tests/fixtures/paperclip-pc01/executor-ci-dependencies.sh
-          sudo apt-get -y --no-remove install \
+          sudo apt-get -y --no-remove install --no-install-recommends \
+            ubuntu-keyring debian-keyring distro-info-data libdistro-info-perl \
             build-essential debhelper devscripts fakeroot bash-completion docbook-xml \
             docbook-xsl libcap-dev libcap2-bin libipc-run-perl libselinux-dev \
             meson perl pkgconf xsltproc libseccomp2
@@ -193,7 +205,13 @@ jobs:
         run: |
           python3 -m venv /tmp/devstack-browser-venv
           /tmp/devstack-browser-venv/bin/pip install playwright==1.60.0
-          /tmp/devstack-browser-venv/bin/python -m playwright install --with-deps chromium
+          if [[ '${{ matrix.group }}' == isolated-mariadb ]]; then
+            chrome="$(command -v google-chrome)"
+            "$chrome" --version
+            printf 'DEVSTACK_CHROMIUM=%s\n' "$chrome" >> "$GITHUB_ENV"
+          else
+            /tmp/devstack-browser-venv/bin/python -m playwright install --with-deps chromium
+          fi
       - name: Verify declarative Tools UI and instruction lifecycle on the installed stack
         if: matrix.group == 'tools'
         env:
@@ -209,7 +227,7 @@ jobs:
           NODE_EXTRA_CA_CERTS: /usr/local/share/ca-certificates/devstack-browser.crt
         run: /tmp/devstack-browser-venv/bin/python tests/browser-smoke.py --group "$DEVSTACK_BROWSER_GROUP"
       - name: Diagnostics on failure
-        if: failure()
+        if: failure() && matrix.group != 'isolated-mariadb'
         run: |
           sudo journalctl -u devstackd -u nginx -u php8.5-fpm -u devstack-mailpit -u devstack-notifications.service --no-pager -n 100
           sudo tail -80 /var/log/nginx/error.log
