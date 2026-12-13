@@ -254,6 +254,45 @@ class PendingHostingRecoveryTests(unittest.TestCase):
         self.assertFalse(self.pool.exists())
         self.assertEqual(self.certificate.read_text(), 'fixture certificate')
 
+    def mail_routes(self):
+        self.project['local_mail'] = True
+        self.state.write_text(json.dumps({'demo': self.project}))
+        public = Path(self.project['path']) / 'public'
+        old = core.nginx_conf('demo', 'demo.test', public, True, isolation_id=self.key)
+        new = core.nginx_conf('demo', 'demo.test', public, True, isolation_id=self.key, local_mail=True)
+        core.project_host_configs.return_value = ('ordinary', new, 'legacy')
+        return old, new
+
+    def test_active_mail_recovery_reloads_the_outer_route_once_without_restarting_the_pair(self):
+        del self.project['isolation_publish_pending']
+        old, new = self.mail_routes()
+        self.target.write_text(old)
+        self.enabled.symlink_to(self.site)
+        self.pair.status.return_value = 'running'
+        core.recover_isolated_projects()
+        self.assertEqual(self.target.read_text(), new)
+        core.revoke_executor_sessions.assert_called_once_with(self.key)
+        core.run.assert_any_call(['/usr/bin/systemctl', 'reload', 'nginx'])
+        core.run.reset_mock()
+        core.recover_isolated_projects()
+        core.run.assert_not_called()
+        self.pair.start.assert_not_called()
+        self.pair.restart.assert_not_called()
+
+    def test_pending_mail_upgrades_only_the_exact_old_route_before_publication(self):
+        old, new = self.mail_routes()
+        self.target.write_text(old + '# unrelated\n')
+        with self.assertRaises(core.InputError):
+            core.change_project_isolation('demo', activate=True)
+        core.revoke_executor_sessions.assert_not_called()
+        self.target.write_text(old)
+        core.revoke_executor_sessions.side_effect = lambda _: self.assertEqual(self.target.read_text(), old)
+        self.pair.start.side_effect = lambda: self.assertEqual(self.target.read_text(), new)
+        core.change_project_isolation('demo', activate=True)
+        core.revoke_executor_sessions.assert_called_once_with(self.key)
+        self.pair.start.assert_called_once_with()
+        core.run.assert_any_call(['/usr/bin/systemctl', 'reload', 'nginx'])
+
     def test_pending_delete_cleans_only_verified_artifacts_and_preserves_source(self):
         def verify_export_state():
             self.assertEqual(json.loads(self.state.read_text()), {})
