@@ -204,6 +204,255 @@ class PostDrain(unittest.TestCase):
                 installed.settle_prior_termination(request, self.settings)
             never.assert_not_called()
 
+    def test_reaped_before_controller_drain_preserves_claim_and_blocks_replacement(self):
+        import paperclip_pc01 as pilot
+        import project_executor_sessions as sessions
+
+        # Use the actual empty run claim, never a prepared or confirmed receipt.
+        ledger = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        run = self.scope['runId']
+        with (patch.object(sessions, 'SESSION_STATE', ledger / 'sessions'),
+              patch.object(sessions, 'private_directory'),
+              patch.object(sessions, 'private_file', recovery.private_file),
+              patch.object(recovery, 'read_settlement', wraps=pilot.read_settlement) as read,
+              patch.object(installed, 'RUNTIME', self.runtime),
+              patch.object(installed, 'assert_qualification_cgroup_idle'),
+              patch.object(installed, 'protected_never_staged', return_value=None),
+              patch.object(installed, 'settle_never_staged') as fallback):
+            pilot.claim_run(run)
+            self.bind_dispatch()
+            self.seal_reaped()
+            saved = self.root / recovery.RECORD
+            before = recovery.load(saved)
+            self.assertEqual(before['phase'], 'reaped')
+            self.staged.reset_mock()
+            for op in ('status', 'stop', 'credentials', 'complete', 'retire'):
+                request = dict(operation=op, taskId=self.task, leaseId=self.lease, scope=self.scope)
+                if op == 'credentials':
+                    request['accountIdentity'] = self.account
+                with self.subTest(operation=op):
+                    read.reset_mock()
+                    with self.assertRaisesRegex(ValueError, 'exact drain receipt'):
+                        installed.settle_prior_termination(request, self.settings)
+                    read.assert_called_once_with(run, before['session']['session_id'])
+            fallback.assert_not_called()
+            self.staged.assert_not_called()
+            self.dead.assert_called_with(*OWNER)
+            self.assertEqual(recovery.load(saved), before)
+            self.assertFalse((self.runtime / recovery.RETIRED).exists())
+            self.assertTrue(installed.native_task_resources_present())
+            self.assertIsNone(pilot.settlement_entry(run, before['session']['session_id']))
+            with self.assertRaisesRegex(pilot.Refused, 'already claimed'):
+                pilot.claim_run(run)
+
+    def test_controller_reap_requires_exact_dispatch_metadata(self):
+        marker = dict(native_task_id=self.task, native_lease_id=self.lease, run_id=self.scope['runId'],
+                      native_owner_unit=OWNER[0], native_owner_invocation=OWNER[1])
+        request = {key: self.receipt[key] for key in recovery.SESSION}
+        policy = recovery.load_policy()
+        self.bind_dispatch()
+        with self.assertRaisesRegex(ValueError, 'exact reap'):
+            recovery.verify_controller_reap(self.runtime, self.settings, marker, request, policy)
+        self.seal_reaped()
+        self.staged.reset_mock()
+        for key, value in (('native_task_id', str(uuid4())), ('native_lease_id', str(uuid4())),
+                           ('run_id', str(uuid4())), ('native_owner_invocation', 'f' * 32),
+                           ('native_owner_unit', 'devstack-paperclip-native@fixture.service'),
+                           ('session_id', '1' * 32), ('project_id', '2' * 32), ('generation', '3' * 32),
+                           ('profile', 'read-only'), ('company_id', str(uuid4())), ('agent_id', str(uuid4()))):
+            with self.subTest(field=key), self.assertRaisesRegex(ValueError, 'exact reap'):
+                inputs = [{**part, key: value} if key in part else part for part in (marker, request, policy)]
+                recovery.verify_controller_reap(self.runtime, self.settings, *inputs)
+        self.dead.assert_not_called()
+        self.staged.assert_not_called()
+
+    def test_owner_loss_after_host_drain_uses_controller_receipt_for_same_task(self):
+        self.settle_after_owner_loss(host_drained=True)
+
+    def test_reaped_owner_loss_settles_only_through_exact_controller_stop(self):
+        self.settle_after_owner_loss(host_drained=False)
+
+    def test_confirmed_stop_finishes_marker_cleanup_after_offer(self):
+        self.settle_after_owner_loss(host_drained=False, delayed_cleanup='offered')
+
+    def test_confirmed_stop_finishes_marker_cleanup_after_retirement(self):
+        self.settle_after_owner_loss(host_drained=False, delayed_cleanup='retired')
+
+    def test_refresh_finishes_confirmed_marker_cleanup_after_retirement(self):
+        self.settle_after_owner_loss(host_drained=False, delayed_cleanup='retired', refresh=True)
+
+    def settle_after_owner_loss(self, *, host_drained, delayed_cleanup=None, refresh=False):
+        import paperclip_native_exec as native
+        import paperclip_pc01 as pilot
+        import paperclip_project_cap as caps
+        import project_executor_sessions as sessions
+        from test_paperclip_pc01 import GENERATION, LOCAL, POLICY, SID, authorized, use_disposable_registry
+
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        use_disposable_registry(self, work)
+        run = self.scope['runId']
+        policy = {**POLICY, 'company_id': self.scope['companyId'], 'agent_id': self.scope['agentId']}
+        binding = caps.project_binding(LOCAL, policy)
+        grant = authorized(SID, LOCAL, pilot.AGENT, GENERATION)
+        grant['request']['profile'] = 'developer'
+        grant['binding'].update(boot=BOOT, services=[])
+        grant['paperclip_binding'] = binding
+        marker = dict(mode=native.MODE, run_id=run, deadline=None, native_host_fence=True,
+                      native_owner_unit=OWNER[0], native_owner_invocation=OWNER[1],
+                      paperclip_binding=binding, cap_revision='e' * 32)
+        if not host_drained:
+            marker.update(native_task_id=self.task, native_lease_id=self.lease)
+        checkpoint = {**self.dispatch_scope(), 'session': grant['request']}
+        self.enterContext(patch.object(sessions, 'SESSION_STATE', work / 'sessions'))
+        self.enterContext(patch.object(sessions, 'PERMITS', work / 'permits'))
+        self.enterContext(patch.object(sessions, 'RUNTIME', work / 'run'))
+        self.enterContext(patch.object(sessions, 'private_directory'))
+        self.enterContext(patch.object(sessions, 'private_file', recovery.private_file))
+        self.enterContext(patch.object(sessions, 'read_control_json', lambda path: json.loads(path.read_text())))
+        self.enterContext(patch.object(pilot, 'load_policy', return_value=policy))
+        self.enterContext(patch.object(caps, 'records', return_value=({'binding': binding, 'profile': 'developer'}, None)))
+        self.enterContext(patch.object(recovery, 'read_settlement', pilot.read_settlement))
+        self.enterContext(patch.object(installed, 'RUNTIME', self.runtime))
+        self.enterContext(patch.object(installed, 'load_settings', return_value=self.settings))
+        self.enterContext(patch.object(sessions, 'current_boot_id', return_value=BOOT))
+        self.enterContext(patch.object(installed, 'assert_qualification_cgroup_idle'))
+        self.enterContext(patch.object(installed, 'protected_never_staged', return_value=None))
+
+        # Both checkpoints belong to the original owner. No settlement yet.
+        with sessions.registry_lock():
+            journal = sessions.Journal(sessions.SESSION_STATE)
+            journal.save(SID, {**grant, 'state': 'running', 'invocation': 'f' * 32})
+            sessions.publish_permit(grant)
+            record = sessions.lookup(journal, SID).record
+            record.mkdir(exist_ok=True)
+            (record / 'identity-s.json').touch()
+            pilot.claim_run(run)
+            recovery.bind_dispatch(self.runtime, **checkpoint)
+            sessions.replace_private(record / 'paperclip-pc01.json', sessions.encoded(marker))
+            sessions.save_native_host_state(record, marker, 'launching')
+            recovery.seal_reaped(self.runtime, **checkpoint, snapshot=self.snapshot)
+            if host_drained:
+                sessions.record_native_host_drain(record, marker)
+            self.staged.reset_mock()
+            original = recovery.load(self.root / recovery.RECORD)
+            self.assertEqual(original['phase'], 'reaped')
+            self.assertIsNone(pilot.settlement_entry(run, SID))
+
+        # Reload the durable journal, with no live allocation or process.
+        with (patch.object(sessions.DurableSession, 'observe', return_value=('absent', None)),
+              patch.object(sessions.DurableSession, 'identity', return_value=grant['identity']),
+              patch.object(sessions, 'confirm_cleanup') as cleanup,
+              patch.object(sessions, 'credentials_in_use', return_value=False) as in_use,
+              patch.object(sessions, 'enqueue') as enqueue,
+              patch('paperclip_native_lifetime.lifetime_owner_stopped', return_value=True) as stopped):
+            with sessions.registry_lock():
+                journal = sessions.Journal(sessions.SESSION_STATE)
+                session = sessions.lookup(journal, SID)
+                ended = sessions.refresh(journal, session)
+            stopped.assert_called_once_with(*OWNER)
+            if not host_drained:
+                self.assertEqual(ended['state'], 'recovery_required')
+                self.assertEqual(sessions.native_host_state(record, marker), 'owner-lost')
+                self.assertIsNone(pilot.settlement_entry(run, SID))
+                self.assertIsNone(sessions.read_permit(sessions.permit_path(LOCAL, pilot.AGENT)))
+                ordinary_settle = sessions.settle_paperclip
+
+                def checked_settle(journal, session, run_id, *args, **kwargs):
+                    cleanup.assert_called_once_with(session)
+                    in_use.assert_called_once_with(*grant['identity'])
+                    self.assertEqual(sessions.native_host_state(record, marker), 'owner-lost')
+                    return ordinary_settle(journal, session, run_id, *args, **kwargs)
+
+                with (patch.object(sessions, 'save_native_host_state', wraps=sessions.save_native_host_state) as save_host,
+                      patch.object(sessions, 'settle_paperclip', side_effect=checked_settle) as settle_once,
+                      patch.object(sessions, 'publish_permit', wraps=sessions.publish_permit) as publish):
+                    if delayed_cleanup:
+                        # Pause at either unlink, only after the real receipt is durable.
+                        pending = record / (sessions.NATIVE_HOST_STATE if delayed_cleanup == 'offered' or refresh
+                                            else 'paperclip-pc01.json')
+                        unlink = Path.unlink
+
+                        def defer(path, *args, **kwargs):
+                            if path == pending:
+                                self.assertIsNotNone(pilot.read_settlement(run, SID))
+                                raise OSError('deferred fixture cleanup')
+                            return unlink(path, *args, **kwargs)
+
+                        with patch.object(Path, 'unlink', defer), self.assertRaisesRegex(OSError, 'deferred fixture'):
+                            sessions.main(['stop-paperclip', SID, run])
+                        confirmed = pilot.read_settlement(run, SID)
+                    else:
+                        confirmed = sessions.main(['stop-paperclip', SID, run])
+                    settle_once.assert_called_once()
+                    save_host.assert_not_called()
+                    publish.assert_not_called()
+                self.dead.assert_called_once_with(*OWNER)
+                self.assertEqual(recovery.load(self.root / recovery.RECORD), original)
+                self.assertEqual(confirmed, pilot.read_settlement(run, SID))
+                session = sessions.lookup(sessions.Journal(sessions.SESSION_STATE), SID)
+                ended = sessions.result(session.entry)
+            self.staged.assert_not_called()
+            if host_drained:
+                cleanup.assert_called_once_with(session)
+                in_use.assert_called_once_with(*grant['identity'])
+            else:
+                self.assertEqual([c.args[0].session_id for c in cleanup.call_args_list], [SID, SID])
+                self.assertEqual([c.args for c in in_use.call_args_list], [tuple(grant['identity'])] * 2)
+            enqueue.assert_not_called()
+            self.assertEqual((ended['state'], ended['reason']), ('failed', 'proof-incomplete'))
+            self.assertEqual(sessions.paperclip_run(session), marker if delayed_cleanup else None)
+            self.assertEqual((record / sessions.NATIVE_HOST_STATE).exists(), delayed_cleanup == 'offered' or refresh)
+            self.assertEqual(sessions.boot_receipts(), [])
+            receipt = pilot.read_settlement(run, SID)
+            self.assertEqual(receipt, {**ended, 'run_id': run, 'settlement': 'confirmed', 'outcome': 'stopped'})
+
+        def settle(operation, **extra):
+            request = dict(taskId=self.task, leaseId=self.lease, scope=self.scope, operation=operation, **extra)
+            reply = installed.settle_prior_termination(request, self.settings)
+            self.assertEqual((reply['taskId'], reply['runId'], reply['phase'], reply['proof']),
+                             (self.task, run, 'interrupted', 'post_drain'))
+            self.assertTrue(reply['executionStopped'] and reply['preparationStopped'])
+            return reply
+
+        def finish_cleanup():
+            witness = self.root / recovery.RECORD if delayed_cleanup == 'offered' else self.runtime / recovery.RETIRED
+            self.assertEqual(recovery.load(witness), {**original, 'phase': delayed_cleanup})
+            ledger = pilot.ledger_path(run)
+            before = ledger.stat().st_ino, ledger.read_bytes()
+            self.staged.reset_mock()
+            with (patch.object(sessions, 'enqueue') as enqueue, patch.object(sessions, 'publish_permit') as publish,
+                  patch.object(sessions, 'verify_reaped_stop') as verify,
+                  patch.object(sessions, 'settle_paperclip') as settle_again):
+                if refresh:
+                    with sessions.registry_lock():
+                        journal = sessions.Journal(sessions.SESSION_STATE)
+                        self.assertEqual(sessions.refresh(journal, sessions.lookup(journal, SID)), ended)
+                else:
+                    self.assertEqual(sessions.main(['stop-paperclip', SID, run]), receipt)
+                verify.assert_not_called()
+                settle_again.assert_not_called()
+                enqueue.assert_not_called()
+                publish.assert_not_called()
+            self.staged.assert_not_called()
+            self.assertEqual((ledger.stat().st_ino, ledger.read_bytes()), before)
+            self.assertEqual(recovery.load(witness), {**original, 'phase': delayed_cleanup})
+            self.assertIsNone(sessions.paperclip_run(session))
+            self.assertFalse((record / sessions.NATIVE_HOST_STATE).exists())
+            self.assertEqual(sessions.boot_receipts(), [])
+
+        self.assertFalse(settle('stop')['retired'])
+        self.assertEqual(settle('credentials', accountIdentity=self.account)['credential'], self.snapshot)
+        if delayed_cleanup == 'offered':
+            finish_cleanup()
+        # Model only the authenticated Complete callback after synthetic copyback.
+        self.assertTrue(settle('complete')['retired'])
+        self.assertTrue(settle('retire')['retired'])
+        if delayed_cleanup == 'retired':
+            finish_cleanup()
+        self.assertEqual(recovery.load(self.runtime / recovery.RETIRED), {**original, 'phase': 'retired'})
+        self.assertFalse(installed.native_task_resources_present())
+        self.assertEqual(pilot.read_settlement(run, SID), receipt)
+
     def test_owner_lost_after_reap_and_exact_settlement_before_final_seal(self):
         self.bind_dispatch()
         saved = self.root / recovery.RECORD

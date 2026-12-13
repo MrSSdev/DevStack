@@ -70,7 +70,7 @@ class PendingNativeStartTests(unittest.TestCase):
         sessions.publish_permit(self.grant)
         self.permit = sessions.permit_path(LOCAL, pilot.AGENT)
         self.assignment = pilot.NativeTaskAssignment(COMPANY, str(uuid4()), str(uuid4()),
-                                                     'native-task', RUN, ISSUE, AGENT, PROJECT)
+                                                     str(uuid4()), RUN, ISSUE, AGENT, PROJECT)
         self.generation = str(uuid4())
 
     @staticmethod
@@ -377,6 +377,23 @@ class PendingNativeStartTests(unittest.TestCase):
                   patch.object(sessions, 'enqueue', side_effect=self.enqueue_impl),
                   stop_fixture as drain):
                 yield checkout, dispatched, drain
+
+    def test_managed_dispatch_binds_task_and_lease_before_executor_start(self):
+        guard = ('devstack-paperclip-native@fixture.service', 'a' * 32)
+        with patch('paperclip_native_lifetime.verify_lifetime_owner'):
+            pending = sessions.PendingNativeStart(self.assignment, self.generation, deadline=time.monotonic() + 10,
+                                                  lease_deadline_ns=None, lifetime_owner=guard)
+        checkpoint = Mock()
+        with (self.staged_exec_peer(mock_stop=False) as (_, dispatched, _),
+              patch.object(sessions, 'wait_for_cleanup'),
+              pending.exec_server(self.approve, checkpoint_dispatch=checkpoint)):
+            checkpoint.assert_called_once_with(dict(session_id=SID, project_id=LOCAL, generation=GENERATION,
+                                                    profile='developer'))
+            # staged_exec_peer reads the published marker when enqueue starts.
+            marker, = dispatched
+            self.assertEqual((marker['native_task_id'], marker['native_lease_id'], marker['run_id'],
+                              marker['native_owner_unit'], marker['native_owner_invocation']),
+                             (self.assignment.task_id, self.assignment.lease_id, RUN, *guard))
 
     def test_only_guarded_uncapped_marker_can_pass_weeks_without_a_job_deadline(self):
         guard = ('devstack-paperclip-native@fixture.service', 'a' * 32)

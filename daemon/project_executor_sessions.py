@@ -31,6 +31,7 @@ MODULES = (
     'project_runtime.py', 'project_http.py', 'project_lifecycle.py', 'devstackd.py',
     'managed_services.py', 'ai_project_tools.py', 'paperclip_pc01.py', 'paperclip_project_cap.py', 'paperclip_maintenance.py',
     'paperclip_codex_fixture.py', 'paperclip_native_exec.py', 'paperclip_native_owner.py',
+    'paperclip_native_lifetime.py', 'paperclip_native_postdrain.py',
 )
 
 
@@ -592,6 +593,7 @@ class DurableSession(RegisteredSession):
     def __init__(self, base, session_id, entry):
         super().__init__(base, session_id)
         self.entry = entry
+        self._verified_reap = None
 
     @property
     def runtime_directory(self):
@@ -1080,6 +1082,42 @@ def remove_channel(session):
             sync_directory(session.record)
 
 
+def clear_reaped_markers(session, marker, receipt):
+    # Only the terminal journal and a durable controller receipt authorize
+    # marker cleanup. The replacement owner may already have retired the task.
+    if (session.entry['state'] not in TERMINAL or session.entry['identity'] is None
+            or session.entry.get('paperclip_binding') != marker['paperclip_binding']
+            or receipt['settlement'] != 'confirmed' or receipt['run_id'] != marker['run_id']
+            or receipt['outcome'] not in ('stopped', 'revoked')
+            or any(receipt[k] != v for k, v in result(session.entry).items())
+            or paperclip_run(session) != marker):
+        raise SessionError('Native terminal settlement does not match the retained marker')
+    # Keep the run-keyed marker until its companion is durably gone.
+    state = session.record / NATIVE_HOST_STATE
+    try:
+        state.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if native_host_state(session.record, marker) != 'owner-lost':
+            raise SessionError('Unexpected retained native host state')
+        state.unlink()
+    sync_directory(session.record)
+    (session.record / 'paperclip-pc01.json').unlink()
+    sync_directory(session.record)
+    return receipt
+
+
+def finish_confirmed_native_stop(session, marker):
+    from paperclip_pc01 import read_settlement
+
+    if session.entry['state'] in TERMINAL and 'native_task_id' in marker:
+        receipt = read_settlement(marker['run_id'], session.session_id)
+        if receipt is not None and native_host_state(session.record, marker) in ('owner-lost', 'ready'):
+            return clear_reaped_markers(session, marker, receipt)
+    return None
+
+
 def publish_paperclip_settlement(session, pilot):
     from paperclip_pc01 import record_settlement
 
@@ -1089,6 +1127,8 @@ def publish_paperclip_settlement(session, pilot):
     # its directory sync failed. The marker fences reuse until publication.
     sync_directory(session.base)
     receipt = record_settlement(pilot['run_id'], result(session.entry))
+    if 'native_task_id' in pilot and session._verified_reap is not None:
+        return clear_reaped_markers(session, pilot, receipt)
     marker = session.record / 'paperclip-pc01.json'
     marker.unlink()
     if pilot.get('native_host_fence') is True:
@@ -1180,6 +1220,8 @@ def fence_native_host(session, marker):
         raise lease_error
     if state == 'drained':
         sync_directory(session.record)
+    if state == 'owner-lost':
+        return session._verified_reap == (marker, session.request())
     return state in ('ready', 'drained')
 
 
@@ -1195,14 +1237,20 @@ def read_paperclip_marker(record):
     with os.fdopen(fd, 'rb') as stream:
         invocation = json.load(stream)
     owner_fields = {'native_owner_unit', 'native_owner_invocation'}
+    task_fields = {'native_task_id', 'native_lease_id'}
     if (not isinstance(invocation, dict)
             or set(invocation) - {'cap_revision', 'paperclip_binding', 'account_sha256',
-                                  'business_prolite_workspace_id', 'native_host_fence'} - owner_fields
+                                  'business_prolite_workspace_id', 'native_host_fence'} - owner_fields - task_fields
                != {'run_id', 'mode', 'deadline'}
             or invocation['mode'] not in ('probe', 'late-write', *CODEX_MODES, *SERVICE_WORKLOADS, NATIVE_EXEC)):
         raise SessionError('Invalid Paperclip invocation')
     deadline = invocation['deadline']
     owner_fields_present = owner_fields & invocation.keys()
+    if task_fields & invocation.keys():
+        if not task_fields.issubset(invocation) or owner_fields_present != owner_fields:
+            raise SessionError('Incomplete native task binding')
+        for field in task_fields:
+            uuid(invocation[field])
     if owner_fields_present or deadline is None:
         from paperclip_native_lifetime import owner_invocation_id, owner_unit_name
         if (owner_fields_present != owner_fields or invocation['mode'] != NATIVE_EXEC
@@ -1246,6 +1294,54 @@ def paperclip_run(session):
     return invocation
 
 
+def verify_reaped_stop(session, marker):
+    """Only for exact Stop under the registry lock, after the lost-owner fence."""
+    from paperclip_native_owner import RUNTIME as owner_runtime, load_settings
+    from paperclip_native_postdrain import verify_controller_reap
+    from paperclip_pc01 import check_settlement_request, ledger_path, load_policy, settlement_entry
+    from paperclip_project_cap import project_binding
+
+    entry, request = session.entry, session.request()
+    policy = load_policy()
+    permit = permit_path(request['project_id'], request['agent_id'])
+    if (entry['state'] not in TERMINAL | {'recovery_required', 'stopping'}
+            or entry['identity'] is None or marker['paperclip_binding'] != entry.get('paperclip_binding')
+            or project_binding(request['project_id'], policy) != marker['paperclip_binding']
+            or native_lease_socket(marker) is not None or read_permit(permit) is not None
+            or session.observe()[0] not in STOPPED):
+        raise SessionError('Native interrupted session is not fenced')
+    # A partially published settlement may be retried only for this same
+    # interrupted run. Never create a claim or restore an authorized grant.
+    intent = settlement_entry(marker['run_id'], session.session_id)
+    if intent is None:
+        # settlement_entry also returns None for a missing claim.
+        path = ledger_path(marker['run_id'])
+        private_directory(path.parent)
+        with os.fdopen(private_file(path, 4096), 'rb') as claim:
+            if os.fstat(claim.fileno()).st_size:
+                raise SessionError('Native interrupted run claim changed')
+    else:
+        check_settlement_request(intent, request)
+        if (intent['state'] not in TERMINAL or intent['outcome'] not in ('stopped', 'revoked')
+                or intent['settlement'] == 'confirmed' and any(intent[k] != v for k, v in result(entry).items())):
+            raise SessionError('Unexpected native settlement intent')
+    if entry['state'] in TERMINAL:
+        if intent is None:
+            raise SessionError('Missing terminal native settlement intent')
+    else:
+        if not entry['binding'] or entry['binding']['boot'] != current_boot_id():
+            raise SessionError('Native interrupted session boot changed')
+        withdrawn = retained_reader_receipt(permit, entry)
+        if withdrawn is None:
+            raise SessionError('Native interrupted session withdrawal is unconfirmed')
+        wait_response_reader(withdrawn)
+    verify_controller_reap(owner_runtime, load_settings(), marker, request, policy)
+    wait_for_cleanup(session, session.identity())
+    # This object exists for one registry-locked Stop only. Leave owner-lost
+    # on disk until the ordinary controller publishes the exact receipt.
+    session._verified_reap = (marker.copy(), request.copy())
+
+
 def stop_paperclip_run(sid, run_id, output_fd=None, *, expected_marker=None, outcome='stopped', proof=None,
                       native_host_reaped=False):
     from paperclip_pc01 import read_settlement, uuid
@@ -1281,6 +1377,12 @@ def stop_paperclip_run(sid, run_id, output_fd=None, *, expected_marker=None, out
             if expected_marker is None:
                 raise SessionError('Native Runner drain requires the exact invocation')
             record_native_host_drain(record, expected_marker)
+        elif expected_marker is None and 'native_task_id' in marker:
+            confirmed = finish_confirmed_native_stop(session, marker)
+            if confirmed is not None:
+                return confirmed
+            if native_host_state(record, marker) == 'owner-lost':
+                verify_reaped_stop(session, marker)
         return settle_paperclip(journal, session, run_id, output_fd, outcome=outcome, proof=proof)
 
 
@@ -1494,7 +1596,7 @@ class PendingNativeStart:
         """
         from paperclip_maintenance import require_open
         from paperclip_native_exec import MODE, app_stream, close_stream, peer_cgroup
-        from paperclip_pc01 import admission_time_left, require_worker_window
+        from paperclip_pc01 import admission_time_left, require_worker_window, uuid
         from paperclip_project_cap import allows, read
 
         committed = False
@@ -1513,6 +1615,10 @@ class PendingNativeStart:
                               'cap_revision': self._cap_revision, 'deadline': deadline}
                     if self._lifetime_owner is not None:
                         marker['native_owner_unit'], marker['native_owner_invocation'] = self._lifetime_owner
+                        if checkpoint_dispatch is not None:
+                            # Bind the authenticated allocation independently of the owner's task directory.
+                            marker['native_task_id'] = uuid(self._assignment.task_id)
+                            marker['native_lease_id'] = uuid(self._assignment.lease_id)
 
                     def check_dispatch(*, commit=False):
                         nonlocal committed
@@ -1884,7 +1990,7 @@ def stop(journal, session, reason='stopped'):
         if agent:
             drain_boot_receipts(sid=sid, journal=journal)
             pilot = paperclip_run(session)
-            if pilot is not None:
+            if pilot is not None and finish_confirmed_native_stop(session, pilot) is None:
                 publish_paperclip_settlement(session, pilot)
         return result(entry)
     from paperclip_pc01 import AGENT as PAPERCLIP_AGENT
@@ -2099,7 +2205,8 @@ def refresh(journal, session):
     pilot = paperclip_run(session)
     if entry['state'] in TERMINAL | {'recovery_required'}:
         if pilot is not None and entry['state'] in TERMINAL:
-            settle_paperclip(journal, session, pilot['run_id'])
+            if finish_confirmed_native_stop(session, pilot) is None:
+                settle_paperclip(journal, session, pilot['run_id'])
         return result(entry)
     if (pilot is not None and 'native_owner_unit' in pilot
             and (entry['state'] == 'stopping' or worker_expired(pilot))):
