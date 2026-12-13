@@ -284,7 +284,7 @@ def drain(project, profile, binding, *, removed_services=()):
         if record.get('paperclip_binding') != binding or PROFILES[record['request']['profile']] > PROFILES[profile]:
             return True
         services = (record.get('binding') or {}).get('services') or []
-        return len(services) == 1 and services[0] in removed_services
+        return any(service in removed_services for service in services)
 
     journal = sessions.Journal()
     with sessions.permit_lock():

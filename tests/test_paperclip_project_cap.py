@@ -531,6 +531,53 @@ class ProjectCap(unittest.TestCase):
                 sessions.dispatch(None, SESSION, PROJECT, GENERATION, pilot.AGENT, 'developer')
         lookup.assert_not_called()
 
+    def test_withdrawing_one_service_drains_only_intersecting_grants(self):
+        revision = self.configure()
+        enabled = caps.set_cap(PROJECT, revision, 'developer', services=['browser', 'private_mail'])
+        revision = enabled['cap']['revision']
+
+        def grant(agent, services, project=PROJECT):
+            return {'request': {**REQUEST, 'agent_id': agent, 'project_id': project},
+                    'state': 'running', 'paperclip_binding': BINDING, 'binding': {'services': services}}
+
+        selected = ['browser', 'private_mail']
+        running = grant(pilot.AGENT, selected)
+        other = grant(SECOND_AGENT, ['browser'])
+        journal = SimpleNamespace(records={
+            'running': running, 'unaffected': other,
+            'ordinary': grant('ordinary', selected), 'sibling': grant(SECOND_AGENT, selected, SIBLING),
+        })
+        permits = {pilot.AGENT: running, SECOND_AGENT: other}
+
+        def revoke(current, project, agent):
+            self.assertIs(current, journal)
+            self.assertEqual((project, agent), (PROJECT, pilot.AGENT))
+            self.assertFalse(caps.allows_running(project, 'developer', BINDING, service='private_mail'))
+            self.assertTrue(caps.allows_running(project, 'developer', BINDING, service='browser'))
+            if running['state'] == 'running':
+                running['state'] = 'stopping'
+                raise sessions.SessionError('drain pending')
+            running['state'] = 'finished'
+            del permits[agent]
+
+        with (patch.object(pilot, 'MANAGED_GRANT_AGENTS', {pilot.AGENT, SECOND_AGENT}),
+              patch.object(sessions, 'Journal', return_value=journal),
+              patch.object(sessions, 'permit_lock', side_effect=nullcontext),
+              patch.object(sessions, 'permit_path', side_effect=lambda project, agent: (project, agent)),
+              patch.object(sessions, 'read_permit', side_effect=lambda key: permits.get(key[1])),
+              patch.object(sessions, 'require_tracked_resources') as tracked,
+              patch.object(sessions, 'revoke_agent', side_effect=revoke) as stop):
+            with self.assertRaisesRegex(sessions.SessionError, 'drain pending'):
+                caps.set_cap(PROJECT, revision, 'developer', services=['browser'])
+            self.assertTrue(caps.read(PROJECT)['draining'])
+            tracked.assert_not_called()
+            receipt = caps.set_cap(PROJECT, revision, 'developer', services=['browser'])
+        self.assertEqual(receipt['drain'], 'confirmed')
+        self.assertEqual(stop.call_count, 2)
+        self.assertEqual(permits, {SECOND_AGENT: other})
+        self.assertEqual(caps.read(PROJECT)['services'], ['browser'])
+        tracked.assert_called_once_with(journal, project_id=PROJECT)
+
     def test_revoke_drains_all_managed_identities_and_no_other_grants(self):
         revision = self.configure()
         permitted = {agent: {'request': {**REQUEST, 'agent_id': agent}}
