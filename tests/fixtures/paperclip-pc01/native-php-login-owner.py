@@ -172,9 +172,9 @@ def main():
             with registry_lock():
                 revision = read_cap(project)['revision']
             cap_revision = controller('set-paperclip-project-cap', project, revision, 'developer',
-                                      '--services', 'dependencies,mariadb')['cap']['revision']
+                                      '--services', 'dependencies,browser,private_mail,mariadb')['cap']['revision']
             sid = controller('grant', 'developer', project, uuid4().hex, pilot.AGENT,
-                             '--services', 'dependencies,mariadb')['session_id']
+                             '--services', 'dependencies,browser,private_mail,mariadb')['session_id']
         elif previous is None:
             granted = controller('grant', 'developer', project, uuid4().hex, pilot.AGENT, '--services', '')
             sid = granted['session_id']
@@ -190,7 +190,7 @@ def main():
             assert bound and cap['binding'] == bound and cap['profile'] == 'developer'
             assert cap['revision'] == cap_revision
             if scenario == 'mariadb':
-                assert cap['services'] == permit['binding']['services'] == ['dependencies', 'mariadb']
+                assert cap['services'] == permit['binding']['services'] == ['dependencies', 'browser', 'private_mail', 'mariadb']
                 identifier(permit['binding']['database_owner'])
             assert permit['paperclip_binding'] == bound and permit['binding']['path'] == str(checkout)
             assert (permit['request']['project_id'], permit['request']['session_id']) == (project, sid)
@@ -347,6 +347,8 @@ def main():
         assert witnessed.is_set(), 'synthetic input was not confirmed in the stock App Server'
         assert not (host.codex_home / 'auth.json').exists()
         if scenario == 'mariadb':
+            assert not (cgroup.parent / ('devstack-browser-' + sid + '.service')).exists()
+            assert not (Path('/run') / session.runtime_directory / 'browser-channel').exists()
             result = controller('set-paperclip-project-cap', project, cap_revision, 'developer', '--services', 'mariadb')
             assert result['drain'] == 'confirmed' and result['cap']['services'] == ['mariadb']
             assert read_permit(permit_file) is None

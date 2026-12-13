@@ -112,6 +112,7 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
       checkCommand('npm run build', 'built') + ' && test -s public/build/manifest.json && echo vite-build-ok',
       checkCommand('php artisan migrate --no-interaction --force', 'migration-ok'),
       checkCommand('php native-db-test.php', 'native-db-ok'),
+      "bash native-ui/check.sh >/dev/null 2>&1 && echo native-browser-mail-ok",
     ] : ["cat native-mapping-proof.txt"];
     const workspace = await mkdtemp(join(tmpdir(), "native-runner-controller-"));
     const identity = {
@@ -144,7 +145,7 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
           const previous = message.input.find((item: Record<string, unknown>) =>
             item.type === "function_call_output" && item.call_id === `installed-native-${step - 1}`);
           const stage = kind === "mariadb" ? ["package-policy-ok", "composer-ok", "npm-ci-ok",
-            "vite-build-ok", "migration-ok", "native-db-ok"][step - 1] : undefined;
+            "vite-build-ok", "migration-ok", "native-db-ok", "native-browser-mail-ok"][step - 1] : undefined;
           expect(previous?.output, stage).toContain("Process exited with code 0");
           expect(typeof previous?.output).toBe("string");
           const output = String(previous?.output).replace(/\x1b\[[0-9;]*m/g, "");
@@ -445,7 +446,7 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
         console.info("PASS two native login-shell calls, command stderr, Git status/diff, PHP runtime, real Artisan child, SQLite and >64 KiB Blade compile (1 test / 12 assertions), exact settlement");
         console.info("PASS stock Runner budget above 120 s and exact early Stop with drained executor");
       } else if (kind === "mariadb") {
-        console.info("PASS stock Runner, public Composer/npm, Vite build, Laravel migration and MariaDB socket write/read, exact Stop and service withdrawal");
+        console.info("PASS stock Runner, public Composer/npm, Vite build/HMR, sandboxed browser and private Mailpit link, Laravel migration and MariaDB socket write/read, exact Stop and service withdrawal");
       } else if (wedge) {
         console.info("PASS quiet stock Runner survived; native PRP detected SIGSTOP, the checkpoint stayed unsettled, and the owner confirmed physical drain");
       } else if (kind === "runner-kill") {

@@ -78,6 +78,7 @@ sudo apt-get install -y --no-install-recommends libnss3-tools
 composer global require laravel/installer --no-interaction --no-ansi --no-progress --prefer-dist
 bash scripts/build-frontend.sh
 printf '2\nDISABLE\n' | sudo bash scripts/install.sh --core-only
+sudo bash scripts/install-mailpit.sh
 bash extensions/devstack-tools/install.sh
 [[ $(jq -er '.revision' /opt/devstack/core-release.json) == "$revision" ]]
 for module in project_executor paperclip_native_exec paperclip_native_lifetime project_executor_sessions paperclip_pc01 paperclip_project_cap; do
@@ -173,12 +174,58 @@ if ($db->getDriverName() !== 'mariadb' || $db->getConfig('unix_socket') !== '/ru
 $db->table('native_probe')->insert(['value' => 208]);
 if ((int) $db->table('native_probe')->value('value') !== 208) exit(3);
 ''')
+    from pathlib import Path
+    ui = checkout / 'native-ui'
+    ui.mkdir()
+    (ui / 'form.spec.cjs').write_bytes(Path('tests/fixtures/paperclip-pc01/native-php-login-browser.spec.cjs').read_bytes())
+    (ui / 'playwright.config.cjs').write_text("module.exports = { workers: 1, reporter: 'list', outputDir: '/tmp/report' };")
+    (ui / 'vite.config.mjs').write_text('''
+import { mergeConfig } from 'vite';
+import base from '../vite.config.js';
+const host = process.env.DEVSTACK_PROJECT_DOMAIN;
+export default mergeConfig(base, {server: {
+    host: '127.0.0.1', port: 5173, strictPort: true, allowedHosts: [host],
+    origin: 'https://' + host + ':5174', hmr: { protocol: 'wss', host, clientPort: 5174 }
+}});
+''')
+    (ui / 'check.sh').write_text('''set -eu
+php -S 127.0.0.1:8000 -t public /run/programmer/laravel-router.php &
+php_server=$!
+node node_modules/vite/bin/vite.js --config native-ui/vite.config.mjs &
+vite_server=$!
+trap 'kill "$php_server" "$vite_server" 2>/dev/null || true; wait || true' EXIT
+for ((i=0; i<50; i++)); do
+    if [[ -s public/hot ]] && curl -fsS "https://$DEVSTACK_PROJECT_DOMAIN/up" >/dev/null; then
+        playwright test --config native-ui/playwright.config.cjs
+        exit 0
+    fi
+    sleep .1
+done
+exit 1
+''')
+    (checkout / 'resources/views/native-form.blade.php').write_text('''
+<!DOCTYPE html><html><head>@vite('resources/css/app.css')</head>
+<body><form method="post">@csrf
+<label>Email<input name="email"></label><button>Send</button>
+</form></body></html>
+''')
     with (checkout / 'routes/web.php').open('a') as routes:
         routes.write(r'''
 \Illuminate\Support\Facades\Route::get('/native-db-check', static function () {
     return (int) \Illuminate\Support\Facades\DB::table('native_probe')->value('value') === 208
         ? 'native-db-host-ok' : abort(500);
 });
+if (PHP_SAPI === 'cli-server') {
+    \Illuminate\Support\Facades\Route::view('/native-form', 'native-form');
+    \Illuminate\Support\Facades\Route::post('/native-form', static function () {
+        abort_unless(request('email') === 'native-inbox@example.test', 422);
+        $url = \Illuminate\Support\Facades\URL::temporarySignedRoute('native-confirm', now()->addMinute());
+        \Illuminate\Support\Facades\Mail::raw($url, fn ($mail) => $mail->to(request('email'))->subject('Native form'));
+        return 'Sent';
+    });
+    \Illuminate\Support\Facades\Route::get('/native-confirm', static fn () => 'Confirmed')
+        ->name('native-confirm')->middleware('signed');
+}
 ''')
     print(project)
     raise SystemExit(0)
