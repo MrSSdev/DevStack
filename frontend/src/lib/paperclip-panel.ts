@@ -10,7 +10,7 @@ export const paperclipRoutes = {
   mapping: '/api/paperclip/admin/mapping',
 } as const
 
-export const paperclipServices = ['browser', 'private_mail'] as const
+export const paperclipServices = ['browser', 'private_mail', 'mariadb'] as const
 export type PaperclipService = typeof paperclipServices[number]
 export type PaperclipCap = { profile: AccessProfile; revision: string; services?: readonly PaperclipService[] }
 type Consent = 'on' | 'off'
@@ -29,6 +29,7 @@ export type PaperclipProject = {
   native_grant?: 'inactive' | 'authorized' | 'unknown'
   browser?: unknown
   private_mail?: unknown
+  mariadb?: unknown
 }
 export type RunTarget = Readonly<{ project_id: string; session_id: string; run_id: string }>
 export type PaperclipRun = RunTarget & { state: 'starting' | 'running' | 'stopping' | 'recovery_required'; can_stop: boolean }
@@ -96,7 +97,8 @@ function sameSelection(value: unknown, selection: readonly PaperclipService[]) {
 }
 
 function serviceSelection(value: unknown): value is readonly PaperclipService[] {
-  return Array.isArray(value) && sameSelection(value, paperclipServices.filter(service => value.includes(service)))
+  return Array.isArray(value) && (!value.includes('mariadb') || value.length === 1) &&
+    sameSelection(value, paperclipServices.filter(service => value.includes(service)))
 }
 
 function serviceState(value: unknown): value is PaperclipServiceState {
@@ -199,6 +201,7 @@ export function paperclipServiceState(project: PaperclipProject, integration: Pa
       (action === observation.consent && project.access.state !== 'recovery_required')) return
   const selection = action && paperclipServices.filter(item =>
     item === service ? action === 'on' : cap.services?.includes(item))
+  if (selection && !serviceSelection(selection)) return
   return { action, selection, consent: observation.consent, supported: observation.supported, effective: observation.effective }
 }
 

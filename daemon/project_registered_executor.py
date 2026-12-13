@@ -204,6 +204,7 @@ class Registration:
     pilot: tuple[int, int]
     routing: tuple[str, bool]
     invocations: tuple[str, str]
+    database_owner: str | None = None
 
 
 def installed_core():
@@ -265,9 +266,12 @@ def current_registration(project_id):
     record = read_control_json(REGISTRY)[slug]
     if not spec['isolated']:
         raise ValueError('Registration does not have isolated HTTPS')
-    if not ready_laravel_checkout(record):
-        raise ValueError('Registered proof requires a ready installer-managed Laravel/SQLite project')
     core = installed_core()
+    owner = None
+    if spec.get('isolated_database') is True:
+        owner = core._registered_isolated_database(slug, project_id=project_id)['reservation_id']
+    elif not ready_laravel_checkout(record):
+        raise ValueError('Registered proof requires a ready installer-managed Laravel/SQLite project')
     for path in (core.site_path(slug), core.site_link_path(slug), core.pool_path(slug),
                  core.isolated_site_path(project_id)):
         protected_parents(path)
@@ -287,7 +291,7 @@ def current_registration(project_id):
     return Registration(Path(record['path']), (developer.pw_uid, developer.pw_gid),
                         (pair.identity['uid'], pair.identity['gid']),
                         (record['domain'], spec['settings']['local_mail']),
-                        tuple(runtime_invocation(unit) for unit in pair.units))
+                        tuple(runtime_invocation(unit) for unit in pair.units), owner)
 
 
 def check_source_node(fd, uid_gid, expected_mount, *, directory, marker=True):
@@ -389,6 +393,8 @@ def binding_for(request, registration, source, account):
 def grant_services(profile, configured=None):
     if configured is None:
         return list(DEVELOPER_SERVICES) if profile == 'developer' else []
+    if profile == 'developer' and configured == ['mariadb']:
+        return ['mariadb']
     if (profile != 'developer' or type(configured) is not list or
             any(type(service) is not str or service not in DEVELOPER_SERVICES for service in configured) or
             len(configured) != len(set(configured))):
@@ -399,6 +405,10 @@ def grant_services(profile, configured=None):
 def registered_identity(session, identity_slot):
     request = session.request()
     registration = current_registration(request['project_id'])
+    if registration.database_owner is not None:
+        from paperclip_pc01 import AGENT
+        if request['agent_id'] != AGENT or request['profile'] not in AGENT_PROFILES:
+            raise ValueError('Isolated MariaDB checkout requires a native Paperclip grant')
     account = verify_binding(session.record, identity_slot)
     mapping = IdMapping(*registration.developer, account['uid'], account['gid'])
     if (mapping.runtime_uid == registration.pilot[0]
@@ -421,6 +431,8 @@ def checkout_binding(session, expected_binding):
                                              'root': reference[:2]}:
                 raise ValueError('Checkout differs from the active hosting registration')
         binding = binding_for(request, registration, [reference], account)
+        if registration.database_owner is not None:
+            binding['database_owner'] = registration.database_owner
         if request['profile'] in AGENT_PROFILES:
             if run([SYSTEMCTL, 'is-active', '--quiet', 'devstackd.service']).returncode:
                 raise ValueError('Agent grant controller is unavailable')
@@ -524,8 +536,12 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
         terminal = profile == 'developer' and channel
         if paperclip is not None and (channel or profile not in AGENT_PROFILES):
             raise ValueError('Invalid Paperclip checkout mode')
-        if mode == NATIVE_EXEC and (resources is None or binding.get('services', [] if readonly else None) != []):
-            raise ValueError('Native Exec Server requires the bound service-free grant')
+        services = binding.get('services', [] if readonly else None)
+        if ('database_owner' in binding or services == ['mariadb']) and mode != NATIVE_EXEC:
+            raise ValueError('MariaDB checkout is native-only')
+        database = profile == 'developer' and services == ['mariadb'] and 'database_owner' in binding
+        if mode == NATIVE_EXEC and (resources is None or (services != [] and not database)):
+            raise ValueError('Native Exec Server requires the bound service-free grant or explicit MariaDB')
         # Use the same executable idmapped view as the regular Programmer
         # (still nosuid,nodev), only for the admitted writable native checkout.
         native_developer = mode == NATIVE_EXEC and profile == 'developer' and not readonly
@@ -593,6 +609,18 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
             if mode == NATIVE_EXEC:
                 # Connect only after main releases the registry lock. The
                 # owner can then verify the exact invocation before handoff.
+                if database:
+                    core = installed_core()
+                    project = request['project_id']
+                    slug = Path(binding['path']).name
+                    owner = core._paperclip_isolated_database_selection(
+                        slug, project_id=project, profile=profile, services=services,
+                        binding=paperclip['paperclip_binding'], revision=paperclip['cap_revision'])
+                    if not owner or owner['reservation_id'] != binding['database_owner']:
+                        raise ValueError('MariaDB project reservation changed')
+                    fd, witness = resources.enter_context(core._isolated_mariadb_pin())
+                    core._require_project_fpm_database(slug, project, witness)
+                    return prepare_checkout(resources, pinned.fds[0], mapping, paperclip, readonly=False, mariadb_fd=fd)
                 return prepare_checkout(resources, pinned.fds[0], mapping, paperclip, readonly=readonly)
             connect_worker_lease(session.record)
         if mode in CODEX_MODES:

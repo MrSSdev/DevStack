@@ -309,6 +309,31 @@ class ProjectCap(unittest.TestCase):
         self.assertEqual(result['drain'], 'confirmed')
         self.assertEqual(caps.read(PROJECT)['services'], ['browser'])
 
+    def test_mariadb_requires_isolated_enrollment_and_withdrawal_fences_native_execution(self):
+        revision = self.configure()
+        for profile, services in (('read-only', ['mariadb']), ('developer', ['browser', 'mariadb']),
+                                  ('developer', ['mariadb'])):
+            with self.assertRaises(ValueError):
+                caps.set_cap(PROJECT, revision, profile, services=services)
+        self.assertEqual(caps.read(PROJECT)['revision'], revision)
+        spec = {'isolated': True, 'isolated_database': True, 'slug': 'dashboard'}
+        with (patch.object(caps, 'registered', return_value=(spec, PROJECT, None)),
+              patch.object(sessions, 'installed_core') as core):
+            core.return_value._isolated_mariadb_pin.return_value = nullcontext((44, 'socket'))
+            verify = core.return_value._require_project_fpm_database
+            verify.side_effect = ValueError('stale socket')
+            with self.assertRaisesRegex(ValueError, 'stale socket'):
+                caps.set_cap(PROJECT, revision, 'developer', services=['mariadb'])
+            verify.side_effect = None
+            receipt = caps.set_cap(PROJECT, revision, 'developer', services=['mariadb'])
+            verify.assert_called_with('dashboard', PROJECT, 'socket')
+        self.assertTrue(caps.allows_running(PROJECT, 'developer', BINDING, service='mariadb'))
+        with patch.object(caps, 'drain') as drain:
+            result = caps.set_cap(PROJECT, receipt['cap']['revision'], 'developer', services=[])
+            drain.assert_called_once_with(PROJECT, 'developer', BINDING, removed_services={'mariadb'})
+        self.assertEqual(result['drain'], 'confirmed')
+        self.assertFalse(caps.allows_running(PROJECT, 'developer', BINDING, service='mariadb'))
+
     def test_browser_reduction_fences_and_recovers_without_lowering_profile(self):
         revision = caps.set_cap(PROJECT, caps.read(PROJECT)['revision'], 'developer',
                                 services=['browser'])['cap']['revision']

@@ -22,6 +22,13 @@ const serviceLabels = {
     withdraw: 'Cofnij zgodę na przeglądarkę',
     description: 'Zgoda pozwala zadaniu Paperclip otworzyć ustaloną stronę tego projektu.',
   },
+  mariadb: {
+    name: 'MariaDB projektu',
+    allow: 'Zezwól na dostęp do MariaDB projektu',
+    save: 'Zapisz zgodę na MariaDB',
+    withdraw: 'Cofnij zgodę na MariaDB',
+    description: 'Po aktywacji nowego przydziału Programista może zmieniać dane i wykonywać migracje. Zatrzymanie nie cofa zatwierdzonych zmian.',
+  },
   private_mail: {
     name: 'Prywatna skrzynka testowa',
     allow: 'Zezwól na prywatną skrzynkę testową',
@@ -124,6 +131,9 @@ export function PaperclipAccess({ state, pending, onRequest }: {
           </div> : project.access.state === 'recovery_required' ?
             <PanelMessage error>Nie potwierdzono zakończenia sesji. Wymagane odzyskanie.</PanelMessage> :
             <PanelMessage>Stan dostępu nieznany.</PanelMessage>}
+          {project.mariadb != null && <PanelMessage>
+            Pełny katalog projektu obejmuje plik .env także przy samym odczycie. Połączenie z MariaDB wymaga osobnej zgody i profilu Programista.
+          </PanelMessage>}
           {project.native_grant === 'authorized' && <PanelMessage>Przydział lokalny: aktywny.</PanelMessage>}
           {activation && <Button type="button" variant="outline" size="sm" disabled={pending}
             onClick={() => setGrantSelection(activation)}>Aktywuj przydział Paperclip</Button>}

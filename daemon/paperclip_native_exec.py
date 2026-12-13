@@ -506,7 +506,17 @@ def serve_relay(listener, endpoint, host, runner, reservation, app, observe_hand
         accept.join()
 
 
-def checkout_command(view_fd, filter_fd, *, readonly):
+def mariadb_mounts(fd):
+    if not stat.S_ISSOCK(os.fstat(fd).st_mode):
+        raise ValueError('Expected a pinned MariaDB socket')
+    mounts = ('--ro-bind-fd', str(fd), '/run/mysqld/mysqld.sock')
+    for index, name in enumerate(('mysqlnd', 'pdo_mysql'), start=90):
+        mounts += ('--ro-bind', f'/etc/php/8.5/mods-available/{name}.ini',
+                   f'/etc/php/devstack-cli/{index}-{name}.ini')
+    return mounts
+
+
+def checkout_command(view_fd, filter_fd, *, readonly, mariadb_fd=None):
     from project_executor import sandbox_argv
     from project_isolation_preflight import protected_control, protected_parents
 
@@ -515,13 +525,18 @@ def checkout_command(view_fd, filter_fd, *, readonly):
     with CODEX.open('rb') as binary:
         if hashlib.file_digest(binary, 'sha256').hexdigest() != CODEX_DIGEST:
             raise ValueError('Unverified stock Codex executable')
+    mounts = ('--ro-bind', str(CODEX), EXEC_CODEX)
+    if mariadb_fd is not None:
+        if readonly:
+            raise ValueError('Read-only Exec Server cannot mount MariaDB')
+        mounts += mariadb_mounts(mariadb_fd)
     return sandbox_argv(view_fd, None, None, filter_fd, {
         'profile': 'read' if readonly else 'write-cli',
         'argv': [EXEC_CODEX, 'exec-server', '--listen', 'stdio'],
-    }, extra_mounts=('--ro-bind', str(CODEX), EXEC_CODEX), developer_tmp=not readonly)
+    }, extra_mounts=mounts, developer_tmp=not readonly)
 
 
-def prepare_checkout(resources, view_fd, mapping, marker, *, readonly):
+def prepare_checkout(resources, view_fd, mapping, marker, *, readonly, mariadb_fd=None):
     from types import SimpleNamespace
     from paperclip_pc01 import require_worker_window
     from project_executor import DEVELOPER_FILE_BYTES, EXECUTOR_FILE_BYTES, drop_credentials, socket_filter
@@ -533,7 +548,9 @@ def prepare_checkout(resources, view_fd, mapping, marker, *, readonly):
     filter_fd = socket_filter()
     resources.callback(os.close, filter_fd)
     pinned = SimpleNamespace(fds=[view, filter_fd])
-    command = checkout_command(view, filter_fd, readonly=readonly)
+    if mariadb_fd is not None:
+        pinned.fds.append(mariadb_fd)
+    command = checkout_command(view, filter_fd, readonly=readonly, mariadb_fd=mariadb_fd)
 
     def launch():
         require_worker_window(marker)

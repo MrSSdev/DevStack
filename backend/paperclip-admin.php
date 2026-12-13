@@ -131,7 +131,7 @@ function devstack_paperclip_access(array $body, ?string $origin, callable $respo
         !in_array($profile, ['none', 'read-only', 'developer'], true) ||
         ($activation && ($explicit || $profile === 'none' || !is_string($activationRevision) ||
                          !preg_match('/\A[0-9a-f]{32}\z/', $activationRevision))) ||
-        ($explicit && ($profile !== 'developer' || !in_array($services, [[], ['browser'], ['private_mail'], ['browser', 'private_mail']], true)))) {
+        ($explicit && ($profile !== 'developer' || !in_array($services, [[], ['browser'], ['private_mail'], ['browser', 'private_mail'], ['mariadb']], true)))) {
         $respond(422, ['ok' => false, 'error' => 'Wymagany projekt, profil i poprzednia rewizja limitu.']);
     }
     session_write_close();

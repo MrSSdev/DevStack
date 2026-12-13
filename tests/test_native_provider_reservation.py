@@ -254,6 +254,25 @@ class PendingNativeStartTests(unittest.TestCase):
                 target.prepare(*request, True)
         return effective, grant
 
+    def test_native_mariadb_requires_fresh_matching_permit_and_same_consent_until_dispatch(self):
+        self.cap['services'] = ['mariadb']
+        with self.assertRaisesRegex(sessions.SessionError, 'grant is unavailable'):
+            self.prepare_standard()
+        entry = json.loads(json.dumps(self.grant))
+        entry['binding']['services'] = ['mariadb']
+        with self.assertRaises(sessions.SessionError):
+            sessions.validate_record(SID, entry)
+        entry['binding']['database_owner'] = '8' * 32
+        sessions.Journal(self.base).save(SID, entry)
+        self.permit.unlink()
+        sessions.publish_permit(entry)
+        self.assertEqual(self.prepare_standard()[0].profile, 'developer')
+        self.assertEqual(sessions.worker_service(entry, 'native-exec'), 'mariadb')
+        self.cap['services'] = []
+        with self.assertRaisesRegex(sessions.SessionError, 'grant is unavailable'):
+            self.prepare_standard()
+        self.enqueue.assert_not_called()
+
     def test_standard_keeps_developer_only_with_matching_developer_grant(self):
         task, grant = self.prepare_standard()
         self.assertEqual(task.profile, 'developer')

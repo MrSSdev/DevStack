@@ -4,7 +4,7 @@ The loopback DevStack panel uses its existing password-bound administrator sessi
 
 ## Read and exact Stop
 
-For a registered, mapped project, saving the limit is separate from activating the current native permit. An administrator can confirm **Aktywuj przydział Paperclip** on the project with a saved Read-only or Developer cap and open admissions. The same password-bound session, same-origin check and CSRF header apply. The controller checks both observed revisions under its lock, uses the fixed Paperclip identity and an empty native service selection (the action does not enable browser or mail), and will not replace any active or unsettled task. An exact idle permit is not duplicated. It is boot-local and does not start a task; each native submission still needs current authenticated Paperclip authorization. A later task can use the existing permit without another click. A reboot or checkout/controller change may require reactivation; the durable cap does not itself revive permission. If the current Core updater requires terminal sessions, withdraw the grant using the supported controls before maintenance.
+For a registered, mapped project, saving the limit is separate from activating the current native permit. An administrator can confirm **Aktywuj przydział Paperclip** on the project with a saved Read-only or Developer cap and open admissions. The same password-bound session, same-origin check and CSRF header apply. The controller checks both observed revisions under its lock, uses the fixed Paperclip identity and only the saved native MariaDB consent, if present (the action does not enable browser or mail), and will not replace any active or unsettled task. An exact idle permit is not duplicated. It is boot-local and does not start a task; each native submission still needs current authenticated Paperclip authorization. A later task can use the existing permit without another click. A reboot or checkout/controller change may require reactivation; the durable cap does not itself revive permission. If the current Core updater requires terminal sessions, withdraw the grant using the supported controls before maintenance.
 
 `GET /api/paperclip/admin/state` reports `blocked` with reason `disabled` when the protected policy is absent and the controller confirms an empty run inventory. Idle and uncertain observations report `unknown`. A verified observation requires the live worker's readiness, systemd invocation, boot-local permit, cgroup and deadline. The controller must also confirm that the protected grant and worker marker match the current integration and project binding and that the marker's cap revision still allows the grant profile. Legacy markers can still identify exact Stop targets.
 
@@ -14,7 +14,7 @@ Only a confirmed inventory can contain active entries. An idle grant is absent f
 
 ## Bind a project
 
-Create a Laravel project using SQLite and let DevStack finish publishing its
+Create a Laravel project using SQLite or isolated MariaDB and let DevStack finish publishing its
 isolated HTTPS registration. In the existing Paperclip project panel, obtain
 the project's UUID, not the slug displayed in its address. In DevStack → AI,
 confirm **Zablokuj lokalnie i zatrzymaj sesje**, withdraw any caps for
@@ -49,9 +49,34 @@ remain restricted to the disposable fixtures.
 
 Confirming an existing `none` cap rechecks withdrawal even if a managed grant was enrolled after the last revoke. The controller keeps the same revision and reports confirmed drain only after withdrawing any remaining managed grants and verifying cleanup. A project removed from the protected mapping is omitted from the panel. A root operator can use the protected cap read and exact controller command to narrow a previously enrolled project to `none` using its current revision. Malformed protected state requires local recovery before the controller can confirm that operation.
 
-The same access POST accepts an optional `services` field for Developer. The only accepted selections are `[]` and `["browser"]`. An explicit successful request returns the stored selection under `cap.services`. The controller checks the configured fixed workload, registered fixed fixture, and supported installed browser and tools again after validating the cap revision and before storing an increase. The Tools release stays pinned through commit. Withdrawal can proceed after browser eligibility is lost. The controller enforces the same revision and drains affected browser grants and companions on withdrawal while preserving the Developer checkout ceiling.
+The same access POST accepts an optional `services` field for Developer. The accepted selections are `[]`, `["mariadb"]`, and the existing pilot selections `["browser"]`, `["private_mail"]`, or `["browser","private_mail"]`. An explicit successful request returns the stored selection under `cap.services`. The controller checks the configured fixed workload, registered fixed fixture, and supported installed browser and tools again after validating the cap revision and before storing an increase. The Tools release stays pinned through commit. Withdrawal can proceed after browser eligibility is lost. The controller enforces the same revision and drains affected browser grants and companions on withdrawal while preserving the Developer checkout ceiling.
 
-The read reports saved `browser.consent`, observed `browser.effective`, and the exact available `browser.set_consent` actions per project. Live observation requires the exact protected browser grant, current cap and revision, registered checkout, ready workload and populated companion. During an incomplete observation it remains unknown. The fixed private Mailpit pilot uses the same revisioned project cap. Changes to other services remain unavailable. The [controller contract](PAPERCLIP-PROJECT-CAP.md) describes the protected binding, revision, and drain rules.
+The read reports saved `browser.consent`, observed `browser.effective`, and the exact available `browser.set_consent` actions per project. Live observation requires the exact protected browser grant, current cap and revision, registered checkout, ready workload and populated companion. During an incomplete observation it remains unknown. The fixed private Mailpit pilot uses the same revisioned project cap. Native MariaDB is separate from both pilot services. The [controller contract](PAPERCLIP-PROJECT-CAP.md) describes the protected binding, revision, and drain rules.
+
+## Native Laravel with isolated MariaDB
+
+Use a disposable test project approved for full checkout access, including
+its project `.env` even in Read-only. Keep unrelated secrets out of the
+checkout. Never send the file or its contents to Runner, a prompt or a log.
+Laravel reads its existing project configuration inside the executor. The
+controller passes only the pinned Unix socket and PHP module mounts. Host
+TCP projects, Read-only and Developer without consent get no database mount.
+
+1. With MariaDB running, choose Laravel, HTTPS and isolated MariaDB in the
+   normal creation form. Verify the .test site and bind the project as above.
+2. Save **Programista**, select **Zezwól na dostęp do MariaDB projektu**,
+   save consent, then activate a fresh grant. A previous grant cannot gain
+   that socket. The protected reservation and the PHP runtime's socket must
+   still match at launch. No change starts MariaDB.
+3. After the independent Runner readiness check, use a pending additive
+   migration and a non-destructive application test on that project. Verify
+   a synthetic row through the normal website. Use a separate test database
+   for destructive tests. Record only outcomes and the distinct task/run
+   evidence for the two submissions on the same grant.
+4. Confirm Stop on the selected run and revoke MariaDB consent. Require
+   confirmed drain and no remaining permit for the withdrawn service.
+   Check the website again. Committed SQL persists after Stop. Verify that
+   a fresh Read-only grant has no database socket.
 
 ## Maintenance and emergency Stop
 

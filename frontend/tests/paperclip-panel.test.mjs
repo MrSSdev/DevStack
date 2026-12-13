@@ -65,6 +65,16 @@ test('requires the new exact cap and verified drain before confirming withdrawal
   assert.equal(confirmsCapChange({ ...receipt, project_id: 'c'.repeat(32) }, change, 'developer'), false)
 })
 
+test('MariaDB is a separate Developer consent and cannot be combined with a pilot service', () => {
+  const candidate = { ...project, cap: { profile: 'developer', revision: 'b'.repeat(32), services: [] },
+    mariadb: { supported: true, consent: 'off', effective: 'inactive', set_consent: ['on'] } }
+  const action = cap => paperclipServiceState({ ...candidate, cap }, { state: 'unknown' }, 'mariadb')
+  assert.deepEqual(action(candidate.cap).selection, ['mariadb'])
+  assert.equal(action({ ...candidate.cap, profile: 'read-only' }), undefined)
+  assert.equal(action({ ...candidate.cap, services: ['browser'] }), undefined)
+  assert.equal(action({ ...candidate.cap, services: ['private_mail', 'mariadb'] }), undefined)
+})
+
 test('uses only a valid exact browser action for the saved Developer cap or recovery', () => {
   const control = candidate => browserConsentControl(candidate, { state: 'unknown' })
   const developer = { ...project, cap: { profile: 'developer', revision: 'b'.repeat(32), services: [] },

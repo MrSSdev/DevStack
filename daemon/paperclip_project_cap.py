@@ -13,7 +13,7 @@ from project_pilot import registered
 
 PROFILES = {'none': 0, 'read-only': 1, 'developer': 2}
 SERVICES = ('browser', 'private_mail')
-SERVICE_SELECTIONS = ([], ['browser'], ['private_mail'], list(SERVICES))
+SERVICE_SELECTIONS = ([], ['browser'], ['private_mail'], list(SERVICES), ['mariadb'])
 INITIAL_REVISION = '0' * 32
 INITIAL = {'profile': 'none', 'revision': INITIAL_REVISION, 'binding': None, 'services': []}
 
@@ -92,8 +92,29 @@ def mail_enrolled(policy, spec):
             and bool(private_mail_files()))
 
 
+def native_services(cap):
+    # PC-01 browser/mail consents never grant native access to those services.
+    return ['mariadb'] if cap.get('services') == ['mariadb'] else []
+
+
+def require_database(project, binding):
+    from paperclip_pc01 import load_policy
+
+    policy = load_policy()
+    spec, _, _ = registered(None, project_id=project)
+    if (binding is None or 'codex_subscription' in policy or project_binding(project, policy) != binding
+            or spec.get('isolated_database') is not True):
+        raise ValueError('MariaDB requires a mapped isolated Laravel project')
+    core = sessions.installed_core()
+    core._registered_isolated_database(spec['slug'], project_id=project)
+    with core._isolated_mariadb_pin() as (_, witness):
+        core._require_project_fpm_database(spec['slug'], project, witness)
+
+
 def require_service_increases(readiness, project, before, binding, services):
     added = set(services) - set(before['services'] if before['binding'] == binding else ())
+    if 'mariadb' in added:
+        require_database(project, binding)
     if 'browser' in added:
         readiness.enter_context(browser_enrollment(project, binding))
     if 'private_mail' in added:

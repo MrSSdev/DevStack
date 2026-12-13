@@ -378,6 +378,20 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
               patch('project_isolation_preflight.protected_parents')):
             command = native.checkout_command(12, 13, readonly=False)
             readonly = native.checkout_command(12, 13, readonly=True)
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.bind(str(root / 'db.sock'))
+                fd = os.open(root / 'db.sock', os.O_PATH | os.O_NOFOLLOW)
+                self.addCleanup(os.close, fd)
+                enabled = native.checkout_command(12, 13, readonly=False, mariadb_fd=fd)
+                with self.assertRaisesRegex(ValueError, 'Read-only'):
+                    native.checkout_command(12, 13, readonly=True, mariadb_fd=fd)
+                with exe.open('rb') as regular, self.assertRaisesRegex(ValueError, 'pinned MariaDB'):
+                    native.checkout_command(12, 13, readonly=False, mariadb_fd=regular.fileno())
+            i = enabled.index('/run/mysqld/mysqld.sock') - 2
+            self.assertEqual(enabled[i:i + 3], ['--ro-bind-fd', str(fd), '/run/mysqld/mysqld.sock'])
+            self.assertEqual(enabled[i + 5], '/etc/php/devstack-cli/90-mysqlnd.ini')
+            self.assertEqual(enabled[i + 8], '/etc/php/devstack-cli/91-pdo_mysql.ini')
+            self.assertEqual(enabled[:i] + enabled[i + 9:], command)
             exe.write_bytes(b'changed')
             with self.assertRaisesRegex(ValueError, 'Unverified stock Codex executable'):
                 native.checkout_command(12, 13, readonly=False)

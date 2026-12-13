@@ -2,8 +2,8 @@
 """Model-free MariaDB socket boundary proof, only in the hosted test job.
 
 No installed DevStack project, permission, Paperclip account or schema is used.
-The fixed socket presentation is test-only; passing is not approval of a native
-provider grant or a replacement for the real Laravel/Runner acceptance.
+CLI uses the native mount recipe. This does not exercise provider grants
+or replace the installed Laravel/Runner acceptance.
 """
 from __future__ import annotations
 
@@ -31,7 +31,8 @@ from project_lifecycle import RUNTIME_SECURITY_PROPERTIES
 from project_mounts import (PinnedProject, SHARED_DATA, exec_pinned, mount_id, open_directory,
                             reject_nested_mounts)
 from project_pilot import PrivateSources, make_mounts_private, mapped_view
-from project_runtime import PHP_CONFIG, RuntimePlan, fpm_config
+from project_runtime import RuntimePlan, fpm_config
+from paperclip_native_exec import mariadb_mounts
 
 SOCKET = Path('/run/mysqld/mysqld.sock')
 UNIT = 'mariadb.service'
@@ -140,10 +141,7 @@ def cli_mounts(base, work, project, mapping, *, readonly, selected):
             mount = socket_fd(base['socket'])
             cleanup.callback(os.close, mount)
             fds.append(mount)
-            mounts = ('--ro-bind-fd', str(mount), str(SOCKET))
-            for i, name in enumerate(('mysqlnd', 'pdo_mysql'), start=90):
-                ini = str(PHP_CONFIG / f'mods-available/{name}.ini')
-                mounts += ('--ro-bind', ini, f'/etc/php/devstack-cli/{i}-{name}.ini')
+            mounts = mariadb_mounts(mount)
         command = sandbox_argv(view, None, None, filter_fd,
                                {'profile': 'read' if readonly else 'write-cli',
                                 'argv': ['/usr/bin/php8.5', '/workspace/public/index.php']},

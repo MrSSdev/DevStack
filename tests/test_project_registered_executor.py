@@ -1,4 +1,4 @@
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 import os
 from pathlib import Path
 import sys
@@ -94,7 +94,45 @@ class RegistrationTests(unittest.TestCase):
 
 
 class NativeCheckoutTests(unittest.TestCase):
-    def test_only_service_free_native_developer_gets_executable_checkout(self):
+    def test_mariadb_launch_requires_same_reservation_and_live_fpm_socket(self):
+        from paperclip_native_exec import MODE
+
+        work = Path('/unused')
+        session = SimpleNamespace(request=lambda: {'profile': 'developer', 'project_id': KEY}, record=work)
+        binding = {'path': '/home/example/projects/dashboard', 'database_owner': SESSION, 'services': ['mariadb']}
+        marker = {'mode': MODE, 'paperclip_binding': 'a' * 64, 'cap_revision': GENERATION}
+        core = Mock()
+        core._isolated_mariadb_pin.return_value = nullcontext((44, 'witness'))
+        select = core._paperclip_isolated_database_selection
+        mapping = object()
+        node = os.stat(os.devnull)
+        with (ExitStack() as resources,
+              patch.object(executor, 'checkout_binding', side_effect=lambda *_: nullcontext((91, binding, mapping))),
+              patch.object(executor, 'PinnedProject', return_value=nullcontext(SimpleNamespace(fds=[]))),
+              patch.object(executor, 'validate_shared_tree'), patch.object(executor, 'mount_id', return_value=123),
+              patch.object(executor.os, 'fstat', return_value=node),
+              patch.object(executor.os.path, 'lexists', return_value=False),
+              patch.object(executor, 'mapped_view', return_value=92),
+              patch.object(executor, 'installed_core', return_value=core),
+              patch('paperclip_pc01.require_worker_window'),
+              patch('paperclip_native_exec.prepare_checkout') as prepare):
+            select.return_value = {'reservation_id': GENERATION}
+            with self.assertRaisesRegex(ValueError, 'reservation changed'):
+                executor.launch_checkout(session, work, binding, 6, paperclip=marker, resources=resources)
+            core._isolated_mariadb_pin.assert_not_called()
+            select.return_value = {'reservation_id': SESSION}
+            core._require_project_fpm_database.side_effect = ValueError('stale socket')
+            with self.assertRaisesRegex(ValueError, 'stale socket'):
+                executor.launch_checkout(session, work, binding, 6, paperclip=marker, resources=resources)
+            prepare.assert_not_called()
+            core._require_project_fpm_database.side_effect = None
+            executor.launch_checkout(session, work, binding, 6, paperclip=marker, resources=resources)
+            select.assert_called_with('dashboard', project_id=KEY, profile='developer', services=['mariadb'],
+                                      binding=marker['paperclip_binding'], revision=GENERATION)
+            core._require_project_fpm_database.assert_called_with('dashboard', KEY, 'witness')
+            prepare.assert_called_once_with(resources, 92, mapping, marker, readonly=False, mariadb_fd=44)
+
+    def test_native_developer_requires_an_exact_service_selection(self):
         from paperclip_native_exec import MODE
 
         source_fd, view_fd = 91, 92
@@ -106,6 +144,9 @@ class NativeCheckoutTests(unittest.TestCase):
                 ('read-only', {}, True, True),
                 ('developer', {}, True, False),
                 ('developer', {'services': ['browser']}, True, False),
+                ('developer', {'services': ['mariadb']}, True, False),
+                ('read-only', {'database_owner': SESSION, 'services': ['mariadb']}, True, False),
+                ('read-only', {'database_owner': SESSION}, True, True),
                 ('developer', {'services': []}, False, False)):
             with self.subTest(profile=profile, binding=binding, has_resources=has_resources):
                 session = SimpleNamespace(request=lambda: {'profile': profile}, record=work)

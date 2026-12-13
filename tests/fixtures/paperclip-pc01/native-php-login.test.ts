@@ -84,13 +84,15 @@ it("routes a wedge close deadline through one scoped owner stop without killing 
   await expect(waitForProcess(owner.handle)).resolves.toMatchObject({ code: 0, signal: null });
 });
 
-type Scenario = "fixture" | "runner-kill" | "runner-wedge" | "mapped" | "mapped-next";
+type Scenario = "fixture" | "mariadb" | "runner-kill" | "runner-wedge" | "mapped" | "mapped-next";
 const newAssignment = () => ({ companyId: randomUUID(), environmentId: randomUUID(),
   agentId: randomUUID(), projectId: randomUUID() });
 
 const runNative = async (kind: Scenario, assignment = newAssignment()) => {
     const home = join(root, kind, "private");
-    const steps = kind === "fixture" ? phpSteps : ["cat native-mapping-proof.txt"];
+    const steps = kind === "fixture" ? phpSteps : kind === "mariadb" ? [
+      "php artisan migrate --no-interaction --force >/dev/null 2>&1 && php native-db-test.php >/dev/null 2>&1 && echo native-db-ok",
+    ] : ["cat native-mapping-proof.txt"];
     const workspace = await mkdtemp(join(tmpdir(), "native-runner-controller-"));
     const identity = {
       runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(), runId: randomUUID(),
@@ -124,7 +126,9 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
           expect(previous?.output).toContain("Process exited with code 0");
           expect(typeof previous?.output).toBe("string");
           const output = String(previous?.output).replace(/\x1b\[[0-9;]*m/g, "");
-          if (kind !== "fixture") {
+          if (kind === "mariadb") {
+            expect(output.split(/\r?\n/)).toContain("native-db-ok");
+          } else if (kind !== "fixture") {
             expect(output.split(/\r?\n/)).toContain("native-mapped-workspace-only");
           } else {
             expect(output).toContain("php-runtime-ok");
@@ -365,7 +369,7 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
     try {
       await bundle.transport.request("thread/start", { cwd: "/workspace", dynamicTools: [], model: "gpt-5.4" });
       const turn = bundle.transport.request("turn/start", {
-        input: [{ type: "text", text: kind === "fixture" ? "Run the local PHP and Laravel checks." : "Read the mapped workspace marker." }],
+        input: [{ type: "text", text: kind === "fixture" || kind === "mariadb" ? "Run the local PHP and Laravel checks." : "Read the mapped workspace marker." }],
       });
       await Promise.race([toolsExecuted, turn.then(() => toolsExecuted)]);
       expect(step).toBe(steps.length);
@@ -417,6 +421,8 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
       if (kind === "fixture") {
         console.info("PASS two native login-shell calls, command stderr, Git status/diff, PHP runtime, real Artisan child, SQLite and >64 KiB Blade compile (1 test / 12 assertions), exact settlement");
         console.info("PASS stock Runner budget above 120 s and exact early Stop with drained executor");
+      } else if (kind === "mariadb") {
+        console.info("PASS stock Runner, Laravel migration and MariaDB socket write/read, exact Stop and service withdrawal");
       } else if (wedge) {
         console.info("PASS quiet stock Runner survived; native PRP detected SIGSTOP, the checkpoint stayed unsettled, and the owner confirmed physical drain");
       } else if (kind === "runner-kill") {
@@ -438,7 +444,7 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
     }
 };
 
-it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "runner-kill", "runner-wedge"] as const)(
+it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "mariadb", "runner-kill", "runner-wedge"] as const)(
   "runs the installed native Codex path and settles (%s)", async kind => { await runNative(kind); }, 90_000);
 
 it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(

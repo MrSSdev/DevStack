@@ -215,9 +215,15 @@ def validate_record(session_id, record):
                        'invocations', 'source', 'executor'}
     if agent:
         fields_required.add('controller')
+        if isinstance(binding, dict) and 'database_owner' in binding:
+            if 'paperclip_binding' not in record:
+                raise SessionError('Unmanaged database checkout')
+            identifier(binding['database_owner'])
+            fields_required.add('database_owner')
         if isinstance(binding, dict) and 'services' in binding:
             fields_required.add('services')
             if (binding['services'] is None or
+                    (binding['services'] == ['mariadb'] and 'database_owner' not in binding) or
                     binding['services'] != grant_services(request['profile'], binding['services'])):
                 raise SessionError('Invalid bound service selection')
     count, fields = (3, 8) if request['profile'] == PROFILE else (1, 5)
@@ -1511,7 +1517,7 @@ class PendingNativeStart:
     @staticmethod
     def project_grant(task, *, expected_revision=None, allow_read_only=False):
         from paperclip_pc01 import AGENT as PAPERCLIP_AGENT, load_policy
-        from paperclip_project_cap import allows, project_binding, read
+        from paperclip_project_cap import allows, native_services, project_binding, read
 
         policy = load_policy()
         project = policy['projects'].get(task.project_id)
@@ -1532,7 +1538,7 @@ class PendingNativeStart:
         session = lookup(journal, permit['request']['session_id'])
         if (session.entry['state'] != 'authorized' or session.request()['profile'] != profile
                 or session.entry.get('paperclip_binding') != approval or not permitted(session)
-                or session.entry['binding'].get('services', [] if profile == 'read-only' else None) != []
+                or session.entry['binding'].get('services', [] if profile == 'read-only' else None) != native_services(cap)
                 or paperclip_run(session) is not None
                 or session.observe()[0] != 'absent'
                 or os.path.lexists(RUNTIME / session.runtime_directory)):
@@ -1670,7 +1676,8 @@ class PendingNativeStart:
                                 or current.entry.get('paperclip_binding') != marker['paperclip_binding']
                                 or cap['profile'] != self._assignment.profile
                                 or not allows(cap, self._assignment.profile,
-                                              binding=marker['paperclip_binding'], revision=self._cap_revision)
+                                              binding=marker['paperclip_binding'], revision=self._cap_revision,
+                                              service=worker_service(current.entry, marker['mode']))
                                 or state != 'active' or invocation is None or invocation != current.entry['invocation']):
                             raise SessionError('Unexpected native Exec Server invocation')
                         phase = 'exec_peer_cgroup'
@@ -1910,17 +1917,25 @@ class PendingNativeStart:
                 return record_settlement(run_id, self._ending)
 
 
+def worker_service(entry, mode):
+    from paperclip_native_exec import MODE as NATIVE_EXEC
+    from paperclip_pc01 import SERVICE_WORKLOADS
+
+    if mode == NATIVE_EXEC and (entry.get('binding') or {}).get('services') == ['mariadb']:
+        return 'mariadb'
+    return SERVICE_WORKLOADS.get(mode)
+
+
 def paperclip_cap_stop_reason(session, invocation):
     if 'cap_revision' not in invocation:
         return None  # Older markers remain available for lifecycle recovery.
     from paperclip_project_cap import allows_running
-    from paperclip_pc01 import SERVICE_WORKLOADS
 
     request = session.request()
     try:
         binding = invocation.get('paperclip_binding')
         if binding != session.entry.get('paperclip_binding') or not allows_running(
-                request['project_id'], request['profile'], binding, service=SERVICE_WORKLOADS.get(invocation['mode'])):
+                request['project_id'], request['profile'], binding, service=worker_service(session.entry, invocation['mode'])):
             return 'revoked'
         return None
     except ERRORS:
@@ -2385,6 +2400,13 @@ def issue(journal, project_id, generation, agent_id, profile, *, services=None, 
             sum(e['request']['profile'] not in AGENT_PROFILES for e in active) >= MAX_PROOFS):
         raise SessionError('Executor has reached its active session limit')
     registration = current_registration(project_id)
+    if registration.database_owner is not None and (not agent or not paperclip_binding):
+        raise SessionError('Isolated MariaDB checkout requires a managed grant')
+    if services == ['mariadb']:
+        from paperclip_project_cap import allows, read
+        if (registration.database_owner is None or not paperclip_binding
+                or not allows(read(project_id), profile, binding=paperclip_binding, service='mariadb')):
+            raise SessionError('MariaDB requires an explicit project consent')
     if not agent and not FIXTURE.fullmatch(registration.path.name):
         raise SessionError('Expected an explicitly named disposable Laravel registration')
     if installed_core().managed_services.action_pending():
@@ -2522,7 +2544,7 @@ def enqueue(journal, session, identity, binding, *, listener=None, paperclip=Non
 
 def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listener=None,
              read_tools=False, paperclip=None, native_admission=None):
-    from paperclip_pc01 import MANAGED_GRANT_AGENTS, SERVICE_WORKLOADS
+    from paperclip_pc01 import MANAGED_GRANT_AGENTS
 
     if agent_id in MANAGED_GRANT_AGENTS and paperclip is None:
         raise SessionError('Managed Paperclip grants require authenticated Paperclip dispatch')
@@ -2539,7 +2561,7 @@ def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listene
 
         cap_revision = identifier(paperclip.get('cap_revision'))
         binding = paperclip.get('paperclip_binding')
-        service = SERVICE_WORKLOADS.get(paperclip.get('mode'))
+        service = worker_service(session.entry, paperclip.get('mode'))
         if (agent_id not in MANAGED_GRANT_AGENTS or binding != session.entry.get('paperclip_binding')
                 or service is not None and session.entry['binding'].get('services') != [service]
                 or not allows(read(project_id), profile, revision=cap_revision, binding=binding, service=service)):
@@ -2810,7 +2832,8 @@ def activate_paperclip_grant(project, revision, admission_revision, profile):
     from paperclip_native_owner import CONFIG as NATIVE_CONFIG
     from paperclip_pc01 import AGENT as PAPERCLIP_AGENT, REGISTRY_WAIT_SECONDS, load_policy
     from project_isolation_preflight import protected_control
-    from paperclip_project_cap import StaleRevision, allows, project_binding, read, require_project
+    from paperclip_project_cap import (StaleRevision, allows, native_services, project_binding, read,
+                                       require_database, require_project)
 
     project, revision, admission_revision = map(identifier, (project, revision, admission_revision))
     if profile not in AGENT_PROFILES:
@@ -2835,6 +2858,9 @@ def activate_paperclip_grant(project, revision, admission_revision, profile):
         if 'codex_subscription' in policy or cap['profile'] != profile or not allows(cap, profile, binding=binding):
             raise SessionError('Paperclip grant requires the matching current native project cap')
         require_project(project, binding, allow_previous=False)
+        services = native_services(cap)
+        if services:
+            require_database(project, binding)
         journal = Journal()
         candidates = [
             (sid, entry) for sid, entry in journal.records.items()
@@ -2855,13 +2881,13 @@ def activate_paperclip_grant(project, revision, admission_revision, profile):
             verified_binding(current, identity_slot='s', expected_binding=entry['binding'])
             old_profile = entry['request']['profile']
             old_services = entry['binding'].get('services', [] if old_profile == 'read-only' else None)
-            if old_services != [] or entry.get('paperclip_binding') != binding:
+            if old_services not in ([], ['mariadb']) or entry.get('paperclip_binding') != binding:
                 raise SessionError('Withdraw the previous Paperclip grant before activating native access')
-            matching = old_profile == profile
+            matching = old_profile == profile and old_services == services
 
         if not matching:
             granted = start(journal, project, secrets.token_hex(16), PAPERCLIP_AGENT, profile=profile,
-                            services=[] if profile == 'developer' else None)
+                            services=services if profile == 'developer' else None)
             if granted['state'] != 'authorized' or not permitted(lookup(journal, granted['session_id'])):
                 raise SessionError('Paperclip grant could not be confirmed')
         return {'state': 'confirmed', 'project_id': project, 'cap': {'profile': profile, 'revision': revision},
