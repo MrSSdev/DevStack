@@ -35,6 +35,23 @@ the check. The same operation must report the configured model and confirmed
 release, with no project lease or project worker. Use this readiness check as
 the smoke for that bundle after its version change.
 
+## Maintenance startup
+
+Build both the target and the return package with `--canonical-browser
+--maintenance-startup`. For the target include `--owner-recovery`. For the
+return build use the previous native overlay and pin as shown in
+`tests/fixtures/paperclip-pc01/maintenance-startup-ci.sh`. Verify each package
+against its own protected manifest, including the entrypoint, worker and Runner.
+Stop before switching if either package lacks the hook or its verified manifest.
+
+Keep DevStack admission closed and the operator drain quiescent before stopping
+Paperclip. Set `DEVSTACK_PAPERCLIP_START_IDLE=1` in the protected service
+environment for every maintenance start, including a return. Each process
+establishes a fresh idle drain before listening or dispatching work. Require
+health status `ok`, an active drain and zero running work. Idle drain does not
+authorize operator qualification. Leave the variable absent for normal starts
+only after maintenance has been cleared separately.
+
 ## Ordinary task timing
 
 Paperclip controls the native turn timeout (`timeoutSec=0` means no turn

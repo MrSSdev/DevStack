@@ -19,6 +19,7 @@ on:
       - 'tests/fixtures/paperclip-pc01/native-watchdog-ci.py'
       - 'tests/fixtures/paperclip-pc01/mariadb-socket-boundary.py'
       - 'tests/fixtures/paperclip-pc01/paperclip-browser-domain*'
+      - 'tests/fixtures/paperclip-pc01/maintenance-startup*'
 
 permissions:
   contents: read
@@ -293,7 +294,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$TOPIC_SHA"
           bash integrations/paperclip/prepare-native-source.sh "$RUNNER_TEMP/paperclip-browser-source" --canonical-browser
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libnss3-tools python3-venv openssl
+          sudo apt-get install -y --no-install-recommends libnss3-tools python3-venv openssl bubblewrap
           mkdir -p "$RUNNER_TEMP/paperclip-browser-tools"
           (cd "$RUNNER_TEMP/paperclip-browser-tools" && apt-get download nginx && dpkg-deb -x nginx_*.deb .)
           test -x "$RUNNER_TEMP/paperclip-browser-tools/usr/sbin/nginx"
@@ -316,3 +317,6 @@ jobs:
           "$RUNNER_TEMP/paperclip-browser-venv/bin/python" -B "$fixture.py" --self-test
           bash "$fixture-ci.sh" --check-config
           bash "$fixture-ci.sh" "$RUNNER_TEMP/paperclip-browser-source" "$RUNNER_TEMP/paperclip-browser-venv/bin/python"
+
+      - name: Check held startup, return and independent ordinary dispatch
+        run: bash tests/fixtures/paperclip-pc01/maintenance-startup-ci.sh
