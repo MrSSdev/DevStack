@@ -108,8 +108,18 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
       checkCommand('mkdir package-check && cd package-check && composer require psr/log:3.0.2 --prefer-dist'
         + ' --no-interaction --no-plugins --no-scripts', 'downloaded')
         + ' && test -f package-check/vendor/psr/log/src/LoggerInterface.php && echo composer-ok',
+      // A clean install removes Laravel's downloaded Bunny cache. Keep the
+      // same font and weights, resolving them through the public npm grant.
+      checkCommand('npm install --save-dev --save-exact --no-audit --no-fund @fontsource/instrument-sans@5.3.1',
+        'font-package-ok'),
       checkCommand('npm ci --no-audit --no-fund', 'npm-ci-ok'),
-      checkCommand('npm run build', 'built') + ' && test -s public/build/manifest.json && echo vite-build-ok',
+      checkCommand(`test -f node_modules/@fontsource/instrument-sans/400.css &&
+        grep -Fq "bunny('Instrument Sans'" vite.config.js &&
+        ! getent hosts fonts.bunny.net &&
+        sed -i "s/{ bunny }/{ fontsource }/;s/bunny('Instrument Sans'/fontsource('Instrument Sans'/" vite.config.js &&
+        npm run build`, 'built')
+        + ' && test -s public/build/manifest.json && test -n "$(find public/build -name \'*.woff2\' -size +0c -print -quit)"'
+        + ' && echo vite-build-ok',
       checkCommand('php artisan migrate --no-interaction --force', 'migration-ok'),
       checkCommand('php native-db-test.php', 'native-db-ok'),
     ] : ["cat native-mapping-proof.txt"];
@@ -143,7 +153,7 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
         if (step > 0) {
           const previous = message.input.find((item: Record<string, unknown>) =>
             item.type === "function_call_output" && item.call_id === `installed-native-${step - 1}`);
-          const stage = kind === "mariadb" ? ["package-policy-ok", "composer-ok", "npm-ci-ok",
+          const stage = kind === "mariadb" ? ["package-policy-ok", "composer-ok", "font-package-ok", "npm-ci-ok",
             "vite-build-ok", "migration-ok", "native-db-ok"][step - 1] : undefined;
           expect(previous?.output, stage).toContain("Process exited with code 0");
           expect(typeof previous?.output).toBe("string");
