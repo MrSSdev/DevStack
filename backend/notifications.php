@@ -51,6 +51,7 @@ final class DevStackNotices
     public const POST_LOCAL = [
         '/api/login' => 'Session lifecycle; not a journal operation.',
         '/api/logout' => 'Session lifecycle; not a journal operation.',
+        '/api/admin/change-password' => 'Sensitive local credential operation; never journal.',
         '/api/reveal' => 'Sensitive credential disclosure; no persistent event.',
         '/api/paperclip/admin/recover-owner' => 'Sensitive local credential operation; never journal.',
         '/api/notifications/poll' => 'Read/acknowledgement and presence; avoid recursive events.',

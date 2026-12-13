@@ -25,6 +25,7 @@ import { PageHeader } from '@/components/page-header'
 import { DeploymentFooter } from '@/components/deployment-footer'
 import { ExtensionIcon, ExtensionView, type ExtensionNav } from '@/components/extension-view'
 import { LocalAiView } from '@/components/local-ai-view'
+import { AdminPasswordSettings } from '@/components/admin-password-settings'
 import { PaperclipAccountSettings } from '@/components/paperclip-account-settings'
 import { ProjectExtensionCards, useProjectExtensions } from '@/components/project-extension-cards'
 import { ManagedServices, WidgetServiceSettings, type ManagedService } from '@/components/managed-services'
@@ -112,6 +113,7 @@ export function App() {
   const [passwordRequired,setPasswordRequired]=useState(true)
   const [initializing,setInitializing]=useState(true)
   const [loginPassword,setLoginPassword]=useState('')
+  const [passwordChanged,setPasswordChanged]=useState(false)
   // The server sets the theme class in <html> before CSS/JS load.
   // Hydrate React from that exact value to avoid a light-mode flash.
   const [theme,setTheme]=useState<'light'|'dark'>(()=>
@@ -406,7 +408,7 @@ export function App() {
     e.preventDefault();setBusy(true);toast.close('login-error')
     try {
       const info=await request<{authenticated:boolean;csrf:string}>('POST','/api/login',csrf,{password:loginPassword})
-      renewNotificationClient();closingSession.current=false;setDismissedJob(readAcknowledgedJob());setCsrf(info.csrf);setAuthenticated(true);setLoginPassword('');await refresh()
+      renewNotificationClient();closingSession.current=false;setDismissedJob(readAcknowledgedJob());setCsrf(info.csrf);setAuthenticated(true);setLoginPassword('');setPasswordChanged(false);await refresh()
     }catch(e){failLocal(e,'login-error')}finally{setBusy(false)}
   }
   async function logout(){
@@ -650,7 +652,7 @@ export function App() {
   const linkStyle=(active:boolean)=>cn('flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors',active?'bg-primary text-primary-foreground':'text-muted-foreground hover:bg-secondary hover:text-foreground')
 
   if(initializing) return <div className="flex min-h-screen items-center justify-center gap-3 text-sm text-muted-foreground"><RefreshCw className="size-5 animate-spin"/>Uruchamianie DevStack…</div>
-  if(!authenticated) return <div className="flex min-h-screen items-center justify-center bg-background p-6"><div className="w-full max-w-sm space-y-6"><div className="flex justify-center"><img src={brandIcon} alt="" className="size-14"/></div><div className="text-center"><h1 className="text-3xl font-semibold tracking-tight">DevStack</h1><p className="mt-2 text-sm text-muted-foreground">Twoje lokalne środowisko programistyczne.</p></div><Card><CardHeader><CardTitle>Logowanie</CardTitle><CardDescription>Wprowadź hasło panelu ustawione podczas instalacji.</CardDescription></CardHeader><CardContent><form onSubmit={login} className="space-y-3"><Field label="Hasło administratora"><Input type="password" autoComplete="current-password" minLength={1} value={loginPassword} onChange={e=>setLoginPassword(e.target.value)} required autoFocus/></Field><Button className="w-full" type="submit" disabled={busy}>{busy?'Sprawdzanie…':'Zaloguj się'}<ArrowRight/></Button></form></CardContent></Card><p className="text-center text-xs text-muted-foreground"><LockKeyhole className="mr-1 inline size-3"/> Tylko lokalnie · HTTPS · WSL2</p></div></div>
+  if(!authenticated) return <div className="flex min-h-screen items-center justify-center bg-background p-6"><div className="w-full max-w-sm space-y-6"><div className="flex justify-center"><img src={brandIcon} alt="" className="size-14"/></div><div className="text-center"><h1 className="text-3xl font-semibold tracking-tight">DevStack</h1><p className="mt-2 text-sm text-muted-foreground">Twoje lokalne środowisko programistyczne.</p></div><Card><CardHeader><CardTitle>Logowanie</CardTitle><CardDescription>{passwordChanged?'Hasło DevStack zostało zmienione. Zaloguj się nowym hasłem.':'Wprowadź hasło panelu DevStack.'}</CardDescription></CardHeader><CardContent><form onSubmit={login} className="space-y-3"><Field label="Hasło administratora"><Input type="password" autoComplete="current-password" minLength={1} value={loginPassword} onChange={e=>setLoginPassword(e.target.value)} required autoFocus/></Field><Button className="w-full" type="submit" disabled={busy}>{busy?'Sprawdzanie…':'Zaloguj się'}<ArrowRight/></Button></form></CardContent></Card><p className="text-center text-xs text-muted-foreground"><LockKeyhole className="mr-1 inline size-3"/> Tylko lokalnie · HTTPS · WSL2</p></div></div>
   return <div className="min-h-dvh bg-background">
     {navOpen&&<button type="button" aria-label="Zamknij menu" className="fixed inset-0 z-30 bg-black/40 lg:hidden" onClick={()=>setNavOpen(false)}/>}
     <aside ref={navigation} id="main-navigation" inert={!desktop&&!navOpen} role={!desktop&&navOpen?'dialog':undefined} aria-modal={!desktop&&navOpen?true:undefined} aria-label="Menu główne" className={cn('fixed inset-y-0 left-0 z-40 flex w-52 flex-col border-r bg-card px-3 py-3 transition-transform lg:translate-x-0',navOpen?'translate-x-0':'-translate-x-full')}>
@@ -750,6 +752,7 @@ export function App() {
               <p className="text-xs text-muted-foreground">Zmiana trybu logowania (administrator Ubuntu): <code className="break-all">sudo php /opt/devstack/scripts/configure-auth.php --setup</code></p>
             </CardContent>
           </Card>
+          {passwordRequired&&<AdminPasswordSettings csrf={csrf} onChanged={()=>{setPasswordChanged(true);setAuthenticated(false)}}/>}
           <PaperclipAccountSettings csrf={csrf} passwordRequired={passwordRequired}/>
         </section>}
         <section aria-label="Bezpieczeństwo" hidden={settingsTab!=='security'}><div className="space-y-3"><Card><CardHeader><CardTitle>Certyfikat CA w Windows</CardTitle><CardDescription>Publiczny certyfikat mkcert dla Windows.</CardDescription></CardHeader>

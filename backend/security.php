@@ -71,8 +71,15 @@ function devstack_engine_access_allowed(?string $modeFile = null, ?string $allow
 function devstack_is_authenticated(?bool $passwordRequired = null): bool
 {
     if (($passwordRequired ?? devstack_password_required()) === false) return true;
+    return devstack_password_session_matches(devstack_login_binding());
+}
+
+function devstack_password_session_matches(?string $current): bool
+{
+    $bound = $_SESSION['password_login'] ?? null;
     return ($_SESSION['authenticated'] ?? false) === true &&
-        (time() - (int)($_SESSION['last_seen'] ?? 0) < 28800);
+        time() - (int)($_SESSION['last_seen'] ?? 0) < 28800 &&
+        $current !== null && is_string($bound) && hash_equals($current, $bound);
 }
 
 function devstack_password_valid(#[\SensitiveParameter] string $candidate): bool
@@ -87,22 +94,79 @@ function devstack_csrf_valid(mixed $token): bool
         hash_equals($_SESSION['csrf'], $token);
 }
 
+function devstack_login_binding(bool $explicit = false, string $dir = '/etc/devstack'): ?string
+{
+    $mode = @fopen($dir . '/auth.mode', 'rb');
+    $policy = 'required-by-default';
+    if ($mode !== false) {
+        try {
+            $info = fstat($mode);
+            $raw = stream_get_contents($mode, 33);
+            $value = is_string($raw) && strlen($raw) <= 32 ? trim($raw) : '';
+            if ($value === 'disabled') return null;
+            if ($value === 'required' && $info) $policy = $info['dev'] . '/' . $info['ino'] . '/' . $info['ctime'];
+        } finally {
+            fclose($mode);
+        }
+    }
+    if ($explicit && $policy === 'required-by-default') return null;
+    $hash = @file_get_contents($dir . '/auth.hash', false, null, 0, 1025);
+    return is_string($hash) && trim($hash) !== '' && strlen($hash) <= 1024
+        ? hash('sha256', $policy . '/' . $hash) : null;
+}
+
 function devstack_ai_login_binding(): ?string
 {
-    $mode = '/etc/devstack/auth.mode';
-    $hash = @file_get_contents('/etc/devstack/auth.hash');
-    $info = @stat($mode);
-    if (trim((string)@file_get_contents($mode)) !== 'required' || !$info || !is_string($hash) || trim($hash) === '') {
-        return null;
-    }
-    return hash('sha256', $info['dev'] . '/' . $info['ino'] . '/' . $info['ctime'] . '/' . $hash);
+    return devstack_login_binding(explicit: true);
 }
 
 function devstack_ai_admin(): bool
 {
-    $bound = $_SESSION['password_login'] ?? null;
-    $current = devstack_ai_login_binding();
-    return devstack_is_authenticated(true) && is_string($bound) && $current !== null && hash_equals($current, $bound);
+    return devstack_password_session_matches(devstack_ai_login_binding());
+}
+
+function devstack_password_change_input(#[\SensitiveParameter] array $body): bool
+{
+    $current = $body['current_password'] ?? null;
+    $next = $body['new_password'] ?? null;
+    $confirm = $body['confirmation'] ?? null;
+    return count($body) === 3 && is_string($current) && strlen($current) >= 1 && strlen($current) <= 300 &&
+        is_string($next) && strlen($next) >= 14 && strlen($next) <= 200 &&
+        !preg_match('/[\x00-\x1f\x7f]/', $next) && is_string($confirm) && $next === $confirm && $next !== $current;
+}
+
+function devstack_change_panel_password(#[\SensitiveParameter] array $body): never
+{
+    if (!devstack_ai_admin()) {
+        devstack_json(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem administratora.']);
+    }
+    if (!devstack_password_change_input($body)) {
+        devstack_json(422, ['ok' => false, 'error' => 'Nowe hasło musi być inne, zgodne z potwierdzeniem i mieć 14–200 bajtów.']);
+    }
+    if (!devstack_login_limit(reserve: true)) {
+        devstack_json(429, ['ok' => false, 'error' => 'Zbyt wiele prób. Spróbuj za 15 minut.']);
+    }
+    $binding = $_SESSION['password_login'];
+    session_write_close();
+    try {
+        $result = devstack_rpc('change_panel_password', $body + ['binding' => $binding]);
+    } catch (Throwable) {
+        $result = [];
+    }
+    if ($result === ['state' => 'confirmed']) {
+        devstack_login_limit(reset: true);
+        devstack_json(200, ['ok' => true, 'result' => ['state' => 'confirmed']]);
+    }
+    if ($result === ['state' => 'incorrect-current']) {
+        devstack_json(401, ['ok' => false, 'error' => 'Nieprawidłowe aktualne hasło.']);
+    }
+    if ($result === ['state' => 'stale'] || $result === ['state' => 'busy']) {
+        devstack_json(409, ['ok' => false, 'error' => 'Stan logowania się zmienił lub trwa inna zmiana hasła.']);
+    }
+    if ($result === ['state' => 'throttled']) {
+        devstack_json(429, ['ok' => false, 'error' => 'Zbyt wiele prób. Spróbuj za 15 minut.']);
+    }
+    devstack_json(503, ['ok' => false, 'error' => 'Nie potwierdzono zmiany hasła.']);
 }
 
 /**

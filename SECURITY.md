@@ -14,6 +14,14 @@ Choose password authentication during installation. Passwordless mode grants adm
 sudo php /opt/devstack/scripts/configure-auth.php --password
 ```
 
+In password mode, **Ustawienia → Dostęp** lets a signed-in administrator
+change the panel password by entering the current password and confirming
+the new one. The local system helper replaces the protected password hash
+under the same lock used by the terminal tools. After a successful change,
+all previous panel sessions require sign-in, including the initiating
+session. This does not change the Paperclip account. If the result cannot
+be confirmed, check sign-in before trying another change.
+
 ### Framework installers without a panel password
 
 Password authentication is recommended. Installing a framework or updating
