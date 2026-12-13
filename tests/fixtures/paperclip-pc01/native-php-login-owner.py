@@ -1,11 +1,14 @@
 """Credential-free installed PC-01 native PHP regression; disposable CI only."""
 from dataclasses import replace
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import pwd
 import select
 import signal
+import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -16,6 +19,7 @@ from uuid import uuid4
 ROOT = Path('/run/devstack-native-php-ci')
 INSTALLED = Path('/opt/devstack')
 POLICY = Path('/etc/devstack/paperclip-pc01.json')
+SEQUENCE = ROOT / 'mapped' / 'sequence.json'
 
 
 def write_policy(path, policy):
@@ -27,7 +31,7 @@ def write_policy(path, policy):
 def main():
     assert os.geteuid() == 0 and sys.flags.isolated and sys.flags.no_site
     assert Path(__file__).resolve() == ROOT / 'owner.py'
-    assert len(sys.argv) == 2 and sys.argv[1] in ('fixture', 'mapped', 'runner-kill', 'runner-wedge')
+    assert len(sys.argv) == 2 and sys.argv[1] in ('fixture', 'mapped', 'mapped-next', 'cleanup-mapped', 'runner-kill', 'runner-wedge')
     scenario = sys.argv[1]
     kind = 'fixture' if scenario == 'fixture' else 'mapped'
     case_root = ROOT / scenario
@@ -39,7 +43,7 @@ def main():
     from paperclip_project_cap import project_binding, read as read_cap
     from project_executor_sessions import (
         Journal, PendingNativeStart, SESSION_STATE, SessionError, identifier, lookup,
-        paperclip_run, permit_path, read_permit, registry_lock,
+        native_lease_path, paperclip_run, permit_path, read_permit, registry_lock,
     )
     from project_pilot import registered
 
@@ -55,6 +59,32 @@ def main():
     checkout = Path(developer.pw_dir) / 'projects' / slug
     assert not checkout.is_symlink() and (checkout / 'artisan').is_file()
     assert next(Path('/workspace').iterdir(), None) is None
+
+    def controller(*args):
+        return json.loads(subprocess.check_output(
+            ['/usr/bin/python3', '-I', '-S', str(INSTALLED / 'daemon/project_executor_sessions.py'), *args],
+            timeout=25))
+
+    def remove_fixture_grant():
+        controller('grant', 'none', project, pilot.AGENT)
+        assert read_permit(permit_path(project, pilot.AGENT)) is None
+        POLICY.unlink()
+        if scenario in ('mapped', 'mapped-next', 'cleanup-mapped'):
+            SEQUENCE.unlink(missing_ok=True)
+
+    def saved_sequence():
+        return pilot.json_object(pilot.protected_bytes(SEQUENCE, 8192))
+
+    # The outer disposable hosted fixture may clean up if the test controller
+    # fails after the first successful turn, before its successor can start.
+    if scenario == 'cleanup-mapped':
+        saved = saved_sequence()
+        current = pilot.json_object(pilot.protected_bytes(POLICY, 4096))
+        assert saved['project_id'] == project
+        assert (current['company_id'], current['agent_id']) == (saved['company_id'], saved['agent_id'])
+        assert list(current['projects'].values()) == [project]
+        remove_fixture_grant()
+        return
 
     requested = pilot.json_object(sys.stdin.buffer.readline(16_385))
     assert set(requested) == {'identity', 'ticket', 'connectUrl', 'runnerVersion', 'originPort', 'leaseExpiresAt', 'scope'}
@@ -80,7 +110,7 @@ def main():
     assert set(scope) == {'companyId', 'environmentId', 'issueId', 'runId', 'agentId', 'projectId'}
     assert scope['runId'] == identity['runId']
     task = pilot.NativeTaskAssignment(pilot.uuid(scope['companyId']), pilot.uuid(scope['environmentId']),
-                                      identity['environmentLeaseId'], 'installed-native-php', scope['runId'],
+                                      identity['environmentLeaseId'], pilot.uuid(identity['normalizedSessionId']), scope['runId'],
                                       pilot.uuid(scope['issueId']), pilot.uuid(scope['agentId']),
                                       pilot.uuid(scope['projectId']), read_only=False)
     generation = str(uuid4())
@@ -108,28 +138,49 @@ def main():
         os.fchown(file.fileno(), account.pw_uid, account.pw_gid)
         file.write(config)
 
-    def controller(*args):
-        return json.loads(subprocess.check_output(
-            ['/usr/bin/python3', '-I', '-S', str(INSTALLED / 'daemon/project_executor_sessions.py'), *args],
-            timeout=25))
-
     policy = {'api_port': 3443, 'api_cert_sha256': '0' * 64, 'company_id': task.company_id,
               'agent_id': task.agent_id, 'projects': {task.project_id: project}, 'late_write_issue_ids': []}
-    write_policy(POLICY, policy)
+    previous = None
+    permit_file = permit_path(project, pilot.AGENT)
+
+    def permit_digest():
+        return sha256(pilot.protected_bytes(permit_file, 65_536)).hexdigest()
+
+    if scenario == 'mapped-next':
+        previous = saved_sequence()
+        assert (previous['project_id'], previous['company_id'], previous['agent_id'], previous['environment_id']) == (
+            project, task.company_id, task.agent_id, task.environment_id)
+        assert pilot.json_object(pilot.protected_bytes(POLICY, 4096)) == policy
+        assert all(previous[key] != value for key, value in {
+            'run_id': task.run_id, 'task_id': task.task_id, 'lease_id': task.lease_id,
+            'issue_id': task.issue_id, 'runner_id': identity['runnerInstanceId'],
+        }.items())
+    else:
+        write_policy(POLICY, policy)
+
+    keep_grant = False
     try:
-        granted = controller('grant', 'developer', project, uuid4().hex, pilot.AGENT, '--services', '')
-        sid = granted['session_id']
-        with registry_lock():
-            revision = read_cap(project)['revision']
-        capped = controller('set-paperclip-project-cap', project, revision, 'developer')
+        if previous is None:
+            granted = controller('grant', 'developer', project, uuid4().hex, pilot.AGENT, '--services', '')
+            sid = granted['session_id']
+            with registry_lock():
+                revision = read_cap(project)['revision']
+            cap_revision = controller('set-paperclip-project-cap', project, revision, 'developer')['cap']['revision']
+        else:
+            sid, cap_revision = previous['session_id'], previous['cap_revision']
         with registry_lock():
             bound = project_binding(project, pilot.load_policy())
             cap = read_cap(project)
             permit = read_permit(permit_path(project, pilot.AGENT))
             assert bound and cap['binding'] == bound and cap['profile'] == 'developer'
-            assert cap['revision'] == capped['cap']['revision']
+            assert cap['revision'] == cap_revision
             assert permit['paperclip_binding'] == bound and permit['binding']['path'] == str(checkout)
             assert (permit['request']['project_id'], permit['request']['session_id']) == (project, sid)
+            permit_fingerprint = permit_digest()
+            grant_generation = permit['request']['generation']
+            if previous is not None:
+                assert permit_fingerprint == previous['permit_digest']
+                assert grant_generation == previous['generation']
         reservation = PendingNativeStart(task, generation, deadline=time.monotonic() + 15,
                                          lease_deadline_ns=lease_deadline_ns, lifetime_owner=lifetime_owner)
         count = 0
@@ -206,6 +257,7 @@ def main():
                     assert marker is not None and marker['run_id'] == task.run_id
                     assert marker['deadline'] == lease_deadline_ns
                     cgroup = Path('/sys/fs/cgroup' + session.cgroup)
+                    lease_path = native_lease_path(marker)
                     if lifetime_owner is not None:
                         owner_unit, invocation = lifetime_owner
                         assert (marker['native_owner_unit'], marker['native_owner_invocation']) == lifetime_owner
@@ -214,7 +266,7 @@ def main():
                         properties = dict(line.split('=', 1) for line in output.splitlines())
                         assert properties['RuntimeMaxUSec'] == 'infinity'
                         assert owner_unit in properties['BindsTo'].split() and owner_unit in properties['After'].split()
-                print(json.dumps({'kind': 'runner', 'pid': runner.pid}), flush=True)
+                print(json.dumps({'kind': 'runner', 'pid': runner.pid, 'runId': task.run_id}), flush=True)
                 if wedge:
                     until = time.monotonic() + 6
                     while not native.owns_prp_listener(runner):
@@ -223,6 +275,19 @@ def main():
                     print(json.dumps({'kind': 'ingress-ready'}), flush=True)
                 command = wait_command()
                 assert 'populated 1' in (cgroup / 'cgroup.events').read_text().splitlines()
+                if previous is not None and command == b'check-stale\n':
+                    # The second real tool already ran. A historical Stop must
+                    # return its own receipt without retiring this Runner or lease.
+                    assert witnessed.is_set() and runner.poll() is None and lease_path.is_socket()
+                    assert controller('stop-paperclip', sid, previous['run_id']) == previous['receipt']
+                    with registry_lock():
+                        assert paperclip_run(lookup(Journal(), sid)) == marker
+                        assert permit_digest() == permit_fingerprint
+                    assert runner.poll() is None and lease_path.is_socket()
+                    assert 'populated 1' in (cgroup / 'cgroup.events').read_text().splitlines()
+                    assert pilot.read_settlement(task.run_id, sid) is None
+                    print(json.dumps({'kind': 'stale-stop-observed', 'runId': task.run_id}), flush=True)
+                    command = wait_command()
                 if scenario in ('runner-kill', 'runner-wedge'):
                     assert command == scenario.encode('ascii') + b'\n'
                     assert runner.poll() is None and witnessed.is_set()
@@ -255,16 +320,32 @@ def main():
         # executor first. Only then may the owner acknowledge settlement.
         receipt = reservation.stop()
         assert (receipt['run_id'], receipt['settlement'], receipt['outcome']) == (task.run_id, 'confirmed', 'stopped')
-        assert not cgroup.exists()
+        assert not cgroup.exists() and not lease_path.exists()
+        assert (receipt['session_id'], receipt['generation']) == (sid, grant_generation)
         assert not (SESSION_STATE / ('session-' + sid) / 'paperclip-lease.sock').exists()
         with registry_lock():
             assert paperclip_run(lookup(Journal(), sid)) is None
         assert runner.poll() is not None and count == 1
         assert witnessed.is_set(), 'synthetic input was not confirmed in the stock App Server'
         assert not (host.codex_home / 'auth.json').exists()
+        if scenario == 'fixture':
+            setting = checkout / 'config/devstack_native_fixture.php'
+            database = checkout / 'database/devstack-native-fixture.sqlite'
+            for restored in (setting, database):
+                info = restored.lstat()
+                assert stat.S_ISREG(info.st_mode)
+                assert (info.st_uid, info.st_gid) == (developer.pw_uid, developer.pw_gid)
+            assert setting.read_bytes() == b"<?php return ['label' => 'native-edited'];\n"
+            sqlite = sqlite3.connect(database.as_uri() + '?mode=ro', uri=True)
+            try:
+                assert sqlite.execute('SELECT value FROM fixture').fetchall() == [(203,)]
+            finally:
+                sqlite.close()
         if scenario.startswith('runner-'):
             assert runner.returncode == -signal.SIGKILL
-        if scenario == 'mapped':
+        if scenario == 'mapped-next':
+            assert pilot.read_settlement(previous['run_id'], sid) == previous['receipt']
+            assert permit_digest() == permit_fingerprint
             # Replace only the disposable protected config. Do not update the
             # old cap and permit: a different UUID must not inherit them.
             replacement = str(uuid4())
@@ -289,12 +370,22 @@ def main():
                     raise AssertionError('Remapped native task gained access without a new cap')
                 assert not pilot.ledger_path(run).exists()
             print(json.dumps({'kind': 'mapping-fenced'}), flush=True)
-        print(json.dumps({'kind': 'settled'}), flush=True)
+        if scenario == 'mapped':
+            with registry_lock():
+                assert read_cap(project)['revision'] == cap_revision
+                assert permit_digest() == permit_fingerprint
+            write_policy(SEQUENCE, {
+                'project_id': project, 'company_id': task.company_id, 'agent_id': task.agent_id,
+                'environment_id': task.environment_id, 'session_id': sid, 'generation': grant_generation,
+                'cap_revision': cap_revision, 'permit_digest': permit_fingerprint, 'receipt': receipt,
+                'run_id': task.run_id, 'task_id': task.task_id, 'lease_id': task.lease_id,
+                'issue_id': task.issue_id, 'runner_id': identity['runnerInstanceId'],
+            })
+            keep_grant = True
+        print(json.dumps({'kind': 'settled', 'runId': task.run_id}), flush=True)
     finally:
-        try:
-            controller('grant', 'none', project, pilot.AGENT)
-        finally:
-            POLICY.unlink()
+        if not keep_grant:
+            remove_fixture_grant()
 
 
 if __name__ == '__main__':
