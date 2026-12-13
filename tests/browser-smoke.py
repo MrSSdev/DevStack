@@ -274,6 +274,10 @@ class BrowserAcceptance(unittest.TestCase):
         # No shell project provisioning or fake backend. Exact fixture
         # resources live only for this disposable hosted runner.
         self.assertNotRegex(pathlib.Path('/proc/sys/kernel/osrelease').read_text().lower(), r'microsoft|wsl')
+        self.assertEqual(os.environ.get('DEVSTACK_BROWSER_GROUP'), 'isolated-mariadb')
+        import platform
+        image = platform.freedesktop_os_release()
+        self.assertEqual((image['ID'], image['VERSION_ID']), ('ubuntu', '26.04'))
         slug = 'browser-db-' + secrets.token_hex(4)
         self.goto('new')
         form = self.page.locator('#new-project-form')
@@ -296,25 +300,185 @@ class BrowserAcceptance(unittest.TestCase):
         result = response.json()
         self.assertTrue(result['ok'])
         expected_job = result['result']['job_id']
-        self.assertRegex(expected_job, r'^[0-9a-f]{32}$')
-        deadline = time.monotonic() + 780
-        while time.monotonic() < deadline:
-            current = self.context.request.get(BASE + '/api/state').json()['result']
-            job = current['engine_job']
-            if job and job['id'] == expected_job and job['state'] in ('succeeded','failed'):
-                self.assertEqual(job['state'], 'succeeded', 'Normal Laravel installer did not verify migrations')
-                break
-            self.page.wait_for_timeout(500)
-        else:
-            self.fail('No terminal receipt for the job created by the web form')
-        project = next(p for p in current['projects'] if p['slug'] == slug)
+        options = response.request.post_data_json.get('installer_options') or {}
+
+        def installed(job_id, target):
+            self.assertRegex(job_id, r'^[0-9a-f]{32}$')
+            deadline = time.monotonic() + 780
+            while time.monotonic() < deadline:
+                current = self.context.request.get(BASE + '/api/state').json()['result']
+                job = current['engine_job']
+                if job and job['id'] == job_id and job['state'] in ('succeeded','failed'):
+                    self.assertEqual(job['state'], 'succeeded', 'Normal Laravel installer did not verify migrations')
+                    break
+                self.page.wait_for_timeout(500)
+            else:
+                self.fail('No terminal receipt for the job created by the web form')
+            return next(p for p in current['projects'] if p['slug'] == target)
+
+        project = installed(expected_job, slug)
         self.assertEqual((project['isolated_database'], project['isolated_https'], project['engine_status']),
                          (True, True, 'ready'))
         self.assertNotIn('isolated_database_owner', project)
+        self.assertNotIn('isolated_database_run_boot', project)
         self.assertNotIn('password', project)
         check = self.post('/api/projects/test-db', {'slug':slug}).json()
         self.assertTrue(check['ok'], 'Installed API failed the scoped Unix FPM socket read/write check')
         self.assertIn('gniazdo izolowanego PHP',check['result']['message'])
+
+        # Installed code only. The runner supplies a previous boot ID in this one
+        # protected registration, never in the kernel or the live database pin.
+        def fixture(step):
+            result = subprocess.run(['/usr/bin/sudo', '-n', '/usr/bin/python3', '-I', '-S', '-B', '-',
+                                     step, slug, expected_job], text=True, capture_output=True, timeout=60, input=r"""
+import hashlib, json, os, pathlib, re, secrets, subprocess, sys, time, uuid
+sys.pycache_prefix = '/dev/null'
+sys.path.insert(0, '/opt/devstack/daemon')
+import devstackd as d
+import project_pilot as pilot
+from project_lifecycle import stop_component, unit_state
+from project_isolation_preflight import read_control_json as read
+from project_registered_executor import runtime_invocation
+
+step, slug, owner = sys.argv[1:]
+assert re.fullmatch('browser-db-[0-9a-f]{8}', slug) and re.fullmatch('[0-9a-f]{32}', owner)
+assert not re.search('microsoft|wsl', os.uname().release, re.I)
+boot = pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+previous = str(uuid.uuid5(uuid.NAMESPACE_DNS, slug + '.test'))
+assert previous != boot
+intent = 'isolated_database_run_boot'
+failed, legacy = slug + '-failed', slug + '-legacy'
+held = d._held_database_path(failed)
+proof = None
+
+def starts(unit):
+    # Only PID 1's UNIT_STARTED metadata, never journal messages.
+    raw = subprocess.check_output(['/usr/bin/journalctl', '-b', '-q', '--no-pager', '-o', 'json',
+        '--output-fields=INVOCATION_ID', '_PID=1', 'UNIT=' + unit,
+        'MESSAGE_ID=39f53479d3a045ac8e11786248231fbf'], timeout=5)
+    return [json.loads(row)['INVOCATION_ID'] for row in raw.splitlines()]
+
+def absent():
+    for part in (pair.php, pair.http):
+        deadline = time.monotonic() + 4
+        while unit_state(part) != 'absent' or os.path.lexists(pilot.runtime_dir(key, part.kind)):
+            assert time.monotonic() < deadline
+            time.sleep(.1)
+    assert pair.status() == 'stopped'
+
+with pilot.registry_lock():
+    state = read(d.STATE_FILE)
+    spec, key, account = pilot.registered(slug)
+    assert account.pw_uid == int(os.environ['SUDO_UID']) > 0
+    assert d._registered_isolated_database(slug, project_id=key)['reservation_id'] == owner
+    project = state[slug]
+    assert project['domain'] == slug + '.test' and 'isolation_publish_pending' not in project
+    assert d.isolated_route_matches(slug, key, d.project_host_configs(slug, project, key)[1])
+    assert not d.engine_busy() and not d.managed_services.action_pending()
+    pair = pilot.pair_for(spec, key)
+    if step == 'negative':
+        assert project[intent] == boot and pair.status() == 'running'
+        php = runtime_invocation(pair.php.unit)
+        with pair.locked():
+            stop_component(pair.http)
+        assert pair.status() == 'degraded'
+        counts_before = [len(starts(unit)) for unit in pair.units]
+        for stamp in (previous, boot):
+            project[intent] = stamp
+            d.write_json_atomic(d.STATE_FILE, state)
+            snapshot = {}
+            d.recover_registered_mariadb_sites(snapshot)
+            assert (key, owner) in snapshot['attempted'] and read(d.STATE_FILE) == state
+            if stamp == previous:
+                assert pair.status() == 'degraded' and runtime_invocation(pair.php.unit) == php
+                assert pair.stop() == 'stopped'
+            absent()
+        assert [len(starts(unit)) for unit in pair.units] == counts_before
+    elif step == 'seed':
+        absent()
+        assert project[intent] == boot
+        project[intent] = previous
+        d.write_json_atomic(d.STATE_FILE, state)
+    elif step == 'waiting':
+        absent()
+        assert project[intent] == previous
+    elif step == 'restored':
+        assert project[intent] == boot
+        with d._isolated_mariadb_pin() as (_, witness):
+            d._require_project_fpm_database(slug, key, witness)
+    elif step == 'stop':
+        assert project[intent] == boot and pair.status() == 'running'
+        assert pilot.control('stop', slug)['status'] == 'stopped'
+        assert read(d.STATE_FILE)[slug][intent] is None
+        absent()
+    elif step == 'dark':
+        assert project[intent] is None
+        absent()
+    elif step in ('fail', 'retained'):
+        assert project[intent] is None and failed not in state
+        absent()
+        assert not os.path.lexists(d.ENGINE_DB_FILE)
+        if step == 'fail':
+            # Enter at the reservation boundary with an already occupied
+            # synthetic destination. The real developer scaffold must refuse it.
+            prior = read(d.ENGINE_JOB_FILE, confidential=True)
+            assert prior['id'] == owner and prior['state'] == 'succeeded' and prior['slug'] == slug
+            assert not os.path.lexists(held) and failed not in read(d.SECRET_FILE, confidential=True)
+            occupied = pathlib.Path(account.pw_dir) / 'projects' / failed
+            assert occupied.resolve(strict=True) == occupied and occupied.stat().st_uid == account.pw_uid
+            assert occupied.is_dir() and not any(occupied.iterdir())
+            request = dict(slug=failed, engine='laravel', webroot='public', database=True,
+                           https=True, database_transport='isolated-unix')
+            job = dict(id=secrets.token_hex(16), project_id=d.new_project_id(state), action='create',
+                       engine='laravel', slug=failed, installer_uid=account.pw_uid, request=request)
+            job.update(state='preparing', message='CI')
+            d.write_json_atomic(d.ENGINE_JOB_FILE, job)
+            name, user, password = d.reserve_engine_database(job, isolated=True)
+            original = read(d.ENGINE_DB_FILE, confidential=True)
+            raw = d.ENGINE_DB_FILE.read_bytes()
+            d.start_engine_phase(job, 'scaffolding', 'scaffold', [failed, 'none', 'mariadb'], 'CI',
+                dict(url='https://' + failed + '.test', database_transport='isolated-unix',
+                     db_name=name, db_user=user, db_password=password, installer_options={}))
+            deadline = time.monotonic() + 30
+            while d.engine_busy() and time.monotonic() < deadline:
+                d.poll_engine_results()
+                time.sleep(.1)
+            terminal = read(d.ENGINE_JOB_FILE, confidential=True)
+            assert terminal['state'] == 'failed' and terminal['slug'] == failed and terminal['log']
+            assert terminal['id'] == job['id'] == original['id'] and terminal['engine'] == 'laravel'
+            assert terminal['project_id'] == job['project_id'] and terminal['installer_uid'] == account.pw_uid
+            assert not os.path.lexists(d.ENGINE_DB_FILE) and d.engine_database_record(job, confidential=True) == original
+            assert held.read_bytes() == raw
+        claim = read(held, confidential=True)
+        assert claim['slug'] == failed and claim['phase'] == 'ready' and claim['transport'] == 'isolated-unix'
+        assert claim['installer_uid'] == account.pw_uid and claim['project_id'] != key and claim['id'] != owner
+        with d._isolated_mariadb_pin(expected=claim['socket_witness']):
+            credentials = read(d.SECRET_FILE, confidential=True)
+            assert failed not in credentials and failed not in read(d.STATE_FILE)
+            assert claim['password'] != credentials[slug]['password']
+            if step == 'retained':
+                other = state[legacy]
+                assert 'isolated_database_owner' not in other and other['project_id'] != claim['project_id']
+                assert other['engine_status'] == 'ready' and other['database'] is True
+                assert (other['db_name'], other['db_user']) == d.db_identifiers(legacy)
+                assert other['db_name'] != claim['name'] and other['db_user'] != claim['user']
+                assert credentials[legacy]['password'] != claim['password']
+        proof = hashlib.sha256(held.read_bytes()).hexdigest()
+    else:
+        raise ValueError('unknown fixture stage')
+    counts = []
+    for unit in (*pair.units, 'mariadb.service'):
+        events = starts(unit)
+        assert events and len(events) == len(set(events))
+        if step == 'restored':
+            assert events[-1] == runtime_invocation(unit)
+        counts.append(len(events))
+    print(json.dumps([counts, proof]))
+""")
+            self.assertTrue(result.returncode == 0 and 'recovery deferred' not in result.stderr,
+                            'Installed MariaDB fixture refused stage ' + step)
+            return json.loads(result.stdout)
+
         name = slug + '.test'
         # The installed API test is not a PHP-FPM query. In this disposable
         # project only, exercise Laravel's real scoped PDO connection from a
@@ -355,12 +519,7 @@ class BrowserAcceptance(unittest.TestCase):
                 return subprocess.check_output(['/usr/bin/systemctl','show','--property=InvocationID',
                                                 '--value',service], text=True, timeout=4).strip()
 
-            before = invocation('mariadb.service')
-            core = invocation('devstackd.service')
-            self.assertRegex(before, r'^[0-9a-f]{32}$')
-            self.assertRegex(core, r'^[0-9a-f]{32}$')
-            try:
-                assert_pdo_inside_fpm()
+            def stop_database():
                 stopped = self.post('/api/services/control', {'service':'mariadb','action':'stop','confirmed':True})
                 self.assertEqual(stopped.status, 200)
                 self.assertTrue(stopped.json()['result']['accepted'])
@@ -375,12 +534,15 @@ class BrowserAcceptance(unittest.TestCase):
                     self.fail('Optional MariaDB stop was not confirmed')
                 self.assertEqual(invocation('devstackd.service'),core)
                 self.assertFalse(self.post('/api/projects/test-db',{'slug':slug}).json()['ok'])
+
+            def http_status():
                 outage = subprocess.run(['/usr/bin/curl','--silent','--max-time','8',
                                          '--resolve',name+':443:127.0.0.1','--output','/dev/null',
                                          '--write-out','%{http_code}','https://' + name + '/' + route],
                                         capture_output=True, check=True, timeout=9)
-                self.assertIn(outage.stdout, (b'500', b'502', b'503', b'504'),
-                              'Registered FPM must not succeed while the optional endpoint is down')
+                return outage.stdout
+
+            def start_database():
                 started = self.post('/api/services/control', {'service':'mariadb','action':'start','confirmed':True})
                 self.assertEqual(started.status, 200)
                 self.assertTrue(started.json()['result']['accepted'])
@@ -395,13 +557,94 @@ class BrowserAcceptance(unittest.TestCase):
                 else:
                     self.fail('Registered isolated FPM did not bind the replacement MariaDB invocation')
                 self.assertEqual(invocation('devstackd.service'),core)
+
+            def restart_core_while_dark(database):
+                old = invocation('devstackd.service')
+                subprocess.run(['/usr/bin/sudo', '-n', '/usr/bin/systemctl', 'restart', 'devstackd.service'],
+                               capture_output=True, check=True, timeout=40)
+                new = invocation('devstackd.service')
+                self.assertTrue(re.fullmatch('[0-9a-f]{32}', new) and new != old)
+                # Type=simple can be active before the first RPC. Observe two
+                # complete recovery intervals after the first successful read.
+                for _ in range(60):
+                    if self.context.request.get(BASE + '/api/services/status', timeout=5000).status == 200:
+                        break
+                    self.page.wait_for_timeout(250)
+                else:
+                    self.fail('Core did not resume after restart')
+                self.page.wait_for_timeout(7500)
+                status = self.context.request.get(BASE + '/api/services/status', timeout=5000).json()['result']
+                self.assertEqual(status['services']['mariadb'], database)
+                self.assertFalse(status['service_action_pending'])
+                self.assertEqual(invocation('devstackd.service'), new)
+                self.assertFalse(self.post('/api/projects/test-db', {'slug':slug}).json()['ok'])
+                self.assertIn(http_status(), (b'502', b'503', b'504'))
+                return new
+
+            before = invocation('mariadb.service')
+            core = invocation('devstackd.service')
+            self.assertRegex(before, r'^[0-9a-f]{32}$')
+            self.assertRegex(core, r'^[0-9a-f]{32}$')
+            try:
                 assert_pdo_inside_fpm()
+                stop_database()
+                self.assertIn(http_status(), (b'500', b'502', b'503', b'504'),
+                              'Registered FPM must not succeed while the optional endpoint is down')
+                start_database()
+                assert_pdo_inside_fpm()
+
+                # Preserve the running-pair rebind above. Only now simulate a
+                # previous boot, with both real transient units collected.
+                self.page.goto('about:blank')
+                before = invocation('mariadb.service')
+                baseline, _ = fixture('negative')
+                stop_database()
+                self.assertEqual(fixture('seed')[0], baseline)
+                core = restart_core_while_dark('inactive')
+                self.assertEqual(fixture('waiting')[0], baseline)
+                start_database()
+                assert_pdo_inside_fpm()
+                self.page.wait_for_timeout(7500)
+                recovered = [count + 1 for count in baseline]
+                self.assertEqual(fixture('restored')[0], recovered)
+                self.assertEqual(invocation('devstackd.service'), core)
+                assert_pdo_inside_fpm()
+                self.assertEqual(fixture('stop')[0], recovered)
+                restart_core_while_dark('active')
+                self.assertEqual(fixture('dark')[0], recovered)
             finally:
                 file.seek(0)
                 self.assertTrue(file.read(len(original)+len(code)+1) == original+code,
                                 'Fixture route changed concurrently; will not overwrite it')
                 file.truncate(len(original))
 
+        # The directory belongs to this runner and must stay empty. A refused
+        # retry must be due to the protected claim, not this directory.
+        failed, legacy = slug + '-failed', slug + '-legacy'
+        occupied = root.parent / failed
+        occupied.mkdir(mode=0o700)
+        _, digest = fixture('fail')
+        self.assertTrue(isinstance(digest, str) and len(digest) == 64)
+        occupied.rmdir()
+        ordinary = dict(database=True, https=True, webroot='public', engine='laravel', starter_kit='none')
+        for engine in ('none', 'laravel'):
+            retry = dict(ordinary, engine=engine, slug=failed, name=failed, domain=failed + '.test')
+            refused = self.post('/api/projects', retry)
+            self.assertEqual(refused.status, 422)
+            self.assertTrue(refused.json().get('error') == 'Ten projekt ma zachowana rezerwacje izolowanej MariaDB.')
+            self.assertFalse(os.path.lexists(occupied))
+        # Use the normal framework installer so the global reservation slot is
+        # actually exercised (engine=none would skip it).
+        if 'assets' in options:
+            ordinary['installer_options'] = {'assets':'no'}
+        created = self.post('/api/projects', dict(ordinary, slug=legacy, name=legacy, domain=legacy + '.test'))
+        self.assertEqual(created.status, 200)
+        neighbor = installed(created.json()['result']['job_id'], legacy)
+        self.assertTrue(neighbor['database'] and not neighbor['isolated_https'] and not neighbor.get('isolated_database'))
+        self.assertTrue(self.post('/api/projects/test-db', {'slug':legacy}).json()['ok'])
+        final_counts, retained = fixture('retained')
+        self.assertTrue(retained == digest, 'Legacy installer changed the retained claim')
+        self.assertEqual(final_counts, recovered)
 
     def test_01_real_project_and_all_views(self):
         response = self.post('/api/projects', dict(slug='browser-fixture', name='Browser fixture', domain='browser-fixture.test', webroot='public', database=True, https=True, local_mail=True, engine='none', starter_kit='none', installer_options={}))
