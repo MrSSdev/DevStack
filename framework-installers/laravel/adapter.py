@@ -226,8 +226,15 @@ def rewrite_environment(original: str, values: dict[str, str]) -> str:
 def environment_values(settings: Any) -> dict[str, str]:
     if not isinstance(settings, dict) or not isinstance(settings.get("url"), str) or not URL.fullmatch(settings["url"]):
         raise AdapterError("Invalid application URL.")
-    if set(settings) - {"local_mail"} not in ({"url"}, {"url", "db_name", "db_user", "db_password"}):
+    keys = set(settings) - {"local_mail"}
+    database_keys = {"url", "db_name", "db_user", "db_password"}
+    if keys not in ({"url"}, database_keys, database_keys | {"database_transport"}):
         raise AdapterError("Invalid application configuration.")
+    isolated_db = "database_transport" in settings
+    if isolated_db and (settings["database_transport"] != "isolated-unix"
+                        or not settings["url"].startswith("https://")
+                        or settings.get("local_mail", False) is not False):
+        raise AdapterError("Invalid isolated database configuration.")
     local_mail = settings.get("local_mail", False)
     if not isinstance(local_mail, bool):
         raise AdapterError("Invalid local mail option.")
@@ -245,6 +252,14 @@ def environment_values(settings: Any) -> dict[str, str]:
         values.update(DB_CONNECTION="mariadb", DB_HOST="127.0.0.1", DB_PORT="3306",
                       DB_DATABASE=settings["db_name"], DB_USERNAME=settings["db_user"],
                       DB_PASSWORD=settings["db_password"])
+        if isolated_db:
+            if not (re.fullmatch(r"iso[a-z0-9]{1,29}", settings["db_name"])
+                    and settings["db_user"] == "isu" + settings["db_name"][3:]):
+                raise AdapterError("Invalid isolated database configuration.")
+            # This opt-in profile has one stock socket, not a configurable
+            # address or a TCP fallback. Override stale dotenv URL defaults.
+            values.update(DB_HOST="localhost", DB_SOCKET="/run/mysqld/mysqld.sock",
+                          DB_URL="null", DATABASE_URL="null")
     return values
 
 
@@ -435,6 +450,8 @@ class LaravelAdapter:
                   "installer_options": resolve_installer_options(kit, fields, selected)}
         if local_mail:
             result["local_mail"] = True
+        if settings.get("database_transport") == "isolated-unix":
+            result["database_transport"] = "isolated-unix"
         return result
 
     def configure(self, slug: str, settings: dict[str, Any]) -> dict[str, Any]:

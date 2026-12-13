@@ -112,7 +112,17 @@ def registration(cfg, registry, slug):
     spec['isolated'] = 'isolation_id' in record
     if spec['isolated'] and record['isolation_id'] != record['project_id']:
         raise ValueError('Isolated route registration mismatch')
-    if not supports_isolated_https(spec['webroot'], spec['settings']):
+    if 'isolated_database_owner' in record:
+        owner = record['isolated_database_owner']
+        settings = spec['settings']
+        if (not isinstance(owner, str) or not PROJECT_ID.fullmatch(owner) or not spec['isolated']
+                or record.get('engine') != 'laravel' or spec['webroot'] != 'public'
+                or settings.get('https') is not True or settings.get('database') is not True
+                or settings.get('local_mail', False) is not False
+                or settings.get('overrides') or settings.get('extra_locations')):
+            raise ValueError('Invalid registered isolated MariaDB hosting')
+        spec['isolated_database'] = True
+    elif not supports_isolated_https(spec['webroot'], spec['settings']):
         raise ValueError('Preview requires standard HTTPS/public without MariaDB or custom Nginx rules')
     account = pwd.getpwnam(spec['developer'])
     if account.pw_uid == 0 or account.pw_gid == 0 or account.pw_dir != '/home/' + account.pw_name:
@@ -326,6 +336,29 @@ def prepare_runtime(project_id, kind):
                         os.close(fd)
         launch_stage('runtime-argv')
         args = active.argv(sources)
+        if kind == 'php' and spec.get('isolated_database') is True:
+            # Only the registered PHP unit, never nginx, receives the one
+            # witnessed socket. Check the extra Core sources only for this
+            # branch: ordinary mounts keep their standalone launcher contract.
+            import importlib.util
+            core_file = INSTALLED.with_name('devstackd.py')
+            for path in (core_file, core_file.with_name('managed_services.py'),
+                         INSTALLED.parents[1] / 'framework-installers/common.py'):
+                protected_parents(path)
+                protected_control(path, directory=False)
+            core_spec = importlib.util.spec_from_file_location('devstack_pilot_database_core', core_file)
+            core = importlib.util.module_from_spec(core_spec)
+            core_spec.loader.exec_module(core)
+            with core._project_fpm_database_pin(spec['slug'], project_id=project_id) as (database, witness):
+                fd = os.dup(database)
+                sources.fds.append(fd)
+                insert = args.index('--')
+                args[insert:insert] = ['--ro-bind-fd', str(fd), str(core.ISOLATED_MARIADB_SOCKET)]
+                stamp_fd = os.open(active.config.parent / 'mariadb-socket.json',
+                                   os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+                with os.fdopen(stamp_fd, 'w') as stamp:
+                    json.dump({'project_id': project_id, 'invocation': os.environ['INVOCATION_ID'],
+                               'socket': witness}, stamp)
         yield args, sources, mapping
     finally:
         sources.close()
@@ -405,9 +438,20 @@ def revoke_registered_sessions(project_id):
 def control(action, target):
     if action == 'stop-id':
         pair = RegisteredPair(target)
+        state = read_control_json(REGISTRY, missing_ok=True)
+        if any(isinstance(p, dict) and p.get('project_id') == target and 'isolated_database_owner' in p
+               for p in state.values()):
+            protected_control(INSTALLED.with_name('devstackd.py'), directory=False)
+            from devstackd import set_database_run_intent
+            set_database_run_intent(target, running=False)
         revoke_registered_sessions(target)
         return {'project_id': target, 'status': pair.stop()}
     spec, project_id, _ = registered(target, for_hosting=action in ('status', 'stop'))
+    if spec.get('isolated_database') and action in ('start', 'stop', 'restart'):
+        protected_control(INSTALLED.with_name('devstackd.py'), directory=False)
+        from devstackd import set_database_run_intent
+        if action in ('stop', 'restart'):
+            set_database_run_intent(project_id, running=False)
     base = journal(project_id)
     if action != 'start' and not os.path.lexists(base):
         return {'project': target, 'project_id': project_id, 'status': 'not-enrolled'}
@@ -421,6 +465,8 @@ def control(action, target):
     if state is None:
         state = {'start': pair.start, 'stop': pair.stop, 'status': pair.status,
                  'restart': pair.restart}[action]()
+    if spec.get('isolated_database') and action in ('start', 'restart') and state == 'running':
+        set_database_run_intent(project_id, running=True)
     return {'project': target, 'project_id': project_id, 'status': state,
             'preview_socket': str(pair.http.endpoint),
             'isolated_https': spec['isolated'],

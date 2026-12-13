@@ -212,6 +212,25 @@ class LaravelAdapterTests(unittest.TestCase):
                 self.assertEqual(command.call_count, 2)
             self.assertFalse((home / "projects" / "demo").exists())
 
+    def test_isolated_database_uses_only_fixed_socket_and_persists_no_url_override(self):
+        settings = {"url":"https://demo.test", "db_name":"isoproj1", "db_user":"isuproj1",
+                    "db_password":"x"*48, "database_transport":"isolated-unix"}
+        values = environment_values(settings)
+        self.assertEqual((values["DB_HOST"], values["DB_SOCKET"]), ("localhost", "/run/mysqld/mysqld.sock"))
+        rewritten = rewrite_environment("DB_URL=old\nDATABASE_URL=old2\nDB_SOCKET=/ignored.sock\n", values)
+        self.assertIn("DB_URL=null\n", rewritten)
+        self.assertIn("DATABASE_URL=null\n", rewritten)
+        self.assertNotIn("/ignored.sock", rewritten)
+        self.assertEqual(rewritten.count("DB_SOCKET="), 1)
+        for override in ({"db_user":"isuother"}, {"db_socket":"/tmp/alternate.sock"},
+                         {"database_transport":"tcp"}, {"local_mail":True}, {"url":"http://demo.test"}):
+            with self.assertRaises(AdapterError):
+                environment_values({**settings, **override})
+        ordinary = environment_values({"url":"https://demo.test", "db_name":"devdemo1",
+                                       "db_user":"dsdemo1", "db_password":"x"*48})
+        self.assertEqual(ordinary["DB_HOST"], "127.0.0.1")
+        self.assertNotIn("DB_SOCKET", ordinary)
+
     def test_scaffold_passes_mariadb_settings_only_in_environment(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = pathlib.Path(tmp)
