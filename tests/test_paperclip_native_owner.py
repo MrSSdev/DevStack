@@ -108,7 +108,7 @@ class NativeOwnerTests(unittest.TestCase):
                         child.wait(timeout=3)
                         yield child
 
-                with (patch.object(native, 'launch_runner', launch),
+                with (patch.object(native, 'launch_runner', launch), patch.object(target, 'withdraw_prelaunch'),
                       patch.object(installed, 'protected_never_staged', return_value=None)):
                     target.decide_start(target.generation, True)
                     target.worker.join(4)
@@ -576,6 +576,7 @@ with socket.socket() as listener:
         server, client = socket.socketpair()
         client.settimeout(2)
         with (server, client, patch.object(installed, 'expected_core') as expected_core,
+              patch.object(target, 'record_prelaunch'),
               patch.object(installed, 'protected_never_staged', return_value=None),
               patch.object(installed, 'Allocation', return_value=target),
               patch.object(installed, 'PendingNativeStart') as reserve,
