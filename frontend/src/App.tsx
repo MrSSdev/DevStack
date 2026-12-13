@@ -25,14 +25,16 @@ import { PageHeader } from '@/components/page-header'
 import { DeploymentFooter } from '@/components/deployment-footer'
 import { ExtensionIcon, ExtensionView, type ExtensionNav } from '@/components/extension-view'
 import { LocalAiView } from '@/components/local-ai-view'
+import { PaperclipAccountSettings } from '@/components/paperclip-account-settings'
 import { ProjectExtensionCards, useProjectExtensions } from '@/components/project-extension-cards'
 import { ManagedServices, WidgetServiceSettings, type ManagedService } from '@/components/managed-services'
 
 type BuiltinView = 'dashboard' | 'projects' | 'new' | 'project' | 'mail' | 'settings'
 type View = BuiltinView | `extensions/${string}`
 const DEVSTACK_PANEL_ORIGIN = 'https://devstack.local'
-const settingsTabs=[{id:'environment',label:'Środowisko'},{id:'installers',label:'Instalatory'},{id:'windows',label:'Windows'},{id:'widgets',label:'Widżety'},{id:'notifications',label:'Powiadomienia'},{id:'security',label:'Bezpieczeństwo'}] as const
+const settingsTabs=[{id:'environment',label:'Środowisko'},{id:'installers',label:'Instalatory'},{id:'access',label:'Dostęp'},{id:'windows',label:'Windows'},{id:'widgets',label:'Widżety'},{id:'notifications',label:'Powiadomienia'},{id:'security',label:'Bezpieczeństwo'}] as const
 type SettingsTab=typeof settingsTabs[number]['id']
+const accessSettingsHash = '#/settings/access'
 
 // The native Windows Widgets link to /#/projects and /#/new. Keep this
 // routing entirely client-side: no new server endpoints or auth bypass.
@@ -45,6 +47,7 @@ function viewFromHash(): View {
     case '#/projects': return 'projects'
     case '#/new': return 'new'
     case '#/mail': return 'mail'
+    case accessSettingsHash:
     case '#/settings': return 'settings'
     default: return 'dashboard'
   }
@@ -129,7 +132,7 @@ export function App() {
   const menuButton=useRef<HTMLButtonElement>(null)
   const [view,setView]=useState<View>(viewFromHash)
   const [mailRoute,setMailRoute]=useState(()=>notificationRouteHash().match(/^#\/mail\/([A-Za-z0-9]{22})$/)?.[1]??'')
-  const [settingsTab,setSettingsTab]=useState<SettingsTab>('environment')
+  const [settingsTab,setSettingsTab]=useState<SettingsTab>(()=>notificationRouteHash()===accessSettingsHash?'access':'environment')
   const [server,setServer]=useState<State>({services:{},projects:[],preferences:{theme:'light'}})
   const [selected,setSelected]=useState(()=>notificationRouteHash().match(/^#\/project\/([a-z][a-z0-9-]{1,39})$/)?.[1]??'')
   const [projectSearch,setProjectSearch]=useState('')
@@ -294,7 +297,17 @@ export function App() {
   },[navOpen,desktop])
   useEffect(()=>{
     // Support direct bookmarks from Windows Widgets, plus browser Back/Forward.
-    const syncRoute=()=>{setView(viewFromHash());setNavOpen(false);setDbSecret('');setMailRoute(notificationRouteHash().match(/^#\/mail\/([A-Za-z0-9]{22})$/)?.[1]??'');const slug=notificationRouteHash().match(/^#\/project\/([a-z][a-z0-9-]{1,39})$/)?.[1];if(slug)setSelected(slug)}
+    const syncRoute=()=>{
+      const next=viewFromHash()
+      const hash=notificationRouteHash()
+      setView(next)
+      if(next==='settings')setSettingsTab(tab=>hash===accessSettingsHash?'access':tab==='access'?'environment':tab)
+      setNavOpen(false)
+      setDbSecret('')
+      setMailRoute(hash.match(/^#\/mail\/([A-Za-z0-9]{22})$/)?.[1]??'')
+      const slug=hash.match(/^#\/project\/([a-z][a-z0-9-]{1,39})$/)?.[1]
+      if(slug)setSelected(slug)
+    }
     window.addEventListener('hashchange',syncRoute)
     return ()=>window.removeEventListener('hashchange',syncRoute)
   },[])
@@ -628,6 +641,11 @@ export function App() {
     // views have stable, shareable hash URLs used by Windows Widgets.
     if(next!=='project')window.location.hash='/'+next
   }
+  function selectSettingsTab(tab:SettingsTab){
+    if(tab==='access')window.location.hash=accessSettingsHash
+    else if(notificationRouteHash()===accessSettingsHash)window.location.hash='/settings'
+    setSettingsTab(tab)
+  }
   function details(slug:string){setRulesDraft(null);setSelected(slug);go('project')}
   const linkStyle=(active:boolean)=>cn('flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors',active?'bg-primary text-primary-foreground':'text-muted-foreground hover:bg-secondary hover:text-foreground')
 
@@ -652,7 +670,7 @@ export function App() {
     <div className="flex min-h-dvh min-w-0 flex-col lg:pl-52" inert={!desktop&&navOpen}><header className="sticky top-0 z-20 border-b bg-background/95 backdrop-blur"><div className="mx-auto flex h-12 max-w-7xl items-center justify-between gap-2 px-3 sm:px-5"><div className="flex min-w-0 items-center gap-2"><Button size="icon" variant="ghost" ref={menuButton} className="lg:hidden" aria-label="Otwórz menu" aria-expanded={navOpen} aria-controls="main-navigation" onClick={()=>setNavOpen(true)}><Menu/></Button><a href="#/dashboard" onClick={e=>{e.preventDefault();go('dashboard')}} className="truncate rounded-sm text-sm font-semibold hover:underline focus-visible:outline-2 focus-visible:outline-ring" title="Strona główna">DevStack</a></div><div className="flex items-center gap-2"><Badge className="hidden md:inline-flex">Ubuntu 26.04 · WSL2</Badge><span className="hidden text-xs text-muted-foreground xl:inline" aria-live="polite">{lastRefreshed?'Aktualizacja: '+lastRefreshed.toLocaleTimeString('pl-PL',{hour:'2-digit',minute:'2-digit',second:'2-digit'}):'Oczekiwanie na dane'}</span><NotificationCenter model={notifications} navigate={navigateNotice}/><Button variant="outline" size="icon" aria-label={refreshing?'Odświeżanie danych':'Odśwież dane usług i projektów'} title={refreshing?'Odświeżanie…':'Odśwież dane usług i projektów'} disabled={refreshing} onClick={()=>{void refresh(true)}}><RefreshCw className={refreshing?'animate-spin':''}/></Button><Button variant="outline" size="icon" aria-label={theme==='light'?'Włącz ciemny motyw':'Włącz jasny motyw'} title={savingTheme?'Zapisywanie motywu…':'Zmień i zapisz motyw'} disabled={savingTheme} onClick={()=>{void toggleTheme()}}>{theme==='light'?<Moon/>:<Sun/>}</Button></div></div></header>
       <main className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-3 px-3 py-4 sm:px-5 sm:py-5">
       {view!=='mail'&&!extensionId&&<><PageHeader title={title[view as BuiltinView]} actions={<>{view==='projects'&&<Button size="sm" onClick={()=>go('new')}><Plus/>Nowy projekt</Button>}{view==='new'&&<div className="flex flex-wrap gap-2"><Button size="sm" variant="outline" onClick={()=>go('projects')}><ArrowLeft/>Projekty</Button><Button size="sm" type="submit" form="new-project-form" disabled={busy||engineBusy||(draft.local_mail&&(serviceStatusUnavailable||server.mailpit!=='active'))||(!!draftEngine&&(!engineAllowed||!kitReady))}><Plus/>{busy||engineBusy?'Tworzenie…':'Utwórz projekt'}</Button></div>}{view==='project'&&current&&<div className="flex flex-wrap gap-2"><Button size="sm" variant="outline" onClick={()=>go('projects')}><ArrowLeft/>Projekty</Button><Button size="sm" variant="outline" onClick={()=>{void copy(`${current.https?'https':'http'}://${current.domain}`)}}><Copy/>URL</Button><Button size="sm" onClick={()=>window.open(`${current.https?'https':'http'}://${current.domain}`,'_blank','noopener,noreferrer')}><ExternalLink/>Otwórz stronę</Button></div>}{view==='settings'&&<nav aria-label="Kategorie ustawień" className="flex min-w-0 flex-wrap items-center gap-1">
-          {settingsTabs.map(tab=><Button key={tab.id} size="sm" variant={settingsTab===tab.id?'default':'ghost'} aria-pressed={settingsTab===tab.id} onClick={()=>setSettingsTab(tab.id)}>{tab.label}</Button>)}
+          {settingsTabs.map(tab=><Button key={tab.id} size="sm" variant={settingsTab===tab.id?'default':'ghost'} aria-pressed={settingsTab===tab.id} onClick={()=>selectSettingsTab(tab.id)}>{tab.label}</Button>)}
         </nav>}</>}/></>}
       {extensionId==='local-ai'&&<LocalAiView csrf={csrf}/>}
       {extensionId&&extensionId!=='local-ai'&&<ExtensionView key={extensionId} id={extensionId} csrf={csrf} revision={lastRefreshed?.getTime()??0} copy={value=>{void copy(value)}}/>}
@@ -723,7 +741,18 @@ export function App() {
         <section aria-label="Windows" hidden={settingsTab!=='windows'}><Card><CardHeader><CardTitle>Synchronizacja Windows</CardTitle></CardHeader><CardContent className="space-y-3 text-sm"><p>Istniejące zadanie Windows synchronizuje domeny projektów .test i zweryfikowane nazwy paneli w zarządzanym bloku pliku hosts.</p><p className="text-muted-foreground">Pierwsza konfiguracja Windows wymaga administratora. Aby odświeżyć wpisy, uruchom zadanie <code className="break-all rounded bg-secondary px-1">DevStack Hosts Event Sync</code> w Harmonogramie zadań.</p></CardContent></Card></section>
         <section aria-label="Widżety" hidden={settingsTab!=='widgets'}><WidgetServiceSettings services={managed} csrf={csrf} refresh={()=>refresh()}/></section>
         <section aria-label="Powiadomienia" hidden={settingsTab!=='notifications'}><NotificationSettings model={notifications}/></section>
-        <section aria-label="Bezpieczeństwo" hidden={settingsTab!=='security'}><div className="space-y-3"><Card><CardHeader><CardTitle>Dostęp do panelu</CardTitle></CardHeader><CardContent className="space-y-2"><Info label="Logowanie" value={passwordRequired?'Włączone (hasło)':'Wyłączone (tylko lokalnie)'}/><Info label="Instalatory" value={engineAllowed?(passwordRequired?'Po zalogowaniu':'Dozwolone lokalnie bez hasła'):'Wymagają zgody administratora'}/><p className="text-xs text-muted-foreground">Zmiana trybu logowania (administrator Ubuntu): <code className="break-all">sudo php /opt/devstack/scripts/configure-auth.php --setup</code></p></CardContent></Card><Card><CardHeader><CardTitle>Certyfikat CA w Windows</CardTitle><CardDescription>Publiczny certyfikat mkcert dla Windows.</CardDescription></CardHeader>
+        {settingsTab==='access'&&<section aria-label="Dostęp" className="space-y-3">
+          <Card>
+            <CardHeader><CardTitle>Dostęp do panelu</CardTitle></CardHeader>
+            <CardContent className="space-y-2">
+              <Info label="Logowanie" value={passwordRequired?'Włączone (hasło)':'Wyłączone (tylko lokalnie)'}/>
+              <Info label="Instalatory" value={engineAllowed?(passwordRequired?'Po zalogowaniu':'Dozwolone lokalnie bez hasła'):'Wymagają zgody administratora'}/>
+              <p className="text-xs text-muted-foreground">Zmiana trybu logowania (administrator Ubuntu): <code className="break-all">sudo php /opt/devstack/scripts/configure-auth.php --setup</code></p>
+            </CardContent>
+          </Card>
+          <PaperclipAccountSettings csrf={csrf} passwordRequired={passwordRequired}/>
+        </section>}
+        <section aria-label="Bezpieczeństwo" hidden={settingsTab!=='security'}><div className="space-y-3"><Card><CardHeader><CardTitle>Certyfikat CA w Windows</CardTitle><CardDescription>Publiczny certyfikat mkcert dla Windows.</CardDescription></CardHeader>
         <CardContent className="space-y-3 text-sm">
           <p className="text-muted-foreground">Import CA wymaga ręcznego potwierdzenia w Windows.</p>
           <Button type="button" variant="outline" onClick={()=>{window.location.assign('/api/ca')}}><ShieldCheck/>Pobierz publiczny certyfikat CA (.cer)</Button>

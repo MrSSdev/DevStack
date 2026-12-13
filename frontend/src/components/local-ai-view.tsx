@@ -5,11 +5,10 @@ import { Input } from '@/components/ui/input'
 import { AiPanel, type AiSession, type PanelList, type PanelRead } from './ai-panel'
 import { PanelMessage, ReadNotice, StateBadge, type UnavailableRead } from './ai-panel/panel-state'
 import { PaperclipAccess } from './ai-panel/paperclip-access'
-import { PaperclipSettings } from './ai-panel/paperclip-settings'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { request, runOperation } from '@/lib/api'
 import { paperclipAdmission, paperclipExecutionObserved, confirmsAdmission, selectedServiceChange, capChangeNeedsDrain, confirmsCapChange, confirmsNativeGrant, nativeGrantChange, confirmedStopOutcome, isPaperclipSnapshot, paperclipRoutes, samePaperclipRun,
-  paperclipOwnerRecoveryAvailable, paperclipMapping, isPaperclipProjectId, confirmsMapping,
+  paperclipMapping, isPaperclipProjectId, confirmsMapping,
   type AdmissionChange, type MappingChange, type PaperclipSnapshot, type ProjectCapChange, type RunTarget } from '@/lib/paperclip-panel'
 
 const admissionLabels = { open: 'Bez blokady administracyjnej', draining: 'Wstrzymane, zatrzymanie niepotwierdzone',
@@ -208,9 +207,8 @@ export function LocalAiView({ csrf }: { csrf: string }) {
 
   return <AiPanel status={<section aria-labelledby={title} className="min-w-0">
     <Card>
-      <CardHeader className="flex-row flex-wrap items-center justify-between gap-2">
+      <CardHeader>
         <CardTitle id={title} aria-level={2}>Integracja Paperclip</CardTitle>
-        <PaperclipSettings csrf={csrf} recoveryAvailable={paperclipOwnerRecoveryAvailable(freshSnapshot())} />
       </CardHeader>
       <CardContent className="space-y-3">
         {state.state === 'ready' ? <>
