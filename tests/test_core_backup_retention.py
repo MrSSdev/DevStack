@@ -116,6 +116,44 @@ trap 'echo rollback; exit 19' ERR INT TERM
             self.assertTrue((path / 'installed/core-release.json').is_file())
         self.assertTrue(self.marker.read_text().startswith(last.name + ' '))
 
+    def test_provider_ui_tracks_the_exact_predecessor_and_sealed_copy(self):
+        ui = 'paperclip-native/dist/ui/index.js'
+
+        def provider(n):
+            base = self.snapshot(n)
+            path = base / 'installed' / ui
+            for folder in reversed(path.parents[:3]):
+                folder.mkdir()
+                folder.chmod(0o755)
+            path.write_text(f'// provider build {n}')
+            path.chmod(0o644)
+            return base
+
+        old = provider(1)
+        self.commit(old)
+        marker = self.marker.read_bytes()
+        self.assertTrue(marker.startswith(old.name.encode() + b' '))
+        setup = f'file={ui}; ui="$backup_dir/installed/$file"; '
+        for n, change in enumerate((
+                'printf changed > "$ui"',
+                'install -m 0644 "$ui" "$ui.extra"; install -m 0644 "$ui" "$prior_dir/$file.extra"',
+                'chmod 0755 "$ui"',
+                'ln "$ui" extra-link',
+                'ln -sf "$prior_dir/$file" "$ui"'), 2):
+            with self.subTest(change=change):
+                self.commit(provider(n), result='warning', setup=setup + change)
+                self.assertEqual(self.marker.read_bytes(), marker)
+                self.assertTrue(old.is_dir())
+        new = provider(7)
+        self.commit(new)
+        self.assertFalse(old.exists())
+        marker = self.marker.read_bytes()
+        self.assertTrue(marker.startswith(new.name.encode() + b' '))
+        (new / 'installed' / ui).write_text('// changed after recording')
+        self.commit(self.snapshot(8), result='warning')
+        self.assertEqual(self.marker.read_bytes(), marker)
+        self.assertTrue(new.is_dir())
+
     def test_no_deletion_without_complete_proof(self):
         old = self.snapshot(1)
         self.commit(old)
