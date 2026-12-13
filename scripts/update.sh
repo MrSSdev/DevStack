@@ -215,10 +215,11 @@ prepare_windows_notifications() {
   timer_was_active=0
   restore_timer() {
     if [[ "$timer_was_active" -eq 1 ]]; then
-      sudo systemctl start devstack-notifications.timer || true
+      sudo systemctl start devstack-notifications.timer &&
+        systemctl is-active --quiet devstack-notifications.timer
     fi
   }
-  trap restore_timer EXIT
+  trap 'restore_timer || true' EXIT
   if systemctl is-active --quiet devstack-notifications.timer; then
     timer_was_active=1
     sudo systemctl stop devstack-notifications.timer
@@ -267,7 +268,12 @@ if [[ "$windows_local" -eq 1 ]]; then
     exit 1
   fi
   if [[ "$defer_windows" -eq 1 ]]; then
-    restore_timer
+    restore_timer || {
+      timer_status=$?
+      trap - EXIT
+      echo 'Core is deployed, but the Windows notification timer needs to be restored. Check devstack-notifications.timer.' >&2
+      exit "$timer_status"
+    }
     trap - EXIT
   fi
   echo 'Windows local notifications enabled at C:\\DevStack\\LocalNotifications.'

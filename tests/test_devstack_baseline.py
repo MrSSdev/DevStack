@@ -251,10 +251,12 @@ else:
         harness = r'''
 set -Eeuo pipefail
 windows_local=1; root=$fixture; apply_args=(--expected-sha 1111111111111111111111111111111111111111)
+timer_active=1
+if [[ "$scenario" == inactive ]]; then timer_active=0; fi
 wslpath() { printf '%s\n' "$2"; }
 systemctl() {
   case "$1" in
-    is-active) [[ "$scenario" != inactive ]];;
+    is-active) [[ "$timer_active" -eq 1 ]] || return 3;;
     show) echo inactive;;
     *) return 99;;
   esac
@@ -264,16 +266,23 @@ sudo() {
     '-n true') :;;
     'systemctl stop devstack-notifications.timer')
       echo stop >> "$fixture/events"
-      [[ "$scenario" != stop-failed ]];;
-    'systemctl start devstack-notifications.timer') echo wrapper-start >> "$fixture/events";;
+      [[ "$scenario" != stop-failed ]] || return 1
+      timer_active=0;;
+    'systemctl start devstack-notifications.timer')
+      echo wrapper-start >> "$fixture/events"
+      case "$scenario" in
+        a231-timer-start-failed|a231-installer-failed) return 75;;
+        a231-timer-inactive) return 0;;
+      esac
+      timer_active=1;;
     'bash scripts/apply-update.sh '*)
       printf 'root:%s\n' "$3" >> "$fixture/events"
       if [[ "$3" == --notification-timer-paused ]]; then shift 3; else shift 2; fi
       [[ "$*" == '--expected-sha 1111111111111111111111111111111111111111' ]] || return 99
       case "$scenario" in
-        root-ok|a231-deferred) echo root-start >> "$fixture/events";;
         root-rollback) echo root-start >> "$fixture/events"; return 71;;
         root-unknown|sudo-refused|inactive|a231-refused) return 71;;
+        root-ok|a231-*) echo root-start >> "$fixture/events";;
         *) return 99;;
       esac;;
     'bash scripts/enable-windows-local-notifications.sh') echo opt-in >> "$fixture/events";;
@@ -282,6 +291,8 @@ sudo() {
 }
 '''
         paused = 'root:--notification-timer-paused'
+        deferred = ['root:--expected-sha', 'root-start', 'stop', 'installer']
+        windows_complete = [*deferred, 'opt-in', 'cleanup', 'wrapper-start']
         cases = {
             'invalid-source': (1, []),
             'stop-failed': (1, ['stop', 'wrapper-start']),
@@ -292,8 +303,10 @@ sudo() {
             'root-ok': (0, ['stop', 'installer', paused, 'root-start', 'opt-in', 'cleanup']),
             'inactive': (1, ['installer', 'root:--expected-sha']),
             'a231-refused': (1, ['root:--expected-sha']),
-            'a231-deferred': (0, ['root:--expected-sha', 'root-start', 'stop', 'installer',
-                                  'opt-in', 'cleanup', 'wrapper-start']),
+            'a231-deferred': (0, windows_complete),
+            'a231-timer-start-failed': (75, windows_complete),
+            'a231-timer-inactive': (3, windows_complete),
+            'a231-installer-failed': (42, [*deferred, 'wrapper-start']),
         }
         for scenario, (code, events) in cases.items():
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as work:
@@ -310,6 +323,7 @@ sudo() {
                                     '  echo cleanup >> "$fixture/events"\nelse\n'
                                     '  echo installer >> "$fixture/events"\n'
                                     '  [[ "$scenario" != installer-failed ]] || exit 1\n'
+                                    '  [[ "$scenario" != a231-installer-failed ]] || exit 42\n'
                                     '  touch "$fixture/launcher"\nfi\n')
                 launcher.chmod(0o700)
                 proc = subprocess.run(['/bin/bash', '-s'], input=harness + preflight + '\n' + wrapper, text=True,
@@ -318,6 +332,10 @@ sudo() {
                 self.assertEqual(proc.returncode, code, proc.stderr)
                 self.assertEqual((root / 'events').read_text().splitlines(), ['source-preflight', *events],
                                  proc.stderr)
+                self.assertEqual('DevStack update complete.' in proc.stdout, code == 0)
+                if scenario in ('a231-timer-start-failed', 'a231-timer-inactive'):
+                    self.assertIn('Core is deployed, but the Windows notification timer needs to be restored.',
+                                  proc.stderr)
 
 
 class BaselineTests(unittest.TestCase):
