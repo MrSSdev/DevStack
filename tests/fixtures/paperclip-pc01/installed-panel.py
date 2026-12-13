@@ -43,7 +43,9 @@ class InstalledPanel:
         self.sessions = self.page.get_by_role('region', name='Sesje agentów', exact=True)
         self.dialog = self.page.get_by_role('alertdialog', name='Zatrzymać tę sesję?', exact=True)
         self.stop = self.sessions.get_by_role('button', name='Zatrzymaj sesję', exact=True)
-        expect(self.integration.get_by_text('Niepotwierdzone', exact=True)).to_be_visible()
+        expect(self.integration.get_by_text('Brak aktywnych sesji', exact=True)).to_be_visible()
+        expect(self.integration.get_by_text('Brak potwierdzenia połączenia', exact=True)).to_be_visible()
+        expect(self.integration.get_by_role('status', name='Gotowość modeli')).to_contain_text('Stan nieznany')
         self.csrf = self.context.request.get(ORIGIN + '/api/session').json()['csrf']
         self.events = []
 
