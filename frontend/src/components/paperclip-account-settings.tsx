@@ -14,6 +14,11 @@ export function PaperclipAccountSettings({ csrf, passwordRequired }: { csrf: str
   const [availability, setAvailability] = useState<Availability>({ state: 'loading' })
   const expiresAt = availability.state === 'ready' ? availability.expiresAt : 0
   const recoveryAvailable = passwordRequired && expiresAt > performance.now()
+  const availabilityMessage = !passwordRequired ? 'Odzyskiwanie wymaga logowania hasłem do DevStack.' :
+    availability.state === 'loading' ? 'Sprawdzanie gotowości odzyskiwania…' :
+    recoveryAvailable ? 'Odzyskiwanie konta Paperclip jest dostępne.' :
+    availability.state === 'unavailable' ? 'Odzyskiwanie konta Paperclip jest niedostępne w tej instalacji.' :
+    'Nie udało się potwierdzić gotowości odzyskiwania konta Paperclip.'
   useEffect(() => {
     if (!passwordRequired) return
     let active = true
@@ -110,11 +115,7 @@ export function PaperclipAccountSettings({ csrf, passwordRequired }: { csrf: str
 
   return <Card><CardHeader><CardTitle>Konto Paperclip</CardTitle></CardHeader><CardContent className="space-y-2">
     <p role="status" className="text-sm text-muted-foreground">
-      {!passwordRequired ? 'Odzyskiwanie wymaga logowania hasłem do DevStack.' :
-        availability.state === 'loading' ? 'Sprawdzanie gotowości odzyskiwania…' :
-        recoveryAvailable ? 'Odzyskiwanie konta Paperclip jest dostępne.' :
-        availability.state === 'unavailable' ? 'Odzyskiwanie konta Paperclip jest niedostępne w tej instalacji.' :
-        'Nie udało się potwierdzić gotowości odzyskiwania konta Paperclip.'}
+      {availabilityMessage}
     </p>
     <Dialog.Root onOpenChange={openChanged}>
     <Dialog.Trigger ref={trigger} render={<Button type="button" variant="outline" className="min-h-11" />}>
@@ -176,8 +177,8 @@ export function PaperclipAccountSettings({ csrf, passwordRequired }: { csrf: str
                 Ustaw nowe dane logowania
               </Button>
             </fieldset>
-          </form> : <p className="text-sm text-muted-foreground">
-            Odzyskiwanie konta Paperclip jest niedostępne w tej instalacji.
+          </form> : <p role="status" className="text-sm text-muted-foreground">
+            {availabilityMessage}
           </p>}
           {outcome === 'pending' && <p role="status" className="text-sm">Trwa potwierdzanie zmiany.</p>}
           {outcome === 'confirmed' && <p role="status" className="text-sm">

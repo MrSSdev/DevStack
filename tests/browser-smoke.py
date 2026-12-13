@@ -740,14 +740,20 @@ class BrowserAcceptance(unittest.TestCase):
     def test_04a_access_settings_moves_paperclip_recovery(self):
         state_url = BASE + '/api/paperclip/admin/state'
         recovery_url = BASE + '/api/paperclip/admin/recover-owner'
-        available = False
+        availability = 'omitted'
         submissions = []
 
         def state(route):
-            route.fulfill(json={'ok': True, 'result': {
-                'owner_recovery_available': available, 'integration': {'state': 'unknown'},
+            if availability == 'error':
+                route.fulfill(status=503, json={'ok': False})
+                return
+            result = {
+                'integration': {'state': 'unknown'},
                 'projects': [], 'active': {'state': 'unknown'},
-            }})
+            }
+            if availability == 'ready':
+                result['owner_recovery_available'] = True
+            route.fulfill(json={'ok': True, 'result': result})
 
         def recover(route):
             req = route.request
@@ -761,17 +767,24 @@ class BrowserAcceptance(unittest.TestCase):
         self.page.get_by_role('button', name='Ustawienia', exact=True).click()
         self.page.get_by_role('button', name='Dostęp', exact=True).click()
         expect(self.page.get_by_role('heading', name='Dostęp do panelu')).to_be_visible()
-        expect(self.page.get_by_text('Odzyskiwanie konta Paperclip jest niedostępne w tej instalacji.')).to_be_visible()
+        unavailable = 'Odzyskiwanie konta Paperclip jest niedostępne w tej instalacji.'
+        expect(self.page.get_by_text(unavailable)).to_be_visible()
+        trigger = self.page.get_by_role('button', name='Odzyskiwanie konta Paperclip', exact=True)
+        dialog = self.page.get_by_role('dialog', name='Odzyskiwanie konta Paperclip')
+        trigger.click()
+        expect(dialog.get_by_text(unavailable)).to_be_visible()
+        expect(dialog.locator('form')).to_have_count(0)
+        dialog.get_by_role('button', name='Zamknij').click()
+        expect(dialog).to_be_hidden()
 
-        available = True
+        availability = 'ready'
         self.page.set_viewport_size({'width': 360, 'height': 720})
         self.page.reload()
         expect(self.page).to_have_url(BASE + '/#/settings/access')
         expect(self.page.get_by_role('button', name='Dostęp', exact=True)).to_have_attribute('aria-pressed', 'true')
         expect(self.page.get_by_text('Odzyskiwanie konta Paperclip jest dostępne.')).to_be_visible()
         self.assertTrue(self.page.evaluate('document.documentElement.scrollWidth <= window.innerWidth'))
-        self.page.get_by_role('button', name='Odzyskiwanie konta Paperclip', exact=True).click()
-        dialog = self.page.get_by_role('dialog', name='Odzyskiwanie konta Paperclip')
+        trigger.click()
         expect(dialog).to_be_visible()
         dialog.get_by_label('Alias logowania Paperclip (adres e-mail)').fill('fixture@example.invalid')
         dialog.get_by_label('Nowe hasło Paperclip', exact=True).fill('fixture-new-password')
@@ -784,6 +797,11 @@ class BrowserAcceptance(unittest.TestCase):
             'devstack_password': 'fixture-admin-password',
         })])
         expect(dialog.get_by_label('Aktualne hasło administratora DevStack')).to_have_value('')
+        availability = 'error'
+        expect(dialog.get_by_text('Nie udało się potwierdzić gotowości odzyskiwania konta Paperclip.')).to_be_visible()
+        expect(dialog.get_by_text(unavailable)).to_have_count(0)
+        expect(dialog.locator('form')).to_have_count(0)
+        self.assertEqual(len(submissions), 1)
         self.goto('extensions/local-ai')
         expect(self.page.get_by_role('heading', name='Integracja Paperclip')).to_be_visible()
         expect(self.page.get_by_role('button', name='Odzyskiwanie konta Paperclip')).to_have_count(0)
