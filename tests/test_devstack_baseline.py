@@ -106,12 +106,17 @@ case "$scenario" in
     eval "$cache_capture" || exit 99
     [[ ! -e "$clean_prior_dir" ]] || exit 99
     ;;
+  a231-*)
+    source_snapshot=a231-source-fixture
+    mkdir "$fixture/current/__pycache__"
+    [[ "$scenario" != a231-pre-swap ]] || old_moved=0
+    ;;
 esac
 case "$scenario" in
-  moved|swapped|foreign-target|reviewed-cache-swapped) mv "$fixture/current" "$prior_dir";;
+  moved|swapped|foreign-target|reviewed-cache-swapped|a231-swapped|a231-refused) mv "$fixture/current" "$prior_dir";;
 esac
 case "$scenario" in
-  swapped|reviewed-cache-swapped) mv "$stage_dir" "$fixture/current"; core_unit_changed=1;;
+  swapped|reviewed-cache-swapped|a231-swapped|a231-refused) mv "$stage_dir" "$fixture/current"; core_unit_changed=1;;
   foreign-target) mkdir "$fixture/current";;
   symlink-prior) ln -s "$fixture/missing" "$prior_dir";;
   changed-source) printf tampered > "$fixture/current/revision";;
@@ -119,7 +124,7 @@ case "$scenario" in
   changed-backup) printf tampered > "$backup_dir/devstackd.service.rollback";;
 esac
 case "$scenario" in
-  refused|moved|foreign-target|symlink-prior|changed-source|staging-failed|no-snapshot|unsafe-notifier|reviewed-cache-swapped)
+  refused|moved|foreign-target|symlink-prior|changed-source|staging-failed|no-snapshot|unsafe-notifier|reviewed-cache-swapped|a231-*)
     browser_disarm_started=1; notice_timer_was_active=1
     printf 'prior browser witness' > "$backup_dir/panel-domains.before.json"
     ;;
@@ -133,6 +138,7 @@ if [[ "$scenario" == symlink-prior ]]; then
   printf 'prior local route' > "$backup_dir/devstack-manager.before.conf"
 fi
 flock() { :; }
+native_socket_was_active=0
 stat() {
   if [[ "$2" != '%u:%g:%a:%h' ]]; then command stat "$@"
   elif [[ "${*: -1}" == "$unit_path" ]]; then echo 0:0:644:1
@@ -149,11 +155,14 @@ systemctl() {
   esac
 }
 helper_unit_changed() { cat "$1" > "$unit_path"; echo normalized >> "$fixture/events"; }
-restart_helper() { [[ $(cat "$unit_path") == safe ]] || return 1; echo restart >> "$fixture/events"; }
+restart_helper() {
+  [[ $(cat "$unit_path") == safe && ! -e "$fixture/current/__pycache__" ]] || return 1
+  echo restart >> "$fixture/events"
+}
 restore_native_socket() { :; }
 protected_code_file() { [[ "$scenario" != unsafe-notifier ]]; }
 browser_step() {
-  if [[ "$scenario" == reviewed-cache-swapped && "$2" == restore ]]; then
+  if [[ ( "$scenario" == reviewed-cache-swapped || "$scenario" == a231-* ) && "$2" == restore ]]; then
     [[ "$(stat -c '%d:%i' "$fixture/current/revision")" == "$prior_release_inode" ]] || return 1
   fi
   printf 'browser:%s\n' "$2" >> "$fixture/events"
@@ -161,7 +170,8 @@ browser_step() {
 rollback 71
 '''
         for scenario in ('refused', 'moved', 'swapped', 'reviewed-cache-swapped', 'foreign-target', 'symlink-prior', 'changed-source',
-                         'changed-unit', 'changed-backup', 'staging-failed', 'no-snapshot', 'unsafe-notifier'):
+                         'changed-unit', 'changed-backup', 'staging-failed', 'no-snapshot', 'unsafe-notifier',
+                         'a231-pre-swap', 'a231-swapped', 'a231-refused'):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as work:
                 root = Path(work)
                 for directory in ('current', 'stage', 'backup'):
@@ -170,24 +180,51 @@ rollback 71
                                     'backup/devstackd.service.before': 'legacy', 'backup/devstackd.service.next': 'next',
                                     'backup/devstackd.service.rollback': 'safe'}.items():
                     (root / name).write_text(value)
-                (root / 'verify.py').write_text('import os, sys\nfrom pathlib import Path\n'
-                                              'assert sys.argv[1:] == ["verify-update-source", "verified"]\n'
-                                              'assert (Path(os.environ["fixture"]) / "current/revision").read_text() == "known"\n')
+                (root / 'verify.py').write_text("""
+import os
+import sys
+from pathlib import Path
+
+root = Path(os.environ["fixture"])
+scenario = os.environ["scenario"]
+command, *args = sys.argv[1:]
+if command == "prepare-a231-rollback":
+    scope = "installed" if scenario == "a231-pre-swap" else "previous"
+    assert args == [str(root / "stage"), scope, "a231-source-fixture"]
+    previous = root / ("current" if scope == "installed" else "prior")
+    assert (previous / "revision").read_text() == "known"
+    if scenario == "a231-refused":
+        sys.exit(1)
+    (previous / "__pycache__").rename(root / "quarantined-cache")
+    print("a231-source-clean")
+else:
+    token = "a231-source-clean" if scenario.startswith("a231-") else "verified"
+    assert command == "verify-update-source" and args == [token]
+    assert (root / "current/revision").read_text() == "known"
+""")
                 proc = subprocess.run(['/bin/bash', '-s'], input=rollback + '\n' + harness, text=True,
                                       env={**os.environ, 'fixture': work, 'scenario': scenario,
                                            'cache_capture': cache_capture},
                                       capture_output=True, timeout=5)
                 self.assertEqual(proc.returncode, 71, proc.stderr)
                 events = (root / 'events').read_text().splitlines() if (root / 'events').exists() else []
-                if scenario in ('refused', 'moved', 'swapped', 'reviewed-cache-swapped'):
+                if scenario in ('refused', 'moved', 'swapped', 'reviewed-cache-swapped',
+                                'a231-pre-swap', 'a231-swapped'):
                     expected = ['normalized', 'restart']
-                    if scenario in ('refused', 'moved', 'reviewed-cache-swapped'):
+                    if scenario in ('refused', 'moved', 'reviewed-cache-swapped', 'a231-pre-swap', 'a231-swapped'):
                         expected += ['browser:restore', 'timer-start']
                     expected += ['browser:notify']
                     self.assertEqual(events, expected, proc.stderr)
                     self.assertEqual((root / 'current/revision').read_text(), 'known')
                     if scenario == 'reviewed-cache-swapped':
                         self.assertIn('Verified reviewed predecessor', proc.stdout)
+                    if scenario.startswith('a231-'):
+                        self.assertTrue((root / 'quarantined-cache').is_dir())
+                        self.assertFalse((root / 'current/__pycache__').exists())
+                elif scenario == 'a231-refused':
+                    self.assertEqual(events, [], proc.stderr)
+                    self.assertTrue((root / 'prior/__pycache__').is_dir())
+                    self.assertIn('cache-free previous Core could not be verified', proc.stderr)
                 elif scenario == 'staging-failed':
                     self.assertEqual(events, ['browser:restore', 'timer-start', 'browser:notify'], proc.stderr)
                 elif scenario in ('no-snapshot', 'unsafe-notifier'):
@@ -203,10 +240,8 @@ rollback 71
 
     def test_windows_wrapper_transfers_ownership_only_at_root_handoff(self):
         updater = (Path(__file__).resolve().parents[1] / 'scripts/update.sh').read_text()
-        start = updater.index('if [[ "$windows_local" -eq 1 ]]; then\n  echo \'[Windows] Preparing')
-        preflight = re.search(r'^if \[\[ "\$windows_local" -eq 1 \]\] &&\n'
-                              r'   ! /usr/bin/python3 [^\n]* validate-update-source; then\n.*?^fi',
-                              updater, re.M | re.S)[0]
+        start = updater.index('prepare_windows_notifications() {')
+        preflight = updater[updater.index('defer_windows=0\n'):updater.index("echo '[2/5]")]
         self.assertLess(updater.index(preflight), updater.index("echo '[2/5]"))
         preflight = preflight.replace('/usr/bin/python3', '"$fixture/preflight-python"')
         wrapper = updater[start:].replace('/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe',
@@ -236,9 +271,9 @@ sudo() {
       if [[ "$3" == --notification-timer-paused ]]; then shift 3; else shift 2; fi
       [[ "$*" == '--expected-sha 1111111111111111111111111111111111111111' ]] || return 99
       case "$scenario" in
-        root-ok) echo root-start >> "$fixture/events";;
+        root-ok|a231-deferred) echo root-start >> "$fixture/events";;
         root-rollback) echo root-start >> "$fixture/events"; return 71;;
-        root-unknown|sudo-refused|inactive) return 71;;
+        root-unknown|sudo-refused|inactive|a231-refused) return 71;;
         *) return 99;;
       esac;;
     'bash scripts/enable-windows-local-notifications.sh') echo opt-in >> "$fixture/events";;
@@ -256,6 +291,9 @@ sudo() {
             'root-rollback': (1, ['stop', 'installer', paused, 'root-start']),
             'root-ok': (0, ['stop', 'installer', paused, 'root-start', 'opt-in', 'cleanup']),
             'inactive': (1, ['installer', 'root:--expected-sha']),
+            'a231-refused': (1, ['root:--expected-sha']),
+            'a231-deferred': (0, ['root:--expected-sha', 'root-start', 'stop', 'installer',
+                                  'opt-in', 'cleanup', 'wrapper-start']),
         }
         for scenario, (code, events) in cases.items():
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as work:
@@ -264,7 +302,8 @@ sudo() {
                 preflight_python.write_text('#!/bin/bash\n'
                                             '[[ "$*" == "-I -S -B $fixture/scripts/devstack-baseline.py validate-update-source" ]] || exit 99\n'
                                             'echo source-preflight >> "$fixture/events"\n'
-                                            '[[ "$scenario" != invalid-source ]]\n')
+                                            '[[ "$scenario" != invalid-source ]] || exit 1\n'
+                                            'if [[ "$scenario" == a231-* ]]; then echo a231-core-before-windows; fi\n')
                 preflight_python.chmod(0o700)
                 launcher = root / 'powershell'
                 launcher.write_text('#!/bin/bash\nif [[ "$*" == *CleanupLegacy ]]; then\n'
@@ -367,28 +406,28 @@ class BaselineTests(unittest.TestCase):
         bytecode.chmod(0o644)
         return bytecode
 
-    def reviewed_fixture(self):
+    def reviewed_fixture(self, release_name='CORE_702'):
         source = 'daemon/paperclip_pc01.py'
         self.fixture_file(self.tree / source, b'raise RuntimeError("cache is fixture data")\n')
         bytecode = self.cache(source)
         rendered = {'public/index.html', 'public/assets/index-build.js'}
         files, _ = baseline.protected_tree(self.tree, omit={'daemon/__pycache__'})
-        self.enterContext(patch.object(baseline, 'CORE_702_TRACKED', baseline.fingerprint(
+        self.enterContext(patch.object(baseline, release_name + '_TRACKED', baseline.fingerprint(
             (name, digest) for name, digest in files.items() if name not in rendered)))
-        self.enterContext(patch.object(baseline, 'CORE_702_PUBLIC', baseline.fingerprint(
+        self.enterContext(patch.object(baseline, release_name + '_PUBLIC', baseline.fingerprint(
             (name, files[name]) for name in rendered)))
         record = self.tree / 'core-release.json'
-        release = {'schema': 1, 'version': '0.2.0', 'revision': baseline.CORE_702,
+        release = {'schema': 1, 'version': '0.2.0', 'revision': getattr(baseline, release_name),
                    'source': 'git', 'indexSha256': files['public/index.html'].hex()}
         self.fixture_file(record, json.dumps(release).encode())
-        self.enterContext(patch.object(baseline, 'CORE_702_RECORD', hashlib.sha256(record.read_bytes()).hexdigest()))
+        self.enterContext(patch.object(baseline, release_name + '_RECORD', hashlib.sha256(record.read_bytes()).hexdigest()))
         optional = {}
-        for name, (mode, _) in baseline.CORE_702_OPTIONAL.items():
+        for name, (mode, _) in getattr(baseline, release_name + '_OPTIONAL').items():
             path = self.tree / name
             self.fixture_directory(path.parent)
             self.fixture_file(path, name.encode(), mode=mode)
             optional[name] = (mode, hashlib.sha256(path.read_bytes()).hexdigest())
-        self.enterContext(patch.object(baseline, 'CORE_702_OPTIONAL', optional))
+        self.enterContext(patch.object(baseline, release_name + '_OPTIONAL', optional))
         return record, bytecode
 
     def test_exact_reviewed_cached_predecessor_captures_source_and_preserves_original(self):
@@ -411,6 +450,65 @@ class BaselineTests(unittest.TestCase):
         bytecode.touch()
         with self.assertRaisesRegex(ValueError, 'after the protected backup'):
             baseline.verify_update_source(self.tree, token)
+
+    def test_a231_private_cache_is_verified_by_root_and_never_used_for_rollback(self):
+        record, bytecode = self.reviewed_fixture('CORE_A231')
+        bytecode.parent.chmod(0o700)
+        inode = record.stat()
+        launcher = self.tree / baseline.RECOVERY_LAUNCHER
+        launcher_before = launcher.read_bytes()
+        cache_before = bytecode.read_bytes()
+        old_iterdir = Path.iterdir
+
+        def private_cache(path):
+            if path == bytecode.parent:
+                raise PermissionError(13, 'fixture private cache', str(path))
+            return old_iterdir(path)
+
+        with patch.object(Path, 'iterdir', private_cache):
+            self.assertEqual(baseline.validate_update_source(self.tree, operator=True), 'a231-core-before-windows')
+            with self.assertRaises(PermissionError):
+                baseline.validate_update_source(self.tree)
+        backup = self.backup / 'source-only'
+        token = baseline.capture_update(self.tree, backup)
+        self.assertTrue(token.startswith(baseline.CORE_A231_TOKEN))
+        self.assertEqual(bytecode.read_bytes(), cache_before)
+        baseline.require_clean(backup)
+        self.assertEqual((backup / baseline.RECOVERY_LAUNCHER).read_bytes(), launcher_before)
+        self.assertEqual(stat.S_IMODE((backup / baseline.RECOVERY_LAUNCHER).stat().st_mode), 0o755)
+        prior = self.tree.with_name('offline-prior')
+        self.tree.rename(prior)
+        quarantine = self.backup / 'quarantine'
+        clean_token = baseline.prepare_a231_rollback(prior, quarantine, token)
+        baseline.verify_update_source(prior, clean_token)
+        baseline.require_clean(prior)
+        self.assertEqual((quarantine / '__pycache__' / bytecode.name).read_bytes(), cache_before)
+        self.assertEqual(baseline.cache_stamp((prior / 'core-release.json').stat()), baseline.cache_stamp(inode))
+
+    def test_a231_refuses_unknown_payload_or_changed_cache_before_rollback(self):
+        record, bytecode = self.reviewed_fixture('CORE_A231')
+        token = baseline.legacy_snapshot(self.tree)[3]
+        for path in (self.asset, self.tree / 'daemon/paperclip_pc01.py', self.tree / baseline.RECOVERY_LAUNCHER):
+            with self.subTest(path=path.name):
+                before = path.read_bytes()
+                path.write_bytes(b'changed payload')
+                with self.assertRaises(ValueError):
+                    baseline.legacy_snapshot(self.tree)
+                path.write_bytes(before)
+        original = record.read_bytes()
+        record.write_bytes(original.replace(baseline.CORE_A231.encode(), b'f' * 40))
+        with self.assertRaisesRegex(ValueError, 'reviewed predecessor'):
+            baseline.legacy_snapshot(self.tree)
+        record.write_bytes(original)
+        bytecode.touch()
+        quarantine = self.backup / 'quarantine'
+        with self.assertRaisesRegex(ValueError, 'changed before cache-free rollback'):
+            baseline.prepare_a231_rollback(self.tree, quarantine, token)
+        self.assertFalse(quarantine.exists())
+        self.assertTrue(bytecode.exists())
+        bytecode.write_bytes(b'not CPython bytecode' * 2)
+        with self.assertRaisesRegex(ValueError, 'CPython cache format'):
+            baseline.legacy_snapshot(self.tree)
 
     def test_reviewed_cache_refuses_unknown_or_modified_artifacts(self):
         record, _ = self.reviewed_fixture()
