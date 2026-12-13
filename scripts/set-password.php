@@ -36,8 +36,8 @@ function private_prompt(string $message): string {
 }
 $one = private_prompt('Nowe haslo do panelu DevStack: ');
 $two = private_prompt('Powtorz haslo: ');
-if ($one !== $two || strlen($one) < 14 || strlen($one) > 200) {
-    fwrite(STDERR, "Hasla musza byc jednakowe i miec od 14 do 200 bajtow.\n");
+if ($one !== $two || strlen($one) < 8 || strlen($one) > 200) {
+    fwrite(STDERR, "Hasla musza byc jednakowe i miec od 8 do 200 bajtow.\n");
     exit(1);
 }
 $hash = password_hash($one, PASSWORD_ARGON2ID);

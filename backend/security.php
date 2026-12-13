@@ -131,7 +131,7 @@ function devstack_password_change_input(#[\SensitiveParameter] array $body): boo
     $next = $body['new_password'] ?? null;
     $confirm = $body['confirmation'] ?? null;
     return count($body) === 3 && is_string($current) && strlen($current) >= 1 && strlen($current) <= 300 &&
-        is_string($next) && strlen($next) >= 14 && strlen($next) <= 200 &&
+        is_string($next) && strlen($next) >= 8 && strlen($next) <= 200 &&
         !preg_match('/[\x00-\x1f\x7f]/', $next) && is_string($confirm) && $next === $confirm && $next !== $current;
 }
 
@@ -141,7 +141,7 @@ function devstack_change_panel_password(#[\SensitiveParameter] array $body): nev
         devstack_json(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem administratora.']);
     }
     if (!devstack_password_change_input($body)) {
-        devstack_json(422, ['ok' => false, 'error' => 'Nowe hasło musi być inne, zgodne z potwierdzeniem i mieć 14–200 bajtów.']);
+        devstack_json(422, ['ok' => false, 'error' => 'Nowe hasło musi być inne, zgodne z potwierdzeniem i mieć 8–200 bajtów.']);
     }
     if (!devstack_login_limit(reserve: true)) {
         devstack_json(429, ['ok' => false, 'error' => 'Zbyt wiele prób. Spróbuj za 15 minut.']);
