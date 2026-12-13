@@ -307,6 +307,29 @@ rollback() {
     echo "Previous-code backup: $backup_dir/installed" >&2
     exit "$status"
   fi
+  if [[ "${source_snapshot:-}" == a231-source-* && ( "$moved_to_prior" -eq 1 || "$helper_stopped" -eq 1 ) ]]; then
+    local cache_scope=installed
+    if [[ "$moved_to_prior" -eq 1 ]]; then cache_scope=previous; fi
+    # Keep the witnessed release inode, but never start the old native owner
+    # or the recovery launcher against its previous bytecode.
+    if { [[ "$cache_scope" == previous ]] ||
+         { [[ "$(systemctl show -p ActiveState --value devstackd.service)" == inactive &&
+              "$(systemctl show -p MainPID --value devstackd.service)" == 0 &&
+              "$(systemctl show -p ControlPID --value devstackd.service)" == 0 ]] &&
+           { [[ "$native_socket_was_active" -eq 0 ]] ||
+             [[ "$(systemctl show -p ActiveState --value devstack-paperclip-native.socket)" == inactive ]]; }; }; } &&
+       flock -x "$project_lock_fd" &&
+       source_snapshot="$(/usr/bin/python3 -I -S "$baseline_tool" prepare-a231-rollback \
+           "$stage_dir" "$cache_scope" "$source_snapshot")"; then
+      flock -u "$project_lock_fd"
+    else
+      echo 'CRITICAL: cache-free previous Core could not be verified; inspect the protected backup.' >&2
+      flock -u "$project_lock_fd"
+      flock -u "$executor_lock_fd"
+      echo "Previous-code backup: $backup_dir/installed" >&2
+      exit "$status"
+    fi
+  fi
   if [[ "$core_unit_changed" -eq 1 ]]; then
     # The old daemon does not report watchdog progress. Restore the prior
     # configuration before starting it, but retain the cache-free entrypoint.
@@ -454,7 +477,7 @@ flock -u "$project_lock_fd"
 if [[ "$source_snapshot" == legacy-* ]]; then
   echo '[update] Recorded legacy Python cache and prepared a source-only backup.'
   cp -a -- "$backup_dir/installed" "$clean_prior_dir"
-elif [[ "$source_snapshot" == reviewed-source-* ]]; then
+elif [[ "$source_snapshot" == reviewed-source-* || "$source_snapshot" == a231-source-* ]]; then
   # Retain the original directory for rollback so the existing browser
   # receipt still matches the same release inode. The helper is cache-free.
   echo '[update] Verified reviewed predecessor and prepared a protected source backup.'
@@ -478,8 +501,8 @@ else
   stage_args=(stage "$stage_dir")
   if [[ -n "$expected_sha" ]]; then stage_args+=("$expected_sha"); fi
   /usr/bin/python3 -I -S "$src/scripts/core-release.py" "${stage_args[@]}"
-  # These executables are outside the Core inventory. The optional recovery
-  # launcher must also match the reviewed #236 pin in devstack-baseline.py.
+  # These executables are outside the Core inventory. Preserve only the
+  # reviewed recovery launcher already installed and copied byte-for-byte.
   kept_executables=()
   for name in paperclip-runnerd recover-owner; do
     previous="/opt/devstack/paperclip-native/$name"
@@ -491,7 +514,13 @@ else
         cmp -s -- "$previous" "$staged"; then
       if [[ "$name" == recover-owner ]]; then
         launcher_hash="$(sha256sum < "$previous")"
-        [[ "${launcher_hash%% *}" == 70493793a2575b4a4fd8472f5ef7596a9a13918b1afb01a450b67e5defc2e9f4 ]] || continue
+        # #236 (776e085) and #245 (84ea049). Keep the 702 source verifier's
+        # narrower historical inventory separate from forward staging.
+        case "${launcher_hash%% *}" in
+          70493793a2575b4a4fd8472f5ef7596a9a13918b1afb01a450b67e5defc2e9f4|\
+          8fa8c9908b3376b796e934b7e0514fff2c1616434e23c6e179cf762d1773defa) ;;
+          *) continue ;;
+        esac
       fi
       kept_executables+=("$staged")
     fi

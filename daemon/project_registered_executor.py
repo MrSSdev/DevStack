@@ -524,8 +524,13 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
         terminal = profile == 'developer' and channel
         if paperclip is not None and (channel or profile not in AGENT_PROFILES):
             raise ValueError('Invalid Paperclip checkout mode')
+        if mode == NATIVE_EXEC and (resources is None or binding.get('services', [] if readonly else None) != []):
+            raise ValueError('Native Exec Server requires the bound service-free grant')
+        # Use the same executable idmapped view as the regular Programmer
+        # (still nosuid,nodev), only for the admitted writable native checkout.
+        native_developer = mode == NATIVE_EXEC and profile == 'developer' and not readonly
         pinned.fds.append(mapped_view(root, work / 'workspace', mapping, readonly=readonly,
-                                      executable=terminal))
+                                      executable=terminal or native_developer))
         if channel:
             from project_workspace import connect_terminal, terminal_descriptor, workspace_output
             terminal_fd = terminal_descriptor(session)
@@ -563,8 +568,8 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
             from paperclip_pc01 import mail_argv
             args = mail_argv(pinned, binding, paperclip)
         elif mode == NATIVE_EXEC:
-            if resources is None or binding.get('services', [] if readonly else None) != []:
-                raise ValueError('Native Exec Server requires the bound service-free grant')
+            # Prepare only after revalidating the pinned checkout below.
+            pass
         elif mode in CODEX_MODES:
             expected = 'read-only' if mode == CODEX_SUBSCRIPTION else 'developer'
             if resources is None or profile != expected or binding.get('services') or readonly != (expected == 'read-only'):

@@ -387,6 +387,37 @@ class JournalTests(unittest.TestCase):
                 self.assertEqual([arg for arg in args if arg.startswith('--property=LimitFSIZE=')],
                                  ['--property=LimitFSIZE=' + expected])
 
+    def test_native_programmer_resource_budget_does_not_change_runtime_or_owner(self):
+        from paperclip_native_exec import MODE
+        from paperclip_pc01 import AGENT
+
+        owner = 'devstack-paperclip-native@fixture.service'
+        now = 240_000_000_000
+        for profile in ('developer', 'read-only'):
+            for deadline, runtime in ((None, 'infinity'), (now + 137_000_000_000, '137000ms')):
+                with self.subTest(profile=profile, deadline=deadline):
+                    entry = authorized(agent=AGENT)
+                    entry['request']['profile'] = profile
+                    session = sessions.DurableSession(self.base, SID, entry)
+                    marker = {'mode': MODE, 'deadline': deadline, 'native_host_fence': True,
+                              'native_owner_unit': owner, 'native_owner_invocation': INVOCATION}
+                    with (patch.object(sessions, 'paperclip_run', return_value=marker),
+                          patch.object(sessions.time, 'clock_gettime_ns', return_value=now),
+                          patch('paperclip_native_lifetime.verify_lifetime_owner') as verify_owner,
+                          patch.object(sessions, 'run') as invoke):
+                        session.enqueue()
+                    verify_owner.assert_called_once_with(owner, INVOCATION)
+                    args = invoke.call_args.args[0]
+                    self.assertIn('--property=RuntimeMaxSec=' + runtime, args)
+                    self.assertIn('--property=BindsTo=' + owner, args)
+                    self.assertIn('--property=After=' + owner, args)
+                    self.assertIn('--property=KillMode=control-group', args)
+                    self.assertNotIn('--property=PrivateNetwork=yes', args)
+                    memory, tasks, cpu = ('3G', '512', '200%') if profile == 'developer' else ('256M', '64', '100%')
+                    for key, value in (('MemoryMax', memory), ('TasksMax', tasks), ('CPUQuota', cpu)):
+                        prefix = '--property=' + key + '='
+                        self.assertEqual([arg for arg in args if arg.startswith(prefix)], [prefix + value])
+
     def test_schema_checks_launch_evidence_and_foreign_ids(self):
         for changes in ({'invocation': INVOCATION}, {'identity': [False, 123]},
                         {'state': 'starting'}, {'state': 'failed', 'reason': 'invented'},

@@ -56,6 +56,11 @@ from project_runtime_identity import PROJECT_ID, verify_binding
 WORKSPACE = '/workspace'
 EXECUTOR_FILE_BYTES = 64 * 1024
 DEVELOPER_FILE_BYTES = 1024 ** 3
+EXECUTOR_TMP_BYTES = 64 * 1024 * 1024
+DEVELOPER_TMP_BYTES = 1024 ** 3
+DEVELOPER_RESOURCE_PROPERTIES = (
+    '--property=MemoryMax=3G', '--property=TasksMax=512', '--property=CPUQuota=200%',
+)
 PHP_MODULES = ('pdo', 'pdo_sqlite', 'sqlite3', 'ctype', 'dom', 'fileinfo',
                'iconv', 'intl', 'mbstring', 'phar', 'posix', 'simplexml', 'tokenizer',
                'xml', 'xmlreader', 'xmlwriter')
@@ -257,9 +262,14 @@ def socket_filter(*, developer=False):
         lib.seccomp_release(ctx)
 
 
-def sandbox_argv(view_fd, git_fd, proof_fd, filter_fd, request, *, extra_mounts=()):
+def sandbox_argv(view_fd, git_fd, proof_fd, filter_fd, request, *, extra_mounts=(), developer_tmp=False):
     developer = request['profile'] == 'developer'
     writable = (developer or request['profile'] == 'write-cli') and not request.get('readonly_workspace', False)
+    # Share writable Programmer scratch space without opting into its network,
+    # Tool mounts or shell environment. Only native Developer uses this option.
+    if developer_tmp and not writable:
+        raise ValueError('Developer scratch space requires a writable checkout')
+    tmp_bytes = DEVELOPER_TMP_BYTES if developer or developer_tmp else EXECUTOR_TMP_BYTES
     bind = '--bind-fd' if writable else '--ro-bind-fd'
     args = ['/usr/bin/bwrap', '--unshare-user', '--unshare-pid', '--unshare-net',
             '--unshare-ipc', '--unshare-uts', '--disable-userns', '--cap-drop', 'ALL',
@@ -283,7 +293,7 @@ def sandbox_argv(view_fd, git_fd, proof_fd, filter_fd, request, *, extra_mounts=
     args += ['--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib', '/lib',
              '--symlink', '/usr/bin/php8.5', '/etc/alternatives/php',
              '--proc', '/proc', '--dev', '/dev',
-             '--size', str((1024 if developer else 64) * 1024 * 1024), '--tmpfs', '/tmp',
+             '--size', str(tmp_bytes), '--tmpfs', '/tmp',
              '--perms', '0700', '--dir', '/tmp/home',
              '--perms', '0700', '--dir', '/tmp/cache',
              bind, str(view_fd), WORKSPACE]

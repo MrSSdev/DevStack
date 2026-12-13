@@ -148,12 +148,20 @@ hosts_opt_in="$local_notification_status"
 if [[ "$windows_local" -eq 1 ]]; then hosts_opt_in=enabled; fi
 /usr/bin/python3 -I -S -B scripts/check-windows-hosts-cutover.py "$hosts_opt_in"
 
-# Check as the ordinary operator before allowing Windows side effects. The
-# privileged updater repeats this check under its own deployment locks.
-if [[ "$windows_local" -eq 1 ]] &&
-   ! /usr/bin/python3 -I -S -B "$root/scripts/devstack-baseline.py" validate-update-source; then
-  echo 'Installed Core source preflight failed; notification timer and Windows component were not changed.' >&2
-  exit 1
+# No Windows effects before the visible source check. A protected a231
+# cache requires the existing root transaction to finish before Windows.
+defer_windows=0
+if [[ "$windows_local" -eq 1 ]]; then
+  if ! source_preflight="$(/usr/bin/python3 -I -S -B "$root/scripts/devstack-baseline.py" validate-update-source)"; then
+    echo 'Installed Core source preflight failed; notification timer and Windows component were not changed.' >&2
+    exit 1
+  fi
+  if [[ "$source_preflight" == a231-core-before-windows ]]; then
+    defer_windows=1
+    echo '[update] Verify and update the reviewed predecessor before Windows notification changes.'
+  elif [[ -n "$source_preflight" ]]; then
+    printf '%s\n' "$source_preflight"
+  fi
 fi
 
 echo '[2/5] Running Python and PHP unit tests and security scan...'
@@ -192,7 +200,7 @@ if [[ -n "$expected_sha" ]]; then
   apply_args=(--expected-sha "$expected_sha")
 fi
 
-if [[ "$windows_local" -eq 1 ]]; then
+prepare_windows_notifications() {
   echo '[Windows] Preparing optional local notifications...'
   # Call Windows as the ordinary developer, never via sudo. Interop must
   # already be available in the signed-in Windows user's running WSL session.
@@ -207,10 +215,11 @@ if [[ "$windows_local" -eq 1 ]]; then
   timer_was_active=0
   restore_timer() {
     if [[ "$timer_was_active" -eq 1 ]]; then
-      sudo systemctl start devstack-notifications.timer || true
+      sudo systemctl start devstack-notifications.timer &&
+        systemctl is-active --quiet devstack-notifications.timer
     fi
   }
-  trap restore_timer EXIT
+  trap 'restore_timer || true' EXIT
   if systemctl is-active --quiet devstack-notifications.timer; then
     timer_was_active=1
     sudo systemctl stop devstack-notifications.timer
@@ -223,11 +232,14 @@ if [[ "$windows_local" -eq 1 ]]; then
   [[ "$active" == inactive || "$active" == failed ]] || { echo 'Notification collector is still busy; retry the update.' >&2; exit 1; }
   "$ps" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$installer"
   [[ -f "$launcher" ]] || { echo 'Windows launcher not installed at the expected location.' >&2; exit 1; }
-  echo '[Windows] Installed. The transport is not switched until Linux deployment succeeds.'
+  echo '[Windows] Installed the local notification launcher.'
+}
+if [[ "$windows_local" -eq 1 && "$defer_windows" -eq 0 ]]; then
+  prepare_windows_notifications
 fi
 
 echo '[5/5] Applying staged update with root-controlled rollback...'
-if [[ "$windows_local" -eq 1 ]]; then
+if [[ "$windows_local" -eq 1 && "$defer_windows" -eq 0 ]]; then
   if [[ "$timer_was_active" -eq 1 ]]; then
     apply_args=(--notification-timer-paused "${apply_args[@]}")
   fi
@@ -236,12 +248,16 @@ if [[ "$windows_local" -eq 1 ]]; then
   trap - EXIT
 fi
 if ! sudo bash scripts/apply-update.sh "${apply_args[@]}"; then
-  if [[ "$windows_local" -eq 1 ]]; then
+  if [[ "$windows_local" -eq 1 && "$defer_windows" -eq 0 ]]; then
     echo 'Linux deployment failed. The Windows component may be installed, but the transport marker has not been changed. Retry or uninstall as described in docs/LOCAL-WINDOWS-NOTIFICATIONS.md.' >&2
   fi
   exit 1
 fi
 if [[ "$windows_local" -eq 1 ]]; then
+  if [[ "$defer_windows" -eq 1 ]]; then
+    echo '[update] Core committed. Applying the optional Windows notification update.'
+    prepare_windows_notifications
+  fi
   # A separate fixed-path, root-only helper publishes the opt-in marker.
   if ! sudo bash scripts/enable-windows-local-notifications.sh; then
     echo 'Linux and Windows code installed, but switching the transport failed. Previous transport retained; retry the enable step.' >&2
@@ -250,6 +266,15 @@ if [[ "$windows_local" -eq 1 ]]; then
   if ! "$ps" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$installer" -Mode CleanupLegacy; then
     echo 'Local transport enabled; legacy cleanup failed. Inspect the old LocalNotifications directory before manually removing it.' >&2
     exit 1
+  fi
+  if [[ "$defer_windows" -eq 1 ]]; then
+    restore_timer || {
+      timer_status=$?
+      trap - EXIT
+      echo 'Core is deployed, but the Windows notification timer needs to be restored. Check devstack-notifications.timer.' >&2
+      exit "$timer_status"
+    }
+    trap - EXIT
   fi
   echo 'Windows local notifications enabled at C:\\DevStack\\LocalNotifications.'
 fi

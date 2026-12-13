@@ -1050,7 +1050,14 @@ local mailbox live in the session. Instruction Manager's synchronized project
 links resolve to the active Tools release. Install Tools and opt into local
 mail for browser and mail workflows.
 
-The session has a fresh network namespace with loopback only. Start the
+A writable native Paperclip checkout shares the Programmer's local executable
+checkout and bounded memory, task, CPU and scratch budgets. This is the offline
+profile: it uses the stock Exec Server and keeps the existing private network
+and tool policy. It does not expose package downloads, a browser or local
+services through the native grant. Read-only and the native task lifetime
+remain unchanged.
+
+The Programmer terminal has a fresh network namespace with loopback only. Start the
 project's HTTP development server on port 8000. For a Laravel checkout run
 `php -S 127.0.0.1:8000 -t public /run/programmer/laravel-router.php`. This
 adapter tells PHP that the registered listener terminated TLS and uses the

@@ -68,7 +68,8 @@ if __name__ == '__main__':
     sys.pycache_prefix = '/dev/null'
     sys.path.append(str(Path(__file__).absolute().parent))
 
-from project_executor import DEVELOPER_FILE_BYTES, EXECUTOR_FILE_BYTES, EXECUTOR_PROPERTIES, close_inherited_fds, identifier
+from project_executor import (DEVELOPER_FILE_BYTES, DEVELOPER_RESOURCE_PROPERTIES, EXECUTOR_FILE_BYTES,
+                              EXECUTOR_PROPERTIES, close_inherited_fds, identifier)
 from project_isolation_preflight import SLUG, USER, mount_id, protected_parents, read_control_json
 from project_lifecycle import LIVE, STOPPED, SYSTEMCTL, SYSTEMD_RUN, run
 from project_pilot import registry_lock, require_backend
@@ -616,7 +617,9 @@ class DurableSession(RegisteredSession):
                 self.session_id, self.entry['nonce']]
 
     def enqueue(self):
-        terminal = self.request()['profile'] == 'developer' and os.path.lexists(self.record / 'terminal.sock')
+        developer = self.request()['profile'] == 'developer'
+        terminal = developer and os.path.lexists(self.record / 'terminal.sock')
+        native_developer = False
         runtime = f'{RUNTIME_SECONDS}s'
         file_limit = str(EXECUTOR_FILE_BYTES)
         paperclip = paperclip_run(self)
@@ -627,10 +630,10 @@ class DurableSession(RegisteredSession):
             if paperclip['mode'] == NATIVE_EXEC:
                 runtime_ms = worker_runtime_ms(paperclip)
                 runtime = f'{runtime_ms}ms' if runtime_ms else 'infinity'
+                native_developer = developer
             else:
                 runtime = f"{worker_seconds(paperclip['mode'])}s"
-            if (paperclip['mode'] == CODEX_MODE
-                    or paperclip['mode'] == NATIVE_EXEC and self.request()['profile'] == 'developer'):
+            if paperclip['mode'] == CODEX_MODE or native_developer:
                 # The trusted launcher keeps the baseline soft limit. Only the
                 # exact Developer checkout adopts the existing write bound.
                 file_limit += ':' + str(DEVELOPER_FILE_BYTES)
@@ -638,18 +641,22 @@ class DurableSession(RegisteredSession):
                 from paperclip_codex_fixture import APP_FILE_BYTES
 
                 file_limit += ':' + str(APP_FILE_BYTES)
-        limits = ([f'--property=RuntimeMaxSec={DEVELOPER_RUNTIME_SECONDS}s', '--property=MemoryMax=3G',
-                   '--property=LimitFSIZE=' + str(DEVELOPER_FILE_BYTES), '--property=TasksMax=512',
-                   '--property=CPUQuota=200%']
-                  if terminal else [f'--property=RuntimeMaxSec={runtime}',
-                                    '--property=MemoryMax=256M', '--property=LimitFSIZE=' + file_limit,
-                                    '--property=CPUQuota=100%'])
+        developer_resources = terminal or native_developer
+        if terminal:
+            runtime = f'{DEVELOPER_RUNTIME_SECONDS}s'
+            file_limit = str(DEVELOPER_FILE_BYTES)
+        # Native Exec shares the existing Programmer resource envelope, not
+        # the terminal's deadline or its dependency/network setup.
+        limits = [f'--property=RuntimeMaxSec={runtime}', '--property=LimitFSIZE=' + file_limit]
+        limits += (DEVELOPER_RESOURCE_PROPERTIES if developer_resources else
+                   ('--property=MemoryMax=256M', '--property=CPUQuota=100%'))
         if terminal:
             project = identifier(self.request()['project_id'])
             services = ' '.join(['devstackd.service',
                                  *(f'devstack-pilot-{project}-{kind}.service' for kind in ('php', 'http'))])
             limits += ['--property=BindsTo=' + services, '--property=After=' + services]
-        properties = [p for p in EXECUTOR_PROPERTIES if not terminal or not p.startswith('--property=TasksMax=')]
+        properties = [p for p in EXECUTOR_PROPERTIES
+                      if not developer_resources or not p.startswith('--property=TasksMax=')]
         if paperclip is not None:
             if paperclip['mode'] == CODEX_MODE:
                 # The synthetic provider stays on the session's private loopback.
