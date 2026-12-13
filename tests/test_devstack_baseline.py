@@ -21,14 +21,19 @@ protected_path = baseline.protected
 
 
 class CoreUpdateRenameRollbackTests(unittest.TestCase):
-    def test_staging_preserves_protected_runner_and_only_the_pinned_recovery_launcher(self):
+    def test_staging_preserves_only_the_reviewed_recovery_launchers_without_running_them(self):
         updater = (Path(__file__).resolve().parents[1] / 'scripts/apply-update.sh').read_text()
         start = updater.index('  kept_executables=()')
         end = updater.index('\nfi', start)
         pinned = baseline.CORE_702_OPTIONAL[baseline.RECOVERY_LAUNCHER][1]
-        launcher = b'synthetic approved launcher'
+        reviewed = {
+            '236': b'#!/bin/sh\ntouch "$fixture/recovery-invoked"\n# synthetic #236\n',
+            '245': b'#!/bin/sh\ntouch "$fixture/recovery-invoked"\n# synthetic #245\n',
+        }
         body = updater[start:end].replace('/opt/devstack', '$fixture/source').replace(
-            pinned, hashlib.sha256(launcher).hexdigest())
+            pinned, hashlib.sha256(reviewed['236']).hexdigest()).replace(
+            '8fa8c9908b3376b796e934b7e0514fff2c1616434e23c6e179cf762d1773defa',
+            hashlib.sha256(reviewed['245']).hexdigest())
         harness = r'''
 set -Eeuo pipefail
 stage_dir=$fixture/stage
@@ -39,26 +44,39 @@ stat() {
 }
 chown() { :; }
 '''
-        for approved in (True, False):
-            with self.subTest(approved=approved), tempfile.TemporaryDirectory() as work:
+        for generation, staged_matches, installed_mode, expected_mode in (
+            ('236', True, 0o755, 0o755),
+            ('245', True, 0o755, 0o755),
+            ('unknown', True, 0o755, 0o644),
+            ('245', False, 0o755, 0o644),
+            ('245', True, 0o644, 0o644),
+        ):
+            with (self.subTest(generation=generation, staged_matches=staged_matches, mode=installed_mode),
+                  tempfile.TemporaryDirectory() as work):
                 root = Path(work)
+                launcher = reviewed.get(generation, b'unknown launcher')
+                staged_launcher = launcher if staged_matches else b'altered staged launcher'
                 for directory in ('source', 'stage'):
                     folder = root / directory / 'paperclip-native'
                     folder.mkdir(parents=True)
                     for name, content in (
                         ('paperclip-runnerd', b'synthetic Runner'),
-                        ('recover-owner', launcher if approved else b'different launcher'),
+                        ('recover-owner', launcher if directory == 'source' else staged_launcher),
                     ):
                         path = folder / name
                         path.write_bytes(content)
-                        path.chmod(0o755)
+                        path.chmod(installed_mode if directory == 'source' and name == 'recover-owner' else 0o755)
                 result = subprocess.run(['/bin/bash', '-s'], input=harness + body, timeout=5,
                                         text=True, capture_output=True, env={**os.environ, 'fixture': work})
                 self.assertEqual(result.returncode, 0, result.stderr)
                 staged = root / 'stage/paperclip-native'
                 self.assertEqual(stat.S_IMODE((staged / 'paperclip-runnerd').stat().st_mode), 0o755)
-                self.assertEqual(stat.S_IMODE((staged / 'recover-owner').stat().st_mode),
-                                 0o755 if approved else 0o644)
+                self.assertEqual(stat.S_IMODE((staged / 'recover-owner').stat().st_mode), expected_mode)
+                self.assertEqual((staged / 'recover-owner').read_bytes(), staged_launcher)
+                source = root / 'source/paperclip-native/recover-owner'
+                self.assertEqual(source.read_bytes(), launcher)
+                self.assertEqual(stat.S_IMODE(source.stat().st_mode), installed_mode)
+                self.assertFalse((root / 'recovery-invoked').exists())
 
     def test_exact_previous_payload_is_required_before_resuming_rollback_operations(self):
         updater = (Path(__file__).resolve().parents[1] / 'scripts/apply-update.sh').read_text()
