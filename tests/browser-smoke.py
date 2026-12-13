@@ -276,11 +276,21 @@ class BrowserAcceptance(unittest.TestCase):
         self.assertNotRegex(pathlib.Path('/proc/sys/kernel/osrelease').read_text().lower(), r'microsoft|wsl')
         slug = 'browser-db-' + secrets.token_hex(4)
         self.goto('new')
-        self.page.get_by_role('textbox',name='Nazwa projektu',exact=True).fill(slug)
-        self.page.get_by_role('combobox',name='Framework',exact=True).select_option('laravel')
-        self.page.get_by_role('combobox',name='Baza danych',exact=True).select_option('isolated-mariadb')
+        form = self.page.locator('#new-project-form')
+        expect(form).to_be_visible()
+        form.get_by_role('textbox',name='Nazwa projektu',exact=True).fill(slug)
+        form.get_by_role('combobox',name='Framework',exact=True).select_option('laravel')
+        form.get_by_role('combobox',name='Baza danych',exact=True).select_option('isolated-mariadb')
+        auto_ssl = form.get_by_role('switch',name='Włącz Auto SSL',exact=True)
+        if not auto_ssl.is_checked():
+            auto_ssl.click()
+        expect(auto_ssl).to_be_checked()
+        submit = form.get_by_role('button',name='Utwórz projekt',exact=True)
+        # Framework selection reloads the installed starter-kit choices. Wait
+        # on the real form's readiness, not the duplicate header submit.
+        expect(submit).to_be_enabled(timeout=45_000)
         with self.page.expect_response(lambda r:r.url == BASE + '/api/projects' and r.request.method == 'POST') as sent:
-            self.page.get_by_role('button',name='Utwórz projekt',exact=True).click(timeout=45_000)
+            submit.click()
         response = sent.value
         self.assertEqual(response.status, 200)
         result = response.json()
