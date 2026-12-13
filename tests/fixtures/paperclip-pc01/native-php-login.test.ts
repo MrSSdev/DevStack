@@ -88,6 +88,16 @@ type Scenario = "fixture" | "mariadb" | "runner-kill" | "runner-wedge" | "mapped
 const newAssignment = () => ({ companyId: randomUUID(), environmentId: randomUUID(),
   agentId: randomUUID(), projectId: randomUUID() });
 
+// The synthetic model sees fixed stage results only. Keep the actual exit
+// status even when a package manager writes paths or URLs on stderr.
+const checkCommand = (command: string, marker: string) =>
+  "set -o pipefail; ( " + command + " ) 2>&1 | sed -nE 's/.*(" +
+  "EACCES|EPERM|ENOENT|ENOTFOUND|EAI_AGAIN|ERR_INVALID_ARG_TYPE|EINTEGRITY|ENOSPC|EUSAGE|EAGAIN|ECONNRESET|" +
+  "ETIMEDOUT|ERR_MODULE_NOT_FOUND|Cannot find native binding|Cannot find module|Invalid comparator|Unsupported engine|" +
+  "Permission denied|certificate verify failed|unable to get local issuer certificate|self[- ]signed certificate|" +
+  "Invalid URL|command not found|Could not resolve host|Failed to download|Failed to extract|curl error [0-9]{1,3}|" +
+  "HTTP\\/[0-9.]+ [45][0-9]{2}|SQLSTATE\\[[A-Z0-9]{5}\\]).*/\\1/p' | sort -u && echo " + marker;
+
 const runNative = async (kind: Scenario, assignment = newAssignment()) => {
     const home = join(root, kind, "private");
     const steps = kind === "fixture" ? phpSteps : kind === "mariadb" ? [
@@ -95,11 +105,13 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
         + ' && test -r "$npm_config_cafile" && test -d /opt/devstack-tools/bin'
         + ' && test "$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 -X POST https://registry.npmjs.org/)" = 403'
         + ' && echo package-policy-ok',
-      'mkdir package-check && cd package-check && composer require psr/log:3.0.2 --prefer-dist --no-interaction'
-        + ' --no-plugins --no-scripts >/dev/null 2>&1 && test -f vendor/psr/log/src/LoggerInterface.php && echo composer-ok',
-      'npm ci --no-audit --no-fund >/dev/null 2>&1 && npm run build >/dev/null 2>&1'
-        + ' && test -s public/build/manifest.json && echo vite-build-ok',
-      "php artisan migrate --no-interaction --force >/dev/null 2>&1 && php native-db-test.php >/dev/null 2>&1 && echo native-db-ok",
+      checkCommand('mkdir package-check && cd package-check && composer require psr/log:3.0.2 --prefer-dist'
+        + ' --no-interaction --no-plugins --no-scripts', 'downloaded')
+        + ' && test -f package-check/vendor/psr/log/src/LoggerInterface.php && echo composer-ok',
+      checkCommand('npm ci --no-audit --no-fund', 'npm-ci-ok'),
+      checkCommand('npm run build', 'built') + ' && test -s public/build/manifest.json && echo vite-build-ok',
+      checkCommand('php artisan migrate --no-interaction --force', 'migration-ok'),
+      checkCommand('php native-db-test.php', 'native-db-ok'),
     ] : ["cat native-mapping-proof.txt"];
     const workspace = await mkdtemp(join(tmpdir(), "native-runner-controller-"));
     const identity = {
@@ -131,11 +143,13 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
         if (step > 0) {
           const previous = message.input.find((item: Record<string, unknown>) =>
             item.type === "function_call_output" && item.call_id === `installed-native-${step - 1}`);
-          expect(previous?.output).toContain("Process exited with code 0");
+          const stage = kind === "mariadb" ? ["package-policy-ok", "composer-ok", "npm-ci-ok",
+            "vite-build-ok", "migration-ok", "native-db-ok"][step - 1] : undefined;
+          expect(previous?.output, stage).toContain("Process exited with code 0");
           expect(typeof previous?.output).toBe("string");
           const output = String(previous?.output).replace(/\x1b\[[0-9;]*m/g, "");
           if (kind === "mariadb") {
-            expect(output.split(/\r?\n/)).toContain(["package-policy-ok", "composer-ok", "vite-build-ok", "native-db-ok"][step - 1]);
+            expect(output.split(/\r?\n/)).toContain(stage);
           } else if (kind !== "fixture") {
             expect(output.split(/\r?\n/)).toContain("native-mapped-workspace-only");
           } else {
