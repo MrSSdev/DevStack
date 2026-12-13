@@ -178,7 +178,7 @@ def seal(runtime, *, receipt, snapshot, **authority):
     replace_private(root / RECORD, encoded({**reaped, 'phase': 'drained'}))
 
 
-def staged(root, row, settings):
+def staged_host(root, row, settings):
     account = pwd.getpwnam(settings['runner_user'])
     if row['artifact'] != [settings['digest'], account.pw_uid, account.pw_gid]:
         raise ValueError('Native post-drain Runner artifact or identity changed')
@@ -186,6 +186,33 @@ def staged(root, row, settings):
     host = RunnerHost(Path(settings['runner']), settings['digest'], account.pw_uid, account.pw_gid,
                       home, home / 'codex', home / 'runner')
     home_identity(host, row['homeIdentity'])
+    return host
+
+
+def verify_controller_reap(runtime, settings, marker, request, policy):
+    # The controller supplies only its own protected dispatch marker and grant.
+    # No credential read or promotion of the owner's record before settlement.
+    task = uuid(marker['native_task_id'])
+    root = runtime / ('task-' + task)
+    row = load(root / RECORD)
+    if (row is None or row['phase'] != 'reaped' or row['taskId'] != task
+            or row['leaseId'] != marker['native_lease_id'] or row['boot'] != current_boot_id()
+            or row['owner'] != [marker['native_owner_unit'], marker['native_owner_invocation']]
+            or row['scope']['runId'] != marker['run_id']
+            or row['scope']['companyId'] != policy['company_id'] or row['scope']['agentId'] != policy['agent_id']
+            or row['session'] != {key: request[key] for key in SESSION}
+            or not lifetime_owner_stopped(*row['owner'])):
+        raise ValueError('Native exact reap is unconfirmed')
+    verify_root(root, row['rootIdentity'])
+    staged_host(root, row, settings)
+    # A visible atomic rename may have preceded an interrupted directory sync.
+    sync_directory(root)
+    if load(root / RECORD) != row:
+        raise ValueError('Native reap checkpoint changed')
+
+
+def staged(root, row, settings):
+    host = staged_host(root, row, settings)
     content = ManagedCodexAuth.read_staged(host)
     home_identity(host, row['homeIdentity'])
     if (not hmac.compare_digest(row['snapshotDigest'], digest(content))
