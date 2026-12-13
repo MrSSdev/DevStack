@@ -115,6 +115,36 @@ jobs:
           with open(os.environ['GITHUB_ENV'], 'a') as f:
               f.write('DEVSTACK_E2E_PASSWORD=' + password + '\n')
           PY
+      - name: Make the stock Node toolchain visible to the installed Laravel worker
+        if: matrix.group == 'isolated-mariadb'
+        run: |
+          set -euo pipefail
+          # setup-node changes Actions step PATH, not the installed systemd worker PATH.
+          # Reuse the official pair in the configured developer's normal tool directory.
+          node_bin="$(dirname "$(command -v node)")"
+          case "$node_bin" in "${RUNNER_TOOL_CACHE%/}"/node/24.*/x64/bin) ;; *) exit 1 ;; esac
+          test "$(command -v npm)" = "$node_bin/npm"
+          test -x "$node_bin/node" && test -x "$node_bin/npm"
+          mkdir -p "$HOME/.local/bin"
+          for tool in node npm; do
+            test ! -e "$HOME/.local/bin/$tool" && test ! -L "$HOME/.local/bin/$tool"
+            ln -s -- "$node_bin/$tool" "$HOME/.local/bin/$tool"
+          done
+          sudo systemd-run --quiet --wait --pipe --collect --uid="$(id -un)" \
+            --working-directory="$HOME" --setenv="HOME=$HOME" \
+            --setenv="PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" \
+            --property=NoNewPrivileges=yes --property=ProtectSystem=strict \
+            --property="ReadWritePaths=$HOME" \
+            /usr/bin/python3 -I -c 'import re, shutil, subprocess
+          from pathlib import Path
+          for name, pattern in (("node", r"v24\.\d+\.\d+"), ("npm", r"\d+\.\d+\.\d+")):
+              tool = str(Path.home() / ".local/bin" / name)
+              assert shutil.which(name) == tool
+              version = subprocess.check_output([tool, "--version"], text=True).strip()
+              assert re.fullmatch(pattern, version), (name, version)
+              if name == "npm":
+                  assert int(version.split(".")[0]) >= 11, (name, version)
+              print(name, version)'
       - name: Use the reviewed Bubblewrap package for the disposable isolated MariaDB site
         if: matrix.group == 'isolated-mariadb'
         run: |
