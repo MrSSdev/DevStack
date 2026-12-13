@@ -307,14 +307,15 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
             native.root_peer(worker)
 
     def test_packages_use_existing_workspace_and_cleanup_borrowed_descriptors(self):
-        binding = {'path': '/projects/demo', 'routing': ('demo.test', False)}
+        binding = {'path': '/projects/demo', 'routing': ('demo.test', False), 'services': ['dependencies']}
         work = Path('/unused')
         mapping = object()
         mounts = ('--ro-bind', 'codex', native.EXEC_CODEX)
         with open(os.devnull, 'rb') as view, ExitStack() as stack:
             descriptors = []
 
-            def build(pinned, view_fd, actual, bound, tools, cert, *, private_mail, native_mounts):
+            def build(pinned, view_fd, actual, bound, tools, cert, *, browser_dir, private_mail, native_mounts):
+                self.assertIsNone(browser_dir)
                 self.assertEqual((view_fd, actual, bound, tools, cert),
                                  (pinned.fds[0], mapping, binding, 'tools', 'leaf'))
                 self.assertFalse(private_mail)
@@ -329,15 +330,55 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
             for readonly, release in ((True, 'tools'), (False, None)):
                 with self.assertRaisesRegex(ValueError, 'Tools'):
                     native.prepare_checkout(stack, view.fileno(), mapping, {}, readonly=readonly,
-                                            dependencies=(work, binding, release, 12))
+                                            workspace=('session', work, binding, release, 12))
             network.assert_not_called()
             with self.assertRaisesRegex(ValueError, 'workspace failure'):
                 native.prepare_checkout(stack, view.fileno(), mapping, {}, readonly=False,
-                                        dependencies=(work, binding, 'tools', 12))
+                                        workspace=('session', work, binding, 'tools', 12))
             network.assert_called_once_with(mapping, 'demo', 'demo.test', 12, work, browser=False, dependencies=True)
         for fd in descriptors:
             with self.assertRaises(OSError):
                 os.fstat(fd)
+
+    def test_companions_are_scoped_to_native_workspace_and_close_network_fd(self):
+        for browser, mail in ((True, False), (False, True), (True, True)):
+            services = (['browser'] if browser else []) + (['private_mail'] if mail else [])
+            binding = {'path': '/projects/demo', 'routing': ('demo.test', False), 'services': services}
+            work = Path('/unused')
+            with open(os.devnull, 'rb') as view, ExitStack() as stack:
+                net = os.dup(view.fileno()) if browser else None
+                network = stack.enter_context(patch('project_workspace.prepare_network', return_value=(net, None)))
+                stack.enter_context(patch.object(native, 'checkout_mounts', return_value=[]))
+                start = stack.enter_context(patch('project_browser.start_browser', return_value='endpoint'))
+                build = stack.enter_context(patch('project_workspace.workspace_args', side_effect=ValueError('done')))
+                with self.assertRaisesRegex(ValueError, 'done'):
+                    native.prepare_checkout(stack, view.fileno(), 'mapping', {}, readonly=False,
+                                            workspace=('session', work, binding, 'tools', 12))
+                network.assert_called_once_with('mapping', 'demo', 'demo.test', 12, work,
+                                                browser=browser, dependencies=False)
+                self.assertEqual(build.call_args.kwargs['private_mail'], mail)
+                self.assertEqual(build.call_args.kwargs['browser_dir'], 'endpoint' if browser else None)
+                if browser:
+                    start.assert_called_once_with('session', work, 'demo.test', 'tools', net, native=True)
+                    with self.assertRaises(OSError):
+                        os.fstat(net)
+                else:
+                    start.assert_not_called()
+
+    def test_unavailable_browser_prevents_launch_without_fallback(self):
+        binding = {'path': '/projects/demo', 'routing': ('demo.test', False), 'services': ['browser']}
+        with open(os.devnull, 'rb') as view, ExitStack() as stack:
+            net = os.dup(view.fileno())
+            stack.enter_context(patch('project_workspace.prepare_network', return_value=(net, None)))
+            stack.enter_context(patch.object(native, 'checkout_mounts', return_value=[]))
+            stack.enter_context(patch('project_browser.start_browser', return_value=None))
+            build = stack.enter_context(patch('project_workspace.workspace_args'))
+            with self.assertRaisesRegex(ValueError, 'project browser'):
+                native.prepare_checkout(stack, view.fileno(), 'mapping', {}, readonly=False,
+                                        workspace=('session', Path('/unused'), binding, 'tools', 12))
+            build.assert_not_called()
+            with self.assertRaises(OSError):
+                os.fstat(net)
 
     def test_only_writable_checkout_adopts_developer_limit_without_inherited_log(self):
         from project_executor import DEVELOPER_FILE_BYTES as developer, EXECUTOR_FILE_BYTES as small

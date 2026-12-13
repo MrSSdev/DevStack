@@ -393,8 +393,10 @@ def binding_for(request, registration, source, account):
 def grant_services(profile, configured=None):
     if configured is None:
         return list(DEVELOPER_SERVICES) if profile == 'developer' else []
-    if profile == 'developer' and configured in (['mariadb'], ['dependencies', 'mariadb']):
-        return list(configured)
+    if profile == 'developer' and type(configured) is list and 'mariadb' in configured:
+        from paperclip_project_cap import NATIVE_SELECTIONS
+        if configured in NATIVE_SELECTIONS:
+            return list(configured)
     if (profile != 'developer' or type(configured) is not list or
             any(type(service) is not str or service not in DEVELOPER_SERVICES for service in configured) or
             len(configured) != len(set(configured))):
@@ -542,7 +544,7 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
         if mode == NATIVE_EXEC:
             from paperclip_project_cap import NATIVE_SELECTIONS
             if (resources is None or services not in NATIVE_SELECTIONS
-                    or services and profile != 'developer'
+                    or services and (profile != 'developer' or not paperclip.get('paperclip_binding'))
                     or 'mariadb' in services and 'database_owner' not in binding):
                 raise ValueError('Native Exec Server requires an exact supported service selection')
         # Use the same executable idmapped view as the regular Programmer
@@ -625,7 +627,7 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
                     fd, witness = resources.enter_context(core._isolated_mariadb_pin())
                     core._require_project_fpm_database(slug, project, witness)
                     options['mariadb_fd'] = fd
-                if 'dependencies' in services:
+                if set(services) - {'mariadb'}:
                     from paperclip_project_cap import allows, native_services, read, require_dependencies
                     project = request['project_id']
                     bound = paperclip['paperclip_binding']
@@ -633,8 +635,8 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
                     if (services != native_services(cap) or not allows(cap, profile, binding=bound,
                             revision=paperclip['cap_revision'], service=tuple(services))):
                         raise ValueError('Stale native Developer services')
-                    release, lock = resources.enter_context(require_dependencies(project, bound))
-                    options['dependencies'] = (work, binding, release, lock)
+                    release, lock = resources.enter_context(require_dependencies(project, bound, services))
+                    options['workspace'] = (session, work, binding, release, lock)
                 return prepare_checkout(resources, pinned.fds[0], mapping, paperclip, readonly=readonly, **options)
             connect_worker_lease(session.record)
         if mode in CODEX_MODES:

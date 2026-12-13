@@ -144,7 +144,7 @@ class NativeCheckoutTests(unittest.TestCase):
                 cap['services'] = binding['services']
                 executor.launch_checkout(session, work, binding, 6, paperclip=marker, resources=resources)
                 prepare.assert_called_once_with(resources, 92, mapping, marker, readonly=False, mariadb_fd=44,
-                                                dependencies=(work, binding, 'tools', 42))
+                                                workspace=(session, work, binding, 'tools', 42))
 
     def test_native_developer_requires_an_exact_service_selection(self):
         from paperclip_native_exec import MODE

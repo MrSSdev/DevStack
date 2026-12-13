@@ -329,6 +329,12 @@ def cap_controller():
 
 def service_supported(caps, service, policy, spec, account, browser_available):
     try:
+        if service in SERVICES and caps.native_workspace_policy(policy) is True:
+            with caps.dependency_tools():
+                if service == 'browser':
+                    return browser_available
+                from project_workspace import private_mail_files
+                return bool(private_mail_files())
         if service == 'dependencies':
             if 'codex_subscription' in policy:
                 return False
@@ -358,6 +364,8 @@ def observe_projects(view, policy, caps, browser_available=False):
             services = (*SERVICES, 'mariadb') if spec.get('isolated_database') is True else SERVICES
             if caps is not None and 'codex_subscription' not in policy:
                 services = (*services, 'dependencies')
+                if caps.native_workspace_policy(policy) is True:
+                    row['native_workspace'] = True
             for service in services:
                 row[service] = {'consent': 'unknown', 'effective': 'unknown', 'supported': None, 'set_consent': []}
             rows.append(row)
@@ -389,7 +397,8 @@ def observe_projects(view, policy, caps, browser_available=False):
                 state = {'consent': 'on' if allowed else 'off', 'effective': 'unknown',
                          'supported': supported, 'set_consent': []}
                 if cap['profile'] == 'developer':
-                    compatible = not selection or (selection[0] in SERVICES) == (service in SERVICES)
+                    compatible = (row.get('native_workspace') or not selection
+                                  or (selection[0] in SERVICES) == (service in SERVICES))
                     if intent is None and (allowed or supported is True and compatible):
                         state['set_consent'] = ['off' if allowed else 'on']
                     elif recovery == {service}:
@@ -432,8 +441,9 @@ def verified_profiles(active, records, markers, caps_by_project, caps, deadline)
         cap_matches = (cap is not None and binding is not None and revision is not None
                 and records[sid].get('paperclip_binding') == binding
                 and caps.allows(cap, profile, revision=revision, binding=binding, service=service))
+        needs_browser = service == 'browser' or isinstance(service, tuple) and 'browser' in service
         if (cap_matches and recheck_bound_worker(worker, marker, deadline)
-                and (service != 'browser' or browser_companion(worker, deadline))):
+                and (not needs_browser or browser_companion(worker, deadline))):
             verified[sid] = profile
     return verified
 
@@ -442,7 +452,7 @@ def browser_companion(worker, deadline):
     from project_browser import companion_ready
 
     remaining = deadline - time.monotonic()
-    if remaining <= 0 or (worker.entry['binding'] or {}).get('services') != ['browser']:
+    if remaining <= 0 or 'browser' not in (worker.entry['binding'] or {}).get('services', []):
         return False
     group = sessions.CGROUP / 'system.slice' / (sessions.BROWSER_PREFIX + worker.session_id + '.service')
     try:
@@ -641,7 +651,8 @@ def snapshot(data):
     try:
         caps = cap_controller()
         policy = pilot_policy()
-        browser_available = bool(caps and policy and policy.get('browser_issue_ids') and caps.browser_runtime_available(policy))
+        browser_available = bool(caps and policy and (policy.get('browser_issue_ids')
+                                 or caps.native_workspace_policy(policy) is True) and caps.browser_runtime_available(policy))
         with sessions.registry_lock(blocking=False):
             if policy != pilot_policy():
                 return view
@@ -717,7 +728,11 @@ def snapshot(data):
                     row['access'] = {'state': 'confirmed', 'profile': profiles.pop()}
                 cap = current_caps.get(row['project_id'])
                 if cap is not None and exact and not cap['draining']:
-                    browser = any(markers[run['session_id']]['mode'] == pc01.BROWSER_MODE for run in runs)
+                    def using(service):
+                        return any(service in (records[run['session_id']].get('binding') or {}).get('services', [])
+                                   for run in runs)
+                    browser = (any(markers[run['session_id']]['mode'] == pc01.BROWSER_MODE for run in runs)
+                               or row.get('native_workspace') and using('browser'))
                     companion = any(sessions.BROWSER_PREFIX + run['session_id'] + '.service' in resources for run in runs)
                     if 'dependencies' in row and not runs:
                         row['dependencies']['effective'] = 'inactive'
@@ -727,7 +742,7 @@ def snapshot(data):
                         row['browser']['effective'] = 'active' if browser else 'inactive'
                     mail = [run['session_id'] for run in runs
                             if markers[run['session_id']]['mode'] == pc01.MAIL_MODE]
-                    if not mail:
+                    if not mail and not (row.get('native_workspace') and using('private_mail')):
                         row['private_mail']['effective'] = 'inactive'
                     elif any(mail_capture_live(sessions.DurableSession(sessions.SESSION_STATE, sid, records[sid]),
                                                deadline) for sid in mail):
@@ -776,11 +791,11 @@ def access(data):
     explicit = 'services' in data
     activation = 'activation_revision' in data
     extra = {'services'} if explicit else {'activation_revision'} if activation else set()
+    from paperclip_project_cap import SERVICE_SELECTIONS
     if (set(data) != CAP_FIELDS | extra or data['profile'] not in CAP_PROFILES
             or activation and data['profile'] not in sessions.AGENT_PROFILES
             or explicit and (data['profile'] != 'developer' or not isinstance(services, list)
-                             or services not in ([], ['browser'], ['private_mail'], list(SERVICES),
-                                                 ['mariadb'], ['dependencies'], ['dependencies', 'mariadb']))):
+                             or services not in SERVICE_SELECTIONS)):
         raise ValueError('Paperclip access requires a project, profile and previous revision')
     project = sessions.identifier(data['project_id'])
     revision = sessions.identifier(data['previous_revision'])
@@ -799,6 +814,9 @@ def access(data):
                 if current['profile'] != 'developer':
                     return unconfirmed
                 _, intent = caps.records(project)
+                if (set(services).intersection(SERVICES) and set(services).difference(SERVICES)
+                        and caps.native_workspace_policy(pilot_policy() or {}) is not True):
+                    raise ValueError('Fixed services cannot be combined with native access')
                 before = current.get('services', [])
                 if intent is not None:
                     if (not caps.needs_service_selection(intent, current['binding'])

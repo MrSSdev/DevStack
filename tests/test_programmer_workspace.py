@@ -26,6 +26,20 @@ class WorkspaceTests(unittest.TestCase):
             self.assertIn('/tmp/mailpit.db', spawn.call_args.args[0])
             self.assertIsNone(spawn.call_args.kwargs['cwd'])
 
+    def test_native_inbox_requires_both_private_listeners_and_live_mailpit(self):
+        with patch.object(workspace, 'start_private_mail') as spawn, patch('socket.create_connection') as connect:
+            spawn.return_value.poll.return_value = None
+            workspace.start_native_mail()
+            spawn.assert_called_once_with(in_memory=True)
+            self.assertEqual([c.args[0] for c in connect.call_args_list],
+                             [('127.0.0.1', 1025), ('127.0.0.1', 8025)])
+            spawn.return_value.poll.side_effect = [None, 1]
+            connect.side_effect = [MagicMock(), OSError('mail unavailable')]
+            with self.assertRaisesRegex(ValueError, 'Mailpit'):
+                workspace.start_native_mail()
+        self.assertNotIn('MAIL_', workspace.laravel_router(private_inbox=False))
+        self.assertIn('smtp://127.0.0.1:1025', workspace.laravel_router(private_inbox=True))
+
     def test_private_mail_reads_only_the_message_sent_through_local_capture(self):
         sent = []
         with patch('project_workspace.start_private_mail'), patch('smtplib.SMTP') as smtp, \
@@ -73,6 +87,16 @@ class WorkspaceTests(unittest.TestCase):
             self.assertIn('--property=After=' + session.unit, args)
             self.assertIn('--property=BindPaths=' + str(endpoint) + ':/run/browser', args)
             self.assertEqual(endpoint.parent.stat().st_mode & 0o777, 0o700)
+            self.assertIn('--property=RuntimeMaxSec=1800s', args)
+            native = Path(directory) / 'native'
+            native.mkdir()
+            directory = str(native)
+            project_browser.start_browser(session, native, 'owned.test', '/tools', 4, native=True)
+            args = run.call_args.args[0]
+            self.assertIn('--property=RuntimeMaxSec=infinity', args)
+            self.assertIn('--property=BindsTo=' + session.unit, args)
+            self.assertIn('--property=After=' + session.unit, args)
+            self.assertIn('--property=KillMode=control-group', args)
 
     def test_browser_availability_requires_tools_and_the_supported_protected_chrome_package(self):
         with tempfile.TemporaryDirectory() as directory:

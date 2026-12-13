@@ -541,7 +541,7 @@ def checkout_command(view_fd, filter_fd, *, readonly, mariadb_fd=None):
     }, extra_mounts=mounts, developer_tmp=not readonly)
 
 
-def prepare_checkout(resources, view_fd, mapping, marker, *, readonly, mariadb_fd=None, dependencies=None):
+def prepare_checkout(resources, view_fd, mapping, marker, *, readonly, mariadb_fd=None, workspace=None):
     from types import SimpleNamespace
     from paperclip_pc01 import require_worker_window
     from project_executor import DEVELOPER_FILE_BYTES, EXECUTOR_FILE_BYTES, drop_credentials, socket_filter
@@ -553,23 +553,37 @@ def prepare_checkout(resources, view_fd, mapping, marker, *, readonly, mariadb_f
     pinned = SimpleNamespace(fds=[view])
     if mariadb_fd is not None:
         pinned.fds.append(mariadb_fd)
-    if dependencies is None:
+    if workspace is None:
         filter_fd = socket_filter()
         resources.callback(os.close, filter_fd)
         pinned.fds.append(filter_fd)
         command = checkout_command(view, filter_fd, readonly=readonly, mariadb_fd=mariadb_fd)
     else:
         from project_workspace import prepare_network, workspace_args
-        work, binding, release, lock = dependencies
-        if readonly or release is None or lock is None:
+        from project_browser import start_browser
+        session, work, binding, release, lock = workspace
+        services = binding['services']
+        if (readonly or release is None or lock is None
+                or not set(services).intersection({'dependencies', 'browser', 'private_mail'})):
             raise ValueError('Developer Tools are unavailable')
         mounts = checkout_mounts(False, mariadb_fd)
-        _, package_cert = prepare_network(mapping, Path(binding['path']).name, binding['routing'][0],
-                                          lock, work, browser=False, dependencies=True)
+        domain = binding['routing'][0]
+        net, package_cert = prepare_network(mapping, Path(binding['path']).name, domain, lock, work,
+                                           browser='browser' in services, dependencies='dependencies' in services)
+        browser_dir = None
+        if net is not None:
+            try:
+                browser_dir = start_browser(session, work, domain, release, net, native=True)
+            finally:
+                os.close(net)
+        if ('browser' in services) != (browser_dir is not None):
+            raise ValueError('Missing or unexpected project browser')
+        pinned.path = work
         first = len(pinned.fds)
         try:
             command = workspace_args(pinned, view, mapping, binding, release, package_cert,
-                                     private_mail=False, native_mounts=mounts)
+                                     browser_dir=browser_dir, private_mail='private_mail' in services,
+                                     native_mounts=mounts)
         finally:
             for fd in pinned.fds[first:]:
                 resources.callback(os.close, fd)

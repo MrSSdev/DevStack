@@ -2405,7 +2405,12 @@ def issue(journal, project_id, generation, agent_id, profile, *, services=None, 
     registration = current_registration(project_id)
     if registration.database_owner is not None and (not agent or not paperclip_binding):
         raise SessionError('Isolated MariaDB checkout requires a managed grant')
-    if services and ('mariadb' in services or paperclip_binding and 'dependencies' in services):
+    native_workspace = False
+    if services and paperclip_binding:
+        from paperclip_pc01 import load_policy
+        from paperclip_project_cap import native_workspace_policy
+        native_workspace = 'dependencies' in services or native_workspace_policy(load_policy())
+    if services and ('mariadb' in services or native_workspace):
         from paperclip_project_cap import allows, native_services, read
         cap = read(project_id)
         if (('mariadb' in services and registration.database_owner is None)
@@ -2865,8 +2870,8 @@ def activate_paperclip_grant(project, revision, admission_revision, profile):
             raise SessionError('Paperclip grant requires the matching current native project cap')
         require_project(project, binding, allow_previous=False)
         services = native_services(cap)
-        if 'dependencies' in services:
-            with require_dependencies(project, binding):
+        if set(services) - {'mariadb'}:
+            with require_dependencies(project, binding, services):
                 pass
         if 'mariadb' in services:
             require_database(project, binding)

@@ -473,6 +473,26 @@ class PaperclipAdminTest(unittest.TestCase):
         self.assertEqual(panel.access(target), receipt)
         self.assertEqual(self.controller.call_args.args[0][-2:], ['--services', 'dependencies,mariadb'])
 
+    def test_native_inbox_requires_single_change_and_current_supported_publication(self):
+        caps = self.caps.return_value = Mock()
+        caps.native_workspace_policy.return_value = True
+        caps.dependency_tools.return_value = nullcontext()
+        caps.project_binding.return_value = BINDING
+        caps.records.return_value = (None, None)
+        caps.read.return_value = {'profile': 'developer', 'revision': REVISION,
+                                  'binding': BINDING, 'services': ['dependencies', 'browser', 'mariadb']}
+        services = ['dependencies', 'browser', 'private_mail', 'mariadb']
+        target = {**CAP_REQUEST, 'profile': 'developer', 'services': services}
+        receipt = {'state': 'confirmed', 'project_id': PROJECT, 'drain': 'not_required',
+                   'cap': {'profile': 'developer', 'revision': NEXT_REVISION, 'services': services}}
+        self.controller.return_value = subprocess.CompletedProcess([], 0, stdout=json.dumps(receipt))
+        with patch('project_workspace.private_mail_files', return_value=()) as files:
+            self.assertEqual(panel.access(target)['state'], 'unconfirmed')
+            self.controller.assert_not_called()
+            files.return_value = ('mailpit',)
+            self.assertEqual(panel.access(target), receipt)
+        self.assertEqual(self.controller.call_args.args[0][-2:], ['--services', ','.join(services)])
+
     def test_mariadb_consent_only_for_isolated_native_project(self):
         caps = self.caps.return_value = Mock()
         caps.dependency_tools.return_value = nullcontext()
@@ -480,7 +500,8 @@ class PaperclipAdminTest(unittest.TestCase):
         caps.records.return_value = (None, None)
         caps.project_binding.return_value = BINDING
         target = {**CAP_REQUEST, 'profile': 'developer', 'services': ['mariadb']}
-        for invalid in ({'profile': 'read-only'}, {'services': ['browser', 'mariadb']}):
+        self.assertEqual(panel.access({**target, 'services': ['browser', 'mariadb']})['state'], 'unconfirmed')
+        for invalid in ({'profile': 'read-only'}, {'services': ['mariadb', 'browser']}):
             with self.assertRaises(ValueError):
                 panel.access({**target, **invalid})
         self.assertEqual(panel.access(target)['state'], 'unconfirmed')

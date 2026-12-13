@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, contextmanager
 from hashlib import sha256
+from itertools import combinations
 import os
 from pathlib import Path
 import secrets
@@ -13,8 +14,10 @@ from project_pilot import registered
 
 PROFILES = {'none': 0, 'read-only': 1, 'developer': 2}
 SERVICES = ('browser', 'private_mail')
-NATIVE_SELECTIONS = ([], ['mariadb'], ['dependencies'], ['dependencies', 'mariadb'])
-SERVICE_SELECTIONS = (*NATIVE_SELECTIONS, ['browser'], ['private_mail'], list(SERVICES))
+NATIVE_ORDER = ('dependencies', *SERVICES, 'mariadb')
+NATIVE_SELECTIONS = tuple(list(items) for count in range(len(NATIVE_ORDER) + 1)
+                          for items in combinations(NATIVE_ORDER, count))
+SERVICE_SELECTIONS = NATIVE_SELECTIONS
 INITIAL_REVISION = '0' * 32
 INITIAL = {'profile': 'none', 'revision': INITIAL_REVISION, 'binding': None, 'services': []}
 
@@ -24,7 +27,7 @@ class StaleRevision(ValueError):
 
 
 def browser_runtime_available(policy):
-    if not policy or not policy.get('browser_issue_ids'):
+    if not policy or not (policy.get('browser_issue_ids') or native_workspace_policy(policy)):
         return False
     from project_browser import available
     from project_workspace import tools_release
@@ -93,10 +96,30 @@ def mail_enrolled(policy, spec):
             and bool(private_mail_files()))
 
 
+def native_workspace_policy(policy):
+    # Fixed PC-01 permissions must never be upgraded to a general browser or inbox.
+    return (policy.get('late_write_issue_ids') == [] and 'codex_subscription' not in policy
+            and not any(policy.get(field) for field in ('browser_issue_ids', 'mail_issue_ids',
+                                                        'codex_issue_id', 'complete_read_only_issue_id')))
+
+
 def native_services(cap):
-    # PC-01 browser/mail consents never grant native access to those services.
+    from paperclip_pc01 import load_policy
+
     selection = cap.get('services', [])
+    if set(selection).intersection(SERVICES) and not native_workspace_policy(load_policy()):
+        return []
     return list(selection) if selection in NATIVE_SELECTIONS else []
+
+
+def require_companions(release, services):
+    from project_browser import available
+    from project_workspace import private_mail_files
+
+    if 'browser' in services and not available(release):
+        raise ValueError('Project browser is unavailable')
+    if 'private_mail' in services and not private_mail_files():
+        raise ValueError('Private Mailpit is unavailable')
 
 
 @contextmanager
@@ -116,13 +139,17 @@ def dependency_tools():
         yield release, lock
 
 
-def require_dependencies(project, binding):
+@contextmanager
+def require_dependencies(project, binding, services):
     from paperclip_pc01 import load_policy
 
     policy = load_policy()
-    if not binding or 'codex_subscription' in policy or project_binding(project, policy) != binding:
-        raise ValueError('Dependencies require native project enrollment')
-    return dependency_tools()
+    if (not binding or 'codex_subscription' in policy or project_binding(project, policy) != binding
+            or set(services).intersection(SERVICES) and not native_workspace_policy(policy)):
+        raise ValueError('Developer services require native project enrollment')
+    with dependency_tools() as (release, lock):
+        require_companions(release, services)
+        yield release, lock
 
 
 def require_database(project, binding):
@@ -141,14 +168,22 @@ def require_database(project, binding):
 
 def require_service_increases(readiness, project, before, binding, services):
     added = set(services) - set(before['services'] if before['binding'] == binding else ())
-    if 'dependencies' in added:
-        readiness.enter_context(require_dependencies(project, binding))
     if 'mariadb' in added:
         require_database(project, binding)
+    if not added:
+        return
+    from paperclip_pc01 import load_policy
+    if native_workspace_policy(load_policy()):
+        if added - {'mariadb'}:
+            readiness.enter_context(require_dependencies(project, binding, services))
+        return
+    if set(services).intersection(SERVICES) and set(services).difference(SERVICES):
+        raise ValueError('Fixed Paperclip services cannot be mixed with native services')
+    if 'dependencies' in added:
+        readiness.enter_context(require_dependencies(project, binding, services))
     if 'browser' in added:
         readiness.enter_context(browser_enrollment(project, binding))
     if 'private_mail' in added:
-        from paperclip_pc01 import load_policy
         policy = load_policy()
         spec, _, _ = registered(None, project_id=project)
         if (binding is None or project_binding(project, policy) != binding or not mail_enrolled(policy, spec)

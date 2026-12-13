@@ -309,6 +309,41 @@ class ProjectCap(unittest.TestCase):
         self.assertEqual(result['drain'], 'confirmed')
         self.assertEqual(caps.read(PROJECT)['services'], ['browser'])
 
+    def test_native_companions_are_opt_in_and_fixed_pilots_never_grant_them(self):
+        policy = {**POLICY, 'late_write_issue_ids': []}
+        services = ['dependencies', 'browser', 'private_mail', 'mariadb']
+        with (patch.object(pilot, 'load_policy', return_value=policy) as load,
+              patch.object(caps, 'dependency_tools', side_effect=lambda: nullcontext(('release', 9))),
+              patch.object(caps, 'require_database'),
+              patch('project_browser.available', return_value=False) as browser,
+              patch('project_workspace.private_mail_files', return_value=()) as mail):
+            revision = self.configure()
+            self.assertEqual(caps.native_services(caps.read(PROJECT)), [])
+            for available, message in ((False, 'browser'), (True, 'Mailpit')):
+                browser.return_value = available
+                with self.assertRaisesRegex(ValueError, message):
+                    caps.set_cap(PROJECT, revision, 'developer', services=services)
+                self.assertEqual(caps.read(PROJECT)['revision'], revision)
+            mail.return_value = ('mailpit',)
+            with self.assertRaises(ValueError):
+                caps.set_cap(PROJECT, revision, 'read-only', services=['private_mail'])
+            enabled = caps.set_cap(PROJECT, revision, 'developer', services=services)
+            self.assertEqual(caps.native_services(caps.read(PROJECT)), services)
+            browser.assert_called_with('release')
+            for field in ('browser_issue_ids', 'mail_issue_ids', 'late_write_issue_ids'):
+                load.return_value = {**policy, field: [ISSUE]}
+                self.assertEqual(caps.native_services({'services': ['browser', 'private_mail']}), [])
+                with self.assertRaisesRegex(ValueError, 'native project'):
+                    with caps.require_dependencies(PROJECT, BINDING, services):
+                        self.fail('unexpected native enrollment')
+            load.return_value = policy
+            browser.return_value = False
+            mail.return_value = ()
+            with patch.object(caps, 'drain') as drain:
+                caps.set_cap(PROJECT, enabled['cap']['revision'], 'developer', services=['dependencies', 'mariadb'])
+            drain.assert_called_once_with(PROJECT, 'developer', BINDING, removed_services={'browser', 'private_mail'})
+            self.assertFalse(caps.allows_running(PROJECT, 'developer', BINDING, service=tuple(services)))
+
     def test_native_packages_require_tools_and_stop_on_partial_withdrawal(self):
         revision = self.configure()
         with patch('project_workspace.tools_release', return_value=nullcontext((None, None))):

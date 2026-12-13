@@ -76,6 +76,10 @@ test('MariaDB is a separate Developer consent and cannot be combined with a pilo
   assert.deepEqual(packages(withDb).selection, ['dependencies', 'mariadb'])
   assert.equal(packages({ ...withDb, dependencies: { ...candidate.mariadb, supported: false } }), undefined)
   assert.equal(packages({ ...withDb, cap: { ...candidate.cap, services: ['browser'] } }), undefined)
+  const native = { ...withDb, native_workspace: true, cap: { ...candidate.cap, services: ['browser', 'private_mail', 'mariadb'] } }
+  assert.deepEqual(packages(native).selection, ['dependencies', 'browser', 'private_mail', 'mariadb'])
+  assert.equal(packages({ ...native, native_workspace: false }), undefined)
+  assert.equal(packages({ ...native, cap: { ...candidate.cap, services: ['private_mail', 'browser'] } }), undefined)
   assert.equal(action({ ...candidate.cap, profile: 'read-only' }), undefined)
   assert.equal(action({ ...candidate.cap, services: ['browser'] }), undefined)
   assert.equal(action({ ...candidate.cap, services: ['private_mail', 'mariadb'] }), undefined)

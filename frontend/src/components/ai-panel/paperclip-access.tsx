@@ -45,7 +45,8 @@ const serviceLabels = {
   },
 }
 
-function ServiceConsent({ service, state, pending, onSave }: {
+function ServiceConsent({ service, state, pending, onSave, native }: {
+  native: boolean
   service: PaperclipService
   state: NonNullable<ReturnType<typeof paperclipServiceState>>
   pending: boolean
@@ -53,6 +54,10 @@ function ServiceConsent({ service, state, pending, onSave }: {
 }) {
   const help = useId()
   const labels = serviceLabels[service]
+  const description = native && service === 'browser' ?
+    'Pozwala testować stronę projektu w osobnej przeglądarce sesji, także wypełniać i wysyłać formularze.' :
+    native && service === 'private_mail' ?
+      'Udostępnia prywatny Mailpit tylko w tej sesji. Wiadomości znikają po jej zakończeniu.' : labels.description
   const [checked, setChecked] = useState(state.consent === 'on')
   const { action, selection } = state
   const canSubmit = !pending && action === (checked ? 'on' : 'off')
@@ -72,7 +77,7 @@ function ServiceConsent({ service, state, pending, onSave }: {
         onChange={event => setChecked(event.currentTarget.checked)} />
       {labels.allow}
     </label>}
-    <p id={help} className="text-xs text-muted-foreground">{labels.description}</p>
+    <p id={help} className="text-xs text-muted-foreground">{description}</p>
     {action && selection && <Button type="button" variant="outline" size="sm"
       className="h-auto min-h-8 max-w-full whitespace-normal py-1" disabled={!canSubmit} onClick={() => {
       if (canSubmit) onSave(selection)
@@ -101,7 +106,7 @@ function CapOptions({ project, cap, integration, pending, onRequest }: {
     </>}
     {draft === 'developer' && paperclipServices.map(service => {
       const state = paperclipServiceState(project, integration, service)
-      return state && <ServiceConsent key={JSON.stringify([service, state.action, state.consent])} service={service}
+      return state && <ServiceConsent native={project.native_workspace === true} key={JSON.stringify([service, state.action, state.consent])} service={service}
         state={state} pending={pending} onSave={services => onRequest({ ...target, profile: 'developer', services })} />
     })}
   </div>
