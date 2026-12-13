@@ -36,7 +36,7 @@ class Retention(unittest.TestCase):
         return info''', 1).replace('info.st_uid or info.st_gid', 'info.st_uid != os.getuid() or info.st_gid != os.getgid()')
         (self.root / 'devstack-baseline.py').write_text(verifier)
         shutil.copyfile(SCRIPTS / 'core-release.py', self.root / 'core-release.py')
-        self.rotation = section('retain_core_backup() {', 'rollback() {').replace(
+        self.rotation = section('retention_source_verified() {', 'rollback() {').replace(
             "Path('/opt/devstack/scripts')", repr_path(self.root))
         self.config = section("backup_config=''", 'if ! cmp -s "$unit_path" "$new_unit"')
         self.tail = UPDATER[UPDATER.index('if [[ "$healthy" -ne 1 ]]'):]
@@ -62,7 +62,7 @@ class Retention(unittest.TestCase):
             path.chmod(0o644 if name == 'devstackd.service.before' else 0o600)
         return base
 
-    def commit(self, base, *, good=True, setup='', inject=''):
+    def commit(self, base, *, result='clean', setup='', inject=''):
         if self.prior.exists():
             shutil.rmtree(self.prior)
         shutil.copytree(base / 'installed', self.prior)
@@ -88,14 +88,16 @@ trap 'echo rollback; exit 19' ERR INT TERM
         proc = subprocess.run(['/bin/bash', '-s', '--', str(base), str(self.stage)], cwd=self.root,
                               input=rotation + self.config + harness + setup + '\n' + self.tail,
                               capture_output=True, text=True, timeout=10)
-        self.assertEqual(proc.returncode == 0, good, proc.stderr)
-        if not good:
+        expected = {'clean': 0, 'warning': 0, 'rollback': 19, 'blocked': 1}
+        self.assertEqual(proc.returncode, expected[result], proc.stderr)
+        self.assertTrue(base.is_dir())
+        self.assertEqual('WARNING:' in proc.stderr, result == 'warning', proc.stderr)
+        self.assertEqual('rollback' in proc.stdout.splitlines(), result == 'rollback')
+        if result != 'clean':
             self.assertNotIn('update successful', proc.stdout)
-            self.assertTrue(base.is_dir())
-            if proc.returncode != 19:
-                self.assertNotIn('rollback', proc.stdout)
-                self.assertIn('new Core is active', proc.stderr)
-                self.assertIn('notified', proc.stdout)
+        if result == 'warning':
+            self.assertIn('new Core is active', proc.stderr)
+            self.assertIn('notified', proc.stdout)
         return proc
 
     def test_only_previous_receipted_success_rotates(self):
@@ -104,7 +106,7 @@ trap 'echo rollback; exit 19' ERR INT TERM
         self.commit(old)
         marker = self.marker.read_bytes()
         self.assertEqual(stat.S_IMODE(self.marker.stat().st_mode), 0o600)
-        self.assertEqual(self.commit(failed, good=False, setup='healthy=0').returncode, 19)
+        self.assertEqual(self.commit(failed, result='rollback', setup='healthy=0').returncode, 19)
         self.assertEqual(marker, self.marker.read_bytes())
         self.commit(middle)
         self.assertFalse(old.exists())
@@ -119,19 +121,19 @@ trap 'echo rollback; exit 19' ERR INT TERM
         self.commit(old)
         marker = self.marker.read_bytes()
         for i, setup in enumerate((
-                'backup_identity=wrong', 'payload_before_rename=wrong', 'staged_payload_before_rename=wrong',
+                'backup_identity=wrong', 'payload_before_rename=wrong',
                 'echo changed > "$backup_dir/installed/security.php"',
                 'rm "$backup_dir/devstackd.service.before"',
                 'echo changed > "$backup_dir/panel-domains.before.json"',
-                'touch "$backup_dir/unowned"', 'mkdir "$browser_migration_receipt"',
+                'touch "$backup_dir/unowned"',
                 'chmod 0777 "$backup_dir"', 'ln -s . "$backup_dir/symlink"',
                 'ln "$backup_dir/installed/security.php" extra-link',
                 'rm "$backup_dir/installed/security.php" "$prior_dir/security.php"')):
             with self.subTest(case=setup):
-                self.commit(self.snapshot(i + 2), good=False, setup=setup)
+                self.commit(self.snapshot(i + 2), result='warning', setup=setup)
                 self.assertTrue(old.is_dir())
                 self.assertEqual(self.marker.read_bytes(), marker)
-        self.commit(self.snapshot(21), good=False, inject="""
+        self.commit(self.snapshot(21), result='warning', inject="""
 def reject_mounts(path):
     if path.name == 'update-00000001':
         raise ValueError('synthetic mount')
@@ -139,12 +141,22 @@ def reject_mounts(path):
         self.assertTrue(old.is_dir())
         self.assertEqual(self.marker.read_bytes(), marker)
 
+    def test_browser_receipt_and_live_identity_fail_closed(self):
+        old = self.snapshot(1)
+        self.commit(old)
+        marker = self.marker.read_bytes()
+        for i, setup in enumerate(('staged_payload_before_rename=wrong', 'mkdir "$browser_migration_receipt"')):
+            with self.subTest(case=setup):
+                self.commit(self.snapshot(i + 2), result='blocked', setup=setup)
+                self.assertTrue(old.is_dir())
+                self.assertEqual(self.marker.read_bytes(), marker)
+
     def test_unrelated_stage_neighbour_is_not_removed(self):
         old, new = self.snapshot(1), self.snapshot(2)
         self.commit(old)
         other = self.prior.with_name(self.prior.name + '-clean')
         other.mkdir()
-        self.commit(new, good=False)
+        self.commit(new, result='warning')
         self.assertTrue(other.is_dir())
         self.assertTrue(old.is_dir())
         self.assertTrue(self.marker.read_text().startswith(old.name + ' '))
@@ -154,18 +166,18 @@ def reject_mounts(path):
         self.commit(old)
         stored = self.marker.read_bytes()
         self.marker.write_bytes(b'bad')
-        self.commit(new, good=False)
+        self.commit(new, result='warning')
         self.marker.write_bytes(stored)
         self.marker.chmod(0o644)
-        self.commit(new, good=False)
+        self.commit(new, result='warning')
         self.marker.chmod(0o600)
         moved = old.rename(self.root / 'outside')
         old.symlink_to(moved)
-        self.commit(new, good=False)
+        self.commit(new, result='warning')
         self.assertTrue(old.is_symlink())
         old.unlink()
         shutil.copytree(moved, old)
-        self.commit(new, good=False)
+        self.commit(new, result='warning')
         self.assertTrue(old.is_dir())
         self.assertTrue(moved.is_dir())
 
@@ -174,11 +186,11 @@ def reject_mounts(path):
         self.commit(old)
         seal = old / 'baseline-42d4817.sha256'
         seal.write_text('preserve')
-        self.commit(new, good=False)
+        self.commit(new, result='warning')
         self.assertTrue(seal.is_file())
         seal.unlink()
         (old / 'installed/security.php').write_text('changed')
-        self.commit(new, good=False)
+        self.commit(new, result='warning')
         self.assertTrue(old.is_dir())
 
     def test_no_optional_files_and_unversioned_history(self):
@@ -202,17 +214,84 @@ def reject_mounts(path):
         self.assertTrue(old.is_dir())
         self.assertTrue(self.marker.read_text().startswith(old.name + ' '))
 
-    def test_cleanup_failure_after_commit_is_not_install_failure(self):
+    def interrupted(self, operation):
         old, new = self.snapshot(1), self.snapshot(2)
         self.commit(old)
-        self.commit(new, good=False, inject="""
-def refuse(path):
+        first = self.marker.read_text()
+        self.commit(new, result='warning', inject="""
+remove = shutil.rmtree
+def interrupt(path):
+    assert marker.read_text().startswith('retire ')
+    %s
     raise OSError('synthetic retention error')
-refuse.avoids_symlink_attacks = True
-shutil.rmtree = refuse
-""")
+interrupt.avoids_symlink_attacks = True
+shutil.rmtree = interrupt
+""" % operation)
+        header, kept, retiring = self.marker.read_text().splitlines(keepends=True)
+        self.assertEqual(retiring, first)
+        self.assertTrue(kept.startswith(new.name + ' '))
+        digest = hashlib.sha256((kept + retiring).encode()).hexdigest()
+        self.assertEqual(header, f'retire {digest}\n')
+        return old, new
+
+    def test_interruption_after_durable_intent_resumes_only_exact_pair(self):
+        old, new = self.interrupted('os._exit(73)')
         self.assertTrue(old.is_dir())
+        self.assertTrue(new.is_dir())
+        last = self.snapshot(3)
+        self.commit(last)
+        self.assertFalse(old.exists())
+        self.assertFalse(new.exists())
+        self.assertTrue(self.marker.read_text().startswith(last.name + ' '))
+
+    def test_failed_removal_retries_untouched_tree(self):
+        old, new = self.interrupted('pass')
+        self.assertTrue(old.is_dir())
+        self.commit(new)
+        self.assertFalse(old.exists())
+        self.assertEqual(len(self.marker.read_text().splitlines()), 1)
+
+    def test_silent_noop_removal_does_not_clear_intent(self):
+        old, new = self.interrupted('return')
+        pair = self.marker.read_bytes()
+        (old / 'panel-domains.before.json').write_text('changed')
+        self.commit(self.snapshot(3), result='warning')
+        self.assertEqual(self.marker.read_bytes(), pair)
+        self.assertTrue(old.is_dir())
+        self.assertTrue(new.is_dir())
+
+    def test_absence_after_removal_does_not_repeat_delete(self):
+        old, new = self.interrupted('remove(path)')
+        self.assertFalse(old.exists())
+        self.commit(new, inject="shutil.rmtree = None")
         self.assertTrue(self.marker.read_text().startswith(new.name + ' '))
+
+    def test_partial_removal_keeps_both_receipts_for_review(self):
+        old, new = self.interrupted("(path / 'installed/security.php').unlink()")
+        pair = self.marker.read_bytes()
+        self.commit(self.snapshot(3), result='warning')
+        self.assertTrue(old.is_dir())
+        self.assertTrue(new.is_dir())
+        self.assertFalse((old / 'installed/security.php').exists())
+        self.assertEqual(self.marker.read_bytes(), pair)
+
+    def test_pending_intent_rejects_changed_journal_mount_or_kept_tree(self):
+        old, new = self.interrupted('pass')
+        pair = self.marker.read_bytes()
+        self.marker.write_bytes(pair.replace(old.name.encode(), b'update-00000009'))
+        self.commit(new, result='warning')
+        self.assertEqual(self.marker.read_bytes(), pair.replace(old.name.encode(), b'update-00000009'))
+        self.marker.write_bytes(pair)
+        self.commit(new, result='warning', inject="""
+def reject_mounts(path):
+    if path.name == 'update-00000001':
+        raise ValueError('synthetic mount')
+""")
+        (new / 'installed/security.php').write_text('changed')
+        self.commit(self.snapshot(3), result='warning')
+        self.assertTrue(old.is_dir())
+        self.assertTrue(new.is_dir())
+        self.assertEqual(self.marker.read_bytes(), pair)
 
 
 def repr_path(path):

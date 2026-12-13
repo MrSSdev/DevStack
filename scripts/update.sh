@@ -278,4 +278,4 @@ if [[ "$windows_local" -eq 1 ]]; then
   fi
   echo 'Windows local notifications enabled at C:\\DevStack\\LocalNotifications.'
 fi
-echo 'DevStack update complete. Check https://devstack.local and an existing disposable project.'
+echo 'DevStack Core deployed. Check https://devstack.local and an existing disposable project.'

@@ -279,14 +279,17 @@ payload_identity() {
 
 # Invoked only by the committed forward path, still under executor_lock_fd.
 # One protected pointer, never a search for update-* or the newest mtime.
-retain_core_backup() {
+retention_source_verified() {
   [[ -n "$staged_payload_before_rename" &&
      "$(payload_identity /opt/devstack)" == "$staged_payload_before_rename" ]] &&
     protected_code_file /opt/devstack/scripts/devstack-baseline.py &&
-    protected_code_file /opt/devstack/scripts/core-release.py || return 1
+    protected_code_file /opt/devstack/scripts/core-release.py
+}
+
+retain_core_backup() {
   /usr/bin/python3 -I -B -S - "${backup_dir##*/}" "$backup_identity" "$stage_dir" \
     "$payload_before_rename" "$source_snapshot" "$backup_config" <<'PYTHON'
-import hashlib, os, runpy, shutil, sys, tempfile
+import hashlib, os, re, runpy, shutil, sys, tempfile
 from pathlib import Path
 
 scripts = Path('/opt/devstack/scripts')
@@ -350,6 +353,67 @@ def sync(path):
         os.close(fd)
 
 
+def journal():
+    reject_mounts(backups)
+    try:
+        info = protected(marker, directory=False, mode=0o600)
+    except FileNotFoundError:
+        return ''
+    require(0 < info.st_size <= 256)
+    return marker.read_bytes().decode('ascii')
+
+
+def recorded(line, *, allow_absent=False):
+    require(re.fullmatch(r'update-[A-Za-z0-9]{8} [0-9a-f]{64}\n', line))
+    name = line.partition(' ')[0]
+    if allow_absent:
+        try:
+            (backups / name).lstat()
+        except FileNotFoundError:
+            return None
+    base = baseline['backup_path'](name)
+    require(receipt(base) == line)
+    return base
+
+
+def intent(keep, retire):
+    pair = keep + retire
+    return 'retire ' + hashlib.sha256(pair.encode('ascii')).hexdigest() + '\n' + pair
+
+
+def publish(expected, updated, keep, retire=None, *, removed=False):
+    with tempfile.NamedTemporaryFile(dir=backups, delete=False) as pending:
+        try:
+            pending.write(updated.encode('ascii'))
+            pending.flush()
+            os.fsync(pending.fileno())
+            require(journal() == expected)
+            recorded(keep)
+            if removed:
+                require(recorded(retire, allow_absent=True) is None)
+            elif retire:
+                recorded(retire)
+            os.replace(pending.name, marker)
+            sync(backups)
+        finally:
+            Path(pending.name).unlink(missing_ok=True)
+
+
+def finish(keep, retire):
+    # Both receipts stay durable until absence has been confirmed. A partial
+    # tree is no longer the recorded tree and must be inspected by an operator.
+    pair = intent(keep, retire)
+    require(journal() == pair and keep.partition(' ')[0] != retire.partition(' ')[0])
+    recorded(keep)
+    previous = recorded(retire, allow_absent=True)
+    if previous is not None:
+        require(previous != current and shutil.rmtree.avoids_symlink_attacks)
+        sync(backups)
+        shutil.rmtree(previous)
+    sync(backups)
+    publish(pair, keep, keep, retire, removed=True)
+
+
 identifier, identity, stage, original, token, config = sys.argv[1:]
 reject_mounts(backups)
 current = baseline['backup_path'](identifier)
@@ -376,42 +440,25 @@ require(token == (snapshot[3] if snapshot else 'clean'))
 source = snapshot[2] if snapshot else baseline['fingerprint'](
     baseline['protected_tree'](prior, executables=executables)[1])
 new = receipt(current, source, config)
-previous = None
-if os.path.lexists(marker):
-    require(protected(marker, directory=False, mode=0o600).st_size == len(new))
-    old = marker.read_bytes().decode('ascii')
-    previous = baseline['backup_path'](old.partition(' ')[0])
-    require(current != previous and receipt(previous) == old and shutil.rmtree.avoids_symlink_attacks)
-
-# Persist the complete replacement before publishing it or retiring its predecessor.
+# Make the fresh snapshot durable before completing any pending retirement.
 for directory, _, names in os.walk(current, topdown=False, onerror=baseline['walk_error']):
     for name in names:
         sync(Path(directory) / name)
     sync(directory)
-pending = tempfile.NamedTemporaryFile(dir=backups, delete=False)
-try:
-    with pending:
-        pending.write(new.encode('ascii'))
-        pending.flush()
-        os.fsync(pending.fileno())
-    reject_mounts(backups)
-    require(receipt(current, source, config) == new)
-    if previous is not None:
-        require(protected(marker, directory=False, mode=0o600).st_size == len(old))
-        require(marker.read_bytes() == old.encode('ascii') and receipt(previous) == old)
-    else:
-        require(not os.path.lexists(marker))
-    os.replace(pending.name, marker)
-    sync(backups)
-finally:
-    Path(pending.name).unlink(missing_ok=True)
-if previous is not None:
-    reject_mounts(backups)
-    require(protected(marker, directory=False, mode=0o600).st_size == len(new))
-    require(marker.read_bytes() == new.encode('ascii') and receipt(current, source, config) == new)
-    require(receipt(previous) == old)
-    shutil.rmtree(previous)
-    sync(backups)
+require(receipt(current, source, config) == new)
+old = journal()
+if old.startswith('retire '):
+    lines = old.splitlines(keepends=True)
+    require(len(lines) == 3)
+    _, keep, retire = lines
+    finish(keep, retire)
+    old = keep
+if not old:
+    publish('', new, new)
+elif old != new:
+    require(recorded(old) != current)
+    publish(old, intent(new, old), new, old)
+    finish(new, old)
 PYTHON
 }
 
@@ -952,22 +999,30 @@ fi
 # temporary code is not an activation failure after the receipt is closed.
 trap - ERR INT TERM
 old_moved=0
-retirement_status=0
+retirement_status=clean
+if [[ -z "$baseline_id" ]] && ! retention_source_verified; then
+  echo 'The new Core is active but its identity is unconfirmed; deferring cleanup and Windows handoff.' >&2
+  flock -u "$executor_lock_fd"
+  exit 1
+fi
 if ! rm -f -- "$browser_migration_receipt"; then
-  retirement_status=1
+  retirement_status=blocked
   echo 'The new Core is active; could not retire its protected browser preparation record.' >&2
 fi
-if [[ "$retirement_status" -eq 0 && -z "$baseline_id" ]] && ! retain_core_backup; then
-  retirement_status=1
-  echo "The new Core is active; backup retention incomplete. Review $backup_dir and the previous Core directory." >&2
+if [[ "$retirement_status" == clean && -z "$baseline_id" ]] && ! retain_core_backup; then
+  retirement_status=warning
+  echo "WARNING: The new Core is active; backup retention incomplete. Review /var/backups/devstack/.automatic-core-v1, $backup_dir and the previous Core directory." >&2
 fi
-if [[ "$retirement_status" -eq 0 ]] && ! rm -rf -- "$prior_dir" "$clean_prior_dir"; then
-  retirement_status=1
-  echo 'The new Core is active; review the retained temporary Core directories.' >&2
+if [[ "$retirement_status" == clean ]] && ! rm -rf -- "$prior_dir" "$clean_prior_dir"; then
+  retirement_status=warning
+  echo 'WARNING: The new Core is active; review the retained temporary Core directories.' >&2
 fi
 flock -u "$executor_lock_fd"
 browser_step /opt/devstack notify || echo 'Could not request the existing Windows Hosts task after update.' >&2
-if [[ "$retirement_status" -ne 0 ]]; then exit "$retirement_status"; fi
+# Exit status gates Windows handoff, including from an older update.sh.
+# A browser receipt failure still blocks it. Maintenance warnings do not.
+if [[ "$retirement_status" == blocked ]]; then exit 1; fi
+if [[ "$retirement_status" == warning ]]; then exit 0; fi
 if [[ -n "$baseline_id" ]]; then
   echo 'DevStack rollback to the verified #57 baseline successful.'
 else
