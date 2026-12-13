@@ -528,7 +528,7 @@ def check_stalled_refresh(browser, origin):
 
 
 def check_settings(browser, origin):
-    # This exercises the shipped UI only; there is no recovery action to mock.
+    # Untrusted settings must not enable recovery or change the fixed panel link.
     with browser.new_context(viewport={"width": 320, "height": 450}, is_mobile=True, has_touch=True,
                              service_workers="block") as context:
         page = context.new_page()
@@ -554,17 +554,25 @@ def check_settings(browser, origin):
         page.route("**/api/**", respond)
         page.goto(origin.rstrip("/") + "/#/extensions/local-ai")
         integration = page.get_by_role("region", name="Integracja Paperclip", exact=True)
-        opener = integration.get_by_role("button", name="Ustawienia", exact=True)
-        dialog = page.get_by_role("dialog", name="Ustawienia Paperclip", exact=True)
-        close = dialog.get_by_role("button", name="Zamknij", exact=True)
-        expect(dialog).to_have_count(0)
+        expect(integration).to_be_visible()
+        expect(integration.get_by_role("button", name="Ustawienia", exact=True)).to_have_count(0)
+        recovery = "Odzyskiwanie konta Paperclip"
+        opener = page.get_by_role("button", name=recovery, exact=True)
+        expect(opener).to_have_count(0)
         expect(page.get_by_role("region", name="Dostęp do projektu", exact=True)).to_be_visible()
         expect(page.get_by_role("region", name="Sesje agentów", exact=True)).to_be_visible()
+        page.goto(origin.rstrip("/") + "/#/settings/access")
+        expect(page.get_by_role("button", name="Dostęp", exact=True)).to_have_attribute("aria-pressed", "true")
+        unavailable = "Odzyskiwanie konta Paperclip jest niedostępne w tej instalacji."
+        expect(page.get_by_text(unavailable, exact=True)).to_be_visible()
+        dialog = page.get_by_role("dialog", name=recovery, exact=True)
+        close = dialog.get_by_role("button", name="Zamknij", exact=True)
+        expect(dialog).to_have_count(0)
         opener.focus()
         page.keyboard.press("Enter")
         expect(dialog).to_be_visible()
         expect(close).to_be_focused()
-        expect(dialog.get_by_text("Odzyskiwanie konta Paperclip jest niedostępne w tej instalacji.", exact=True)).to_be_visible()
+        expect(dialog.get_by_text(unavailable, exact=True)).to_be_visible()
         expect(dialog.get_by_role("region", name="Organizacja Paperclip", exact=True)).to_be_visible()
         expect(dialog.get_by_role("combobox")).to_have_count(0)
         expect(dialog.locator("form,input")).to_have_count(0)
@@ -572,6 +580,7 @@ def check_settings(browser, origin):
         link = dialog.get_by_role("link", name=re.compile(r"Otwórz panel Paperclip"))
         expect(link).to_have_attribute("href", "https://paperclip.local/")
         expect(link).to_have_attribute("rel", "noopener noreferrer")
+        expect(link).to_have_attribute("target", "_blank")
         assert dialog.evaluate("node => node.scrollWidth <= node.clientWidth")
         page.keyboard.press("Escape")
         expect(dialog).to_have_count(0)
@@ -616,10 +625,12 @@ def check_owner_recovery(browser, origin):
             route.fulfill(json={"ok": True, "result": result})
 
         page.route("**/api/**", respond)
-        page.goto(origin.rstrip("/") + "/#/extensions/local-ai")
-        opener = page.get_by_role("button", name="Ustawienia", exact=True)
+        page.goto(origin.rstrip("/") + "/#/settings/access")
+        expect(page.get_by_text("Odzyskiwanie konta Paperclip jest dostępne.", exact=True)).to_be_visible()
+        recovery = "Odzyskiwanie konta Paperclip"
+        opener = page.get_by_role("button", name=recovery, exact=True)
         opener.press("Enter")
-        dialog = page.get_by_role("dialog", name="Ustawienia Paperclip", exact=True)
+        dialog = page.get_by_role("dialog", name=recovery, exact=True)
         email = dialog.get_by_label("Alias logowania Paperclip (adres e-mail)", exact=True)
         new = dialog.get_by_label("Nowe hasło Paperclip", exact=True)
         confirm = dialog.get_by_label("Powtórz nowe hasło Paperclip", exact=True)
@@ -691,9 +702,9 @@ def main():
             check_browser_consent(browser, args.origin, width)
             print(f"PASS Paperclip browser consent at {width}px, including keyboard, revisions, drain and downgrade")
         check_settings(browser, args.origin)
-        print("PASS AI settings keyboard and touch, exact local link and no administrative mutations")
+        print("PASS Access settings keyboard and touch, exact local link and no administrative mutations")
         check_owner_recovery(browser, args.origin)
-        print("PASS AI settings owner form, non-echoing exact receipt and clearing")
+        print("PASS Access settings owner form, non-echoing exact receipt and clearing")
         check_stalled_refresh(browser, args.origin)
         print("PASS stalled refresh expires the open Stop dialog, aborts the hung read and recovers without a mutation")
 
