@@ -1092,12 +1092,17 @@ def mkcert_for(slug: str, domain: str) -> list[pathlib.Path]:
     return [cert_file, key_file]
 
 
-def db_identifiers(slug: str) -> tuple[str, str]:
+def _db_identifier_suffix(slug: str) -> str:
     # GRANT treats '_' and '%' as SQL wildcards even inside backticks.
     # Generate names using only letters and numbers to avoid cross-database grants.
     short = slug.replace('-', '')[:21]
     suffix = hashlib.sha256(slug.encode('ascii')).hexdigest()[:8]
-    return 'dev' + short + suffix, 'ds' + short + suffix
+    return short + suffix
+
+
+def db_identifiers(slug: str) -> tuple[str, str]:
+    token = _db_identifier_suffix(slug)
+    return 'dev' + token, 'ds' + token
 
 
 def require_mariadb_available() -> None:
@@ -1112,27 +1117,70 @@ def require_mariadb_available() -> None:
         raise InputError('MariaDB nie jest zainstalowana lub uruchomiona. Uruchom ja przed operacja projektu.')
 
 
-def mariadb_execute(sql: str) -> None:
+ISOLATED_MARIADB_SOCKET = pathlib.Path('/run/mysqld/mysqld.sock')
+ISOLATED_MARIADB_PRIVILEGES = (
+    'SELECT', 'INSERT', 'UPDATE', 'DELETE',
+    'CREATE', 'ALTER', 'INDEX', 'DROP', 'REFERENCES', 'CREATE TEMPORARY TABLES',
+)
+
+
+def _isolated_db_identifiers(slug: str) -> tuple[str, str]:
+    # Separate internal names ensure this route cannot adopt or remove an
+    # installed TCP project's schema. Use the same safe suffix convention.
+    token = _db_identifier_suffix(check_slug(slug))
+    return 'iso' + token, 'isu' + token
+
+
+def _execute_mariadb_admin(sql: str, argv: list[str], *, env: dict[str, str] | None = None) -> None:
     try:
-        run(['/usr/bin/mariadb', '--protocol=socket', '--batch', '--skip-column-names'], input_text=sql)
+        # Keep the existing CLI invocation and configuration for legacy projects.
+        if env is None:
+            run(argv, input_text=sql)
+        else:
+            run(argv, input_text=sql, env=env)
     except (OSError, RuntimeError):
         # Avoid reporting an SQL statement containing the freshly created password.
         raise RuntimeError('MariaDB nie wykonala operacji. Sprawdz log serwera.') from None
 
 
+def mariadb_execute(sql: str) -> None:
+    _execute_mariadb_admin(sql, ['/usr/bin/mariadb', '--protocol=socket', '--batch', '--skip-column-names'])
+
+
+def _isolated_mariadb_execute(sql: str) -> None:
+    # Root provisioning only; never export this client or its privileges into
+    # a project's sandbox. Do not start the service or try another endpoint.
+    _execute_mariadb_admin(
+        sql, ['/usr/bin/mariadb', '--no-defaults', '--protocol=socket', '--user=root',
+              '--socket=' + str(ISOLATED_MARIADB_SOCKET), '--skip-reconnect', '--batch', '--skip-column-names'],
+        env={'PATH': '/usr/bin:/bin', 'LANG': 'C'},
+    )
+
+
+def _db_birth_statements(name: str, user: str, host: str, privileges: str,
+                         password: str) -> tuple[str, str, str]:
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', password):
+        raise RuntimeError('Nieprawidlowe haslo generowanej bazy.')
+    return (
+        f'CREATE DATABASE `{name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;',
+        f"CREATE USER '{user}'@'{host}' IDENTIFIED BY '{password}';",
+        f"GRANT {privileges} ON `{name}`.* TO '{user}'@'{host}';",
+    )
+
+
 def create_db(slug: str, *, password: str | None = None) -> tuple[str, str, str]:
     name, user = db_identifiers(slug)
     password = password if password is not None else secrets.token_urlsafe(36)
-    if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', password):
-        raise RuntimeError('Nieprawidlowe haslo generowanej bazy.')
+    create_database, create_user, grant_account = _db_birth_statements(name, user, '127.0.0.1',
+                                                                      'ALL PRIVILEGES', password)
     # Do not adopt an existing database or drop a pre-existing account if
     # CREATE USER fails. Roll back only resources we know we created.
     created_user = False
-    mariadb_execute(f'CREATE DATABASE `{name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;')
+    mariadb_execute(create_database)
     try:
-        mariadb_execute(f"CREATE USER '{user}'@'127.0.0.1' IDENTIFIED BY '{password}';")
+        mariadb_execute(create_user)
         created_user = True
-        mariadb_execute(f"GRANT ALL PRIVILEGES ON `{name}`.* TO '{user}'@'127.0.0.1';")
+        mariadb_execute(grant_account)
     except Exception:
         try:
             mariadb_execute(f"DROP DATABASE IF EXISTS `{name}`;")
@@ -1141,6 +1189,24 @@ def create_db(slug: str, *, password: str | None = None) -> tuple[str, str, str]
         except Exception:
             print('Failed database cleanup for ' + slug, file=sys.stderr)
         raise
+    return name, user, password
+
+
+def _create_isolated_db(slug: str, *, password: str | None = None) -> tuple[str, str, str]:
+    """Internal provisioning primitive, not selected by any runtime caller.
+
+    Project creation must not select this until its protected reservation
+    and runtime authorization can prove ownership of the same transport.
+    """
+    name, user = _isolated_db_identifiers(slug)
+    password = password if password is not None else secrets.token_urlsafe(36)
+    statements = _db_birth_statements(name, user, 'localhost',
+                                      ', '.join(ISOLATED_MARIADB_PRIVILEGES), password)
+    require_mariadb_available()
+    # MariaDB DDL is not atomic. Run once on one connection without replay.
+    # A missing receipt is ambiguous; retain the caller's private preparing
+    # reservation instead of guessing that any object can be dropped.
+    _isolated_mariadb_execute('\n'.join(statements))
     return name, user, password
 
 

@@ -522,6 +522,111 @@ class ValidationTests(unittest.TestCase):
         self.assertNotIn('ssl_certificate', conf)
         self.assertNotIn('127.0.0.1:443', conf)
 
+    def test_legacy_db_still_provisions_and_removes_only_tcp_account(self):
+        slug = 'db-demo'
+        name, user = d.db_identifiers(slug)
+        password = 'x' * 48
+        with patch.object(d, 'mariadb_execute') as command, \
+             patch.object(d, '_isolated_mariadb_execute') as isolate:
+            self.assertEqual(d.create_db(slug, password=password), (name, user, password))
+            self.assertEqual([x.args[0] for x in command.call_args_list], [
+                f'CREATE DATABASE `{name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;',
+                f"CREATE USER '{user}'@'127.0.0.1' IDENTIFIED BY '{password}';",
+                f"GRANT ALL PRIVILEGES ON `{name}`.* TO '{user}'@'127.0.0.1';",
+            ])
+            d.drop_db(name, user)
+            self.assertEqual(command.call_args.args[0],
+                             f"DROP DATABASE IF EXISTS `{name}`; DROP USER IF EXISTS '{user}'@'127.0.0.1';")
+            isolate.assert_not_called()
+
+    def test_isolated_db_only_grants_project_migrations_and_dml_through_localhost(self):
+        slug = 'db-demo'
+        name, user = d._isolated_db_identifiers(slug)
+        password = 'x' * 48
+        self.assertNotEqual((name, user), d.db_identifiers(slug))
+        self.assertNotEqual((name, user), d._isolated_db_identifiers('db-other'))
+        self.assertRegex(name, r'^iso[a-z0-9]{1,29}$')
+        self.assertRegex(user, r'^isu[a-z0-9]{1,29}$')
+        with patch.object(d, 'require_mariadb_available') as active, \
+             patch.object(d, 'mariadb_execute') as legacy, \
+             patch.object(d, '_isolated_mariadb_execute') as command:
+            self.assertEqual(d._create_isolated_db(slug, password=password), (name, user, password))
+            command.assert_called_once_with('\n'.join((
+                f'CREATE DATABASE `{name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;',
+                f"CREATE USER '{user}'@'localhost' IDENTIFIED BY '{password}';",
+                'GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, DROP, REFERENCES, '
+                f"CREATE TEMPORARY TABLES ON `{name}`.* TO '{user}'@'localhost';",
+            )))
+            active.assert_called_once_with()
+            legacy.assert_not_called()
+
+    def test_isolated_db_ambiguous_receipt_never_replays_or_guesses_cleanup(self):
+        slug = 'db-demo'
+        with patch.object(d, 'require_mariadb_available'), \
+             patch.object(d, 'mariadb_execute') as legacy, \
+             patch.object(d, '_isolated_mariadb_execute', side_effect=RuntimeError('Refused')) as command:
+            with self.assertRaisesRegex(RuntimeError, 'Refused'):
+                d._create_isolated_db(slug, password='x'*48)
+            self.assertEqual(command.call_count, 1)
+            self.assertNotIn('DROP ', command.call_args.args[0])
+            self.assertNotIn('IF NOT EXISTS', command.call_args.args[0])
+            legacy.assert_not_called()
+
+    def test_legacy_db_account_cleanup_does_not_remove_existing_resources(self):
+        slug = 'db-demo'
+        name, user = d.db_identifiers(slug)
+        for fail_at, expected_cleanup in (
+            (1, []),
+            (2, [f'DROP DATABASE IF EXISTS `{name}`;']),
+            (3, [f'DROP DATABASE IF EXISTS `{name}`;', f"DROP USER IF EXISTS '{user}'@'127.0.0.1';"]),
+        ):
+            with self.subTest(fail_at=fail_at), patch.object(d, 'mariadb_execute') as command:
+                command.side_effect = [None] * (fail_at - 1) + [RuntimeError('Refused')] + [None] * 2
+                with self.assertRaisesRegex(RuntimeError, 'Refused'):
+                    d.create_db(slug, password='x'*48)
+                self.assertEqual([x.args[0] for x in command.call_args_list][fail_at:], expected_cleanup)
+
+    def test_isolated_db_refuses_unavailable_service_or_invalid_inputs_before_sql(self):
+        with patch.object(d, 'require_mariadb_available', side_effect=d.InputError('not active')) as active, \
+             patch.object(d, '_isolated_mariadb_execute') as command:
+            with self.assertRaisesRegex(d.InputError, 'not active'):
+                d._create_isolated_db('db-demo')
+            with self.assertRaises(d.InputError):
+                d._create_isolated_db("db'other")
+            active.assert_called_once_with()
+            command.assert_not_called()
+        with patch.object(d, 'require_mariadb_available'), patch.object(d, '_isolated_mariadb_execute') as command:
+            with self.assertRaises(RuntimeError):
+                d._create_isolated_db('db-demo', password="dummy'bad")
+            command.assert_not_called()
+
+    def test_isolated_mariadb_cannot_be_requested_through_project_create_yet(self):
+        data = {'slug':'db-demo', 'name':'Demo', 'domain':'db-demo.test',
+                'webroot':'public', 'database':True}
+        with patch.object(d, 'config', return_value={}), \
+             patch.object(d, 'create_db') as legacy, \
+             patch.object(d, '_create_isolated_db') as isolated, \
+             patch.object(d, 'read_json') as persisted:
+            with self.assertRaisesRegex(d.InputError, 'nie obsluguje MariaDB'):
+                d.create_environment(data, auto_isolate=True)
+            legacy.assert_not_called()
+            isolated.assert_not_called()
+            persisted.assert_not_called()
+
+    def test_isolated_db_root_client_has_one_fixed_endpoint_and_redacts_failure(self):
+        # This is deliberately not the project runtime connection.
+        statement = "SELECT 'secret-should-not-leak'"
+        with patch.object(d, 'run', side_effect=RuntimeError(statement)) as run:
+            with self.assertRaisesRegex(RuntimeError, 'Sprawdz log') as cm:
+                d._isolated_mariadb_execute(statement)
+            self.assertNotIn('secret-should-not-leak', str(cm.exception))
+            self.assertEqual(run.call_args.args[0], [
+                '/usr/bin/mariadb', '--no-defaults', '--protocol=socket', '--user=root',
+                '--socket=/run/mysqld/mysqld.sock', '--skip-reconnect', '--batch', '--skip-column-names',
+            ])
+            self.assertEqual(run.call_args.kwargs,
+                             {'input_text': statement, 'env': {'PATH': '/usr/bin:/bin', 'LANG': 'C'}})
+
     def test_db_credentials_names_are_stable_and_safe(self):
         name, user = d.db_identifiers('test-project')
         self.assertEqual((name, user), d.db_identifiers('test-project'))
