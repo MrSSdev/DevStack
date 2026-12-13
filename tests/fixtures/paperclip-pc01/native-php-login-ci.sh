@@ -38,6 +38,9 @@ cleanup() {
   local result=$?
   trap - EXIT
   local slug
+  if [[ $root_created == true ]] && sudo test -e "$root/mapped/sequence.json"; then
+    sudo -n /usr/bin/python3 -I -S "$root/owner.py" cleanup-mapped || result=1
+  fi
   for slug in "${attempted[@]}"; do
     # Deliberately leave the interrupted checkout fenced in this disposable VM.
     if [[ $crash_attempted == true && $slug == "${slugs[mapped]}" ]]; then continue; fi
@@ -120,6 +123,7 @@ for kind in "${cases[@]}"; do
   attempted+=("$slug")
   project=$(python3 - "$source_root/tests/project-activation-smoke.py" "$slug" "$kind" <<'PY'
 import runpy
+import subprocess
 import sys
 
 support = runpy.run_path(sys.argv[1])
@@ -136,7 +140,17 @@ if sys.argv[3] == 'mapped':
         witness.write('native-mapped-workspace-only\n')
     print(project)
     raise SystemExit(0)
-# Exercise standard Artisan/Collision and stock Laravel Blade compilation.
+# Commit only the synthetic application setting, never scaffold credentials.
+assert not (checkout / '.git').exists()
+setting = 'config/devstack_native_fixture.php'
+with (checkout / setting).open('x') as config:
+    config.write("<?php return ['label' => 'baseline'];\n")
+subprocess.run(['git', 'init', '-q'], cwd=checkout, check=True)
+subprocess.run(['git', 'add', '--', setting], cwd=checkout, check=True)
+subprocess.run(['git', '-c', 'user.name=DevStack fixture', '-c', 'user.email=fixture@example.invalid',
+                '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Native PHP fixture'],
+               cwd=checkout, check=True)
+# Exercise standard Artisan/Collision, Laravel configuration, SQLite and Blade.
 with (checkout / 'resources/views/devstack-native-large.blade.php').open('x') as view:
     view.write('<p>DevStack native Blade fixture row</p>\n' * 1800 + '{{ $proof }}')
 with (checkout / 'tests/Feature/DevStackNativePhpEnvironmentTest.php').open('x') as fixture:
@@ -153,6 +167,14 @@ final class DevStackNativePhpEnvironmentTest extends TestCase
             && realpath(PHP_BINARY) === realpath('/usr/bin/php'));
         $this->assertSame('/etc/php/devstack-cli', getenv('PHP_INI_SCAN_DIR'));
         $this->assertTrue(extension_loaded('iconv'));
+        $this->assertSame('native-edited', config('devstack_native_fixture.label'));
+        $database = database_path('devstack-native-fixture.sqlite');
+        $this->assertFileDoesNotExist($database);
+        $sqlite = new \PDO('sqlite:' . $database);
+        $sqlite->exec('CREATE TABLE fixture (value INTEGER NOT NULL)');
+        $sqlite->exec('INSERT INTO fixture VALUES (203)');
+        $this->assertSame(203, (int) $sqlite->query('SELECT value FROM fixture')->fetchColumn());
+        $this->assertFileExists($database);
 
         $source = resource_path('views/devstack-native-large.blade.php');
         $compiled = app('blade.compiler')->getCompiledPath($source);
@@ -176,7 +198,7 @@ PY
     | sudo install -o root -g root -m 0600 /dev/stdin "$case_root/installed.json"
 done
 # Reuse the same disposable mapped checkout, but never a Runner home or run.
-for fault in runner-kill runner-wedge; do
+for fault in runner-kill runner-wedge mapped-next; do
   sudo install -d -o root -g root -m 0755 "$root/$fault"
   sudo install -d -o "$account" -g "$account" -m 0700 \
     "$root/$fault/private" "$root/$fault/private/codex" "$root/$fault/private/runner"
@@ -200,7 +222,8 @@ results = json.loads(Path(sys.argv[1]).read_text())['testResults']
 cases = [case for result in results if result['name'].endswith('/devstack-installed-php-login.test.ts')
          for case in result['assertionResults']]
 expected = {f'runs the installed native Codex path and settles ({kind})'
-            for kind in ('fixture', 'mapped', 'runner-kill', 'runner-wedge')}
+            for kind in ('fixture', 'runner-kill', 'runner-wedge')}
+expected.add('reuses the established mapped project grant across two distinct installed Runner tasks')
 expected.add('routes a wedge close deadline through one scoped owner stop without killing the receipt client')
 assert len(cases) == len(expected) and {case['title'] for case in cases if case['status'] == 'passed'} == expected
 PY
