@@ -118,6 +118,22 @@ assigned browser. Keep link values out of the transcript and test reports.
 The inbox disappears when the session ends. Confirm the session and its
 browser both stop on withdrawal. Saved consents for other services persist.
 
+### Instructions for the next task
+
+The native owner selects Playwright and Mail references from the installed
+Instruction Manager catalogue for the effective Developer grant. The
+provider appends only the corresponding managed-session paths to Paperclip's
+instructions. Open those paths from the executor. They resolve inside the
+Tools publication mounted for this execution. Read-only and unselected
+services receive no such references. This leaves project files, manual skill
+links, Codex project-document policy and web search settings unchanged.
+
+For acceptance, give a new task the application goal without tool setup in
+the prompt. Check which of the selected skills it actually reads and the
+result of the form and private mail flow. Repeat on the same grant for the
+next application task. Keep account data and link values out of the evidence.
+A prepared launch alone does not demonstrate that a model used the skills.
+
 ## Maintenance and emergency Stop
 
 The admission field describes a local DevStack controller fence separately from

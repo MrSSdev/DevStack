@@ -2049,10 +2049,10 @@ index 00000000..6d9f132d
 +export default manifest;
 diff --git a/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts b/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts
 new file mode 100644
-index 00000000..aa4c016f
+index 00000000..c8e419f8
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,284 @@
 +import { Socket } from "node:net";
 +import type { PluginEnvironmentPreparedLaunch, PluginEnvironmentRunnerLaunchRequirements, PluginRunnerQualification,
 +  PluginRunnerQualificationResult } from "@paperclipai/plugin-sdk";
@@ -2067,7 +2067,8 @@ index 00000000..aa4c016f
 +type Handler = { finish(value: unknown, error?: Error): void };
 +type Scope = ProtectedRunnerTask["scope"];
 +type Artifact = ProtectedRunnerOwner["runner"];
-+type PreparedPaths = { configurationId: string; home: string; codexHome: string; state: string; cwd: string; command: string };
++type PreparedPaths = { configurationId: string; home: string; codexHome: string; state: string; cwd: string; command: string;
++  toolSkills?: string[] };
 +
 +function unavailable() {
 +  return new Error("DevStack protected Runner handoff is unavailable");
@@ -2292,6 +2293,21 @@ index 00000000..aa4c016f
 +      providerNodeCommand: "", opencodeProxyPath: "", acpxSidecarPath: "",
 +    });
 +    provider.args = keepExecutorShellNames(provider.args);
++    // Keep Core's role and task intact. Only refer to the managed portions of
++    // the current Tools publication inside the executor, never host skills.
++    const skills = paths.toolSkills ?? [];
++    if (!Array.isArray(skills) || skills.some(id => id !== "devstack-playwright" && id !== "devstack-mail")) throw unavailable();
++    if (skills.length) {
++      if (requirements.readOnly || !paths.configurationId.endsWith(":protected")
++          || typeof provider.instructions !== "string") throw unavailable();
++      const hints = ["## DevStack managed Programmer session",
++        "Use these skills only in the isolated executor. Sections for trusted host sessions do not apply. Keep secrets, messages and signed URLs out of output and artifacts."];
++      if (skills.includes("devstack-playwright")) hints.push(
++        "Browser: read the Managed Programmer terminal section of /opt/devstack-tools/skills/devstack-playwright/SKILL.md. Use the session client only.");
++      if (skills.includes("devstack-mail")) hints.push(
++        "Mail: read /opt/devstack-tools/skills/devstack-mail/SKILL.md. Use only this session's private Mailpit.");
++      provider.instructions += "\n\n" + hints.join("\n");
++    }
 +    const launch = { configurationId: paths.configurationId,
 +      requirementsDigest: runnerLaunchRequirementsDigest(nativeRequirements), provider };
 +    this.prepared = { projectId, identity: requirements.identity, accountIdentity, readOnly: requirements.readOnly, launch };
@@ -2794,10 +2810,10 @@ index 00000000..c1970499
 +});
 diff --git a/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs b/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs
 new file mode 100644
-index 00000000..3682976c
+index 00000000..fbc185ea
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs
-@@ -0,0 +1,378 @@
+@@ -0,0 +1,384 @@
 +import assert from "node:assert/strict";
 +import { createRunnerProviderLaunch } from "@paperclipai/paperclip-runner";
 +import { spawn } from "node:child_process";
@@ -2943,7 +2959,8 @@ index 00000000..3682976c
 +  const projectId = randomUUID();
 +  const identity = { runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(),
 +    runId: scope.runId, normalizedSessionId: randomUUID(), turnId: randomUUID(), itemId: randomUUID() };
-+  const paths = { configurationId: `${args.creationOperationId}:protected-read-only`, home, codexHome: join(home, "codex"),
++  const paths = { configurationId: args.creationOperationId + (readOnly ? ":protected-read-only" : ":protected"),
++    toolSkills: readOnly ? [] : ["devstack-playwright", "devstack-mail"], home, codexHome: join(home, "codex"),
 +    state: join(home, "runner"), cwd: "/workspace", command: "/opt/devstack-pc01-codex/codex" };
 +  const admission = { lifecycleOperationId: randomUUID(), companyId: scope.companyId,
 +    environmentId: scope.environmentId, agentId: scope.agentId, connectionId: randomUUID(),
@@ -2993,7 +3010,7 @@ index 00000000..3682976c
 +  assert.equal((await call("environmentAcquireLease", args)).result.providerLeaseId, args.creationOperationId);
 +  assert.equal(acquires, 1);
 +  const requirements = { schema: "paperclip.runner.launch-requirements.v1", identity, provider: "codex",
-+    model: "fixture", instructions: "", runtimeContext: null, settings: {}, approvalPolicy: "never",
++    model: "fixture", instructions: "Original Paperclip role", runtimeContext: null, settings: {}, approvalPolicy: "never",
 +    readOnly, preparedConversation: false, includeCollaborationModeInstructions: false };
 +  const prepared = await call("environmentTask", { ...scope, driverKey: args.driverKey, config: {},
 +    taskId: args.creationOperationId, lease: { providerLeaseId: args.creationOperationId }, projectIds: [projectId],
@@ -3001,6 +3018,11 @@ index 00000000..3682976c
 +  assert.equal(prepared.result?.kind, "prepared", prepared.error?.message);
 +  assert.equal(prepared.result.launch.configurationId, paths.configurationId);
 +  const { provider } = prepared.result.launch;
++  if (readOnly) assert.equal(provider.instructions, requirements.instructions);
++  else {
++    assert.ok(provider.instructions.startsWith(requirements.instructions + "\n\n## DevStack"));
++    for (const id of paths.toolSkills) assert.ok(provider.instructions.includes("/opt/devstack-tools/skills/" + id + "/SKILL.md"));
++  }
 +  assert.equal(provider.externallySandboxed, true);
 +  assert.equal(provider.readOnly === true, readOnly);
 +  assert.equal(provider.collaborationMode, readOnly ? "plan" : "default");

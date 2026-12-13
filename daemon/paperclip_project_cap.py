@@ -123,7 +123,7 @@ def require_companions(release, services):
 
 
 @contextmanager
-def dependency_tools():
+def _tool_publication():
     from extension_manifest import REGISTRY, discover_one
     from project_workspace import tools_release
 
@@ -136,7 +136,32 @@ def dependency_tools():
         if (info['state'] != 'active' or base / info['publication'] != release
                 or not all(item['installed'] for item in info['tools'])):
             raise ValueError('DevStack Tools publication is unavailable')
+        yield release, lock, info
+
+
+@contextmanager
+def dependency_tools():
+    with _tool_publication() as (release, lock, _):
         yield release, lock
+
+
+def native_tool_skills(binding):
+    # Only the two managed-session sections are applicable. Never copy a
+    # project's instruction files or interpolate manifest text into a prompt.
+    services = binding['services']
+    if not set(services).intersection(SERVICES):
+        return []
+    from extension_instructions import desired_instructions
+
+    with _tool_publication() as (release, _, info):
+        require_companions(release, services)
+        facts = ['web'] if binding['routing'][0] else []
+        if 'private_mail' in services:
+            # This session has its own Mailpit, independent of host mail.
+            facts.extend(('local_mail', 'mailpit_installed'))
+        selected = desired_instructions(info, facts)
+        return [skill for service, skill in (('browser', 'devstack-playwright'), ('private_mail', 'devstack-mail'))
+                if service in services and skill in selected]
 
 
 @contextmanager

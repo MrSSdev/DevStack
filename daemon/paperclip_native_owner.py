@@ -269,6 +269,7 @@ class Allocation:
                     and time.clock_gettime_ns(time.CLOCK_BOOTTIME) >= self.lease_deadline_ns):
                 raise ValueError('The SDK lease expired')
 
+        from paperclip_project_cap import native_tool_skills
         self.admission_phase = 'prepare_registry'
         with native_registry_lock(deadline, check=check_prepare, check_wait=check_channel,
                                   wait_seconds=OWNER_REGISTRY_WAIT_SECONDS) as waited:
@@ -276,6 +277,7 @@ class Allocation:
             _, session, revision = PendingNativeStart.project_grant(row, allow_read_only=True)
             row = replace(row, read_only=session.request()['profile'] == 'read-only')
             grant = PendingNativeStart.grant_identity(session, revision)
+            skills = [] if row.read_only else native_tool_skills(session.entry['binding'])
         self.admission_phase = 'prepare_account'
         if (not isinstance(account_identity, str) or not account_identity.strip()
                 or len(account_identity) > 1024 or '\x00' in account_identity):
@@ -291,7 +293,7 @@ class Allocation:
         admission_time_left(deadline)
         self.prepared = attempt
         return {'configurationId': config_id, 'home': str(self.host.home), 'codexHome': str(self.host.codex_home),
-                'state': str(self.host.state), 'cwd': '/workspace', 'command': CODEX}
+                'state': str(self.host.state), 'cwd': '/workspace', 'command': CODEX, 'toolSkills': skills}
 
     def request_start(self, request, *, check_channel=None):
         self.admission_phase = 'start_state'
