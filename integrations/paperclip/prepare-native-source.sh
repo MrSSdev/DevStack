@@ -2,21 +2,24 @@
 set -euo pipefail
 
 usage() {
-  echo 'Specify a new source checkout directory [--canonical-browser] [--owner-recovery]' >&2
+  echo 'Specify a new source checkout directory [--canonical-browser] [--owner-recovery] [--maintenance-startup]' >&2
   exit 2
 }
-[[ $# -ge 1 && $# -le 3 && ! -e $1 && ! -L $1 ]] || usage
+[[ $# -ge 1 && $# -le 4 && ! -e $1 && ! -L $1 ]] || usage
 checkout=$1
 shift
 canonical_browser=0
 owner_recovery=0
+maintenance_startup=0
 for optional; do
   case $optional in
     --canonical-browser) [[ $canonical_browser == 0 ]] || usage; canonical_browser=1 ;;
     --owner-recovery) [[ $owner_recovery == 0 ]] || usage; owner_recovery=1 ;;
+    --maintenance-startup) [[ $maintenance_startup == 0 ]] || usage; maintenance_startup=1 ;;
     *) usage ;;
   esac
 done
+[[ $maintenance_startup == 0 || $canonical_browser == 1 ]] || usage
 integration=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 {
   read -r upstream_key upstream
@@ -70,4 +73,19 @@ if [[ $canonical_browser == 1 ]]; then
   [[ $(git -C "$checkout" rev-parse :server/src/app.ts) == "$after" &&
      $(git -C "$checkout" diff --name-only "$tree" "$composed") == server/src/app.ts ]]
   printf 'Paperclip canonical-browser overlay tree %s\n' "$composed"
+fi
+
+if [[ $maintenance_startup == 1 ]]; then
+  # The previous source uses its own reviewed native patch and pin.
+  case "$composed" in
+    518485e1dcc344b6b542064245aa95e2e6d7c1f6) expected=f178c7fbfe55705085e11f4cee1551a54e06c017 ;;
+    87abac98608654d450316d8d25ba22fea82ca61a) expected=8a50c63009f09023302463fb4d644d36e5d39437 ;;
+    *) echo "Unsupported maintenance source tree" >&2; exit 1 ;;
+  esac
+  hook="$integration/maintenance-startup.patch"
+  printf '%s  %s\n' 7e0503996321c65644f28569bb6587bb407fada1091b1778b3b1f37c41ab220a "$hook" | sha256sum --check
+  git -C "$checkout" apply --index "$hook"
+  [[ $(git -C "$checkout" write-tree) == "$expected" &&
+     $(git -C "$checkout" diff --name-only "$composed" "$expected") == server/src/index.ts ]]
+  printf 'Paperclip maintenance-capable source tree %s\n' "$expected"
 fi
