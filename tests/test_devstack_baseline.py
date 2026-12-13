@@ -207,6 +207,13 @@ else:
                                            'cache_capture': cache_capture},
                                       capture_output=True, timeout=5)
                 self.assertEqual(proc.returncode, 71, proc.stderr)
+                self.assertTrue((root / 'backup/devstackd.service.before').is_file())
+                if scenario in ('changed-unit', 'changed-backup'):
+                    self.assertIn('Rollback incomplete', proc.stderr)
+                    self.assertTrue((root / 'stage/revision').is_file())
+                elif scenario in ('swapped', 'staging-failed'):
+                    self.assertFalse((root / 'stage').exists())
+                    self.assertFalse((root / 'stage.failed').exists())
                 events = (root / 'events').read_text().splitlines() if (root / 'events').exists() else []
                 if scenario in ('refused', 'moved', 'swapped', 'reviewed-cache-swapped',
                                 'a231-pre-swap', 'a231-swapped'):

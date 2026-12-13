@@ -105,6 +105,24 @@ covers health checking and automatic rollback, while the old PHP/HTTP
 runtime can recover through the existing path. Application backups under
 `/var/backups/devstack` contain code. Back up protected session state
 separately while idle, and keep it consistent with the host account database.
+
+### Automatic Core code backup retention
+
+After the dashboard check commits a forward update, the updater keeps the
+executor lock and verifies the new code snapshot against the actual previous
+payload and any configuration files saved during this update. The private
+`/var/backups/devstack/.automatic-core-v1` file records one `update-XXXXXXXX`
+name and a SHA-256 digest binding the directory and file identities, modes
+and contents. Only the exact previously recorded directory can be retired,
+after the replacement snapshot and marker are durable. The first update with
+this policy adopts no existing directories.
+
+Keep manual backups separate from the recorded directory. Failed attempts,
+unmarked copies, historical unversioned releases and sealed #57 backups
+remain outside rotation. A retention error after commit returns nonzero with
+the new Core active. Inspect the retained paths before further updates.
+This policy does not provide a general downgrade command or restore user data.
+
 ### Return to the reviewed #57 installation
 
 The first successful update from `42d48173b4e4e89359b05f18a587e7d115c087b8`

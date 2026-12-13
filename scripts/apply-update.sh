@@ -185,6 +185,7 @@ if [[ ! -d /var/backups || -L /var/backups || -L /var/backups/devstack ]]; then
 fi
 install -d -m 0700 -o root -g root /var/backups/devstack
 backup_dir="$(mktemp -d /var/backups/devstack/update-XXXXXXXX)"
+backup_identity="$(stat -c '%d:%i' -- "$backup_dir")"
 stage_dir="$(mktemp -d /opt/.devstack-stage.XXXXXXXX)"
 prior_dir="$stage_dir.previous"
 clean_prior_dir="$stage_dir.previous-clean"
@@ -274,6 +275,144 @@ PYTHON
 payload_identity() {
   local path="$1"
   [[ -d "$path" && ! -L "$path" ]] && stat -c '%d:%i:%u:%g:%a' -- "$path"
+}
+
+# Invoked only by the committed forward path, still under executor_lock_fd.
+# One protected pointer, never a search for update-* or the newest mtime.
+retain_core_backup() {
+  [[ -n "$staged_payload_before_rename" &&
+     "$(payload_identity /opt/devstack)" == "$staged_payload_before_rename" ]] &&
+    protected_code_file /opt/devstack/scripts/devstack-baseline.py &&
+    protected_code_file /opt/devstack/scripts/core-release.py || return 1
+  /usr/bin/python3 -I -B -S - "${backup_dir##*/}" "$backup_identity" "$stage_dir" \
+    "$payload_before_rename" "$source_snapshot" "$backup_config" <<'PYTHON'
+import hashlib, os, runpy, shutil, sys, tempfile
+from pathlib import Path
+
+scripts = Path('/opt/devstack/scripts')
+baseline = runpy.run_path(str(scripts / 'devstack-baseline.py'))
+release = runpy.run_path(str(scripts / 'core-release.py'))
+protected = baseline['protected']
+reject_mounts = baseline['reject_mounts']
+backups = baseline['BACKUPS']
+marker = backups / '.automatic-core-v1'
+executables = {'paperclip-native/paperclip-runnerd', 'paperclip-native/recover-owner'}
+units = {'devstackd.service.before', 'devstackd.service.next', 'devstackd.service.rollback',
+         'devstackd.pre-watchdog.service'}
+browser = {'panel-domains.before.json', 'devstack-manager.before.conf'}
+
+
+def require(ok):
+    if not ok:
+        sys.exit('Unconfirmed automatic Core backup; review the protected snapshots.')
+
+
+def receipt(base, source=None, config=None):
+    reject_mounts(base)
+    tree = base / 'installed'
+    files, entries = baseline['protected_tree'](tree, executables=executables)
+    code = baseline['fingerprint'](entries)
+    if source is not None:
+        require(code == source)
+    # Pinned cached predecessors have already passed their own exact inventory.
+    if source is not None and snapshot is None:
+        _, record = baseline['read_release_record'](tree)
+        require(record['source'] == 'git')
+        required = release['files'](release['inventory'](tree / 'public'))
+        optional = files.keys() & baseline['CORE_702_OPTIONAL'].keys()
+        require(files.keys() == required.keys() | optional | {'core-release.json'})
+        dirs = {str(d) + '/' for name in files for d in Path(name).parents if d != Path('.')}
+        require(all(not name.endswith('/') or name in dirs or name == 'backend/' for name, _ in entries))
+
+    names = {p.name for p in base.iterdir()} - {'installed'}
+    require(names <= units | browser and (not names & units or units <= names))
+    details = []
+    for name in sorted(names):
+        path = base / name
+        info = protected(path, directory=False, mode=0o644 if name == 'devstackd.service.before' else 0o600)
+        require(0 < info.st_size <= 1024 * 1024)
+        details.append(hashlib.sha256(path.read_bytes()).hexdigest() + '  ' + name)
+    if config is not None:
+        require(details == sorted(config.splitlines()))
+    stamp = baseline['cache_stamp']
+    identity = [stamp(base.lstat()), stamp(tree.lstat())]
+    identity.extend(stamp((base / name).lstat()) for name in sorted(names))
+    identity.extend(stamp((tree / name).lstat()) for name, _ in sorted(entries))
+    digest = hashlib.sha256(repr((identity, code, details)).encode()).hexdigest()
+    return f'{base.name} {digest}\n'
+
+
+def sync(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+identifier, identity, stage, original, token, config = sys.argv[1:]
+reject_mounts(backups)
+current = baseline['backup_path'](identifier)
+require(identity == '%d:%d' % (current.stat().st_dev, current.stat().st_ino))
+prior = Path(str(baseline['updater_stage'](stage)) + '.previous')
+info = protected(prior, directory=True, mode=0o755)
+require(original == f'{info.st_dev}:{info.st_ino}:0:0:755')
+reject_mounts(prior)
+clean = prior.with_name(prior.name + '-clean')
+if token.startswith('legacy-'):
+    reject_mounts(clean)
+    require(baseline['protected_tree'](clean)[0] == baseline['protected_tree'](current / 'installed')[0])
+else:
+    require(not os.path.lexists(clean))
+if not os.path.lexists(prior / 'core-release.json'):
+    # Historical layouts including the explicitly supported #57 stay outside rotation.
+    require(not os.path.lexists(prior / 'scripts/core-release.py'))
+    if os.path.lexists(current / baseline['SEAL']):
+        baseline['verify_backup'](current, current / 'installed')
+    print('[update] Preserving unversioned Core history outside automatic retention.')
+    sys.exit(0)
+snapshot = baseline['legacy_snapshot'](prior)
+require(token == (snapshot[3] if snapshot else 'clean'))
+source = snapshot[2] if snapshot else baseline['fingerprint'](
+    baseline['protected_tree'](prior, executables=executables)[1])
+new = receipt(current, source, config)
+previous = None
+if os.path.lexists(marker):
+    require(protected(marker, directory=False, mode=0o600).st_size == len(new))
+    old = marker.read_bytes().decode('ascii')
+    previous = baseline['backup_path'](old.partition(' ')[0])
+    require(current != previous and receipt(previous) == old and shutil.rmtree.avoids_symlink_attacks)
+
+# Persist the complete replacement before publishing it or retiring its predecessor.
+for directory, _, names in os.walk(current, topdown=False, onerror=baseline['walk_error']):
+    for name in names:
+        sync(Path(directory) / name)
+    sync(directory)
+pending = tempfile.NamedTemporaryFile(dir=backups, delete=False)
+try:
+    with pending:
+        pending.write(new.encode('ascii'))
+        pending.flush()
+        os.fsync(pending.fileno())
+    reject_mounts(backups)
+    require(receipt(current, source, config) == new)
+    if previous is not None:
+        require(protected(marker, directory=False, mode=0o600).st_size == len(old))
+        require(marker.read_bytes() == old.encode('ascii') and receipt(previous) == old)
+    else:
+        require(not os.path.lexists(marker))
+    os.replace(pending.name, marker)
+    sync(backups)
+finally:
+    Path(pending.name).unlink(missing_ok=True)
+if previous is not None:
+    reject_mounts(backups)
+    require(protected(marker, directory=False, mode=0o600).st_size == len(new))
+    require(marker.read_bytes() == new.encode('ascii') and receipt(current, source, config) == new)
+    require(receipt(previous) == old)
+    shutil.rmtree(previous)
+    sync(backups)
+PYTHON
 }
 
 rollback() {
@@ -453,9 +592,15 @@ rollback() {
       echo 'Notification timer restart deferred; the previous payload was not verified.' >&2
     fi
   fi
-  if [[ -d "$stage_dir" ]]; then rm -rf -- "$stage_dir"; fi
-  if [[ -d "$stage_dir.failed" ]]; then rm -rf -- "$stage_dir.failed"; fi
-  if [[ "$before_swap" -eq 1 && -d "$clean_prior_dir" ]]; then rm -rf -- "$clean_prior_dir"; fi
+  if [[ "$hosts_ready" -eq 1 && ( "$before_swap" -eq 1 || "$code_restored" -eq 1 ) ]]; then
+    if [[ -d "$stage_dir" ]]; then rm -rf -- "$stage_dir"; fi
+    if [[ -d "$stage_dir.failed" ]]; then rm -rf -- "$stage_dir.failed"; fi
+    if [[ "$before_swap" -eq 1 && "${source_snapshot:-}" == legacy-* && -d "$clean_prior_dir" ]]; then
+      rm -rf -- "$clean_prior_dir"
+    fi
+  else
+    echo 'Rollback incomplete; retaining temporary Core directories for review.' >&2
+  fi
   flock -u "$executor_lock_fd"
   if [[ "$hosts_ready" -eq 1 && ( "$code_restored" -eq 1 || "$browser_restored" -eq 1 ) ]]; then
     browser_step /opt/devstack notify || echo 'Could not request the existing Windows Hosts task after rollback.' >&2
@@ -613,6 +758,16 @@ restore_helper_unit() {
     helper_unit_changed "$source"
 }
 
+# Bind only the optional files produced by this invocation, before the health check.
+backup_config=''
+remember_config() {
+  local name digest
+  for name in "$@"; do
+    protected_code_file "$backup_dir/$name" &&
+      digest="$(sha256sum < "$backup_dir/$name")" || { backup_config=invalid; return 0; }
+    backup_config+="${digest%% *}  $name"$'\n'
+  done
+}
 if ! cmp -s "$unit_path" "$new_unit"; then
   previous_unit=/opt/devstack/scripts/devstackd.service
   if ! protected_code_file "$previous_unit"; then
@@ -650,6 +805,7 @@ if ! cmp -s "$unit_path" "$new_unit"; then
   # Retain this copy across the payload rename.
   install -m 0600 -o root -g root "$new_unit" "$backup_dir/devstackd.service.next"
   next_unit_digest="$(sha256sum < "$backup_dir/devstackd.service.next")"
+  remember_config devstackd.pre-watchdog.service devstackd.service.before devstackd.service.next devstackd.service.rollback
 fi
 # Capture an already verified browser for rollback and re-witness it rather
 # than rebuilding its certificates. The legacy migration happens last.
@@ -660,6 +816,7 @@ if [[ -e "$browser_inventory" || -L "$browser_inventory" ]]; then
 fi
 
 if [[ -f "$browser_backup" ]]; then
+  remember_config panel-domains.before.json
   browser_disarm_started=1
   browser_step "$browser_tools" withdraw
 fi
@@ -760,6 +917,7 @@ fi
 # one. The explicitly selected old baseline does not provide this browser.
 if [[ -z "$baseline_id" ]]; then
   browser_step /opt/devstack private-site
+  if [[ -f "$backup_dir/devstack-manager.before.conf" ]]; then remember_config devstack-manager.before.conf; fi
   if [[ ! -f "$browser_backup" ]]; then
     /bin/bash /opt/devstack/scripts/install-browser-local.sh --prepare-update "$backup_dir"
   fi
@@ -799,7 +957,14 @@ if ! rm -f -- "$browser_migration_receipt"; then
   retirement_status=1
   echo 'The new Core is active; could not retire its protected browser preparation record.' >&2
 fi
-rm -rf -- "$prior_dir" "$clean_prior_dir" || echo 'Review the retained temporary Core directories.' >&2
+if [[ "$retirement_status" -eq 0 && -z "$baseline_id" ]] && ! retain_core_backup; then
+  retirement_status=1
+  echo "The new Core is active; backup retention incomplete. Review $backup_dir and the previous Core directory." >&2
+fi
+if [[ "$retirement_status" -eq 0 ]] && ! rm -rf -- "$prior_dir" "$clean_prior_dir"; then
+  retirement_status=1
+  echo 'The new Core is active; review the retained temporary Core directories.' >&2
+fi
 flock -u "$executor_lock_fd"
 browser_step /opt/devstack notify || echo 'Could not request the existing Windows Hosts task after update.' >&2
 if [[ "$retirement_status" -ne 0 ]]; then exit "$retirement_status"; fi
