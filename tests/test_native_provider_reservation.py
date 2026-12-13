@@ -909,6 +909,7 @@ class PendingNativeStartTests(unittest.TestCase):
 
         with (patch.object(admin, 'require_admin_mode'), patch.object(admin, 'cap_controller', return_value=None),
               patch.object(admin, 'pilot_policy', return_value=POLICY),
+              patch.object(admin, 'owner_recovery_available', return_value=False),
               patch.object(admin, 'pilot_records', side_effect=read_records),
               patch.object(admin, 'observe_projects'), patch.object(sessions, 'resource_units', return_value=set())):
             admin.snapshot({})
@@ -1001,9 +1002,10 @@ class PendingNativeStartTests(unittest.TestCase):
         self.assert_no_worker()
 
     @contextmanager
-    def owner_channel(self, target):
-        target.root = self.base.parent / 'allocation'
-        target.root.mkdir()
+    def owner_channel(self, target, *, owner_lost=False):
+        if not owner_lost:
+            target.root = self.base.parent / 'allocation'
+            target.root.mkdir()
         target.drained, target.completed = Event(), False
         target.worker = target.startup = target.managed = None
 
@@ -1014,7 +1016,8 @@ class PendingNativeStartTests(unittest.TestCase):
         client.settimeout(3)
         with (server, client, client.makefile('rb') as replies, ThreadPoolExecutor(max_workers=1) as pool,
               patch.object(owner, 'expected_core'), patch.object(owner, 'Allocation', return_value=target),
-              patch.object(owner, 'protected_never_staged', return_value=None),
+              (patch.object(target, 'cleanup') if owner_lost else patch.object(target, 'record_prelaunch')),
+              (nullcontext() if owner_lost else patch.object(owner, 'protected_never_staged', return_value=None)),
               patch.object(owner, 'journal_event'), patch.object(native, 'launch_runner') as launch):
             worker = pool.submit(owner.serve, server, target.settings)
 
@@ -1032,7 +1035,78 @@ class PendingNativeStartTests(unittest.TestCase):
                 worker.result(timeout=3)
             launch.assert_not_called()
         self.assert_no_worker()
-        self.assertFalse(target.root.exists())
+        self.assertEqual(target.root.exists(), owner_lost)
+
+    def test_owner_loss_after_accepted_request_keeps_exact_prelaunch_evidence(self):
+        template, (project, identity, account) = self.standard_allocation()
+        runtime = self.base.parent / 'owner'
+        runtime.mkdir()
+        settings = dict(template.settings, runner='/fixture/runner', runner_user='runner', core_user='core')
+        users = {'runner': SimpleNamespace(pw_uid=1200, pw_gid=1200), 'core': SimpleNamespace(pw_uid=1201)}
+        with (patch.object(owner, 'RUNTIME', runtime), patch.object(owner, 'protected_parents'),
+              patch.object(owner, 'protected_control'), patch.object(owner.postdrain, 'protected_parents'),
+              patch.object(owner, 'private_file', self.open_private), patch.object(owner, 'verify_local_profile'),
+              patch.object(owner, 'load_policy', return_value=POLICY), patch.object(owner.os, 'chown'),
+              patch.object(owner.pwd, 'getpwnam', side_effect=users.__getitem__),
+              patch.object(owner, 'require_lifetime_owner', return_value=template._lifetime_owner) as current,
+              patch.object(owner, 'current_boot_id', return_value=str(uuid4())),
+              patch.object(owner, 'owner_start_ticks', return_value=1000) as ticks,
+              patch.object(native.ManagedCodexAuth, 'stage') as stage,
+              patch.object(native.ManagedCodexAuth, 'read_staged') as read,
+              patch.object(sessions, 'publish_permit') as publish):
+            target = owner.Allocation(settings, template.scope, template.id, template.expiry)
+            original_stat = Path.lstat
+
+            def protected_stat(path):
+                info = original_stat(path)
+                if path == target.root:
+                    return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino,
+                                           st_uid=0, st_gid=0)
+                return info
+
+            self.enterContext(patch.object(Path, 'lstat', protected_stat))
+            path = target.root / owner.NEVER_STAGED_RECORD
+            with self.owner_channel(target, owner_lost=True) as (client, frame, receive):
+                client.sendall(frame(2, 'prepare', dict(taskId=target.id, projectId=project, identity=identity,
+                                                       accountIdentity=account, readOnly=False)))
+                start = self.native_start_request(target, project, identity, account, receive(2)['result'])
+                proof = owner.protected_never_staged(path)
+                self.assertEqual(proof['prepared']['leaseId'], identity['environmentLeaseId'])
+                client.sendall(frame(3, 'request_start', dict(start, taskId=target.id)))
+                self.assertEqual(receive(3)['result'], {'generation': self.generation})
+                # Lose the owner before any decide_start. No live Stop or normal cleanup.
+            self.assertEqual(pilot.ledger_path(RUN).read_bytes(), b'')
+            self.assertEqual(owner.protected_never_staged(path), {**proof, 'acceptedGeneration': self.generation})
+            self.assertEqual(proof['owner'], list(template._lifetime_owner))
+            ticks.return_value = None
+            current.return_value = ('devstack-paperclip-native@replacement.service', 'b' * 32)
+            request = dict(taskId=target.id, scope=target.scope, leaseId=identity['environmentLeaseId'])
+            with (patch.object(owner, 'lifetime_owner_stopped', return_value=True) as stopped,
+                  patch.object(owner, 'assert_qualification_cgroup_idle') as idle):
+                with self.assertRaisesRegex(ValueError, 'reconciliation'):
+                    owner.Allocation(settings, template.scope, str(uuid4()), template.expiry)
+                for operation in ('status', 'stop', 'credentials', 'complete', 'retire'):
+                    params = dict(request, operation=operation)
+                    if operation == 'credentials':
+                        params['accountIdentity'] = account
+                    reply = owner.settle_prior_termination(params, settings)
+                    self.assertEqual(reply, dict(taskId=target.id, runId=RUN, phase='interrupted',
+                        executionStopped=True, preparationStopped=True, proof='never_staged',
+                        retired=operation in ('complete', 'retire')))
+                stopped.assert_called_with(*template._lifetime_owner)
+                idle.assert_called()
+            self.assertFalse(target.root.exists())
+            with self.assertRaisesRegex(ValueError, 'already retired'):
+                owner.Allocation(settings, template.scope, target.id, template.expiry)
+            with self.assertRaisesRegex(pilot.Refused, 'already claimed'):
+                self.reserve()
+            self.assertIsNone(pilot.read_settlement(RUN, SID))
+            fresh = owner.Allocation(settings, dict(template.scope, runId=str(uuid4())), str(uuid4()), template.expiry)
+            self.assertIsNone(fresh.reservation)
+            stage.assert_not_called()
+            read.assert_not_called()
+            publish.assert_not_called()
+            self.assert_no_worker()
 
     def test_buffered_owner_stop_refuses_start_before_claim_without_losing_stop(self):
         target, args = self.standard_allocation()
