@@ -478,8 +478,8 @@ else
   stage_args=(stage "$stage_dir")
   if [[ -n "$expected_sha" ]]; then stage_args+=("$expected_sha"); fi
   /usr/bin/python3 -I -S "$src/scripts/core-release.py" "${stage_args[@]}"
-  # These executables are outside the Core inventory. The optional recovery
-  # launcher must also match the reviewed #236 pin in devstack-baseline.py.
+  # These executables are outside the Core inventory. Preserve only the
+  # reviewed recovery launcher already installed and copied byte-for-byte.
   kept_executables=()
   for name in paperclip-runnerd recover-owner; do
     previous="/opt/devstack/paperclip-native/$name"
@@ -491,7 +491,13 @@ else
         cmp -s -- "$previous" "$staged"; then
       if [[ "$name" == recover-owner ]]; then
         launcher_hash="$(sha256sum < "$previous")"
-        [[ "${launcher_hash%% *}" == 70493793a2575b4a4fd8472f5ef7596a9a13918b1afb01a450b67e5defc2e9f4 ]] || continue
+        # #236 (776e085) and #245 (84ea049). Keep the 702 source verifier's
+        # narrower historical inventory separate from forward staging.
+        case "${launcher_hash%% *}" in
+          70493793a2575b4a4fd8472f5ef7596a9a13918b1afb01a450b67e5defc2e9f4|\
+          8fa8c9908b3376b796e934b7e0514fff2c1616434e23c6e179cf762d1773defa) ;;
+          *) continue ;;
+        esac
       fi
       kept_executables+=("$staged")
     fi
