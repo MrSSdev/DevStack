@@ -90,6 +90,23 @@ class ValidationTests(unittest.TestCase):
             with self.subTest(ssl=ssl, rules=rules, identity=identity), self.assertRaises(d.InputError):
                 d.nginx_conf('alpha', 'alpha.test', root, ssl, rules, isolation_id=identity)
 
+    def test_only_isolated_mail_sites_separate_outer_logs(self):
+        project = dict(domain='alpha.test', path='/workspace/alpha')
+        key = 'a' * 32
+        with patch.object(d, 'config', return_value={'dev_user': 'fixture'}):
+            ordinary, isolated, _ = d.project_host_configs('alpha', project, key)
+            mail, private, _ = d.project_host_configs('alpha', dict(project, local_mail=True), key)
+        self.assertEqual(mail, ordinary)
+        self.assertNotIn('log ', ordinary + isolated)
+        name = f'devstack_mail_{key}'
+        self.assertEqual(private.count(f'access_log /var/log/nginx/{name}.log {name};'), 2)
+        self.assertEqual(private.count('error_log /dev/null;'), 2)
+        self.assertIn(f"log_format {name} '$time_iso8601 $status $bytes_sent $request_time "
+                      "$upstream_status $upstream_connect_time $upstream_response_time';", private)
+        self.assertEqual(''.join(line for line in private.splitlines(keepends=True)
+                                 if not line.lstrip().startswith(('log_format ', 'access_log ', 'error_log '))),
+                         isolated)
+
     def test_framework_reader_uses_only_developer_credentials_and_known_results(self):
         from types import SimpleNamespace
         account = SimpleNamespace(pw_uid=1001, pw_gid=1001)
