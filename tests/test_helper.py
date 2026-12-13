@@ -522,6 +522,182 @@ class ValidationTests(unittest.TestCase):
         self.assertNotIn('ssl_certificate', conf)
         self.assertNotIn('127.0.0.1:443', conf)
 
+    def test_legacy_db_still_provisions_and_removes_only_tcp_account(self):
+        slug = 'db-demo'
+        name, user = d.db_identifiers(slug)
+        password = 'x' * 48
+        with patch.object(d, 'mariadb_execute') as command, \
+             patch.object(d, '_isolated_mariadb_execute') as isolate:
+            self.assertEqual(d.create_db(slug, password=password), (name, user, password))
+            self.assertEqual([x.args[0] for x in command.call_args_list], [
+                f'CREATE DATABASE `{name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;',
+                f"CREATE USER '{user}'@'127.0.0.1' IDENTIFIED BY '{password}';",
+                f"GRANT ALL PRIVILEGES ON `{name}`.* TO '{user}'@'127.0.0.1';",
+            ])
+            d.drop_db(name, user)
+            self.assertEqual(command.call_args.args[0],
+                             f"DROP DATABASE IF EXISTS `{name}`; DROP USER IF EXISTS '{user}'@'127.0.0.1';")
+            isolate.assert_not_called()
+
+    def test_isolated_db_only_grants_project_migrations_and_dml_through_localhost(self):
+        slug = 'db-demo'
+        name, user = d._isolated_db_identifiers(slug)
+        password = 'x' * 48
+        self.assertNotEqual((name, user), d.db_identifiers(slug))
+        self.assertNotEqual((name, user), d._isolated_db_identifiers('db-other'))
+        self.assertRegex(name, r'^iso[a-z0-9]{1,29}$')
+        self.assertRegex(user, r'^isu[a-z0-9]{1,29}$')
+        with patch.object(d, 'mariadb_execute') as legacy, \
+             patch.object(d, '_isolated_mariadb_execute') as command:
+            self.assertEqual(d._create_isolated_db(slug, 71, password=password), (name, user, password))
+            command.assert_called_once_with('\n'.join((
+                f'CREATE DATABASE `{name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;',
+                f"CREATE USER '{user}'@'localhost' IDENTIFIED BY '{password}';",
+                'GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, DROP, REFERENCES, '
+                f"CREATE TEMPORARY TABLES ON `{name}`.* TO '{user}'@'localhost';",
+            )), 71)
+            legacy.assert_not_called()
+
+    def test_isolated_db_ambiguous_receipt_never_replays_or_guesses_cleanup(self):
+        slug = 'db-demo'
+        with patch.object(d, 'require_mariadb_available'), \
+             patch.object(d, 'mariadb_execute') as legacy, \
+             patch.object(d, '_isolated_mariadb_execute', side_effect=RuntimeError('Refused')) as command:
+            with self.assertRaisesRegex(RuntimeError, 'Refused'):
+                d._create_isolated_db(slug, 71, password='x'*48)
+            self.assertEqual(command.call_count, 1)
+            self.assertNotIn('DROP ', command.call_args.args[0])
+            self.assertNotIn('IF NOT EXISTS', command.call_args.args[0])
+            legacy.assert_not_called()
+
+    def test_legacy_db_account_cleanup_does_not_remove_existing_resources(self):
+        slug = 'db-demo'
+        name, user = d.db_identifiers(slug)
+        for fail_at, expected_cleanup in (
+            (1, []),
+            (2, [f'DROP DATABASE IF EXISTS `{name}`;']),
+            (3, [f'DROP DATABASE IF EXISTS `{name}`;', f"DROP USER IF EXISTS '{user}'@'127.0.0.1';"]),
+        ):
+            with self.subTest(fail_at=fail_at), patch.object(d, 'mariadb_execute') as command:
+                command.side_effect = [None] * (fail_at - 1) + [RuntimeError('Refused')] + [None] * 2
+                with self.assertRaisesRegex(RuntimeError, 'Refused'):
+                    d.create_db(slug, password='x'*48)
+                self.assertEqual([x.args[0] for x in command.call_args_list][fail_at:], expected_cleanup)
+
+    def test_isolated_db_refuses_invalid_inputs_before_sql(self):
+        with patch.object(d, '_isolated_mariadb_execute') as command:
+            with self.assertRaises(d.InputError):
+                d._create_isolated_db("db'other", 71)
+            with self.assertRaises(RuntimeError):
+                d._create_isolated_db('db-demo', 71, password="dummy'bad")
+            command.assert_not_called()
+
+    def test_isolated_db_reservation_publishes_only_on_the_original_pin(self):
+        from contextlib import contextmanager
+        slug = 'db-demo'
+        witness = ['a1b23456-aaaa-bbbb-cccc-a123456789ab', 'b'*32, 436, 21, 7342]
+        order, saved = [], {}
+
+        @contextmanager
+        def pin(*, expected=None):
+            self.assertIn(expected, (None, witness))
+            order.append('pin' if expected is None else 'recheck')
+            try:
+                yield 71, witness
+            finally:
+                order.append('close')
+
+        def save(path, record):
+            self.assertEqual(path, reservation)
+            saved.clear()
+            saved.update(record)
+            order.append(record['phase'])
+
+        def provision(slug, fd, *, password):
+            self.assertEqual((slug, fd, saved['phase'], saved['transport'], saved['socket_witness']),
+                             ('db-demo', 71, 'preparing', 'isolated-unix', witness))
+            order.append('sql')
+            return (*d._isolated_db_identifiers(slug), password)
+
+        reservation = SimpleNamespace(exists=lambda: False)
+        job = {'id': 'e'*32, 'slug': slug}
+        with patch.object(d, 'ENGINE_DB_FILE', reservation), patch.object(d, '_isolated_mariadb_pin', pin), \
+             patch.object(d, 'write_json_atomic', side_effect=save), \
+             patch.object(d, 'read_json', side_effect=lambda _: dict(saved)), \
+             patch.object(d, 'create_db') as legacy, patch.object(d, 'drop_db') as legacy_drop, \
+             patch.object(d, '_create_isolated_db', side_effect=provision):
+            self.assertEqual(d.reserve_engine_database(job, isolated=True)[:2], d._isolated_db_identifiers(slug))
+            self.assertEqual(order, ['pin', 'preparing', 'sql', 'recheck', 'ready', 'close', 'close'])
+            self.assertEqual(d.engine_database_record(job)['socket_witness'], witness)
+            with self.assertRaises(RuntimeError):
+                d.prepared_engine_database(job)
+            self.assertIn('administratora', d.release_engine_database(job, allow_cleanup=True))
+            legacy.assert_not_called()
+            legacy_drop.assert_not_called()
+
+    def test_isolated_db_reservation_drift_leaves_original_record_and_releases_pin(self):
+        from contextlib import contextmanager
+        slug = 'db-demo'
+        witness = ['a1b23456-aaaa-bbbb-cccc-a123456789ab', 'b'*32, 436, 21, 7342]
+        order, saved = [], {}
+
+        @contextmanager
+        def pin(*, expected=None):
+            if expected is not None:
+                self.assertEqual(expected, witness)
+                raise ValueError('MariaDB reservation socket changed')
+            try:
+                yield 71, witness
+            finally:
+                order.append('close')
+
+        def save(_, record):
+            saved.update(record)
+            order.append(record['phase'])
+
+        reservation = SimpleNamespace(exists=lambda: False)
+        job = {'id': 'e'*32, 'slug': slug}
+        with patch.object(d, 'ENGINE_DB_FILE', reservation), patch.object(d, '_isolated_mariadb_pin', pin), \
+             patch.object(d, 'write_json_atomic', side_effect=save), \
+             patch.object(d, 'read_json', side_effect=lambda _: dict(saved)), \
+             patch.object(d, 'drop_db') as legacy_drop, \
+             patch.object(d, '_create_isolated_db', side_effect=lambda slug, fd, password:
+                          (*d._isolated_db_identifiers(slug), password)) as create:
+            with self.assertRaisesRegex(ValueError, 'socket changed'):
+                d.reserve_engine_database(job, isolated=True)
+            self.assertEqual(order, ['preparing', 'close'])
+            self.assertEqual(saved['socket_witness'], witness)
+            self.assertIn('administratora', d.release_engine_database(job, allow_cleanup=True))
+            self.assertEqual(create.call_count, 1)
+            legacy_drop.assert_not_called()
+
+    def test_isolated_mariadb_cannot_be_requested_through_project_create_yet(self):
+        data = {'slug':'db-demo', 'name':'Demo', 'domain':'db-demo.test',
+                'webroot':'public', 'database':True}
+        with patch.object(d, 'config', return_value={}), \
+             patch.object(d, 'create_db') as legacy, \
+             patch.object(d, '_create_isolated_db') as isolated, \
+             patch.object(d, 'read_json') as persisted:
+            with self.assertRaisesRegex(d.InputError, 'nie obsluguje MariaDB'):
+                d.create_environment(data, auto_isolate=True)
+            legacy.assert_not_called()
+            isolated.assert_not_called()
+            persisted.assert_not_called()
+
+    def test_isolated_db_root_client_has_one_fixed_endpoint_and_redacts_failure(self):
+        # This is deliberately not the project runtime connection.
+        statement = "SELECT 'secret-should-not-leak'"
+        with patch.object(d, 'run', side_effect=RuntimeError(statement)) as run:
+            with self.assertRaisesRegex(RuntimeError, 'Sprawdz log') as cm:
+                d._isolated_mariadb_execute(statement, 71)
+            self.assertNotIn('secret-should-not-leak', str(cm.exception))
+            self.assertEqual(run.call_args.args[0], [
+                '/usr/bin/mariadb', '--no-defaults', '--protocol=socket', '--user=root',
+                '--socket=/proc/self/fd/71', '--skip-reconnect', '--batch', '--skip-column-names',
+            ])
+            self.assertEqual(run.call_args.kwargs,
+                             {'input_text': statement, 'env': {'PATH': '/usr/bin:/bin', 'LANG': 'C'}, 'pass_fds': (71,)})
+
     def test_db_credentials_names_are_stable_and_safe(self):
         name, user = d.db_identifiers('test-project')
         self.assertEqual((name, user), d.db_identifiers('test-project'))
