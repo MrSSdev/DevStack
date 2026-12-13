@@ -17,6 +17,7 @@ on:
       - 'tests/fixtures/paperclip-pc01/standard_ro.rs'
       - 'tests/fixtures/paperclip-pc01/native-php-login*'
       - 'tests/fixtures/paperclip-pc01/native-watchdog-ci.py'
+      - 'tests/fixtures/paperclip-pc01/mariadb-socket-boundary.py'
       - 'tests/fixtures/paperclip-pc01/paperclip-browser-domain*'
 
 permissions:
@@ -212,13 +213,21 @@ jobs:
             build-essential debhelper devscripts fakeroot bash-completion docbook-xml \
             docbook-xsl libcap-dev libcap2-bin libipc-run-perl libselinux-dev \
             meson perl pkgconf xsltproc libseccomp2 nodejs npm composer jq php8.5-cli \
-            php8.5-bcmath php8.5-curl php8.5-intl php8.5-mbstring php8.5-sqlite3 php8.5-xml php8.5-zip
+            php8.5-bcmath php8.5-curl php8.5-intl php8.5-mbstring php8.5-sqlite3 php8.5-xml php8.5-zip \
+            mariadb-server php8.5-fpm php8.5-mysql libfcgi-bin
           work=$(mktemp -d "$RUNNER_TEMP/pc01-ro-executor.XXXXXXXX")
           build_ci_bwrap "$work"
           sudo apt-get -y --no-remove install "$work/bubblewrap_${ci_bwrap_version}_amd64.deb"
           test "$(stat -c '%a %u %g' /usr/bin/bwrap)" = '755 0 0'
           test -z "$(getcap /usr/bin/bwrap)"
           test "$(/usr/bin/bwrap --version)" = 'bubblewrap 0.13.1'
+          # Only the disposable hosted database is started and stopped.
+          sudo systemctl start mariadb.service
+          db_status=0
+          sudo env GITHUB_ACTIONS=true RUNNER_ENVIRONMENT=github-hosted DEVSTACK_DB_SOCKET_CI=1 \
+            /usr/bin/python3 -I -S -B tests/fixtures/paperclip-pc01/mariadb-socket-boundary.py || db_status=$?
+          sudo systemctl stop mariadb.service
+          test "$db_status" -eq 0
           fetch_ci_stock_codex "$work"
           # Match installed PC-01: the hosted image leaves /opt group-writable.
           sudo chmod go-w /opt

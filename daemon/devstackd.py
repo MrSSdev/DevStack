@@ -15,7 +15,7 @@ if __name__ == '__main__' or __file__ == '/opt/devstack/daemon/devstackd.py':
 sys.dont_write_bytecode = True
 
 import base64
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import hashlib
 import importlib.util
 import json
@@ -267,11 +267,12 @@ def ensure_project_registry() -> None:
         write_json_atomic(STATE_FILE, {})
 
 
-def run(argv: list[str], input_text: str | None = None, env: dict[str, str] | None = None) -> str:
+def run(argv: list[str], input_text: str | None = None, env: dict[str, str] | None = None,
+        *, pass_fds: tuple[int, ...] = ()) -> str:
     try:
         result = subprocess.run(
             argv, input=input_text, capture_output=True, text=True, env=env,
-            timeout=45, check=True, close_fds=True,
+            timeout=45, check=True, close_fds=True, **({'pass_fds': pass_fds} if pass_fds else {}),
         )
         return result.stdout.strip()
     except subprocess.TimeoutExpired:
@@ -1092,12 +1093,17 @@ def mkcert_for(slug: str, domain: str) -> list[pathlib.Path]:
     return [cert_file, key_file]
 
 
-def db_identifiers(slug: str) -> tuple[str, str]:
+def _db_identifier_suffix(slug: str) -> str:
     # GRANT treats '_' and '%' as SQL wildcards even inside backticks.
     # Generate names using only letters and numbers to avoid cross-database grants.
     short = slug.replace('-', '')[:21]
     suffix = hashlib.sha256(slug.encode('ascii')).hexdigest()[:8]
-    return 'dev' + short + suffix, 'ds' + short + suffix
+    return short + suffix
+
+
+def db_identifiers(slug: str) -> tuple[str, str]:
+    token = _db_identifier_suffix(slug)
+    return 'dev' + token, 'ds' + token
 
 
 def require_mariadb_available() -> None:
@@ -1112,27 +1118,117 @@ def require_mariadb_available() -> None:
         raise InputError('MariaDB nie jest zainstalowana lub uruchomiona. Uruchom ja przed operacja projektu.')
 
 
-def mariadb_execute(sql: str) -> None:
+ISOLATED_MARIADB_SOCKET = pathlib.Path('/run/mysqld/mysqld.sock')
+ISOLATED_MARIADB_PRIVILEGES = (
+    'SELECT', 'INSERT', 'UPDATE', 'DELETE',
+    'CREATE', 'ALTER', 'INDEX', 'DROP', 'REFERENCES', 'CREATE TEMPORARY TABLES',
+)
+
+
+def _isolated_db_identifiers(slug: str) -> tuple[str, str]:
+    # Separate internal names ensure this route cannot adopt or remove an
+    # installed TCP project's schema. Use the same safe suffix convention.
+    token = _db_identifier_suffix(check_slug(slug))
+    return 'iso' + token, 'isu' + token
+
+
+def _mariadb_instance() -> tuple[str, str, int]:
+    state = run(['/usr/bin/systemctl', 'show', '-p', 'ActiveState', '-p', 'MainPID',
+                 '-p', 'InvocationID', 'mariadb.service'])
+    values = dict(line.split('=', 1) for line in state.splitlines())
+    invocation = values.get('InvocationID', '')
+    pid = values.get('MainPID', '')
+    boot = pathlib.Path('/proc/sys/kernel/random/boot_id').read_text(encoding='ascii').strip()
+    if (values.get('ActiveState') != 'active' or not re.fullmatch(r'[0-9a-f]{32}', invocation)
+            or not re.fullmatch(r'[1-9][0-9]{0,9}', pid)
+            or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', boot)):
+        raise ValueError('Unverified MariaDB service identity')
+    return boot, invocation, int(pid)
+
+
+@contextmanager
+def _isolated_mariadb_pin(*, expected: list | None = None):
+    """Use a protected inode and the exact stock MariaDB unit, not a path string."""
+    path = ISOLATED_MARIADB_SOCKET
+    service = _mariadb_instance()
+    mysql = pwd.getpwnam('mysql').pw_uid
+    if mysql == 0 or path.resolve(strict=True) != path:
+        raise ValueError('Unverified MariaDB socket path')
+    for parent in path.parents:
+        info = parent.lstat()
+        owners = (0, mysql) if parent == path.parent else (0,)
+        if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o022 or info.st_uid not in owners:
+            raise ValueError('Unverified MariaDB socket parent')
+    fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        run(['/usr/bin/mariadb', '--protocol=socket', '--batch', '--skip-column-names'], input_text=sql)
+        info = os.fstat(fd)
+        witness = [*service, info.st_dev, info.st_ino]
+        if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != mysql
+                or (expected is not None and witness != expected)):
+            raise ValueError('MariaDB reservation socket changed')
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+            peer.settimeout(2)
+            peer.connect(f'/proc/self/fd/{fd}')
+            pid, uid, _ = struct.unpack('3i', peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        if (pid != service[2] or uid != mysql or _mariadb_instance() != service
+                or not os.path.samestat(info, path.lstat())):
+            raise ValueError('MariaDB reservation socket changed')
+        yield fd, witness
+    finally:
+        os.close(fd)
+
+
+def _execute_mariadb_admin(sql: str, argv: list[str], *, env: dict[str, str] | None = None,
+                           pass_fds: tuple[int, ...] = ()) -> None:
+    try:
+        # Keep the existing CLI invocation and configuration for legacy projects.
+        if env is None:
+            run(argv, input_text=sql)
+        else:
+            run(argv, input_text=sql, env=env, pass_fds=pass_fds)
     except (OSError, RuntimeError):
         # Avoid reporting an SQL statement containing the freshly created password.
         raise RuntimeError('MariaDB nie wykonala operacji. Sprawdz log serwera.') from None
 
 
+def mariadb_execute(sql: str) -> None:
+    _execute_mariadb_admin(sql, ['/usr/bin/mariadb', '--protocol=socket', '--batch', '--skip-column-names'])
+
+
+def _isolated_mariadb_execute(sql: str, socket_fd: int) -> None:
+    # Root provisioning only; never export this client or its privileges into
+    # a project's sandbox. Do not start the service or try another endpoint.
+    _execute_mariadb_admin(
+        sql, ['/usr/bin/mariadb', '--no-defaults', '--protocol=socket', '--user=root',
+              f'--socket=/proc/self/fd/{socket_fd}', '--skip-reconnect', '--batch', '--skip-column-names'],
+        env={'PATH': '/usr/bin:/bin', 'LANG': 'C'}, pass_fds=(socket_fd,),
+    )
+
+
+def _db_birth_statements(name: str, user: str, host: str, privileges: str,
+                         password: str) -> tuple[str, str, str]:
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', password):
+        raise RuntimeError('Nieprawidlowe haslo generowanej bazy.')
+    return (
+        f'CREATE DATABASE `{name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;',
+        f"CREATE USER '{user}'@'{host}' IDENTIFIED BY '{password}';",
+        f"GRANT {privileges} ON `{name}`.* TO '{user}'@'{host}';",
+    )
+
+
 def create_db(slug: str, *, password: str | None = None) -> tuple[str, str, str]:
     name, user = db_identifiers(slug)
     password = password if password is not None else secrets.token_urlsafe(36)
-    if not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', password):
-        raise RuntimeError('Nieprawidlowe haslo generowanej bazy.')
+    create_database, create_user, grant_account = _db_birth_statements(name, user, '127.0.0.1',
+                                                                      'ALL PRIVILEGES', password)
     # Do not adopt an existing database or drop a pre-existing account if
     # CREATE USER fails. Roll back only resources we know we created.
     created_user = False
-    mariadb_execute(f'CREATE DATABASE `{name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;')
+    mariadb_execute(create_database)
     try:
-        mariadb_execute(f"CREATE USER '{user}'@'127.0.0.1' IDENTIFIED BY '{password}';")
+        mariadb_execute(create_user)
         created_user = True
-        mariadb_execute(f"GRANT ALL PRIVILEGES ON `{name}`.* TO '{user}'@'127.0.0.1';")
+        mariadb_execute(grant_account)
     except Exception:
         try:
             mariadb_execute(f"DROP DATABASE IF EXISTS `{name}`;")
@@ -1141,6 +1237,24 @@ def create_db(slug: str, *, password: str | None = None) -> tuple[str, str, str]
         except Exception:
             print('Failed database cleanup for ' + slug, file=sys.stderr)
         raise
+    return name, user, password
+
+
+def _create_isolated_db(slug: str, socket_fd: int, *, password: str | None = None) -> tuple[str, str, str]:
+    """Internal provisioning primitive, not selected by any runtime caller.
+
+    Project creation must not select this until its protected reservation
+    and runtime authorization can prove ownership of the same transport.
+    """
+    name, user = _isolated_db_identifiers(slug)
+    password = password if password is not None else secrets.token_urlsafe(36)
+    statements = _db_birth_statements(name, user, 'localhost',
+                                      ', '.join(ISOLATED_MARIADB_PRIVILEGES), password)
+    # The caller owns a verified live socket pin and the protected record.
+    # MariaDB DDL is not atomic. Run once on one connection without replay.
+    # A missing receipt is ambiguous; retain the caller's private preparing
+    # reservation instead of guessing that any object can be dropped.
+    _isolated_mariadb_execute('\n'.join(statements), socket_fd)
     return name, user, password
 
 
@@ -1791,17 +1905,29 @@ def require_engine_auth() -> None:
         raise InputError('Instalatory wymagaja logowania lub jednorazowej zgody administratora na prace bez hasla.')
 
 
-def reserve_engine_database(job: dict[str, Any]) -> tuple[str, str, str]:
+def reserve_engine_database(job: dict[str, Any], *, isolated=False) -> tuple[str, str, str]:
     if ENGINE_DB_FILE.exists():
         raise InputError('Poprzednia rezerwacja MariaDB wymaga sprawdzenia przez administratora.')
     slug = job['slug']
-    name, user = db_identifiers(slug)
+    name, user = _isolated_db_identifiers(slug) if isolated else db_identifiers(slug)
     password = secrets.token_urlsafe(36)
     # Private root-owned reservation, separate from the publicly projected job.
     # A crash in the preparing phase is uncertain: do not delete any resource
     # based only on a guessed name. An administrator must reconcile it.
     record = {'id': job['id'], 'slug': slug, 'name': name, 'user': user,
               'password': password, 'phase': 'preparing'}
+    if isolated:
+        # Explicit internal staged route only; ordinary engine create does not
+        # choose it until isolated hosting and native grant own the same proof.
+        with _isolated_mariadb_pin() as (fd, witness):
+            record.update(transport='isolated-unix', socket_witness=witness)
+            write_json_atomic(ENGINE_DB_FILE, record)
+            result = _create_isolated_db(slug, fd, password=password)
+            with _isolated_mariadb_pin(expected=witness):
+                if read_json(ENGINE_DB_FILE) != record or result != (name, user, password):
+                    raise RuntimeError('Niespojna rezerwacja MariaDB.')
+                write_json_atomic(ENGINE_DB_FILE, {**record, 'phase': 'ready'})
+        return result
     write_json_atomic(ENGINE_DB_FILE, record)
     result = create_db(slug, password=password)
     if result != (name, user, password):
@@ -1816,8 +1942,20 @@ def engine_database_record(job: dict[str, Any]) -> dict[str, Any]:
     if not record or record.get('id') != job.get('id'):
         return {}
     slug = check_slug(job.get('slug'))
+    transport = record.get('transport')
+    expected = db_identifiers(slug)
+    if transport == 'isolated-unix':
+        witness = record.get('socket_witness')
+        if (type(witness) is not list or len(witness) != 5
+                or not isinstance(witness[0], str) or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', witness[0])
+                or not isinstance(witness[1], str) or not re.fullmatch(r'[0-9a-f]{32}', witness[1])
+                or any(type(v) is not int or v <= 0 for v in witness[2:])):
+            raise RuntimeError('Niespojna rezerwacja MariaDB.')
+        expected = _isolated_db_identifiers(slug)
+    elif transport is not None or 'socket_witness' in record:
+        raise RuntimeError('Niespojna rezerwacja MariaDB.')
     if (record.get('slug') != slug
-            or (record.get('name'), record.get('user')) != db_identifiers(slug)
+            or (record.get('name'), record.get('user')) != expected
             or not isinstance(record.get('password'), str)
             or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', record['password'])):
         raise RuntimeError('Niespojna rezerwacja MariaDB.')
@@ -1826,7 +1964,7 @@ def engine_database_record(job: dict[str, Any]) -> dict[str, Any]:
 
 def prepared_engine_database(job: dict[str, Any]) -> tuple[str, str, str]:
     record = engine_database_record(job)
-    if record.get('phase') != 'ready':
+    if record.get('phase') != 'ready' or record.get('transport') is not None:
         raise RuntimeError('Brak zakonczonej rezerwacji MariaDB.')
     return record['name'], record['user'], record['password']
 
@@ -1837,6 +1975,10 @@ def release_engine_database(job: dict[str, Any], *, allow_cleanup: bool) -> str:
         record = engine_database_record(job)
         if not record:
             return ''
+        if record.get('transport') is not None:
+            # Publication and deletion need a protected exact project owner.
+            # Do not let legacy TCP scope remove or adopt an isolated record.
+            return ' Rezerwacja MariaDB wymaga sprawdzenia przez administratora.'
         slug = job['slug']
         state = read_json(STATE_FILE)
         secret_state = read_json(SECRET_FILE)
