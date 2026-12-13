@@ -307,6 +307,29 @@ rollback() {
     echo "Previous-code backup: $backup_dir/installed" >&2
     exit "$status"
   fi
+  if [[ "${source_snapshot:-}" == a231-source-* && ( "$moved_to_prior" -eq 1 || "$helper_stopped" -eq 1 ) ]]; then
+    local cache_scope=installed
+    if [[ "$moved_to_prior" -eq 1 ]]; then cache_scope=previous; fi
+    # Keep the witnessed release inode, but never start the old native owner
+    # or the recovery launcher against its previous bytecode.
+    if { [[ "$cache_scope" == previous ]] ||
+         { [[ "$(systemctl show -p ActiveState --value devstackd.service)" == inactive &&
+              "$(systemctl show -p MainPID --value devstackd.service)" == 0 &&
+              "$(systemctl show -p ControlPID --value devstackd.service)" == 0 ]] &&
+           { [[ "$native_socket_was_active" -eq 0 ]] ||
+             [[ "$(systemctl show -p ActiveState --value devstack-paperclip-native.socket)" == inactive ]]; }; }; } &&
+       flock -x "$project_lock_fd" &&
+       source_snapshot="$(/usr/bin/python3 -I -S "$baseline_tool" prepare-a231-rollback \
+           "$stage_dir" "$cache_scope" "$source_snapshot")"; then
+      flock -u "$project_lock_fd"
+    else
+      echo 'CRITICAL: cache-free previous Core could not be verified; inspect the protected backup.' >&2
+      flock -u "$project_lock_fd"
+      flock -u "$executor_lock_fd"
+      echo "Previous-code backup: $backup_dir/installed" >&2
+      exit "$status"
+    fi
+  fi
   if [[ "$core_unit_changed" -eq 1 ]]; then
     # The old daemon does not report watchdog progress. Restore the prior
     # configuration before starting it, but retain the cache-free entrypoint.
@@ -454,7 +477,7 @@ flock -u "$project_lock_fd"
 if [[ "$source_snapshot" == legacy-* ]]; then
   echo '[update] Recorded legacy Python cache and prepared a source-only backup.'
   cp -a -- "$backup_dir/installed" "$clean_prior_dir"
-elif [[ "$source_snapshot" == reviewed-source-* ]]; then
+elif [[ "$source_snapshot" == reviewed-source-* || "$source_snapshot" == a231-source-* ]]; then
   # Retain the original directory for rollback so the existing browser
   # receipt still matches the same release inode. The helper is cache-free.
   echo '[update] Verified reviewed predecessor and prepared a protected source backup.'
