@@ -168,7 +168,16 @@ def owner_recovery_available():
                 for info in (RECOVERY_LAUNCHER.lstat(), os.fstat(enrollment_fd)))
             if _recovery_probe[0] == key:
                 return _recovery_probe[1]
-            with subprocess.Popen([str(RECOVERY_LAUNCHER), '--probe'], stdin=subprocess.DEVNULL,
+            # A separately executed probe does not inherit devstackd's Python
+            # flags. Keep its imports out of the protected Core code tree.
+            python = Path('/usr/bin/python3')
+            protected_parents(python)
+            interpreter = python.resolve(strict=True)
+            protected_parents(interpreter)
+            protected_control(interpreter, directory=False)
+            command = [str(interpreter), '-I', '-S', '-B', '-X', 'pycache_prefix=/dev/null',
+                       str(RECOVERY_LAUNCHER), '--probe']
+            with subprocess.Popen(command, stdin=subprocess.DEVNULL,
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd='/',
                                   env=helper_environment(enrollment_fd), pass_fds=(enrollment_fd,)) as child:
                 try:

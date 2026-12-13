@@ -50,6 +50,15 @@ CORE_A231_RECORD = '41039af2d45bc5af69714dbeef072d94045e1a09a040b87c972fc3db1f05
 CORE_A231_OPTIONAL = CORE_702_OPTIONAL | {
     RECOVERY_LAUNCHER: (0o755, '8fa8c9908b3376b796e934b7e0514fff2c1616434e23c6e179cf762d1773defa'),  # #245
 }
+# Exact push 49110945129 / artifact 16674951475, archive SHA-256
+# 4a342896b19f4f0db7221ca9313e3605b03273e391a95b322af61d501e0d6ac3.
+CORE_E0A6 = 'e0a6ae726d11ad40947198d91500e1b2f3903ddd'
+CORE_E0A6_TRACKED = 'a7240a4c0269bb6b64aced29002154e6016935bbe093213480fc18bdb1bd8c56'
+CORE_E0A6_PUBLIC = 'fbf1b10d5f235c8cc063d75621db5abda5c450d6416c299e83521f28d57ac172'
+CORE_E0A6_RECORD = '2485041137053a0490fd765b8c2740a66000daaf5ed71f4aa455598da74edcf2'
+CORE_E0A6_OPTIONAL = CORE_A231_OPTIONAL
+# Both versions use the same source-only rollback and deferred Windows handoff.
+PRIVATE_CACHE_RELEASES = (CORE_A231, CORE_E0A6)
 CORE_A231_CACHE = 'daemon/__pycache__'
 CORE_A231_TOKEN = 'a231-source-'
 SEAL = 'baseline-42d4817.sha256'
@@ -195,6 +204,9 @@ def reviewed_core_tree(tree, *, omit=frozenset(), release_record=None):
     if revision == CORE_A231:
         record_pin, tracked_pin, public_pin = CORE_A231_RECORD, CORE_A231_TRACKED, CORE_A231_PUBLIC
         optional_pins = CORE_A231_OPTIONAL
+    elif revision == CORE_E0A6:
+        record_pin, tracked_pin, public_pin = CORE_E0A6_RECORD, CORE_E0A6_TRACKED, CORE_E0A6_PUBLIC
+        optional_pins = CORE_E0A6_OPTIONAL
     elif revision == CORE_702:
         record_pin, tracked_pin, public_pin = CORE_702_RECORD, CORE_702_TRACKED, CORE_702_PUBLIC
         optional_pins = CORE_702_OPTIONAL
@@ -263,11 +275,11 @@ def legacy_snapshot(tree):
     if os.path.lexists(tree / 'core-release.json') or os.path.lexists(tree / 'scripts/core-release.py'):
         release_record = read_release_record(tree)
     revision = release_record[1]['revision'] if release_record else None
-    reviewed = revision in (CORE_702, CORE_A231)
+    reviewed = revision in (CORE_702, *PRIVATE_CACHE_RELEASES)
     paths = cache_paths(tree)
     if not paths and not reviewed:
         return None
-    if paths - CACHE_MODULES.keys() or (revision == CORE_A231 and paths - {CORE_A231_CACHE}):
+    if paths - CACHE_MODULES.keys() or (revision in PRIVATE_CACHE_RELEASES and paths - {CORE_A231_CACHE}):
         raise ValueError('Unrecognized Python cache path in installed code')
     reject_mounts(tree)
     for relative in paths:
@@ -326,7 +338,11 @@ def legacy_snapshot(tree):
     if cache_paths(tree) != paths:
         raise ValueError('Installed Python cache inventory changed while being checked')
     code = fingerprint(entries)
-    prefix = {CORE_702: 'reviewed-source-', CORE_A231: CORE_A231_TOKEN}.get(release, 'legacy-')
+    prefix = 'legacy-'
+    if release in PRIVATE_CACHE_RELEASES:
+        prefix = CORE_A231_TOKEN
+    elif release == CORE_702:
+        prefix = 'reviewed-source-'
     token = prefix + fingerprint([('installed-tree', bytes.fromhex(code)), *cache_entries])
     return release, paths, code, token
 
@@ -348,7 +364,7 @@ def capture_update(tree, target):
         # open a legacy .pyc as code or modify the original installation.
         shutil.copytree(tree, target, symlinks=True, ignore=omit)
         require_clean(target)
-        if release in (CORE_702, CORE_A231):
+        if release in (CORE_702, *PRIVATE_CACHE_RELEASES):
             reject_mounts(target)
             _, entries = reviewed_core_tree(target)
         else:
@@ -376,7 +392,7 @@ def validate_update_source(tree, *, operator=False):
         if not operator or exc.filename != str(cache) or cache_paths(tree) != {CORE_A231_CACHE}:
             raise
         record = read_release_record(tree)
-        if record[1]['revision'] != CORE_A231:
+        if record[1]['revision'] not in PRIVATE_CACHE_RELEASES:
             raise
         reject_mounts(tree)
         protected(cache, directory=True, mode=0o700)
@@ -385,16 +401,16 @@ def validate_update_source(tree, *, operator=False):
     if snapshot is None:
         return ''
     release = snapshot[0]
-    if operator and release == CORE_A231:
+    if operator and release in PRIVATE_CACHE_RELEASES:
         return 'a231-core-before-windows'
-    if release in (CORE_702, CORE_A231):
+    if release in (CORE_702, *PRIVATE_CACHE_RELEASES):
         return f'Verified {release[:8]} source and recognized Python cache'
     return f'Verified #{release} source and recognized legacy Python cache'
 
 
 def prepare_a231_rollback(tree, quarantine, token):
     snapshot = legacy_snapshot(tree)
-    if snapshot is None or snapshot[0] != CORE_A231 or snapshot[3] != token:
+    if snapshot is None or snapshot[0] not in PRIVATE_CACHE_RELEASES or snapshot[3] != token:
         raise ValueError('Previous Core changed before cache-free rollback')
     _, paths, code, _ = snapshot
     if paths:
@@ -404,7 +420,7 @@ def prepare_a231_rollback(tree, quarantine, token):
         (tree / CORE_A231_CACHE).rename(quarantine / '__pycache__')
     require_clean(tree)
     clean = legacy_snapshot(tree)
-    if clean is None or clean[0] != CORE_A231 or clean[1] or clean[2] != code:
+    if clean is None or clean[0] != snapshot[0] or clean[1] or clean[2] != code:
         raise ValueError('Previous Core could not be verified without its cache')
     return clean[3]
 
