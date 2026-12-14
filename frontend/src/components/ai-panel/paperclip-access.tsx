@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from 'react'
+import { useId, useLayoutEffect, useRef, useState } from 'react'
 import { AlertDialog } from '@base-ui/react/alert-dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -128,6 +128,9 @@ export function PaperclipAccess({ state, pending, onRequest }: {
     grantSelection.project_id === activation.project_id && grantSelection.profile === activation.profile &&
     grantSelection.previous_revision === activation.previous_revision &&
     grantSelection.activation_revision === activation.activation_revision ? activation : null
+  useLayoutEffect(() => {
+    if (grantSelection && !confirmedTarget) setGrantSelection(null)
+  }, [grantSelection, confirmedTarget])
   return <section aria-labelledby={title} className="min-w-0">
     <Card>
       <CardHeader><CardTitle id={title} aria-level={2}>Dostęp do projektu</CardTitle></CardHeader>

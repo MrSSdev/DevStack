@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { AlertDialog } from '@base-ui/react/alert-dialog'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -38,12 +38,12 @@ export function LocalAiView({ csrf }: { csrf: string }) {
     let cancelled = false
     let controller: AbortController | undefined
     let pollTimer: ReturnType<typeof setTimeout>
-    let deadline: ReturnType<typeof setTimeout>
-    const stale = () => cancelled || generation !== readGeneration.current
     async function poll() {
+      if (document.hidden || cancelled || generation !== readGeneration.current) return
       const read = new AbortController()
       controller = read
-      deadline = setTimeout(() => read.abort(), readTimeoutMs)
+      const stale = () => cancelled || controller !== read || generation !== readGeneration.current
+      const deadline = setTimeout(() => read.abort(), readTimeoutMs)
       try {
         const reply = await request<unknown>('GET', paperclipRoutes.state, undefined, undefined, read.signal)
         if (!stale() && !read.signal.aborted) setObservation(isPaperclipSnapshot(reply)
@@ -52,15 +52,28 @@ export function LocalAiView({ csrf }: { csrf: string }) {
         if (!stale()) setObservation({ state: 'unknown' })
       } finally {
         clearTimeout(deadline)
-        if (!stale()) pollTimer = setTimeout(poll, document.hidden ? 10000 : 1500)
+        if (!stale()) pollTimer = setTimeout(poll, 1500)
       }
     }
+    function suspend() {
+      clearTimeout(pollTimer)
+      controller?.abort()
+      controller = undefined
+    }
+    function visibilityChanged() {
+      suspend()
+      if (document.hidden) {
+        setObservation({ state: 'loading' })
+      } else {
+        void poll()
+      }
+    }
+    document.addEventListener('visibilitychange', visibilityChanged)
     void poll()
     return () => {
       cancelled = true
-      controller?.abort()
-      clearTimeout(deadline)
-      clearTimeout(pollTimer)
+      document.removeEventListener('visibilitychange', visibilityChanged)
+      suspend()
     }
   }, [pending, refresh])
 
@@ -185,6 +198,9 @@ export function LocalAiView({ csrf }: { csrf: string }) {
   const admissionChange = admission?.change
   const currentSelection = admissionSelection && admissionChange?.action === admissionSelection.action &&
     admissionChange.previous_revision === admissionSelection.previous_revision ? admissionSelection : null
+  useLayoutEffect(() => {
+    if (admissionSelection && !currentSelection) setAdmissionSelection(null)
+  }, [admissionSelection, currentSelection])
   const enabling = currentSelection?.action === 'enable'
 
   function changeAdmission() {
