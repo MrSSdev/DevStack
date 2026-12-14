@@ -303,7 +303,7 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
             if checkpoint_dispatch is not None:
                 callbacks['checkpoint_dispatch'] = checkpoint_dispatch
             with reservation.exec_server(authorize_start, **callbacks) as app:
-                if task.read_only:
+                if task.read_only or task.project_id is None:
                     # exec_server has confirmed this exact RO invocation and grant.
                     environment['PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR'] = '1'
                 if managed_auth is not None:

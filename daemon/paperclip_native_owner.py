@@ -41,7 +41,7 @@ import paperclip_native_exec as native
 import paperclip_native_postdrain as postdrain
 from paperclip_native_lifetime import (Watchdog, lifetime_owner_stopped, owner_invocation_id,
                                        owner_unit_name, require_lifetime_owner)
-from paperclip_pc01 import NativeTaskAssignment, admission_time_left, json_object, load_policy, peer_gone, uuid
+from paperclip_pc01 import NativeTaskAssignment, admission_time_left, json_object, load_policy, native_enrolled, peer_gone, uuid
 from project_executor_sessions import (ERRORS, PendingNativeStart, encoded, native_registry_lock,
                                        private_file, replace_private, sync_directory)
 from project_registered_executor import current_boot_id, valid_boot_id
@@ -173,7 +173,7 @@ class Allocation:
         for value in (*scope.values(), creation):
             uuid(value)
         policy = load_policy()
-        if (scope['companyId'], scope['agentId']) != (policy['company_id'], policy['agent_id']):
+        if not native_enrolled(policy, scope):
             raise ValueError('Native scope is not enrolled')
         verify_local_profile()
         # Translate the accepted expiry once, conservatively sampling
@@ -277,12 +277,12 @@ class Allocation:
             _, session, revision = PendingNativeStart.project_grant(row, allow_read_only=True)
             row = replace(row, read_only=session.request()['profile'] == 'read-only')
             grant = PendingNativeStart.grant_identity(session, revision)
-            skills = [] if row.read_only else native_tool_skills(session.entry['binding'])
+            skills = [] if project_id is None or read_only or row.read_only else native_tool_skills(session.entry['binding'])
         self.admission_phase = 'prepare_account'
         if (not isinstance(account_identity, str) or not account_identity.strip()
                 or len(account_identity) > 1024 or '\x00' in account_identity):
             raise ValueError('Invalid managed account binding')
-        config_id = self.id + (':protected-read-only' if row.read_only else ':protected')
+        config_id = self.id + (':protected-read-only' if project_id is None or row.read_only else ':protected')
         attempt = (row, identity.copy(), account_identity, config_id, grant, read_only)
         self.admission_phase = 'prepare_checkpoint'
         if self.prepared is not None and self.prepared != attempt:
@@ -304,7 +304,8 @@ class Allocation:
         gate, launch = request['gate'], request['launch']
         clock = time.monotonic()
         now = int(time.time() * 1000)
-        proof = json.dumps({'configurationId': config_id, 'projectIds': [assignment.project_id], 'provider': 'openai'},
+        proof = json.dumps({'configurationId': config_id, 'projectIds': [] if assignment.project_id is None
+                            else [assignment.project_id], 'provider': 'openai'},
                            separators=(',', ':'), sort_keys=True).encode()
         if (request['identity'] != identity or request.get('readOnly') is not requested_read_only
                 or gate['leaseId'] != assignment.lease_id
@@ -385,7 +386,7 @@ class Allocation:
         proof = self.check_prelaunch()
         if (proof['acceptedGeneration'] is None or proof['acceptedGeneration'] != self.generation
                 or proof['prepared'] != self.prepared_binding()
-                or (self.scope['companyId'], self.scope['agentId']) != (policy['company_id'], policy['agent_id'])
+                or not native_enrolled(policy, self.scope)
                 or require_lifetime_owner() != self._lifetime_owner):
             raise ValueError('Native accepted start changed')
         # The owner channel serializes decisions. Lose recovery authority durably
@@ -884,7 +885,7 @@ def settle_never_staged(params):
         raise ValueError('Legacy native retirement is not owner evidence')
     policy = load_policy()
     if (saved['taskId'] != task_id or saved['scope'] != params['scope']
-            or (saved['scope']['companyId'], saved['scope']['agentId']) != (policy['company_id'], policy['agent_id'])
+            or not native_enrolled(policy, saved['scope'])
             or saved['boot'] != current_boot_id() or owner_start_ticks(saved['pid']) == saved['start']):
         raise ValueError('Native prior owner or task scope is unconfirmed')
     current = require_lifetime_owner()
@@ -956,7 +957,7 @@ def qualification_settlement(settings, params):
     if params['kind'] == 'recover' and record['state'] in ('drain_pending', 'stopped'):
         policy = load_policy()
         admission = record['admission']
-        if (admission['companyId'], admission['agentId']) != (policy['company_id'], policy['agent_id']):
+        if not native_enrolled(policy, admission):
             raise ValueError('Native qualification scope is no longer enrolled')
         account = pwd.getpwnam(settings['runner_user'])
         home = root / 'private'
@@ -1041,7 +1042,7 @@ def qualification_deadline(admission):
     for field in QUALIFICATION_SCOPE - {'model', 'expiresAtUnixMs'}:
         uuid(admission[field])
     policy = load_policy()
-    if (admission['companyId'], admission['agentId']) != (policy['company_id'], policy['agent_id']):
+    if not native_enrolled(policy, admission):
         raise ValueError('Native qualification scope is not enrolled')
     now = time.time_ns() // 1_000_000
     if not now < admission['expiresAtUnixMs'] <= now + 30_000:
@@ -1196,9 +1197,10 @@ def serve(conn, settings, *, watchdog=None):
                     if operation == 'check_readiness':
                         policy = load_policy()
                         target = set(params) == {'companyId', 'agentId', 'runnerDigest'}
+                        agent = uuid(params['agentId']) if target else None
                         if ((not target and set(params) != {'companyId'})
                                 or uuid(params['companyId']) != policy['company_id']
-                                or (target and (uuid(params['agentId']) != policy['agent_id']
+                                or (target and (('agent_id' in policy and agent != policy['agent_id'])
                                     or params['runnerDigest'] != settings['digest']))):
                             raise ValueError('Native readiness scope is unavailable')
                         expected_core(conn, settings)

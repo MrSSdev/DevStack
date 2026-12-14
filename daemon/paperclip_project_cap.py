@@ -287,7 +287,11 @@ def project_binding(project, policy):
     remote = [key for key, value in policy['projects'].items() if value == project]
     if len(remote) != 1:
         return None
-    identity = [policy[key] for key in ('config_stamp', 'api_cert_sha256', 'api_port', 'company_id', 'agent_id')]
+    identity = [policy[key] for key in ('config_stamp', 'api_cert_sha256', 'api_port', 'company_id')]
+    if 'native_environment_id' in policy:
+        identity.extend(['native_environment_id', policy['native_environment_id']])
+    else:
+        identity.append(policy['agent_id'])
     return sha256(sessions.encoded(['paperclip-pc01', remote[0], project, *identity])).hexdigest()
 
 

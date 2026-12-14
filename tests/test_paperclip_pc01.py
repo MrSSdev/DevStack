@@ -152,6 +152,25 @@ class PaperclipAuthority(unittest.TestCase):
             api.report((ISSUE, PROJECT), {'outcome': 'denied'}, lambda: False)
         self.assertEqual(read.call_count, 5)
 
+    def test_native_organization_policy_cannot_be_mixed_with_the_pilot(self):
+        base = {key: value for key, value in POLICY.items() if key not in ('config_stamp', 'agent_id')}
+        with tempfile.TemporaryDirectory() as work:
+            config = Path(work) / 'policy.json'
+            with (patch.object(pilot, 'CONFIG', config),
+                  patch.object(sessions, 'private_file', side_effect=lambda path, _: os.open(path, os.O_RDONLY)),
+                  patch('project_isolation_preflight.protected_parents')):
+                team = dict(base, native_environment_id=OTHER)
+                config.write_text(json.dumps(team))
+                policy = pilot.load_policy()
+                self.assertEqual(policy['native_environment_id'], OTHER)
+                with self.assertRaises(pilot.Refused):
+                    pilot.token_shape(request(), policy)
+                for bad in (base, dict(team, agent_id=AGENT), dict(team, native_environment_id=None),
+                            dict(team, late_write_issue_ids=[ISSUE])):
+                    config.write_text(json.dumps(bad))
+                    with self.assertRaises(pilot.Refused):
+                        pilot.load_policy()
+
     def test_completion_policy_is_optional_and_disjoint_from_other_workloads(self):
         base = {key: value for key, value in POLICY.items() if key != 'config_stamp'}
         with tempfile.TemporaryDirectory() as work:

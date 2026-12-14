@@ -245,6 +245,22 @@ class PostDrain(unittest.TestCase):
             with self.assertRaisesRegex(pilot.Refused, 'already claimed'):
                 pilot.claim_run(run)
 
+    def test_team_reap_still_requires_the_dispatched_agent_and_environment(self):
+        marker = dict(native_task_id=self.task, native_lease_id=self.lease, run_id=self.scope['runId'],
+                      native_owner_unit=OWNER[0], native_owner_invocation=OWNER[1])
+        request = {key: self.receipt[key] for key in recovery.SESSION}
+        policy = dict(company_id=self.scope['companyId'], native_environment_id=self.scope['environmentId'])
+        self.bind_dispatch()
+        self.seal_reaped()
+        for agent in (None, str(uuid4()), self.scope['agentId']):
+            if agent:
+                marker['native_agent_id'] = agent
+            if agent == self.scope['agentId']:
+                recovery.verify_controller_reap(self.runtime, self.settings, marker, request, policy)
+                policy['native_environment_id'] = str(uuid4())
+            with self.assertRaisesRegex(ValueError, 'exact reap'):
+                recovery.verify_controller_reap(self.runtime, self.settings, marker, request, policy)
+
     def test_controller_reap_requires_exact_dispatch_metadata(self):
         marker = dict(native_task_id=self.task, native_lease_id=self.lease, run_id=self.scope['runId'],
                       native_owner_unit=OWNER[0], native_owner_invocation=OWNER[1])

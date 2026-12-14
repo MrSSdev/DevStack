@@ -130,3 +130,23 @@ rather than linking it, refresh that protected copy through the existing
 installation procedure. Reload systemd after the fragment changes and
 verify the boot graph before relying on cold startup. The Core update's
 optional listener restoration does not replace an installed copy.
+
+## Native organization access
+
+The protected Paperclip policy pairs `company_id` with `native_environment_id`
+(the existing Paperclip environment UUID) for a team. The old `agent_id`
+enrollment remains restricted to its original pilot. The two forms are mutually
+exclusive. Drain and withdraw the old grant before enrollment changes. Reconfirm
+the mapping, project profile and services once for the organization. The binding
+changes, so the former permit cannot silently transfer to a team.
+
+Paperclip assigns agents and controls their roles, planning mode, conversations,
+task dependencies and queue. DevStack verifies the current assignment and lease,
+applies the same project grant and checks the actual agent again during recovery.
+No role table or per-agent grants are required.
+
+For the single-project acceptance, an active Agent Chat with no project uses
+the only mapped grant for Stop and lifetime tracking. Its executor gets an empty
+read-only workspace without the project, tools or services. Missing or ambiguous
+mappings refuse that start. A regular task still needs its exact mapped project.
+A conversation can continue through Paperclip's own history on a fresh lease.

@@ -161,7 +161,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                 config = home / 'config.toml'
                 if case == 'existing_config':
                     config.write_text('# fixture conflict\n')
-                task = SimpleNamespace(run_id=run, lease_id='fixture', read_only=read_only)
+                task = SimpleNamespace(run_id=run, lease_id='fixture', read_only=read_only, project_id='fixture')
                 phases = []
 
                 @contextmanager

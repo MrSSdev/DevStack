@@ -639,7 +639,7 @@ class DurableSession(RegisteredSession):
             if paperclip['mode'] == NATIVE_EXEC:
                 runtime_ms = worker_runtime_ms(paperclip)
                 runtime = f'{runtime_ms}ms' if runtime_ms else 'infinity'
-                native_developer = developer
+                native_developer = developer and not paperclip.get('native_chat')
             else:
                 runtime = f"{worker_seconds(paperclip['mode'])}s"
             if paperclip['mode'] == CODEX_MODE or native_developer:
@@ -1247,12 +1247,16 @@ def read_paperclip_marker(record):
     task_fields = {'native_task_id', 'native_lease_id'}
     if (not isinstance(invocation, dict)
             or set(invocation) - {'cap_revision', 'paperclip_binding', 'account_sha256',
-                                  'business_prolite_workspace_id', 'native_host_fence'} - owner_fields - task_fields
+                                  'business_prolite_workspace_id', 'native_host_fence', 'native_chat', 'native_agent_id'} - owner_fields - task_fields
                != {'run_id', 'mode', 'deadline'}
             or invocation['mode'] not in ('probe', 'late-write', *CODEX_MODES, *SERVICE_WORKLOADS, NATIVE_EXEC)):
         raise SessionError('Invalid Paperclip invocation')
     deadline = invocation['deadline']
     owner_fields_present = owner_fields & invocation.keys()
+    if 'native_chat' in invocation or 'native_agent_id' in invocation:
+        if not task_fields.issubset(invocation) or invocation.get('native_chat', True) is not True:
+            raise SessionError('Invalid native conversation binding')
+        uuid(invocation.get('native_agent_id'))
     if task_fields & invocation.keys():
         if not task_fields.issubset(invocation) or owner_fields_present != owner_fields:
             raise SessionError('Incomplete native task binding')
@@ -1517,19 +1521,25 @@ class PendingNativeStart:
 
     @staticmethod
     def project_grant(task, *, expected_revision=None, allow_read_only=False):
-        from paperclip_pc01 import AGENT as PAPERCLIP_AGENT, load_policy
+        from paperclip_pc01 import AGENT as PAPERCLIP_AGENT, load_policy, native_enrolled
         from paperclip_project_cap import allows, native_services, project_binding, read
 
         policy = load_policy()
         project = policy['projects'].get(task.project_id)
-        if (project is None or 'codex_subscription' in policy
-                or (task.company_id, task.agent_id) != (policy['company_id'], policy['agent_id'])):
+        # A projectless conversation borrows the sole grant's lifetime and
+        # Stop fence only. Never infer a workspace from an ambiguous mapping.
+        if task.project_id is None and 'native_environment_id' in policy and len(policy['projects']) == 1:
+            project, = policy['projects'].values()
+        if (project is None or 'codex_subscription' in policy or not native_enrolled(policy, {
+                'companyId': task.company_id, 'environmentId': task.environment_id, 'agentId': task.agent_id})):
             raise SessionError('Native Runner task is outside the approved mapping')
         approval = project_binding(project, policy)
         cap = read(project)
-        # Only preparation may narrow a Standard task to a matching RO cap
-        # and permit. Reservation and launch require that exact chosen profile.
-        profile = 'read-only' if allow_read_only and cap['profile'] == 'read-only' else task.profile
+        # Preparation reads the organization's grant. Paperclip handles its own
+        # planning mode. Reservation and launch recheck the identical profile.
+        profile = task.profile
+        if allow_read_only and ('native_environment_id' in policy or cap['profile'] == 'read-only'):
+            profile = cap['profile']
         if cap['profile'] != profile or not allows(cap, profile, binding=approval, revision=expected_revision):
             raise SessionError('Native Runner project cap does not allow the requested access')
         permit = read_permit(permit_path(project, PAPERCLIP_AGENT))
@@ -1626,6 +1636,11 @@ class PendingNativeStart:
                             # Bind the authenticated allocation independently of the owner's task directory.
                             marker['native_task_id'] = uuid(self._assignment.task_id)
                             marker['native_lease_id'] = uuid(self._assignment.lease_id)
+                            marker['native_agent_id'] = uuid(self._assignment.agent_id)
+                    if self._assignment.project_id is None:
+                        if 'native_agent_id' not in marker:
+                            raise SessionError('Native conversation requires a managed owner')
+                        marker['native_chat'] = True
 
                     def check_dispatch(*, commit=False):
                         nonlocal committed

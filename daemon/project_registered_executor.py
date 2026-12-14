@@ -531,6 +531,21 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
     from paperclip_native_exec import MODE as NATIVE_EXEC, prepare_checkout
 
     mode = paperclip['mode'] if paperclip is not None else None
+    if mode == NATIVE_EXEC and paperclip.get('native_chat') is True:
+        from paperclip_pc01 import require_worker_window
+        if resources is None or profile not in AGENT_PROFILES or not paperclip.get('native_agent_id'):
+            raise ValueError('Missing managed conversation binding')
+        require_worker_window(paperclip)
+        _, _, _, mapping = registered_identity(session, session.identity_slot)
+        # No checkout descriptor, project tools, service socket or network.
+        empty = work / 'conversation'
+        empty.mkdir(mode=0o755)
+        fd = os.open(empty, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+        try:
+            os.fchmod(fd, 0o755)
+            return prepare_checkout(resources, fd, mapping, paperclip, readonly=True)
+        finally:
+            os.close(fd)
     readonly = mode in SERVICE_WORKLOADS or profile in (CHECKOUT_RO, 'read-only')
     with checkout_binding(session, binding) as (root, _, mapping), PinnedProject(work) as pinned:
         validate_shared_tree(root, mapping, mount_id(root), checkout=True)

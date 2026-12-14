@@ -99,6 +99,85 @@ class PendingNativeStartTests(unittest.TestCase):
         self.drain.assert_not_called()
         self.assertFalse((self.base / ('session-' + SID) / 'paperclip-pc01.json').exists())
 
+    def enroll_environment(self):
+        policy = dict(POLICY, native_environment_id=self.assignment.environment_id)
+        del policy['agent_id']
+        self.enterContext(patch.object(pilot, 'load_policy', return_value=policy))
+        # Switching principal never transfers an existing pilot grant.
+        with self.assertRaisesRegex(sessions.SessionError, 'cap does not allow'):
+            self.reserve()
+        self.approval = caps.project_binding(LOCAL, policy)
+        self.cap['binding'] = self.grant['paperclip_binding'] = self.approval
+        sessions.Journal(self.base).save(SID, self.grant)
+        sessions.publish_permit(self.grant)
+        return policy
+
+    def test_org_grant_binds_environment_and_project_not_agents_or_planning_mode(self):
+        self.enroll_environment()
+        before = self.permit.read_bytes()
+        for planning in (False, True, False, True):
+            self.assignment = replace(self.assignment, agent_id=str(uuid4()), task_id=str(uuid4()),
+                                      lease_id=str(uuid4()), run_id=str(uuid4()), issue_id=str(uuid4()))
+            target, request = self.standard_allocation()
+            target.prepare(*request, planning)
+            self.assertEqual(target.prepared[0].profile, 'developer')
+            self.assertIs(target.prepared[-1], planning)
+            guard = ('devstack-paperclip-native@fixture.service', uuid4().hex)
+            self.drain.reset_mock()
+            self.generation = str(uuid4())
+            with patch('paperclip_native_lifetime.verify_lifetime_owner'):
+                pending = sessions.PendingNativeStart(self.assignment, self.generation, deadline=time.monotonic() + 10,
+                                                      lease_deadline_ns=None, lifetime_owner=guard)
+            with (self.staged_exec_peer(mock_stop=False) as (_, dispatched, _),
+                  patch.object(sessions, 'wait_for_cleanup'),
+                  pending.exec_server(self.approve, checkpoint_dispatch=Mock())):
+                marker, = dispatched
+                self.assertEqual((marker['native_agent_id'], marker['native_lease_id'], marker['run_id']),
+                                 (self.assignment.agent_id, self.assignment.lease_id, self.assignment.run_id))
+                self.assertNotIn('native_chat', marker)
+            self.assertEqual(pilot.read_settlement(self.assignment.run_id, SID)['settlement'], 'confirmed')
+            self.assertEqual(self.permit.read_bytes(), before)
+        for key in ('company_id', 'environment_id', 'project_id'):
+            with self.subTest(key=key), self.assertRaisesRegex(sessions.SessionError, 'outside'):
+                sessions.PendingNativeStart.project_grant(replace(self.assignment, **{key: str(uuid4())}))
+        self.assertFalse((self.base / ('session-' + SID) / 'paperclip-pc01.json').exists())
+
+    def test_chat_uses_empty_workspace_without_project_tools_or_services(self):
+        import project_registered_executor as executor
+        self.assignment = replace(self.assignment, project_id=None)
+        with self.assertRaisesRegex(sessions.SessionError, 'outside'):
+            self.reserve()
+        policy = self.enroll_environment()
+        target, request = self.standard_allocation()
+        launch = target.prepare(*request, False)
+        self.assertEqual(launch['toolSkills'], [])
+        self.assertTrue(launch['configurationId'].endswith(':protected-read-only'))
+        guard = ('devstack-paperclip-native@fixture.service', 'a' * 32)
+        with patch('paperclip_native_lifetime.verify_lifetime_owner'):
+            pending = sessions.PendingNativeStart(self.assignment, self.generation, deadline=time.monotonic() + 10,
+                                                  lease_deadline_ns=None, lifetime_owner=guard)
+        with (self.staged_exec_peer(mock_stop=False) as (_, dispatched, _),
+              patch.object(sessions, 'wait_for_cleanup'),
+              pending.exec_server(self.approve, checkpoint_dispatch=Mock())):
+            marker, = dispatched
+            self.assertIs(marker['native_chat'], True)
+            self.assertEqual(marker['native_agent_id'], self.assignment.agent_id)
+            session = SimpleNamespace(request=lambda: self.grant['request'], identity_slot=1)
+            def prepare(resources, fd, mapping, invocation, **options):
+                self.assertEqual(os.listdir(fd), [])
+                self.assertEqual(options, {'readonly': True})
+                self.assertEqual(invocation, marker)
+            with (patch.object(executor, 'checkout_binding') as checkout,
+                  patch.object(executor, 'registered_identity', return_value=(None, None, None, 'mapping')),
+                  patch.object(native, 'prepare_checkout', side_effect=prepare) as prepared):
+                executor.launch_checkout(session, self.base, {'services': ['mariadb']}, 0,
+                                         paperclip=marker, resources=object())
+                prepared.assert_called_once()
+                checkout.assert_not_called()
+        policy['projects'] = {PROJECT: LOCAL, OTHER: 'e' * 32}
+        with self.assertRaisesRegex(sessions.SessionError, 'outside'):
+            sessions.PendingNativeStart.project_grant(self.assignment)
+
     def test_native_task_refuses_without_current_exact_project_scope(self):
         for task in (replace(self.assignment, project_id=OTHER),
                      replace(self.assignment, company_id=OTHER),

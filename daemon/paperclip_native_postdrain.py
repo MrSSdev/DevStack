@@ -18,7 +18,7 @@ import stat
 from paperclip_native_exec import ManagedCodexAuth, RunnerHost, subscription_account
 from paperclip_native_lifetime import (lifetime_owner_stopped, owner_invocation_id, owner_unit_name,
                                        verify_lifetime_owner)
-from paperclip_pc01 import AGENT, json_object, load_policy, read_settlement, uuid
+from paperclip_pc01 import AGENT, json_object, load_policy, native_enrolled, read_settlement, uuid
 from project_executor_sessions import (current_boot_id, encoded, identifier, private_file, replace_private,
                                        sync_directory, valid_boot_id)
 from project_isolation_preflight import protected_parents
@@ -199,7 +199,9 @@ def verify_controller_reap(runtime, settings, marker, request, policy):
             or row['leaseId'] != marker['native_lease_id'] or row['boot'] != current_boot_id()
             or row['owner'] != [marker['native_owner_unit'], marker['native_owner_invocation']]
             or row['scope']['runId'] != marker['run_id']
-            or row['scope']['companyId'] != policy['company_id'] or row['scope']['agentId'] != policy['agent_id']
+            or not native_enrolled(policy, row['scope'])
+            or ('native_environment_id' in policy or 'native_agent_id' in marker)
+            and row['scope']['agentId'] != marker.get('native_agent_id')
             or row['session'] != {key: request[key] for key in SESSION}
             or not lifetime_owner_stopped(*row['owner'])):
         raise ValueError('Native exact reap is unconfirmed')
@@ -232,7 +234,7 @@ def restore_termination(runtime, params, settings):
     task_id, lease_id = uuid(params['taskId']), uuid(params['leaseId'])
     scope = exact_scope(params['scope'])
     policy = load_policy()
-    if (scope['companyId'], scope['agentId']) != (policy['company_id'], policy['agent_id']):
+    if not native_enrolled(policy, scope):
         raise ValueError('Native post-drain scope is no longer enrolled')
     root = runtime / ('task-' + task_id)
     tombstone = runtime / RETIRED
