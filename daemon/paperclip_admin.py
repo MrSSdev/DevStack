@@ -462,28 +462,64 @@ def browser_companion(worker, deadline):
         return False
 
 
-def mail_capture_live(worker, deadline):
+def native_mail_listening(process, deadline):
+    # Match both loopback listeners to the same executable in the worker
+    # cgroup. Read kernel metadata only, without contacting either endpoint.
+    if (process / 'ns/net').samefile('/proc/self/ns/net'):
+        return False
+    wanted = {f'0100007F:{port:04X}' for port in (1025, 8025)}
+    listeners = {}
+    with (process / 'net/tcp').open(encoding='ascii') as table:
+        for fields in map(str.split, table):
+            if time.monotonic() >= deadline:
+                return False
+            if len(fields) >= 10 and fields[3] == '0A' and fields[1] in wanted:
+                listeners[fields[9]] = fields[1]
+    if set(listeners.values()) != wanted:
+        return False
+    for fd in (process / 'fd').iterdir():
+        if time.monotonic() >= deadline:
+            return False
+        try:
+            info = fd.stat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISSOCK(info.st_mode):
+            wanted.discard(listeners.get(str(info.st_ino)))
+            if not wanted:
+                return True
+    return False
+
+
+def mail_capture_live(worker, deadline, *, native=False):
     from project_workspace import private_mail_files
 
-    if time.monotonic() >= deadline or (worker.entry['binding'] or {}).get('services') != ['private_mail']:
+    services = (worker.entry['binding'] or {}).get('services', [])
+    if time.monotonic() >= deadline or 'private_mail' not in services:
         return False
     try:
         software = private_mail_files()
         if not software:
             return False
-        fd = sessions.private_file(worker.output, 65536)
-        with os.fdopen(fd, 'rb') as stream:
-            proof = stream.read(1025).splitlines()
-        if (len(proof) != 2 or proof[1] != b'{"schema":"devstack-paperclip-mail-v1","message":true}'):
-            return False
+        if not native:
+            if services != ['private_mail']:
+                return False
+            fd = sessions.private_file(worker.output, 65536)
+            with os.fdopen(fd, 'rb') as stream:
+                proof = stream.read(1025).splitlines()
+            if len(proof) != 2 or proof[1] != b'{"schema":"devstack-paperclip-mail-v1","message":true}':
+                return False
         group = sessions.CGROUP / worker.cgroup.lstrip('/') / 'cgroup.procs'
         processes = group.read_text().splitlines()
         for pid in processes:
             if not pid.isdecimal() or time.monotonic() >= deadline:
                 return False
             try:
-                if os.path.samestat(software[0].stat(), Path('/proc', pid, 'exe').stat()):
-                    return pid in group.read_text().splitlines() and time.monotonic() < deadline
+                process = Path('/proc', pid)
+                if (software[0].samefile(process / 'exe')
+                        and (not native or native_mail_listening(process, deadline))):
+                    return (pid in group.read_text().splitlines() and software[0].samefile(process / 'exe')
+                            and time.monotonic() < deadline)
             except FileNotFoundError:
                 continue
     except sessions.ERRORS:
@@ -740,12 +776,15 @@ def snapshot(data):
                         row['mariadb']['effective'] = 'inactive'
                     if browser or not companion:
                         row['browser']['effective'] = 'active' if browser else 'inactive'
+                    from paperclip_native_exec import MODE as native_exec
                     mail = [run['session_id'] for run in runs
-                            if markers[run['session_id']]['mode'] == pc01.MAIL_MODE]
+                            if markers[run['session_id']]['mode'] == pc01.MAIL_MODE
+                            or (row.get('native_workspace') and markers[run['session_id']]['mode'] == native_exec
+                                and 'private_mail' in (records[run['session_id']].get('binding') or {}).get('services', []))]
                     if not mail and not (row.get('native_workspace') and using('private_mail')):
                         row['private_mail']['effective'] = 'inactive'
                     elif any(mail_capture_live(sessions.DurableSession(sessions.SESSION_STATE, sid, records[sid]),
-                                               deadline) for sid in mail):
+                                               deadline, native=markers[sid]['mode'] == native_exec) for sid in mail):
                         row['private_mail']['effective'] = 'active'
             if active and len(verified) == len(active):
                 view['integration'] = {'state': 'verified'}
