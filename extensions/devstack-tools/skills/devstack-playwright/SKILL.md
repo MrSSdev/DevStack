@@ -59,9 +59,21 @@ Keep reports private. Never log the entire page, inbox, form fields or URLs.
 
 - `open` accepts a project path. Use `back`, `forward`, `reload` or `fresh`
   (new context). `state` includes viewport, TLS, sandbox, POST statuses,
-  failed requests, JS error classes and console error locations. Confirm HMR
-  by polling `state` with `{css: '--your-property'}` for the updated value,
-  an increased `updates` count and unchanged `created`. Restore test edits.
+  failed requests, JS error classes and console error locations.
+- For HMR use a public synthetic view with a labelled input. Fill it once
+  with a dummy value. After Vite connects, change a loaded stylesheet.
+  For example, try `:root { --probe-color: teal } h1 { color: var(--probe-color) }`.
+  `await run('state', { css: '--probe-color' })` reads the computed property
+  on the document root (html). A property set only on a child will be missed.
+  Poll for the new `css` and increased `updates` with unchanged `created`.
+  Check the visible effect separately. Compare the dummy input before and
+  after with `await run('value', { label: 'Example' })` using its exact label.
+  Assert equality locally without logging field contents.
+- Restore temporary edits in a finally block. For Laravel, check for an
+  existing Vite session before starting one. Preserve any pre-existing
+  `public/fonts-manifest.dev.json`. Stop only your own server and wait for
+  exit. Check that its `public/hot` marker is gone, restore the original
+  manifest if needed, and verify that the page loads the usual built assets.
 - Discover controls via `outline` (32 visible entries per `offset`).
   Use `{target}` with an exact `{role, name}`, `{label}`, `{testId}` or
   `{text}` and optional zero-based `index`. `inspect` returns visibility,
