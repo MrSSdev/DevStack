@@ -27,22 +27,30 @@ test('Laravel form, Vite and signed link in the private session', async () => {
     await expect.poll(async () => (await state()).css).toBe('ready');
     stage('websocket');
     await expect.poll(() => fs.existsSync('/tmp/native-vite-connected')).toBe(true);
+    const heading = { role: 'heading', name: 'Native UI' };
+    const headingHeight = async () => (await run('inspect', { target: heading })).box.height;
+    const height = await headingHeight();
+    await run('fill', { label: 'Email', value: recipient });
     const before = await state();
     expect(before.secure && before.sandbox).toBe(true);
     try {
       stage('hmr');
-      fs.writeFileSync(file, original.replace('--native-paperclip: ready;', '--native-paperclip: hot;'));
+      fs.writeFileSync(file, original.replace('--native-paperclip: ready;', '--native-paperclip: hot;')
+        + '\nh1 { padding-bottom: 32px; }\n');
       await expect.poll(async () => (await state()).updates).toBeGreaterThan(before.updates);
       stage('css');
       await expect.poll(async () => (await state()).css).toBe('hot');
+      await expect.poll(headingHeight).toBeGreaterThan(height);
+      expect(await run('value', { label: 'Email' })).toBe(recipient);
       const hot = await state();
       expect(hot.created).toBe(before.created);
       expect(hot.updates).toBeGreaterThan(before.updates);
     } finally {
       fs.writeFileSync(file, original);
     }
+    await expect.poll(async () => (await state()).css).toBe('ready');
+    await expect.poll(headingHeight).toBe(height);
     stage('responsive');
-    const heading = { role: 'heading', name: 'Native UI' };
     const size = png => [png.readUInt32BE(16), png.readUInt32BE(20)];
     await expect(run('viewport', { width: 0, height: 640 })).rejects.toThrow('Invalid viewport');
     for (const [width, height] of [[1280, 800], [768, 1024], [360, 640]]) {
