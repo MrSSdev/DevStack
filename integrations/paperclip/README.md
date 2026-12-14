@@ -145,7 +145,11 @@ changes, so the former permit cannot silently transfer to a team.
 Paperclip assigns agents and controls their roles, planning mode, conversations,
 task dependencies and queue. DevStack verifies the current assignment and lease,
 applies the same project grant and checks the actual agent again during recovery.
-No role table or per-agent grants are required.
+No role table or per-agent grants are required. For a native completion
+review, leave the original worker assigned. Paperclip checks the pending
+request, its intended reviewer, the current status version and the run
+holding the execution lock at dispatch. A human-only request stays with
+the owner.
 
 An active Agent Chat uses an empty read-only workspace. The owner allocates
 an isolated numeric identity in the existing executor journal on first use.
@@ -156,6 +160,13 @@ must still be empty and belong to that same conversation, agent, provider
 and environment. A missing in-memory session after a worker restart requires
 a durable cleanup receipt and confirmed termination before resuming with
 history. Unknown cleanup remains blocked.
+
+After successful per-turn cleanup, the next Chat message can open a new
+provider session. Paperclip supplies the available conversation history.
+An informational message means that history was available at startup.
+Check the reply in the same thread to verify the result. A continuity
+warning still warrants inspection when the prior state or handoff could
+not be confirmed.
 
 Paperclip's existing queue serializes claims on the same DevStack Native
 environment while its single owner socket is occupied. Completion wakes

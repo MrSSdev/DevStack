@@ -73,6 +73,7 @@ jobs:
           (cd packages/paperclip-runner && cargo build --locked --manifest-path runner/Cargo.toml -p paperclip-runner-core --bin paperclip-runnerd --bin fake-codex-app-server)
           (cd packages/paperclip-runner && pnpm exec vitest run src/control-plane/durable-prp-control-plane.test.ts \
             -t 'renews one authenticated connection for three weeks without replacing its authority')
+          (cd packages/paperclip-runner && pnpm exec vitest run src/native-session-runtime.test.ts -t 'a follow-up whose previous Runner Core proved stopped without saved state')
           (cd server && pnpm exec vitest run src/services/native-runtime/plugin-runner-task.test.ts)
           (cd packages/paperclip-runner && pnpm exec vitest run src/live/live-session.test.ts -t 'zero-budget turn|outlasts the turn timeout')
           (cd server && pnpm exec vitest run src/realtime/runner-prp-outbound.test.ts \
@@ -173,7 +174,7 @@ jobs:
           const { testResults } = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
           const cases = testResults.flatMap(file => file.assertionResults).filter(test =>
             /authorizes the exact provider submit once|keeps a delegated task|dispatches a delegated issue/.test(test.title));
-          if (cases.length !== 20 || cases.some(test => test.status !== "passed"))
+          if (cases.length !== 25 || cases.some(test => test.status !== "passed"))
             throw new Error("All pinned authorization and handoff scenarios must run and pass");
           JS
       - name: Verify native credential writeback with disposable PostgreSQL

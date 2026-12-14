@@ -78,6 +78,8 @@ fi
 if [[ $maintenance_startup == 1 ]]; then
   # The previous source uses its own reviewed native patch and pin.
   case "$composed" in
+    979d1975cac8a999ce3e0ce4da9343c8b28d9b09) expected=5a205666786738e47c60ed32b33c3f790b140d1c ;;
+    7910c2f05264fb25663b23616d900806ee34f498) expected=c375952f7d23a9e7dd3695bca160796ecbd6f227 ;;
     919a0655adc79a95619a24d188498a8abff3a0df) expected=8f41d8aeec6511c2bc5bee9602e6937bfe324e93 ;;
     06c8a5f06ff79c42659429fa2ce1a04103f61d67) expected=c91db346d2101d257316bcb4c653e4787665d60f ;;
     43226f3a8438bce3df4b57b6374dcfdefcef2e06) expected=fac5a553d7b44a857aa8db81732556855e4e09ae ;;
