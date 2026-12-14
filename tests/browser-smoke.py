@@ -293,37 +293,31 @@ class BrowserAcceptance(unittest.TestCase):
         https = subprocess.check_output(curl + ['-o', '/dev/null', '-w', '%{http_code}', 'https://' + name],
                                         timeout=16, text=True)
         self.assertEqual(https, '200')
-        # Output only fixed schema/count metadata through actual isolated FPM.
-        # This temporary probe changes no database rows and is not retained.
-        path = 'devstack-baseline-' + secrets.token_hex(8)
-        route = (r'''
-\Illuminate\Support\Facades\Route::get('/__BASELINE__', static function () {
-    $db = \Illuminate\Support\Facades\DB::connection();
-    $counts = [];
-    foreach (['users', 'password_reset_tokens', 'passkeys', 'jobs', 'job_batches', 'failed_jobs'] as $table) {
-        $counts[$table] = (int) $db->table($table)->count();
-    }
-    return response()->json([
-        'framework' => app()->version(),
-        'driver' => $db->getDriverName(),
-        'unix_socket' => str_contains(strtolower($db->getPdo()->getAttribute(\PDO::ATTR_CONNECTION_STATUS)), 'unix socket'),
-        'migrations' => $db->table('migrations')->orderBy('id')->get(['migration','batch']),
-        'empty_table_counts' => $counts,
-    ]);
-});
-''').replace('__BASELINE__', path).encode()
-        with os.fdopen(os.open(root / 'routes/web.php', os.O_RDWR | os.O_NOFOLLOW), 'r+b') as routes:
-            self.assertEqual(os.fstat(routes.fileno()).st_uid, os.geteuid())
-            original = routes.read(1 << 20)
-            self.assertTrue(original.startswith(b'<?php') and b'?>' not in original and len(original) < (1 << 20))
-            try:
-                routes.write(route)
-                routes.flush()
-                probe = json.loads(subprocess.check_output(curl + ['https://' + name + '/' + path], timeout=16))
-            finally:
-                routes.seek(0)
-                routes.write(original)
-                routes.truncate()
+        # Scoped FPM write/read was checked through the installed panel.
+        # Read only schema/count metadata through the normal Artisan bootstrap.
+        # Do not edit routes: the stock installer may already cache them.
+        php = r'''
+<?php
+require 'vendor/autoload.php';
+$app = require 'bootstrap/app.php';
+$app->make(\Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+$db = \Illuminate\Support\Facades\DB::connection();
+$counts = [];
+foreach (['users', 'password_reset_tokens', 'passkeys', 'jobs', 'job_batches', 'failed_jobs'] as $table) {
+    $counts[$table] = (int) $db->table($table)->count();
+}
+echo json_encode([
+    'framework' => $app->version(),
+    'driver' => $db->getDriverName(),
+    'unix_socket' => str_contains(strtolower($db->getPdo()->getAttribute(\PDO::ATTR_CONNECTION_STATUS)), 'unix socket'),
+    'migrations' => $db->table('migrations')->orderBy('id')->get(['migration','batch']),
+    'empty_table_counts' => $counts,
+], JSON_THROW_ON_ERROR);
+'''
+        completed = subprocess.run(['/usr/bin/php', '-d', 'display_errors=0', '-d', 'log_errors=0'],
+                                   cwd=root, input=php.lstrip(), text=True, capture_output=True, timeout=16)
+        self.assertEqual(completed.returncode, 0, 'Laravel CLI could not read the fresh project metadata')
+        probe = json.loads(completed.stdout)
         self.assertEqual((probe['driver'], probe['unix_socket']), ('mariadb', True))
         self.assertEqual(probe['migrations'], [{'migration': name, 'batch': 1} for name in migrations])
         self.assertEqual(probe['empty_table_counts'], dict.fromkeys(tables, 0))
