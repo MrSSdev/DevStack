@@ -1,6 +1,6 @@
 # DevStack Tools
 
-Optional, independently managed tools for local development. Version 0.3.1 provides Playwright Test and its built-in CLI (1.65.1), DevStack Mail (1.0.0), and separate discoverable instructions for Playwright and Mail. The core installer/updater does not install this extension.
+Optional, independently managed tools for local development. Version 0.3.2 provides Playwright Test and its built-in CLI (1.65.1), DevStack Mail (1.0.0), and separate discoverable instructions for Playwright and Mail. The core installer/updater does not install this extension.
 
 ## Panel and project instructions
 

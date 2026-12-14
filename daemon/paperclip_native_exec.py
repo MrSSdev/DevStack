@@ -155,12 +155,15 @@ class ManagedCodexAuth:
         finally:
             os.close(fd)
 
-    def stage(self, *, native_executor=False):
+    def stage(self, *, native_executor=False, browser=False):
         self._stage_attempted = True
         content, self._input = self._input, None
         if content is None:
             raise ValueError('Managed Codex credential was already consumed')
         config = MANAGED_NATIVE_CODEX_CONFIG if native_executor else MANAGED_CODEX_CONFIG
+        if native_executor and browser:
+            # The stock image tool reads through the sole selected Exec Server.
+            config = config.replace('view_image = false', 'view_image = true')
         with self.directory(self.host) as directory:
             for name, value in (
                 ('config.toml', config),
@@ -308,7 +311,8 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
                     environment['PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR'] = '1'
                 if managed_auth is not None:
                     try:
-                        managed_auth.stage(native_executor=True)
+                        managed_auth.stage(native_executor=True, browser=(
+                            not task.read_only and 'browser' in binding.get('services', ())))
                     except (OSError, ValueError, RuntimeError):
                         if observe_pre_spawn is not None:
                             observe_pre_spawn('credential_stage')

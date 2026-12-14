@@ -19,14 +19,34 @@ exports.connect = async function connect() {
     }
   }
   const replies = readline.createInterface({ input: socket })[Symbol.asyncIterator]();
-  return {
-    async run(op, args = {}) {
-      socket.write(JSON.stringify({ ...args, op }) + '\n');
-      const result = await replies.next();
-      if (result.done) throw Error('Browser session closed');
-      const reply = JSON.parse(result.value);
+  async function request(op, args) {
+    socket.write(JSON.stringify({ ...args, op }) + '\n');
+    const parts = [];
+    let bytes = 0;
+    for (;;) {
+      const line = await replies.next();
+      if (line.done) break;
+      const reply = JSON.parse(line.value);
       if (reply.error) throw Error(reply.error);
-      return reply.value;
+      if (op !== 'screenshot') return reply.value;
+      if (reply.png) {
+        const chunk = Buffer.from(reply.png, 'base64');
+        bytes += chunk.length;
+        if (bytes > 4194304) throw Error('Capture too large');
+        parts.push(chunk);
+        continue;
+      }
+      if (!bytes || bytes !== reply.value?.pngBytes) throw Error('Incomplete capture');
+      return Buffer.concat(parts, bytes);
+    }
+    throw Error('Browser session closed');
+  }
+  let pending = Promise.resolve();
+  return {
+    run(op, args = {}) {
+      const result = pending.then(() => request(op, args));
+      pending = result.catch(() => {});
+      return result;
     },
     close() { socket.end(); },
   };
