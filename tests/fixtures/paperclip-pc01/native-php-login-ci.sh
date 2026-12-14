@@ -195,6 +195,8 @@ const connected = {
 };
 export default mergeConfig(base, {plugins: [connected], server: {
     host: '127.0.0.1', port: 5173, strictPort: true, allowedHosts: [host],
+    // The Laravel plugin otherwise uses the asset origin for CORS too.
+    cors: { origin: 'https://' + host },
     origin: 'https://' + host + ':5174', hmr: { protocol: 'wss', host, clientPort: 5174 }
 }});
 ''')
