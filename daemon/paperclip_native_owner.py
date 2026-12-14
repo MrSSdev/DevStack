@@ -433,12 +433,8 @@ class Allocation:
                 checkpoint['session'] = session
                 postdrain.bind_dispatch(RUNTIME, **checkpoint)
 
-            def checkpoint_runner(pid):
-                # Our Popen child has not yet been waited on. Its PID cannot
-                # be reassigned before this protected checkpoint.
-                started = owner_start_ticks(pid)
+            def checkpoint_runner(pid, started):
                 checkpoint['writer'] = postdrain.bind_runner(RUNTIME, pid, started, **checkpoint)
-                return started
 
             def checkpoint_reap():
                 postdrain.seal_reaped(RUNTIME, **checkpoint, snapshot=self.managed.snapshot(account))
@@ -822,15 +818,7 @@ def protected_never_staged(path):
     return saved
 
 
-def owner_start_ticks(pid):
-    try:
-        stat_line = Path(f'/proc/{pid}/stat').read_text(encoding='ascii')
-    except FileNotFoundError:
-        return None
-    ticks = int(stat_line.rsplit(')', 1)[1].split()[19])
-    if ticks <= 0:
-        raise ValueError('Native owner identity unavailable')
-    return ticks
+owner_start_ticks = native.process_start_ticks
 
 
 def no_stage_root(saved):

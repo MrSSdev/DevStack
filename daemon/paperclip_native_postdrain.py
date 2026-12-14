@@ -170,7 +170,13 @@ def bind_runner(runtime, pid, started, **authority):
     if not stat.S_ISDIR(state.st_mode):
         raise ValueError('Native Runner state directory changed')
     writer = [pid, started, state.st_dev, state.st_ino]
-    replace_private(root / RECORD, encoded({**row, 'snapshotDigest': None, 'phase': 'running', 'writer': writer}))
+    running = {**row, 'snapshotDigest': None, 'phase': 'running', 'writer': writer}
+    try:
+        replace_private(root / RECORD, encoded(running))
+    except OSError:
+        if load(root / RECORD) != running:
+            raise
+        sync_directory(root)
     return writer
 
 
@@ -183,7 +189,20 @@ def seal_reaped(runtime, *, snapshot, writer=None, **authority):
     if load(root / RECORD) != expected:
         raise ValueError('Native dispatch checkpoint changed before reap')
     content = snapshot_content(snapshot, authority['host'], row)
-    replace_private(root / RECORD, encoded({**row, 'snapshotDigest': digest(content), 'phase': 'reaped'}))
+    reaped = {**row, 'snapshotDigest': digest(content), 'phase': 'reaped'}
+    try:
+        replace_private(root / RECORD, encoded(reaped))
+    except OSError:
+        # Retry once under the original owner's authority. A visible rename
+        # needs its directory sync, never a reconstructed snapshot.
+        current = load(root / RECORD)
+        if current == reaped:
+            sync_directory(root)
+        elif current == expected:
+            verify_lifetime_owner(*authority['original_owner'], pid=os.getpid())
+            replace_private(root / RECORD, encoded(reaped))
+        else:
+            raise
 
 
 def snapshot_content(snapshot, host, row):

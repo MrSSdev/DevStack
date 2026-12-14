@@ -97,6 +97,14 @@ class RunnerHost:
         if (self.codex_home != self.home / 'codex' or self.state != self.home / 'runner'
                 or any(self.state.iterdir()) or (self.codex_home / 'environments.toml').exists()):
             raise ValueError('Native Runner requires a fresh private launch directory')
+        # Core updates preserve the separately enrolled binary. Refuse an
+        # incompatible build before qualification or staging any credentials.
+        probe = subprocess.run([str(self.binary), 'reap-lineage', '--capabilities'],
+                               user=self.uid, group=self.gid, extra_groups=(), cwd=self.home,
+                               env={'PATH': '/usr/bin:/bin', 'HOME': str(self.home)}, timeout=3,
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if probe.returncode or probe.stdout != b'retained-writer-v1\n':
+            raise ValueError('The enrolled Runner does not support retained lineage')
 
 
 def subscription_account(content):
@@ -355,7 +363,10 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
                 started = None
                 try:
                     if checkpoint_runner is not None:
-                        started = checkpoint_runner(process.pid)
+                        # Keep the unreaped child's identity in memory before
+                        # any durable write, including a failed directory sync.
+                        started = process_start_ticks(process.pid)
+                        checkpoint_runner(process.pid, started)
                     with serve_relay(listener, relay_path, host, process, reservation, app, observe_handoff):
                         yield process
                 finally:
@@ -435,6 +446,17 @@ def owns_prp_listener(runner):
         return listening and runner.poll() is None
     except (OSError, StopIteration):
         return False
+
+
+def process_start_ticks(pid):
+    try:
+        stat_line = Path(f'/proc/{pid}/stat').read_text(encoding='ascii')
+    except FileNotFoundError:
+        return None
+    ticks = int(stat_line.rsplit(')', 1)[1].split()[19])
+    if ticks <= 0:
+        raise ValueError('Native process identity unavailable')
+    return ticks
 
 
 def spawn_runner(argv, cwd, environment, account):

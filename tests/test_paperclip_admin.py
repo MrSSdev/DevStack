@@ -94,8 +94,18 @@ class PaperclipMappingTest(unittest.TestCase):
         cap = dict(project_caps.INITIAL, profile='developer', binding=original, revision=REVISION)
         self.caps.records.side_effect = lambda local: (cap if local == SIBLING else project_caps.INITIAL, None)
         self.receipts.return_value = [Path('sibling.permit')]
-        self.permits.return_value = dict(GRANT, request=dict(GRANT['request'], project_id=SIBLING),
-                                         paperclip_binding=original)
+        idle = dict(GRANT, request=dict(GRANT['request'], project_id=SIBLING, session_id=SESSION),
+                    paperclip_binding=original, nonce=REVISION)
+        self.permits.return_value = dict(idle, state='starting', invocation=NEXT_REVISION)
+        records, markers = {SESSION: idle}, {}
+        self.enterContext(patch.object(panel, 'pilot_records', return_value=(records, markers)))
+        for conflict in (dict(idle, state='running'), dict(idle, nonce=NEXT_REVISION)):
+            records[SESSION] = conflict
+            self.assertEqual('blocked', self.change()['state'])
+        records[SESSION] = idle
+        markers[SESSION] = MARKER
+        self.assertEqual('blocked', self.change()['state'])
+        markers.clear()
         before = panel.mapping_revision(self.policy, self.fence)
         self.assertEqual('confirmed', self.change()['state'])
         self.assertEqual('stale', self.change(None, before)['state'])
@@ -318,6 +328,22 @@ class PaperclipAdminTest(unittest.TestCase):
         self.receipt.return_value = dict(target, settlement='confirmed', outcome='stopped')
         self.assertEqual(panel.stop(target), self.receipt.return_value)
         self.controller.assert_called_once()
+
+    def test_lost_owner_keeps_exact_stop_without_claiming_live_services(self):
+        self.bind_run()
+        self.hot.return_value = {SESSION: dict(LIVE, state='recovery_required')}
+        self.ready.return_value = False
+        self.marker.return_value = dict(MARKER, mode='native-exec', native_task_id=SUCCESSOR, native_lease_id=RUN,
+                                        native_owner_unit='fixture', deadline=1)
+        with patch.object(panel.sessions, 'native_host_state', return_value='owner-lost') as host:
+            state = panel.snapshot({})
+            self.assertEqual(state['active'], {'state': 'confirmed', 'runs': [
+                {**TARGET, 'profile': 'developer', 'can_stop': True, 'state': 'recovery_required'}]})
+            self.assertEqual(state['integration']['state'], 'unknown')
+            self.assertEqual(state['projects'][0]['access']['state'], 'unknown')
+            self.recheck.assert_not_called()
+            host.side_effect = ['owner-lost', 'drained']
+            self.assertEqual(panel.snapshot({})['active'], {'state': 'unknown'})
 
     def test_legacy_run_has_exact_stop_but_cannot_verify_current_policy(self):
         self.bind_run()

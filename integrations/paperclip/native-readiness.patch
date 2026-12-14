@@ -86,7 +86,7 @@ index 00000000..53eeb5de
 +  }
 +}
 diff --git a/packages/paperclip-runner/runner/crates/runner-core/src/bin/paperclip-runnerd.rs b/packages/paperclip-runner/runner/crates/runner-core/src/bin/paperclip-runnerd.rs
-index 63fdfc7c..73b1b72f 100644
+index 63fdfc7c..79365621 100644
 --- a/packages/paperclip-runner/runner/crates/runner-core/src/bin/paperclip-runnerd.rs
 +++ b/packages/paperclip-runner/runner/crates/runner-core/src/bin/paperclip-runnerd.rs
 @@ -407,9 +407,9 @@ fn durable_connect_url(args: &[String], run_id: &str) -> Result<String, LocalRun
@@ -101,7 +101,7 @@ index 63fdfc7c..73b1b72f 100644
                  ));
              }
              if path != format!("/api/runner/v1/connect/{run_id}") {
-@@ -606,7 +606,7 @@ fn apply_task_memory_cgroup(args: &[String]) -> Result<(), LocalRunnerError> {
+@@ -606,15 +606,29 @@ fn apply_task_memory_cgroup(args: &[String]) -> Result<(), LocalRunnerError> {
      Ok(())
  }
 
@@ -110,9 +110,13 @@ index 63fdfc7c..73b1b72f 100644
  ///
  /// Run by the controller after it confirmed that runnerd exited. Prints one
  /// JSON report and exits 0 only when every journalled process is proven gone.
-@@ -614,7 +614,17 @@ fn reap_lineage(args: &[String]) -> Result<(), LocalRunnerError> {
+ fn reap_lineage(args: &[String]) -> Result<(), LocalRunnerError> {
      #[cfg(any(target_os = "linux", target_os = "macos"))]
      {
++        if args.len() == 2 && args[1] == "--capabilities" {
++            println!("retained-writer-v1");
++            return Ok(());
++        }
          let state_dir = PathBuf::from(value(args, "--state-dir")?);
 -        let runner_pid = value(args, "--runner-pid")?
 +        // Old binaries must reject retained mode instead of consuming its journals.
@@ -129,7 +133,7 @@ index 63fdfc7c..73b1b72f 100644
              .parse::<i32>()
              .ok()
              .filter(|pid| *pid > 1)
-@@ -622,11 +632,12 @@ fn reap_lineage(args: &[String]) -> Result<(), LocalRunnerError> {
+@@ -622,11 +636,12 @@ fn reap_lineage(args: &[String]) -> Result<(), LocalRunnerError> {
          let grace = Duration::from_millis(optional_u64(args, "--grace-ms")?.unwrap_or(1_000));
          let deadline =
              Duration::from_millis(optional_u64(args, "--deadline-ms")?.unwrap_or(10_000));
@@ -143,7 +147,7 @@ index 63fdfc7c..73b1b72f 100644
          );
          println!(
              "{}",
-@@ -719,10 +730,74 @@ fn run(args: &[String]) -> Result<(), LocalRunnerError> {
+@@ -719,10 +734,74 @@ fn run(args: &[String]) -> Result<(), LocalRunnerError> {
      })
  }
 
@@ -218,7 +222,7 @@ index 63fdfc7c..73b1b72f 100644
      match run(&args) {
          Ok(()) => ExitCode::SUCCESS,
          Err(error) => {
-@@ -827,6 +902,12 @@ mod tests {
+@@ -827,6 +906,12 @@ mod tests {
              assert!(durable_connect_url(&args, "run_1").is_err());
          }
          assert!(durable_connect_url(&base, "another_run").is_err());
@@ -974,10 +978,10 @@ index c812a48f..ff2c52f7 100644
      let directory = temporary_directory("isolated-auth-home");
 diff --git a/packages/paperclip-runner/runner/crates/runner-core/tests/projectless_qualification.rs b/packages/paperclip-runner/runner/crates/runner-core/tests/projectless_qualification.rs
 new file mode 100644
-index 00000000..6ab642c4
+index 00000000..19999634
 --- /dev/null
 +++ b/packages/paperclip-runner/runner/crates/runner-core/tests/projectless_qualification.rs
-@@ -0,0 +1,339 @@
+@@ -0,0 +1,342 @@
 +#![cfg(target_os = "linux")]
 +
 +use std::cell::Cell;
@@ -1128,6 +1132,9 @@ index 00000000..6ab642c4
 +    DirBuilder::new().mode(0o700).create(&state).unwrap();
 +    let (frame, _) = admission(5000);
 +    let runner = env!("CARGO_BIN_EXE_paperclip-runnerd");
++    let probe = Command::new(runner).args(["reap-lineage", "--capabilities"]).output().unwrap();
++    assert!(probe.status.success());
++    assert_eq!(probe.stdout, b"retained-writer-v1\n");
 +    let mut child = Command::new(runner)
 +        .arg("--projectless-qualification")
 +        .arg(app)
@@ -4408,7 +4415,7 @@ index c7f6f2be..00dd74b6 100644
      const fixture = database(value);
 diff --git a/server/src/__tests__/fixtures/environment-task-start-worker.mjs b/server/src/__tests__/fixtures/environment-task-start-worker.mjs
 new file mode 100644
-index 00000000..9f837514
+index 00000000..e7463dcd
 --- /dev/null
 +++ b/server/src/__tests__/fixtures/environment-task-start-worker.mjs
 @@ -0,0 +1,18 @@
@@ -4419,7 +4426,7 @@ index 00000000..9f837514
 +  async setup(ctx) { environmentTasks = ctx.environmentTasks; },
 +  async onEnvironmentTask({ taskId, operation, startAuthorization }) {
 +    if (operation.kind === "status") {
-+      return { kind: "status", taskId, phase: "cancelled", executionStopped: true };
++      return { kind: "status", taskId, phase: "cancelled", executionStopped: true, sessionStateAvailable: false };
 +    }
 +    if (operation.kind !== "submit") return { kind: "accepted", taskId };
 +    if (!startAuthorization) throw new Error("Missing synthetic start authorization");
@@ -4430,8 +4437,60 @@ index 00000000..9f837514
 +      : { kind: "admission_rejected", taskId, reason: "session_state_unavailable" };
 +  },
 +}), import.meta.url);
+diff --git a/server/src/__tests__/heartbeat-queued-run-claim-isolation.test.ts b/server/src/__tests__/heartbeat-queued-run-claim-isolation.test.ts
+index ac39dc5e..88fc36e1 100644
+--- a/server/src/__tests__/heartbeat-queued-run-claim-isolation.test.ts
++++ b/server/src/__tests__/heartbeat-queued-run-claim-isolation.test.ts
+@@ -9,6 +9,7 @@ import {
+   companyMemberships,
+   createDb,
+   environmentLeases,
++  environments,
+   heartbeatRuns,
+   externalAgentHolds,
+   issueComments,
+@@ -19,6 +20,8 @@ import {
+   getEmbeddedPostgresTestSupport,
+   startEmbeddedPostgresTestDatabase,
+ } from "./helpers/embedded-postgres.js";
++import { assertAgentRunSlotFree } from "../services/heartbeat/run-slot-admission.js";
++import { notifyOtherAgentsQueuedOnSettledIssue } from "../services/heartbeat/queue.js";
+ import { heartbeatService } from "../services/heartbeat.ts";
+ import { runningProcesses } from "../adapters/index.ts";
+
+@@ -184,6 +187,30 @@ describeEmbeddedPostgres("heartbeat queued-run claim isolation", () => {
+       .then((rows) => rows[0] ?? null);
+   }
+
++  it("keeps a delegated task queued until the other agent releases the native environment", async () => {
++    const { companyId, agentId } = await insertAgent();
++    const environmentId = randomUUID(), second = randomUUID(), firstRunId = randomUUID();
++    await db.insert(environments).values({ id: environmentId, name: "One Runner", driver: "plugin",
++      config: { pluginKey: "devstack.native-environment", driverKey: "devstack-native" } });
++    await db.update(agents).set({ adapterType: "paperclip_runner", defaultEnvironmentId: environmentId })
++      .where(sql`${agents.id} = ${agentId}`);
++    await db.insert(agents).values({ id: second, companyId, name: "Second",
++      adapterType: "paperclip_runner", defaultEnvironmentId: environmentId, status: "idle" });
++    const [first] = await db.insert(heartbeatRuns).values({
++      id: firstRunId, companyId, agentId, status: "running", runtimeMode: "native", invocationSource: "manual",
++      contextSnapshot: { issueId: randomUUID(), paperclipEnvironment: { id: environmentId } },
++    }).returning();
++    const { runId } = await insertClaimableRun(companyId, second);
++    await heartbeat.resumeQueuedRuns();
++    expect(await runStatus(runId)).toMatchObject({ status: "queued", errorCode: null });
++    expect(mockAdapterExecute).not.toHaveBeenCalled();
++    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(sql`${heartbeatRuns.id} = ${firstRunId}`);
++    expect(await notifyOtherAgentsQueuedOnSettledIssue(db, first!)).toBe(true);
++    const [next] = await db.select().from(heartbeatRuns).where(sql`${heartbeatRuns.id} = ${runId}`);
++    await db.transaction(tx => assertAgentRunSlotFree(tx, next!));
++    expect((await runStatus(runId))?.status).toBe("queued");
++  });
++
+   it("cancels a queued run whose claim is rejected instead of failing recovery", async () => {
+     const { companyId, agentId } = await insertAgent();
+     const { runId, wakeupRequestId } = await insertUnverifiableInterruptRun(companyId, agentId);
 diff --git a/server/src/__tests__/plugin-runner-task.integration.test.ts b/server/src/__tests__/plugin-runner-task.integration.test.ts
-index 515af4b2..3256ce3a 100644
+index 515af4b2..562d2725 100644
 --- a/server/src/__tests__/plugin-runner-task.integration.test.ts
 +++ b/server/src/__tests__/plugin-runner-task.integration.test.ts
 @@ -1,24 +1,31 @@
@@ -4445,7 +4504,7 @@ index 515af4b2..3256ce3a 100644
 -import { eq } from "drizzle-orm";
 -import { agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, plugins, projects } from "@paperclipai/db";
 +import { eq, sql } from "drizzle-orm";
-+import { agents, companies, createDb, type Db, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, issues, plugins, projects } from "@paperclipai/db";
++import { agents, companies, createDb, type Db, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issues, plugins, projects } from "@paperclipai/db";
  import { definePlugin } from "../../../packages/plugins/sdk/src/define-plugin.js";
  import { startWorkerRpcHost } from "../../../packages/plugins/sdk/src/worker-rpc-host.js";
  import { createRequest, parseMessage, serializeMessage, isJsonRpcResponse, isJsonRpcSuccessResponse, JsonRpcCallError } from "../../../packages/plugins/sdk/src/protocol.js";
@@ -4455,7 +4514,8 @@ index 515af4b2..3256ce3a 100644
  import { agentEnvironmentTestService } from "../services/agent-environment-test.js";
  import { heartbeatService } from "../services/heartbeat.js";
  import { remoteExecutionHasStopped, remoteTerminationReceipt } from "../services/remote-execution-termination.js";
- import { resolvePluginTaskResume } from "../services/environment-task-runtime.js";
+-import { resolvePluginTaskResume } from "../services/environment-task-runtime.js";
++import { isConfirmedStoppedUnavailablePluginCheckpoint, resolvePluginTaskResume } from "../services/environment-task-runtime.js";
 +import { environmentService } from "../services/environments.js";
 +import { fenceEnvironmentTaskStop } from "../services/environment-task-start.js";
 +import { buildHostServices } from "../services/plugin-host-services.js";
@@ -4470,15 +4530,17 @@ index 515af4b2..3256ce3a 100644
  import { recoveryPostgresSupport as support, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
  const ingress = vi.hoisted(() => ({ connect: vi.fn() }));
-@@ -63,6 +70,193 @@ databaseSuite("Core plugin Runner task lifecycle", () => {
+@@ -63,6 +70,232 @@ databaseSuite("Core plugin Runner task lifecycle", () => {
    }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
    afterAll(async () => { await stopDb?.(); });
 
-+  it.each(["chat", "lost-chat", "no-project", "fresh", "expired", "stopped", "reassigned", "cancelling", "startup-fenced", "retiring",
++  it.each(["chat", "chat-workspace", "chat-continued", "chat-other", "chat-project", "chat-linked", "lost-chat", "no-project", "fresh", "expired", "stopped", "reassigned", "cancelling", "startup-fenced", "retiring",
 +    "project-moved", "project-proof-changed", "late-positive"] as const)("authorizes the exact provider submit once (%s)", async mode => {
 +    const companyId = randomUUID(), agentId = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID();
 +    const runId = randomUUID(), leaseId = randomUUID(), issueId = randomUUID();
-+    const chat = mode === "chat" || mode === "lost-chat";
++    const executionWorkspaceId = mode.startsWith("chat-") ? randomUUID() : null;
++    const chat = mode === "chat" || mode === "lost-chat" || !!executionWorkspaceId;
++    const accepted = mode === "fresh" || mode === "chat" || mode === "chat-workspace" || mode === "chat-continued";
 +    const projectId = chat || mode === "no-project" ? null : randomUUID(), otherProjectId = randomUUID();
 +    const projectIds = projectId ? [projectId] : [];
 +    let leaseDeadline: number | undefined;
@@ -4498,12 +4560,22 @@ index 515af4b2..3256ce3a 100644
 +      assigneeAgentId: agentId, executionRunId: runId });
 +    await db.insert(environments).values({ id: environmentId, name: `Start ${environmentId}`, driver: "plugin", config: {} });
 +    await db.insert(plugins).values({ id: pluginId, pluginKey: pluginId, packageName: "fixture", version: "1.0.0", status: "ready", manifestJson: manifest });
++    if (executionWorkspaceId) {
++      await db.insert(executionWorkspaces).values({
++        id: executionWorkspaceId, companyId, sourceIssueId: issueId, name: "Chat",
++        projectId: mode === "chat-project" ? otherProjectId : null,
++        providerType: "adapter_managed", mode: "shared_workspace", strategyType: "project_primary",
++        metadata: { runnerTaskWorkspaceOwner: { agentId: mode === "chat-other" ? randomUUID() : agentId,
++          environmentId, pluginKey: pluginId, driverKey: "tasks" } },
++      });
++      await db.update(issues).set({ executionWorkspaceId }).where(eq(issues.id, issueId));
++    }
 +    const stalePreparationMetadata = { driver: "plugin", pluginId, driverKey: "tasks", runnerTaskLease: true,
 +      runnerTaskTeardownScope: { runId, issueId, agentId, taskId, environmentId },
 +      runnerTaskProjectAuthValidation: { configurationId: "fixture", provider: "openai", projectIds } };
 +    await db.insert(environmentLeases).values({
 +      id: leaseId, companyId, environmentId, heartbeatRunId: runId, issueId, provider: `plugin:${pluginId}:tasks`,
-+      providerLeaseId: taskId, status: "active", leasePolicy: "ephemeral", metadata: stalePreparationMetadata,
++      providerLeaseId: taskId, executionWorkspaceId, status: "active", leasePolicy: "ephemeral", metadata: stalePreparationMetadata,
 +    });
 +    const workers = createPluginWorkerManager();
 +    const runtime = environmentRuntimeService(db, { pluginWorkerManager: workers });
@@ -4520,6 +4592,8 @@ index 515af4b2..3256ce3a 100644
 +        await expect(sibling.environmentTasks.authorizeStart!(params, context)).resolves.toBe(false);
 +        if (mode === "expired") await db.update(environmentLeases).set({ expiresAt: new Date(0) }).where(eq(environmentLeases.id, leaseId));
 +        if (mode === "stopped") await runtime.task({ companyId, leaseId, operation: { kind: "stop" } });
++        if (mode === "chat-linked") await db.update(executionWorkspaces).set({ projectId: otherProjectId })
++          .where(eq(executionWorkspaces.id, executionWorkspaceId!));
 +        if (mode === "lost-chat") await db.update(issues).set({
 +          conversationAgentId: null, conversationUserId: null, conversationState: null,
 +        }).where(eq(issues.id, issueId));
@@ -4575,7 +4649,7 @@ index 515af4b2..3256ce3a 100644
 +        manifest, config: {}, instanceInfo: { instanceId: "fixture", hostVersion: "1.0.0" }, apiVersion: 1,
 +        hostHandlers: createHostClientHandlers({ pluginId, capabilities: manifest.capabilities, services }),
 +      });
-+      if (mode === "no-project") {
++      if (mode === "no-project" || mode === "chat-project" || mode === "chat-other") {
 +        await expect(runtime.task({ ...scope, operation })).rejects.toThrow("requires the assigned project");
 +        expect(checks).toBe(0);
 +        return;
@@ -4589,15 +4663,40 @@ index 515af4b2..3256ce3a 100644
 +        expect(checks).toBe(1);
 +      } else {
 +        const result = await runtime.task({ ...scope, operation });
-+        expect(result.kind).toBe(mode === "fresh" || mode === "chat" ? "accepted" : "admission_rejected");
++        expect(result.kind).toBe(accepted ? "accepted" : "admission_rejected");
 +        expect(checks).toBe(2);
 +      }
 +      const [saved] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
-+      expect(saved.metadata?.runnerTaskStartConsumed).toBe(mode === "fresh" || mode === "chat" || mode === "late-positive" ? true : undefined);
++      expect(saved.metadata?.runnerTaskStartConsumed).toBe(accepted || mode === "late-positive" ? true : undefined);
 +      if (mode !== "project-moved" && mode !== "project-proof-changed") {
-+        await expect(runtime.task({ ...scope, operation })).rejects.toThrow(mode === "lost-chat" ? "requires the assigned project" : "lease is not active");
++        await expect(runtime.task({ ...scope, operation })).rejects.toThrow(mode === "lost-chat" || mode === "chat-linked" ? "requires the assigned project" : "lease is not active");
 +      }
-+      if (mode === "fresh" || mode === "chat") {
++      if (mode === "chat-continued") {
++        await runtime.task({ ...scope, operation: { kind: "status" } });
++        await runtime.task({ ...scope, operation: { kind: "complete" } });
++        const [ended] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
++        await db.update(environmentLeases).set({ status: "released", cleanupStatus: "success",
++          releasedAt: new Date() }).where(eq(environmentLeases.id, leaseId));
++        await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, runId));
++        await workers.stopAll();
++        // Another task may have run in between. No previous allocation
++        // survives a worker restart. Use only Core's exact terminal proof.
++        const nextRun = randomUUID(), nextLease = randomUUID();
++        await db.insert(heartbeatRuns).values({ id: nextRun, companyId, agentId, invocationSource: "manual", status: "running" });
++        await db.insert(environmentLeases).values({
++          id: nextLease, companyId, environmentId, heartbeatRunId: nextRun, issueId, executionWorkspaceId,
++          provider: saved.provider, providerLeaseId: randomUUID(), status: "active", leasePolicy: "ephemeral",
++          metadata: { driver: "plugin", pluginId, driverKey: "tasks", runnerTaskLease: true },
++        });
++        const inspect = () => runtime.task({ companyId, leaseId: nextLease, operation: {
++          kind: "read_state", resumeFrom: taskId, identity: { runnerInstanceId: "runner", environmentLeaseId: leaseId,
++            runId, normalizedSessionId: "session", turnId: "turn", itemId: "item" },
++        } }).catch(error => error);
++        expect(isConfirmedStoppedUnavailablePluginCheckpoint(await inspect())).toBe(true);
++        const { runnerTaskStateUnavailable: _attestation, ...unknown } = ended.metadata!;
++        await db.update(environmentLeases).set({ metadata: unknown }).where(eq(environmentLeases.id, leaseId));
++        expect(isConfirmedStoppedUnavailablePluginCheckpoint(await inspect())).toBe(false);
++      } else if (accepted) {
 +        const replacementRunId = randomUUID();
 +        await db.insert(heartbeatRuns).values({ id: replacementRunId, companyId, agentId, invocationSource: "manual", status: "running" });
 +        await db.update(environmentLeases).set({ heartbeatRunId: replacementRunId }).where(eq(environmentLeases.id, leaseId));
@@ -5676,7 +5775,7 @@ index 6731cdc6..57e195cd 100644
            executionWorkspaceMode: input.executionWorkspaceMode,
            pluginId: plugin.id,
 diff --git a/server/src/services/environment-task-runtime.ts b/server/src/services/environment-task-runtime.ts
-index ded4de1a..784b1d9c 100644
+index ded4de1a..acf80598 100644
 --- a/server/src/services/environment-task-runtime.ts
 +++ b/server/src/services/environment-task-runtime.ts
 @@ -1,3 +1,4 @@
@@ -5684,25 +5783,61 @@ index ded4de1a..784b1d9c 100644
  import { pluginTaskResumeRefused, resolvePluginTaskResume } from "./plugin-task-resume.js";
  export { resolvePluginTaskResume } from "./plugin-task-resume.js";
  import { attachSandboxCreation, environmentService } from "./environments.js";
-@@ -13,7 +14,7 @@ import { freshWorkspaceSchema, environmentTaskOperationSchema, parseEnvironmentT
+@@ -13,15 +14,17 @@ import { freshWorkspaceSchema, environmentTaskOperationSchema, parseEnvironmentT
    environmentTaskErrorData, readEnvironmentTaskErrorDiagnostic, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES,
    environmentTaskErrorCodeData, PluginEnvironmentTaskError, readEnvironmentTaskErrorCode, ENVIRONMENT_TASK_ERROR_CODES,
    type HostToWorkerMethodName, type HostToWorkerMethods, type PluginEnvironmentTaskOperation, type PluginEnvironmentTaskResult,
 -  type PluginEnvironmentTaskErrorCode } from "@paperclipai/plugin-sdk";
 +  type PluginEnvironmentTaskErrorCode, type PluginEnvironmentTaskParams } from "@paperclipai/plugin-sdk";
  import { pluginRegistryService } from "./plugin-registry.js";
- import { remoteTerminationReceipt } from "./remote-execution-termination.js";
+-import { remoteTerminationReceipt } from "./remote-execution-termination.js";
++import { hasRemoteTerminationReceipt, remoteTerminationReceipt } from "./remote-execution-termination.js";
  import type { PluginWorkerManager } from "./plugin-worker-manager.js";
-@@ -22,6 +23,8 @@ import { assertPluginTaskSourceAttachment, assertPluginTaskSourceRecovery } from
+ import { NativeExecutionContext } from "./native-runtime/native-execution-context.js";
+ import { assertPluginTaskSourceAttachment, assertPluginTaskSourceRecovery } from "./native-runtime/plugin-task-source-recovery.js";
  import { pluginAgentRuntimeIdentity } from "./plugin-agent-runtime-state.js";
  import { runnerLaunchPreparationDigest, runnerLaunchRunDigest } from "../vendor/paperclip-runner/index.js";
  import { assertPluginTaskOwnershipDispatch, PluginTaskOwnershipPendingError, readyPortableTaskSource, reconcilePluginTaskAdmission } from "./plugin-task-ownership.js";
 +import { nativeSha256 } from "./native-runtime/canonical.js";
-+import { fenceEnvironmentTaskStop } from "./environment-task-start.js";
++import { emptyChatWorkspace, fenceEnvironmentTaskStop } from "./environment-task-start.js";
  import { openPluginStartupWindow } from "./run-startup-stage.js";
 
  export type PluginTaskDescription = Extract<PluginEnvironmentTaskResult, { kind: "description" }>;
-@@ -336,6 +339,18 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
+@@ -291,13 +294,13 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
+   let stoppedSourceCheckpoint = false;
+   if (runner && resumeFrom && !sourceRecovery) {
+     const inspectCheckpoint = operation.kind === "read_state";
+-    const sources = await db.select({ id: environmentLeases.id, runId: environmentLeases.heartbeatRunId, metadata: environmentLeases.metadata }).from(environmentLeases).where(and(
++    const sources = await db.select().from(environmentLeases).where(and(
+       eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.provider, lease.provider!),
+       eq(environmentLeases.providerLeaseId, resumeFrom),
+       inspectCheckpoint ? undefined : sql`${environmentLeases.metadata}->>'runnerTaskSessionRetained' = 'true'`,
+       checkpointIdentity ? eq(environmentLeases.heartbeatRunId, checkpointIdentity.runId) : undefined,
+     )).limit(2);
+-    const priorRunId = sources.length === 1 ? sources[0]!.runId : null;
++    const priorRunId = sources.length === 1 ? sources[0]!.heartbeatRunId : null;
+     const sourceIdentity = sources.length === 1 ? sources[0]!.metadata?.runnerTaskIdentity as Record<string, unknown> | undefined : undefined;
+     if (activeProbe || !priorRunId || (checkpointIdentity && (checkpointIdentity.runId !== priorRunId
+       || checkpointIdentity.turnId !== sourceIdentity?.turnId || checkpointIdentity.itemId !== sourceIdentity?.itemId)) || resumeFrom !== await resolvePluginTaskResume(db, {
+@@ -309,8 +312,16 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
+     // Older providers misclassified suspended checkpoints. A fresh provider
+     // attestation may repair availability, but never supplies stop/owner authority.
+     if (inspectCheckpoint && sources[0]!.metadata?.runnerTaskSessionRetained !== true) {
++      // A fresh worker cannot observe a retired per-turn allocation. Use
++      // only an explicit negative attestation plus the exact cleanup receipt.
++      const source = sources[0]!;
++      if (source.leasePolicy === "ephemeral" && source.metadata?.runnerTaskStartPolicy === 1 &&
++          source.metadata.runnerTaskExecutionStopped === true && source.metadata.runnerTaskStateUnavailable === true &&
++          source.metadata.runnerTaskDispatched === false && hasRemoteTerminationReceipt(source)) {
++        throw createUnconfirmedPluginCheckpointError({ executionStopped: true, sessionStateAvailable: false });
++      }
+       const status = await executeEnvironmentTask(db, workers, { companyId: input.companyId,
+-        leaseId: sources[0]!.id, operation: { kind: "status" } });
++        leaseId: source.id, operation: { kind: "status" } });
+       if (status.kind !== "status" || status.executionStopped !== true || status.sessionStateAvailable !== true) {
+         throw createUnconfirmedPluginCheckpointError({
+           executionStopped: status.kind === "status" && status.executionStopped === true,
+@@ -336,6 +347,18 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
        !plugin.manifestJson.capabilities.includes("environment.drivers.register")) {
      throw new Error("Plugin-provided Runner execution provider unavailable");
    }
@@ -5721,17 +5856,18 @@ index ded4de1a..784b1d9c 100644
    const worker = workers.getWorker(plugin.id);
    if (ownership && !worker && driver.sessionHandoffVersion === 1) throw new PluginTaskOwnershipPendingError();
    if (!worker?.supportedMethods.includes("environmentTask")) {
-@@ -364,7 +379,8 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
+@@ -364,7 +387,9 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
      context.assertOpen();
      return result;
    };
 -  const issue = scopesProjects && lease.issueId ? await db.select({ id: issues.id }).from(issues)
 +  const issue = scopesProjects && lease.issueId ? await db.select({ id: issues.id, projectId: issues.projectId,
++    executionWorkspaceId: issues.executionWorkspaceId, projectWorkspaceId: issues.projectWorkspaceId,
 +    conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId, conversationState: issues.conversationState }).from(issues)
      .where(and(eq(issues.id, lease.issueId), eq(issues.companyId, input.companyId))).limit(1).then(rows => rows[0]) : null;
    if (scopesProjects && lease.issueId && !issue) throw new Error("Plugin-provided Runner execution issue unavailable");
    const workspaceBinding = readWorkspaceProviderBinding(lease.metadata);
-@@ -445,12 +461,53 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
+@@ -445,12 +470,55 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
      operation.launch.maxRuntimeMs = Math.min(remainingMs, ...requestedLimits);
      delete operation.launch.maxLifetimeMs;
    }
@@ -5750,7 +5886,8 @@ index ded4de1a..784b1d9c 100644
 +    if (!issue) throw new Error("Missing assigned task");
 +    const projectId = issue.projectId;
 +    const chat = projectId === null && issue.conversationAgentId === run.agentId && !!issue.conversationUserId && issue.conversationState === "active"
-+      && !lease.executionWorkspaceId && !workspaceBinding && !freshWorkspace && projectIds.length === 0;
++      && !workspaceBinding && !freshWorkspace && projectIds.length === 0
++      && await emptyChatWorkspace(db, issue, lease, run.agentId, plugin.id, metadata.driverKey);
 +    if (!requiredProjectAuthProof || (!chat && (!projectId || projectIds.length !== 1 || projectIds[0] !== projectId))) {
 +      throw new Error("Plugin Runner start authorization requires the assigned project");
 +    }
@@ -5763,7 +5900,8 @@ index ded4de1a..784b1d9c 100644
 +    if (nativeSha256(metadata.runnerTaskTeardownScope ?? null) !== nativeSha256(teardownScope)) {
 +      throw new Error("Plugin Runner termination scope is unavailable");
 +    }
-+    startScope = { ...teardownScope, projectId, projectAuthDigest };
++    startScope = { ...teardownScope, projectId, projectAuthDigest,
++      ...(chat ? { executionWorkspaceId: lease.executionWorkspaceId } : {}) };
 +  }
 +  const exactLease = and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, input.companyId),
 +    eq(environmentLeases.providerLeaseId, taskId));
@@ -5785,7 +5923,7 @@ index ded4de1a..784b1d9c 100644
        ...(operation.kind === "submit" ? {
          runnerTaskIdentity: operation.runner,
          runnerTaskHarness: operation.runner.harness,
-@@ -464,6 +521,11 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
+@@ -464,6 +532,11 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
        eq(environmentLeases.status, "active"), sql`coalesce(${environmentLeases.metadata}->>'runnerTaskRetiring', 'false') != 'true'`,
        requiredProjectAuthProof ? sql`${environmentLeases.metadata}->'runnerTaskProjectAuthValidation' = ${JSON.stringify(requiredProjectAuthProof)}::jsonb` : undefined,
        firstPortableResume ? portableAuthority : undefined,
@@ -5797,7 +5935,17 @@ index ded4de1a..784b1d9c 100644
      )).returning({ id: environmentLeases.id });
      if (marked.length !== 1) throw new Error("Plugin-provided Runner execution lease is not active");
    }
-@@ -612,10 +674,11 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
+@@ -487,6 +560,9 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
+     await db.update(environmentLeases).set({
+       metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ runnerTaskExecutionStopped: true,
+         runnerTaskSessionRetained: result.kind === "status" && result.sessionStateAvailable === true,
++        ...(metadata.runnerTaskStartPolicy === 1 ? {
++          runnerTaskStateUnavailable: result.kind === "status" && result.sessionStateAvailable === false,
++        } : {}),
+         ...(result.kind === "status" && result.preparationStopped === true ? { runnerTaskPreparationStopped: true } : {}) })}::jsonb`,
+     }).where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.companyId, input.companyId),
+       eq(environmentLeases.providerLeaseId, taskId)));
+@@ -612,10 +688,11 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
        driverKey: metadata.driverKey, companyId: input.companyId, environmentId: environment?.id ?? null,
        issueId: lease.issueId, config: driverConfig,
        taskId, runId: run?.id ?? (activeProbe ? String(probe.runId) : null), agentId: run?.agentId ?? null, projectIds,
@@ -5810,7 +5958,7 @@ index ded4de1a..784b1d9c 100644
        ...(executionContext ? { executionContext } : {}),
      };
      const timeout = operation.kind === "copilot_metadata" ? Math.max(1, Math.min(40_000, Number(probe?.expiresAtMs) - Date.now()))
-@@ -631,6 +694,12 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
+@@ -631,6 +708,12 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
      });
      if (executionContext) context!.assertOpen();
      const parsed = parseEnvironmentTaskResult(operation, taskId, result);
@@ -5823,7 +5971,7 @@ index ded4de1a..784b1d9c 100644
      if (operation.kind === "submit" && parsed.kind === "admission_rejected") {
        const recorded = await db.update(environmentLeases).set({
          metadata: sql`(coalesce(${environmentLeases.metadata}, '{}'::jsonb) - 'runnerTaskIdentity') || ${JSON.stringify({
-@@ -641,6 +710,8 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
+@@ -641,6 +724,8 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
          eq(environmentLeases.providerLeaseId, taskId),
          sql`${environmentLeases.metadata}->>'runnerTaskDispatched' = 'true'`,
          sql`${environmentLeases.metadata}->'runnerTaskIdentity' = ${JSON.stringify(operation.runner)}::jsonb`,
@@ -5834,15 +5982,36 @@ index ded4de1a..784b1d9c 100644
        return parsed;
 diff --git a/server/src/services/environment-task-start.ts b/server/src/services/environment-task-start.ts
 new file mode 100644
-index 00000000..306768a0
+index 00000000..8cc7359f
 --- /dev/null
 +++ b/server/src/services/environment-task-start.ts
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,163 @@
 +import { and, eq, sql } from "drizzle-orm";
-+import { environmentLeases, heartbeatRuns, issues, plugins, projects, type Db } from "@paperclipai/db";
++import { environmentLeases, executionWorkspaces, heartbeatRuns, issues, plugins, projects, type Db } from "@paperclipai/db";
 +import type { WorkerHostCallContext } from "@paperclipai/plugin-sdk";
 +import { nativeSha256 } from "./native-runtime/canonical.js";
 +import { postgresErrorCode } from "./transient-lock-contention.js";
++
++// Paperclip persists an adapter-managed workspace even for Agent Chat.
++// This row identifies the conversation. It cannot grant a checkout.
++export async function emptyChatWorkspace(db: Pick<Db, "select">, issue: {
++  id: string; projectWorkspaceId: string | null; executionWorkspaceId: string | null;
++}, lease: { companyId: string; environmentId: string | null; executionWorkspaceId: string | null },
++agentId: string, pluginId: string, driverKey: string): Promise<boolean> {
++  if (issue.projectWorkspaceId || issue.executionWorkspaceId !== lease.executionWorkspaceId) return false;
++  if (!lease.executionWorkspaceId) return true;
++  const [record] = await db.select({ workspace: executionWorkspaces, pluginKey: plugins.pluginKey })
++    .from(executionWorkspaces).innerJoin(plugins, eq(plugins.id, pluginId))
++    .where(and(eq(executionWorkspaces.companyId, lease.companyId), eq(executionWorkspaces.id, lease.executionWorkspaceId),
++      eq(executionWorkspaces.sourceIssueId, issue.id))).for("share", { noWait: true });
++  const workspace = record?.workspace;
++  const owner = workspace?.metadata?.runnerTaskWorkspaceOwner as Record<string, unknown> | undefined;
++  return !!workspace && workspace.providerType === "adapter_managed" && workspace.status === "active"
++    && !workspace.projectId && !workspace.projectWorkspaceId && !workspace.repoUrl && !workspace.providerRef
++    && !workspace.derivedFromExecutionWorkspaceId && !workspace.metadata?.workspaceProvider
++    && owner?.agentId === agentId && owner.environmentId === lease.environmentId
++    && owner.pluginKey === record!.pluginKey && owner.driverKey === driverKey;
++}
 +
 +/** The worker supplies only the echoed generation. The channel and invocation supply all authority. */
 +export async function consumeEnvironmentTaskStart(
@@ -5881,6 +6050,7 @@ index 00000000..306768a0
 +          metadata.driver !== "plugin" || metadata.pluginId !== pluginId || metadata.driverKey !== scope.driverKey ||
 +          metadata.runnerTaskStartGeneration !== generation ||
 +          nativeSha256(metadata.runnerTaskStartScope ?? null) !== nativeSha256({
++            ...(scope.projectId === null ? { executionWorkspaceId: lease.executionWorkspaceId } : {}),
 +            projectId: scope.projectId, projectAuthDigest: scope.projectAuthDigest, runId: scope.runId,
 +            issueId: scope.issueId, agentId: scope.agentId, taskId: scope.taskId, environmentId: scope.environmentId,
 +          }) ||
@@ -5895,7 +6065,8 @@ index 00000000..306768a0
 +        const proof = metadata.runnerTaskProjectAuthValidation as { projectIds?: unknown } | undefined;
 +        if (issue.conversationAgentId !== scope.agentId || !issue.conversationUserId || issue.conversationState !== "active" ||
 +            !Array.isArray(proof?.projectIds) || proof.projectIds.length !== 0 ||
-+            lease.executionWorkspaceId || metadata.workspaceProvider !== undefined || metadata.freshWorkspace !== undefined) return false;
++            metadata.workspaceProvider !== undefined || metadata.freshWorkspace !== undefined ||
++            !await emptyChatWorkspace(tx, issue, lease, scope.agentId, pluginId, scope.driverKey)) return false;
 +      } else {
 +        const [project] = await tx.select({ id: projects.id }).from(projects)
 +          .where(and(eq(projects.id, scope.projectId), eq(projects.companyId, companyId))).for("share", { noWait: true });
@@ -5979,7 +6150,7 @@ index 00000000..306768a0
 +  return fenced;
 +}
 diff --git a/server/src/services/environments.ts b/server/src/services/environments.ts
-index c96461c3..29972278 100644
+index c96461c3..2903f3fc 100644
 --- a/server/src/services/environments.ts
 +++ b/server/src/services/environments.ts
 @@ -1890,9 +1890,22 @@ export function environmentService(db: Db) {
@@ -5988,7 +6159,7 @@ index c96461c3..29972278 100644
          await notifyEnvironmentCleanup(tx, { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined, leaseId: id });
 +        let next = preserveReusableLeaseHandoff(lease.metadata, withoutCleanupVerification(metadata));
 +        // A preparation snapshot cannot rewind the exact task's admission state.
-+        for (const key of ["runnerTaskStartPolicy", "runnerTaskTeardownScope", "runnerTaskStartGeneration", "runnerTaskStartScope", "runnerTaskStartConsumed"]) {
++        for (const key of ["runnerTaskStartPolicy", "runnerTaskTeardownScope", "runnerTaskStartGeneration", "runnerTaskStartScope", "runnerTaskStartConsumed", "runnerTaskStateUnavailable"]) {
 +          const previous = lease.metadata?.[key];
 +          if (previous !== undefined) (next ??= {})[key] = previous;
 +          else if (next) delete next[key];
@@ -6006,6 +6177,133 @@ index c96461c3..29972278 100644
            lastUsedAt: new Date(),
            updatedAt: new Date(),
          })
+diff --git a/server/src/services/heartbeat/queue.test.ts b/server/src/services/heartbeat/queue.test.ts
+index 8a9374e4..a2477aa8 100644
+--- a/server/src/services/heartbeat/queue.test.ts
++++ b/server/src/services/heartbeat/queue.test.ts
+@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
+ import { contextCompactionService } from "../context-compaction.js";
+ import { claimNativeSessionResumptions } from "../native-runtime/native-finalization-reconciler.js";
+ import type { Db } from "@paperclipai/db";
+-import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, caseHandoffs, cases, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
++import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, caseHandoffs, cases, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
+ import { eq, inArray, sql } from "drizzle-orm";
+ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+ import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
+@@ -962,6 +962,33 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
+     expect(await f.queue.claimQueuedRun(f.next)).toMatchObject({ id: f.next.id, status: "running" });
+   });
+
++  it("dispatches a delegated issue once when a different chat releases DevStack Native", async () => {
++    const f = await reassignedPredecessorFixture("running");
++    const [env] = await db.insert(environments).values({ name: "One Runner", driver: "plugin",
++      config: { pluginKey: "devstack.native-environment", driverKey: "devstack-native" } }).returning();
++    const [agent] = await db.update(agents).set({ adapterType: "paperclip_runner", defaultEnvironmentId: env.id })
++      .where(eq(agents.id, f.agent.id)).returning();
++    f.deps.getAgent.mockResolvedValue(agent);
++    const [chat] = await db.update(heartbeatRuns).set({ nativeIssueId: null,
++      contextSnapshot: { issueId: randomUUID(), paperclipEnvironment: { id: env.id } } })
++      .where(eq(heartbeatRuns.id, f.previous.id)).returning();
++    expect(await f.queue.claimQueuedRun(f.next)).toBeNull();
++    const claims: Promise<unknown>[] = [];
++    const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.queuedRunDispatch, () => {
++      claims.push(f.queue.claimQueuedRun(f.next));
++    });
++    try {
++      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
++        .where(eq(heartbeatRuns.id, chat.id));
++      f.deps.activeRunExecutions.delete(chat.id);
++      expect(await notifyOtherAgentsQueuedOnSettledIssue(db, chat)).toBe(true);
++      await vi.waitFor(() => expect(claims).toHaveLength(1));
++      expect(await claims[0]).toMatchObject({ id: f.next.id, status: "running" });
++      expect(await notifyOtherAgentsQueuedOnSettledIssue(db, chat)).toBe(false);
++      expect(await f.queue.claimQueuedRun(f.next)).toBeNull();
++    } finally { unsubscribe(); }
++  });
++
+   it("does not hold a run behind another agent's live run on the same task", async () => {
+     const f = await reassignedPredecessorFixture("running");
+     expect(await f.queue.claimQueuedRun(f.next)).toMatchObject({ id: f.next.id, status: "running" });
+diff --git a/server/src/services/heartbeat/queue.ts b/server/src/services/heartbeat/queue.ts
+index 6ec65b4b..a9fa82d6 100644
+--- a/server/src/services/heartbeat/queue.ts
++++ b/server/src/services/heartbeat/queue.ts
+@@ -201,7 +201,7 @@ import { readContinuationAttempt } from "../recovery/index.js";
+ import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, allowsDependencyBlockedWake, extractWakeCommentIds, wakeChatConversationsConflict } from "../../modules/run-dispatch/index.js";
+ import { releaseProviderLimitWaits } from "./provider-limit-wait.js";
+ import { dispatchForAgent, outsideAgentDispatch } from "../agent-start-lock.js";
+-import { AgentRunSlotsFull, assertAgentRunSlotFree } from "./run-slot-admission.js";
++import { AgentRunSlotsFull, assertAgentRunSlotFree, queuedOnNativeEnvironment } from "./run-slot-admission.js";
+ import {
+   evaluateAgentInvokability,
+   shouldCancelRunsForNonInvokableAgent,
+@@ -448,12 +448,14 @@ export function unsavedWakeAdmissionCount() { return unsavedWakeAdmissions.size;
+ export async function notifyOtherAgentsQueuedOnSettledIssue(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
+   "companyId" | "agentId" | "runtimeMode" | "contextSnapshot">): Promise<boolean> {
+   const issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+-  if (run.runtimeMode !== "native" || !issueId) return false;
++  const environmentId = readNonEmptyString(parseObject(parseObject(run.contextSnapshot).paperclipEnvironment).id);
++  if (run.runtimeMode !== "native" || (!issueId && !(environmentId && isUuidLike(environmentId)))) return false;
+   const [waiting] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+     eq(heartbeatRuns.companyId, run.companyId),
+     eq(heartbeatRuns.status, "queued"),
+     ne(heartbeatRuns.agentId, run.agentId),
+-    sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
++    or(issueId ? sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}` : undefined,
++      environmentId && isUuidLike(environmentId) ? queuedOnNativeEnvironment(environmentId) : undefined),
+   )).limit(1);
+   if (!waiting) return false;
+   await db.transaction(tx => notifyQueuedRunDispatch(tx, { companyId: run.companyId }));
+diff --git a/server/src/services/heartbeat/run-slot-admission.ts b/server/src/services/heartbeat/run-slot-admission.ts
+index ec70cc2e..af37ef89 100644
+--- a/server/src/services/heartbeat/run-slot-admission.ts
++++ b/server/src/services/heartbeat/run-slot-admission.ts
+@@ -1,4 +1,4 @@
+-import { agents, heartbeatRuns, type Db } from "@paperclipai/db";
++import { agents, environments, heartbeatRuns, instanceSettings, type Db } from "@paperclipai/db";
+ import { isUuidLike } from "@paperclipai/shared";
+ import { and, eq, notInArray, sql } from "drizzle-orm";
+ import { maxConcurrentRunsSql } from "./timer-policy.js";
+@@ -19,10 +19,38 @@ export async function assertAgentRunSlotFree(tx: Pick<Db, "select">, run: Claimi
+   const [running] = await tx.select({ count: sql<number>`count(*)::int` }).from(heartbeatRuns).where(and(
+     eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.status, "running"),
+     notInArray(heartbeatRuns.id, replaced)));
+-  const [agent] = await tx.select({ limit: maxConcurrentRunsSql() }).from(agents)
++  const [agent] = await tx.select({ limit: maxConcurrentRunsSql(), adapter: agents.adapterType,
++    environmentId: defaultRunnerEnvironment }).from(agents)
+     .where(and(eq(agents.id, run.agentId), eq(agents.companyId, run.companyId)));
+   if (!agent) return;
+   const count = Number(running?.count ?? 0);
+   const limit = Number(agent.limit);
+   if (count >= limit) throw new AgentRunSlotsFull(run.agentId, count, limit);
++  if (agent.adapter !== "paperclip_runner" || !agent.environmentId) return;
++
++  // DevStack Native has one protected owner socket. Serialize claims on the
++  // selected environment row and leave contention in the ordinary queue.
++  const [native] = await tx.select({ id: environments.id }).from(environments)
++    .where(and(eq(environments.id, agent.environmentId), nativeDriver))
++    .for("no key update");
++  if (!native) return;
++  const [holder] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
++    .innerJoin(agents, eq(heartbeatRuns.agentId, agents.id))
++    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "running"),
++      eq(agents.adapterType, "paperclip_runner"), sql`${heartbeatRuns.id} <> ${run.id}`,
++      sql`coalesce(${heartbeatRuns.contextSnapshot} #>> '{paperclipEnvironment,id}',
++        (${defaultRunnerEnvironment})::text) = ${native.id}`)).limit(1);
++  if (holder) throw new AgentRunSlotsFull(run.agentId, 1, 1);
++}
++
++const defaultRunnerEnvironment = sql<string | null>`coalesce(${agents.defaultEnvironmentId},
++  (select ${instanceSettings.defaultEnvironmentId} from ${instanceSettings} where ${instanceSettings.singletonKey} = 'default'))`;
++const nativeDriver = and(eq(environments.driver, "plugin"),
++  sql`${environments.config}->>'pluginKey' = 'devstack.native-environment'`,
++  sql`${environments.config}->>'driverKey' = 'devstack-native'`);
++
++export function queuedOnNativeEnvironment(environmentId: string) {
++  return sql`exists (select 1 from ${agents} join ${environments} on ${environments.id} = ${defaultRunnerEnvironment}
++    where ${agents.id} = ${heartbeatRuns.agentId} and ${agents.adapterType} = 'paperclip_runner'
++    and ${environments.id} = ${environmentId} and ${nativeDriver})`;
+ }
 diff --git a/server/src/services/native-runtime/native-session-executor.ts b/server/src/services/native-runtime/native-session-executor.ts
 index f5535d2d..7592abb2 100644
 --- a/server/src/services/native-runtime/native-session-executor.ts

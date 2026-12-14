@@ -302,6 +302,13 @@ def pilot_records():
     return records, markers
 
 
+def interrupted_target(worker, marker):
+    from paperclip_native_exec import MODE
+    return (worker.entry['state'] == 'recovery_required' and marker.get('mode') == MODE
+            and 'native_task_id' in marker and 'native_lease_id' in marker and 'native_owner_unit' in marker
+            and sessions.native_host_state(worker.record, marker) == 'owner-lost')
+
+
 def live_worker(worker, marker, *, timeout=5):
     from paperclip_pc01 import worker_expired
     entry = worker.entry
@@ -442,6 +449,8 @@ def recheck_bound_worker(worker, marker, deadline):
 def verified_profiles(active, records, markers, caps_by_project, caps, deadline):
     verified = {}
     for run in active:
+        if run['state'] != 'running':
+            continue
         project, sid, profile = run['project_id'], run['session_id'], run['profile']
         marker, cap = markers[sid], caps_by_project.get(project)
         if project is None and marker.get('native_chat') and caps:
@@ -599,13 +608,23 @@ def mapping_locks(policy, caps, locals_to_check):
             return True, set()
         if current['profile'] != 'none':
             blocked.add(local)
+    records = None
     for path in sessions.boot_receipts():
         if path.suffix != '.permit':
             continue
         entry = sessions.read_permit(path)
         if entry and entry['request']['agent_id'] == pc01.AGENT:
             local = entry['request']['project_id']
-            if local not in policy['projects'].values() or entry['state'] != 'authorized':
+            if local not in policy['projects'].values():
+                return True, set()
+            # A returned grant retains the same permit inode, which may
+            # describe its last start. Only the journal knows it is idle.
+            if records is None:
+                records, markers = pilot_records()
+            sid = entry['request']['session_id']
+            idle = records.get(sid)
+            if (not idle or idle['state'] != 'authorized' or sid in markers
+                    or not sessions.permitted(sessions.DurableSession(sessions.SESSION_STATE, sid, idle))):
                 return True, set()
             blocked.add(local)
     return bool(blocked and not native), blocked
@@ -822,10 +841,12 @@ def snapshot(data):
                     return view
                 continue
             worker = sessions.DurableSession(sessions.SESSION_STATE, sid, entry)
-            if time.monotonic() >= deadline or not live_worker(worker, marker):
+            interrupted = interrupted_target(worker, marker)
+            if time.monotonic() >= deadline or not (interrupted or live_worker(worker, marker)):
                 return view
             active.append({'project_id': request['project_id'], 'session_id': sid,
-                           'run_id': marker['run_id'], 'state': 'running', 'can_stop': True,
+                           'run_id': marker['run_id'], 'state': 'recovery_required' if interrupted else 'running',
+                           'can_stop': True,
                            'profile': request['profile']})
 
         with sessions.registry_lock(blocking=False):
@@ -836,7 +857,9 @@ def snapshot(data):
                 return view
             current_caps = observe_projects(view, current_policy, caps, browser_available and policy == current_policy)
             if (policy != current_policy or (records, markers) != pilot_records()
-                    or any(pc01.worker_expired(marker) for marker in markers.values())):
+                    or any(not interrupted_target(sessions.DurableSession(sessions.SESSION_STATE, sid, records[sid]), marker)
+                           if records[sid]['state'] == 'recovery_required' else pc01.worker_expired(marker)
+                           for sid, marker in markers.items())):
                 return view
             verified = verified_profiles(active, records, markers, current_caps, caps,
                                          min(deadline, time.monotonic() + 2.5))

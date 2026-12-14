@@ -151,7 +151,16 @@ An active Agent Chat uses an empty read-only workspace. The owner allocates
 an isolated numeric identity in the existing executor journal on first use.
 No project mapping or project permit is selected, even when several exist.
 The executor receives no project files, services or Tools. A fresh lease can
-continue the conversation through Paperclip's history. A regular task still
+continue the conversation through Paperclip's history. A persisted workspace
+must still be empty and belong to that same conversation, agent, provider
+and environment. A missing in-memory session after a worker restart requires
+a durable cleanup receipt and confirmed termination before resuming with
+history. Unknown cleanup remains blocked.
+
+Paperclip's existing queue serializes claims on the same DevStack Native
+environment while its single owner socket is occupied. Completion wakes
+queued work for other agents even when the delegated issue differs from the
+original Chat. There is no separate DevStack queue. A regular task still
 needs its exact mapped project. Local emergency Stop drains the current run
 and retires the idle Chat identity before confirming that admission is closed.
 

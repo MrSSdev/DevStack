@@ -158,6 +158,24 @@ jobs:
           test "$(git -C "$paperclip" write-tree)" = "$stock_tree"
           git -C "$paperclip" diff --quiet --
           printf 'Verified stock Paperclip source tree %s\n' "$stock_tree"
+      - name: Verify Chat continuation and native queue handoff with disposable PostgreSQL
+        timeout-minutes: 5
+        working-directory: ${{ runner.temp }}/paperclip/server
+        run: |
+          report="$RUNNER_TEMP/native-chat-tests.json"
+          env -u DATABASE_URL -u DATABASE_MIGRATION_URL -u PAPERCLIP_TEST_DATABASE_URL -u PAPERCLIP_TEST_POSTGRES_ADMIN_URL -u TEST_DATABASE_URL \
+            pnpm exec vitest run src/__tests__/plugin-runner-task.integration.test.ts \
+            src/__tests__/heartbeat-queued-run-claim-isolation.test.ts src/services/heartbeat/queue.test.ts \
+            -t 'authorizes the exact provider submit once|keeps a delegated task|dispatches a delegated issue' \
+            --maxWorkers 1 --reporter=default --reporter=json --outputFile.json="$report"
+          node --input-type=module - "$report" <<'JS'
+          import fs from "node:fs";
+          const { testResults } = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+          const cases = testResults.flatMap(file => file.assertionResults).filter(test =>
+            /authorizes the exact provider submit once|keeps a delegated task|dispatches a delegated issue/.test(test.title));
+          if (cases.length !== 20 || cases.some(test => test.status !== "passed"))
+            throw new Error("All pinned authorization and handoff scenarios must run and pass");
+          JS
       - name: Verify native credential writeback with disposable PostgreSQL
         timeout-minutes: 5
         working-directory: ${{ runner.temp }}/paperclip/server

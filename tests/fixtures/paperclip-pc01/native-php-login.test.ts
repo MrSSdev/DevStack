@@ -516,10 +516,10 @@ it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "mar
   "runs the installed native Codex path and settles (%s)", async kind => { await runNative(kind); }, 90_000);
 
 it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(
-  "reuses the established mapped project grant across two distinct installed Runner tasks", async () => {
+  "reuses the established mapped project grant across two distinct agents and installed Runner tasks", async () => {
     const assignment = newAssignment();
     const first = await runNative("mapped", assignment);
-    const second = await runNative("mapped-next", assignment);
+    const second = await runNative("mapped-next", { ...assignment, agentId: randomUUID() });
     for (const key of ["runId", "taskId", "leaseId", "runnerId", "issueId", "home"] as const) {
       expect(first[key]).not.toBe(second[key]);
     }

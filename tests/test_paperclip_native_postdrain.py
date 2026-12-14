@@ -307,6 +307,27 @@ class PostDrain(unittest.TestCase):
             self.assertEqual(recovery.load(saved)['phase'], 'lineage')
         self.staged.assert_not_called()
 
+    def test_visible_runner_rename_and_retryable_reap_sync(self):
+        self.bind_dispatch()
+        write = recovery.replace_private
+        def interrupted(path, content):
+            write(path, content)
+            raise OSError('directory sync')
+        with (patch.object(recovery, 'replace_private', side_effect=interrupted),
+              patch.object(recovery, 'sync_directory') as sync):
+            writer = recovery.bind_runner(self.runtime, 234, 500, **self.dispatch_scope())
+            sync.assert_called_once_with(self.root)
+        def retry(path, content):
+            if not attempts:
+                attempts.append(True)
+                raise OSError('fixture interrupted before rename')
+            write(path, content)
+        attempts = []
+        with patch.object(recovery, 'replace_private', side_effect=retry) as persist:
+            recovery.seal_reaped(self.runtime, **self.dispatch_scope(), writer=writer, snapshot=self.snapshot)
+            self.assertEqual(persist.call_count, 2)
+        self.assertEqual(recovery.load(self.root / recovery.RECORD)['phase'], 'reaped')
+
     def test_live_runner_checkpoint_binds_exact_writer(self):
         self.bind_dispatch()
         writer = recovery.bind_runner(self.runtime, 234, 500, **self.dispatch_scope())

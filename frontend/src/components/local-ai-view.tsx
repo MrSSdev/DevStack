@@ -262,7 +262,7 @@ export function LocalAiView({ csrf }: { csrf: string }) {
                 {enabling ? 'Zdjąć lokalną blokadę DevStack?' : 'Włączyć lokalną blokadę DevStack?'}
               </AlertDialog.Title>
               <AlertDialog.Description className="text-sm text-muted-foreground">
-                {enabling ? 'Ta zmiana nie wznawia kolejki Paperclip. Nowe uruchomienia nadal wymagają dostępu do projektu i ważnego uprawnienia.' :
+                {enabling ? 'Ta zmiana nie wznawia kolejki Paperclip. Zadania projektowe wymagają ważnego przydziału. Chat zespołu nie otrzymuje dostępu do plików projektu.' :
                   'DevStack zablokuje nowe uruchomienia integracji i zweryfikuje zakończenie bieżących sesji. Nie zmieni to kolejki Paperclip.'}
               </AlertDialog.Description>
               <div className="flex flex-wrap justify-end gap-2">
@@ -290,11 +290,11 @@ export function LocalAiView({ csrf }: { csrf: string }) {
                 {mapping.projects.map(item => <option key={item.project_id} value={item.project_id}>{item.name}</option>)}
               </select>
             </label>
+            {mappedProject && mappedProject.paperclip_project_id && <p className="break-all text-sm">Obecny UUID projektu {mappedProject.paperclip_project_id}</p>}
             {mappedProject && mappedProject.needs_revoke && <p className="text-sm text-muted-foreground">
               Najpierw cofnij dostęp Paperclip do wybranego projektu. Pozostałe powiązania zachowają swoje uprawnienia.
             </p>}
             {mappedProject && !mappedProject.needs_revoke && <>
-              {mappedProject.paperclip_project_id && <p className="break-all text-sm">Obecny UUID: {mappedProject.paperclip_project_id}</p>}
               <label className="block space-y-1 text-sm">
                 <span>UUID projektu z Paperclip</span>
                 <Input value={paperclipUuid} onChange={event => setPaperclipUuid(event.target.value)}

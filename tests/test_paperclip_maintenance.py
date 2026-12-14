@@ -71,9 +71,11 @@ class PaperclipMaintenance(unittest.TestCase):
               patch.object(sessions, 'stop', return_value={'state': 'finished'}) as stop):
             off = maintenance.change('disable', maintenance.require_open(), verified_installation=self.verify_installation)
             self.assertEqual(off['mode'], 'off')
-            self.assertEqual(maintenance.read()['targets'], [target])
+            self.assertEqual(maintenance.read()['targets'], [])
             settle.assert_called_once_with(target)
-            lookup.assert_called_once_with(journal, sid)
+            self.assertEqual(lookup.call_count, 2)
+            lookup.assert_called_with(journal, sid)
+            journal.retire.assert_called_once_with(lookup.return_value)
             stop.assert_called_once_with(journal, lookup.return_value, 'revoked')
 
     def test_inventory_uses_exact_paperclip_markers_and_observes_unrelated_work(self):

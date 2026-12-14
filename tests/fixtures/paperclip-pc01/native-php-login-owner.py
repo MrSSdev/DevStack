@@ -81,7 +81,7 @@ def main():
         saved = saved_sequence()
         current = pilot.json_object(pilot.protected_bytes(POLICY, 4096))
         assert saved['project_id'] == project
-        assert (current['company_id'], current['agent_id']) == (saved['company_id'], saved['agent_id'])
+        assert (current['company_id'], current['native_environment_id']) == (saved['company_id'], saved['environment_id'])
         assert list(current['projects'].values()) == [project]
         remove_fixture_grant()
         return
@@ -141,6 +141,9 @@ def main():
 
     policy = {'api_port': 3443, 'api_cert_sha256': '0' * 64, 'company_id': task.company_id,
               'agent_id': task.agent_id, 'projects': {task.project_id: project}, 'late_write_issue_ids': []}
+    if scenario in ('mapped', 'mapped-next'):
+        del policy['agent_id']
+        policy['native_environment_id'] = task.environment_id
     previous = None
     permit_file = permit_path(project, pilot.AGENT)
 
@@ -156,8 +159,9 @@ def main():
 
     if scenario == 'mapped-next':
         previous = saved_sequence()
-        assert (previous['project_id'], previous['company_id'], previous['agent_id'], previous['environment_id']) == (
-            project, task.company_id, task.agent_id, task.environment_id)
+        assert (previous['project_id'], previous['company_id'], previous['environment_id']) == (
+            project, task.company_id, task.environment_id)
+        assert previous['agent_id'] != task.agent_id
         assert pilot.json_object(pilot.protected_bytes(POLICY, 4096)) == policy
         assert all(previous[key] != value for key, value in {
             'run_id': task.run_id, 'task_id': task.task_id, 'lease_id': task.lease_id,

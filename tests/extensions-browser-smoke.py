@@ -358,12 +358,20 @@ def exercise(browser):
     try:
         failed = submit(card.get_by_role('button', name='Synchronizuj instrukcje').click)
         expect(card.get_by_text('Nie można bezpiecznie otworzyć katalogu')).to_be_visible(timeout=15000)
-        terminal(failed, 'Synchronizacja instrukcji zakończona z problemami', 'error', CONTEXT)
+        failure = terminal(failed, 'Synchronizacja instrukcji zakończona z problemami', 'error', CONTEXT)
         expect(card.get_by_role('button', name='Ponów synchronizację')).to_be_visible()
     finally:
         unsafe.unlink()
         saved.rename(unsafe)
-    card.get_by_role('button', name='Ponów synchronizację').click()
+    # The previous click can leave the pointer over the error notification.
+    # Hover pauses its timer. Move away and wait for the real toast to expire.
+    toasts = page.locator('[data-slot="toast"]')
+    expect(toasts.get_by_text(failure['title'], exact=True)).to_be_visible(timeout=15000)
+    page.mouse.move(1, 1)
+    expect(toasts).to_have_count(0, timeout=20000)
+    retried = submit(card.get_by_role('button', name='Ponów synchronizację').click)
+    assert retried['receipt'] != failed['receipt']
+    terminal(retried, 'Synchronizacja instrukcji zakończona', 'success', CONTEXT)
     expect(card.get_by_text('Nie można bezpiecznie otworzyć katalogu')).to_have_count(0, timeout=15000)
 
     page.goto(ORIGIN + EXTENSION)
