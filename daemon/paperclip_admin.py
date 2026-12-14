@@ -444,7 +444,10 @@ def verified_profiles(active, records, markers, caps_by_project, caps, deadline)
         needs_browser = service == 'browser' or isinstance(service, tuple) and 'browser' in service
         if (cap_matches and recheck_bound_worker(worker, marker, deadline)
                 and (not needs_browser or browser_companion(worker, deadline))):
+            from paperclip_native_exec import MODE as native_exec
             verified[sid] = profile
+            if marker['mode'] == native_exec:
+                run['executor'] = 'native_runner'
     return verified
 
 
@@ -749,7 +752,9 @@ def snapshot(data):
                         row['private_mail']['effective'] = 'active'
             if active and len(verified) == len(active):
                 view['integration'] = {'state': 'verified'}
-                view['executors']['model_free'] = 'verified'
+                if any(markers[run['session_id']]['mode'] in ('probe', 'late-write', *pc01.SERVICE_WORKLOADS)
+                       for run in active):
+                    view['executors']['model_free'] = 'verified'
         view['active'] = {'state': 'confirmed', 'runs': active}
         view['capabilities']['stop_exact_run'] = bool(active)
         if not active and (policy is None or mode == 'off'):

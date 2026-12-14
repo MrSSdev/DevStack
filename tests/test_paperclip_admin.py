@@ -276,8 +276,17 @@ class PaperclipAdminTest(unittest.TestCase):
         self.assertEqual(view['projects'][0]['access'], {'state': 'confirmed', 'profile': 'developer'})
         self.assertEqual(view['projects'][0]['cap'], {'profile': 'developer', 'revision': REVISION, 'services': []})
         self.assertNotIn(BINDING, json.dumps(view))
+        from paperclip_native_exec import MODE
+        self.assertEqual(view['executors']['model_free'], 'verified')
+        self.assertNotIn('executor', view['active']['runs'][0])
+        self.marker.return_value = {**self.marker.return_value, 'mode': MODE}
+        native = panel.snapshot({})
+        self.assertEqual(native['active']['runs'][0], {
+            **TARGET, 'profile': 'developer', 'state': 'running', 'can_stop': True, 'executor': 'native_runner'})
+        self.assertEqual(native['executors'], {'model_free': 'unknown', 'codex': 'unknown', 'qwen': 'unknown'})
         self.permit.return_value = False
         withdrawn = panel.snapshot({})
+        self.assertNotIn('executor', withdrawn['active']['runs'][0])
         self.assertEqual(withdrawn['integration'], {'state': 'unknown'})
         self.assertTrue(withdrawn['active']['runs'][0]['can_stop'])
         self.permit.return_value = True

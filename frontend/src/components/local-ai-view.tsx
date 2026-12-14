@@ -203,6 +203,8 @@ export function LocalAiView({ csrf }: { csrf: string }) {
       id: run.session_id,
       run: { project_id: run.project_id, session_id: run.session_id, run_id: run.run_id },
       agentName: 'Paperclip',
+      profileName: run.profile === 'developer' ? 'Programista' : run.profile === 'read-only' ? 'Tylko odczyt' : 'Nieznany',
+      executorName: run.executor === 'native_runner' ? 'Paperclip Runner' : 'Niepotwierdzony',
       projectName: state.value.projects.find(project => project.project_id === run.project_id)?.name ?? run.project_id,
       state: run.state,
       stop: { state: run.can_stop && !pending ? 'available' : 'unavailable' },
