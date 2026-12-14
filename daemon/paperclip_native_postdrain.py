@@ -15,7 +15,7 @@ import re
 import shutil
 import stat
 
-from paperclip_native_exec import ManagedCodexAuth, RunnerHost, subscription_account
+from paperclip_native_exec import ManagedCodexAuth, RunnerHost, reap_lineage, subscription_account
 from paperclip_native_lifetime import (lifetime_owner_stopped, owner_invocation_id, owner_unit_name,
                                        verify_lifetime_owner)
 from paperclip_pc01 import AGENT, json_object, load_policy, native_enrolled, read_settlement, uuid
@@ -51,6 +51,10 @@ def valid_inode(pair):
     return type(pair) is list and len(pair) == 2 and all(type(value) is int and value > 0 for value in pair)
 
 
+def valid_process(pid, started):
+    return type(pid) is int and pid > 1 and type(started) is int and started > 0
+
+
 def load(path):
     try:
         protected_parents(path)
@@ -59,7 +63,14 @@ def load(path):
         return None
     with os.fdopen(fd, 'rb') as stream:
         row = json_object(stream.read(8192))
-    if (row.keys() != {'schema', 'taskId', 'leaseId', 'scope', 'boot', 'owner', 'rootIdentity', 'homeIdentity', 'session',
+    fields = set(row)
+    if row.get('phase') == 'running':
+        writer = row.get('writer')
+        if (type(writer) is not list or len(writer) != 4 or not valid_inode(writer[2:])
+                or not valid_process(*writer[:2])):
+            raise ValueError('Native Runner identity is invalid')
+        fields.remove('writer')
+    if (fields != {'schema', 'taskId', 'leaseId', 'scope', 'boot', 'owner', 'rootIdentity', 'homeIdentity', 'session',
                        'artifact', 'accountDigest', 'subscriptionDigest', 'snapshotDigest', 'phase'}
             or type(row['schema']) is not int or row['schema'] != 1
             or uuid(row['taskId']) != row['taskId'] or uuid(row['leaseId']) != row['leaseId']
@@ -76,10 +87,10 @@ def load(path):
             or any(type(value) is not int or value <= 0 for value in row['artifact'][1:])
             or any(type(row[key]) is not str or HEX.fullmatch(row[key]) is None
                    for key in ('accountDigest', 'subscriptionDigest'))
-            or row['phase'] not in ('launching', 'reaped', 'drained', 'offered', 'retiring', 'retired')):
+            or row['phase'] not in ('launching', 'running', 'lineage', 'reaped', 'drained', 'offered', 'retiring', 'retired')):
         raise ValueError('Native post-drain evidence is invalid')
     snapshot_digest = row['snapshotDigest']
-    if row['phase'] == 'launching':
+    if row['phase'] in ('launching', 'running', 'lineage'):
         if snapshot_digest is not None:
             raise ValueError('Native dispatch checkpoint cannot attest a credential snapshot')
     elif type(snapshot_digest) is not str or HEX.fullmatch(snapshot_digest) is None:
@@ -150,10 +161,26 @@ def bind_dispatch(runtime, **authority):
     replace_private(root / RECORD, encoded({**row, 'snapshotDigest': None, 'phase': 'launching'}))
 
 
-def seal_reaped(runtime, *, snapshot, **authority):
+def bind_runner(runtime, pid, started, **authority):
+    root, row = bound_record(runtime, **authority)
+    if (not valid_process(pid, started)
+            or load(root / RECORD) != {**row, 'snapshotDigest': None, 'phase': 'launching'}):
+        raise ValueError('Native dispatch checkpoint changed before Runner start')
+    state = authority['host'].state.lstat()
+    if not stat.S_ISDIR(state.st_mode):
+        raise ValueError('Native Runner state directory changed')
+    writer = [pid, started, state.st_dev, state.st_ino]
+    replace_private(root / RECORD, encoded({**row, 'snapshotDigest': None, 'phase': 'running', 'writer': writer}))
+    return writer
+
+
+def seal_reaped(runtime, *, snapshot, writer=None, **authority):
     """Called by the live owner only after the pinned lineage reaper succeeds."""
     root, row = bound_record(runtime, **authority)
-    if load(root / RECORD) != {**row, 'snapshotDigest': None, 'phase': 'launching'}:
+    expected = {**row, 'snapshotDigest': None, 'phase': 'launching'}
+    if writer is not None:
+        expected.update(phase='running', writer=writer)
+    if load(root / RECORD) != expected:
         raise ValueError('Native dispatch checkpoint changed before reap')
     content = snapshot_content(snapshot, authority['host'], row)
     replace_private(root / RECORD, encoded({**row, 'snapshotDigest': digest(content), 'phase': 'reaped'}))
@@ -191,13 +218,27 @@ def staged_host(root, row, settings):
     return host
 
 
+def repeat_reap(root, row, host):
+    host.verify_installation()
+    state = host.state.lstat()
+    pid, started, device, inode = row['writer']
+    if (state.st_dev, state.st_ino) != (device, inode):
+        raise ValueError('Native Runner state directory changed')
+    reap_lineage(host, pid, started, {'user': host.uid, 'group': host.gid, 'extra_groups': ()})
+    if load(root / RECORD) != row:
+        raise ValueError('Native Runner checkpoint changed during reap')
+    row.pop('writer')
+    row['phase'] = 'lineage'
+    replace_private(root / RECORD, encoded(row))
+
+
 def verify_controller_reap(runtime, settings, marker, request, policy):
     # The controller supplies only its own protected dispatch marker and grant.
-    # No credential read or promotion of the owner's record before settlement.
+    # No credential access here. Only the exact fenced Stop can repeat reap.
     task = uuid(marker['native_task_id'])
     root = runtime / ('task-' + task)
     row = load(root / RECORD)
-    if (row is None or row['phase'] != 'reaped' or row['taskId'] != task
+    if (row is None or row['phase'] not in ('running', 'lineage', 'reaped') or row['taskId'] != task
             or row['leaseId'] != marker['native_lease_id'] or row['boot'] != current_boot_id()
             or row['owner'] != [marker['native_owner_unit'], marker['native_owner_invocation']]
             or row['scope']['runId'] != marker['run_id']
@@ -208,7 +249,9 @@ def verify_controller_reap(runtime, settings, marker, request, policy):
             or not lifetime_owner_stopped(*row['owner'])):
         raise ValueError('Native exact reap is unconfirmed')
     verify_root(root, row['rootIdentity'])
-    staged_host(root, row, settings)
+    host = staged_host(root, row, settings)
+    if row['phase'] == 'running':
+        repeat_reap(root, row, host)
     # A visible atomic rename may have preceded an interrupted directory sync.
     sync_directory(root)
     if load(root / RECORD) != row:
@@ -248,13 +291,17 @@ def restore_termination(runtime, params, settings):
     row = previous if previous is not None and previous['taskId'] == task_id else load(root / RECORD)
     if (row is None or row['taskId'] != task_id or row['leaseId'] != lease_id or row['scope'] != scope
             or row['boot'] != current_boot_id() or row['artifact'][0] != settings['digest']
-            or (row is not previous and row['phase'] not in ('reaped', 'drained', 'offered'))
+            or (row is not previous and row['phase'] not in ('running', 'lineage', 'reaped', 'drained', 'offered'))
             or not lifetime_owner_stopped(*row['owner'])):
         raise ValueError('Native post-drain original scope or owner is unconfirmed')
     proof(scope, row['session'])
     present = verify_root(root, row['rootIdentity'], optional=row['phase'] in ('retiring', 'retired'))
     if present and row['phase'] == 'retired':
         raise ValueError('Retired native post-drain directory reappeared')
+    if row['phase'] == 'running':
+        # The live owner can finish Stop after successful CLI exit even if its
+        # own checkpoint write failed. The exact receipt is already verified.
+        repeat_reap(root, row, staged_host(root, row, settings))
     if row['phase'] in ('retiring', 'retired') and operation not in ('complete', 'retire'):
         # The previous rename can be visible even when syncing its parent
         # failed. No status or credentials acknowledgement may rely on it.
@@ -266,6 +313,13 @@ def restore_termination(runtime, params, settings):
             raise ValueError('Native post-drain managed account changed')
         if row['phase'] in ('retiring', 'retired'):
             return {**reply, 'credential': None}
+        if row['phase'] == 'lineage':
+            # Only the replacement owner, after the exact controller receipt,
+            # may bind the final bytes for the same managed subscription.
+            host = staged_host(root, row, settings)
+            snapshot = {'type': 'auth-file', 'provider': 'codex', 'content': ManagedCodexAuth.read_staged(host)}
+            row = {**row, 'phase': 'reaped', 'snapshotDigest': digest(snapshot_content(snapshot, host, row))}
+            replace_private(root / RECORD, encoded(row))
         snapshot = staged(root, row, settings)
         if row['phase'] in ('reaped', 'drained'):
             replace_private(root / RECORD, encoded({**row, 'phase': 'offered'}))

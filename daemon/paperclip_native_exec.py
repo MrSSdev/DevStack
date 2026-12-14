@@ -76,7 +76,7 @@ class RunnerHost:
     codex_home: Path
     state: Path
 
-    def verify(self):
+    def verify_installation(self):
         from project_isolation_preflight import protected_control, protected_parents
 
         protected_parents(self.binary)
@@ -91,6 +91,9 @@ class RunnerHost:
                     or stat.S_IMODE(info.st_mode) != 0o700
                     or (info.st_uid, info.st_gid) != (self.uid, self.gid)):
                 raise ValueError('Expected separate private Runner directories')
+
+    def verify(self):
+        self.verify_installation()
         if (self.codex_home != self.home / 'codex' or self.state != self.home / 'runner'
                 or any(self.state.iterdir()) or (self.codex_home / 'environments.toml').exists()):
             raise ValueError('Native Runner requires a fresh private launch directory')
@@ -240,7 +243,7 @@ def runner_runtime_cap_ms(limits):
 def launch_runner(reservation, authorize_start, host, *, ticket, identity, version,
                   connect_url=None, managed_auth=None, launch_limits=None,
                   observe_spawn=None, observe_handoff=None, observe_pre_spawn=None,
-                  checkpoint_dispatch=None, checkpoint_reap=None):
+                  checkpoint_dispatch=None, checkpoint_runner=None, checkpoint_reap=None):
     """Launch stock runnerd without inheriting the Exec Server descriptor.
 
     The inputs come from the trusted process owner, never from checkout code
@@ -349,14 +352,17 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
                     return process
 
                 process = reservation.launch_native_runner(app, spawn, observe_pre_spawn=observe_pre_spawn)
+                started = None
                 try:
+                    if checkpoint_runner is not None:
+                        started = checkpoint_runner(process.pid)
                     with serve_relay(listener, relay_path, host, process, reservation, app, observe_handoff):
                         yield process
                 finally:
                     try:
                         reservation.fence()
                     finally:
-                        drain_native_runner(process, host, account)
+                        drain_native_runner(process, host, account, started=started)
                         try:
                             if checkpoint_reap is not None:
                                 checkpoint_reap()
@@ -369,7 +375,7 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
             managed_auth.forget()
 
 
-def drain_native_runner(process, host, account):
+def drain_native_runner(process, host, account, *, started=None):
     try:
         process.wait(timeout=2)
     except subprocess.TimeoutExpired:
@@ -379,9 +385,14 @@ def drain_native_runner(process, host, account):
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(timeout=2)
+    reap_lineage(host, process.pid, started, account)
+
+
+def reap_lineage(host, pid, started, account):
+    writer = str(pid) if started is None else f'{pid}:{started}'
     # Only the pinned Runner can confirm that its own App Server lineage drained.
     subprocess.run([str(host.binary), 'reap-lineage', '--state-dir', str(host.state),
-                    '--runner-pid', str(process.pid)], cwd=host.home, **account,
+                    '--runner-pid', writer], cwd=host.home, **account,
                    env={'PATH': '/usr/bin:/bin', 'HOME': str(host.home)},
                    check=True, timeout=12, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
 

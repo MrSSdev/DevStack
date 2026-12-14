@@ -80,13 +80,15 @@ Do not start a task if the protected systemd witness cannot be verified.
 
 A replacement owner can settle a prior allocation only for the exact saved
 Core task and lease. The protected pre-dispatch record proves a never-staged
-task. For a dispatched task, the owner may die after durably recording
-`reaped` but before the controller confirms executor settlement. An explicit
-protected Stop for that exact session and run can then settle it as interrupted.
-The controller must verify the matching task and lease, owner termination,
-access withdrawal and executor cleanup. Missing evidence, including owner
-loss before a durable `reaped` record, keeps recovery blocked. Stop never
-resumes the task.
+task. For a dispatched task, protected Stop verifies the exact task, lease,
+owner termination, access withdrawal and executor cleanup. It can use the
+existing `reaped` checkpoint or repeat the pinned lineage check for a saved
+Runner PID, start time and state directory. The native overlay keeps the
+writer marker and journals until task retirement. The older CLI rejects this
+mode. Upgrade the Runner and controller together after draining existing work.
+
+Missing evidence, including a `launching` record with no confirmed writer,
+keeps recovery blocked. Stop never resumes the task or reads credentials.
 
 The replacement owner requires the matching confirmed settlement receipt
 before offering the private snapshot. Only the normal Paperclip credential

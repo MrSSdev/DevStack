@@ -203,12 +203,14 @@ matching controller receipt, a replacement can report `interrupted` even if
 the original owner died before the final post-drain confirmation. Native
 Paperclip credential writeback still precedes Complete and Destroy.
 
-The stock reaper removes its journals and writer marker before returning its
-verified report. A crash before DevStack records the successful reap can leave
-no reusable evidence. The controller withdraws the permit and records
-`recovery_required` when drain is unproven. A later Paperclip status change
-does not retire the protected task. Closing this window would require the
-stock reaper to persist an exact, retryable proof before removing its journals.
+If the supervisor dies after a protected Runner launch, use Stop on the
+same run. The matching Runner overlay retains the lineage journals in the
+private task directory. Stop can repeat verification against the recorded
+PID, start time and directory after the original owner has stopped. The
+replacement owner binds the final same-account snapshot only after the
+controller confirms settlement. Missing or mismatched evidence leaves the
+permit withdrawn and `recovery_required` in place. Preserve the private state.
+A later Paperclip status change does not retire the protected task.
 After a Core watchdog restart, restore the optional socket using the existing
 native socket start procedure if it was previously enabled and remains down.
 A fresh authorized assignment is required for new work.

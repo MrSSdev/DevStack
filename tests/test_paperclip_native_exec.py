@@ -256,7 +256,8 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                         events.append('executor settlement')
 
                 def reap(argv, **kwargs):
-                    self.assertEqual(argv[1:], ['reap-lineage', '--state-dir', str(home), '--runner-pid', '234'])
+                    writer = '234:500' if outcome == 'checkpoint_failed' else '234'
+                    self.assertEqual(argv[1:], ['reap-lineage', '--state-dir', str(home), '--runner-pid', writer])
                     self.assertTrue(kwargs['check'])
                     events.append('lineage reap')
                     if outcome == 'reap_failed':
@@ -298,6 +299,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                                               version='fixture', managed_auth=auth,
                                               connect_url=None if auth else 'ws://127.0.0.1:1/durableRecovery/connect',
                                               observe_spawn=spawn_observations.append, observe_pre_spawn=pre_spawn.append,
+                                              checkpoint_runner=(lambda pid: 500) if outcome == 'checkpoint_failed' else None,
                                               checkpoint_reap=checkpoint_reap):
                         self.assertEqual(events, [])
                 self.assertEqual(spawn_observations, [] if auth else [None if spawn_error else runner])

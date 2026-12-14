@@ -433,10 +433,18 @@ class Allocation:
                 checkpoint['session'] = session
                 postdrain.bind_dispatch(RUNTIME, **checkpoint)
 
+            def checkpoint_runner(pid):
+                # Our Popen child has not yet been waited on. Its PID cannot
+                # be reassigned before this protected checkpoint.
+                started = owner_start_ticks(pid)
+                checkpoint['writer'] = postdrain.bind_runner(RUNTIME, pid, started, **checkpoint)
+                return started
+
             def checkpoint_reap():
                 postdrain.seal_reaped(RUNTIME, **checkpoint, snapshot=self.managed.snapshot(account))
 
-            recovery_callbacks = {'checkpoint_dispatch': checkpoint_dispatch, 'checkpoint_reap': checkpoint_reap}
+            recovery_callbacks = {'checkpoint_dispatch': checkpoint_dispatch, 'checkpoint_runner': checkpoint_runner,
+                                  'checkpoint_reap': checkpoint_reap}
 
         def execute():
             try:
