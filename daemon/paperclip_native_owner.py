@@ -507,7 +507,8 @@ class Allocation:
         except (OSError, ValueError):
             return False
         version = state.get('lastConnectionProtocolVersion')
-        return type(version) is int and version in (1, 2)
+        # The pinned stock Runner and Core negotiate secure PRP versions 1 to 3.
+        return type(version) is int and version in (1, 2, 3)
 
     def _runner_state(self):
         _, identity, *_ = self.prepared

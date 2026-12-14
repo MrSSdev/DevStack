@@ -345,14 +345,81 @@ class NativeOwnerTests(unittest.TestCase):
             self.assertEqual(reserve.call_args.kwargs['lease_deadline_ns'], target.lease_deadline_ns)
             self.assertEqual(reserve.call_args.kwargs['runtime_limit_ms'], 240_000)
 
-    def test_only_secure_native_welcome_counts_as_authenticated(self):
+    def native_welcome_fixture(self):
         target = object.__new__(installed.Allocation)
-        for version in (True, '2', 0, None, 1, 2):
-            with self.subTest(version=version), patch.object(target, '_runner_state', return_value={
-                    'lastConnectionProtocolVersion': version}):
-                self.assertEqual(target.prp_authenticated(), type(version) is int and version in (1, 2))
-        with patch.object(target, '_runner_state', side_effect=ValueError('wrong run')):
-            self.assertFalse(target.prp_authenticated())
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        target.host = SimpleNamespace(state=directory, uid=os.geteuid(), gid=os.getegid())
+        identity = {field: str(uuid4()) for field in installed.IDENTITY}
+        target.prepared = (None, identity)
+        state = {'schema': 'paperclip.runner.durable.state.v1', 'lifecycle': 'ready', **identity}
+        path = directory / 'runner-state.json'
+        path.touch(mode=0o600)
+        return target, state, path
+
+    def test_only_secure_native_welcome_counts_as_authenticated(self):
+        target, state, path = self.native_welcome_fixture()
+        for version, accepted in ((True, False), ('3', False), (0, False), (None, False),
+                                  (4, False), (1, True), (2, True), (3, True)):
+            with self.subTest(version=version):
+                path.write_text(json.dumps({**state, 'lastConnectionProtocolVersion': version}), encoding='utf-8')
+                self.assertEqual(target.prp_authenticated(), accepted)
+        path.write_text(json.dumps({**state, 'runId': str(uuid4()), 'lastConnectionProtocolVersion': 3}),
+                        encoding='utf-8')
+        self.assertFalse(target.prp_authenticated())
+        path.write_text(json.dumps({**state, 'lastConnectionProtocolVersion': 3}), encoding='utf-8')
+        path.chmod(0o644)
+        self.assertFalse(target.prp_authenticated())
+
+    def test_secure_v3_outlives_startup_deadline_but_missing_welcome_still_times_out(self):
+        for welcomed in (False, True):
+            with self.subTest(welcomed=welcomed):
+                target, state, path = self.native_welcome_fixture()
+                if welcomed:
+                    state['lastConnectionProtocolVersion'] = 3
+                path.write_text(json.dumps(state), encoding='utf-8')
+                target.stopped, target.drained = threading.Event(), threading.Event()
+                target._lifetime_owner = ('fixture.service', 'fixture-invocation')
+                target.worker = target.startup = target.managed = target.exit_code = None
+                target.settings = {'version': 'fixture'}
+                target.generation, target.launch_spec, target.deadline = 'fixture', ('fixture-ticket', {}), 10
+                clock, running_ticks = [0], []
+                runner = SimpleNamespace(returncode=None)
+                runner.poll = lambda: runner.returncode
+
+                def tick(_timeout):
+                    clock[0] += 20
+                    return target.stopped.is_set()
+
+                def executor_stopped():
+                    running_ticks.append(clock[0])
+                    if clock[0] == 40:
+                        runner.returncode = 0  # Finish normally after the startup deadline.
+                    return False
+
+                @contextmanager
+                def launch(*args, observe_spawn, **kwargs):
+                    observe_spawn(runner)
+                    try:
+                        yield runner
+                    finally:
+                        if target.stopped.is_set():
+                            runner.returncode = -15  # Simulate the unchanged drain path.
+
+                target.reservation = SimpleNamespace(native_stop_requested=executor_stopped)
+                fake_time = SimpleNamespace(monotonic=lambda: clock[0], monotonic_ns=lambda: clock[0] * 10**9)
+                with (patch.object(installed, 'time', fake_time),
+                      patch.object(native, 'launch_runner', launch),
+                      patch.object(target, 'withdraw_prelaunch'),
+                      patch.object(target, 'postdrain_scope', return_value=None),
+                      patch.object(target.stopped, 'wait', side_effect=tick)):
+                    target.decide_start(target.generation, True)
+                    target.worker.join(2)
+                self.assertFalse(target.worker.is_alive())
+                self.assertTrue(target.drained.is_set())
+                self.assertEqual(target.stopped.is_set(), not welcomed)
+                self.assertEqual(running_ticks, [20, 40] if welcomed else [20])
+                self.assertEqual(target.startup.phases['firstStop']['outcome'],
+                                 'runner_exit' if welcomed else 'prp_authentication_timeout')
 
     def test_confirmed_stop_avails_exact_snapshot_but_retirement_waits_for_complete(self):
         target = object.__new__(installed.Allocation)
