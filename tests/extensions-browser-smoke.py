@@ -349,27 +349,43 @@ def exercise(browser):
     expect(plain_project.get_by_role('button', name=re.compile('DevStack Playwright.*Zarządzane'))).to_be_visible()
 
     # A replaced parent directory is rejected by the real worker. Retry
-    # through the card after restoring the fixture's own directory.
+    # through the card, restoring the fixture before the server sees the retry.
     unsafe = PROJECTS / CONTEXT / '.agents'
     saved = unsafe.with_name('.agents-fixture-backup')
     card = show_project(CONTEXT)
+    retry_project = project(CONTEXT)['id']
     unsafe.rename(saved)
     unsafe.symlink_to(plain.parent, target_is_directory=True)
     try:
         failed = submit(card.get_by_role('button', name='Synchronizuj instrukcje').click)
         expect(card.get_by_text('Nie można bezpiecznie otworzyć katalogu')).to_be_visible(timeout=15000)
         failure = terminal(failed, 'Synchronizacja instrukcji zakończona z problemami', 'error', CONTEXT)
-        expect(card.get_by_role('button', name='Ponów synchronizację')).to_be_visible()
+        retry = card.get_by_role('button', name='Ponów synchronizację')
+        expect(retry).to_be_visible()
+        # Hover pauses the toast. Keep the fault until the button can receive
+        # a normal click, or the periodic audit may repair it during the wait.
+        toasts = page.locator('[data-slot="toast"]')
+        expect(toasts.get_by_text(failure['title'], exact=True)).to_be_visible(timeout=15000)
+        page.mouse.move(1, 1)
+        expect(toasts).to_have_count(0, timeout=20000)
+        expected = {'extension': 'devstack-tools', 'action': 'sync', 'project': retry_project, 'card': 'tools'}
+
+        def restore_for_retry(route):
+            # Keep the error stable through the click. Forward the real POST
+            # unmodified after restoring the directory, before worker admission.
+            assert route.request.method == 'POST' and route.request.post_data_json == expected
+            unsafe.unlink()
+            saved.rename(unsafe)
+            route.continue_()
+
+        page.route(ORIGIN + '/api/extensions/instructions', restore_for_retry, times=1)
+        retried = submit(retry.click, expected)
+        assert not saved.exists()
     finally:
-        unsafe.unlink()
-        saved.rename(unsafe)
-    # The previous click can leave the pointer over the error notification.
-    # Hover pauses its timer. Move away and wait for the real toast to expire.
-    toasts = page.locator('[data-slot="toast"]')
-    expect(toasts.get_by_text(failure['title'], exact=True)).to_be_visible(timeout=15000)
-    page.mouse.move(1, 1)
-    expect(toasts).to_have_count(0, timeout=20000)
-    retried = submit(card.get_by_role('button', name='Ponów synchronizację').click)
+        if saved.exists():
+            if unsafe.is_symlink():
+                unsafe.unlink()
+            saved.rename(unsafe)
     assert retried['receipt'] != failed['receipt']
     terminal(retried, 'Synchronizacja instrukcji zakończona', 'success', CONTEXT)
     expect(card.get_by_text('Nie można bezpiecznie otworzyć katalogu')).to_have_count(0, timeout=15000)

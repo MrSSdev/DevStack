@@ -65,8 +65,17 @@ def send(subject, html=None):
         m.add_alternative(html, subtype='html')
         m.get_payload()[-1].add_related(FIXTURE_PNG, maintype='image', subtype='png', cid='<fixture-logo@test>', filename='logo.png')
         m.add_attachment(b'Exact fixture bytes\n', maintype='text', subtype='plain', filename='fixture.txt')
-    with smtplib.SMTP('127.0.0.1', 1025, timeout=5) as smtp:
-        smtp.send_message(m)
+    try:
+        with smtplib.SMTP('127.0.0.1', 1025, timeout=5) as smtp:
+            smtp.send_message(m)
+    except (TimeoutError, smtplib.SMTPServerDisconnected) as exc:
+        # DATA can have committed before the connection failed. Never resend.
+        try:
+            matches = sum(row['Subject'] == subject for row in mailpit()['messages'])
+            exc.add_note(f'Mailpit messages with this fixture subject after SMTP failure: {matches}')
+        except Exception as diagnostic:
+            exc.add_note(f'Mailpit observation failed: {type(diagnostic).__name__}')
+        raise
 
 
 class BrowserAcceptance(unittest.TestCase):
@@ -1788,18 +1797,33 @@ with pilot.registry_lock():
 
     def test_09_notification_presence_lifecycle(self):
         # Inspect only the isolated fixture's client IDs, never push secrets.
-        def present(client):
-            script=("import sqlite3,sys,time;"
-                    "db=sqlite3.connect('file:/var/lib/devstack-web/notifications.sqlite3?mode=ro',uri=True);"
-                    "print(db.execute('SELECT COUNT(*) FROM clients WHERE id=? AND expires>?',"
-                    "(sys.argv[1],int(time.time()))).fetchone()[0])")
-            return subprocess.check_output(['sudo','-u','devstackweb','python3','-c',script,client],text=True).strip()=='1'
+        def present(client, *, polling=False):
+            script = """import sqlite3, sys, time
+try:
+    db = sqlite3.connect('file:/var/lib/devstack-web/notifications.sqlite3?mode=ro',
+                         uri=True, timeout=float(sys.argv[2]))
+    print(db.execute('SELECT COUNT(*) FROM clients WHERE id=? AND expires>?',
+                     (sys.argv[1], int(time.time()))).fetchone()[0])
+except sqlite3.OperationalError as error:
+    if getattr(error, 'sqlite_errorcode', 0) & 255 != sqlite3.SQLITE_BUSY:
+        raise
+    print('busy')
+"""
+            value = subprocess.check_output(['sudo', '-u', 'devstackweb', 'python3', '-c', script,
+                                             client, '0.2' if polling else '5'], text=True, timeout=7).strip()
+            if polling and value == 'busy':
+                return None
+            self.assertIn(value, ('0', '1'), 'Notification lease read failed')
+            return value == '1'
 
-        def wait_presence(client,expected):
-            for _ in range(100):
-                if present(client)==expected:return
+        def wait_presence(client, expected):
+            # A busy collector is never evidence that a lease disappeared.
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if present(client, polling=True) is expected:
+                    return
                 self.page.wait_for_timeout(100)
-            self.fail('Unexpected lease state for '+client)
+            self.fail('Unexpected or unreadable lease state for ' + client)
 
         def poll_response(response):
             return response.url==BASE+'/api/notifications/poll' and response.status==200
