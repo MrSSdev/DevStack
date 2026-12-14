@@ -316,8 +316,13 @@ def main():
                         peak = int((group / 'memory.peak').read_text())
                         cpu = dict(line.split() for line in (group / 'cpu.stat').read_text().splitlines())
                         usage = int(cpu['usage_usec'])
-                        assert peak > 0 and usage > 0
-                        print(f'Native {role} peak_bytes={peak} cpu_usec={usage}', file=sys.stderr, flush=True)
+                        processes = len((group / 'cgroup.procs').read_text().splitlines())
+                        tasks = int((group / 'pids.current').read_text())
+                        assert min(peak, usage, processes, tasks) > 0
+                        task_peak = group / 'pids.peak'
+                        high = int(task_peak.read_text()) if task_peak.exists() else 'unavailable'
+                        print(f'Native {role} peak_bytes={peak} cpu_usec={usage} processes_now={processes} '
+                              f'tasks_now={tasks} peak_tasks={high}', file=sys.stderr, flush=True)
                     # Remove just mail while the stock turn still awaits its model.
                     # The owner cannot confirm drain until it leaves launch_runner.
                     withdrawal = ('set-paperclip-project-cap', project, cap_revision, 'developer',

@@ -125,6 +125,12 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
       "if bash native-ui/check.sh >/dev/null 2>&1; then echo native-browser-mail-ok; else "
         + "grep -Ex 'browser|inbox|form|styles|websocket|hmr|css|submit|delivery|message|verification' /tmp/native-ui-stage 2>/dev/null; exit 1; fi",
     ] : ["cat native-mapping-proof.txt"];
+    if (kind === "mariadb") {
+      // Sample only the private tmpfs inside the existing command, never the host's /tmp.
+      steps.forEach((command, index) => {
+        steps[index] = command + " && stat -f -c 'tmp-blocks %S %b %f' /tmp";
+      });
+    }
     const workspace = await mkdtemp(join(tmpdir(), "native-runner-controller-"));
     const identity = {
       runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(), runId: randomUUID(),
@@ -162,6 +168,14 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
           const output = String(previous?.output).replace(/\x1b\[[0-9;]*m/g, "");
           if (kind === "mariadb") {
             expect(output.split(/\r?\n/)).toContain(stage);
+            const tmp = /^tmp-blocks (\d+) (\d+) (\d+)$/m.exec(output);
+            if (!tmp) throw new Error("Missing session tmpfs sample");
+            const total = Number(tmp[1]) * Number(tmp[2]);
+            const used = total - Number(tmp[1]) * Number(tmp[3]);
+            expect(total).toBe(1024 ** 3);
+            expect(used).toBeGreaterThanOrEqual(0);
+            expect(used).toBeLessThanOrEqual(total);
+            console.info(`Native ${stage} tmp_used_bytes=${used} tmp_bytes=${total}`);
           } else if (kind !== "fixture") {
             expect(output.split(/\r?\n/)).toContain("native-mapped-workspace-only");
           } else {
