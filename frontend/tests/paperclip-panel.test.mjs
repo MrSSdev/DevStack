@@ -182,6 +182,11 @@ test('mapping requires a confirmed stopped fence and exact project and receipt i
   const admissible = { ...snapshot, admission: { mode: 'off', revision: 'e'.repeat(32), action: 'enable' },
     active: { state: 'confirmed', runs: [] }, mapping }
   assert.deepEqual(paperclipMapping(admissible), mapping)
+  const independent = { ...mapping, projects: [{ ...local, needs_revoke: true },
+    { ...local, project_id: target.session_id, paperclip_project_id: null }] }
+  assert.deepEqual(paperclipMapping({ ...admissible, mapping: independent }), independent)
+  assert.equal(paperclipMapping({ ...admissible, mapping: { ...mapping,
+    projects: [{ ...local, needs_revoke: 'false' }] } }), undefined)
   assert.equal(paperclipMapping({ ...admissible, active: { state: 'unknown' } }), undefined)
   assert.equal(paperclipMapping({ ...admissible, active: snapshot.active }), undefined)
   assert.equal(paperclipMapping({ ...admissible, admission: { ...admissible.admission, mode: 'open' } }), undefined)

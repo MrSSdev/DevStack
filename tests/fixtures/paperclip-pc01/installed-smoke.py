@@ -2458,7 +2458,7 @@ def revoke_grant_without_masking_fixture_failure(project):
         print('Native fixture cleanup: grant revocation unconfirmed', flush=True)
 
 
-def exercise_native_admin_browser(browser, panel, project, remote, company, agent, tls_port, cert_pin):
+def exercise_native_admin_browser(browser, panel, local, projects, company, agent, tls_port, cert_pin):
     # This proves the installed controller's idle native-grant contract, not
     # connectivity or Runner binary enrollment; the separate native job tests those.
     assert not os.path.lexists(NATIVE_POLICY) and not os.path.lexists(POLICY)
@@ -2466,6 +2466,7 @@ def exercise_native_admin_browser(browser, panel, project, remote, company, agen
         'core_user': ACCOUNT, 'core_unit': UNIT, 'runner_user': ACCOUNT, 'version': 'installed-ci-idle-only',
         'runner': '/opt/devstack/paperclip-native/paperclip-runnerd', 'digest': 'sha256:' + '0' * 64,
     }))
+    project = local[A]
     permit_path = f'/run/devstack-agent-permits/{project}.{AGENT}.permit'
 
     def permit():
@@ -2475,7 +2476,7 @@ def exercise_native_admin_browser(browser, panel, project, remote, company, agen
 
     try:
         install_policy(tls_port, cert_pin, company, agent, {}, [])
-        browser.native_mapping_flow(project, remote, panel.state, permit)
+        browser.native_mapping_flow(project, projects[A], local[B], projects[B], panel.state, permit)
         assert json.loads(admin('cat', POLICY).stdout)['projects'] == {}
         assert not admin('systemctl', 'list-units', '--state=active,activating,deactivating', '--no-legend',
                          'devstack-executor-session-*').stdout.strip()
@@ -2576,7 +2577,7 @@ def main(work, node):
             workloads = [late[name] for name in sorted(browser_workloads)]
             mail = [late[name] for name in sorted(mail_workloads)]
             if native_browser is not None:
-                exercise_native_admin_browser(native_browser, panel, local[A], projects[A], company, agent, tls_port, cert_pin)
+                exercise_native_admin_browser(native_browser, panel, local, projects, company, agent, tls_port, cert_pin)
             install_policy(tls_port, cert_pin, company, agent, {projects[slug]: key for slug, key in local.items()},
                            late_write, workloads, mail, complete_read_only_issue=completion_issue)
             admin('systemctl', 'start', SOCKET)

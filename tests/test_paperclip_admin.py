@@ -42,6 +42,7 @@ class PaperclipMappingTest(unittest.TestCase):
         self.permits = scope.enter_context(patch.object(panel.sessions, 'read_permit', return_value=GRANT))
         self.caps = scope.enter_context(patch.object(panel, 'cap_controller')).return_value
         self.caps.records.return_value = (project_caps.INITIAL, None)
+        self.caps.native_workspace_policy.side_effect = project_caps.native_workspace_policy
         self.policy = {'projects': {}, 'company_id': SUCCESSOR, 'agent_id': RUN,
                        'config_stamp': (1, 2, 3, 4, 5), 'api_port': 17443, 'api_cert_sha256': BINDING}
         self.loader = scope.enter_context(patch.object(panel.pc01, 'load_policy', side_effect=lambda: self.policy))
@@ -74,6 +75,54 @@ class PaperclipMappingTest(unittest.TestCase):
         self.assertNotEqual(previous_binding, project_caps.project_binding(PROJECT, self.policy))
         self.assertEqual('confirmed', self.change(None)['state'])
         self.assertIsNone(project_caps.project_binding(PROJECT, self.policy))
+
+    def test_native_mapping_preserves_other_idle_grants_and_rejects_stale_unlink(self):
+        self.policy['late_write_issue_ids'] = []
+        self.policy['projects'] = {SUCCESSOR: SIBLING}
+        original = project_caps.project_binding(SIBLING, self.policy)
+        cap = dict(project_caps.INITIAL, profile='developer', binding=original, revision=REVISION)
+        self.caps.records.side_effect = lambda local: (cap if local == SIBLING else project_caps.INITIAL, None)
+        self.receipts.return_value = [Path('sibling.permit')]
+        self.permits.return_value = dict(GRANT, request=dict(GRANT['request'], project_id=SIBLING),
+                                         paperclip_binding=original)
+        before = panel.mapping_revision(self.policy, self.fence)
+        self.assertEqual('confirmed', self.change()['state'])
+        self.assertEqual('stale', self.change(None, before)['state'])
+        added = project_caps.project_binding(PROJECT, self.policy)
+        third = '40000000-0000-4000-8000-000000000003'
+        third_local = 'd' * 32
+        record = dict(self.isolated, project_id=third_local, isolation_id=third_local)
+        with (patch.object(panel, 'registered', return_value=({'isolated': True, 'slug': 'orchard'}, third_local, None)),
+              patch.object(panel, 'read_control_json', return_value={'orchard': record})):
+            self.assertEqual('confirmed', panel.mapping({
+                'project_id': third_local, 'paperclip_project_id': third,
+                'previous_revision': panel.mapping_revision(self.policy, self.fence)})['state'])
+        self.assertEqual({SUCCESSOR: SIBLING, RUN: PROJECT, third: third_local}, self.policy['projects'])
+        self.assertEqual(added, project_caps.project_binding(PROJECT, self.policy))
+        self.assertEqual('blocked', panel.mapping({
+            'project_id': SIBLING, 'paperclip_project_id': None,
+            'previous_revision': panel.mapping_revision(self.policy, self.fence)})['state'])
+        self.assertEqual('confirmed', self.change(None)['state'])
+        self.assertNotIn(RUN, self.policy['project_revisions'])
+        self.assertEqual('confirmed', self.change()['state'])
+        self.assertNotEqual(added, project_caps.project_binding(PROJECT, self.policy))
+        self.assertEqual(original, project_caps.project_binding(SIBLING, self.policy))
+        self.assertEqual('developer', project_caps.snapshot(SIBLING, cap, None, original)['profile'])
+        self.caps.records.side_effect = None
+        self.assertEqual('blocked', panel.mapping({
+            'project_id': SIBLING, 'paperclip_project_id': None,
+            'previous_revision': panel.mapping_revision(self.policy, self.fence)})['state'])
+
+    def test_mapping_shows_only_affected_native_row_and_blocks_pending_intent(self):
+        self.policy.update(late_write_issue_ids=[], projects={RUN: PROJECT, SUCCESSOR: SIBLING})
+        self.caps.records.side_effect = lambda local: ({'profile': 'read-only' if local == PROJECT else 'none'}, None)
+        view = panel.mapping_view(self.policy, self.fence, self.caps)
+        self.assertFalse(view['needs_revoke'])
+        self.assertTrue(view['projects'][0]['needs_revoke'])
+        self.assertEqual('blocked', self.change(None)['state'])
+        self.caps.records.side_effect = lambda local: (project_caps.INITIAL, {} if local == SIBLING else None)
+        self.assertEqual('blocked', self.change(None)['state'])
+        self.saved.assert_not_called()
 
     def test_admission_stop_inventory_cap_and_permit_all_must_be_clear(self):
         self.fence['mode'] = 'open'

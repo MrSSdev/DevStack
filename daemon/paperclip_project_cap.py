@@ -287,8 +287,11 @@ def project_binding(project, policy):
     remote = [key for key, value in policy['projects'].items() if value == project]
     if len(remote) != 1:
         return None
-    identity = [policy[key] for key in ('config_stamp', 'api_cert_sha256', 'api_port', 'company_id', 'agent_id')]
-    return sha256(sessions.encoded(['paperclip-pc01', remote[0], project, *identity])).hexdigest()
+    # A legacy map is stamped as a whole. A native edit preserves the exact
+    # stamp of each untouched pair, never the identity of the installation.
+    revision = policy['project_revisions'][remote[0]] if 'project_revisions' in policy else policy['config_stamp']
+    identity = [policy[key] for key in ('api_cert_sha256', 'api_port', 'company_id', 'agent_id')]
+    return sha256(sessions.encoded(['paperclip-pc01', remote[0], project, revision, *identity])).hexdigest()
 
 
 def live_binding(project):

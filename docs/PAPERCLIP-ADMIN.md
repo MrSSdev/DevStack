@@ -17,8 +17,8 @@ Only a confirmed inventory can contain active entries. An idle grant is absent f
 Create a Laravel project using SQLite or isolated MariaDB and let DevStack finish publishing its
 isolated HTTPS registration. In the existing Paperclip project panel, obtain
 the project's UUID, not the slug displayed in its address. In DevStack → AI,
-confirm **Zablokuj lokalnie i zatrzymaj sesje**, withdraw any caps for
-previously mapped projects, select the local project and paste the UUID. Save
+confirm **Zablokuj lokalnie i zatrzymaj sesje**, withdraw access for
+the project being changed, select the local project and paste the UUID. Save
 the mapping, select **Zdejmij lokalną blokadę DevStack**, set the requested
 cap, then activate the native permit. The local DevStack controls do not pause
 or resume the separate Paperclip queue. Mapping alone does not grant filesystem
@@ -29,9 +29,14 @@ agent and run.
 `paperclip_project_id` (UUID or null to unlink), and the opaque mapping
 `previous_revision`. The usual password-bound admin, same panel origin and
 CSRF checks apply. The protected native map changes only with a confirmed
-closed admission fence and no outstanding Paperclip work, permits, non-none
-caps or pending cap changes. Changing the shared policy stamp invalidates
-the earlier bindings. A repeated same-value result is only confirmed after
+closed admission fence, no outstanding Paperclip work or pending cap changes,
+and no permit or non-none cap for the project being edited. Other idle native
+grants survive. The whole policy stamp and fence still guard concurrent edits.
+On the first native edit, the protected policy records the previous file stamp
+for each unchanged pair in `project_revisions`. A new pair gets the stamp of the
+policy immediately before its own edit. Relinking requires a fresh decision.
+Each binding still includes both project IDs, company, agent, API port and
+certificate pin. Fixed pilot policies retain the original global withdrawal rule. A repeated same-value result is only confirmed after
 the directory sync. The browser does not receive credentials or an
 authoritative list of remote projects from this endpoint.
 

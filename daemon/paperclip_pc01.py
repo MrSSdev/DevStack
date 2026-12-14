@@ -122,7 +122,7 @@ def load_policy():
         if source != stamp(os.fstat(stream.fileno())):
             raise Refused('Paperclip policy changed while being read')
     if (set(policy) - {'browser_issue_ids', 'mail_issue_ids', 'codex_issue_id',
-                       'complete_read_only_issue_id', 'codex_subscription'} != {
+                       'complete_read_only_issue_id', 'codex_subscription', 'project_revisions'} != {
             'api_port', 'api_cert_sha256', 'company_id', 'agent_id', 'projects', 'late_write_issue_ids'}
             or type(policy['api_port']) is not int or not 1024 <= policy['api_port'] <= 65535
             or not isinstance(policy['api_cert_sha256'], str)
@@ -163,6 +163,16 @@ def load_policy():
             raise Refused('Invalid subscription pilot enrollment')
         if 'business_prolite_workspace_id' in subscription:
             uuid(subscription['business_prolite_workspace_id'])
+    if 'project_revisions' in policy:
+        from paperclip_project_cap import native_workspace_policy
+
+        revisions = policy['project_revisions']
+        if (not native_workspace_policy(policy) or not isinstance(revisions, dict)
+                or revisions.keys() != policy['projects'].keys()
+                or any(not isinstance(row, list) or len(row) != 5
+                       or any(type(value) is not int or value < 0 for value in row)
+                       or not all(row[1:]) for row in revisions.values())):
+            raise Refused('Invalid native Paperclip mapping revisions')
     policy['config_stamp'] = source
     return policy
 

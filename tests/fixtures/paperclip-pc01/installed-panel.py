@@ -322,15 +322,15 @@ class InstalledPanel:
                      'receipt': result, 'csrf_verified': True, 'origin_verified': True})
         return result
 
-    def native_mapping_flow(self, project, remote, state, permit):
+    def native_mapping_flow(self, project, remote, other, other_remote, state, permit):
         """Real HTTPS and installed controller; no model, task, or browser request mocks."""
         assert state()['projects'] == [] and permit() is None
         self.change_admission({'action': 'disable', 'previous_revision': state()['admission']['revision']}, 320)
         mapping_region = self.integration.get_by_role('region', name='Powiązanie projektu Paperclip', exact=True)
         select = mapping_region.get_by_role('combobox')
 
-        def mutate_mapping(remote_id):
-            select.select_option(project)
+        def mutate_mapping(remote_id, local=project):
+            select.select_option(local)
             revision = state()['mapping']['revision']
             if remote_id is None:
                 button = mapping_region.get_by_role('button', name='Usuń powiązanie', exact=True)
@@ -345,12 +345,12 @@ class InstalledPanel:
                                            and response.request.method == 'POST') as received:
                 button.press('Enter')
             response = received.value
-            target = {'project_id': project, 'paperclip_project_id': remote_id, 'previous_revision': revision}
+            target = {'project_id': local, 'paperclip_project_id': remote_id, 'previous_revision': revision}
             self.verify_mutation(before, response, MAPPING, target)
             assert response.status == 200 and response.json()['ok'] is True
             result = response.json()['result']
             assert {key: result[key] for key in ('state', 'project_id', 'paperclip_project_id')} == {
-                'state': 'confirmed', 'project_id': project, 'paperclip_project_id': remote_id,
+                'state': 'confirmed', 'project_id': local, 'paperclip_project_id': remote_id,
             }
 
         mutate_mapping(remote)
@@ -380,8 +380,15 @@ class InstalledPanel:
         self.no_active_paperclip_sessions()
         self.change_admission({'action': 'disable', 'previous_revision': opened['revision']}, 320)
         assert permit() == granted, 'An idle grant survives maintenance Stop until its separate revocation'
-        expect(mapping_region.get_by_text('Najpierw cofnij uprawnienia Paperclip dla wszystkich dotychczas powiązanych projektów.',
-                                          exact=True)).to_be_visible()
+        select.select_option(project)
+        expect(mapping_region.get_by_text('Najpierw cofnij dostęp Paperclip do wybranego projektu.')).to_be_visible()
+        expect(mapping_region.get_by_role('button', name='Usuń powiązanie')).to_have_count(0)
+        mutate_mapping(other_remote, other)
+        caps = {row['project_id']: row['cap'] for row in state()['projects']}
+        assert caps[project] == cap and caps[other]['profile'] == 'none' and permit() == granted
+        mutate_mapping(None, other)
+        assert [row['cap'] for row in state()['projects']] == [cap] and permit() == granted
+        self.no_active_paperclip_sessions()
         revoked = self.change_cap({'project_id': project, 'profile': 'none', 'previous_revision': cap['revision']}, 320)
         assert revoked['drain'] == 'confirmed' and permit() is None
         mutate_mapping(None)
