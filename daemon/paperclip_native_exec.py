@@ -256,8 +256,10 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
         raise ValueError('Managed Codex credential is outside the selected host')
     task = reservation._assignment
     binding = reservation._grant_binding[1]
-    if any(host.uid == uid or host.gid == gid for uid, gid in (
-            binding['developer'], binding['pilot'], binding['executor'][1:3])):
+    identities = [binding['executor'][1:3]]
+    if task.project_id is not None:
+        identities.extend((binding['developer'], binding['pilot']))
+    if any(host.uid == uid or host.gid == gid for uid, gid in identities):
         raise ValueError('Expected a dedicated Runner identity outside the checkout')
     fields = {'runnerInstanceId': '--runner-id', 'environmentLeaseId': '--environment-lease-id',
               'runId': '--run-id', 'normalizedSessionId': '--session-id', 'turnId': '--turn-id', 'itemId': '--item-id'}
@@ -306,13 +308,14 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
             if checkpoint_dispatch is not None:
                 callbacks['checkpoint_dispatch'] = checkpoint_dispatch
             with reservation.exec_server(authorize_start, **callbacks) as app:
-                if task.read_only or task.project_id is None:
+                readonly = task.read_only or task.project_id is None
+                if readonly:
                     # exec_server has confirmed this exact RO invocation and grant.
                     environment['PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR'] = '1'
                 if managed_auth is not None:
                     try:
                         managed_auth.stage(native_executor=True, browser=(
-                            task.project_id is not None and not task.read_only and 'browser' in binding.get('services', ())))
+                            not readonly and 'browser' in binding.get('services', ())))
                     except (OSError, ValueError, RuntimeError):
                         if observe_pre_spawn is not None:
                             observe_pre_spawn('credential_stage')

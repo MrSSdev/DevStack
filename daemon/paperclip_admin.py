@@ -307,15 +307,23 @@ def live_worker(worker, marker, *, timeout=5):
     entry = worker.entry
     if entry['state'] not in ('starting', 'running') or entry['invocation'] is None:
         return False
-    # The isolated worker can emit ready only after the private lease receives
-    # '+' from the broker following the authenticated run/issue ownership check.
+    from paperclip_native_exec import MODE as native_exec
     state, invocation = worker.observe(timeout=timeout)
     if (state, invocation) != ('active', entry['invocation']) or not sessions.permitted(worker):
         return False
     worker.identity()
     events = (sessions.CGROUP / worker.cgroup.lstrip('/') / 'cgroup.events').read_text().splitlines()
-    return (worker.proof() == 'ready' and 'populated 1' in events
-            and not worker_expired(marker))
+    if 'populated 1' not in events or worker_expired(marker):
+        return False
+    if marker['mode'] == native_exec:
+        # Exec Server speaks over stdio. The pilot's text proof never arrives.
+        from paperclip_native_lifetime import verify_lifetime_owner
+        if ('native_owner_unit' not in marker or sessions.native_lease_socket(marker) is None
+                or sessions.native_host_state(worker.record, marker) != 'authenticated'):
+            return False
+        verify_lifetime_owner(marker['native_owner_unit'], marker['native_owner_invocation'])
+        return True
+    return worker.proof() == 'ready'
 
 
 def cap_controller():
@@ -436,6 +444,8 @@ def verified_profiles(active, records, markers, caps_by_project, caps, deadline)
     for run in active:
         project, sid, profile = run['project_id'], run['session_id'], run['profile']
         marker, cap = markers[sid], caps_by_project.get(project)
+        if project is None and marker.get('native_chat') and caps:
+            cap = caps.read(None)
         binding, revision = marker.get('paperclip_binding'), marker.get('cap_revision')
         service = sessions.worker_service(records[sid], marker['mode'])
         worker = sessions.DurableSession(sessions.SESSION_STATE, sid, records[sid])
@@ -1038,7 +1048,7 @@ def stop(data):
     require_admin_mode()
     if set(data) != TARGET_FIELDS:
         raise ValueError('Paperclip Stop requires the exact project, session and run')
-    project = sessions.identifier(data['project_id'])
+    project = None if data['project_id'] is None else sessions.identifier(data['project_id'])
     sid = sessions.identifier(data['session_id'])
     run_id = pc01.uuid(data['run_id'])
     target = {'project_id': project, 'session_id': sid, 'run_id': run_id}

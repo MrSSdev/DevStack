@@ -42,7 +42,8 @@ def read():
         if not isinstance(target, dict) or set(target) != set(FIELDS):
             raise sessions.SessionError('Invalid Paperclip drain target')
         sid = sessions.identifier(target['session_id'])
-        sessions.identifier(target['project_id'])
+        if target['project_id'] is not None:
+            sessions.identifier(target['project_id'])
         pilot.uuid(target['run_id'])
         if sid in seen:
             raise sessions.SessionError('Duplicate Paperclip drain session')
@@ -173,8 +174,16 @@ def change(action, previous_revision, *, verified_installation):
             verified_installation()
             if state != read():
                 raise StaleRevision('Paperclip admission revision changed')
-            if inventory(sessions.Journal()):
+            journal = sessions.Journal()
+            if inventory(journal):
                 raise sessions.SessionError('Paperclip drain is unconfirmed')
+            # The empty Chat executor has no project from which to revoke it.
+            # Retire its idle identity when closing local admissions.
+            for sid, entry in list(journal.records.items()):
+                if entry['request']['project_id'] is None and entry['state'] == 'authorized':
+                    ended = sessions.stop(journal, sessions.lookup(journal, sid), 'revoked')
+                    if ended['state'] not in sessions.TERMINAL:
+                        raise sessions.SessionError('Conversation cleanup is unconfirmed')
             stopped = {**state, 'mode': 'off'}
             save(stopped)
             return confirmed(stopped)

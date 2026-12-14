@@ -165,7 +165,7 @@ class NativeCheckoutTests(unittest.TestCase):
                 ('read-only', {'database_owner': SESSION}, True, True),
                 ('developer', {'services': []}, False, False)):
             with self.subTest(profile=profile, binding=binding, has_resources=has_resources):
-                session = SimpleNamespace(request=lambda: {'profile': profile}, record=work)
+                session = SimpleNamespace(request=lambda: {'profile': profile, 'project_id': KEY}, record=work)
                 pinned = SimpleNamespace(fds=[])
                 marker = {'mode': MODE}
                 resources = object() if has_resources else None

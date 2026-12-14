@@ -33,6 +33,9 @@ def fixture_lease_deadline(seconds=120):
     return time.clock_gettime_ns(time.CLOCK_BOOTTIME) + seconds * 10**9
 
 
+read_cap = caps.read
+
+
 class PendingNativeStartTests(unittest.TestCase):
     def setUp(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -148,34 +151,81 @@ class PendingNativeStartTests(unittest.TestCase):
         with self.assertRaisesRegex(sessions.SessionError, 'outside'):
             self.reserve()
         policy = self.enroll_environment()
+        before = self.permit.read_bytes()
+        policy['projects'] = {}
+        # Use the real empty-workspace binding, journal, permit and socket.
+        # Only the OS identity and service manager are synthetic.
+        self.enterContext(patch.object(caps, 'read', side_effect=read_cap))
+        self.enterContext(patch.object(sessions, 'require_backend'))
+        self.enterContext(patch.object(sessions, 'audit_reservations'))
+        self.enterContext(patch.object(sessions, 'credentials_in_use', return_value=False))
+        self.enterContext(patch.object(executor, 'runtime_invocation', return_value='1' * 32))
+        self.enterContext(patch.object(sessions, 'verified_binding', side_effect=executor.verified_binding))
+        def provision(path, sid, *, number):
+            return dict(uid=number, gid=number, account=sessions.account_name('s', sid))
+        allocate = self.enterContext(patch.object(sessions, 'provision_registered_session', side_effect=provision))
+        self.enterContext(patch.object(executor, 'verify_binding', side_effect=lambda path, slot:
+                                      provision(path, path.name[8:], number=sessions.AGENT_FIRST)))
+        self.enterContext(patch.object(sessions, 'current_registration', side_effect=AssertionError('project lookup')))
+        self.enterContext(patch.object(executor, 'checkout_binding', side_effect=AssertionError('project access')))
+        self.enterContext(patch.object(caps, 'native_tool_skills', side_effect=AssertionError('project tools')))
         target, request = self.standard_allocation()
-        launch = target.prepare(*request, False)
-        self.assertEqual(launch['toolSkills'], [])
-        self.assertTrue(launch['configurationId'].endswith(':protected-read-only'))
-        guard = ('devstack-paperclip-native@fixture.service', 'a' * 32)
-        with patch('paperclip_native_lifetime.verify_lifetime_owner'):
+        with patch.object(maintenance, 'read', return_value=dict(maintenance.INITIAL, mode='off')):
+            with self.assertRaises(pilot.Refused):
+                target.prepare(*request, False)
+        allocate.assert_not_called()
+        for mappings in ({}, {PROJECT: LOCAL}, {PROJECT: LOCAL, OTHER: 'e' * 32}):
+            policy['projects'] = mappings
+            self.assignment = replace(self.assignment, agent_id=str(uuid4()), run_id=str(uuid4()),
+                                      lease_id=str(uuid4()), task_id=str(uuid4()))
+            target, request = self.standard_allocation()
+            launch = target.prepare(*request, False)
+            self.assertEqual(launch['toolSkills'], [])
+            self.assertTrue(launch['configurationId'].endswith(':protected-read-only'))
+            self.assignment = target.prepared[0]
+            self.assertTrue(self.assignment.read_only)
+            self.drain.reset_mock()
             pending = sessions.PendingNativeStart(self.assignment, self.generation, deadline=time.monotonic() + 10,
-                                                  lease_deadline_ns=None, lifetime_owner=guard)
-        with (self.staged_exec_peer(mock_stop=False) as (_, dispatched, _),
-              patch.object(sessions, 'wait_for_cleanup'),
-              pending.exec_server(self.approve, checkpoint_dispatch=Mock())):
-            marker, = dispatched
-            self.assertIs(marker['native_chat'], True)
-            self.assertEqual(marker['native_agent_id'], self.assignment.agent_id)
-            session = SimpleNamespace(request=lambda: self.grant['request'], identity_slot=1)
-            def prepare(resources, fd, mapping, invocation, **options):
-                self.assertEqual(os.listdir(fd), [])
-                self.assertEqual(options, {'readonly': True})
-                self.assertEqual(invocation, marker)
-            with (patch.object(executor, 'checkout_binding') as checkout,
-                  patch.object(executor, 'registered_identity', return_value=(None, None, None, 'mapping')),
-                  patch.object(native, 'prepare_checkout', side_effect=prepare) as prepared):
-                executor.launch_checkout(session, self.base, {'services': ['mariadb']}, 0,
-                                         paperclip=marker, resources=object())
-                prepared.assert_called_once()
-                checkout.assert_not_called()
-        policy['projects'] = {PROJECT: LOCAL, OTHER: 'e' * 32}
-        with self.assertRaisesRegex(sessions.SessionError, 'outside'):
+                                                  prepared_grant=target.prepared[4], lease_deadline_ns=None,
+                                                  lifetime_owner=target._lifetime_owner)
+            sid = target.prepared[4][0]
+            self.assertNotEqual(sid, SID)
+            with (self.staged_exec_peer(mock_stop=False) as (_, dispatched, _),
+                  patch.object(sessions, 'wait_for_cleanup'),
+                  pending.exec_server(self.approve, checkpoint_dispatch=Mock())):
+                marker, = dispatched
+                self.assertIs(marker['native_chat'], True)
+                self.assertEqual(marker['native_agent_id'], self.assignment.agent_id)
+                session = sessions.lookup(sessions.Journal(self.base), sid)
+                binding = session.entry['binding']
+                self.assertEqual(set(binding), {'request', 'executor', 'controller', 'boot'})
+                self.assertIsNone(session.request()['project_id'])
+                def prepare(resources, fd, mapping, invocation, **options):
+                    self.assertEqual(os.listdir(fd), [])
+                    self.assertEqual(options, {'readonly': True})
+                    self.assertEqual(invocation, marker)
+                    self.assertEqual(mapping.runtime_uid, sessions.AGENT_FIRST)
+                with (patch.object(native, 'prepare_checkout', side_effect=prepare) as prepared,
+                      tempfile.TemporaryDirectory() as work):
+                    executor.launch_checkout(session, Path(work), binding, 0, paperclip=marker, resources=object())
+                    prepared.assert_called_once()
+                    with self.assertRaises(ValueError):
+                        executor.launch_checkout(session, Path(work), binding, 0, paperclip=None, resources=object())
+                for key in ('services', 'path', 'database_owner'):
+                    with self.assertRaises(sessions.SessionError):
+                        sessions.validate_record(sid, dict(session.entry, binding={**binding, key: []}))
+            receipt = pilot.read_settlement(self.assignment.run_id, sid)
+            self.assertIsNone(receipt['project_id'])
+            self.assertEqual(receipt['settlement'], 'confirmed')
+            self.assertEqual(self.permit.read_bytes(), before)
+            with self.assertRaises(pilot.Refused):
+                self.reserve()
+        allocate.assert_called_once()
+        for key in ('company_id', 'environment_id'):
+            with self.assertRaisesRegex(sessions.SessionError, 'outside'):
+                sessions.PendingNativeStart.project_grant(replace(self.assignment, **{key: str(uuid4())}))
+        policy['config_stamp'] = (1, 2, 3, 5, 6)
+        with self.assertRaises(sessions.SessionError):
             sessions.PendingNativeStart.project_grant(self.assignment)
 
     def test_native_task_refuses_without_current_exact_project_scope(self):
@@ -565,7 +615,7 @@ class PendingNativeStartTests(unittest.TestCase):
                 dispatched.append(paperclip)
                 return SimpleNamespace(returncode=0)
 
-            def observe(session):
+            def observe(session, *, timeout=5):
                 invocation = session.entry['invocation']
                 return ('active', invocation) if invocation and not self.drain.called else ('absent', None)
 
@@ -826,6 +876,37 @@ class PendingNativeStartTests(unittest.TestCase):
         with self.assertRaisesRegex(pilot.Refused, 'already claimed'):
             pilot.claim_run(RUN)
         self.assertFalse(self.permit.exists())
+
+    def test_native_panel_uses_exact_welcome_and_never_promotes_a_stopped_run(self):
+        guard = ('devstack-paperclip-native@fixture.service', uuid4().hex)
+        with patch('paperclip_native_lifetime.verify_lifetime_owner'):
+            pending = sessions.PendingNativeStart(self.assignment, self.generation, deadline=time.monotonic() + 10,
+                                                  lease_deadline_ns=None, lifetime_owner=guard)
+        with (self.staged_exec_peer() as (_, dispatched, _),
+              pending.exec_server(self.approve, checkpoint_dispatch=Mock()) as app,
+              patch.object(sessions, 'CGROUP', self.base / 'cgroup'),
+              patch.object(sessions.DurableSession, 'identity'),
+              patch.object(sessions.DurableSession, 'proof', side_effect=AssertionError('pilot text')),
+              patch('paperclip_native_lifetime.verify_lifetime_owner') as verify):
+            worker = pending._native_session
+            marker, = dispatched
+            group = sessions.CGROUP / worker.cgroup.lstrip('/')
+            group.mkdir(parents=True)
+            (group / 'cgroup.events').write_text('populated 1\n')
+            pending.launch_native_runner(app, lambda runtime: object())
+            self.assertFalse(admin.live_worker(worker, marker))
+            with sessions.registry_lock():
+                self.assertFalse(pending.confirm_native_welcome())
+            self.assertTrue(pending.confirm_native_welcome())
+            self.assertTrue(admin.live_worker(worker, marker))
+            verify.assert_called_once_with(*guard)
+            self.assertFalse(pending.native_stop_requested())
+            self.assertFalse(sessions.fence_native_host(worker, marker))
+            self.assertTrue(pending.native_stop_requested())
+            self.assertFalse(pending.confirm_native_welcome())
+            self.assertFalse(admin.live_worker(worker, marker))
+            pending.native_host_drained()
+            self.assertEqual(sessions.native_host_state(worker.record, marker), 'drained')
 
     def test_native_dispatch_does_not_restart_a_partly_elapsed_lease(self):
         lease_deadline = 247_000_000_000
@@ -1161,6 +1242,7 @@ class PendingNativeStartTests(unittest.TestCase):
             with pending.exec_server(self.approve) as app:
                 runner = object()
                 self.assertIs(pending.launch_native_runner(app, lambda _runtime: runner), runner)
+                self.assertTrue(pending.confirm_native_welcome())
                 # The tool starts lazily after admission, while the worker is live.
                 pending._deadline = time.monotonic() - 1
                 pilot.require_worker_window(dispatched[0])

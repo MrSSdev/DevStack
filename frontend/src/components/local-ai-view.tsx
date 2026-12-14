@@ -202,10 +202,11 @@ export function LocalAiView({ csrf }: { csrf: string }) {
     { state: 'unknown' } : { state: 'ready', value: state.value.active.runs.map(run => ({
       id: run.session_id,
       run: { project_id: run.project_id, session_id: run.session_id, run_id: run.run_id },
-      agentName: 'Paperclip',
+      agentName: run.project_id === null ? 'Paperclip Chat' : 'Paperclip',
       profileName: run.profile === 'developer' ? 'Programista' : run.profile === 'read-only' ? 'Tylko odczyt' : 'Nieznany',
       executorName: run.executor === 'native_runner' ? 'Paperclip Runner' : 'Niepotwierdzony',
-      projectName: state.value.projects.find(project => project.project_id === run.project_id)?.name ?? run.project_id,
+      projectName: run.project_id === null ? 'Bez dostępu do projektów' :
+        state.value.projects.find(project => project.project_id === run.project_id)?.name ?? run.project_id,
       state: run.state,
       stop: { state: run.can_stop && !pending ? 'available' : 'unavailable' },
     })) }

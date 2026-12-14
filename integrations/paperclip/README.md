@@ -145,8 +145,16 @@ task dependencies and queue. DevStack verifies the current assignment and lease,
 applies the same project grant and checks the actual agent again during recovery.
 No role table or per-agent grants are required.
 
-For the single-project acceptance, an active Agent Chat with no project uses
-the only mapped grant for Stop and lifetime tracking. Its executor gets an empty
-read-only workspace without the project, tools or services. Missing or ambiguous
-mappings refuse that start. A regular task still needs its exact mapped project.
-A conversation can continue through Paperclip's own history on a fresh lease.
+An active Agent Chat uses an empty read-only workspace. The owner allocates
+an isolated numeric identity in the existing executor journal on first use.
+No project mapping or project permit is selected, even when several exist.
+The executor receives no project files, services or Tools. A fresh lease can
+continue the conversation through Paperclip's history. A regular task still
+needs its exact mapped project. Local emergency Stop drains the current run
+and retires the idle Chat identity before confirming that admission is closed.
+
+For this release, rebuild the Paperclip bundle with the matching native and
+owner-recovery overlays, canonical browser and maintenance startup. Keep the
+preceding server, worker and Runner together for rollback. Drain all sessions
+and close local admissions before changing bundles. Restore the matching
+protected policy with its previous bundle, leaving grants withdrawn.

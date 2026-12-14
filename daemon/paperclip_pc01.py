@@ -709,7 +709,8 @@ def settlement_entry(run_id, sid):
             or (reason is not None if state == 'authorized' else not isinstance(reason, str) or reason not in REASONS)
             or outcome == 'passed' and (not isinstance(receipt['operation'], str) or receipt['operation'] not in OPERATIONS)):
         raise Refused('Unexpected Paperclip settlement evidence')
-    identifier(receipt['project_id'])
+    if receipt['project_id'] is not None or receipt['profile'] != 'read-only':
+        identifier(receipt['project_id'])
     identifier(receipt['generation'])
     return receipt
 

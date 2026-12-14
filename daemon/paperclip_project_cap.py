@@ -302,6 +302,13 @@ def records(project):
 
 
 def project_binding(project, policy):
+    if project is None:
+        # Only an enrolled native organization can use the empty Chat sandbox.
+        # No project UUID, tool selection or project permit participates.
+        if 'native_environment_id' not in policy or not native_workspace_policy(policy):
+            return None
+        return sha256(sessions.encoded(['paperclip-chat', policy['company_id'], policy['native_environment_id'],
+                                        policy['api_cert_sha256'], policy['api_port'], policy['config_stamp']])).hexdigest()
     sessions.identifier(project)
     remote = [key for key, value in policy['projects'].items() if value == project]
     if len(remote) != 1:
@@ -339,6 +346,11 @@ def snapshot(project, current, intent, binding):
 
 
 def read(project):
+    if project is None:
+        binding = live_binding(None)
+        if binding is None:
+            raise ValueError('Native conversation enrollment unavailable')
+        return {'profile': 'read-only', 'binding': binding, 'revision': binding[:32], 'draining': False}
     current, intent = records(project)
     return snapshot(project, current, intent, live_binding(project))
 
@@ -358,6 +370,8 @@ def allows(cap, profile, *, revision=None, binding, service=None):
 
 
 def allows_running(project, profile, binding, *, service=None):
+    if project is None:
+        return service is None and allows(read(None), profile, binding=binding)
     current, intent = records(project)
     if binding is None or binding != live_binding(project) or binding != current['binding']:
         return False

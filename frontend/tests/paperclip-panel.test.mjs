@@ -30,6 +30,20 @@ const run = { ...target, state: 'running', can_stop: true }
 const project = { project_id: target.project_id, name: 'Fixture', cap: null, access: { state: 'unknown' }, set_cap_profiles: [] }
 const snapshot = { integration: { state: 'verified' }, projects: [project], active: { state: 'confirmed', runs: [run] } }
 
+test('Chat has an explicit null Stop target and cannot advertise project access', () => {
+  const chat = { ...run, project_id: null, profile: 'read-only' }
+  const status = row => isPaperclipSnapshot({ ...snapshot, active: { state: 'confirmed', runs: [row] } })
+  assert.equal(status(chat), true)
+  assert.equal(status({ ...chat, project_id: undefined }), false)
+  assert.equal(status({ ...chat, profile: 'developer' }), false)
+  const receipt = { ...target, project_id: null, outcome: 'stopped', settlement: 'confirmed' }
+  assert.ok(confirmedStopOutcome(receipt, chat))
+  assert.equal(confirmedStopOutcome(receipt, target), undefined)
+  const row = { ...target, project_id: null, outcome: 'stopped', profile: 'read-only', recorded_at: 1700000000000 }
+  assert.ok(isPaperclipHistory({ sessions: [row] }))
+  assert.equal(isPaperclipHistory({ sessions: [{ ...row, profile: 'developer' }] }), false)
+})
+
 test('accepts the current read/Stop subset and rejects ambiguous or unsupported snapshots', () => {
   assert.equal(isPaperclipSnapshot(snapshot), true)
   assert.equal(isPaperclipSnapshot({ ...snapshot, integration: { state: 'blocked', reason: 'disabled' },

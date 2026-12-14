@@ -85,8 +85,9 @@ function devstack_paperclip_stop(array $body, ?string $origin, callable $respond
     $project = $body['project_id'] ?? null;
     $session = $body['session_id'] ?? null;
     $run = $body['run_id'] ?? null;
-    if (count($body) !== 3 || !is_string($project) || !is_string($session) || !is_string($run) ||
-        !preg_match('/\A[0-9a-f]{32}\z/', $project) || !preg_match('/\A[0-9a-f]{32}\z/', $session) ||
+    if (count($body) !== 3 || !array_key_exists('project_id', $body) || !is_string($session) || !is_string($run) ||
+        ($project !== null && (!is_string($project) || !preg_match('/\A[0-9a-f]{32}\z/', $project))) ||
+        !preg_match('/\A[0-9a-f]{32}\z/', $session) ||
         !preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/', $run) ||
         $run === '00000000-0000-0000-0000-000000000000') {
         $respond(422, ['ok' => false, 'error' => 'Wymagany dokładny identyfikator projektu, sesji i uruchomienia.']);
@@ -99,7 +100,8 @@ function devstack_paperclip_stop(array $body, ?string $origin, callable $respond
     } catch (Throwable) {
         $result = [];
     }
-    if (($result['project_id'] ?? null) === $project && ($result['session_id'] ?? null) === $session &&
+    if (is_array($result) && array_key_exists('project_id', $result) && $result['project_id'] === $project &&
+        ($result['session_id'] ?? null) === $session &&
         ($result['run_id'] ?? null) === $run) {
         $outcome = $result['outcome'] ?? null;
         if (($result['settlement'] ?? null) === 'confirmed' &&

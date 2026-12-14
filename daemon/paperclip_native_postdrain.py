@@ -85,6 +85,8 @@ def load(path):
     elif type(snapshot_digest) is not str or HEX.fullmatch(snapshot_digest) is None:
         raise ValueError('Native post-drain credential digest is invalid')
     for key in SESSION - {'profile'}:
+        if key == 'project_id' and row['session'][key] is None and row['session']['profile'] == 'read-only':
+            continue
         identifier(row['session'][key])
     return row
 

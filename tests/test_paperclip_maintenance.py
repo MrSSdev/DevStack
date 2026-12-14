@@ -59,6 +59,23 @@ class PaperclipMaintenance(unittest.TestCase):
             self.assertEqual(maintenance.require_open(), opened['revision'])
             self.assertNotEqual(opened['revision'], initial)
 
+    def test_disable_settles_exact_chat_then_retires_only_its_idle_account(self):
+        target = dict(TARGETS[0], project_id=None)
+        sid = target['session_id']
+        journal = sessions.Journal.return_value
+        journal.records = {sid: {'request': {'project_id': None}, 'state': 'authorized'},
+                           TARGETS[1]['session_id']: {'request': TARGETS[1], 'state': 'authorized'}}
+        with (patch.object(maintenance, 'inventory', side_effect=[[target], []]),
+              patch.object(maintenance, 'settle_target') as settle,
+              patch.object(sessions, 'lookup') as lookup,
+              patch.object(sessions, 'stop', return_value={'state': 'finished'}) as stop):
+            off = maintenance.change('disable', maintenance.require_open(), verified_installation=self.verify_installation)
+            self.assertEqual(off['mode'], 'off')
+            self.assertEqual(maintenance.read()['targets'], [target])
+            settle.assert_called_once_with(target)
+            lookup.assert_called_once_with(journal, sid)
+            stop.assert_called_once_with(journal, lookup.return_value, 'revoked')
+
     def test_inventory_uses_exact_paperclip_markers_and_observes_unrelated_work(self):
         paperclip, unrelated = TARGETS
         journal = Mock(records={

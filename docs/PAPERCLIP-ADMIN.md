@@ -12,6 +12,21 @@ Only a confirmed inventory can contain active entries. An idle grant is absent f
 
 `POST /api/paperclip/admin/stop` accepts only `project_id`, `session_id`, and `run_id`. The installed controller checks the exact target again before settling. A confirmed response carries the original tuple and the protected receipt's actual outcome. The response may also contain the panel's standard `notification_id`. An exact historical receipt can confirm an earlier outcome while a successor on the same session is active. HTTP `409` reports a stale tuple and `503` reports unavailable or unconfirmed settlement. A confirmed Stop preserves any existing grant that the controller kept authorized.
 
+## Start a conversation
+
+Use Agent Chat in Paperclip with the enrolled organization and environment.
+Chat works with zero or more mapped projects. The empty read-only workspace
+has no checkout, browser, mail or database. Delegate a task to the mapped
+Paperclip project to work on its files. Adding agents in Paperclip requires
+no change to the project grant.
+
+The AI panel shows the local conversation executor separately from project
+access. For Chat only, the status, history and Stop target include an explicit
+`project_id: null` and the exact session and run IDs. A missing field is invalid.
+The native session becomes visible as running after the owner confirms the
+Runner's authenticated connection and the controller checks the live unit,
+lease and permission. A local settlement says nothing about task success.
+
 ## Bind a project
 
 Create a Laravel project using SQLite or isolated MariaDB and let DevStack finish publishing its
@@ -35,8 +50,8 @@ grants survive. The whole policy stamp and fence still guard concurrent edits.
 On the first native edit, the protected policy records the previous file stamp
 for each unchanged pair in `project_revisions`. A new pair gets the stamp of the
 policy immediately before its own edit. Relinking requires a fresh decision.
-Each binding still includes both project IDs, company, agent, API port and
-certificate pin. Fixed pilot policies retain the original global withdrawal rule. A repeated same-value result is only confirmed after
+Each binding includes both project IDs, company, API port, certificate pin
+and the native environment UUID. Legacy enrollments retain the pilot agent UUID. Fixed pilot policies retain the original global withdrawal rule. A repeated same-value result is only confirmed after
 the directory sync. The browser does not receive credentials or an
 authoritative list of remote projects from this endpoint.
 

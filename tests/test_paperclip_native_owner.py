@@ -15,7 +15,7 @@ import tomllib
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import paperclip_native_exec as native
@@ -425,7 +425,9 @@ class NativeOwnerTests(unittest.TestCase):
                         if target.stopped.is_set():
                             runner.returncode = -15  # Simulate the unchanged drain path.
 
-                target.reservation = SimpleNamespace(native_stop_requested=executor_stopped)
+                welcome = Mock(return_value=True)
+                target.reservation = SimpleNamespace(native_stop_requested=executor_stopped,
+                                                     confirm_native_welcome=welcome)
                 fake_time = SimpleNamespace(monotonic=lambda: clock[0], monotonic_ns=lambda: clock[0] * 10**9)
                 with (patch.object(installed, 'time', fake_time),
                       patch.object(native, 'launch_runner', launch),
@@ -438,6 +440,7 @@ class NativeOwnerTests(unittest.TestCase):
                 self.assertTrue(target.drained.is_set())
                 self.assertEqual(target.stopped.is_set(), not welcomed)
                 self.assertEqual(running_ticks, [20, 40] if welcomed else [20])
+                self.assertEqual(welcome.call_count, int(welcomed))
                 self.assertEqual(target.startup.phases['firstStop']['outcome'],
                                  'runner_exit' if welcomed else 'prp_authentication_timeout')
 

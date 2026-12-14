@@ -118,7 +118,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         identity['runId'] = run
         host = SimpleNamespace(verify=lambda: None, binary=home / 'runner', digest='fixture',
                                home=home, codex_home=home, state=home, uid=1206, gid=1207)
-        task = SimpleNamespace(run_id=run, lease_id='fixture', read_only=True)
+        task = SimpleNamespace(run_id=run, lease_id='fixture', read_only=True, project_id='fixture')
         binding = {'developer': [1200, 1201], 'pilot': [1202, 1203], 'executor': [None, 1204, 1205]}
         reservation = SimpleNamespace(_assignment=task, _grant_binding=(None, binding))
         relay = nullcontext((None, home / native.RELAY_SOCKET))
@@ -147,6 +147,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
             ('ro', True, {}, 120_000, '120000'),
             ('rw', False, {'maxRuntimeMs': 180_000, 'maxLifetimeMs': 0}, 240_000, '180000'),
             ('browser', False, {}, 120_000, '120000'),
+            ('chat', False, {}, 120_000, '120000'),
             ('rw_lease', False, {}, 240_000, '240000'),
             ('short_runtime', False, {'maxRuntimeMs': 45_000, 'maxLifetimeMs': 90_000}, 120_000, '45000'),
             ('short_lifetime', False, {'maxRuntimeMs': 90_000, 'maxLifetimeMs': 45_000}, 120_000, '45000'),
@@ -154,7 +155,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
             ('existing_config', True, {}, 120_000, '120000'),
         ):
             with self.subTest(case=case):
-                binding['services'] = ['browser'] if case in ('browser', 'ro') else []
+                binding['services'] = ['browser'] if case in ('browser', 'ro', 'chat') else []
                 home = root / case
                 home.mkdir(mode=0o700)
                 host = SimpleNamespace(verify=lambda: None, binary=home / 'runner', digest='fixture',
@@ -163,7 +164,8 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                 config = home / 'config.toml'
                 if case == 'existing_config':
                     config.write_text('# fixture conflict\n')
-                task = SimpleNamespace(run_id=run, lease_id='fixture', read_only=read_only, project_id='fixture')
+                task = SimpleNamespace(run_id=run, lease_id='fixture', read_only=read_only,
+                                       project_id=None if case == 'chat' else 'fixture')
                 phases = []
 
                 @contextmanager
@@ -201,7 +203,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                             argv = spawn.call_args.args[0]
                             self.assertEqual(argv[argv.index('--max-runtime-ms') + 1], runtime_ms)
                             self.assertEqual(spawn.call_args.args[2].get('PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR'),
-                                             '1' if read_only else None)
+                                             '1' if read_only or case == 'chat' else None)
                             self.assertEqual(set(p.name for p in home.iterdir()),
                                              {'environments.toml', 'config.toml', 'auth.json'})
                             info = config.stat()
@@ -233,7 +235,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         identity = dict.fromkeys(('runnerInstanceId', 'environmentLeaseId', 'runId',
                                   'normalizedSessionId', 'turnId', 'itemId'), 'fixture')
-        task = SimpleNamespace(run_id='00000000-0000-4000-8000-000000000001', lease_id='fixture', read_only=True)
+        task = SimpleNamespace(run_id='00000000-0000-4000-8000-000000000001', lease_id='fixture', read_only=True, project_id='fixture')
         identity['runId'] = task.run_id
         binding = {'developer': [1200, 1201], 'pilot': [1202, 1203], 'executor': [None, 1204, 1205]}
         for outcome in ('success', 'reap_failed', 'checkpoint_failed', 'spawn_failed', 'credential_stage_failed'):

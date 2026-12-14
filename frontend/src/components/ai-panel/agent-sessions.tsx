@@ -119,7 +119,8 @@ function SessionHistory() {
         <p className="font-medium">{settlementLabels[row.outcome]} · {row.profile === 'developer' ? 'Programista' : 'Tylko odczyt'}</p>
         <p>{row.outcome === 'recovery_required' ? 'Sprzątanie niepotwierdzone' :
           'Sprzątanie potwierdzone · ' + new Date(row.recorded_at).toLocaleString('pl-PL')}</p>
-        <p>Projekt <code>{row.project_id}</code></p>
+        {row.project_id === null ? <p>Paperclip Chat · bez dostępu do projektów</p> :
+          <p>Projekt <code>{row.project_id}</code></p>}
         <p>Sesja <code>{row.session_id}</code></p>
         <p>Uruchomienie <code>{row.run_id}</code></p>
       </li>)}</ul>}

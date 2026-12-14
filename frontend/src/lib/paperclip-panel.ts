@@ -34,7 +34,7 @@ export type PaperclipProject = {
   dependencies?: unknown
   mariadb?: unknown
 }
-export type RunTarget = Readonly<{ project_id: string; session_id: string; run_id: string }>
+export type RunTarget = Readonly<{ project_id: string | null; session_id: string; run_id: string }>
 export type PaperclipRun = RunTarget & { state: 'starting' | 'running' | 'stopping' | 'recovery_required'; can_stop: boolean
   profile?: unknown; executor?: unknown }
 export type ProjectCapChange = Readonly<{ project_id: string; previous_revision: string } & (
@@ -90,7 +90,7 @@ type HistoricalSession = RunTarget & { profile: 'developer' | 'read-only' } & (
 export type PaperclipHistory = { sessions: HistoricalSession[] }
 export function isPaperclipHistory(value: unknown): value is PaperclipHistory {
   return record(value) && Object.keys(value).length === 1 && Array.isArray(value.sessions) &&
-    value.sessions.every(row => record(row) && localId(row.project_id) && localId(row.session_id) &&
+    value.sessions.every(row => record(row) && sessionScope(row) && localId(row.session_id) &&
       runId(row.run_id) && (row.profile === 'developer' || row.profile === 'read-only') &&
       typeof row.outcome === 'string' && Object.hasOwn(settlementLabels, row.outcome) &&
       (row.outcome === 'recovery_required' ? Object.keys(row).length === 5 :
@@ -148,8 +148,12 @@ function project(value: unknown): value is PaperclipProject {
   return access.state === 'unknown' || access.state === 'recovery_required' || (access.state === 'confirmed' && profile(access.profile))
 }
 
+function sessionScope(value: Record<string, unknown>) {
+  return localId(value.project_id) || (value.project_id === null && value.profile === 'read-only')
+}
+
 function run(value: unknown): value is PaperclipRun {
-  return record(value) && localId(value.project_id) && localId(value.session_id) && runId(value.run_id) &&
+  return record(value) && sessionScope(value) && localId(value.session_id) && runId(value.run_id) &&
     typeof value.can_stop === 'boolean' &&
     (value.state === 'starting' || value.state === 'running' || value.state === 'stopping' || value.state === 'recovery_required')
 }

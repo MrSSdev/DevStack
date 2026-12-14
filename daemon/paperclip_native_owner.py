@@ -277,16 +277,17 @@ class Allocation:
         with native_registry_lock(deadline, check=check_prepare, check_wait=check_channel,
                                   wait_seconds=OWNER_REGISTRY_WAIT_SECONDS) as waited:
             self.admission_phase = 'prepare_grant'
-            _, session, revision = PendingNativeStart.project_grant(row, allow_read_only=True)
+            _, session, revision = PendingNativeStart.project_grant(row, preparing=True)
             row = replace(row, read_only=session.request()['profile'] == 'read-only')
             grant = PendingNativeStart.grant_identity(session, revision)
-            skills, publication = ([], None) if project_id is None or read_only or row.read_only else (
-                native_tool_skills(session.entry['binding']))
+            skills, publication = [], None
+            if not read_only and not row.read_only:
+                skills, publication = native_tool_skills(session.entry['binding'])
         self.admission_phase = 'prepare_account'
         if (not isinstance(account_identity, str) or not account_identity.strip()
                 or len(account_identity) > 1024 or '\x00' in account_identity):
             raise ValueError('Invalid managed account binding')
-        config_id = self.id + (':protected-read-only' if project_id is None or row.read_only else ':protected')
+        config_id = self.id + (':protected-read-only' if row.read_only else ':protected')
         attempt = (row, identity.copy(), account_identity, config_id, grant, read_only)
         self.admission_phase = 'prepare_checkpoint'
         if self.prepared is not None and (self.prepared != attempt or self._instruction_release != publication):
@@ -450,6 +451,7 @@ class Allocation:
                 ) as runner:
                     self.process = runner
                     auth_deadline = time.monotonic() + PRP_AUTHENTICATION_SECONDS
+                    welcome_published = False
                     while runner.poll() is None and not self.stopped.wait(0.05):
                         self._worker_progress = time.monotonic()
                         if auth_deadline is not None and self._lifetime_owner is not None:
@@ -461,6 +463,8 @@ class Allocation:
                                 startup.note('firstStop', 'prp_authentication_timeout')
                                 self.stopped.set()
                                 break
+                        if auth_deadline is None and not welcome_published:
+                            welcome_published = self.reservation.confirm_native_welcome()
                         if self.reservation.native_stop_requested():
                             startup.note('firstStop', 'executor_fence')
                             self.stopped.set()

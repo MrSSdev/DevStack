@@ -80,6 +80,13 @@ class PaperclipMappingTest(unittest.TestCase):
         self.assertEqual('confirmed', self.change(None)['state'])
         self.assertIsNone(project_caps.project_binding(PROJECT, self.policy))
 
+    def test_team_mapping_preserves_sibling_and_fences_environment_change(self):
+        self.policy['native_environment_id'] = self.policy.pop('agent_id')
+        self.test_native_mapping_preserves_other_idle_grants_and_rejects_stale_unlink()
+        before = project_caps.project_binding(SIBLING, self.policy)
+        self.policy['native_environment_id'] = SUCCESSOR
+        self.assertNotEqual(before, project_caps.project_binding(SIBLING, self.policy))
+
     def test_native_mapping_preserves_other_idle_grants_and_rejects_stale_unlink(self):
         self.policy['late_write_issue_ids'] = []
         self.policy['projects'] = {SUCCESSOR: SIBLING}
@@ -287,6 +294,30 @@ class PaperclipAdminTest(unittest.TestCase):
         state = panel.snapshot({})
         self.assertEqual(state['integration'], {'state': 'unknown'})
         self.assertEqual(state['active'], {'state': 'unknown'})
+
+    def test_chat_snapshot_and_stop_do_not_select_a_project(self):
+        target = dict(TARGET, project_id=None)
+        self.policy.return_value = dict(projects={}, native_environment_id=RUN, late_write_issue_ids=[],
+                                        company_id=SUCCESSOR, api_port=17443, api_cert_sha256=BINDING,
+                                        config_stamp=(1, 2, 3, 4, 5))
+        binding = project_caps.project_binding(None, self.policy.return_value)
+        self.hot.return_value = {SESSION: dict(LIVE, paperclip_binding=binding,
+                                  request=dict(GRANT['request'], project_id=None, profile='read-only'))}
+        self.marker.return_value = dict(MARKER, mode='native-exec', native_chat=True,
+                                        paperclip_binding=binding, cap_revision=binding[:32])
+        self.caps.return_value = project_caps
+        with (patch.object(panel.pc01, 'load_policy', return_value=self.policy.return_value),
+              patch.object(project_caps, 'browser_runtime_available', return_value=False)):
+            state = panel.snapshot({})
+        self.assertEqual(state['projects'], [])
+        self.assertEqual(state['integration'], {'state': 'verified'})
+        self.assertEqual(state['active']['runs'], [{**target, 'state': 'running', 'can_stop': True,
+                                                   'profile': 'read-only', 'executor': 'native_runner'}])
+        self.assertEqual(panel.stop(TARGET)['reason'], 'stale')
+        self.controller.assert_not_called()
+        self.receipt.return_value = dict(target, settlement='confirmed', outcome='stopped')
+        self.assertEqual(panel.stop(target), self.receipt.return_value)
+        self.controller.assert_called_once()
 
     def test_legacy_run_has_exact_stop_but_cannot_verify_current_policy(self):
         self.bind_run()
