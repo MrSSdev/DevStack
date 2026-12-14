@@ -41,7 +41,8 @@ import paperclip_native_exec as native
 import paperclip_native_postdrain as postdrain
 from paperclip_native_lifetime import (Watchdog, lifetime_owner_stopped, owner_invocation_id,
                                        owner_unit_name, require_lifetime_owner)
-from paperclip_pc01 import NativeTaskAssignment, admission_time_left, json_object, load_policy, peer_gone, uuid
+from paperclip_pc01 import (LedgerFull, LedgerUnavailable, NativeTaskAssignment, admission_time_left,
+                            json_object, load_policy, peer_gone, uuid)
 from project_executor_sessions import (ERRORS, PendingNativeStart, encoded, native_registry_lock,
                                        private_file, replace_private, sync_directory)
 from project_registered_executor import current_boot_id, valid_boot_id
@@ -1329,6 +1330,9 @@ def serve(conn, settings, *, watchdog=None):
                     # child error details into the parent worker's logs.
                     response['error'] = 'DevStack native owner could not confirm the requested operation'
                     admission_outcome = 'busy' if isinstance(exc, BlockingIOError) else 'refused'
+                    if operation == 'request_start' and isinstance(exc, LedgerUnavailable):
+                        admission_allocation.admission_phase = (
+                            'start_ledger_capacity' if isinstance(exc, LedgerFull) else 'start_ledger_storage')
                 try:
                     conn.sendall(json.dumps(response, separators=(',', ':')).encode() + b'\n')
                 finally:

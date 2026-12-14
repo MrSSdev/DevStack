@@ -146,9 +146,23 @@ class PendingNativeStartTests(unittest.TestCase):
         with self.assertRaisesRegex(pilot.Refused, 'already claimed'):
             pilot.claim_run(ISSUE, subscription=True)
 
+    def test_unavailable_claim_storage_refuses_before_launch(self):
+        with patch.object(sessions, 'private_directory', side_effect=ValueError('private')):
+            with self.assertRaises(pilot.LedgerUnavailable):
+                pilot.claim_run(RUN)
+        self.assertFalse(pilot.ledger_path(RUN).exists())
+        for code, error in ((errno.EDQUOT, pilot.LedgerFull), (errno.EIO, pilot.LedgerUnavailable)):
+            with self.subTest(code=code), patch.object(os, 'statvfs', side_effect=OSError(code, 'private')):
+                with self.assertRaises(error) as denied:
+                    self.reserve()
+                self.assertIs(type(denied.exception), error)
+                self.assertNotIn('private', str(denied.exception))
+                self.assertFalse(pilot.ledger_path(RUN).exists())
+                self.assert_no_worker()
+
     def test_storage_exhaustion_after_claim_prevents_launch_and_preserves_fence(self):
         with patch.object(sessions, 'sync_directory', side_effect=OSError(errno.ENOSPC, 'full')):
-            with self.assertRaisesRegex(pilot.Refused, 'ledger capacity'):
+            with self.assertRaisesRegex(pilot.LedgerFull, 'ledger capacity'):
                 self.reserve()
         with self.assertRaisesRegex(pilot.Refused, 'already claimed'):
             self.reserve()
