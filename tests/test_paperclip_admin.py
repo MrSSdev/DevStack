@@ -3,6 +3,8 @@ import socket
 import tempfile
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
+import os
+import tempfile
 import subprocess
 import sys
 import unittest
@@ -185,6 +187,64 @@ class PaperclipMappingTest(unittest.TestCase):
         self.assertIsNone(panel.mapping_view(self.policy, self.fence, self.caps))
 
 
+class PaperclipHistoryTest(unittest.TestCase):
+    def setUp(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(panel.sessions, 'SESSION_STATE', directory / 'sessions'))
+        self.enterContext(patch.object(panel.sessions, 'registry_lock', side_effect=lambda **_: nullcontext()))
+        self.enterContext(patch.object(panel.sessions, 'private_directory'))
+        self.enterContext(patch.object(panel.sessions, 'private_file',
+                                       side_effect=lambda path, _: os.open(path, os.O_RDONLY | os.O_NOFOLLOW)))
+        self.enterContext(patch('project_isolation_preflight.protected_parents'))
+        self.enterContext(patch.object(panel, 'require_admin_mode'))
+        self.hot = self.enterContext(patch.object(panel, 'pilot_records', return_value=({}, {})))
+        self.path = panel.pc01.ledger_path(RUN)
+        self.receipt = {**TARGET, 'profile': 'developer', 'agent_id': panel.pc01.AGENT, 'generation': REVISION,
+                        'state': 'authorized', 'reason': None, 'schema': 1, 'settlement': 'confirmed', 'outcome': 'stopped'}
+
+    def history(self):
+        return panel.snapshot({'view': 'history'})['sessions']
+
+    def test_exact_persistent_history_distinguishes_successor_and_recovery(self):
+        self.assertEqual(self.history(), [])
+        self.path.parent.mkdir()
+        self.path.touch()
+        self.path.with_name('subscription-' + RUN).write_text('not a run')
+        self.assertEqual(self.history(), [])
+        self.path.write_bytes(panel.sessions.encoded(self.receipt))
+        other = self.path.with_name(SUCCESSOR)
+        other.write_bytes(panel.sessions.encoded(dict(self.receipt, run_id=SUCCESSOR, outcome='revoked')))
+        os.utime(self.path, (100, 100))
+        self.assertEqual([row['run_id'] for row in self.history()], [SUCCESSOR, RUN])
+        self.hot.return_value = ({SESSION: LIVE}, {SESSION: {**MARKER, 'run_id': SUCCESSOR}})
+        expected = {**TARGET, 'profile': 'developer', 'outcome': 'stopped', 'recorded_at': 100000}
+        self.assertEqual(self.history(), [expected])
+        self.hot.return_value[0][SESSION] = dict(LIVE, state='recovery_required')
+        recovery = {**TARGET, 'run_id': SUCCESSOR, 'profile': 'developer', 'outcome': 'recovery_required'}
+        self.assertEqual(self.history(), [recovery, expected])
+        self.assertEqual(json.loads(self.path.read_bytes()), self.receipt)
+
+    def test_refuse_partial_or_mismatched_history_without_changing_records(self):
+        self.path.parent.mkdir()
+        for bad in [dict(self.receipt, run_id=SUCCESSOR), dict(self.receipt, settlement='prepared'),
+                    dict(self.receipt, outcome='succeeded'), dict(self.receipt, extra=True)]:
+            self.path.write_bytes(panel.sessions.encoded(bad))
+            with self.assertRaises((ValueError, panel.sessions.SessionError)):
+                self.history()
+            self.assertEqual(json.loads(self.path.read_bytes()), bad)
+
+    def test_display_limit_is_not_retention(self):
+        self.path.parent.mkdir()
+        for index in range(25):
+            run = '40000000-0000-4000-8000-%012d' % index
+            path = self.path.with_name(run)
+            path.write_bytes(panel.sessions.encoded(dict(self.receipt, run_id=run)))
+            os.utime(path, (100 + index, 100 + index))
+        rows = self.history()
+        self.assertEqual([row['recorded_at'] for row in rows], list(range(124000, 104000, -1000)))
+        self.assertEqual(len(list(self.path.parent.iterdir())), 25)
+
+
 class PaperclipAdminTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(maintenance, 'read', return_value=maintenance.INITIAL))
@@ -253,7 +313,7 @@ class PaperclipAdminTest(unittest.TestCase):
 
     def test_admin_mode_is_checked_before_any_state_or_stop(self):
         self.admin.side_effect = ValueError('administrator required')
-        for action, args in [(panel.snapshot, {}), (panel.stop, TARGET)]:
+        for action, args in [(panel.snapshot, {}), (panel.snapshot, {'view': 'history'}), (panel.stop, TARGET)]:
             with self.assertRaisesRegex(ValueError, 'administrator required'):
                 action(args)
         self.hot.assert_not_called()

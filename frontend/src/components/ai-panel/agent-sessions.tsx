@@ -4,7 +4,8 @@ import { Square } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { PanelMessage, ReadNotice, StateBadge, type PanelList } from './panel-state'
-import type { RunTarget } from '@/lib/paperclip-panel'
+import { isPaperclipHistory, paperclipRoutes, settlementLabels, type PaperclipHistory, type RunTarget } from '@/lib/paperclip-panel'
+import { request } from '@/lib/api'
 
 const sessionLabels = {
   reserved: 'Zarezerwowana',
@@ -85,7 +86,48 @@ function SessionRow({ session, onSelect }: {
   </li>
 }
 
+function SessionHistory() {
+  const [history, setHistory] = useState<PaperclipHistory | 'loading' | 'unknown'>('loading')
+  const [revision, setRevision] = useState(0)
+  useLayoutEffect(() => {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 10000)
+    let current = true
+    setHistory('loading')
+    void request<unknown>('GET', paperclipRoutes.history, undefined, undefined, controller.signal)
+      .then(reply => {
+        if (current) setHistory(isPaperclipHistory(reply) ? reply : 'unknown')
+      })
+      .catch(() => { if (current) setHistory('unknown') })
+      .finally(() => clearTimeout(timer))
+    return () => {
+      current = false
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [revision])
+
+  return <div className="space-y-2">
+    <p className="text-sm text-muted-foreground">Ostatnie 20 zapisów DevStack i sesje wymagające odzyskania.
+      Wynik zadania sprawdzisz w Paperclip po identyfikatorze uruchomienia.</p>
+    <Button type="button" size="sm" variant="outline" disabled={history === 'loading'}
+      onClick={() => setRevision(n => n + 1)}>Odśwież historię</Button>
+    {history === 'loading' ? <PanelMessage>Odczytywanie historii…</PanelMessage> :
+      history === 'unknown' ? <PanelMessage error>Nie można potwierdzić historii sesji.</PanelMessage> :
+      history.sessions.length === 0 ? <PanelMessage>Brak zakończonych sesji.</PanelMessage> :
+      <ul className="divide-y">{history.sessions.map(row => <li key={row.run_id} className="wrap-anywhere py-3 text-sm">
+        <p className="font-medium">{settlementLabels[row.outcome]} · {row.profile === 'developer' ? 'Programista' : 'Tylko odczyt'}</p>
+        <p>{row.outcome === 'recovery_required' ? 'Sprzątanie niepotwierdzone' :
+          'Sprzątanie potwierdzone · ' + new Date(row.recorded_at).toLocaleString('pl-PL')}</p>
+        <p>Projekt <code>{row.project_id}</code></p>
+        <p>Sesja <code>{row.session_id}</code></p>
+        <p>Uruchomienie <code>{row.run_id}</code></p>
+      </li>)}</ul>}
+  </div>
+}
+
 export function AgentSessions({ sessions, onRequestStop }: AgentSessionsProps) {
+  const [history, setHistory] = useState(false)
   const titleId = useId()
   const title = useRef<HTMLHeadingElement>(null)
   const cancel = useRef<HTMLButtonElement>(null)
@@ -96,7 +138,8 @@ export function AgentSessions({ sessions, onRequestStop }: AgentSessionsProps) {
 
   useLayoutEffect(() => {
     if (selected && !target) setSelected(null)
-  }, [selected, target])
+    if (sessions.state !== 'ready' && history) setHistory(false)
+  }, [selected, target, sessions.state, history])
 
   function select(session: AiSession, focus: StopFocus) {
     returnFocus.current = focus
@@ -116,7 +159,10 @@ export function AgentSessions({ sessions, onRequestStop }: AgentSessionsProps) {
     <Card>
       <CardHeader><CardTitle ref={title} id={titleId} aria-level={2} tabIndex={-1}>Sesje agentów</CardTitle></CardHeader>
       <CardContent>
-        {sessions.state !== 'ready' ? <ReadNotice read={sessions} /> : sessions.value.length === 0
+        {sessions.state === 'ready' && <Button type="button" variant="outline" size="sm" className="mb-3" onClick={() => setHistory(!history)}>
+          {history ? 'Pokaż aktywne sesje' : 'Historia sesji'}
+        </Button>}
+        {sessions.state !== 'ready' ? <ReadNotice read={sessions} /> : history ? <SessionHistory /> : sessions.value.length === 0
           ? <PanelMessage>Brak sesji agentów.</PanelMessage>
           : <ul className="divide-y">
             {sessions.value.map(session => <SessionRow key={sessionKey(session)} session={session} onSelect={onRequestStop && select} />)}

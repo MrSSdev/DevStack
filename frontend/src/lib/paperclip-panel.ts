@@ -4,6 +4,7 @@ export const paperclipPanelUrl = 'https://paperclip.local/'
 
 export const paperclipRoutes = {
   state: '/api/paperclip/admin/state',
+  history: '/api/paperclip/admin/state?view=history',
   access: '/api/paperclip/admin/access',
   stop: '/api/paperclip/admin/stop',
   maintenance: '/api/paperclip/admin/maintenance',
@@ -73,6 +74,30 @@ const runId = (value: unknown): value is string =>
   typeof value === 'string' && value !== '00000000-0000-0000-0000-000000000000' &&
   /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value)
 export const isPaperclipProjectId = runId
+
+export const settlementLabels = {
+  stopped: 'Zakończono lokalne wykonanie',
+  revoked: 'Cofnięto dostęp',
+  'timed-out': 'Upłynął czas wykonania',
+  'probe-failed': 'Kontrola wykonania nie powiodła się',
+  passed: 'Potwierdzono operację lokalną',
+  recovery_required: 'Wymaga odzyskania',
+}
+type HistoricalSession = RunTarget & { profile: 'developer' | 'read-only' } & (
+  { outcome: 'recovery_required' } |
+  { outcome: Exclude<keyof typeof settlementLabels, 'recovery_required'>; recorded_at: number }
+)
+export type PaperclipHistory = { sessions: HistoricalSession[] }
+export function isPaperclipHistory(value: unknown): value is PaperclipHistory {
+  return record(value) && Object.keys(value).length === 1 && Array.isArray(value.sessions) &&
+    value.sessions.every(row => record(row) && localId(row.project_id) && localId(row.session_id) &&
+      runId(row.run_id) && (row.profile === 'developer' || row.profile === 'read-only') &&
+      typeof row.outcome === 'string' && Object.hasOwn(settlementLabels, row.outcome) &&
+      (row.outcome === 'recovery_required' ? Object.keys(row).length === 5 :
+        Object.keys(row).length === 6 && typeof row.recorded_at === 'number' && Number.isSafeInteger(row.recorded_at) &&
+        row.recorded_at > 0 && row.recorded_at <= 8640000000000000)) &&
+    distinct(value.sessions.map(row => row.run_id))
+}
 
 export function paperclipMapping(snapshot: PaperclipSnapshot | undefined): PaperclipMapping | undefined {
   if (paperclipAdmission(snapshot)?.mode !== 'off' || snapshot?.active.state !== 'confirmed' || snapshot.active.runs.length) return

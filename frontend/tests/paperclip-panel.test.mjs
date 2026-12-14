@@ -4,7 +4,7 @@ import { createServer } from 'vite'
 
 const server = await createServer({ server: { middlewareMode: true, ws: false } })
 after(() => server.close())
-const { paperclipServiceState, selectedServiceChange, isPaperclipSnapshot, paperclipExecutionObserved, paperclipExecutionState,
+const { isPaperclipHistory, paperclipServiceState, selectedServiceChange, isPaperclipSnapshot, paperclipExecutionObserved, paperclipExecutionState,
   confirmsCapChange, confirmedStopOutcome, paperclipMapping, confirmsMapping, nativeGrantChange, confirmsNativeGrant, paperclipOwnerRecoveryAvailable, confirmsPaperclipOwnerRecovery } =
   await server.ssrLoadModule('/src/lib/paperclip-panel.ts')
 
@@ -14,6 +14,18 @@ const browserConsentControl = (candidate, integration) => {
 }
 
 const target = { project_id: 'a'.repeat(32), session_id: 'b'.repeat(32), run_id: '40000000-0000-4000-8000-000000000001' }
+test('local history separates interrupted cleanup, technical settlement and unknown task results', () => {
+  const receipt = { ...target, profile: 'developer', outcome: 'stopped', recorded_at: 1700000000000 }
+  const recovery = { ...target, profile: 'read-only', outcome: 'recovery_required' }
+  assert.ok(isPaperclipHistory({ sessions: [receipt] }))
+  assert.ok(isPaperclipHistory({ sessions: [recovery] }))
+  for (const row of [{ ...receipt, outcome: 'succeeded' }, { ...receipt, can_stop: true },
+    { ...recovery, recorded_at: 10 }, { ...receipt, run_id: 'unknown' }]) {
+    assert.equal(isPaperclipHistory({ sessions: [row] }), false)
+  }
+  assert.equal(isPaperclipHistory({ sessions: [receipt, recovery] }), false)
+})
+
 const run = { ...target, state: 'running', can_stop: true }
 const project = { project_id: target.project_id, name: 'Fixture', cap: null, access: { state: 'unknown' }, set_cap_profiles: [] }
 const snapshot = { integration: { state: 'verified' }, projects: [project], active: { state: 'confirmed', runs: [run] } }
