@@ -1631,6 +1631,116 @@ index 28e23ce4..ecd8c90e 100644
        this.#turnWaiter = { resolve, reject, timer, assistantText: "", draftId: null };
      });
      // A caller may await this promise only after another `await` of its own
+diff --git a/packages/paperclip-runner/src/native-session-runtime.test.ts b/packages/paperclip-runner/src/native-session-runtime.test.ts
+index ce3bf57d..5bbd374b 100644
+--- a/packages/paperclip-runner/src/native-session-runtime.test.ts
++++ b/packages/paperclip-runner/src/native-session-runtime.test.ts
+@@ -7136,15 +7136,36 @@ describe("executeNativeSession recovery", () => {
+         replayEvents: async () => ({ events: [], highestContiguousSourceSeq: 0 }),
+         completeRun: async () => {},
+       };
+-      const onContinuityBreak = vi.fn(async () => undefined);
++      const onContinuityBreak = vi.fn(async (_event: { confirmedPerTurnRetirement?: true }) => undefined);
++      const onSessionQuarantined = vi.fn();
++      const onSession = vi.fn();
++      const getFreshSessionHandoff = vi.fn(async () => "Earlier conversation from Paperclip");
+       const run = () => executeNativeSession({
+-        input, backend, controlPlane, onContinuityBreak,
++        input, backend, controlPlane, onContinuityBreak, onSession, onSessionQuarantined,
++        requireSessionCloseBeforeReturn: true, getFreshSessionHandoff,
+         replaceAfterConfirmedProviderStateLoss: options.confirmed,
+         runnerInstanceId: "runner-recovery", controlPlaneInstanceId: "control-recovery",
+       });
+-      return { run, startTurn, openReplacementSession, onContinuityBreak };
++      return { run, startTurn, openReplacementSession, onContinuityBreak, onSession, onSessionQuarantined, getFreshSessionHandoff };
+     }
+
++    it.each([
++      ["confirmed retirement", true, stateUnavailable, true],
++      ["missing host proof", false, stateUnavailable, false],
++      ["unclassified transport error", true, { recovered: false, reason: "connection failed" }, false],
++    ] as const)("hands off per-turn history and distinguishes %s", async (_case, confirmed, recovery, retired) => {
++      const h = harness({ confirmed, recovery, checkpoint: {
++        ...sameSessionCheckpoint(), providerRecoveryPolicy: "allow_replacement_after_resume_failure",
++      } });
++      await expect(h.run()).resolves.toMatchObject({ providerSessionId: "provider-fresh" });
++      expect(h.onContinuityBreak).toHaveBeenCalledOnce();
++      expect(h.onContinuityBreak.mock.calls[0]?.[0]?.confirmedPerTurnRetirement).toBe(retired || undefined);
++      expect(h.getFreshSessionHandoff).toHaveBeenCalledOnce();
++      expect(JSON.parse(h.startTurn.mock.calls[0]![0].message.text).task.prompt).toContain("Earlier conversation from Paperclip");
++      expect(h.onSession).toHaveBeenLastCalledWith(null);
++      expect(h.onSessionQuarantined).not.toHaveBeenCalled();
++    });
++
+     it("continues in a fresh provider session and records the continuity break", async () => {
+       const h = harness({ confirmed: true });
+       await expect(h.run()).resolves.toMatchObject({ providerSessionId: "provider-fresh" });
+diff --git a/packages/paperclip-runner/src/native-session-runtime.ts b/packages/paperclip-runner/src/native-session-runtime.ts
+index 9f134006..66ee2271 100644
+--- a/packages/paperclip-runner/src/native-session-runtime.ts
++++ b/packages/paperclip-runner/src/native-session-runtime.ts
+@@ -431,6 +431,7 @@ export interface ExecuteNativeSessionOptions {
+   }) => Promise<void> | void;
+   /** Called when exact provider recovery failed and policy opened a new provider session. */
+   onContinuityBreak?: (input: {
++    confirmedPerTurnRetirement?: true;
+     reason: string;
+     previousDriverSessionId: string;
+     previousProviderSessionId: string | null;
+@@ -2651,6 +2652,7 @@ export async function executeNativeSession(
+   let recovered = false;
+   let session: NativeSession | null = null;
+   let continuityBreak: {
++    confirmedPerTurnRetirement?: true;
+     reason: string;
+     previousDriverSessionId: string;
+     previousProviderSessionId: string | null;
+@@ -2804,6 +2806,12 @@ export async function executeNativeSession(
+         throw failure;
+       }
+       continuityBreak = {
++        // Keep both the host's termination receipt and the Runner's negative
++        // attestation. A transport failure alone never proves retirement.
++        ...(replacementAllowed && options.replaceAfterConfirmedProviderStateLoss === true &&
++          input.session.lifecyclePolicy.mode === "per_turn" &&
++          runnerProvedSavedStateGone(providerRecoveryCheckpoint, recovery, Boolean(checkpointedInterruption))
++          ? { confirmedPerTurnRetirement: true as const } : {}),
+         reason: governedWaitFollowUpLostState || confirmedStateLoss
+           ? `saved provider state is unavailable, so the follow-up continues in a fresh provider session without the earlier conversation context (${recovery.reason ?? "unknown"})`
+           : recovery.reason ?? "provider session is no longer recoverable",
+@@ -2888,11 +2896,11 @@ export async function executeNativeSession(
+   sessionOriginRunnerInstances.set(session, options.runnerInstanceId);
+   let sessionClosePromise: Promise<void> | null = null;
+   let sessionQuarantined = false;
+-  const quarantineSession = (reason: string) => {
++  const quarantineSession = (reason: string | null) => {
+     if (sessionQuarantined) return;
+     sessionQuarantined = true;
+     try {
+-      void options.onSessionQuarantined?.(reason);
++      if (reason !== null) void options.onSessionQuarantined?.(reason);
+     } catch {
+       // Diagnostics cannot prevent provider cleanup.
+     }
+@@ -2914,7 +2922,7 @@ export async function executeNativeSession(
+     sessionClosePromise = attempt;
+     return attempt;
+   };
+-  const closeSession = (quarantineReason = "session_close_started") => {
++  const closeSession = (quarantineReason: string | null = "session_close_started") => {
+     if (sessionClosePromise === null) {
+       quarantineSession(quarantineReason);
+       const firstAttempt = startSessionClose(
+@@ -3831,6 +3839,9 @@ export async function executeNativeSession(
+     if (shouldClose && options.requireSessionCloseBeforeReturn) {
+       if (!failedCleanupDeferred) {
+         closeSession(
++          // A normal per-turn close still detaches the owner and awaits cleanup.
++          executionSucceeded && !options.keepSessionOpen && !sessionQuarantined &&
++            !goalCheckpointRequiresSuspension && input.session.lifecyclePolicy.mode === "per_turn" ? null :
+           `execution_finally_close:keep=${options.keepSessionOpen === true}:succeeded=${executionSucceeded}:quarantined=${sessionQuarantined}`,
+         );
+       }
 diff --git a/packages/plugins/sandbox-providers/devstack-native/README.md b/packages/plugins/sandbox-providers/devstack-native/README.md
 new file mode 100644
 index 00000000..a8d37ea2
@@ -4490,7 +4600,7 @@ index ac39dc5e..88fc36e1 100644
      const { companyId, agentId } = await insertAgent();
      const { runId, wakeupRequestId } = await insertUnverifiableInterruptRun(companyId, agentId);
 diff --git a/server/src/__tests__/plugin-runner-task.integration.test.ts b/server/src/__tests__/plugin-runner-task.integration.test.ts
-index 515af4b2..562d2725 100644
+index 515af4b2..d3b1e1d6 100644
 --- a/server/src/__tests__/plugin-runner-task.integration.test.ts
 +++ b/server/src/__tests__/plugin-runner-task.integration.test.ts
 @@ -1,24 +1,31 @@
@@ -4504,7 +4614,7 @@ index 515af4b2..562d2725 100644
 -import { eq } from "drizzle-orm";
 -import { agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, plugins, projects } from "@paperclipai/db";
 +import { eq, sql } from "drizzle-orm";
-+import { agents, companies, createDb, type Db, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issues, plugins, projects } from "@paperclipai/db";
++import { completionContracts, issueThreadInteractions, nativeRunResults, statusDecisions, workAssessments, agents, companies, createDb, type Db, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issues, plugins, projects } from "@paperclipai/db";
  import { definePlugin } from "../../../packages/plugins/sdk/src/define-plugin.js";
  import { startWorkerRpcHost } from "../../../packages/plugins/sdk/src/worker-rpc-host.js";
  import { createRequest, parseMessage, serializeMessage, isJsonRpcResponse, isJsonRpcSuccessResponse, JsonRpcCallError } from "../../../packages/plugins/sdk/src/protocol.js";
@@ -4530,17 +4640,17 @@ index 515af4b2..562d2725 100644
  import { recoveryPostgresSupport as support, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
  const ingress = vi.hoisted(() => ({ connect: vi.fn() }));
-@@ -63,6 +70,232 @@ databaseSuite("Core plugin Runner task lifecycle", () => {
+@@ -63,6 +70,257 @@ databaseSuite("Core plugin Runner task lifecycle", () => {
    }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
    afterAll(async () => { await stopDb?.(); });
 
-+  it.each(["chat", "chat-workspace", "chat-continued", "chat-other", "chat-project", "chat-linked", "lost-chat", "no-project", "fresh", "expired", "stopped", "reassigned", "cancelling", "startup-fenced", "retiring",
++  it.each(["review", "review-stale", "review-other", "review-human", "review-inactive", "chat", "chat-workspace", "chat-continued", "chat-other", "chat-project", "chat-linked", "lost-chat", "no-project", "fresh", "expired", "stopped", "reassigned", "cancelling", "startup-fenced", "retiring",
 +    "project-moved", "project-proof-changed", "late-positive"] as const)("authorizes the exact provider submit once (%s)", async mode => {
 +    const companyId = randomUUID(), agentId = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID();
 +    const runId = randomUUID(), leaseId = randomUUID(), issueId = randomUUID();
 +    const executionWorkspaceId = mode.startsWith("chat-") ? randomUUID() : null;
 +    const chat = mode === "chat" || mode === "lost-chat" || !!executionWorkspaceId;
-+    const accepted = mode === "fresh" || mode === "chat" || mode === "chat-workspace" || mode === "chat-continued";
++    const accepted = mode === "review" || mode === "fresh" || mode === "chat" || mode === "chat-workspace" || mode === "chat-continued";
 +    const projectId = chat || mode === "no-project" ? null : randomUUID(), otherProjectId = randomUUID();
 +    const projectIds = projectId ? [projectId] : [];
 +    let leaseDeadline: number | undefined;
@@ -4556,8 +4666,33 @@ index 515af4b2..562d2725 100644
 +      ...(mode === "cancelling" ? { runtimeMode: "native" as const } : {}) });
 +    await db.insert(projects).values([{ id: projectId ?? randomUUID(), companyId, name: "Synthetic project" }, { id: otherProjectId, companyId, name: "Sibling project" }]);
 +    await db.insert(issues).values({ id: issueId, companyId, projectId, title: "Synthetic assignment",
++      // PostgreSQL increments statusVersion when the worker assignment changes.
++      ...(mode.startsWith("review") ? { statusVersion: mode === "review-stale" ? 3 : 2 } : {}),
 +      ...(chat ? { conversationAgentId: agentId, conversationUserId: randomUUID(), conversationState: "active" as const } : {}),
 +      assigneeAgentId: agentId, executionRunId: runId });
++    if (mode.startsWith("review")) {
++      const [worker] = await db.insert(agents).values({ companyId, name: "Original worker", status: "active", adapterType: "paperclip_runner" }).returning();
++      const [contract] = await db.insert(completionContracts).values({ companyId, issueId, revision: 1, schemaVersion: "paperclip.completion-contract.v1", policyVersion: "fixture",
++        risk: "low", completionAuthority: "agent", incompleteCriteriaPolicy: "block", contractJson: {}, canonicalSha256: randomUUID(), createdByActorType: "user", createdByActorId: randomUUID() }).returning();
++      const [source] = await db.insert(heartbeatRuns).values({ companyId, agentId: worker!.id, nativeIssueId: issueId, runtimeMode: "native", status: "succeeded",
++        completionContractId: contract!.id, completionContractSha256: contract!.canonicalSha256 }).returning();
++      const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId: source!.id, completionContractId: contract!.id,
++        serverFingerprint: randomUUID(), schemaStatus: "accepted", resultJson: {}, canonicalSha256: randomUUID() }).returning();
++      const [assessment] = await db.insert(workAssessments).values({ companyId, issueId, runId: source!.id, contractId: contract!.id, resultId: result!.id,
++        triggerKind: "native_result", triggerActorCompanyId: companyId, priorIssueStatus: "in_progress", priorStatusVersion: 2, policyVersion: "fixture", assessmentJson: {}, inputDigest: randomUUID() }).returning();
++      const [decision] = await db.insert(statusDecisions).values({ companyId, issueId, runId: source!.id, assessmentId: assessment!.id, decisionVersion: 1,
++        policyVersion: "fixture", fromStatus: "in_progress", toStatus: "in_review", reasonCode: "explicit_review", decisionJson: { projectedStatusVersion: 3 }, decisionDigest: randomUUID(), applicationState: "applied" }).returning();
++      const [interaction] = await db.insert(issueThreadInteractions).values({ companyId, issueId, kind: "request_confirmation", sourceRunId: source!.id,
++        addresseeAgentId: agentId, createdByAgentId: worker!.id,
++        payload: { version: 1, prompt: "Review the completed work.", target: { type: "custom", key: "native_completion_review", revisionId: decision!.id } } }).returning();
++      const contextSnapshot = { issueId, nativeReviewInteractionId: interaction!.id, nativeReviewDecisionId: decision!.id };
++      await db.update(agents).set({ status: mode === "review-inactive" ? "paused" : "active" }).where(eq(agents.id, agentId));
++      await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issueId, contextSnapshot }).where(eq(heartbeatRuns.id, runId));
++      await db.update(issues).set({ assigneeAgentId: worker!.id, status: "in_review",
++        lastStatusDecisionId: decision!.id, checkoutRunId: source!.id }).where(eq(issues.id, issueId));
++      if (mode === "review-other") await db.update(issueThreadInteractions).set({ addresseeAgentId: worker!.id }).where(eq(issueThreadInteractions.id, interaction!.id));
++      if (mode === "review-human") await db.update(issueThreadInteractions).set({ effectiveResolverPolicy: "human_only" }).where(eq(issueThreadInteractions.id, interaction!.id));
++    }
 +    await db.insert(environments).values({ id: environmentId, name: `Start ${environmentId}`, driver: "plugin", config: {} });
 +    await db.insert(plugins).values({ id: pluginId, pluginKey: pluginId, packageName: "fixture", version: "1.0.0", status: "ready", manifestJson: manifest });
 +    if (executionWorkspaceId) {
@@ -5982,13 +6117,14 @@ index ded4de1a..acf80598 100644
        return parsed;
 diff --git a/server/src/services/environment-task-start.ts b/server/src/services/environment-task-start.ts
 new file mode 100644
-index 00000000..8cc7359f
+index 00000000..18ed99ed
 --- /dev/null
 +++ b/server/src/services/environment-task-start.ts
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,178 @@
 +import { and, eq, sql } from "drizzle-orm";
-+import { environmentLeases, executionWorkspaces, heartbeatRuns, issues, plugins, projects, type Db } from "@paperclipai/db";
++import { environmentLeases, executionWorkspaces, heartbeatRuns, issues, issueThreadInteractions, plugins, projects, type Db } from "@paperclipai/db";
 +import type { WorkerHostCallContext } from "@paperclipai/plugin-sdk";
++import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-runtime/native-review-participant.js";
 +import { nativeSha256 } from "./native-runtime/canonical.js";
 +import { postgresErrorCode } from "./transient-lock-contention.js";
 +
@@ -6034,12 +6170,26 @@ index 00000000..8cc7359f
 +      const [issue] = await tx.select().from(issues)
 +        .where(and(eq(issues.companyId, companyId), eq(issues.id, scope.issueId))).for("update", { noWait: true });
 +      if (!issue || issue.projectId !== scope.projectId || issue.assigneeUserId ||
-+          issue.assigneeAgentId !== scope.agentId || (issue.executionRunId ?? issue.checkoutRunId) !== scope.runId) return false;
++          (issue.executionRunId ?? issue.checkoutRunId) !== scope.runId) return false;
 +      const [run] = await tx.select().from(heartbeatRuns)
 +        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, scope.runId))).for("update", { noWait: true });
 +      if (!run || run.status !== "running" || run.agentId !== scope.agentId ||
 +          run.resultJson?.startupCancellation || run.resultJson?.executionCancellation || run.resultJson?.cancellation ||
 +          run.resultJson?.nativeCancellation || run.resultJson?.reassignmentStopRequested) return false;
++
++      // Paperclip leaves the original worker assigned during a completion review.
++      // Keep the execution lock and recheck the native decision at dispatch.
++      const review = readNativeReviewAssignmentContext(run.contextSnapshot);
++      if (review || issue.assigneeAgentId !== scope.agentId) {
++        if (!review || !scope.projectId || run.runtimeMode !== "native" || issue.executionRunId !== run.id) return false;
++        const [request] = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions)
++          .where(and(eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issue.id),
++            eq(issueThreadInteractions.id, review.nativeReviewInteractionId))).for("share", { noWait: true });
++        if (!request || !await getNativeReviewAssignment(tx as unknown as Db, {
++          companyId, issueId: issue.id, agentId: run.agentId, contextSnapshot: run.contextSnapshot,
++          actingRunId: run.id, issueExecutionRunId: issue.executionRunId,
++        })) return false;
++      }
 +
 +      const leaseScope = and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.id, scope.leaseId),
 +        eq(environmentLeases.environmentId, scope.environmentId), eq(environmentLeases.heartbeatRunId, scope.runId),
@@ -6349,10 +6499,32 @@ index ec70cc2e..7b7f6399 100644
 +    and ${environments.id} = ${environmentId} and ${nativeDriver})`;
  }
 diff --git a/server/src/services/native-runtime/native-session-executor.ts b/server/src/services/native-runtime/native-session-executor.ts
-index f5535d2d..7592abb2 100644
+index f5535d2d..8d57145d 100644
 --- a/server/src/services/native-runtime/native-session-executor.ts
 +++ b/server/src/services/native-runtime/native-session-executor.ts
-@@ -16629,6 +16629,7 @@ export async function createRunnerdBackend(input: {
+@@ -13014,6 +13014,8 @@ async function executePaperclipNativeSessionAttempt(
+             },
+             onContinuityBreak: async (continuity) => {
+               const atMs = Date.now();
++              const continuedChat = continuity.confirmedPerTurnRetirement && input.conversationMode &&
++                usesPluginTask && !input.restartRecovery && input.getFreshSessionHandoff;
+               await trace.record({
+                 name: "provider.session.continuity_break",
+                 parentName: "native.session.execute",
+@@ -13031,6 +13033,12 @@ async function executePaperclipNativeSessionAttempt(
+                     continuity.replacementProviderSessionId ?? "unavailable",
+                 },
+               });
++              // The native loader is memoized. Keep the warning if no prior
++              // conversation can be handed to the new provider.
++              if (continuedChat && await continuedChat()) {
++                await input.onLog?.("stdout", "[paperclip-runner] Previous per-turn session closed. Paperclip Chat history is available for the new provider session.\n");
++                return;
++              }
+               await input.onLog?.(
+                 "stderr",
+                 `[paperclip-runner] provider session continuity break: exact resume failed (${continuity.reason}); old driver session=${continuity.previousDriverSessionId}, old provider session=${continuity.previousProviderSessionId ?? "unavailable"}, replacement driver session=${continuity.replacementDriverSessionId}, replacement provider session=${continuity.replacementProviderSessionId ?? "unavailable"}\n`,
+@@ -16629,6 +16637,7 @@ export async function createRunnerdBackend(input: {
    managedAiAccountEmail?: string;
    managedAiCredentialWriteback?: ManagedAiCredentialWritebackBinding;
    onTaskDispatched?: () => Promise<void> | void;
@@ -6360,7 +6532,7 @@ index f5535d2d..7592abb2 100644
    runnerExecutionTarget?: AdapterExecutionTarget | null;
    /** Resolved per-run authorization; not an independent instance setting. */
    runnerIngressAuthorized?: boolean;
-@@ -17152,6 +17153,7 @@ async function createRunnerdBackendWithinSessionClaim(
+@@ -17152,6 +17161,7 @@ async function createRunnerdBackendWithinSessionClaim(
      }
      const ownerInput: Parameters<typeof createPluginRunnerTaskOwner>[0] = { ...credentials, taskId: description.taskId,
        executionContext: input.executionContext?.pluginSupported ? input.executionContext : undefined,
