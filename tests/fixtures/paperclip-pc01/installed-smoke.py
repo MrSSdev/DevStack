@@ -1504,6 +1504,7 @@ with registry_lock():
         verify_drain(self.session, next_group)
         self.record('historical-stop-preserves-successor', issue=next_issue, run=next_run, session=self.session,
                     earlier_run=run, comment=comment, admin_http='historical-confirmed-successor-active')
+        return target
 
     def browser_stop(self, width):
         case = 'browser-stop-' + str(width)
@@ -2001,7 +2002,7 @@ else:
         change(project_a, 'developer', scopes[project_a]['revision'], services=prior[project_a]['services'])
         change(project_b, 'none', scopes[project_b]['revision'])
 
-    def run(self, completion_issue):
+    def run(self, completion_issue, history_panel):
         initial_b = (PROJECTS / B / 'pc01-marker.txt').read_bytes()
         self.denied('no-grant')
         self.denied('unmapped-project', project='unmapped')
@@ -2033,7 +2034,11 @@ else:
         self.allowed('read-write', 'create, edit and delete verified')
         self.denied('sibling-no-grant', project=B)
         self.control()
-        self.stop()
+        stopped = self.stop()
+        if history_panel:
+            # The main-branch workflow opens the native mapping panel only.
+            # Read the earlier Stop after its successor on the same grant.
+            history_panel.check_history(stopped)
         if self.browser:
             self.legacy_chat_disabled()
             for width in (320, 360):
@@ -2585,7 +2590,7 @@ def main(work, node):
             assert {row['name']: row['project_id'] for row in state['projects']} == local
             assert all(row['cap']['profile'] == 'none' and row['access'] == {'state': 'unknown'}
                        for row in state['projects'])
-            Cases(paperclip, company, agent, projects, local, late, gate, panel, browser).run(completion_issue)
+            Cases(paperclip, company, agent, projects, local, late, gate, panel, browser).run(completion_issue, native_browser)
             if browser:
                 browser.finish(Path(os.environ['PC01_EVIDENCE_DIR']) / 'browser.json')
     finally:
