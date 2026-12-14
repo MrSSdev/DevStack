@@ -382,14 +382,24 @@ const fs = require('node:fs');
     receipt = grant('developer')
     result = subprocess.run(command(receipt, '/bin/bash', '.programmer/programmer-workspace.sh',
                                     sibling, private), stdin=subprocess.DEVNULL, timeout=1000)
+    if result.returncode:
+        print(f'Programmer workload returned {result.returncode} before persistence checks', file=sys.stderr, flush=True)
     assert grant_cli('status', receipt['session_id'])['state'] == 'authorized'
     support['session_cleanup'](receipt['session_id'])
-    with sqlite3.connect(f'file:{project}/database/database.sqlite?mode=ro', uri=True) as db:
-        assert db.execute('SELECT name FROM users WHERE email=?',
-                          ('persistence@example.test',)).fetchone() == ('Persistent Fixture',)
-        if result.returncode == 0:
+    try:
+        with sqlite3.connect(f'file:{project}/database/database.sqlite?mode=ro', uri=True) as db:
             assert db.execute('SELECT name FROM users WHERE email=?',
-                              ('programmer@example.test',)).fetchone() == ('Programmer Saved',)
+                              ('persistence@example.test',)).fetchone() == ('Persistent Fixture',)
+            if result.returncode == 0:
+                assert db.execute('SELECT name FROM users WHERE email=?',
+                                  ('programmer@example.test',)).fetchone() == ('Programmer Saved',)
+    except (sqlite3.Error, AssertionError) as error:
+        if result.returncode:
+            raise AssertionError(
+                f'Programmer workload returned {result.returncode} before SQLite verification. '
+                'See the first failing workspace stage above.'
+            ) from error
+        raise
     persisted = """set -eu
 test -s .env && test -s database/database.sqlite
 test -s public/build/manifest.json && test -s vendor/autoload.php

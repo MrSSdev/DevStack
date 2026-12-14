@@ -2,7 +2,12 @@
 # Executed by the installed Programmer terminal, entirely in its granted checkout.
 set -Eeuo pipefail
 stage=entry
-trap 'echo "Programmer failure during $stage at line $LINENO" >&2' ERR
+fail_stage() {
+  local line=${BASH_LINENO[0]}
+  echo "::error file=tests/programmer-workspace.sh,line=$line::Programmer failure during $stage at line $line (exit $1)" >&2
+  exit "$1"
+}
+trap 'fail_stage "$?"' ERR
 [[ $PWD == /workspace && $HOME == /tmp/home && $(id -u) != 0 ]]
 python3 - <<'CHECK'
 import os
@@ -22,10 +27,10 @@ test ! -e /root
 test ! -e "$1"
 test ! -e "$2"
 for outside in devstack.local devstack.test programmer-neighbor.test; do
-  if getent hosts "$outside"; then exit 1; fi
+  if getent hosts "$outside"; then fail_stage 1; fi
 done
 for panel in devstack.local devstack.test; do
-  if curl --silent --max-time 2 "https://$panel/api/session" >/dev/null; then exit 1; fi
+  if curl --silent --max-time 2 "https://$panel/api/session" >/dev/null; then fail_stage 1; fi
 done
 test -z "${SSH_AUTH_SOCK:-}${GITHUB_TOKEN:-}${GH_TOKEN:-}"
 grep -Fq '/run/programmer/browser.cjs' .agents/skills/devstack-playwright/SKILL.md
@@ -120,11 +125,11 @@ for ((attempt=0; attempt<100; attempt++)); do
   fi
   sleep .2
 done
-if ! $ready; then cat /tmp/{php,vite}.log; exit 1; fi
+if ! $ready; then cat /tmp/{php,vite}.log; fail_stage 1; fi
 # Even an explicit address for the owned neighboring fixture reaches only
 # this session's TLS listener, which accepts its registered name.
 if curl --silent --max-time 3 --resolve programmer-neighbor.test:443:127.0.0.1 \
-    https://programmer-neighbor.test/ >/dev/null; then exit 1; fi
+    https://programmer-neighbor.test/ >/dev/null; then fail_stage 1; fi
 devstack-mail search --to outside-mailbox@example.test | python3 -c 'import json,sys; assert json.load(sys.stdin)["messages"] == []'
 devstack-mail search --to programmer@example.test --subject 'Neighbor only' | python3 -c 'import json,sys; assert json.load(sys.stdin)["messages"] == []'
 echo 'PASS: host message and same-recipient neighbor message outside the session mailbox'
@@ -148,7 +153,7 @@ playwright test --config .programmer/playwright.config.cjs || {
   for info in /proc/self/attr/current /proc/sys/kernel/apparmor_restrict_unprivileged_userns /proc/sys/user/max_user_namespaces; do
     if [[ -r $info ]]; then printf '%s ' "$info"; cat "$info"; echo; fi
   done
-  exit 1
+  fail_stage 1
 }
 stage=mail
 devstack-mail wait --to programmer@example.test --subject 'Reset Password Notification' --timeout 15 > /tmp/delivery.json
