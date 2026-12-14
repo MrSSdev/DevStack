@@ -383,11 +383,18 @@ class InstalledPanel:
         select.select_option(project)
         expect(mapping_region.get_by_text('Najpierw cofnij dostęp Paperclip do wybranego projektu.')).to_be_visible()
         expect(mapping_region.get_by_role('button', name='Usuń powiązanie')).to_have_count(0)
+        # GET always includes the service list. The profile-only POST receipt
+        # deliberately carries just the selected profile and its revision.
+        saved = {**cap, 'services': []}
+        assert {row['project_id']: row['cap'] for row in state()['projects']} == {project: saved}
         mutate_mapping(other_remote, other)
         caps = {row['project_id']: row['cap'] for row in state()['projects']}
-        assert caps[project] == cap and caps[other]['profile'] == 'none' and permit() == granted
+        assert caps[project] == saved
+        assert caps[other]['profile'] == 'none' and caps[other]['services'] == []
+        assert permit() == granted
         mutate_mapping(None, other)
-        assert [row['cap'] for row in state()['projects']] == [cap] and permit() == granted
+        assert {row['project_id']: row['cap'] for row in state()['projects']} == {project: saved}
+        assert permit() == granted
         self.no_active_paperclip_sessions()
         revoked = self.change_cap({'project_id': project, 'profile': 'none', 'previous_revision': cap['revision']}, 320)
         assert revoked['drain'] == 'confirmed' and permit() is None
