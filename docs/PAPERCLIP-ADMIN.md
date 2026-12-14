@@ -21,7 +21,15 @@ confirm **Zablokuj lokalnie i zatrzymaj sesje**, withdraw any caps for
 previously mapped projects, select the local project and paste the UUID. Save
 the mapping, select **Zdejmij lokalną blokadę DevStack**, set the requested
 cap, then activate the native permit. The local DevStack controls do not pause
-or resume the separate Paperclip queue. Mapping alone does not grant filesystem
+or resume the separate Paperclip queue. When the local gate is open, follow
+**Sprawdź kolejkę i potwierdź wznowienie w Paperclip**. On a matching Paperclip
+build, sign in as the instance administrator. The page reads the queue status
+without resuming work. For a manual hold, **Potwierdzam wznowienie kolejki**
+can release queued work across all projects. This leaves project permissions,
+paused agents and service maintenance unchanged. If confirmation fails, refresh
+the queue status before making another decision. Older builds lack this view.
+
+Mapping alone does not grant filesystem
 or tool access; native Core still verifies the actual company, project, issue,
 agent and run.
 

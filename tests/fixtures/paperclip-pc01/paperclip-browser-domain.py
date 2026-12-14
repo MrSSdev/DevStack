@@ -232,8 +232,36 @@ def assert_board(browser_endpoint, company_id, password, chromium=None, *, ca, d
                 assert_event_upgrade_origins(
                     browser_endpoint, disallowed_origin, ca, path, context.cookies(browser_origin + path),
                 )
+                if os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
+                    assert_queue_release(page, browser_origin)
         finally:
             browser.close()
+
+
+def assert_queue_release(page, browser_origin):
+    # Only this disposable, migrated instance has a synthetic admin and an empty queue.
+    manual = page.evaluate("""async () => {
+        const path = '/api/instance/task-drain';
+        const status = await fetch(path);
+        if (!status.ok || (await status.json()).draining !== false) return false;
+        const result = await fetch(path, { method: 'POST', headers: {'Content-Type': 'application/json'},
+            body: '{}', redirect: 'error' });
+        return result.ok;
+    }""")
+    require(manual, "could not hold the empty fixture queue")
+    releases = []
+    page.on("request", lambda req: releases.append(True) if req.method == "DELETE"
+            and urlsplit(req.url).path == "/api/instance/task-drain" else None)
+    page.goto(browser_origin + "/instance/task-queue", wait_until="domcontentloaded", timeout=15_000)
+    confirm = page.get_by_role("button", name="Potwierdzam wznowienie kolejki", exact=True)
+    confirm.wait_for(timeout=15_000)
+    require(not releases, "opening the queue must not resume it")
+    confirm.click()
+    page.get_by_role("status").filter(has_text="Kolejka została wznowiona").wait_for(timeout=10_000)
+    require(len(releases) == 1 and page.evaluate("""async () => {
+        const result = await fetch('/api/instance/task-drain');
+        return result.ok && (await result.json()).draining === false;
+    }"""), "expected exactly one confirmed release of the synthetic queue")
 
 
 class UnitTests(unittest.TestCase):

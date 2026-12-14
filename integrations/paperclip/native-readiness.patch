@@ -4853,18 +4853,35 @@ index a89ee6e1..b1100ffc 100644
    });
 
 diff --git a/server/src/routes/instance-settings.ts b/server/src/routes/instance-settings.ts
-index 260d5072..127ac56f 100644
+index 260d5072..8215f325 100644
 --- a/server/src/routes/instance-settings.ts
 +++ b/server/src/routes/instance-settings.ts
-@@ -1,6 +1,6 @@
+@@ -1,6 +1,7 @@
  import type { IdleDeadlineOwners } from "../services/idle-deadline-types.js";
  import { verifiedCloudControlClaims, verifiedIdleCapabilities } from "../middleware/cloud-control.js";
 -import { trackIdleWork } from "../services/task-admission.js";
-+import { withTaskDrainTransition } from "../services/task-admission.js";
++import { createHash } from "node:crypto";
++import { readOperatorTaskDrainGeneration, withTaskDrainTransition } from "../services/task-admission.js";
  import { Router, type Request, type RequestHandler } from "express";
  import { companies, type Db } from "@paperclipai/db";
  import {
-@@ -108,31 +108,6 @@ function assertCanManageExperimentalSettings(req: Request) {
+@@ -89,6 +90,15 @@ function publishActivitiesBestEffort(publications: ActivityPublication[], action
+   }
+ }
+
++// A browser confirmation belongs to one manual hold and one signed-in admin.
++// Never send the Runner qualification generation or a maintenance owner ID.
++function operatorReviewRevision(req: Request): string | null {
++  assertCanManageInstanceSettings(req);
++  if (req.actor.source !== "session" || !req.actor.userId) throw forbidden("Sign in as an instance admin");
++  const generation = readOperatorTaskDrainGeneration();
++  return generation ? createHash("sha256").update(JSON.stringify([req.actor.userId, generation])).digest("hex") : null;
++}
++
+ function assertCanManageInstanceSettings(req: Request) {
+   assertBoard(req);
+   if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) {
+@@ -108,31 +118,6 @@ function assertCanManageExperimentalSettings(req: Request) {
    assertCanManageInstanceSettings(req);
  }
 
@@ -4896,6 +4913,37 @@ index 260d5072..127ac56f 100644
  export function instanceSettingsRoutes(
    db: Db,
    pluginWorkers?: PluginWorkerManager,
+@@ -304,6 +289,14 @@ export function instanceSettingsRoutes(
+
+   const readTaskDrainStatus: RequestHandler = async (req, res) => {
+     assertBoardOrgAccess(req);
++    if (req.query.operatorReview === "1") {
++      const revision = operatorReviewRevision(req);
++      const status = heartbeat.getTaskDrainStatus();
++      res.set("Cache-Control", "no-store").json({
++        draining: status.draining, revision: status.draining && !status.ownerId ? revision : null,
++      });
++      return;
++    }
+     if (req.query.upgradeReadiness === "1") {
+       // This covers all companies and must not expose instance-wide work to a member.
+       assertCanManageInstanceSettings(req);
+@@ -432,7 +425,14 @@ export function instanceSettingsRoutes(
+     // queued transition.
+     const wasActive = await withTaskDrainTransition(async () => {
+       const priorStatus = heartbeat.getTaskDrainStatus();
+-      if ((priorStatus.ownerId || req.query.ownerId !== undefined) &&
++      // Older versions reject this reserved non-UUID ownerId. A stale browser
++      // must never turn a conditional release into an unconditional DELETE.
++      if (req.query.ownerId === "operator-review") {
++        const revision = operatorReviewRevision(req);
++        if (!priorStatus.draining || priorStatus.ownerId || !revision || req.body?.revision !== revision) {
++          throw conflict("Operator task drain changed");
++        }
++      } else if ((priorStatus.ownerId || req.query.ownerId !== undefined) &&
+           (typeof req.query.ownerId !== "string" || req.query.ownerId !== priorStatus.ownerId)) {
+         throw conflict("Task drain ownership changed");
+       }
 diff --git a/server/src/routes/openapi.ts b/server/src/routes/openapi.ts
 index 3d135aac..74c75486 100644
 --- a/server/src/routes/openapi.ts
@@ -6148,3 +6196,132 @@ index 4c910b47..5fb9e586 100644
      "packages/shared/src/validators/project.ts": "6ea168f5faf3161e6004ea47274f60634c77b219",
      "packages/shared/src/validators/provider-trace.ts": "b38b6200a2e51513f5dca0f8b008f2fe68175e82",
      "packages/shared/src/validators/resource-memberships.ts": "b124ac8a8f24b4dbb03ae82bcc87541f6b4ecdfd",
+diff --git a/server/src/__tests__/instance-settings-routes.test.ts b/server/src/__tests__/instance-settings-routes.test.ts
+index e9250eea..b2bf9a99 100644
+--- a/server/src/__tests__/instance-settings-routes.test.ts
++++ b/server/src/__tests__/instance-settings-routes.test.ts
+@@ -1066,6 +1066,39 @@ describe("instance settings routes", () => {
+       expect(mockReadIdleSleepSafety).not.toHaveBeenCalled();
+     });
+
++    it("only releases the manual drain reviewed in the signed-in admin session", async () => {
++      const { startTaskDrain, stopTaskDrain } = await import("../services/task-admission.js");
++      const review = "/api/instance/task-drain?operatorReview=1";
++      const release = "/api/instance/task-drain?ownerId=operator-review";
++      const app = createApp(adminActor);
++      mockHeartbeatService.getTaskDrainStatus.mockReturnValue(idleStatus);
++      await request(createApp(nonAdminActor)).get(review).expect(403);
++      await request(createApp({ ...adminActor, source: "board_key" })).get(review).expect(403);
++      await request(app).get(review).expect(200, { draining: false, revision: null });
++      try {
++        startTaskDrain();
++        mockHeartbeatService.getTaskDrainStatus.mockReturnValue({ ...idleStatus, draining: true });
++        const first = (await request(app).get(review).expect(200)).body;
++        expect(first.revision).toMatch(/^[a-f0-9]{64}$/);
++        await request(createApp({ ...adminActor, userId: "other" })).delete(release).send(first).expect(409);
++        await request(app).delete(release).send({}).expect(409);
++        startTaskDrain();
++        await request(app).delete(release).send(first).expect(409);
++        const current = (await request(app).get(review).expect(200)).body;
++        expect(mockHeartbeatService.stopTaskDrain).not.toHaveBeenCalled();
++        await request(app).delete(release).send({ revision: current.revision }).expect(200, { wasActive: true });
++        expect(mockHeartbeatService.stopTaskDrain).toHaveBeenCalledOnce();
++        expect(mockHeartbeatService.resumeQueuedRunsAfterDrain).toHaveBeenCalledOnce();
++        const idle = startTaskDrain({ purpose: "idle" });
++        mockHeartbeatService.getTaskDrainStatus.mockReturnValue({ ...idleStatus, draining: true, ownerId: idle.ownerId });
++        await request(app).get(review).expect(200, { draining: true, revision: null });
++        await request(app).delete(release).send(current).expect(409);
++        expect(mockHeartbeatService.stopTaskDrain).toHaveBeenCalledOnce();
++      } finally {
++        stopTaskDrain();
++      }
++    });
++
+     it("restricts the on-demand upgrade report to instance operators and does not start a drain", async () => {
+       mockHeartbeatService.getTaskDrainStatus.mockReturnValue(idleStatus);
+       mockHeartbeatService.readUpgradeReadiness.mockResolvedValue({ version: 1, ready: true, activeRuns: 1 });
+diff --git a/ui/src/App.tsx b/ui/src/App.tsx
+index 89d48bd1..f3c8b8ca 100644
+--- a/ui/src/App.tsx
++++ b/ui/src/App.tsx
+@@ -1,5 +1,6 @@
+ import { AnnouncementVisitProvider } from "./context/AnnouncementVisitContext";
+ import { useCoordinatorWorkspaceEnabled } from "./hooks/useCoordinatorWorkspaceEnabled";
++import { TaskQueue } from "./pages/TaskQueue";
+ import { AgentChats } from "./pages/AgentChats";
+ import { lazy, Suspense, useEffect, type ReactNode } from "react";
+ import type { ToolConnectionCredentialSource } from "@paperclipai/shared";
+@@ -825,6 +826,7 @@ export function App() {
+           <Route element={<ShellConfigurationGate loaded={streamlinedUiLoaded} allowPendingTaskDetail={classicStreamlinedUiLoaded && !coordinatorWorkspaceLoaded} />}>
+           <Route index element={<CompanyRootRedirect />} />
+           <Route path="onboarding" element={<OnboardingRoutePage />} />
++          <Route path="instance/task-queue" element={<TaskQueue />} />
+           <Route path="instance" element={<LegacySettingsRedirect />} />
+           <Route path="instance/settings" element={<LegacySettingsRedirect />} />
+           <Route path="instance/settings/*" element={<LegacySettingsRedirect />} />
+diff --git a/ui/src/pages/TaskQueue.tsx b/ui/src/pages/TaskQueue.tsx
+new file mode 100644
+index 00000000..1053bffc
+--- /dev/null
++++ b/ui/src/pages/TaskQueue.tsx
+@@ -0,0 +1,60 @@
++import { useEffect, useRef, useState } from "react";
++import { api } from "../api/client";
++import { Button } from "@/components/ui/button";
++
++type Review = { draining: boolean; revision: string | null };
++const path = "/instance/task-drain";
++const review = path + "?operatorReview=1";
++
++function valid(value: Review) {
++  return typeof value?.draining === "boolean" && (value.revision === null ||
++    (value.draining && typeof value.revision === "string" && /^[a-f0-9]{64}$/.test(value.revision)));
++}
++
++export function TaskQueue() {
++  const [revision, setRevision] = useState<string | null>(null);
++  const [message, setMessage] = useState("Sprawdzanie stanu kolejki…");
++  const pending = useRef(false);
++
++  useEffect(() => {
++    const controller = new AbortController();
++    const { signal } = controller;
++    api.get<Review>(review, { signal }).then((state) => {
++      if (signal.aborted) return;
++      if (!valid(state)) throw new Error();
++      setRevision(state.revision);
++      setMessage(!state.draining ? "Kolejka nie jest wstrzymana." : state.revision
++        ? "Operator wstrzymał kolejkę. Po wznowieniu mogą ruszyć oczekujące zadania ze wszystkich projektów tej instancji."
++        : "Trwa przerwa serwisowa. Z tego widoku nie można jej zakończyć.");
++    }).catch(() => {
++      if (!signal.aborted) setMessage("Nie udało się potwierdzić stanu kolejki. Wymagane jest zalogowanie jako administrator instancji.");
++    });
++    return () => controller.abort();
++  }, []);
++
++  async function resume() {
++    if (!revision || pending.current) return;
++    pending.current = true;
++    setRevision(null);
++    setMessage("Sprawdzanie wyniku wznowienia…");
++    try {
++      const result = await api.deleteWithBody<{ wasActive: boolean }>(path + "?ownerId=operator-review", { revision });
++      if (result?.wasActive !== true) throw new Error();
++      const state = await api.get<Review>(review);
++      if (!valid(state) || state.draining) throw new Error();
++      setMessage("Kolejka została wznowiona. Stan poszczególnych zadań sprawdzisz w projektach.");
++    } catch {
++      setMessage("Nie potwierdzono wznowienia. Odśwież stan kolejki przed kolejną decyzją.");
++    }
++  }
++
++  return (
++    <main className="mx-auto max-w-lg space-y-4 p-6">
++      <h1 className="text-xl font-semibold">Kolejka zadań Paperclip</h1>
++      <p role="status">{message}</p>
++      {revision && <Button onClick={resume}>Potwierdzam wznowienie kolejki</Button>}
++      <p><a className="underline" href="/instance/task-queue">Odśwież stan kolejki</a></p>
++      <a className="underline" href="/">Wróć do Paperclip</a>
++    </main>
++  );
++}

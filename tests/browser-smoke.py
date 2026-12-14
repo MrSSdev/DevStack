@@ -1236,6 +1236,8 @@ with pilot.registry_lock():
         expect(models).to_contain_text('Stan nieznany')
         expect(admission).to_contain_text('Wstrzymane, zatrzymanie potwierdzone')
         expect(panel.get_by_text('Paperclip może nadal osobno wstrzymywać swoją kolejkę.')).to_be_visible()
+        queue = panel.get_by_role('link', name=re.compile(r'^Sprawdź kolejkę'))
+        expect(queue).to_have_count(0)
         unblock = panel.get_by_role('button', name='Zdejmij lokalną blokadę DevStack', exact=True)
         expect(unblock).to_have_count(0)
         result['admission']['action'] = 'enable'
@@ -1245,6 +1247,9 @@ with pilot.registry_lock():
         self.assertEqual(changes, [])
         dialog.get_by_role('button', name='Potwierdź zdjęcie lokalnej blokady', exact=True).click()
         expect(admission).to_contain_text('Brak lokalnej blokady')
+        expect(queue).to_have_attribute('href', 'https://paperclip.local/instance/task-queue')
+        expect(queue).to_have_attribute('target', '_blank')
+        expect(queue).to_have_attribute('rel', 'noopener noreferrer')
         expect(self.page.get_by_text('Zdjęto lokalną blokadę DevStack. Nie zmieniono kolejki Paperclip.', exact=True)).to_be_visible()
         self.assertEqual(changes, [(True, {'action': 'enable', 'previous_revision': 'a' * 32})])
 
@@ -1259,6 +1264,7 @@ with pilot.registry_lock():
         expect(execution).to_contain_text('Wykonanie potwierdzone')
         expect(models).to_contain_text('Stan nieznany')
         expect(admission).to_contain_text('Wstrzymane, zatrzymanie niepotwierdzone')
+        expect(queue).to_have_count(0)
         expect(panel.get_by_role('button', name='Ponów zatrzymanie sesji w DevStack')).to_be_visible()
         self.assertTrue(self.page.evaluate('document.documentElement.scrollWidth <= window.innerWidth'))
 

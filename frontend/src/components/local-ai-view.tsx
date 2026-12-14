@@ -245,6 +245,10 @@ export function LocalAiView({ csrf }: { csrf: string }) {
         <p className="text-sm text-muted-foreground">
           Ta blokada dotyczy tylko uruchomień w DevStack. Paperclip może nadal osobno wstrzymywać swoją kolejkę.
         </p>
+        {admission?.mode === 'open' && <a className="inline-flex min-h-11 items-center text-sm font-medium underline underline-offset-4 focus-visible:ring-2"
+          href={paperclipPanelUrl + 'instance/task-queue'} target="_blank" rel="noopener noreferrer">
+          Sprawdź kolejkę i potwierdź wznowienie w Paperclip<span className="sr-only"> (nowa karta)</span>
+        </a>}
         {admissionChange && <Button type="button" variant="outline" size="sm" disabled={pending}
           className="h-auto min-h-8 max-w-full whitespace-normal py-1" onClick={() => setAdmissionSelection(admissionChange)}>
           {admissionChange.action === 'enable' ? 'Zdejmij lokalną blokadę DevStack' : admission?.mode === 'draining' ?
