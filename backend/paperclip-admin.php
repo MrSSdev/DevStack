@@ -240,7 +240,7 @@ function devstack_paperclip_mapping(array $body, ?string $origin, callable $resp
     }
     $error = match ($result['state'] ?? null) {
         'stale' => 'Powiązanie lub blokada zmieniły się. Odśwież panel.',
-        'blocked' => 'Wstrzymaj uruchomienia i cofnij uprawnienia dla wszystkich powiązanych projektów przed zmianą.',
+        'blocked' => 'Zmiana powiązania jest zablokowana. Odśwież panel i sprawdź stan lokalnej blokady oraz dostęp do wybranego projektu.',
         'duplicate' => 'Ten UUID Paperclip jest już powiązany z innym projektem DevStack.',
         default => null,
     };

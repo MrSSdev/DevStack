@@ -75,6 +75,10 @@ const runId = (value: unknown): value is string =>
   /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value)
 export const isPaperclipProjectId = runId
 
+export function paperclipSessionAccess(profile: unknown) {
+  return profile === 'developer' ? 'Odczyt i zapis' : profile === 'read-only' ? 'Tylko odczyt' : 'Nieznany'
+}
+
 export const settlementLabels = {
   stopped: 'Zakończono lokalne wykonanie',
   revoked: 'Cofnięto dostęp',

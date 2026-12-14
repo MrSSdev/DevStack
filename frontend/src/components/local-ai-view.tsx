@@ -7,7 +7,7 @@ import { PanelMessage, ReadNotice, StateBadge, type UnavailableRead } from './ai
 import { PaperclipAccess } from './ai-panel/paperclip-access'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { request, runOperation } from '@/lib/api'
-import { paperclipAdmission, paperclipExecutionState, paperclipPanelUrl, confirmsAdmission, selectedServiceChange, capChangeNeedsDrain, confirmsCapChange, confirmsNativeGrant, nativeGrantChange, confirmedStopOutcome, isPaperclipSnapshot, paperclipRoutes, samePaperclipRun,
+import { paperclipSessionAccess, paperclipAdmission, paperclipExecutionState, paperclipPanelUrl, confirmsAdmission, selectedServiceChange, capChangeNeedsDrain, confirmsCapChange, confirmsNativeGrant, nativeGrantChange, confirmedStopOutcome, isPaperclipSnapshot, paperclipRoutes, samePaperclipRun,
   paperclipMapping, isPaperclipProjectId, confirmsMapping,
   type AdmissionChange, type MappingChange, type PaperclipSnapshot, type ProjectCapChange, type RunTarget } from '@/lib/paperclip-panel'
 
@@ -203,7 +203,7 @@ export function LocalAiView({ csrf }: { csrf: string }) {
       id: run.session_id,
       run: { project_id: run.project_id, session_id: run.session_id, run_id: run.run_id },
       agentName: run.project_id === null ? 'Paperclip Chat' : 'Paperclip',
-      profileName: run.profile === 'developer' ? 'Programista' : run.profile === 'read-only' ? 'Tylko odczyt' : 'Nieznany',
+      profileName: paperclipSessionAccess(run.profile),
       executorName: run.executor === 'native_runner' ? 'Paperclip Runner' : 'Niepotwierdzony',
       projectName: run.project_id === null ? 'Bez dostępu do projektów' :
         state.value.projects.find(project => project.project_id === run.project_id)?.name ?? run.project_id,
@@ -276,7 +276,7 @@ export function LocalAiView({ csrf }: { csrf: string }) {
         <section className="space-y-2 border-t pt-3" aria-label="Powiązanie projektu Paperclip">
           <h3 className="text-sm font-semibold">Powiązanie projektu Paperclip</h3>
           {!mapping ? <p className="text-sm text-muted-foreground">Aby zmienić powiązanie, włącz lokalną blokadę DevStack i zakończ aktywne sesje.</p> :
-          mapping.needs_revoke ? <p className="text-sm text-muted-foreground">Najpierw cofnij uprawnienia Paperclip dla wszystkich dotychczas powiązanych projektów.</p> :
+          mapping.needs_revoke ? <p className="text-sm text-muted-foreground">Zmiana powiązań jest zablokowana. Sprawdź stan sesji oraz przydziałów Paperclip i odśwież panel.</p> :
           mapping.projects.length === 0 ? <p className="text-sm text-muted-foreground">Nie ma jeszcze gotowego, izolowanego projektu Laravel z SQLite lub MariaDB.</p> :
           <form className="space-y-2" onSubmit={event => { event.preventDefault(); changeMapping(uuid) }}>
             <label className="block space-y-1 text-sm">
