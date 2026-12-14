@@ -21,15 +21,19 @@ test('Laravel form, Vite and signed link in the private session', async () => {
     stage('form');
     expect(await run('open', { path: '/native-form' })).toMatch(/^TLS/);
     const file = 'resources/css/app.css';
-    const original = fs.readFileSync(file);
+    const original = fs.readFileSync(file, 'utf8');
     const state = () => run('state', { css: '--native-paperclip' });
     stage('styles');
     await expect.poll(async () => (await state()).css).toBe('ready');
+    stage('websocket');
+    await expect.poll(() => fs.existsSync('/tmp/native-vite-connected')).toBe(true);
     const before = await state();
     expect(before.secure && before.sandbox).toBe(true);
     try {
       stage('hmr');
-      fs.appendFileSync(file, '\n:root { --native-paperclip: hot; }\n');
+      fs.writeFileSync(file, original.replace('--native-paperclip: ready;', '--native-paperclip: hot;'));
+      await expect.poll(async () => (await state()).updates).toBeGreaterThan(before.updates);
+      stage('css');
       await expect.poll(async () => (await state()).css).toBe('hot');
       const hot = await state();
       expect(hot.created).toBe(before.created);

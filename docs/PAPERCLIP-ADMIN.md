@@ -108,6 +108,12 @@ Read-only has neither service. The browser has its own profile, network and
 lifetime bound to the executor. Use the existing Playwright helper at
 `/run/programmer/browser.cjs` and the assigned HTTPS project origin.
 
+For Vite HMR, keep the server on private loopback port 5173. With the
+project domain in `host`, set the asset origin to `https://${host}:5174` and
+`server.cors.origin` to the page origin `https://${host}`. The Laravel Vite
+plugin can otherwise reuse the asset origin for CORS. The stylesheet may
+load while the browser blocks the HMR client module. Use WSS on port 5174.
+
 For a disposable Laravel project without cached configuration, start
 `php -S 127.0.0.1:8000 -t public /run/programmer/laravel-router.php` inside
 that execution. Only with private mail selected does this development router
