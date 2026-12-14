@@ -93,16 +93,32 @@ def main():
         owner.qualification_deadline = lambda admission: min(deadline(admission), time.monotonic() + 0.6)
 
     children = []
+    probes = []
+    attempts = 0
     popen = subprocess.Popen
     refuse_first_spawn = mode in ('spawn-refused', 'spawn-eagain')
 
     def spawn(*args, **kwargs):
-        nonlocal refuse_first_spawn
+        nonlocal refuse_first_spawn, attempts
         # The real systemd owner drops credentials. This fixture already runs
         # unprivileged and cannot call setgroups(2).
         for key in ('user', 'group', 'extra_groups'):
             kwargs.pop(key, None)
+        # The preflight precedes staging and is not the qualification
+        # launch. Exercise the real binary and target failures at exec.
+        if args[0] == [str(runner), 'reap-lineage', '--capabilities']:
+            if 'CODEX_HOME' in kwargs['env'] or (kwargs['cwd'] / 'codex' / 'auth.json').exists():
+                raise ValueError('Runner probe after credential staging')
+            probe = popen(*args, **kwargs)
+            probes.append(probe)
+            return probe
+        if args[0][1] == '--projectless-qualification':
+            attempts += 1
+            if len(probes) != attempts or probes[-1].poll() != 0:
+                raise ValueError('Missing successful preflight')
         if refuse_first_spawn:
+            if args[0][1] != '--projectless-qualification':
+                raise ValueError('Expected qualification launch')
             refuse_first_spawn = False
             if mode == 'spawn-eagain':
                 raise BlockingIOError(errno.EAGAIN, 'Synthetic fork unavailable')
@@ -116,7 +132,7 @@ def main():
 
     def processes_drained():
         nonlocal denied_post_drain
-        if any(child.poll() is None for child in children):
+        if any(child.poll() is None for child in children + probes):
             raise ValueError('Fixture Runner is still alive')
         if mode == 'post-drain-unconfirmed' and not denied_post_drain:
             record = owner.load_qualification_record()
@@ -161,6 +177,9 @@ def main():
             with peer:
                 owner.serve(peer, settings)
     processes_drained()
+    refused = mode in ('spawn-refused', 'spawn-eagain')
+    if refuse_first_spawn or len(probes) != attempts or len(children) != 2 * (attempts - int(refused)):
+        raise RuntimeError('Expected one successful capability probe per qualification attempt')
     resources = sum(path.name != owner.QUALIFICATION_RECORD for path in owner.RUNTIME.iterdir())
     if resources:
         raise RuntimeError('Fixture owner did not preserve the expected settlement state')
