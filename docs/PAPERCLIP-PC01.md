@@ -171,7 +171,12 @@ own exclusive names. Admission checks free blocks and inodes for settlement
 and uses exclusive creation, without enumerating or expiring prior claims.
 The single settlement scratch file is reused under the registry lock.
 
-On insufficient capacity, restore disk headroom outside the ledger. Verify
+For a refused native `request_start`, the existing protected
+`devstack.native-runner-admission` event reports `start_ledger_capacity`
+for insufficient space, inodes or quota and `start_ledger_storage` for
+a storage or protection failure. No file names or system errors are sent
+to the provider. Restore disk headroom outside the ledger or resolve the
+storage failure before admitting another task. Verify
 the affected run before scheduling new work. Never remove a claim or retry
 an ambiguous dispatch. Preserve this ledger across restarts and upgrades
 for the entire life of the connected instance.

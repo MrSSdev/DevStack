@@ -703,6 +703,12 @@ with socket.socket() as listener:
                     self.assertEqual(call('request_start', start), error)
                     event('request_start', 'start_reservation', 'busy')
                     self.assertIsNone(target.reservation)
+                    for error_type, phase in ((installed.LedgerFull, 'start_ledger_capacity'),
+                                              (installed.LedgerUnavailable, 'start_ledger_storage')):
+                        reserve.side_effect = error_type('synthetic-private-ledger-details')
+                        self.assertEqual(call('request_start', start), error)
+                        event('request_start', phase, 'refused')
+                        self.assertIsNone(target.reservation)
                     reserve.reset_mock(side_effect=True)
                     self.assertEqual(call('request_start', start), {'id': 1, 'result': {
                         'generation': start['gate']['generation'],

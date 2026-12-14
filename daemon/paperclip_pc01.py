@@ -65,6 +65,14 @@ class Refused(ValueError):
     pass
 
 
+class LedgerUnavailable(Refused):
+    pass
+
+
+class LedgerFull(LedgerUnavailable):
+    pass
+
+
 def admission_time_left(deadline):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -607,7 +615,7 @@ def ledger_path(run_id):
 
 
 def claim_run(run_id, *, deadline=None, subscription=False):
-    from project_executor_sessions import MAX_LIVE, private_directory, sync_directory
+    from project_executor_sessions import MAX_LIVE, SessionError, private_directory, sync_directory
 
     path = ledger_path(run_id)
     if subscription:
@@ -620,7 +628,7 @@ def claim_run(run_id, *, deadline=None, subscription=False):
         space = os.statvfs(path.parent)
         if (space.f_favail < 2 or
                 space.f_bavail * space.f_frsize < (MAX_LIVE + 2) * max(4096, space.f_frsize)):
-            raise Refused('Insufficient Paperclip replay ledger capacity')
+            raise LedgerFull('Insufficient Paperclip replay ledger capacity')
         if deadline is not None:
             admission_time_left(deadline)
         try:
@@ -634,11 +642,13 @@ def claim_run(run_id, *, deadline=None, subscription=False):
             os.close(fd)
         sync_directory(path.parent)
         sync_directory(path.parent.parent)
-    except OSError as exc:
-        # Never roll back an ambiguous claim. Recovery must see the same fence.
-        if exc.errno in (errno.ENOSPC, errno.EDQUOT):
-            raise Refused('Insufficient Paperclip replay ledger capacity') from None
+    except Refused:
         raise
+    except (OSError, SessionError, ValueError) as exc:
+        # Never roll back an ambiguous claim. Recovery must see the same fence.
+        if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT):
+            raise LedgerFull('Insufficient Paperclip replay ledger capacity') from None
+        raise LedgerUnavailable('Cannot persist Paperclip replay claim') from None
 
 
 def settlement_entry(run_id, sid):
