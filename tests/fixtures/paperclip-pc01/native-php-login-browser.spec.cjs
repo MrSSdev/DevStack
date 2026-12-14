@@ -41,6 +41,33 @@ test('Laravel form, Vite and signed link in the private session', async () => {
     } finally {
       fs.writeFileSync(file, original);
     }
+    stage('responsive');
+    const heading = { role: 'heading', name: 'Native UI' };
+    const size = png => [png.readUInt32BE(16), png.readUInt32BE(20)];
+    await expect(run('viewport', { width: 0, height: 640 })).rejects.toThrow('Invalid viewport');
+    for (const [width, height] of [[1280, 800], [768, 1024], [360, 640]]) {
+      await run('viewport', { width, height });
+      const { visible, box } = await run('inspect', { target: heading });
+      expect(visible && box.width > 0 && box.x + box.width <= width).toBe(true);
+      const png = await run('screenshot');
+      expect(size(png)).toEqual([width, height]);
+      if (width === 360) fs.writeFileSync('/tmp/native-mobile.png', png, { mode: 0o600, flag: 'wx' });
+    }
+    expect(size(await run('screenshot', { fullPage: true }))[1]).toBeGreaterThan(1000);
+    expect(size(await run('screenshot', { target: heading }))[1]).toBeLessThan(640);
+    expect((await run('outline')).elements.some(el => el.label === 'Native UI')).toBe(true);
+    expect((await state()).errors.some(err => err.kind === 'console.error')).toBe(true);
+    expect((await state()).failed).toContainEqual({ path: '/native-missing', reason: 404 });
+    await run('scroll', { target: { text: 'End' } });
+    const target = { label: 'Preview' };
+    await run('select', { target: { role: 'combobox', name: 'Size' }, label: 'Large' });
+    await run('check', { target, checked: true });
+    expect((await run('inspect', { target })).checked).toBe(true);
+    await run('press', { target, key: 'Space' });
+    expect((await run('inspect', { target })).checked).toBe(false);
+    await run('click', { target: { role: 'link', name: 'Health' } });
+    await expect.poll(async () => (await state()).url).toBe(origin + '/up');
+    await run('back');
     stage('submit');
     await run('fill', { label: 'Email', value: recipient });
     await run('click', { button: 'Send' });
@@ -54,6 +81,7 @@ test('Laravel form, Vite and signed link in the private session', async () => {
     stage('verification');
     await run('open', { path: links[0] });
     expect(await run('visible', { text: 'Confirmed' })).toBe(true);
+    await expect(run('screenshot')).rejects.toThrow('Capture unavailable');
   } finally {
     page.close();
   }

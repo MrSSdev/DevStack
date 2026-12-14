@@ -30,4 +30,8 @@ DevStack Mail reads without setting the Mailpit read flag. It does not open
 links. Trusted developers use the ordinary shared inbox. In a managed
 Programmer terminal, the launcher provides a separate Mailpit for that session
 when local mail is enabled. Use `devstack-mail` inside the terminal for its
-synthetic messages. The host and other sessions have separate mailboxes.
+synthetic messages. For the Laravel web app use the provided session router
+with `php -S 127.0.0.1:8000 -t public /run/programmer/laravel-router.php`.
+It supplies SMTP on 127.0.0.1:1025 and synchronous queues to the HTTP worker
+only. Check for cached application configuration if delivery is missing.
+Leave the checkout mail settings unchanged. The host and other sessions have separate mailboxes.

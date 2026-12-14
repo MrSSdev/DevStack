@@ -146,6 +146,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         for case, read_only, limits, lease_ms, runtime_ms in (
             ('ro', True, {}, 120_000, '120000'),
             ('rw', False, {'maxRuntimeMs': 180_000, 'maxLifetimeMs': 0}, 240_000, '180000'),
+            ('browser', False, {}, 120_000, '120000'),
             ('rw_lease', False, {}, 240_000, '240000'),
             ('short_runtime', False, {'maxRuntimeMs': 45_000, 'maxLifetimeMs': 90_000}, 120_000, '45000'),
             ('short_lifetime', False, {'maxRuntimeMs': 90_000, 'maxLifetimeMs': 45_000}, 120_000, '45000'),
@@ -153,6 +154,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
             ('existing_config', True, {}, 120_000, '120000'),
         ):
             with self.subTest(case=case):
+                binding['services'] = ['browser'] if case in ('browser', 'ro') else []
                 home = root / case
                 home.mkdir(mode=0o700)
                 host = SimpleNamespace(verify=lambda: None, binary=home / 'runner', digest='fixture',
@@ -206,6 +208,9 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                             self.assertEqual((info.st_uid, info.st_gid), (host.uid, host.gid))
                             self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
                             settings = tomllib.loads(config.read_text())
+                            self.assertIs(settings['features']['view_image'], case == 'browser')
+                            self.assertFalse(settings['features']['browser_use'])
+                            self.assertFalse(settings['features']['image_generation'])
                             self.assertEqual({key: value for key, value in settings.items() if key != 'features'}, {
                                 'cli_auth_credentials_store': 'file', 'forced_login_method': 'chatgpt',
                                 'model_provider': 'openai', 'web_search': 'disabled',
@@ -272,7 +277,8 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                     auth.host, auth._launching = host, False
                     auth._input, auth._staged = 'private fixture value', False
 
-                    def refused(*, native_executor):
+                    def refused(*, native_executor, browser):
+                        self.assertFalse(browser)
                         self.assertTrue(native_executor)
                         raise PermissionError('private fixture path')
 

@@ -133,6 +133,7 @@ def main():
               'wire_api = "responses"\nrequires_openai_auth = false\n'
               '[analytics]\nenabled = false\n'
               '[features]\nhooks = false\napps = false\nplugins = false\nshell_snapshot = false\n')
+    config += 'view_image = ' + ('true' if scenario == 'mariadb' else 'false') + '\n'
     with (host.codex_home / 'config.toml').open('x') as file:
         os.fchmod(file.fileno(), 0o600)
         os.fchown(file.fileno(), account.pw_uid, account.pw_gid)

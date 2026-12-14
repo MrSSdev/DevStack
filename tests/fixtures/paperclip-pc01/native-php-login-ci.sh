@@ -219,9 +219,15 @@ exit 1
         css.write('\n:root { --native-paperclip: ready; }\n')
     (checkout / 'resources/views/native-form.blade.php').write_text('''
 <!DOCTYPE html><html><head>@vite('resources/css/app.css')</head>
-<body><form method="post">@csrf
+<body><main><h1>Native UI</h1>
+<label>Size<select><option>Small</option><option>Large</option></select></label>
+<label>Preview<input type="checkbox"></label>
+<form method="post">@csrf
 <label>Email<input name="email"></label><button>Send</button>
-</form></body></html>
+</form><a href="/up">Health</a>
+<footer style="margin-top:1100px">End</footer></main>
+<script>console.error('synthetic'); fetch('/native-missing?test=omitted')</script>
+</body></html>
 ''')
     with (checkout / 'routes/web.php').open('a') as routes:
         routes.write(r'''
