@@ -465,7 +465,8 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
             delay(10_000).then(() => { throw new Error("No exact stale Stop receipt"); }),
           ]);
         }
-        owner?.stdin?.end(kind === "runner-kill" ? kind + "\n" : "stop\n");
+        owner?.stdin?.end(kind === "runner-kill" ? kind + "\n" :
+          kind === "mariadb" ? "withdraw-mail\n" : "stop\n");
       }
       expect(await ownerDone, "protected owner receipt client termination").toMatchObject({ code: 0, signal: null });
       expect(settled).toBe(true);
@@ -475,6 +476,7 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
       } else if (kind === "mariadb") {
         console.info("PASS three viewports, full page and element, stock view_image delivered the 360x640 PNG to the synthetic model");
         console.info("PASS stock Runner, public Composer/npm, Vite build/HMR, sandboxed browser and private Mailpit link, Laravel migration and MariaDB socket write/read, exact Stop and service withdrawal");
+        console.info("PASS active private Mailpit withdrawal, exact revoked receipt and drained executor and browser");
       } else if (wedge) {
         console.info("PASS quiet stock Runner survived; native PRP detected SIGSTOP, the checkpoint stayed unsettled, and the owner confirmed physical drain");
       } else if (kind === "runner-kill") {

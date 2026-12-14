@@ -1,4 +1,6 @@
 import json
+import socket
+import tempfile
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
 import subprocess
@@ -452,6 +454,54 @@ class PaperclipAdminTest(unittest.TestCase):
             observed.reset_mock()
             self.assertEqual(panel.snapshot({})['projects'][0]['private_mail']['effective'], 'unknown')
             observed.assert_not_called()
+
+    def test_native_inbox_only_for_verified_current_worker_with_live_listeners(self):
+        from paperclip_native_exec import MODE
+        self.bind_run()
+        caps = self.caps.return_value = Mock()
+        caps.native_workspace_policy.return_value = True
+        caps.dependency_tools.return_value = nullcontext()
+        services = ['dependencies', 'browser', 'private_mail', 'mariadb']
+        cap = {'profile': 'developer', 'revision': REVISION, 'binding': BINDING, 'draining': False,
+               'services': services}
+        caps.records.return_value = (cap, None)
+        caps.snapshot.return_value = cap
+        self.hot.return_value = {SESSION: {**LIVE, 'paperclip_binding': BINDING, 'binding': {'services': services}}}
+        self.marker.return_value = {**MARKER, 'paperclip_binding': BINDING, 'cap_revision': REVISION, 'mode': MODE}
+        with (patch.object(panel, 'mail_capture_live', return_value=True) as observed,
+              patch.object(panel, 'browser_companion', return_value=True),
+              patch('project_workspace.private_mail_files', return_value=('fixture',))):
+            def state():
+                return panel.snapshot({})['projects'][0]['private_mail']['effective']
+            self.assertEqual(state(), 'active')
+            self.assertTrue(observed.call_args.kwargs['native'])
+            observed.return_value = False
+            self.assertEqual(state(), 'unknown')
+            observed.reset_mock()
+            caps.allows.return_value = False
+            self.assertEqual(state(), 'unknown')
+            observed.assert_not_called()
+
+    def test_native_mail_requires_both_owned_listeners_in_private_network(self):
+        with tempfile.TemporaryDirectory() as temp, socket.socket() as smtp, socket.socket() as http:
+            process = Path(temp)
+            for directory in ('net', 'ns', 'fd'):
+                (process / directory).mkdir()
+            (process / 'ns/net').touch()
+            table = process / 'net/tcp'
+            for name, sock in (('smtp', smtp), ('http', http)):
+                (process / 'fd' / name).symlink_to(f'/proc/self/fd/{sock.fileno()}')
+
+            def row(port, name):
+                inode = (process / 'fd' / name).stat().st_ino
+                return f'0: 0100007F:{port:04X} - 0A - - - - - {inode}\n'
+            table.write_text(row(1025, 'smtp') + row(8025, 'http'))
+            self.assertTrue(panel.native_mail_listening(process, float('inf')))
+            self.assertFalse(panel.native_mail_listening(process, 0))
+            table.write_text(row(8025, 'http'))
+            self.assertFalse(panel.native_mail_listening(process, float('inf')))
+            table.write_text(row(8025, 'http') + '0: 0100007F:0401 - 0A - - - - - 0\n')
+            self.assertFalse(panel.native_mail_listening(process, float('inf')))
 
     def test_packages_and_database_require_two_separate_confirmations(self):
         caps = self.caps.return_value = Mock()
