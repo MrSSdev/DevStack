@@ -183,9 +183,17 @@ if ((int) $db->table('native_probe')->value('value') !== 208) exit(3);
     (ui / 'playwright.config.cjs').write_text("module.exports = { workers: 1, reporter: 'list', outputDir: '/tmp/report' };")
     (ui / 'vite.config.mjs').write_text('''
 import { mergeConfig } from 'vite';
+import { writeFileSync } from 'node:fs';
 import base from '../vite.config.js';
 const host = process.env.DEVSTACK_PROJECT_DOMAIN;
-export default mergeConfig(base, {server: {
+// The first stylesheet can load before Vite has an HMR subscriber.
+const connected = {
+    name: 'native-form-hmr-ready',
+    configureServer(server) {
+        server.ws.on('connection', () => writeFileSync('/tmp/native-vite-connected', 'ready'));
+    },
+};
+export default mergeConfig(base, {plugins: [connected], server: {
     host: '127.0.0.1', port: 5173, strictPort: true, allowedHosts: [host],
     origin: 'https://' + host + ':5174', hmr: { protocol: 'wss', host, clientPort: 5174 }
 }});
