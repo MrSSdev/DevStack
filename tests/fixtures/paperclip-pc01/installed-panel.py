@@ -148,8 +148,24 @@ class InstalledPanel:
         expect(self.dialog).to_have_count(0)
         expect(self.sessions.get_by_role('heading', name='Sesje agentów', exact=True)).to_be_focused()
         expect(self.sessions.get_by_text(target['run_id'], exact=True)).to_have_count(0)
+        self.check_history(target)
+        assert len(self.mutations) == start + 1
         self.record({'case': 'keyboard-stop', 'width': width, 'target': target,
                      'origin_verified': True, 'csrf_verified': True, 'outcome': 'stopped'})
+
+    def check_history(self, target):
+        before = len(self.mutations), len(self.maintenance_posts)
+        self.no_active_paperclip_sessions()
+        self.sessions.get_by_role('button', name='Historia sesji', exact=True).press('Enter')
+        row = self.sessions.get_by_role('listitem').filter(has_text=target['run_id'])
+        expect(row).to_contain_text(target['session_id'])
+        expect(row).to_contain_text(target['project_id'])
+        expect(row).to_contain_text('Zakończono lokalne wykonanie')
+        expect(row).to_contain_text('Sprzątanie potwierdzone')
+        expect(self.stop).to_have_count(0)
+        self.sessions.get_by_role('button', name='Pokaż aktywne sesje', exact=True).press('Enter')
+        self.no_active_paperclip_sessions()
+        assert (len(self.mutations), len(self.maintenance_posts)) == before
 
     def access_denials(self, target):
         session = self.anonymous.request.get(ORIGIN + '/api/session').json()
@@ -322,15 +338,15 @@ class InstalledPanel:
                      'receipt': result, 'csrf_verified': True, 'origin_verified': True})
         return result
 
-    def native_mapping_flow(self, project, remote, state, permit):
+    def native_mapping_flow(self, project, remote, other, other_remote, state, permit):
         """Real HTTPS and installed controller; no model, task, or browser request mocks."""
         assert state()['projects'] == [] and permit() is None
         self.change_admission({'action': 'disable', 'previous_revision': state()['admission']['revision']}, 320)
         mapping_region = self.integration.get_by_role('region', name='Powiązanie projektu Paperclip', exact=True)
         select = mapping_region.get_by_role('combobox')
 
-        def mutate_mapping(remote_id):
-            select.select_option(project)
+        def mutate_mapping(remote_id, local=project):
+            select.select_option(local)
             revision = state()['mapping']['revision']
             if remote_id is None:
                 button = mapping_region.get_by_role('button', name='Usuń powiązanie', exact=True)
@@ -345,12 +361,12 @@ class InstalledPanel:
                                            and response.request.method == 'POST') as received:
                 button.press('Enter')
             response = received.value
-            target = {'project_id': project, 'paperclip_project_id': remote_id, 'previous_revision': revision}
+            target = {'project_id': local, 'paperclip_project_id': remote_id, 'previous_revision': revision}
             self.verify_mutation(before, response, MAPPING, target)
             assert response.status == 200 and response.json()['ok'] is True
             result = response.json()['result']
             assert {key: result[key] for key in ('state', 'project_id', 'paperclip_project_id')} == {
-                'state': 'confirmed', 'project_id': project, 'paperclip_project_id': remote_id,
+                'state': 'confirmed', 'project_id': local, 'paperclip_project_id': remote_id,
             }
 
         mutate_mapping(remote)
@@ -380,8 +396,22 @@ class InstalledPanel:
         self.no_active_paperclip_sessions()
         self.change_admission({'action': 'disable', 'previous_revision': opened['revision']}, 320)
         assert permit() == granted, 'An idle grant survives maintenance Stop until its separate revocation'
-        expect(mapping_region.get_by_text('Najpierw cofnij uprawnienia Paperclip dla wszystkich dotychczas powiązanych projektów.',
-                                          exact=True)).to_be_visible()
+        select.select_option(project)
+        expect(mapping_region.get_by_text('Najpierw cofnij dostęp Paperclip do wybranego projektu.')).to_be_visible()
+        expect(mapping_region.get_by_role('button', name='Usuń powiązanie')).to_have_count(0)
+        # GET always includes the service list. The profile-only POST receipt
+        # deliberately carries just the selected profile and its revision.
+        saved = {**cap, 'services': []}
+        assert {row['project_id']: row['cap'] for row in state()['projects']} == {project: saved}
+        mutate_mapping(other_remote, other)
+        caps = {row['project_id']: row['cap'] for row in state()['projects']}
+        assert caps[project] == saved
+        assert caps[other]['profile'] == 'none' and caps[other]['services'] == []
+        assert permit() == granted
+        mutate_mapping(None, other)
+        assert {row['project_id']: row['cap'] for row in state()['projects']} == {project: saved}
+        assert permit() == granted
+        self.no_active_paperclip_sessions()
         revoked = self.change_cap({'project_id': project, 'profile': 'none', 'previous_revision': cap['revision']}, 320)
         assert revoked['drain'] == 'confirmed' and permit() is None
         mutate_mapping(None)

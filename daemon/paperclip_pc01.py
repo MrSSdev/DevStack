@@ -4,6 +4,7 @@ import base64
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+import errno
 import hashlib
 import hmac
 import http.client
@@ -40,7 +41,6 @@ WRAPPER_SECONDS = 160
 REGISTRY_WAIT_SECONDS = 2
 MAX_REQUEST = 8192
 MAX_API_BODY = 512 * 1024
-MAX_RUNS = 1024
 LEDGER_SCRATCH = '.settlement.tmp'
 OUTCOMES = {'passed', 'denied', 'stopped', 'revoked', 'timed-out', 'probe-failed'}
 BROWSER_MODE = 'browser-homepage'
@@ -62,6 +62,14 @@ def worker_seconds(mode):
 
 
 class Refused(ValueError):
+    pass
+
+
+class LedgerUnavailable(Refused):
+    pass
+
+
+class LedgerFull(LedgerUnavailable):
     pass
 
 
@@ -121,9 +129,10 @@ def load_policy():
         policy = json_object(stream.read(4097))
         if source != stamp(os.fstat(stream.fileno())):
             raise Refused('Paperclip policy changed while being read')
+    principal = 'native_environment_id' if 'native_environment_id' in policy else 'agent_id'
     if (set(policy) - {'browser_issue_ids', 'mail_issue_ids', 'codex_issue_id',
-                       'complete_read_only_issue_id', 'codex_subscription'} != {
-            'api_port', 'api_cert_sha256', 'company_id', 'agent_id', 'projects', 'late_write_issue_ids'}
+                       'complete_read_only_issue_id', 'codex_subscription', 'project_revisions'} != {
+            'api_port', 'api_cert_sha256', 'company_id', principal, 'projects', 'late_write_issue_ids'}
             or type(policy['api_port']) is not int or not 1024 <= policy['api_port'] <= 65535
             or not isinstance(policy['api_cert_sha256'], str)
             or not re.fullmatch(r'[0-9a-f]{64}', policy['api_cert_sha256'])
@@ -141,7 +150,11 @@ def load_policy():
     if len(set(policy['projects'].values())) != len(policy['projects']):
         raise Refused('Ambiguous mapped checkout')
     late, browser, mail = (policy.get(field, []) for field in ('late_write_issue_ids', 'browser_issue_ids', 'mail_issue_ids'))
-    for value in [policy['company_id'], policy['agent_id'], *late, *browser, *mail]:
+    if principal == 'native_environment_id':
+        from paperclip_project_cap import native_workspace_policy
+        if not native_workspace_policy(policy):
+            raise Refused('A native environment cannot authorize pilot workloads')
+    for value in [policy['company_id'], policy[principal], *late, *browser, *mail]:
         uuid(value)
     if not set(late).isdisjoint(browser) or not set(mail).isdisjoint([*late, *browser]):
         raise Refused('Ambiguous Paperclip fixture workload')
@@ -163,6 +176,16 @@ def load_policy():
             raise Refused('Invalid subscription pilot enrollment')
         if 'business_prolite_workspace_id' in subscription:
             uuid(subscription['business_prolite_workspace_id'])
+    if 'project_revisions' in policy:
+        from paperclip_project_cap import native_workspace_policy
+
+        revisions = policy['project_revisions']
+        if (not native_workspace_policy(policy) or not isinstance(revisions, dict)
+                or revisions.keys() != policy['projects'].keys()
+                or any(not isinstance(row, list) or len(row) != 5
+                       or any(type(value) is not int or value < 0 for value in row)
+                       or not all(row[1:]) for row in revisions.values())):
+            raise Refused('Invalid native Paperclip mapping revisions')
     policy['config_stamp'] = source
     return policy
 
@@ -173,7 +196,7 @@ def token_shape(request, policy):
     company, agent, run = (uuid(request[key]) for key in ('company_id', 'agent_id', 'run_id'))
     token = request['token']
     match = TOKEN.fullmatch(token) if isinstance(token, str) and len(token) <= 4096 else None
-    if not match or (company, agent) != (policy['company_id'], policy['agent_id']):
+    if not match or (company, agent) != (policy['company_id'], policy.get('agent_id')):
         raise Refused('Expected the configured Process identity')
     header, claims = (json_object(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4)))
                       for part in match.groups())
@@ -327,6 +350,17 @@ class PaperclipAPI:
         return uuid(saved.get('id'))
 
 
+def native_enrolled(policy, scope):
+    # The protected enrollment chooses the organization and Environment Driver.
+    # Paperclip alone selects the agent, still bound to the exact run and lease.
+    agent = uuid(scope['agentId'])
+    if scope['companyId'] != policy['company_id']:
+        return False
+    if 'native_environment_id' in policy:
+        return ('agent_id' not in policy and uuid(scope['environmentId']) == policy['native_environment_id'])
+    return agent == policy['agent_id']
+
+
 @dataclass(frozen=True)
 class NativeTaskAssignment:
     company_id: str
@@ -336,13 +370,15 @@ class NativeTaskAssignment:
     run_id: str
     issue_id: str
     agent_id: str
-    project_id: str
+    project_id: str | None
     read_only: bool = False
 
     def __post_init__(self):
         for value in (self.company_id, self.environment_id, self.lease_id, self.run_id,
-                      self.issue_id, self.agent_id, self.project_id):
+                      self.issue_id, self.agent_id):
             uuid(value)
+        if self.project_id is not None:
+            uuid(self.project_id)
         if not isinstance(self.task_id, str) or not self.task_id:
             raise Refused('Missing native Runner task identity')
         if type(self.read_only) is not bool:
@@ -607,25 +643,40 @@ def ledger_path(run_id):
 
 
 def claim_run(run_id, *, deadline=None, subscription=False):
-    from project_executor_sessions import private_directory, sync_directory
+    from project_executor_sessions import MAX_LIVE, SessionError, private_directory, sync_directory
 
     path = ledger_path(run_id)
     if subscription:
         path = path.with_name('subscription-' + path.name)
-    path.parent.mkdir(mode=0o700, exist_ok=True)
-    private_directory(path.parent)
-    if sum(1 for entry in path.parent.iterdir() if entry.name != LEDGER_SCRATCH) >= MAX_RUNS:
-        raise Refused('Paperclip pilot replay ledger is full')
-    if deadline is not None:
-        admission_time_left(deadline)
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    except FileExistsError:
-        raise Refused('Paperclip assignment was already claimed' if subscription
-                      else 'Paperclip run was already claimed') from None
-    os.close(fd)
-    sync_directory(path.parent)
-    sync_directory(path.parent.parent)
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        private_directory(path.parent)
+        # Admission is indexed by the exact UUID, independent of history.
+        # Leave space for live settlements, the next claim and atomic replace.
+        space = os.statvfs(path.parent)
+        if (space.f_favail < 2 or
+                space.f_bavail * space.f_frsize < (MAX_LIVE + 2) * max(4096, space.f_frsize)):
+            raise LedgerFull('Insufficient Paperclip replay ledger capacity')
+        if deadline is not None:
+            admission_time_left(deadline)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        except FileExistsError:
+            raise Refused('Paperclip assignment was already claimed' if subscription
+                          else 'Paperclip run was already claimed') from None
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        sync_directory(path.parent)
+        sync_directory(path.parent.parent)
+    except Refused:
+        raise
+    except (OSError, SessionError, ValueError) as exc:
+        # Never roll back an ambiguous claim. Recovery must see the same fence.
+        if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT):
+            raise LedgerFull('Insufficient Paperclip replay ledger capacity') from None
+        raise LedgerUnavailable('Cannot persist Paperclip replay claim') from None
 
 
 def settlement_entry(run_id, sid):
@@ -658,7 +709,8 @@ def settlement_entry(run_id, sid):
             or (reason is not None if state == 'authorized' else not isinstance(reason, str) or reason not in REASONS)
             or outcome == 'passed' and (not isinstance(receipt['operation'], str) or receipt['operation'] not in OPERATIONS)):
         raise Refused('Unexpected Paperclip settlement evidence')
-    identifier(receipt['project_id'])
+    if receipt['project_id'] is not None or receipt['profile'] != 'read-only':
+        identifier(receipt['project_id'])
     identifier(receipt['generation'])
     return receipt
 

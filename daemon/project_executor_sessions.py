@@ -169,7 +169,13 @@ def validate_record(session_id, record):
             or request['session_id'] != session_id or request['profile'] not in (PROFILE, *DIRECT_PROFILES)
             or not isinstance(request['agent_id'], str) or not AGENT.fullmatch(request['agent_id'])):
         raise SessionError('Invalid registered proof request')
-    identifier(request['project_id'])
+    if request['project_id'] is None:
+        from paperclip_pc01 import AGENT as PAPERCLIP_AGENT
+        if (request['agent_id'] != PAPERCLIP_AGENT or request['profile'] != 'read-only'
+                or 'paperclip_binding' not in record):
+            raise SessionError('Invalid native conversation request')
+    else:
+        identifier(request['project_id'])
     identifier(request['generation'])
     if 'paperclip_binding' in record:
         from paperclip_pc01 import MANAGED_GRANT_AGENTS, SCOPE
@@ -210,6 +216,13 @@ def validate_record(session_id, record):
             or (state == 'running' and invocation is None)):
         raise SessionError('Incomplete launch evidence')
     if binding is None:
+        return
+    if request['project_id'] is None:
+        if (not isinstance(binding, dict) or set(binding) != {'request', 'boot', 'executor', 'controller'}
+                or binding['request'] != request or identity is None or not valid_boot_id(binding['boot'])
+                or int(identifier(binding['controller']), 16) == 0
+                or binding['executor'] != [account_name('s', session_id), *identity]):
+            raise SessionError('Invalid native conversation binding')
         return
     agent = request['profile'] in AGENT_PROFILES
     fields_required = {'request', 'boot', 'path', 'developer', 'pilot', 'routing',
@@ -639,7 +652,7 @@ class DurableSession(RegisteredSession):
             if paperclip['mode'] == NATIVE_EXEC:
                 runtime_ms = worker_runtime_ms(paperclip)
                 runtime = f'{runtime_ms}ms' if runtime_ms else 'infinity'
-                native_developer = developer
+                native_developer = developer and not paperclip.get('native_chat')
             else:
                 runtime = f"{worker_seconds(paperclip['mode'])}s"
             if paperclip['mode'] == CODEX_MODE or native_developer:
@@ -892,6 +905,11 @@ def wait_for_cleanup(session, identity):
 
 
 def permit_path(project, agent):
+    if project is None:
+        from paperclip_pc01 import AGENT as PAPERCLIP_AGENT
+        if agent != PAPERCLIP_AGENT:
+            raise SessionError('Invalid conversation owner')
+        return PERMITS / 'native-chat.permit'
     identifier(project)
     if not isinstance(agent, str) or not AGENT.fullmatch(agent):
         raise SessionError('Invalid logical agent ID')
@@ -1175,7 +1193,7 @@ def native_host_state(record, marker):
         # For a fenced invocation only, absence means no host launch was claimed.
         return 'ready'
     if (not isinstance(state, dict) or set(state) != {'run_id', 'state'}
-            or state['state'] not in ('launching', 'stopping', 'drained', 'owner-lost')):
+            or state['state'] not in ('launching', 'authenticated', 'stopping', 'drained', 'owner-lost')):
         raise SessionError('Native Runner host state is invalid')
     if state['run_id'] != marker['run_id']:
         from paperclip_pc01 import read_settlement
@@ -1196,7 +1214,7 @@ def record_native_host_drain(record, marker):
     state = native_host_state(record, marker)
     if state == 'drained':
         return
-    if state not in ('launching', 'stopping'):
+    if state not in ('launching', 'authenticated', 'stopping'):
         raise SessionError('Unexpected native Runner drain')
     save_native_host_state(record, marker, 'drained')
 
@@ -1221,7 +1239,7 @@ def fence_native_host(session, marker):
     state = native_host_state(session.record, marker)
     if state == 'ready':
         save_native_host_state(session.record, marker, 'drained')
-    elif state == 'launching':
+    elif state in ('launching', 'authenticated'):
         save_native_host_state(session.record, marker, 'stopping')
     if lease_error is not None:
         raise lease_error
@@ -1247,12 +1265,16 @@ def read_paperclip_marker(record):
     task_fields = {'native_task_id', 'native_lease_id'}
     if (not isinstance(invocation, dict)
             or set(invocation) - {'cap_revision', 'paperclip_binding', 'account_sha256',
-                                  'business_prolite_workspace_id', 'native_host_fence'} - owner_fields - task_fields
+                                  'business_prolite_workspace_id', 'native_host_fence', 'native_chat', 'native_agent_id'} - owner_fields - task_fields
                != {'run_id', 'mode', 'deadline'}
             or invocation['mode'] not in ('probe', 'late-write', *CODEX_MODES, *SERVICE_WORKLOADS, NATIVE_EXEC)):
         raise SessionError('Invalid Paperclip invocation')
     deadline = invocation['deadline']
     owner_fields_present = owner_fields & invocation.keys()
+    if 'native_chat' in invocation or 'native_agent_id' in invocation:
+        if not task_fields.issubset(invocation) or invocation.get('native_chat', True) is not True:
+            raise SessionError('Invalid native conversation binding')
+        uuid(invocation.get('native_agent_id'))
     if task_fields & invocation.keys():
         if not task_fields.issubset(invocation) or owner_fields_present != owner_fields:
             raise SessionError('Incomplete native task binding')
@@ -1296,7 +1318,8 @@ def paperclip_run(session):
         from paperclip_pc01 import AGENT as PAPERCLIP_AGENT
 
         request = session.request()
-        if request['agent_id'] != PAPERCLIP_AGENT or request['profile'] not in AGENT_PROFILES:
+        if (request['agent_id'] != PAPERCLIP_AGENT or request['profile'] not in AGENT_PROFILES
+                or (request['project_id'] is None) != bool(invocation.get('native_chat'))):
             raise SessionError('Invalid Paperclip invocation')
     return invocation
 
@@ -1516,28 +1539,44 @@ class PendingNativeStart:
         return (session.session_id, session.request()['generation'], session.entry['nonce'], revision)
 
     @staticmethod
-    def project_grant(task, *, expected_revision=None, allow_read_only=False):
-        from paperclip_pc01 import AGENT as PAPERCLIP_AGENT, load_policy
+    def project_grant(task, *, expected_revision=None, preparing=False):
+        from paperclip_pc01 import AGENT as PAPERCLIP_AGENT, load_policy, native_enrolled
         from paperclip_project_cap import allows, native_services, project_binding, read
 
         policy = load_policy()
         project = policy['projects'].get(task.project_id)
-        if (project is None or 'codex_subscription' in policy
-                or (task.company_id, task.agent_id) != (policy['company_id'], policy['agent_id'])):
+        chat = task.project_id is None and 'native_environment_id' in policy
+        if ((project is None and not chat) or 'codex_subscription' in policy or not native_enrolled(policy, {
+                'companyId': task.company_id, 'environmentId': task.environment_id, 'agentId': task.agent_id})):
             raise SessionError('Native Runner task is outside the approved mapping')
         approval = project_binding(project, policy)
         cap = read(project)
-        # Only preparation may narrow a Standard task to a matching RO cap
-        # and permit. Reservation and launch require that exact chosen profile.
-        profile = 'read-only' if allow_read_only and cap['profile'] == 'read-only' else task.profile
+        # Preparation reads the organization's grant. Paperclip handles its own
+        # planning mode. Reservation and launch recheck the identical profile.
+        profile = task.profile
+        if preparing and ('native_environment_id' in policy or cap['profile'] == 'read-only'):
+            profile = cap['profile']
         if cap['profile'] != profile or not allows(cap, profile, binding=approval, revision=expected_revision):
             raise SessionError('Native Runner project cap does not allow the requested access')
         permit = read_permit(permit_path(project, PAPERCLIP_AGENT))
+        create_chat = chat and preparing and permit is None
+        journal = Journal(SESSION_STATE, recover=create_chat)
+        if create_chat:
+            # Allocate the normal isolated numeric identity once, under the
+            # registry lock. This permit can only start an empty workspace.
+            from paperclip_maintenance import require_open
+            require_open()
+            with permit_lock():
+                if any(e['request']['project_id'] is None and e['state'] not in TERMINAL
+                       for e in journal.records.values()):
+                    raise SessionError('Native conversation requires recovery')
+                issue(journal, None, secrets.token_hex(16), PAPERCLIP_AGENT, 'read-only', paperclip_binding=approval)
+                permit = read_permit(permit_path(None, PAPERCLIP_AGENT))
         if permit is None:
             raise SessionError('Native Runner project grant is unavailable')
-        journal = Journal(SESSION_STATE, recover=False)
         session = lookup(journal, permit['request']['session_id'])
         if (session.entry['state'] != 'authorized' or session.request()['profile'] != profile
+                or session.request()['project_id'] != project or session.request()['agent_id'] != PAPERCLIP_AGENT
                 or session.entry.get('paperclip_binding') != approval or not permitted(session)
                 or session.entry['binding'].get('services', [] if profile == 'read-only' else None) != native_services(cap)
                 or paperclip_run(session) is not None
@@ -1626,6 +1665,11 @@ class PendingNativeStart:
                             # Bind the authenticated allocation independently of the owner's task directory.
                             marker['native_task_id'] = uuid(self._assignment.task_id)
                             marker['native_lease_id'] = uuid(self._assignment.lease_id)
+                            marker['native_agent_id'] = uuid(self._assignment.agent_id)
+                    if self._assignment.project_id is None:
+                        if 'native_agent_id' not in marker:
+                            raise SessionError('Native conversation requires a managed owner')
+                        marker['native_chat'] = True
 
                     def check_dispatch(*, commit=False):
                         nonlocal committed
@@ -1728,7 +1772,7 @@ class PendingNativeStart:
             raise SessionError('Native Runner invocation changed')
         return native_host_state(record, self._native_marker)
 
-    def _require_native_channel(self, state, message):
+    def _require_native_channel(self, states, message):
         from paperclip_maintenance import require_open
         from paperclip_project_cap import allows, read
 
@@ -1738,7 +1782,7 @@ class PendingNativeStart:
         cap = read(self._native_session.request()['project_id'])
         if (cap['profile'] != profile or not allows(cap, profile, revision=self._cap_revision,
                                                      binding=self._native_marker['paperclip_binding'])
-                or self._native_state() != state or native_lease_socket(self._native_marker) is None
+                or self._native_state() not in states or native_lease_socket(self._native_marker) is None
                 or not permitted(self._native_session)):
             raise SessionError(message)
 
@@ -1761,7 +1805,7 @@ class PendingNativeStart:
             phase = 'launch_registry'
             with native_registry_lock(self._deadline, check=check_launch, owner_lock=self._lock):
                 phase = 'launch_gate'
-                self._require_native_channel('ready', message)
+                self._require_native_channel(('ready',), message)
                 phase = 'launch_deadline'
                 require_worker_window(self._native_marker)
                 admission_time_left(self._deadline)
@@ -1823,7 +1867,7 @@ class PendingNativeStart:
             with native_registry_lock(deadline, check=check_relay, owner_lock=self._lock):
                 if verify_peer is not None:
                     verify_peer()
-                self._require_native_channel('launching', message)
+                self._require_native_channel(('launching', 'authenticated'), message)
                 if (not isinstance(peer, socket.socket) or peer.family != socket.AF_UNIX
                         or peer.type != socket.SOCK_STREAM):
                     raise SessionError(message)
@@ -1862,6 +1906,22 @@ class PendingNativeStart:
                     if flags & select.POLLOUT:
                         break
 
+    def confirm_native_welcome(self):
+        # The owner has checked the exact Runner identity and secure PRP
+        # welcome. Serialize publication with Stop, without delaying its fence.
+        self._require_owner()
+        with self._lock:
+            if self._stopped or not self._runner_launched:
+                return False
+            try:
+                with registry_lock(blocking=False):
+                    if self.native_stop_requested():
+                        return False
+                    save_native_host_state(self._native_record(), self._native_marker, 'authenticated')
+                    return True
+            except BlockingIOError:
+                return False
+
     def native_stop_requested(self):
         from paperclip_pc01 import require_worker_window
 
@@ -1870,7 +1930,8 @@ class PendingNativeStart:
             if self._native_marker is None:
                 return True
             require_worker_window(self._native_marker)
-            return (self._native_state() != 'launching' or native_lease_socket(self._native_marker) is None
+            return (self._native_state() not in ('launching', 'authenticated')
+                    or native_lease_socket(self._native_marker) is None
                     or not permitted(self._native_session))
         except ERRORS:
             return True
@@ -2402,8 +2463,14 @@ def issue(journal, project_id, generation, agent_id, profile, *, services=None, 
     if (len(active) >= MAX_LIVE or not agent and
             sum(e['request']['profile'] not in AGENT_PROFILES for e in active) >= MAX_PROOFS):
         raise SessionError('Executor has reached its active session limit')
-    registration = current_registration(project_id)
-    if registration.database_owner is not None and (not agent or not paperclip_binding):
+    if project_id is None:
+        from paperclip_pc01 import AGENT as PAPERCLIP_AGENT
+        if agent_id != PAPERCLIP_AGENT or profile != 'read-only' or not paperclip_binding or services is not None:
+            raise SessionError('Invalid native conversation reservation')
+        registration = None
+    else:
+        registration = current_registration(project_id)
+    if registration is not None and registration.database_owner is not None and (not agent or not paperclip_binding):
         raise SessionError('Isolated MariaDB checkout requires a managed grant')
     native_workspace = False
     if services and paperclip_binding:
@@ -2573,6 +2640,8 @@ def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listene
         binding = paperclip.get('paperclip_binding')
         service = worker_service(session.entry, paperclip.get('mode'))
         if (agent_id not in MANAGED_GRANT_AGENTS or binding != session.entry.get('paperclip_binding')
+                or (project_id is None) != bool(paperclip.get('native_chat'))
+                or project_id is None and (native_admission is None or not paperclip.get('native_agent_id'))
                 or service is not None and session.entry['binding'].get('services') != (
                     list(service) if isinstance(service, tuple) else [service])
                 or not allows(read(project_id), profile, revision=cap_revision, binding=binding, service=service)):

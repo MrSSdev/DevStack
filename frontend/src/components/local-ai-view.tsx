@@ -141,7 +141,7 @@ export function LocalAiView({ csrf }: { csrf: string }) {
   function changeMapping(remote: string | null) {
     const current = paperclipMapping(freshSnapshot())
     const project = current?.projects.find(item => item.project_id === mappingChoice?.project)
-    if (!current || mappingChoice?.revision !== current.revision || current.needs_revoke || !project || project.paperclip_project_id === remote ||
+    if (!current || mappingChoice?.revision !== current.revision || current.needs_revoke || !project || project.needs_revoke || project.paperclip_project_id === remote ||
         (remote !== null && !isPaperclipProjectId(remote))) return
     const change: MappingChange = { project_id: project.project_id, paperclip_project_id: remote,
       previous_revision: current.revision }
@@ -202,8 +202,11 @@ export function LocalAiView({ csrf }: { csrf: string }) {
     { state: 'unknown' } : { state: 'ready', value: state.value.active.runs.map(run => ({
       id: run.session_id,
       run: { project_id: run.project_id, session_id: run.session_id, run_id: run.run_id },
-      agentName: 'Paperclip',
-      projectName: state.value.projects.find(project => project.project_id === run.project_id)?.name ?? run.project_id,
+      agentName: run.project_id === null ? 'Paperclip Chat' : 'Paperclip',
+      profileName: run.profile === 'developer' ? 'Programista' : run.profile === 'read-only' ? 'Tylko odczyt' : 'Nieznany',
+      executorName: run.executor === 'native_runner' ? 'Paperclip Runner' : 'Niepotwierdzony',
+      projectName: run.project_id === null ? 'Bez dostępu do projektów' :
+        state.value.projects.find(project => project.project_id === run.project_id)?.name ?? run.project_id,
       state: run.state,
       stop: { state: run.can_stop && !pending ? 'available' : 'unavailable' },
     })) }
@@ -259,7 +262,7 @@ export function LocalAiView({ csrf }: { csrf: string }) {
                 {enabling ? 'Zdjąć lokalną blokadę DevStack?' : 'Włączyć lokalną blokadę DevStack?'}
               </AlertDialog.Title>
               <AlertDialog.Description className="text-sm text-muted-foreground">
-                {enabling ? 'Ta zmiana nie wznawia kolejki Paperclip. Nowe uruchomienia nadal wymagają dostępu do projektu i ważnego uprawnienia.' :
+                {enabling ? 'Ta zmiana nie wznawia kolejki Paperclip. Zadania projektowe wymagają ważnego przydziału. Chat zespołu nie otrzymuje dostępu do plików projektu.' :
                   'DevStack zablokuje nowe uruchomienia integracji i zweryfikuje zakończenie bieżących sesji. Nie zmieni to kolejki Paperclip.'}
               </AlertDialog.Description>
               <div className="flex flex-wrap justify-end gap-2">
@@ -274,7 +277,7 @@ export function LocalAiView({ csrf }: { csrf: string }) {
           <h3 className="text-sm font-semibold">Powiązanie projektu Paperclip</h3>
           {!mapping ? <p className="text-sm text-muted-foreground">Aby zmienić powiązanie, włącz lokalną blokadę DevStack i zakończ aktywne sesje.</p> :
           mapping.needs_revoke ? <p className="text-sm text-muted-foreground">Najpierw cofnij uprawnienia Paperclip dla wszystkich dotychczas powiązanych projektów.</p> :
-          mapping.projects.length === 0 ? <p className="text-sm text-muted-foreground">Nie ma jeszcze gotowego, izolowanego projektu Laravel z SQLite.</p> :
+          mapping.projects.length === 0 ? <p className="text-sm text-muted-foreground">Nie ma jeszcze gotowego, izolowanego projektu Laravel z SQLite lub MariaDB.</p> :
           <form className="space-y-2" onSubmit={event => { event.preventDefault(); changeMapping(uuid) }}>
             <label className="block space-y-1 text-sm">
               <span>Projekt DevStack</span>
@@ -287,8 +290,11 @@ export function LocalAiView({ csrf }: { csrf: string }) {
                 {mapping.projects.map(item => <option key={item.project_id} value={item.project_id}>{item.name}</option>)}
               </select>
             </label>
-            {mappedProject && <>
-              {mappedProject.paperclip_project_id && <p className="break-all text-sm">Obecny UUID: {mappedProject.paperclip_project_id}</p>}
+            {mappedProject && mappedProject.paperclip_project_id && <p className="break-all text-sm">Obecny UUID projektu {mappedProject.paperclip_project_id}</p>}
+            {mappedProject && mappedProject.needs_revoke && <p className="text-sm text-muted-foreground">
+              Najpierw cofnij dostęp Paperclip do wybranego projektu. Pozostałe powiązania zachowają swoje uprawnienia.
+            </p>}
+            {mappedProject && !mappedProject.needs_revoke && <>
               <label className="block space-y-1 text-sm">
                 <span>UUID projektu z Paperclip</span>
                 <Input value={paperclipUuid} onChange={event => setPaperclipUuid(event.target.value)}

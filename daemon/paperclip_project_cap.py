@@ -145,12 +145,17 @@ def dependency_tools():
         yield release, lock
 
 
+def _instruction_release(release, info):
+    return (release, info['version'], info['build'],
+            tuple((item['id'], sha256(item['text'].encode()).digest()) for item in info['instructions']))
+
+
 def native_tool_skills(binding):
-    # Only the two managed-session sections are applicable. Never copy a
-    # project's instruction files or interpolate manifest text into a prompt.
+    # Only managed session sections apply. Keep publication identity local
+    # to the owner, never pass host paths or manifest text to the provider.
     services = binding['services']
     if not set(services).intersection(SERVICES):
-        return []
+        return [], None
     from extension_instructions import desired_instructions
 
     with _tool_publication() as (release, _, info):
@@ -160,8 +165,22 @@ def native_tool_skills(binding):
             # This session has its own Mailpit, independent of host mail.
             facts.extend(('local_mail', 'mailpit_installed'))
         selected = desired_instructions(info, facts)
-        return [skill for service, skill in (('browser', 'devstack-playwright'), ('private_mail', 'devstack-mail'))
-                if service in services and skill in selected]
+        skills = [skill for service, skill in (('browser', 'devstack-playwright'), ('private_mail', 'devstack-mail'))
+                  if service in services and skill in selected]
+        return skills, _instruction_release(release, info)
+
+
+@contextmanager
+def prepared_tools(expected):
+    if expected is None:
+        yield
+        return
+    # Share the existing publication flock with the mount helper. An update
+    # between prepare and start must not silently change the instructions.
+    with _tool_publication() as (release, _, info):
+        if _instruction_release(release, info) != expected:
+            raise ValueError('Prepared DevStack Tools publication changed')
+        yield
 
 
 @contextmanager
@@ -283,12 +302,25 @@ def records(project):
 
 
 def project_binding(project, policy):
+    if project is None:
+        # Only an enrolled native organization can use the empty Chat sandbox.
+        # No project UUID, tool selection or project permit participates.
+        if 'native_environment_id' not in policy or not native_workspace_policy(policy):
+            return None
+        return sha256(sessions.encoded(['paperclip-chat', policy['company_id'], policy['native_environment_id'],
+                                        policy['api_cert_sha256'], policy['api_port'], policy['config_stamp']])).hexdigest()
     sessions.identifier(project)
     remote = [key for key, value in policy['projects'].items() if value == project]
     if len(remote) != 1:
         return None
-    identity = [policy[key] for key in ('config_stamp', 'api_cert_sha256', 'api_port', 'company_id', 'agent_id')]
-    return sha256(sessions.encoded(['paperclip-pc01', remote[0], project, *identity])).hexdigest()
+    # A mapping edit preserves the revision of each unchanged pair.
+    revision = policy['project_revisions'][remote[0]] if 'project_revisions' in policy else policy['config_stamp']
+    identity = [policy[key] for key in ('api_cert_sha256', 'api_port', 'company_id')]
+    if 'native_environment_id' in policy:
+        identity.extend(['native_environment_id', policy['native_environment_id']])
+    else:
+        identity.append(policy['agent_id'])
+    return sha256(sessions.encoded(['paperclip-pc01', remote[0], project, revision, *identity])).hexdigest()
 
 
 def live_binding(project):
@@ -314,6 +346,11 @@ def snapshot(project, current, intent, binding):
 
 
 def read(project):
+    if project is None:
+        binding = live_binding(None)
+        if binding is None:
+            raise ValueError('Native conversation enrollment unavailable')
+        return {'profile': 'read-only', 'binding': binding, 'revision': binding[:32], 'draining': False}
     current, intent = records(project)
     return snapshot(project, current, intent, live_binding(project))
 
@@ -333,6 +370,8 @@ def allows(cap, profile, *, revision=None, binding, service=None):
 
 
 def allows_running(project, profile, binding, *, service=None):
+    if project is None:
+        return service is None and allows(read(None), profile, binding=binding)
     current, intent = records(project)
     if binding is None or binding != live_binding(project) or binding != current['binding']:
         return False

@@ -80,13 +80,15 @@ Do not start a task if the protected systemd witness cannot be verified.
 
 A replacement owner can settle a prior allocation only for the exact saved
 Core task and lease. The protected pre-dispatch record proves a never-staged
-task. For a dispatched task, the owner may die after durably recording
-`reaped` but before the controller confirms executor settlement. An explicit
-protected Stop for that exact session and run can then settle it as interrupted.
-The controller must verify the matching task and lease, owner termination,
-access withdrawal and executor cleanup. Missing evidence, including owner
-loss before a durable `reaped` record, keeps recovery blocked. Stop never
-resumes the task.
+task. For a dispatched task, protected Stop verifies the exact task, lease,
+owner termination, access withdrawal and executor cleanup. It can use the
+existing `reaped` checkpoint or repeat the pinned lineage check for a saved
+Runner PID, start time and state directory. The native overlay keeps the
+writer marker and journals until task retirement. The older CLI rejects this
+mode. Upgrade the Runner and controller together after draining existing work.
+
+Missing evidence, including a `launching` record with no confirmed writer,
+keeps recovery blocked. Stop never resumes the task or reads credentials.
 
 The replacement owner requires the matching confirmed settlement receipt
 before offering the private snapshot. Only the normal Paperclip credential
@@ -130,3 +132,60 @@ rather than linking it, refresh that protected copy through the existing
 installation procedure. Reload systemd after the fragment changes and
 verify the boot graph before relying on cold startup. The Core update's
 optional listener restoration does not replace an installed copy.
+
+## Native organization access
+
+The protected Paperclip policy pairs `company_id` with `native_environment_id`
+(the existing Paperclip environment UUID) for a team. The old `agent_id`
+enrollment remains restricted to its original pilot. The two forms are mutually
+exclusive. Drain and withdraw the old grant before enrollment changes. Reconfirm
+the mapping, project profile and services once for the organization. The binding
+changes, so the former permit cannot silently transfer to a team.
+
+Paperclip assigns agents and controls their roles, planning mode, conversations,
+task dependencies and queue. DevStack verifies the current assignment and lease,
+applies the same project grant and checks the actual agent again during recovery.
+No role table or per-agent grants are required.
+
+An active Agent Chat uses an empty read-only workspace. The owner allocates
+an isolated numeric identity in the existing executor journal on first use.
+No project mapping or project permit is selected, even when several exist.
+The executor receives no project files, services or Tools. A fresh lease can
+continue the conversation through Paperclip's history. A persisted workspace
+must still be empty and belong to that same conversation, agent, provider
+and environment. A missing in-memory session after a worker restart requires
+a durable cleanup receipt and confirmed termination before resuming with
+history. Unknown cleanup remains blocked.
+
+Paperclip's existing queue serializes claims on the same DevStack Native
+environment while its single owner socket is occupied. Completion wakes
+queued work for other agents even when the delegated issue differs from the
+original Chat. There is no separate DevStack queue. A regular task still
+needs its exact mapped project. Local emergency Stop drains the current run
+and retires the idle Chat identity before confirming that admission is closed.
+
+For this release, rebuild the Paperclip bundle with the matching native and
+owner-recovery overlays, canonical browser and maintenance startup. Keep the
+preceding server, worker and Runner together for rollback. Drain all sessions
+and close local admissions before changing bundles. Restore the matching
+protected policy with its previous bundle, leaving grants withdrawn.
+
+### Returning to Core 2c40edc after Chat
+
+The previous owner cannot parse a projectless retirement record. Its systemd
+runtime directory survives service restarts. Before switching versions, check
+the closed admission fence, idle Paperclip drain, zero running work and no
+active owner, executor or outstanding writeback. If the last retirement in
+`/run/devstack-paperclip-native/post-drain-retirement.json` is for Chat,
+verify phase `retired`, the matching confirmed settlement in the durable
+ledger and absence of the private task directory. Stop the return on any
+missing proof, unfinished retirement or remaining task. Never remove a
+witness to clear a pending operation.
+
+For that case, keep automatic dispatch disabled and schedule an approved
+clean restart of the WSL distribution before starting the previous owner.
+Stop other workloads cleanly first. Verify a fresh volatile `/run`, absence
+of the previous runtime record, the archived session, closed admission and
+the previous package manifests. Start the return in idle maintenance mode
+and verify health, zero running work and readiness before reopening.
+A daemon restart alone preserves the incompatible record.

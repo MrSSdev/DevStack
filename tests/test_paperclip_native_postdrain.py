@@ -37,6 +37,7 @@ class PostDrain(unittest.TestCase):
                                         123, 123, home, home / 'codex', home / 'runner')
         self.host.home.mkdir(mode=0o700)
         self.host.codex_home.mkdir(mode=0o700)
+        self.host.state.mkdir(mode=0o700)
         self.content = json.dumps({'auth_mode': 'chatgpt', 'tokens': {
             'id_token': 'fixture-id', 'access_token': 'fixture-access',
             'refresh_token': 'fixture-refresh', 'account_id': 'fixture-account'}})
@@ -245,6 +246,99 @@ class PostDrain(unittest.TestCase):
             with self.assertRaisesRegex(pilot.Refused, 'already claimed'):
                 pilot.claim_run(run)
 
+    def test_team_reap_still_requires_the_dispatched_agent_and_environment(self):
+        marker = dict(native_task_id=self.task, native_lease_id=self.lease, run_id=self.scope['runId'],
+                      native_owner_unit=OWNER[0], native_owner_invocation=OWNER[1])
+        request = {key: self.receipt[key] for key in recovery.SESSION}
+        policy = dict(company_id=self.scope['companyId'], native_environment_id=self.scope['environmentId'])
+        self.bind_dispatch()
+        self.seal_reaped()
+        for agent in (None, str(uuid4()), self.scope['agentId']):
+            if agent:
+                marker['native_agent_id'] = agent
+            if agent == self.scope['agentId']:
+                recovery.verify_controller_reap(self.runtime, self.settings, marker, request, policy)
+                policy['native_environment_id'] = str(uuid4())
+            with self.assertRaisesRegex(ValueError, 'exact reap'):
+                recovery.verify_controller_reap(self.runtime, self.settings, marker, request, policy)
+
+    def test_retained_writer_requires_same_owner_state_and_positive_reap(self):
+        import subprocess
+        marker = dict(native_task_id=self.task, native_lease_id=self.lease, run_id=self.scope['runId'],
+                      native_owner_unit=OWNER[0], native_owner_invocation=OWNER[1])
+        request = {key: self.receipt[key] for key in recovery.SESSION}
+        def verify():
+            recovery.verify_controller_reap(self.runtime, self.settings, marker, request, recovery.load_policy())
+
+        self.bind_dispatch()
+        saved = self.root / recovery.RECORD
+        for pid, started in ((1, 200), (234, None), (234, False), (234, 0)):
+            with self.assertRaises(ValueError):
+                recovery.bind_runner(self.runtime, pid, started, **self.dispatch_scope())
+        recovery.bind_runner(self.runtime, 234, 500, **self.dispatch_scope())
+        original = saved.read_bytes()
+        with (patch.object(recovery.RunnerHost, 'verify_installation') as installation,
+              patch.object(recovery, 'reap_lineage') as reap):
+            self.dead.return_value = False
+            with self.assertRaisesRegex(ValueError, 'exact reap'):
+                verify()
+            installation.assert_not_called()
+            self.dead.return_value = True
+            old = self.host.home / 'before'
+            self.host.state.rename(old)
+            self.host.state.mkdir(mode=0o700)
+            with self.assertRaisesRegex(ValueError, 'state directory'):
+                verify()
+            self.host.state.rmdir()
+            old.rename(self.host.state)
+            reap.assert_not_called()
+            reap.side_effect = subprocess.CalledProcessError(1, 'fixture')
+            with self.assertRaises(subprocess.CalledProcessError):
+                verify()
+            self.assertEqual(saved.read_bytes(), original)
+            reap.side_effect = None
+            with patch.object(recovery, 'replace_private', side_effect=OSError('lost checkpoint')), self.assertRaises(OSError):
+                verify()
+            self.assertEqual(saved.read_bytes(), original)
+            verify()
+            verify()
+            self.assertEqual(reap.call_count, 3)
+            reap.assert_called_with(self.host, 234, 500, {'user': 123, 'group': 123, 'extra_groups': ()})
+            self.assertEqual(recovery.load(saved)['phase'], 'lineage')
+        self.staged.assert_not_called()
+
+    def test_visible_runner_rename_and_retryable_reap_sync(self):
+        self.bind_dispatch()
+        write = recovery.replace_private
+        def interrupted(path, content):
+            write(path, content)
+            raise OSError('directory sync')
+        with (patch.object(recovery, 'replace_private', side_effect=interrupted),
+              patch.object(recovery, 'sync_directory') as sync):
+            writer = recovery.bind_runner(self.runtime, 234, 500, **self.dispatch_scope())
+            sync.assert_called_once_with(self.root)
+        def retry(path, content):
+            if not attempts:
+                attempts.append(True)
+                raise OSError('fixture interrupted before rename')
+            write(path, content)
+        attempts = []
+        with patch.object(recovery, 'replace_private', side_effect=retry) as persist:
+            recovery.seal_reaped(self.runtime, **self.dispatch_scope(), writer=writer, snapshot=self.snapshot)
+            self.assertEqual(persist.call_count, 2)
+        self.assertEqual(recovery.load(self.root / recovery.RECORD)['phase'], 'reaped')
+
+    def test_live_runner_checkpoint_binds_exact_writer(self):
+        self.bind_dispatch()
+        writer = recovery.bind_runner(self.runtime, 234, 500, **self.dispatch_scope())
+        with self.assertRaises(ValueError):
+            self.seal_reaped()
+        with self.assertRaises(ValueError):
+            recovery.seal_reaped(self.runtime, **self.dispatch_scope(), writer=[235, *writer[1:]], snapshot=self.snapshot)
+        self.staged.assert_not_called()
+        recovery.seal_reaped(self.runtime, **self.dispatch_scope(), writer=writer, snapshot=self.snapshot)
+        self.assertEqual(recovery.load(self.root / recovery.RECORD)['phase'], 'reaped')
+
     def test_controller_reap_requires_exact_dispatch_metadata(self):
         marker = dict(native_task_id=self.task, native_lease_id=self.lease, run_id=self.scope['runId'],
                       native_owner_unit=OWNER[0], native_owner_invocation=OWNER[1])
@@ -278,10 +372,25 @@ class PostDrain(unittest.TestCase):
     def test_confirmed_stop_finishes_marker_cleanup_after_retirement(self):
         self.settle_after_owner_loss(host_drained=False, delayed_cleanup='retired')
 
+    def test_maintenance_finishes_confirmed_marker_cleanup_after_retirement(self):
+        self.settle_after_owner_loss(host_drained=False, delayed_cleanup='retired', maintenance=True)
+
     def test_refresh_finishes_confirmed_marker_cleanup_after_retirement(self):
         self.settle_after_owner_loss(host_drained=False, delayed_cleanup='retired', refresh=True)
 
-    def settle_after_owner_loss(self, *, host_drained, delayed_cleanup=None, refresh=False):
+    def test_stop_receipt_survives_lost_reap_checkpoint(self):
+        with (patch.object(recovery.RunnerHost, 'verify_installation'),
+              patch.object(recovery, 'reap_lineage') as reap):
+            self.settle_after_owner_loss(host_drained=True, running=True)
+            reap.assert_called_once_with(self.host, 234, 500, {'user': 123, 'group': 123, 'extra_groups': ()})
+
+    def test_stop_after_runner_start_before_durable_reap(self):
+        with (patch.object(recovery.RunnerHost, 'verify_installation'),
+              patch.object(recovery, 'reap_lineage') as reap):
+            self.settle_after_owner_loss(host_drained=False, running=True)
+            reap.assert_called_once_with(self.host, 234, 500, {'user': 123, 'group': 123, 'extra_groups': ()})
+
+    def settle_after_owner_loss(self, *, host_drained, delayed_cleanup=None, refresh=False, running=False, maintenance=False):
         import paperclip_native_exec as native
         import paperclip_pc01 as pilot
         import paperclip_project_cap as caps
@@ -330,12 +439,15 @@ class PostDrain(unittest.TestCase):
             recovery.bind_dispatch(self.runtime, **checkpoint)
             sessions.replace_private(record / 'paperclip-pc01.json', sessions.encoded(marker))
             sessions.save_native_host_state(record, marker, 'launching')
-            recovery.seal_reaped(self.runtime, **checkpoint, snapshot=self.snapshot)
+            if running:
+                recovery.bind_runner(self.runtime, 234, 500, **checkpoint)
+            else:
+                recovery.seal_reaped(self.runtime, **checkpoint, snapshot=self.snapshot)
             if host_drained:
                 sessions.record_native_host_drain(record, marker)
             self.staged.reset_mock()
             original = recovery.load(self.root / recovery.RECORD)
-            self.assertEqual(original['phase'], 'reaped')
+            self.assertEqual(original['phase'], 'running' if running else 'reaped')
             self.assertIsNone(pilot.settlement_entry(run, SID))
 
         # Reload the durable journal, with no live allocation or process.
@@ -387,6 +499,9 @@ class PostDrain(unittest.TestCase):
                     save_host.assert_not_called()
                     publish.assert_not_called()
                 self.dead.assert_called_once_with(*OWNER)
+                if running:
+                    original.pop('writer')
+                    original['phase'] = 'lineage'
                 self.assertEqual(recovery.load(self.root / recovery.RECORD), original)
                 self.assertEqual(confirmed, pilot.read_settlement(run, SID))
                 session = sessions.lookup(sessions.Journal(sessions.SESSION_STATE), SID)
@@ -423,7 +538,13 @@ class PostDrain(unittest.TestCase):
             with (patch.object(sessions, 'enqueue') as enqueue, patch.object(sessions, 'publish_permit') as publish,
                   patch.object(sessions, 'verify_reaped_stop') as verify,
                   patch.object(sessions, 'settle_paperclip') as settle_again):
-                if refresh:
+                if maintenance:
+                    import paperclip_maintenance
+                    with sessions.registry_lock():
+                        journal = sessions.Journal(sessions.SESSION_STATE)
+                        with patch.object(sessions, 'Journal', return_value=journal):
+                            paperclip_maintenance.settle_target(dict(project_id=LOCAL, session_id=SID, run_id=run))
+                elif refresh:
                     with sessions.registry_lock():
                         journal = sessions.Journal(sessions.SESSION_STATE)
                         self.assertEqual(sessions.refresh(journal, sessions.lookup(journal, SID)), ended)
@@ -441,6 +562,17 @@ class PostDrain(unittest.TestCase):
             self.assertEqual(sessions.boot_receipts(), [])
 
         self.assertFalse(settle('stop')['retired'])
+        if running:
+            if host_drained:
+                original.pop('writer')
+                original['phase'] = 'lineage'
+            self.staged.assert_not_called()
+            self.staged.return_value = self.content.replace('fixture-account', 'other')
+            with self.assertRaisesRegex(ValueError, 'snapshot changed'):
+                settle('credentials', accountIdentity=self.account)
+            self.assertEqual(recovery.load(self.root / recovery.RECORD), original)
+            self.staged.return_value = self.content
+            original['snapshotDigest'] = recovery.digest(self.content)
         self.assertEqual(settle('credentials', accountIdentity=self.account)['credential'], self.snapshot)
         if delayed_cleanup == 'offered':
             finish_cleanup()

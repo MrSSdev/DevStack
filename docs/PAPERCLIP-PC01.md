@@ -164,6 +164,19 @@ the issue for the run UUID. The broker does not retry an ambiguous POST.
 Stop the socket and its connection units and revoke the synthetic grants at
 the end of the pilot. Remove only disposable fixture files and project
 registrations. The root-private `/var/lib/devstack/paperclip-pc01-runs`
-ledger is bounded to 1,024 claims plus one reusable temporary file. Each run
-retains its replay claim and any settlement in one file. Preserve the ledger
-until the test Paperclip instance is retired.
+ledger retains each exclusive UUID claim and its settlement in the same file.
+An empty claim or prepared receipt still fences replay. Confirmed receipts
+also answer historical Stop requests. Subscription assignments retain their
+own exclusive names. Admission checks free blocks and inodes for settlement
+and uses exclusive creation, without enumerating or expiring prior claims.
+The single settlement scratch file is reused under the registry lock.
+
+For a refused native `request_start`, the existing protected
+`devstack.native-runner-admission` event reports `start_ledger_capacity`
+for insufficient space, inodes or quota and `start_ledger_storage` for
+a storage or protection failure. No file names or system errors are sent
+to the provider. Restore disk headroom outside the ledger or resolve the
+storage failure before admitting another task. Verify
+the affected run before scheduling new work. Never remove a claim or retry
+an ambiguous dispatch. Preserve this ledger across restarts and upgrades
+for the entire life of the connected instance.

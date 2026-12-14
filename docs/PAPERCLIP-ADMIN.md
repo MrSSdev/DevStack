@@ -12,13 +12,28 @@ Only a confirmed inventory can contain active entries. An idle grant is absent f
 
 `POST /api/paperclip/admin/stop` accepts only `project_id`, `session_id`, and `run_id`. The installed controller checks the exact target again before settling. A confirmed response carries the original tuple and the protected receipt's actual outcome. The response may also contain the panel's standard `notification_id`. An exact historical receipt can confirm an earlier outcome while a successor on the same session is active. HTTP `409` reports a stale tuple and `503` reports unavailable or unconfirmed settlement. A confirmed Stop preserves any existing grant that the controller kept authorized.
 
+## Start a conversation
+
+Use Agent Chat in Paperclip with the enrolled organization and environment.
+Chat works with zero or more mapped projects. The empty read-only workspace
+has no checkout, browser, mail or database. Delegate a task to the mapped
+Paperclip project to work on its files. Adding agents in Paperclip requires
+no change to the project grant.
+
+The AI panel shows the local conversation executor separately from project
+access. For Chat only, the status, history and Stop target include an explicit
+`project_id: null` and the exact session and run IDs. A missing field is invalid.
+The native session becomes visible as running after the owner confirms the
+Runner's authenticated connection and the controller checks the live unit,
+lease and permission. A local settlement says nothing about task success.
+
 ## Bind a project
 
 Create a Laravel project using SQLite or isolated MariaDB and let DevStack finish publishing its
 isolated HTTPS registration. In the existing Paperclip project panel, obtain
 the project's UUID, not the slug displayed in its address. In DevStack → AI,
-confirm **Zablokuj lokalnie i zatrzymaj sesje**, withdraw any caps for
-previously mapped projects, select the local project and paste the UUID. Save
+confirm **Zablokuj lokalnie i zatrzymaj sesje**, withdraw access for
+the project being changed, select the local project and paste the UUID. Save
 the mapping, select **Zdejmij lokalną blokadę DevStack**, set the requested
 cap, then activate the native permit. The local DevStack controls do not pause
 or resume the separate Paperclip queue. Mapping alone does not grant filesystem
@@ -29,9 +44,14 @@ agent and run.
 `paperclip_project_id` (UUID or null to unlink), and the opaque mapping
 `previous_revision`. The usual password-bound admin, same panel origin and
 CSRF checks apply. The protected native map changes only with a confirmed
-closed admission fence and no outstanding Paperclip work, permits, non-none
-caps or pending cap changes. Changing the shared policy stamp invalidates
-the earlier bindings. A repeated same-value result is only confirmed after
+closed admission fence, no outstanding Paperclip work or pending cap changes,
+and no permit or non-none cap for the project being edited. Other idle native
+grants survive. The whole policy stamp and fence still guard concurrent edits.
+On the first native edit, the protected policy records the previous file stamp
+for each unchanged pair in `project_revisions`. A new pair gets the stamp of the
+policy immediately before its own edit. Relinking requires a fresh decision.
+Each binding includes both project IDs, company, API port, certificate pin
+and the native environment UUID. Legacy enrollments retain the pilot agent UUID. Fixed pilot policies retain the original global withdrawal rule. A repeated same-value result is only confirmed after
 the directory sync. The browser does not receive credentials or an
 authoritative list of remote projects from this endpoint.
 
@@ -183,12 +203,14 @@ matching controller receipt, a replacement can report `interrupted` even if
 the original owner died before the final post-drain confirmation. Native
 Paperclip credential writeback still precedes Complete and Destroy.
 
-The stock reaper removes its journals and writer marker before returning its
-verified report. A crash before DevStack records the successful reap can leave
-no reusable evidence. The controller withdraws the permit and records
-`recovery_required` when drain is unproven. A later Paperclip status change
-does not retire the protected task. Closing this window would require the
-stock reaper to persist an exact, retryable proof before removing its journals.
+If the supervisor dies after a protected Runner launch, use Stop on the
+same run. The matching Runner overlay retains the lineage journals in the
+private task directory. Stop can repeat verification against the recorded
+PID, start time and directory after the original owner has stopped. The
+replacement owner binds the final same-account snapshot only after the
+controller confirms settlement. Missing or mismatched evidence leaves the
+permit withdrawn and `recovery_required` in place. Preserve the private state.
+A later Paperclip status change does not retire the protected task.
 After a Core watchdog restart, restore the optional socket using the existing
 native socket start procedure if it was previously enabled and remains down.
 A fresh authorized assignment is required for new work.

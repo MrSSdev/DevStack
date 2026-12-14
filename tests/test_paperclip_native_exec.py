@@ -118,7 +118,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         identity['runId'] = run
         host = SimpleNamespace(verify=lambda: None, binary=home / 'runner', digest='fixture',
                                home=home, codex_home=home, state=home, uid=1206, gid=1207)
-        task = SimpleNamespace(run_id=run, lease_id='fixture', read_only=True)
+        task = SimpleNamespace(run_id=run, lease_id='fixture', read_only=True, project_id='fixture')
         binding = {'developer': [1200, 1201], 'pilot': [1202, 1203], 'executor': [None, 1204, 1205]}
         reservation = SimpleNamespace(_assignment=task, _grant_binding=(None, binding))
         relay = nullcontext((None, home / native.RELAY_SOCKET))
@@ -146,6 +146,8 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
         for case, read_only, limits, lease_ms, runtime_ms in (
             ('ro', True, {}, 120_000, '120000'),
             ('rw', False, {'maxRuntimeMs': 180_000, 'maxLifetimeMs': 0}, 240_000, '180000'),
+            ('browser', False, {}, 120_000, '120000'),
+            ('chat', False, {}, 120_000, '120000'),
             ('rw_lease', False, {}, 240_000, '240000'),
             ('short_runtime', False, {'maxRuntimeMs': 45_000, 'maxLifetimeMs': 90_000}, 120_000, '45000'),
             ('short_lifetime', False, {'maxRuntimeMs': 90_000, 'maxLifetimeMs': 45_000}, 120_000, '45000'),
@@ -153,6 +155,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
             ('existing_config', True, {}, 120_000, '120000'),
         ):
             with self.subTest(case=case):
+                binding['services'] = ['browser'] if case in ('browser', 'ro', 'chat') else []
                 home = root / case
                 home.mkdir(mode=0o700)
                 host = SimpleNamespace(verify=lambda: None, binary=home / 'runner', digest='fixture',
@@ -161,7 +164,8 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                 config = home / 'config.toml'
                 if case == 'existing_config':
                     config.write_text('# fixture conflict\n')
-                task = SimpleNamespace(run_id=run, lease_id='fixture', read_only=read_only)
+                task = SimpleNamespace(run_id=run, lease_id='fixture', read_only=read_only,
+                                       project_id=None if case == 'chat' else 'fixture')
                 phases = []
 
                 @contextmanager
@@ -199,13 +203,16 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                             argv = spawn.call_args.args[0]
                             self.assertEqual(argv[argv.index('--max-runtime-ms') + 1], runtime_ms)
                             self.assertEqual(spawn.call_args.args[2].get('PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR'),
-                                             '1' if read_only else None)
+                                             '1' if read_only or case == 'chat' else None)
                             self.assertEqual(set(p.name for p in home.iterdir()),
                                              {'environments.toml', 'config.toml', 'auth.json'})
                             info = config.stat()
                             self.assertEqual((info.st_uid, info.st_gid), (host.uid, host.gid))
                             self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
                             settings = tomllib.loads(config.read_text())
+                            self.assertIs(settings['features']['view_image'], case == 'browser')
+                            self.assertFalse(settings['features']['browser_use'])
+                            self.assertFalse(settings['features']['image_generation'])
                             self.assertEqual({key: value for key, value in settings.items() if key != 'features'}, {
                                 'cli_auth_credentials_store': 'file', 'forced_login_method': 'chatgpt',
                                 'model_provider': 'openai', 'web_search': 'disabled',
@@ -224,14 +231,29 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                     self.assertIsNone(auth._input)
                     self.assertFalse((home / 'auth.json').exists())
 
+    def test_mixed_runner_refuses_before_staging(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        host = native.RunnerHost(Path('/fixture/runner'), 'fixture', 123, 123, home, home / 'codex', home / 'runner')
+        host.state.mkdir()
+        with (patch.object(native.RunnerHost, 'verify_installation'), patch.object(native.subprocess, 'run') as check):
+            for code, output in [(1, b''), (0, b'unsupported')]:
+                check.return_value = SimpleNamespace(returncode=code, stdout=output)
+                with self.assertRaisesRegex(ValueError, 'retained lineage'):
+                    host.verify()
+            check.return_value = SimpleNamespace(returncode=0, stdout=b'retained-writer-v1\n')
+            host.verify()
+            self.assertEqual(check.call_args.kwargs['user'], host.uid)
+            self.assertEqual(check.call_args.kwargs['extra_groups'], ())
+            self.assertFalse(host.codex_home.exists())
+
     def test_launch_records_host_drain_before_executor_settlement_only_after_reap(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         identity = dict.fromkeys(('runnerInstanceId', 'environmentLeaseId', 'runId',
                                   'normalizedSessionId', 'turnId', 'itemId'), 'fixture')
-        task = SimpleNamespace(run_id='00000000-0000-4000-8000-000000000001', lease_id='fixture', read_only=True)
+        task = SimpleNamespace(run_id='00000000-0000-4000-8000-000000000001', lease_id='fixture', read_only=True, project_id='fixture')
         identity['runId'] = task.run_id
         binding = {'developer': [1200, 1201], 'pilot': [1202, 1203], 'executor': [None, 1204, 1205]}
-        for outcome in ('success', 'reap_failed', 'checkpoint_failed', 'spawn_failed', 'credential_stage_failed'):
+        for outcome in ('success', 'reap_failed', 'writer_failed', 'checkpoint_failed', 'spawn_failed', 'credential_stage_failed'):
             with self.subTest(outcome=outcome):
                 home = root / outcome
                 home.mkdir()
@@ -249,11 +271,17 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                         events.append('executor settlement')
 
                 def reap(argv, **kwargs):
-                    self.assertEqual(argv[1:], ['reap-lineage', '--state-dir', str(home), '--runner-pid', '234'])
+                    writer = '234:500' if outcome in ('writer_failed', 'checkpoint_failed') else '234'
+                    self.assertEqual(argv[1:], ['reap-lineage', '--state-dir', str(home), '--runner-pid', writer])
                     self.assertTrue(kwargs['check'])
                     events.append('lineage reap')
                     if outcome == 'reap_failed':
                         raise subprocess.CalledProcessError(1, 'fixture-reap')
+
+                def checkpoint_runner(pid, started):
+                    self.assertEqual((pid, started), (234, 500))
+                    if outcome == 'writer_failed':
+                        raise OSError('fixture runner directory sync failure')
 
                 def checkpoint_reap():
                     events.append('lineage checkpoint')
@@ -272,12 +300,13 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                     auth.host, auth._launching = host, False
                     auth._input, auth._staged = 'private fixture value', False
 
-                    def refused(*, native_executor):
+                    def refused(*, native_executor, browser):
+                        self.assertFalse(browser)
                         self.assertTrue(native_executor)
                         raise PermissionError('private fixture path')
 
                     auth.stage = refused
-                error = {'reap_failed': subprocess.CalledProcessError, 'checkpoint_failed': OSError, 'spawn_failed': FileNotFoundError,
+                error = {'writer_failed': OSError, 'reap_failed': subprocess.CalledProcessError, 'checkpoint_failed': OSError, 'spawn_failed': FileNotFoundError,
                          'credential_stage_failed': PermissionError}.get(outcome)
                 failure = self.assertRaises(error) if error else nullcontext()
                 spawn_observations = []
@@ -285,18 +314,20 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                 with (patch.object(native, 'relay_listener', return_value=relay),
                       patch.object(native, 'serve_relay', return_value=nullcontext()),
                       patch.object(native, 'spawn_runner', return_value=runner, side_effect=spawn_error),
+                      patch.object(native, 'process_start_ticks', return_value=500),
                       patch.object(native.subprocess, 'run', side_effect=reap), failure):
                     with native.launch_runner(reservation, None, host, ticket='fixture', identity=identity,
                                               version='fixture', managed_auth=auth,
                                               connect_url=None if auth else 'ws://127.0.0.1:1/durableRecovery/connect',
                                               observe_spawn=spawn_observations.append, observe_pre_spawn=pre_spawn.append,
+                                              checkpoint_runner=checkpoint_runner if outcome in ('writer_failed', 'checkpoint_failed') else None,
                                               checkpoint_reap=checkpoint_reap):
                         self.assertEqual(events, [])
                 self.assertEqual(spawn_observations, [] if auth else [None if spawn_error else runner])
                 expected = [] if spawn_error or auth else ['fence', 'runner wait', 'lineage reap']
                 if auth:
                     self.assertIsNone(auth._input)
-                if outcome in ('success', 'checkpoint_failed'):
+                if outcome in ('success', 'writer_failed', 'checkpoint_failed'):
                     expected.extend(('lineage checkpoint', 'host proof'))
                 self.assertEqual(events, [*expected, 'executor settlement'])
 

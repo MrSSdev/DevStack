@@ -4,7 +4,7 @@ import { createServer } from 'vite'
 
 const server = await createServer({ server: { middlewareMode: true, ws: false } })
 after(() => server.close())
-const { paperclipServiceState, selectedServiceChange, isPaperclipSnapshot, paperclipExecutionObserved, paperclipExecutionState,
+const { isPaperclipHistory, paperclipServiceState, selectedServiceChange, isPaperclipSnapshot, paperclipExecutionObserved, paperclipExecutionState,
   confirmsCapChange, confirmedStopOutcome, paperclipMapping, confirmsMapping, nativeGrantChange, confirmsNativeGrant, paperclipOwnerRecoveryAvailable, confirmsPaperclipOwnerRecovery } =
   await server.ssrLoadModule('/src/lib/paperclip-panel.ts')
 
@@ -14,9 +14,35 @@ const browserConsentControl = (candidate, integration) => {
 }
 
 const target = { project_id: 'a'.repeat(32), session_id: 'b'.repeat(32), run_id: '40000000-0000-4000-8000-000000000001' }
+test('local history separates interrupted cleanup, technical settlement and unknown task results', () => {
+  const receipt = { ...target, profile: 'developer', outcome: 'stopped', recorded_at: 1700000000000 }
+  const recovery = { ...target, profile: 'read-only', outcome: 'recovery_required' }
+  assert.ok(isPaperclipHistory({ sessions: [receipt] }))
+  assert.ok(isPaperclipHistory({ sessions: [recovery] }))
+  for (const row of [{ ...receipt, outcome: 'succeeded' }, { ...receipt, can_stop: true },
+    { ...recovery, recorded_at: 10 }, { ...receipt, run_id: 'unknown' }]) {
+    assert.equal(isPaperclipHistory({ sessions: [row] }), false)
+  }
+  assert.equal(isPaperclipHistory({ sessions: [receipt, recovery] }), false)
+})
+
 const run = { ...target, state: 'running', can_stop: true }
 const project = { project_id: target.project_id, name: 'Fixture', cap: null, access: { state: 'unknown' }, set_cap_profiles: [] }
 const snapshot = { integration: { state: 'verified' }, projects: [project], active: { state: 'confirmed', runs: [run] } }
+
+test('Chat has an explicit null Stop target and cannot advertise project access', () => {
+  const chat = { ...run, project_id: null, profile: 'read-only' }
+  const status = row => isPaperclipSnapshot({ ...snapshot, active: { state: 'confirmed', runs: [row] } })
+  assert.equal(status(chat), true)
+  assert.equal(status({ ...chat, project_id: undefined }), false)
+  assert.equal(status({ ...chat, profile: 'developer' }), false)
+  const receipt = { ...target, project_id: null, outcome: 'stopped', settlement: 'confirmed' }
+  assert.ok(confirmedStopOutcome(receipt, chat))
+  assert.equal(confirmedStopOutcome(receipt, target), undefined)
+  const row = { ...target, project_id: null, outcome: 'stopped', profile: 'read-only', recorded_at: 1700000000000 }
+  assert.ok(isPaperclipHistory({ sessions: [row] }))
+  assert.equal(isPaperclipHistory({ sessions: [{ ...row, profile: 'developer' }] }), false)
+})
 
 test('accepts the current read/Stop subset and rejects ambiguous or unsupported snapshots', () => {
   assert.equal(isPaperclipSnapshot(snapshot), true)
@@ -182,6 +208,11 @@ test('mapping requires a confirmed stopped fence and exact project and receipt i
   const admissible = { ...snapshot, admission: { mode: 'off', revision: 'e'.repeat(32), action: 'enable' },
     active: { state: 'confirmed', runs: [] }, mapping }
   assert.deepEqual(paperclipMapping(admissible), mapping)
+  const independent = { ...mapping, projects: [{ ...local, needs_revoke: true },
+    { ...local, project_id: target.session_id, paperclip_project_id: null }] }
+  assert.deepEqual(paperclipMapping({ ...admissible, mapping: independent }), independent)
+  assert.equal(paperclipMapping({ ...admissible, mapping: { ...mapping,
+    projects: [{ ...local, needs_revoke: 'false' }] } }), undefined)
   assert.equal(paperclipMapping({ ...admissible, active: { state: 'unknown' } }), undefined)
   assert.equal(paperclipMapping({ ...admissible, active: snapshot.active }), undefined)
   assert.equal(paperclipMapping({ ...admissible, admission: { ...admissible.admission, mode: 'open' } }), undefined)

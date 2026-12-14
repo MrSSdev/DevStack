@@ -42,7 +42,8 @@ def read():
         if not isinstance(target, dict) or set(target) != set(FIELDS):
             raise sessions.SessionError('Invalid Paperclip drain target')
         sid = sessions.identifier(target['session_id'])
-        sessions.identifier(target['project_id'])
+        if target['project_id'] is not None:
+            sessions.identifier(target['project_id'])
         pilot.uuid(target['run_id'])
         if sid in seen:
             raise sessions.SessionError('Duplicate Paperclip drain session')
@@ -99,11 +100,29 @@ def settle_target(target):
     if marker is not None:
         if marker['run_id'] != run:
             raise sessions.SessionError('Paperclip drain run changed')
-        sessions.settle_paperclip(journal, session, run)
+        native = 'native_task_id' in marker
+        if not native or sessions.finish_confirmed_native_stop(session, marker) is None:
+            if native and sessions.native_host_state(session.record, marker) == 'owner-lost':
+                sessions.verify_reaped_stop(session, marker)
+            sessions.settle_paperclip(journal, session, run)
     receipt = pilot.read_settlement(run, sid)
     if receipt is None or any(receipt[key] != target[key] for key in FIELDS):
         raise sessions.SessionError('Paperclip drain settlement is unconfirmed')
     pilot.check_settlement_request(receipt, req)
+
+
+def close_chat(journal, state):
+    # Older Core versions cannot read projectless hot records. Keep all
+    # terminal evidence and generation uniqueness in the existing archive.
+    for sid, entry in list(journal.records.items()):
+        if entry['request']['project_id'] is not None:
+            continue
+        if entry['state'] == 'authorized':
+            ended = sessions.stop(journal, sessions.lookup(journal, sid), 'revoked')
+            if ended['state'] not in sessions.TERMINAL:
+                raise sessions.SessionError('Conversation cleanup is unconfirmed')
+        journal.retire(sessions.lookup(journal, sid))
+    return {**state, 'mode': 'off', 'targets': [t for t in state['targets'] if t['project_id'] is not None]}
 
 
 @contextmanager
@@ -142,10 +161,14 @@ def change(action, previous_revision, *, verified_installation):
                 return confirmed(opened)
 
             if state['mode'] == 'off':
-                if inventory(sessions.Journal()):
+                journal = sessions.Journal()
+                if inventory(journal):
                     raise sessions.SessionError('Unexpected Paperclip work behind a closed fence')
+                stopped = close_chat(journal, state)
+                if stopped != state:
+                    save(stopped)
                 sessions.sync_directory(STATE.parent)
-                return confirmed(state)
+                return confirmed(stopped)
 
             if state['mode'] == 'open':
                 state = {'mode': 'draining', 'revision': secrets.token_hex(16), 'targets': None}
@@ -173,8 +196,9 @@ def change(action, previous_revision, *, verified_installation):
             verified_installation()
             if state != read():
                 raise StaleRevision('Paperclip admission revision changed')
-            if inventory(sessions.Journal()):
+            journal = sessions.Journal()
+            if inventory(journal):
                 raise sessions.SessionError('Paperclip drain is unconfirmed')
-            stopped = {**state, 'mode': 'off'}
+            stopped = close_chat(journal, state)
             save(stopped)
             return confirmed(stopped)

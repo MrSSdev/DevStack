@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, contextmanager
 from hashlib import sha256
+from heapq import nlargest
 import json
 import os
 from pathlib import Path
@@ -301,20 +302,35 @@ def pilot_records():
     return records, markers
 
 
+def interrupted_target(worker, marker):
+    from paperclip_native_exec import MODE
+    return (worker.entry['state'] == 'recovery_required' and marker.get('mode') == MODE
+            and 'native_task_id' in marker and 'native_lease_id' in marker and 'native_owner_unit' in marker
+            and sessions.native_host_state(worker.record, marker) == 'owner-lost')
+
+
 def live_worker(worker, marker, *, timeout=5):
     from paperclip_pc01 import worker_expired
     entry = worker.entry
     if entry['state'] not in ('starting', 'running') or entry['invocation'] is None:
         return False
-    # The isolated worker can emit ready only after the private lease receives
-    # '+' from the broker following the authenticated run/issue ownership check.
+    from paperclip_native_exec import MODE as native_exec
     state, invocation = worker.observe(timeout=timeout)
     if (state, invocation) != ('active', entry['invocation']) or not sessions.permitted(worker):
         return False
     worker.identity()
     events = (sessions.CGROUP / worker.cgroup.lstrip('/') / 'cgroup.events').read_text().splitlines()
-    return (worker.proof() == 'ready' and 'populated 1' in events
-            and not worker_expired(marker))
+    if 'populated 1' not in events or worker_expired(marker):
+        return False
+    if marker['mode'] == native_exec:
+        # Exec Server speaks over stdio. The pilot's text proof never arrives.
+        from paperclip_native_lifetime import verify_lifetime_owner
+        if ('native_owner_unit' not in marker or sessions.native_lease_socket(marker) is None
+                or sessions.native_host_state(worker.record, marker) != 'authenticated'):
+            return False
+        verify_lifetime_owner(marker['native_owner_unit'], marker['native_owner_invocation'])
+        return True
+    return worker.proof() == 'ready'
 
 
 def cap_controller():
@@ -433,8 +449,12 @@ def recheck_bound_worker(worker, marker, deadline):
 def verified_profiles(active, records, markers, caps_by_project, caps, deadline):
     verified = {}
     for run in active:
+        if run['state'] != 'running':
+            continue
         project, sid, profile = run['project_id'], run['session_id'], run['profile']
         marker, cap = markers[sid], caps_by_project.get(project)
+        if project is None and marker.get('native_chat') and caps:
+            cap = caps.read(None)
         binding, revision = marker.get('paperclip_binding'), marker.get('cap_revision')
         service = sessions.worker_service(records[sid], marker['mode'])
         worker = sessions.DurableSession(sessions.SESSION_STATE, sid, records[sid])
@@ -444,7 +464,10 @@ def verified_profiles(active, records, markers, caps_by_project, caps, deadline)
         needs_browser = service == 'browser' or isinstance(service, tuple) and 'browser' in service
         if (cap_matches and recheck_bound_worker(worker, marker, deadline)
                 and (not needs_browser or browser_companion(worker, deadline))):
+            from paperclip_native_exec import MODE as native_exec
             verified[sid] = profile
+            if marker['mode'] == native_exec:
+                run['executor'] = 'native_runner'
     return verified
 
 
@@ -462,28 +485,64 @@ def browser_companion(worker, deadline):
         return False
 
 
-def mail_capture_live(worker, deadline):
+def native_mail_listening(process, deadline):
+    # Match both loopback listeners to the same executable in the worker
+    # cgroup. Read kernel metadata only, without contacting either endpoint.
+    if (process / 'ns/net').samefile('/proc/self/ns/net'):
+        return False
+    wanted = {f'0100007F:{port:04X}' for port in (1025, 8025)}
+    listeners = {}
+    with (process / 'net/tcp').open(encoding='ascii') as table:
+        for fields in map(str.split, table):
+            if time.monotonic() >= deadline:
+                return False
+            if len(fields) >= 10 and fields[3] == '0A' and fields[1] in wanted:
+                listeners[fields[9]] = fields[1]
+    if set(listeners.values()) != wanted:
+        return False
+    for fd in (process / 'fd').iterdir():
+        if time.monotonic() >= deadline:
+            return False
+        try:
+            info = fd.stat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISSOCK(info.st_mode):
+            wanted.discard(listeners.get(str(info.st_ino)))
+            if not wanted:
+                return True
+    return False
+
+
+def mail_capture_live(worker, deadline, *, native=False):
     from project_workspace import private_mail_files
 
-    if time.monotonic() >= deadline or (worker.entry['binding'] or {}).get('services') != ['private_mail']:
+    services = (worker.entry['binding'] or {}).get('services', [])
+    if time.monotonic() >= deadline or 'private_mail' not in services:
         return False
     try:
         software = private_mail_files()
         if not software:
             return False
-        fd = sessions.private_file(worker.output, 65536)
-        with os.fdopen(fd, 'rb') as stream:
-            proof = stream.read(1025).splitlines()
-        if (len(proof) != 2 or proof[1] != b'{"schema":"devstack-paperclip-mail-v1","message":true}'):
-            return False
+        if not native:
+            if services != ['private_mail']:
+                return False
+            fd = sessions.private_file(worker.output, 65536)
+            with os.fdopen(fd, 'rb') as stream:
+                proof = stream.read(1025).splitlines()
+            if len(proof) != 2 or proof[1] != b'{"schema":"devstack-paperclip-mail-v1","message":true}':
+                return False
         group = sessions.CGROUP / worker.cgroup.lstrip('/') / 'cgroup.procs'
         processes = group.read_text().splitlines()
         for pid in processes:
             if not pid.isdecimal() or time.monotonic() >= deadline:
                 return False
             try:
-                if os.path.samestat(software[0].stat(), Path('/proc', pid, 'exe').stat()):
-                    return pid in group.read_text().splitlines() and time.monotonic() < deadline
+                process = Path('/proc', pid)
+                if (software[0].samefile(process / 'exe')
+                        and (not native or native_mail_listening(process, deadline))):
+                    return (pid in group.read_text().splitlines() and software[0].samefile(process / 'exe')
+                            and time.monotonic() < deadline)
             except FileNotFoundError:
                 continue
     except sessions.ERRORS:
@@ -538,6 +597,39 @@ def mapping_revision(policy, fence):
     return sha256(sessions.encoded([policy['config_stamp'], fence['revision']])).hexdigest()
 
 
+def mapping_locks(policy, caps, locals_to_check):
+    # An edit cannot interleave with a partially committed cap change. Only
+    # native idle authorizations for unchanged, still bound pairs may survive.
+    native = caps.native_workspace_policy(policy) is True
+    blocked = set()
+    for local in locals_to_check:
+        current, intent = caps.records(local)
+        if intent is not None:
+            return True, set()
+        if current['profile'] != 'none':
+            blocked.add(local)
+    records = None
+    for path in sessions.boot_receipts():
+        if path.suffix != '.permit':
+            continue
+        entry = sessions.read_permit(path)
+        if entry and entry['request']['agent_id'] == pc01.AGENT:
+            local = entry['request']['project_id']
+            if local not in policy['projects'].values():
+                return True, set()
+            # A returned grant retains the same permit inode, which may
+            # describe its last start. Only the journal knows it is idle.
+            if records is None:
+                records, markers = pilot_records()
+            sid = entry['request']['session_id']
+            idle = records.get(sid)
+            if (not idle or idle['state'] != 'authorized' or sid in markers
+                    or not sessions.permitted(sessions.DurableSession(sessions.SESSION_STATE, sid, idle))):
+                return True, set()
+            blocked.add(local)
+    return bool(blocked and not native), blocked
+
+
 def mapping_view(policy, fence, caps):
     if not policy or 'codex_subscription' in policy or fence['mode'] != 'off':
         return None
@@ -552,9 +644,11 @@ def mapping_view(policy, fence, caps):
             continue
         if local in bindings or mapping_eligible(record, local, slug):
             projects.append({'project_id': local, 'name': slug, 'paperclip_project_id': bindings.get(local)})
-    active_caps = any(current['profile'] != 'none' or intent is not None
-                      for current, intent in (caps.records(local) for local in bindings))
-    return {'revision': mapping_revision(policy, fence), 'projects': projects, 'needs_revoke': active_caps}
+    all_blocked, blocked = mapping_locks(policy, caps, bindings)
+    for row in projects:
+        if row['project_id'] in blocked:
+            row['needs_revoke'] = True
+    return {'revision': mapping_revision(policy, fence), 'projects': projects, 'needs_revoke': all_blocked}
 
 
 def mapping(data):
@@ -593,17 +687,9 @@ def mapping(data):
             caps = cap_controller()
             if caps is None or admission.inventory(sessions.Journal(recover=False)):
                 return {'state': 'blocked'}
-            for local in {*bindings.values(), project}:
-                current, intent = caps.records(local)
-                if current['profile'] != 'none' or intent is not None:
-                    return {'state': 'blocked'}
-            # The permit is distinct from the project ceiling; even an idle
-            # boot-local authorization must have been withdrawn, not retained.
-            for path in sessions.boot_receipts():
-                if path.suffix == '.permit':
-                    entry = sessions.read_permit(path)
-                    if entry and entry['request']['agent_id'] == pc01.AGENT:
-                        return {'state': 'blocked'}
+            all_blocked, blocked = mapping_locks(policy, caps, {*bindings.values(), project})
+            if all_blocked or project in blocked:
+                return {'state': 'blocked'}
 
             if previous == remote:
                 # A previous rename could have succeeded before fsync failed.
@@ -615,6 +701,14 @@ def mapping(data):
                 changed[remote] = project
             raw = {key: value for key, value in policy.items() if key != 'config_stamp'}
             raw['projects'] = changed
+            if caps.native_workspace_policy(policy) is True:
+                # The CAS witness is unique to this edit. For a legacy pair,
+                # retaining the pre-edit stamp also preserves its original
+                # binding byte for byte, without reauthorizing any grant.
+                stamp = list(policy['config_stamp'])
+                revisions = policy.get('project_revisions', {})
+                raw['project_revisions'] = {
+                    key: stamp if key == remote else revisions.get(key, stamp) for key in changed}
             payload = sessions.encoded(raw)
             if len(payload) > 4096:
                 return {'state': 'blocked'}
@@ -632,8 +726,67 @@ def mapping(data):
         return {'state': 'unconfirmed'}
 
 
+def recent_settlements():
+    # Explicit admin read only. Never enumerate the ledger from the live poll
+    # or hold the registry lock across the directory walk.
+    directory = sessions.SESSION_STATE.with_name('paperclip-pc01-runs')
+    try:
+        directory.lstat()
+    except FileNotFoundError:
+        return []
+    sessions.private_directory(directory)
+    until = time.monotonic() + 2
+
+    def candidates(entries):
+        for item in entries:
+            if time.monotonic() >= until:
+                raise sessions.SessionError('History read timed out')
+            if not pc01.UUID.fullmatch(item.name):
+                continue  # Subscription claims and settlement scratch are not runs.
+            info = item.stat(follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                raise sessions.SessionError('Invalid run history')
+            if info.st_size:
+                yield info.st_mtime_ns, pc01.uuid(item.name)
+
+    with os.scandir(directory) as entries:
+        return nlargest(20, candidates(entries))
+
+
+def session_history():
+    recent = recent_settlements()
+    rows = []
+    with sessions.registry_lock(blocking=False):
+        records, markers = pilot_records()
+        retained = set()
+        for sid, marker in markers.items():
+            entry = records[sid]
+            run = marker['run_id']
+            retained.add(run)
+            if entry['state'] == 'recovery_required':
+                request = entry['request']
+                rows.append({'project_id': request['project_id'], 'session_id': sid, 'run_id': run,
+                             'profile': request['profile'], 'outcome': 'recovery_required'})
+    # A confirmed historical receipt is immutable. Keep all disk syncs
+    # outside the registry lock so this view cannot delay a current Stop.
+    for modified, run in recent:
+        if run in retained:
+            continue  # Active or incompletely retired, including a late Stop.
+        receipt = settlement_evidence(run)
+        if receipt is None or receipt['settlement'] != 'confirmed':
+            raise sessions.SessionError('Session settlement unconfirmed')
+        info = pc01.ledger_path(run).lstat()
+        if info.st_mtime_ns != modified:
+            raise sessions.SessionError('Session history changed')
+        rows.append({**{key: receipt[key] for key in ('project_id', 'session_id', 'run_id', 'profile', 'outcome')},
+                     'recorded_at': modified // 1_000_000})
+    return {'sessions': rows}
+
+
 def snapshot(data):
     require_admin_mode()
+    if data == {'view': 'history'}:
+        return session_history()
     if data:
         raise ValueError('Paperclip state does not accept parameters')
     view = {
@@ -688,10 +841,12 @@ def snapshot(data):
                     return view
                 continue
             worker = sessions.DurableSession(sessions.SESSION_STATE, sid, entry)
-            if time.monotonic() >= deadline or not live_worker(worker, marker):
+            interrupted = interrupted_target(worker, marker)
+            if time.monotonic() >= deadline or not (interrupted or live_worker(worker, marker)):
                 return view
             active.append({'project_id': request['project_id'], 'session_id': sid,
-                           'run_id': marker['run_id'], 'state': 'running', 'can_stop': True,
+                           'run_id': marker['run_id'], 'state': 'recovery_required' if interrupted else 'running',
+                           'can_stop': True,
                            'profile': request['profile']})
 
         with sessions.registry_lock(blocking=False):
@@ -702,7 +857,9 @@ def snapshot(data):
                 return view
             current_caps = observe_projects(view, current_policy, caps, browser_available and policy == current_policy)
             if (policy != current_policy or (records, markers) != pilot_records()
-                    or any(pc01.worker_expired(marker) for marker in markers.values())):
+                    or any(not interrupted_target(sessions.DurableSession(sessions.SESSION_STATE, sid, records[sid]), marker)
+                           if records[sid]['state'] == 'recovery_required' else pc01.worker_expired(marker)
+                           for sid, marker in markers.items())):
                 return view
             verified = verified_profiles(active, records, markers, current_caps, caps,
                                          min(deadline, time.monotonic() + 2.5))
@@ -740,16 +897,21 @@ def snapshot(data):
                         row['mariadb']['effective'] = 'inactive'
                     if browser or not companion:
                         row['browser']['effective'] = 'active' if browser else 'inactive'
+                    from paperclip_native_exec import MODE as native_exec
                     mail = [run['session_id'] for run in runs
-                            if markers[run['session_id']]['mode'] == pc01.MAIL_MODE]
+                            if markers[run['session_id']]['mode'] == pc01.MAIL_MODE
+                            or (row.get('native_workspace') and markers[run['session_id']]['mode'] == native_exec
+                                and 'private_mail' in (records[run['session_id']].get('binding') or {}).get('services', []))]
                     if not mail and not (row.get('native_workspace') and using('private_mail')):
                         row['private_mail']['effective'] = 'inactive'
                     elif any(mail_capture_live(sessions.DurableSession(sessions.SESSION_STATE, sid, records[sid]),
-                                               deadline) for sid in mail):
+                                               deadline, native=markers[sid]['mode'] == native_exec) for sid in mail):
                         row['private_mail']['effective'] = 'active'
             if active and len(verified) == len(active):
                 view['integration'] = {'state': 'verified'}
-                view['executors']['model_free'] = 'verified'
+                if any(markers[run['session_id']]['mode'] in ('probe', 'late-write', *pc01.SERVICE_WORKLOADS)
+                       for run in active):
+                    view['executors']['model_free'] = 'verified'
         view['active'] = {'state': 'confirmed', 'runs': active}
         view['capabilities']['stop_exact_run'] = bool(active)
         if not active and (policy is None or mode == 'off'):
@@ -909,7 +1071,7 @@ def stop(data):
     require_admin_mode()
     if set(data) != TARGET_FIELDS:
         raise ValueError('Paperclip Stop requires the exact project, session and run')
-    project = sessions.identifier(data['project_id'])
+    project = None if data['project_id'] is None else sessions.identifier(data['project_id'])
     sid = sessions.identifier(data['session_id'])
     run_id = pc01.uuid(data['run_id'])
     target = {'project_id': project, 'session_id': sid, 'run_id': run_id}

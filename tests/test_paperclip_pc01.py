@@ -152,6 +152,25 @@ class PaperclipAuthority(unittest.TestCase):
             api.report((ISSUE, PROJECT), {'outcome': 'denied'}, lambda: False)
         self.assertEqual(read.call_count, 5)
 
+    def test_native_organization_policy_cannot_be_mixed_with_the_pilot(self):
+        base = {key: value for key, value in POLICY.items() if key not in ('config_stamp', 'agent_id')}
+        with tempfile.TemporaryDirectory() as work:
+            config = Path(work) / 'policy.json'
+            with (patch.object(pilot, 'CONFIG', config),
+                  patch.object(sessions, 'private_file', side_effect=lambda path, _: os.open(path, os.O_RDONLY)),
+                  patch('project_isolation_preflight.protected_parents')):
+                team = dict(base, native_environment_id=OTHER)
+                config.write_text(json.dumps(team))
+                policy = pilot.load_policy()
+                self.assertEqual(policy['native_environment_id'], OTHER)
+                with self.assertRaises(pilot.Refused):
+                    pilot.token_shape(request(), policy)
+                for bad in (base, dict(team, agent_id=AGENT), dict(team, native_environment_id=None),
+                            dict(team, late_write_issue_ids=[ISSUE])):
+                    config.write_text(json.dumps(bad))
+                    with self.assertRaises(pilot.Refused):
+                        pilot.load_policy()
+
     def test_completion_policy_is_optional_and_disjoint_from_other_workloads(self):
         base = {key: value for key, value in POLICY.items() if key != 'config_stamp'}
         with tempfile.TemporaryDirectory() as work:
@@ -651,7 +670,7 @@ class PaperclipDispatch(unittest.TestCase):
         claim.assert_not_called()
         dispatch.assert_not_called()
 
-    def test_replay_scan_crossing_deadline_leaves_no_claim_or_dispatch(self):
+    def test_replay_capacity_check_crossing_deadline_leaves_no_claim_or_dispatch(self):
         work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         use_disposable_registry(self, work)
         self.enterContext(patch.object(sessions, 'SESSION_STATE', work / 'sessions'))
@@ -664,15 +683,15 @@ class PaperclipDispatch(unittest.TestCase):
         grant = {'project_id': LOCAL, 'session_id': SID, 'generation': GENERATION, 'profile': 'read-only'}
         permit = {'request': grant, 'binding': {'path': '/tmp/executor-accept-paperclip-a'}}
         session = SimpleNamespace(request=lambda: grant, entry={'state': 'authorized'})
-        list_directory = Path.iterdir
+        statvfs = os.statvfs
 
-        def scan(directory):
-            yield from list_directory(directory)
+        def capacity(directory):
             if directory == claim.parent:
                 clock.return_value = 100.0 + pilot.REGISTRY_WAIT_SECONDS
+            return statvfs(directory)
 
         with conn, wrapper, patch.object(pilot.time, 'monotonic', clock), \
-                patch.object(Path, 'iterdir', scan), patch.object(sessions, 'update_read_lock', side_effect=nullcontext), \
+                patch.object(os, 'statvfs', capacity), patch.object(sessions, 'update_read_lock', side_effect=nullcontext), \
                 patch.object(sessions, 'Journal'), patch.object(sessions, 'read_permit', return_value=permit), \
                 patch.object(sessions, 'lookup', return_value=session), \
                 patch.object(sessions, 'dispatch', return_value={'state': 'failed'}) as dispatch:
@@ -1081,10 +1100,14 @@ class PaperclipSettlementRecovery(unittest.TestCase):
         path = pilot.ledger_path(RUN)
         scratch = path.with_name('.settlement.tmp')
         scratch.write_bytes(b'interrupted earlier write')
-        with patch.object(pilot, 'MAX_RUNS', 2):
-            pilot.claim_run(OTHER)
-            with self.assertRaisesRegex(pilot.Refused, 'ledger is full'):
-                pilot.claim_run(COMMENT)
+        pilot.claim_run(OTHER)
+        for blocks, inodes in ((0, 100), (100, 1)):
+            space = SimpleNamespace(f_favail=inodes, f_bavail=blocks, f_frsize=4096)
+            with patch.object(os, 'statvfs', return_value=space):
+                with self.assertRaisesRegex(pilot.Refused, 'ledger capacity'):
+                    pilot.claim_run(COMMENT)
+                self.assertFalse(pilot.ledger_path(COMMENT).exists())
+        self.assertEqual(scratch.read_bytes(), b'interrupted earlier write')
         self.stop_from_cli()
         self.assertEqual({p.name for p in path.parent.iterdir()}, {RUN, OTHER})
 

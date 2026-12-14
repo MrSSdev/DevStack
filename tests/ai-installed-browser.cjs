@@ -20,7 +20,9 @@ async function assertPanelHasNoControls(page) {
   assert.equal(await access.getByRole('radio').count(), 0);
   assert.equal(await access.getByRole('checkbox').count(), 0);
   assert.equal(await access.getByRole('button').count(), 0);
-  assert.equal(await sessions.getByRole('button').count(), 0);
+  const history = mode !== 'passwordless' ? 1 : 0;
+  assert.equal(await sessions.getByRole('button').count(), history);
+  assert.equal(await sessions.getByRole('button', { name: 'Historia sesji', exact: true }).count(), history);
   assert.equal(await page.getByRole('region', { name: 'Dostawcy i modele', exact: true }).count(), 0);
   assert.equal(await page.getByLabel('Agent', { exact: true }).count(), 0);
   assert.equal(await page.getByRole('heading', { name: 'Zadanie dla modelu' }).count(), 0);

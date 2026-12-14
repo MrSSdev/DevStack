@@ -219,9 +219,15 @@ exit 1
         css.write('\n:root { --native-paperclip: ready; }\n')
     (checkout / 'resources/views/native-form.blade.php').write_text('''
 <!DOCTYPE html><html><head>@vite('resources/css/app.css')</head>
-<body><form method="post">@csrf
+<body><main><h1>Native UI</h1>
+<label>Size<select><option>Small</option><option>Large</option></select></label>
+<label>Preview<input type="checkbox"></label>
+<form method="post">@csrf
 <label>Email<input name="email"></label><button>Send</button>
-</form></body></html>
+</form><a href="/up">Health</a>
+<footer style="margin-top:1100px">End</footer></main>
+<script>console.error('synthetic'); fetch('/native-missing?test=omitted')</script>
+</body></html>
 ''')
     with (checkout / 'routes/web.php').open('a') as routes:
         routes.write(r'''
@@ -331,7 +337,7 @@ cases = [case for result in results if result['name'].endswith('/devstack-instal
          for case in result['assertionResults']]
 expected = {f'runs the installed native Codex path and settles ({kind})'
             for kind in ('fixture', 'mariadb', 'runner-kill', 'runner-wedge')}
-expected.add('reuses the established mapped project grant across two distinct installed Runner tasks')
+expected.add('reuses the established mapped project grant across two distinct agents and installed Runner tasks')
 expected.add('routes a wedge close deadline through one scoped owner stop without killing the receipt client')
 assert len(cases) == len(expected) and {case['title'] for case in cases if case['status'] == 'passed'} == expected
 PY

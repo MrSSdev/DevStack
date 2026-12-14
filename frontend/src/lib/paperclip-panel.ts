@@ -4,6 +4,7 @@ export const paperclipPanelUrl = 'https://paperclip.local/'
 
 export const paperclipRoutes = {
   state: '/api/paperclip/admin/state',
+  history: '/api/paperclip/admin/state?view=history',
   access: '/api/paperclip/admin/access',
   stop: '/api/paperclip/admin/stop',
   maintenance: '/api/paperclip/admin/maintenance',
@@ -33,8 +34,9 @@ export type PaperclipProject = {
   dependencies?: unknown
   mariadb?: unknown
 }
-export type RunTarget = Readonly<{ project_id: string; session_id: string; run_id: string }>
-export type PaperclipRun = RunTarget & { state: 'starting' | 'running' | 'stopping' | 'recovery_required'; can_stop: boolean }
+export type RunTarget = Readonly<{ project_id: string | null; session_id: string; run_id: string }>
+export type PaperclipRun = RunTarget & { state: 'starting' | 'running' | 'stopping' | 'recovery_required'; can_stop: boolean
+  profile?: unknown; executor?: unknown }
 export type ProjectCapChange = Readonly<{ project_id: string; previous_revision: string } & (
   { profile: AccessProfile; services?: never; activation_revision?: never } |
   { profile: 'developer'; services: readonly PaperclipService[]; activation_revision?: never } |
@@ -43,7 +45,7 @@ export type ProjectCapChange = Readonly<{ project_id: string; previous_revision:
 export type AdmissionChange = Readonly<{ action: 'enable' | 'disable'; previous_revision: string }>
 export type MappingChange = Readonly<{ project_id: string; paperclip_project_id: string | null; previous_revision: string }>
 export type PaperclipMapping = Readonly<{ revision: string; needs_revoke: boolean; projects: readonly {
-  project_id: string; name: string; paperclip_project_id: string | null
+  project_id: string; name: string; paperclip_project_id: string | null; needs_revoke?: boolean
 }[] }>
 export type PaperclipSnapshot = {
   owner_recovery_available?: unknown
@@ -73,12 +75,37 @@ const runId = (value: unknown): value is string =>
   /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value)
 export const isPaperclipProjectId = runId
 
+export const settlementLabels = {
+  stopped: 'Zakończono lokalne wykonanie',
+  revoked: 'Cofnięto dostęp',
+  'timed-out': 'Upłynął czas wykonania',
+  'probe-failed': 'Kontrola wykonania nie powiodła się',
+  passed: 'Potwierdzono operację lokalną',
+  recovery_required: 'Wymaga odzyskania',
+}
+type HistoricalSession = RunTarget & { profile: 'developer' | 'read-only' } & (
+  { outcome: 'recovery_required' } |
+  { outcome: Exclude<keyof typeof settlementLabels, 'recovery_required'>; recorded_at: number }
+)
+export type PaperclipHistory = { sessions: HistoricalSession[] }
+export function isPaperclipHistory(value: unknown): value is PaperclipHistory {
+  return record(value) && Object.keys(value).length === 1 && Array.isArray(value.sessions) &&
+    value.sessions.every(row => record(row) && sessionScope(row) && localId(row.session_id) &&
+      runId(row.run_id) && (row.profile === 'developer' || row.profile === 'read-only') &&
+      typeof row.outcome === 'string' && Object.hasOwn(settlementLabels, row.outcome) &&
+      (row.outcome === 'recovery_required' ? Object.keys(row).length === 5 :
+        Object.keys(row).length === 6 && typeof row.recorded_at === 'number' && Number.isSafeInteger(row.recorded_at) &&
+        row.recorded_at > 0 && row.recorded_at <= 8640000000000000)) &&
+    distinct(value.sessions.map(row => row.run_id))
+}
+
 export function paperclipMapping(snapshot: PaperclipSnapshot | undefined): PaperclipMapping | undefined {
   if (paperclipAdmission(snapshot)?.mode !== 'off' || snapshot?.active.state !== 'confirmed' || snapshot.active.runs.length) return
   const mapping = snapshot.mapping
   if (!record(mapping) || typeof mapping.revision !== 'string' || !/^[0-9a-f]{64}$/.test(mapping.revision) ||
       typeof mapping.needs_revoke !== 'boolean' || !Array.isArray(mapping.projects) ||
       !mapping.projects.every(item => record(item) && localId(item.project_id) && nonempty(item.name) &&
+        (item.needs_revoke === undefined || typeof item.needs_revoke === 'boolean') &&
         (item.paperclip_project_id === null || isPaperclipProjectId(item.paperclip_project_id))) ||
       !distinct(mapping.projects.map(item => item.project_id))) return
   return { revision: mapping.revision, needs_revoke: mapping.needs_revoke, projects: mapping.projects }
@@ -121,8 +148,12 @@ function project(value: unknown): value is PaperclipProject {
   return access.state === 'unknown' || access.state === 'recovery_required' || (access.state === 'confirmed' && profile(access.profile))
 }
 
+function sessionScope(value: Record<string, unknown>) {
+  return localId(value.project_id) || (value.project_id === null && value.profile === 'read-only')
+}
+
 function run(value: unknown): value is PaperclipRun {
-  return record(value) && localId(value.project_id) && localId(value.session_id) && runId(value.run_id) &&
+  return record(value) && sessionScope(value) && localId(value.session_id) && runId(value.run_id) &&
     typeof value.can_stop === 'boolean' &&
     (value.state === 'starting' || value.state === 'running' || value.state === 'stopping' || value.state === 'recovery_required')
 }

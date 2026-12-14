@@ -1,6 +1,10 @@
 import json
+import socket
+import tempfile
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
+import os
+import tempfile
 import subprocess
 import sys
 import unittest
@@ -42,6 +46,7 @@ class PaperclipMappingTest(unittest.TestCase):
         self.permits = scope.enter_context(patch.object(panel.sessions, 'read_permit', return_value=GRANT))
         self.caps = scope.enter_context(patch.object(panel, 'cap_controller')).return_value
         self.caps.records.return_value = (project_caps.INITIAL, None)
+        self.caps.native_workspace_policy.side_effect = project_caps.native_workspace_policy
         self.policy = {'projects': {}, 'company_id': SUCCESSOR, 'agent_id': RUN,
                        'config_stamp': (1, 2, 3, 4, 5), 'api_port': 17443, 'api_cert_sha256': BINDING}
         self.loader = scope.enter_context(patch.object(panel.pc01, 'load_policy', side_effect=lambda: self.policy))
@@ -74,6 +79,71 @@ class PaperclipMappingTest(unittest.TestCase):
         self.assertNotEqual(previous_binding, project_caps.project_binding(PROJECT, self.policy))
         self.assertEqual('confirmed', self.change(None)['state'])
         self.assertIsNone(project_caps.project_binding(PROJECT, self.policy))
+
+    def test_team_mapping_preserves_sibling_and_fences_environment_change(self):
+        self.policy['native_environment_id'] = self.policy.pop('agent_id')
+        self.test_native_mapping_preserves_other_idle_grants_and_rejects_stale_unlink()
+        before = project_caps.project_binding(SIBLING, self.policy)
+        self.policy['native_environment_id'] = SUCCESSOR
+        self.assertNotEqual(before, project_caps.project_binding(SIBLING, self.policy))
+
+    def test_native_mapping_preserves_other_idle_grants_and_rejects_stale_unlink(self):
+        self.policy['late_write_issue_ids'] = []
+        self.policy['projects'] = {SUCCESSOR: SIBLING}
+        original = project_caps.project_binding(SIBLING, self.policy)
+        cap = dict(project_caps.INITIAL, profile='developer', binding=original, revision=REVISION)
+        self.caps.records.side_effect = lambda local: (cap if local == SIBLING else project_caps.INITIAL, None)
+        self.receipts.return_value = [Path('sibling.permit')]
+        idle = dict(GRANT, request=dict(GRANT['request'], project_id=SIBLING, session_id=SESSION),
+                    paperclip_binding=original, nonce=REVISION)
+        self.permits.return_value = dict(idle, state='starting', invocation=NEXT_REVISION)
+        records, markers = {SESSION: idle}, {}
+        self.enterContext(patch.object(panel, 'pilot_records', return_value=(records, markers)))
+        for conflict in (dict(idle, state='running'), dict(idle, nonce=NEXT_REVISION)):
+            records[SESSION] = conflict
+            self.assertEqual('blocked', self.change()['state'])
+        records[SESSION] = idle
+        markers[SESSION] = MARKER
+        self.assertEqual('blocked', self.change()['state'])
+        markers.clear()
+        before = panel.mapping_revision(self.policy, self.fence)
+        self.assertEqual('confirmed', self.change()['state'])
+        self.assertEqual('stale', self.change(None, before)['state'])
+        added = project_caps.project_binding(PROJECT, self.policy)
+        third = '40000000-0000-4000-8000-000000000003'
+        third_local = 'd' * 32
+        record = dict(self.isolated, project_id=third_local, isolation_id=third_local)
+        with (patch.object(panel, 'registered', return_value=({'isolated': True, 'slug': 'orchard'}, third_local, None)),
+              patch.object(panel, 'read_control_json', return_value={'orchard': record})):
+            self.assertEqual('confirmed', panel.mapping({
+                'project_id': third_local, 'paperclip_project_id': third,
+                'previous_revision': panel.mapping_revision(self.policy, self.fence)})['state'])
+        self.assertEqual({SUCCESSOR: SIBLING, RUN: PROJECT, third: third_local}, self.policy['projects'])
+        self.assertEqual(added, project_caps.project_binding(PROJECT, self.policy))
+        self.assertEqual('blocked', panel.mapping({
+            'project_id': SIBLING, 'paperclip_project_id': None,
+            'previous_revision': panel.mapping_revision(self.policy, self.fence)})['state'])
+        self.assertEqual('confirmed', self.change(None)['state'])
+        self.assertNotIn(RUN, self.policy['project_revisions'])
+        self.assertEqual('confirmed', self.change()['state'])
+        self.assertNotEqual(added, project_caps.project_binding(PROJECT, self.policy))
+        self.assertEqual(original, project_caps.project_binding(SIBLING, self.policy))
+        self.assertEqual('developer', project_caps.snapshot(SIBLING, cap, None, original)['profile'])
+        self.caps.records.side_effect = None
+        self.assertEqual('blocked', panel.mapping({
+            'project_id': SIBLING, 'paperclip_project_id': None,
+            'previous_revision': panel.mapping_revision(self.policy, self.fence)})['state'])
+
+    def test_mapping_shows_only_affected_native_row_and_blocks_pending_intent(self):
+        self.policy.update(late_write_issue_ids=[], projects={RUN: PROJECT, SUCCESSOR: SIBLING})
+        self.caps.records.side_effect = lambda local: ({'profile': 'read-only' if local == PROJECT else 'none'}, None)
+        view = panel.mapping_view(self.policy, self.fence, self.caps)
+        self.assertFalse(view['needs_revoke'])
+        self.assertTrue(view['projects'][0]['needs_revoke'])
+        self.assertEqual('blocked', self.change(None)['state'])
+        self.caps.records.side_effect = lambda local: (project_caps.INITIAL, {} if local == SIBLING else None)
+        self.assertEqual('blocked', self.change(None)['state'])
+        self.saved.assert_not_called()
 
     def test_admission_stop_inventory_cap_and_permit_all_must_be_clear(self):
         self.fence['mode'] = 'open'
@@ -134,6 +204,64 @@ class PaperclipMappingTest(unittest.TestCase):
         self.assertIsNone(panel.mapping_view(self.policy, self.fence, self.caps))
 
 
+class PaperclipHistoryTest(unittest.TestCase):
+    def setUp(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(panel.sessions, 'SESSION_STATE', directory / 'sessions'))
+        self.enterContext(patch.object(panel.sessions, 'registry_lock', side_effect=lambda **_: nullcontext()))
+        self.enterContext(patch.object(panel.sessions, 'private_directory'))
+        self.enterContext(patch.object(panel.sessions, 'private_file',
+                                       side_effect=lambda path, _: os.open(path, os.O_RDONLY | os.O_NOFOLLOW)))
+        self.enterContext(patch('project_isolation_preflight.protected_parents'))
+        self.enterContext(patch.object(panel, 'require_admin_mode'))
+        self.hot = self.enterContext(patch.object(panel, 'pilot_records', return_value=({}, {})))
+        self.path = panel.pc01.ledger_path(RUN)
+        self.receipt = {**TARGET, 'profile': 'developer', 'agent_id': panel.pc01.AGENT, 'generation': REVISION,
+                        'state': 'authorized', 'reason': None, 'schema': 1, 'settlement': 'confirmed', 'outcome': 'stopped'}
+
+    def history(self):
+        return panel.snapshot({'view': 'history'})['sessions']
+
+    def test_exact_persistent_history_distinguishes_successor_and_recovery(self):
+        self.assertEqual(self.history(), [])
+        self.path.parent.mkdir()
+        self.path.touch()
+        self.path.with_name('subscription-' + RUN).write_text('not a run')
+        self.assertEqual(self.history(), [])
+        self.path.write_bytes(panel.sessions.encoded(self.receipt))
+        other = self.path.with_name(SUCCESSOR)
+        other.write_bytes(panel.sessions.encoded(dict(self.receipt, run_id=SUCCESSOR, outcome='revoked')))
+        os.utime(self.path, (100, 100))
+        self.assertEqual([row['run_id'] for row in self.history()], [SUCCESSOR, RUN])
+        self.hot.return_value = ({SESSION: LIVE}, {SESSION: {**MARKER, 'run_id': SUCCESSOR}})
+        expected = {**TARGET, 'profile': 'developer', 'outcome': 'stopped', 'recorded_at': 100000}
+        self.assertEqual(self.history(), [expected])
+        self.hot.return_value[0][SESSION] = dict(LIVE, state='recovery_required')
+        recovery = {**TARGET, 'run_id': SUCCESSOR, 'profile': 'developer', 'outcome': 'recovery_required'}
+        self.assertEqual(self.history(), [recovery, expected])
+        self.assertEqual(json.loads(self.path.read_bytes()), self.receipt)
+
+    def test_refuse_partial_or_mismatched_history_without_changing_records(self):
+        self.path.parent.mkdir()
+        for bad in [dict(self.receipt, run_id=SUCCESSOR), dict(self.receipt, settlement='prepared'),
+                    dict(self.receipt, outcome='succeeded'), dict(self.receipt, extra=True)]:
+            self.path.write_bytes(panel.sessions.encoded(bad))
+            with self.assertRaises((ValueError, panel.sessions.SessionError)):
+                self.history()
+            self.assertEqual(json.loads(self.path.read_bytes()), bad)
+
+    def test_display_limit_is_not_retention(self):
+        self.path.parent.mkdir()
+        for index in range(25):
+            run = '40000000-0000-4000-8000-%012d' % index
+            path = self.path.with_name(run)
+            path.write_bytes(panel.sessions.encoded(dict(self.receipt, run_id=run)))
+            os.utime(path, (100 + index, 100 + index))
+        rows = self.history()
+        self.assertEqual([row['recorded_at'] for row in rows], list(range(124000, 104000, -1000)))
+        self.assertEqual(len(list(self.path.parent.iterdir())), 25)
+
+
 class PaperclipAdminTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(maintenance, 'read', return_value=maintenance.INITIAL))
@@ -177,6 +305,46 @@ class PaperclipAdminTest(unittest.TestCase):
         self.assertEqual(state['integration'], {'state': 'unknown'})
         self.assertEqual(state['active'], {'state': 'unknown'})
 
+    def test_chat_snapshot_and_stop_do_not_select_a_project(self):
+        target = dict(TARGET, project_id=None)
+        self.policy.return_value = dict(projects={}, native_environment_id=RUN, late_write_issue_ids=[],
+                                        company_id=SUCCESSOR, api_port=17443, api_cert_sha256=BINDING,
+                                        config_stamp=(1, 2, 3, 4, 5))
+        binding = project_caps.project_binding(None, self.policy.return_value)
+        self.hot.return_value = {SESSION: dict(LIVE, paperclip_binding=binding,
+                                  request=dict(GRANT['request'], project_id=None, profile='read-only'))}
+        self.marker.return_value = dict(MARKER, mode='native-exec', native_chat=True,
+                                        paperclip_binding=binding, cap_revision=binding[:32])
+        self.caps.return_value = project_caps
+        with (patch.object(panel.pc01, 'load_policy', return_value=self.policy.return_value),
+              patch.object(project_caps, 'browser_runtime_available', return_value=False)):
+            state = panel.snapshot({})
+        self.assertEqual(state['projects'], [])
+        self.assertEqual(state['integration'], {'state': 'verified'})
+        self.assertEqual(state['active']['runs'], [{**target, 'state': 'running', 'can_stop': True,
+                                                   'profile': 'read-only', 'executor': 'native_runner'}])
+        self.assertEqual(panel.stop(TARGET)['reason'], 'stale')
+        self.controller.assert_not_called()
+        self.receipt.return_value = dict(target, settlement='confirmed', outcome='stopped')
+        self.assertEqual(panel.stop(target), self.receipt.return_value)
+        self.controller.assert_called_once()
+
+    def test_lost_owner_keeps_exact_stop_without_claiming_live_services(self):
+        self.bind_run()
+        self.hot.return_value = {SESSION: dict(LIVE, state='recovery_required')}
+        self.ready.return_value = False
+        self.marker.return_value = dict(MARKER, mode='native-exec', native_task_id=SUCCESSOR, native_lease_id=RUN,
+                                        native_owner_unit='fixture', deadline=1)
+        with patch.object(panel.sessions, 'native_host_state', return_value='owner-lost') as host:
+            state = panel.snapshot({})
+            self.assertEqual(state['active'], {'state': 'confirmed', 'runs': [
+                {**TARGET, 'profile': 'developer', 'can_stop': True, 'state': 'recovery_required'}]})
+            self.assertEqual(state['integration']['state'], 'unknown')
+            self.assertEqual(state['projects'][0]['access']['state'], 'unknown')
+            self.recheck.assert_not_called()
+            host.side_effect = ['owner-lost', 'drained']
+            self.assertEqual(panel.snapshot({})['active'], {'state': 'unknown'})
+
     def test_legacy_run_has_exact_stop_but_cannot_verify_current_policy(self):
         self.bind_run()
         state = panel.snapshot({})
@@ -202,7 +370,7 @@ class PaperclipAdminTest(unittest.TestCase):
 
     def test_admin_mode_is_checked_before_any_state_or_stop(self):
         self.admin.side_effect = ValueError('administrator required')
-        for action, args in [(panel.snapshot, {}), (panel.stop, TARGET)]:
+        for action, args in [(panel.snapshot, {}), (panel.snapshot, {'view': 'history'}), (panel.stop, TARGET)]:
             with self.assertRaisesRegex(ValueError, 'administrator required'):
                 action(args)
         self.hot.assert_not_called()
@@ -276,8 +444,17 @@ class PaperclipAdminTest(unittest.TestCase):
         self.assertEqual(view['projects'][0]['access'], {'state': 'confirmed', 'profile': 'developer'})
         self.assertEqual(view['projects'][0]['cap'], {'profile': 'developer', 'revision': REVISION, 'services': []})
         self.assertNotIn(BINDING, json.dumps(view))
+        from paperclip_native_exec import MODE
+        self.assertEqual(view['executors']['model_free'], 'verified')
+        self.assertNotIn('executor', view['active']['runs'][0])
+        self.marker.return_value = {**self.marker.return_value, 'mode': MODE}
+        native = panel.snapshot({})
+        self.assertEqual(native['active']['runs'][0], {
+            **TARGET, 'profile': 'developer', 'state': 'running', 'can_stop': True, 'executor': 'native_runner'})
+        self.assertEqual(native['executors'], {'model_free': 'unknown', 'codex': 'unknown', 'qwen': 'unknown'})
         self.permit.return_value = False
         withdrawn = panel.snapshot({})
+        self.assertNotIn('executor', withdrawn['active']['runs'][0])
         self.assertEqual(withdrawn['integration'], {'state': 'unknown'})
         self.assertTrue(withdrawn['active']['runs'][0]['can_stop'])
         self.permit.return_value = True
@@ -452,6 +629,54 @@ class PaperclipAdminTest(unittest.TestCase):
             observed.reset_mock()
             self.assertEqual(panel.snapshot({})['projects'][0]['private_mail']['effective'], 'unknown')
             observed.assert_not_called()
+
+    def test_native_inbox_only_for_verified_current_worker_with_live_listeners(self):
+        from paperclip_native_exec import MODE
+        self.bind_run()
+        caps = self.caps.return_value = Mock()
+        caps.native_workspace_policy.return_value = True
+        caps.dependency_tools.return_value = nullcontext()
+        services = ['dependencies', 'browser', 'private_mail', 'mariadb']
+        cap = {'profile': 'developer', 'revision': REVISION, 'binding': BINDING, 'draining': False,
+               'services': services}
+        caps.records.return_value = (cap, None)
+        caps.snapshot.return_value = cap
+        self.hot.return_value = {SESSION: {**LIVE, 'paperclip_binding': BINDING, 'binding': {'services': services}}}
+        self.marker.return_value = {**MARKER, 'paperclip_binding': BINDING, 'cap_revision': REVISION, 'mode': MODE}
+        with (patch.object(panel, 'mail_capture_live', return_value=True) as observed,
+              patch.object(panel, 'browser_companion', return_value=True),
+              patch('project_workspace.private_mail_files', return_value=('fixture',))):
+            def state():
+                return panel.snapshot({})['projects'][0]['private_mail']['effective']
+            self.assertEqual(state(), 'active')
+            self.assertTrue(observed.call_args.kwargs['native'])
+            observed.return_value = False
+            self.assertEqual(state(), 'unknown')
+            observed.reset_mock()
+            caps.allows.return_value = False
+            self.assertEqual(state(), 'unknown')
+            observed.assert_not_called()
+
+    def test_native_mail_requires_both_owned_listeners_in_private_network(self):
+        with tempfile.TemporaryDirectory() as temp, socket.socket() as smtp, socket.socket() as http:
+            process = Path(temp)
+            for directory in ('net', 'ns', 'fd'):
+                (process / directory).mkdir()
+            (process / 'ns/net').touch()
+            table = process / 'net/tcp'
+            for name, sock in (('smtp', smtp), ('http', http)):
+                (process / 'fd' / name).symlink_to(f'/proc/self/fd/{sock.fileno()}')
+
+            def row(port, name):
+                inode = (process / 'fd' / name).stat().st_ino
+                return f'0: 0100007F:{port:04X} - 0A - - - - - {inode}\n'
+            table.write_text(row(1025, 'smtp') + row(8025, 'http'))
+            self.assertTrue(panel.native_mail_listening(process, float('inf')))
+            self.assertFalse(panel.native_mail_listening(process, 0))
+            table.write_text(row(8025, 'http'))
+            self.assertFalse(panel.native_mail_listening(process, float('inf')))
+            table.write_text(row(8025, 'http') + '0: 0100007F:0401 - 0A - - - - - 0\n')
+            self.assertFalse(panel.native_mail_listening(process, float('inf')))
 
     def test_packages_and_database_require_two_separate_confirmations(self):
         caps = self.caps.return_value = Mock()

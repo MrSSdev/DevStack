@@ -145,7 +145,8 @@ def check_panel(browser, origin, width):
         expect(integration.get_by_text("Wykonanie potwierdzone", exact=True)).to_have_count(0)
 
         snapshot["admission"]["mode"] = "draining"
-        snapshot["active"]["runs"] = [active_run(RUNS[0], can_stop=False)]
+        snapshot["active"]["runs"] = [{**active_run(RUNS[0], can_stop=False), "profile": "read-only",
+                                       "executor": "native_runner"}]
         project["cap"] = None
         expect(integration.get_by_text("Wykonanie potwierdzone", exact=True)).to_be_visible()
         expect(integration.get_by_text("Wstrzymane, zatrzymanie niepotwierdzone", exact=True)).to_be_visible()
@@ -163,6 +164,8 @@ def check_panel(browser, origin, width):
         expect(apply).to_be_enabled()
         expect(confirmed).to_contain_text("Tylko odczyt")
         expect(sessions.get_by_text(RUNS[0], exact=True)).to_be_visible()
+        expect(sessions.get_by_text("Profil sesji: Tylko odczyt", exact=True)).to_be_visible()
+        expect(sessions.get_by_text("Wykonawca: Paperclip Runner", exact=True)).to_be_visible()
         expect(stop).to_have_count(0)
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
@@ -183,6 +186,8 @@ def check_panel(browser, origin, width):
         snapshot["active"]["runs"] = [active_run(RUNS[1], can_stop=True)]
         expect(dialog).to_have_count(0)
         expect(sessions.get_by_text(RUNS[1], exact=True)).to_be_visible()
+        expect(sessions.get_by_text("Profil sesji: Nieznany", exact=True)).to_be_visible()
+        expect(sessions.get_by_text("Wykonawca: Niepotwierdzony", exact=True)).to_be_visible()
         assert not stops
         stop.press("Enter")
         expect(dialog.get_by_text(SESSION, exact=True)).to_be_visible()

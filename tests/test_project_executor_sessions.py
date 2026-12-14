@@ -491,6 +491,21 @@ class JournalTests(unittest.TestCase):
             self.assertEqual(list(self.journal.hot), [SID])
             self.assertEqual(sessions.Journal(self.base).record_for(NONCE)['reason'], 'stopped')
 
+    def test_closing_chat_retains_terminal_receipt_outside_the_legacy_hot_journal(self):
+        import paperclip_maintenance as maintenance
+        import paperclip_pc01
+        row = reservation(project=None)
+        row['request'].update(profile='read-only', agent_id=paperclip_pc01.AGENT)
+        row.update(state='finished', reason='revoked', paperclip_binding='a' * 64)
+        self.journal.save(SID, row)
+        with patch.object(sessions, 'confirm_cleanup'), patch.object(sessions, 'exists', return_value=False):
+            maintenance.close_chat(self.journal, {'mode': 'draining', 'targets': []})
+        reloaded = sessions.Journal(self.base)
+        self.assertEqual(reloaded.hot, {})
+        self.assertEqual(reloaded.record_for(SID), row)
+        with self.assertRaises(sessions.SessionError):
+            reloaded.save(SID, row)
+
     def test_interrupted_archive_before_checkpoint_can_be_retried(self):
         entry = self.journal.save(SID, {**reservation(), 'state': 'finished', 'reason': 'stopped'})
         self.journal.ensure_index()

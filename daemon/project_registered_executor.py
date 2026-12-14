@@ -447,6 +447,18 @@ def checkout_binding(session, expected_binding):
 
 
 def verified_binding(session, *, enroll=False, identity_slot='e', expected_binding=None, live=False):
+    request = session.request()
+    if request['project_id'] is None:
+        from paperclip_pc01 import AGENT
+        from types import SimpleNamespace
+        if request['agent_id'] != AGENT or request['profile'] != 'read-only':
+            raise ValueError('Invalid native conversation account')
+        account = verify_binding(session.record, session.identity_slot)
+        binding = {'request': request, 'boot': current_boot_id(), 'controller': runtime_invocation('devstackd.service'),
+                   'executor': [account['account'], account['uid'], account['gid']]}
+        if not enroll and binding != expected_binding:
+            raise ValueError('Conversation executor binding changed')
+        return binding, SimpleNamespace(runtime_uid=account['uid'], runtime_gid=account['gid']), None
     if session.request()['profile'] in DIRECT_PROFILES:
         if expected_binding is None and not enroll:
             raise ValueError('Missing enrolled checkout binding')
@@ -531,6 +543,22 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
     from paperclip_native_exec import MODE as NATIVE_EXEC, prepare_checkout
 
     mode = paperclip['mode'] if paperclip is not None else None
+    if request['project_id'] is None or (paperclip and paperclip.get('native_chat')):
+        from paperclip_pc01 import require_worker_window
+        if (request['project_id'] is not None or mode != NATIVE_EXEC or paperclip.get('native_chat') is not True
+                or resources is None or profile != 'read-only' or not paperclip.get('native_agent_id')):
+            raise ValueError('Missing managed conversation binding')
+        require_worker_window(paperclip)
+        _, mapping, _ = verified_binding(session, expected_binding=binding)
+        # No checkout descriptor, project tools, service socket or network.
+        empty = work / 'conversation'
+        empty.mkdir(mode=0o755)
+        fd = os.open(empty, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+        try:
+            os.fchmod(fd, 0o755)
+            return prepare_checkout(resources, fd, mapping, paperclip, readonly=True)
+        finally:
+            os.close(fd)
     readonly = mode in SERVICE_WORKLOADS or profile in (CHECKOUT_RO, 'read-only')
     with checkout_binding(session, binding) as (root, _, mapping), PinnedProject(work) as pinned:
         validate_shared_tree(root, mapping, mount_id(root), checkout=True)
