@@ -100,9 +100,11 @@ def settle_target(target):
     if marker is not None:
         if marker['run_id'] != run:
             raise sessions.SessionError('Paperclip drain run changed')
-        if ('native_task_id' in marker and sessions.native_host_state(session.record, marker) == 'owner-lost'):
-            sessions.verify_reaped_stop(session, marker)
-        sessions.settle_paperclip(journal, session, run)
+        native = 'native_task_id' in marker
+        if not native or sessions.finish_confirmed_native_stop(session, marker) is None:
+            if native and sessions.native_host_state(session.record, marker) == 'owner-lost':
+                sessions.verify_reaped_stop(session, marker)
+            sessions.settle_paperclip(journal, session, run)
     receipt = pilot.read_settlement(run, sid)
     if receipt is None or any(receipt[key] != target[key] for key in FIELDS):
         raise sessions.SessionError('Paperclip drain settlement is unconfirmed')

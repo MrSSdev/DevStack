@@ -372,6 +372,9 @@ class PostDrain(unittest.TestCase):
     def test_confirmed_stop_finishes_marker_cleanup_after_retirement(self):
         self.settle_after_owner_loss(host_drained=False, delayed_cleanup='retired')
 
+    def test_maintenance_finishes_confirmed_marker_cleanup_after_retirement(self):
+        self.settle_after_owner_loss(host_drained=False, delayed_cleanup='retired', maintenance=True)
+
     def test_refresh_finishes_confirmed_marker_cleanup_after_retirement(self):
         self.settle_after_owner_loss(host_drained=False, delayed_cleanup='retired', refresh=True)
 
@@ -387,7 +390,7 @@ class PostDrain(unittest.TestCase):
             self.settle_after_owner_loss(host_drained=False, running=True)
             reap.assert_called_once_with(self.host, 234, 500, {'user': 123, 'group': 123, 'extra_groups': ()})
 
-    def settle_after_owner_loss(self, *, host_drained, delayed_cleanup=None, refresh=False, running=False):
+    def settle_after_owner_loss(self, *, host_drained, delayed_cleanup=None, refresh=False, running=False, maintenance=False):
         import paperclip_native_exec as native
         import paperclip_pc01 as pilot
         import paperclip_project_cap as caps
@@ -535,7 +538,13 @@ class PostDrain(unittest.TestCase):
             with (patch.object(sessions, 'enqueue') as enqueue, patch.object(sessions, 'publish_permit') as publish,
                   patch.object(sessions, 'verify_reaped_stop') as verify,
                   patch.object(sessions, 'settle_paperclip') as settle_again):
-                if refresh:
+                if maintenance:
+                    import paperclip_maintenance
+                    with sessions.registry_lock():
+                        journal = sessions.Journal(sessions.SESSION_STATE)
+                        with patch.object(sessions, 'Journal', return_value=journal):
+                            paperclip_maintenance.settle_target(dict(project_id=LOCAL, session_id=SID, run_id=run))
+                elif refresh:
                     with sessions.registry_lock():
                         journal = sessions.Journal(sessions.SESSION_STATE)
                         self.assertEqual(sessions.refresh(journal, sessions.lookup(journal, SID)), ended)

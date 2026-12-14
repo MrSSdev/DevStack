@@ -6178,7 +6178,7 @@ index c96461c3..2903f3fc 100644
            updatedAt: new Date(),
          })
 diff --git a/server/src/services/heartbeat/queue.test.ts b/server/src/services/heartbeat/queue.test.ts
-index 8a9374e4..a2477aa8 100644
+index 8a9374e4..5c461282 100644
 --- a/server/src/services/heartbeat/queue.test.ts
 +++ b/server/src/services/heartbeat/queue.test.ts
 @@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
@@ -6190,7 +6190,7 @@ index 8a9374e4..a2477aa8 100644
  import { eq, inArray, sql } from "drizzle-orm";
  import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
  import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
-@@ -962,6 +962,33 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
+@@ -962,6 +962,34 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
      expect(await f.queue.claimQueuedRun(f.next)).toMatchObject({ id: f.next.id, status: "running" });
    });
 
@@ -6212,6 +6212,7 @@ index 8a9374e4..a2477aa8 100644
 +    try {
 +      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
 +        .where(eq(heartbeatRuns.id, chat.id));
++      expect(await f.queue.claimQueuedRun(f.next)).toBeNull();
 +      f.deps.activeRunExecutions.delete(chat.id);
 +      expect(await notifyOtherAgentsQueuedOnSettledIssue(db, chat)).toBe(true);
 +      await vi.waitFor(() => expect(claims).toHaveLength(1));
@@ -6225,7 +6226,7 @@ index 8a9374e4..a2477aa8 100644
      const f = await reassignedPredecessorFixture("running");
      expect(await f.queue.claimQueuedRun(f.next)).toMatchObject({ id: f.next.id, status: "running" });
 diff --git a/server/src/services/heartbeat/queue.ts b/server/src/services/heartbeat/queue.ts
-index 6ec65b4b..a9fa82d6 100644
+index 6ec65b4b..544c71b5 100644
 --- a/server/src/services/heartbeat/queue.ts
 +++ b/server/src/services/heartbeat/queue.ts
 @@ -201,7 +201,7 @@ import { readContinuationAttempt } from "../recovery/index.js";
@@ -6254,17 +6255,56 @@ index 6ec65b4b..a9fa82d6 100644
    )).limit(1);
    if (!waiting) return false;
    await db.transaction(tx => notifyQueuedRunDispatch(tx, { companyId: run.companyId }));
+@@ -1681,7 +1683,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
+                 // live-comment discard gate below.
+                 await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
+                   await assertNoExternalOverlap(tx, run.companyId, run.agentId);
+-                  await assertAgentRunSlotFree(tx, run);
++                  await assertAgentRunSlotFree(tx, run, activeRunExecutions);
+                 });
+                 await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
+                 const [claimedRun] = await tx
+@@ -1780,7 +1782,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
+
+               await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
+                 await assertNoExternalOverlap(tx, run.companyId, run.agentId);
+-                await assertAgentRunSlotFree(tx, run);
++                await assertAgentRunSlotFree(tx, run, activeRunExecutions);
+               });
+               await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
+               await tx
+@@ -1903,7 +1905,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
+             if (!lockedRun || lockedRun.status !== "queued") return null;
+             await withExternalAdmissionGuard(claimTx, run.companyId, run.agentId, async () => {
+               await assertNoExternalOverlap(claimTx, run.companyId, run.agentId);
+-              await assertAgentRunSlotFree(claimTx, run);
++              await assertAgentRunSlotFree(claimTx, run, activeRunExecutions);
+             });
+             await notifyChatRunMilestones(claimTx, { companyId: run.companyId, runId: run.id, issueId: issueId ?? undefined });
+             const claimedRun = await claimTx.update(heartbeatRuns).set(claimValues).where(and(
 diff --git a/server/src/services/heartbeat/run-slot-admission.ts b/server/src/services/heartbeat/run-slot-admission.ts
-index ec70cc2e..af37ef89 100644
+index ec70cc2e..7b7f6399 100644
 --- a/server/src/services/heartbeat/run-slot-admission.ts
 +++ b/server/src/services/heartbeat/run-slot-admission.ts
-@@ -1,4 +1,4 @@
+@@ -1,6 +1,6 @@
 -import { agents, heartbeatRuns, type Db } from "@paperclipai/db";
 +import { agents, environments, heartbeatRuns, instanceSettings, type Db } from "@paperclipai/db";
  import { isUuidLike } from "@paperclipai/shared";
- import { and, eq, notInArray, sql } from "drizzle-orm";
+-import { and, eq, notInArray, sql } from "drizzle-orm";
++import { and, eq, inArray, notInArray, or, sql } from "drizzle-orm";
  import { maxConcurrentRunsSql } from "./timer-policy.js";
-@@ -19,10 +19,38 @@ export async function assertAgentRunSlotFree(tx: Pick<Db, "select">, run: Claimi
+
+ export class AgentRunSlotsFull extends Error {
+@@ -12,17 +12,50 @@ export class AgentRunSlotsFull extends Error {
+
+ type ClaimingRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "retryOfRunId" | "contextSnapshot">;
+
+-export async function assertAgentRunSlotFree(tx: Pick<Db, "select">, run: ClaimingRun) {
++export async function assertAgentRunSlotFree(tx: Pick<Db, "select">, run: ClaimingRun,
++  activeRunExecutions?: ReadonlySet<string>) {
+   const previousRunId = (run.contextSnapshot as Record<string, unknown> | null)?.previousRunId;
+   const replaced = [run.id, run.retryOfRunId, typeof previousRunId === "string" ? previousRunId : null]
+     .filter((id): id is string => typeof id === "string" && isUuidLike(id));
    const [running] = await tx.select({ count: sql<number>`count(*)::int` }).from(heartbeatRuns).where(and(
      eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.status, "running"),
      notInArray(heartbeatRuns.id, replaced)));
@@ -6284,9 +6324,13 @@ index ec70cc2e..af37ef89 100644
 +    .where(and(eq(environments.id, agent.environmentId), nativeDriver))
 +    .for("no key update");
 +  if (!native) return;
++  // Native success can precede provider shutdown. The existing executor
++  // removes its run from this set immediately before notifying dispatch.
 +  const [holder] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
 +    .innerJoin(agents, eq(heartbeatRuns.agentId, agents.id))
-+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "running"),
++    .where(and(eq(heartbeatRuns.companyId, run.companyId),
++      or(eq(heartbeatRuns.status, "running"),
++        activeRunExecutions?.size ? inArray(heartbeatRuns.id, [...activeRunExecutions]) : undefined),
 +      eq(agents.adapterType, "paperclip_runner"), sql`${heartbeatRuns.id} <> ${run.id}`,
 +      sql`coalesce(${heartbeatRuns.contextSnapshot} #>> '{paperclipEnvironment,id}',
 +        (${defaultRunnerEnvironment})::text) = ${native.id}`)).limit(1);

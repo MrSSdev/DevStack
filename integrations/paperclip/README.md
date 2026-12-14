@@ -169,3 +169,23 @@ owner-recovery overlays, canonical browser and maintenance startup. Keep the
 preceding server, worker and Runner together for rollback. Drain all sessions
 and close local admissions before changing bundles. Restore the matching
 protected policy with its previous bundle, leaving grants withdrawn.
+
+### Returning to Core 2c40edc after Chat
+
+The previous owner cannot parse a projectless retirement record. Its systemd
+runtime directory survives service restarts. Before switching versions, check
+the closed admission fence, idle Paperclip drain, zero running work and no
+active owner, executor or outstanding writeback. If the last retirement in
+`/run/devstack-paperclip-native/post-drain-retirement.json` is for Chat,
+verify phase `retired`, the matching confirmed settlement in the durable
+ledger and absence of the private task directory. Stop the return on any
+missing proof, unfinished retirement or remaining task. Never remove a
+witness to clear a pending operation.
+
+For that case, keep automatic dispatch disabled and schedule an approved
+clean restart of the WSL distribution before starting the previous owner.
+Stop other workloads cleanly first. Verify a fresh volatile `/run`, absence
+of the previous runtime record, the archived session, closed admission and
+the previous package manifests. Start the return in idle maintenance mode
+and verify health, zero running work and readiness before reopening.
+A daemon restart alone preserves the incompatible record.

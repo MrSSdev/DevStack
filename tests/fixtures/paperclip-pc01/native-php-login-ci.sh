@@ -337,7 +337,7 @@ cases = [case for result in results if result['name'].endswith('/devstack-instal
          for case in result['assertionResults']]
 expected = {f'runs the installed native Codex path and settles ({kind})'
             for kind in ('fixture', 'mariadb', 'runner-kill', 'runner-wedge')}
-expected.add('reuses the established mapped project grant across two distinct installed Runner tasks')
+expected.add('reuses the established mapped project grant across two distinct agents and installed Runner tasks')
 expected.add('routes a wedge close deadline through one scoped owner stop without killing the receipt client')
 assert len(cases) == len(expected) and {case['title'] for case in cases if case['status'] == 'passed'} == expected
 PY
