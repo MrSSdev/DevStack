@@ -74,7 +74,9 @@ trap cleanup EXIT
 mkdir -p "$HOME/projects" "$HOME/.local/bin"
 ln -sf "$(command -v node)" "$HOME/.local/bin/node"
 ln -sf "$(command -v npm)" "$HOME/.local/bin/npm"
-sudo apt-get install -y --no-install-recommends libnss3-tools
+# Match the installed Programmer fixture. Hosted Chrome can have writable
+# package paths, which the protected browser service correctly refuses.
+bash tests/programmer-installed-ci.sh chrome-only
 composer global require laravel/installer --no-interaction --no-ansi --no-progress --prefer-dist
 bash scripts/build-frontend.sh
 printf '2\nDISABLE\n' | sudo bash scripts/install.sh --core-only
@@ -196,13 +198,15 @@ vite_server=$!
 trap 'kill "$php_server" "$vite_server" 2>/dev/null || true; wait || true' EXIT
 for ((i=0; i<50; i++)); do
     if [[ -s public/hot ]] && curl -fsS "https://$DEVSTACK_PROJECT_DOMAIN/up" >/dev/null; then
-        playwright test --config native-ui/playwright.config.cjs
+        /opt/devstack-tools/bin/playwright test --config native-ui/playwright.config.cjs
         exit 0
     fi
     sleep .1
 done
 exit 1
 ''')
+    with (checkout / 'resources/css/app.css').open('a') as css:
+        css.write('\n:root { --native-paperclip: ready; }\n')
     (checkout / 'resources/views/native-form.blade.php').write_text('''
 <!DOCTYPE html><html><head>@vite('resources/css/app.css')</head>
 <body><form method="post">@csrf
