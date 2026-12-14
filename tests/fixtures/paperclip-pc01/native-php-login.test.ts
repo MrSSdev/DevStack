@@ -122,7 +122,8 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
         + ' && echo vite-build-ok',
       checkCommand('php artisan migrate --no-interaction --force', 'migration-ok'),
       checkCommand('php native-db-test.php', 'native-db-ok'),
-      "bash native-ui/check.sh >/dev/null 2>&1 && echo native-browser-mail-ok",
+      "if bash native-ui/check.sh >/dev/null 2>&1; then echo native-browser-mail-ok; else "
+        + "grep -Ex 'browser|inbox|form|styles|hmr|submit|delivery|message|verification' /tmp/native-ui-stage 2>/dev/null; exit 1; fi",
     ] : ["cat native-mapping-proof.txt"];
     const workspace = await mkdtemp(join(tmpdir(), "native-runner-controller-"));
     const identity = {
