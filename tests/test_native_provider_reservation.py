@@ -276,6 +276,9 @@ class PendingNativeStartTests(unittest.TestCase):
     def test_prepare_selects_only_managed_tools_for_the_current_grant(self):
         manifest = Path(__file__).resolve().parents[1] / 'extensions/devstack-tools/manifest.json'
         info = json.loads(manifest.read_text())
+        info['build'] = 'a' * 64
+        for item in info['instructions']:
+            item['text'] = (manifest.parent / 'skills' / item['id'] / 'SKILL.md').read_text()
         for tool in info['tools']:
             tool['installed'] = True
 
@@ -296,6 +299,19 @@ class PendingNativeStartTests(unittest.TestCase):
                 sessions.publish_permit(self.grant)
                 self.assertEqual(prepare(), expected)
                 companions.assert_called_with('release', services)
+            target, args = self.standard_allocation()
+            target.prepare(*args, False)
+            publication = target._instruction_release
+            with caps.prepared_tools(publication):
+                self.assertIsNotNone(publication)
+            for record, key in ((info, 'version'), (info, 'build'), (info['instructions'][0], 'text')):
+                before = record[key]
+                record[key] += 'changed'
+                with self.assertRaisesRegex(ValueError, 'preparation changed'):
+                    target.prepare(*args, False)
+                with self.assertRaisesRegex(ValueError, 'publication changed'), caps.prepared_tools(publication):
+                    self.fail('Changed publication reached launch')
+                record[key] = before
             # The next preparation selects against the current publication.
             info['instructions'] = [item for item in info['instructions'] if item['id'] == 'devstack-mail']
             self.assertEqual(prepare(), ['devstack-mail'])
