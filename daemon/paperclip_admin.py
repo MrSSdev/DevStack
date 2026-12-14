@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, contextmanager
 from hashlib import sha256
+from heapq import nlargest
 import json
 import os
 from pathlib import Path
@@ -632,8 +633,67 @@ def mapping(data):
         return {'state': 'unconfirmed'}
 
 
+def recent_settlements():
+    # Explicit admin read only. Never enumerate the ledger from the live poll
+    # or hold the registry lock across the directory walk.
+    directory = sessions.SESSION_STATE.with_name('paperclip-pc01-runs')
+    try:
+        directory.lstat()
+    except FileNotFoundError:
+        return []
+    sessions.private_directory(directory)
+    until = time.monotonic() + 2
+
+    def candidates(entries):
+        for item in entries:
+            if time.monotonic() >= until:
+                raise sessions.SessionError('History read timed out')
+            if not pc01.UUID.fullmatch(item.name):
+                continue  # Subscription claims and settlement scratch are not runs.
+            info = item.stat(follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                raise sessions.SessionError('Invalid run history')
+            if info.st_size:
+                yield info.st_mtime_ns, pc01.uuid(item.name)
+
+    with os.scandir(directory) as entries:
+        return nlargest(20, candidates(entries))
+
+
+def session_history():
+    recent = recent_settlements()
+    rows = []
+    with sessions.registry_lock(blocking=False):
+        records, markers = pilot_records()
+        retained = set()
+        for sid, marker in markers.items():
+            entry = records[sid]
+            run = marker['run_id']
+            retained.add(run)
+            if entry['state'] == 'recovery_required':
+                request = entry['request']
+                rows.append({'project_id': request['project_id'], 'session_id': sid, 'run_id': run,
+                             'profile': request['profile'], 'outcome': 'recovery_required'})
+    # A confirmed historical receipt is immutable. Keep all disk syncs
+    # outside the registry lock so this view cannot delay a current Stop.
+    for modified, run in recent:
+        if run in retained:
+            continue  # Active or incompletely retired, including a late Stop.
+        receipt = settlement_evidence(run)
+        if receipt is None or receipt['settlement'] != 'confirmed':
+            raise sessions.SessionError('Session settlement unconfirmed')
+        info = pc01.ledger_path(run).lstat()
+        if info.st_mtime_ns != modified:
+            raise sessions.SessionError('Session history changed')
+        rows.append({**{key: receipt[key] for key in ('project_id', 'session_id', 'run_id', 'profile', 'outcome')},
+                     'recorded_at': modified // 1_000_000})
+    return {'sessions': rows}
+
+
 def snapshot(data):
     require_admin_mode()
+    if data == {'view': 'history'}:
+        return session_history()
     if data:
         raise ValueError('Paperclip state does not accept parameters')
     view = {

@@ -148,6 +148,14 @@ class InstalledPanel:
         expect(self.dialog).to_have_count(0)
         expect(self.sessions.get_by_role('heading', name='Sesje agentów', exact=True)).to_be_focused()
         expect(self.sessions.get_by_text(target['run_id'], exact=True)).to_have_count(0)
+        self.sessions.get_by_role('button', name='Historia sesji', exact=True).press('Enter')
+        row = self.sessions.get_by_role('listitem').filter(has_text=target['run_id'])
+        expect(row).to_contain_text(target['session_id'])
+        expect(row).to_contain_text(target['project_id'])
+        expect(row).to_contain_text('Sprzątanie potwierdzone')
+        expect(self.stop).to_have_count(0)
+        self.sessions.get_by_role('button', name='Pokaż aktywne sesje', exact=True).press('Enter')
+        assert len(self.mutations) == start + 1
         self.record({'case': 'keyboard-stop', 'width': width, 'target': target,
                      'origin_verified': True, 'csrf_verified': True, 'outcome': 'stopped'})
 

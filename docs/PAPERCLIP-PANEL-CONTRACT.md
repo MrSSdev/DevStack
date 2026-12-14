@@ -29,6 +29,22 @@ The fixed local Paperclip link is navigation, not a health probe. A verified run
 
 The controller derives active invocations from the bound Paperclip run marker and verified executor lifecycle. A grant in `authorized` state can be idle. An admission lookup that returns no grant during an active invocation is insufficient for building this snapshot. Display the current effective profile independently of the operator's draft. A missing snapshot, passwordless refusal, or unknown row cannot be used to synthesize either a grant or a `none` confirmation.
 
+## Read session history
+
+The authenticated administrator explicitly opens history using
+`GET /api/paperclip/admin/state?view=history`. The active view remains the
+default and its polls never scan the replay ledger. History selects up to
+20 recent nonempty run records by file modification time and shows confirmed
+settlements once their active marker has gone. This timestamp describes the
+local record. It does not measure task duration. A matching recovery marker
+takes priority over older evidence and never enables a historical Stop.
+
+The response exposes only local project, session and run IDs, profile,
+technical outcome and the timestamp for confirmed cleanup. A failed or
+inconsistent read displays unknown. The authoritative task result stays in
+Paperclip. Local Stop, lease completion and cleanup cannot establish task
+success or failure. Viewing history never expires an entry or releases a grant.
+
 ## Change a cap or stop a run
 
 - `POST /api/paperclip/admin/access` takes `{project_id, profile, previous_revision}`. The backend compares the revision and checks the advertised capability again under its controller locks. `profile: "none"` revokes this integration's access to the project. Revocation and downgrade fence further admission with the old cap before draining its affected runs and resources. Confirm success only after verifying drain, with `{state: "confirmed", project_id, cap: {profile, revision}, drain: "confirmed"}`. A change that requires no drain uses `drain: "not_required"`. On unconfirmed cleanup, return an error and expose `recovery_required` on refresh while the old access stays fenced. A replaced or stale revision must fail without changing the cap. Leave other projects alone.

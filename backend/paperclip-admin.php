@@ -69,7 +69,8 @@ function devstack_paperclip_read(callable $respond): never
     }
     session_write_close();
     try {
-        $state = devstack_rpc('paperclip_admin_state', []);
+        $history = ($_GET['view'] ?? null) === 'history';
+        $state = devstack_rpc('paperclip_admin_state', $history ? ['view' => 'history'] : []);
     } catch (Throwable) {
         $respond(503, ['ok' => false, 'error' => 'Stan Paperclip jest niedostępny.']);
     }
