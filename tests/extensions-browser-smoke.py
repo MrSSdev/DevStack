@@ -25,20 +25,41 @@ LOCAL = 'e2-mail-fixture'
 CONTEXT = 'e2-context-fixture'
 
 
-def dismiss_retry_toasts(page, toasts):
-    # Base UI can pause expiry while a notification has focus. Use the
-    # front card's real close button. Loading cards must finish on their own.
-    deadline = time.monotonic() + 20
+def dismiss_notifications(page, *, retry=None):
+    # Finish each batch before a modal moves the live toast host or a new
+    # operation changes the stack. A loading card must finish on its own.
+    toasts = page.locator('[data-slot="toast"]')
     active = page.locator('[data-slot="toast"]:not([data-ending-style])')
     close = active.first.get_by_role('button', name='Zamknij powiadomienie', exact=True)
-    while toasts.count() and time.monotonic() < deadline:
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if not active.count():
+            page.mouse.move(1, 1)
+            page.wait_for_timeout(250)
+            if toasts.count():
+                continue
+            if retry is not None:
+                # A late collector batch can cover the button again. Check
+                # actionability without submitting or repeating a POST.
+                try:
+                    retry.click(trial=True, timeout=2500)
+                except PlaywrightTimeoutError:
+                    if active.count():
+                        continue
+                    raise
+                if toasts.count():
+                    continue
+            break
         try:
-            close.click(timeout=1000)
+            close.click(timeout=2500)
         except PlaywrightTimeoutError:
-            # A card may expire during the click or still be loading.
+            # The front card may expire while Playwright waits for stability.
             continue
-    page.mouse.move(1, 1)
-    expect(toasts).to_have_count(0, timeout=1000)
+    states = toasts.evaluate_all('''cards => cards.map(c => ({
+        type: c.dataset.toastType, ending: c.hasAttribute("data-ending-style"),
+        animations: c.getAnimations().length, closable: !!c.querySelector('[data-slot="toast-close"]')
+    }))''')
+    expect(toasts, f'Unsettled notification stack: {states}').to_have_count(0, timeout=1000)
 
 
 def command(*args, check=True):
@@ -312,6 +333,7 @@ def exercise(browser):
     card = show_project(CONTEXT)
     legacy_button = card.get_by_role('button', name=re.compile('starsza instrukcja.*Podłączono ręcznie'))
     expect(legacy_button).to_be_visible()
+    dismiss_notifications(page)
     legacy_button.click()
     legacy_preview = page.get_by_role('dialog', name=re.compile('starsza instrukcja'))
     expect(legacy_preview.locator('pre')).to_contain_text('name: devstack-tools')
@@ -340,6 +362,7 @@ def exercise(browser):
     card.get_by_role('button', name='Szczegóły instrukcji').click()
     expect(card.get_by_text('Ostatnia synchronizacja', exact=False)).to_be_visible()
     expect(card.get_by_text('Włączona lokalna poczta', exact=False)).to_be_visible()
+    dismiss_notifications(page)
     mail_button.click()
     preview = page.get_by_role('dialog', name='DevStack Mail', exact=True)
     expect(preview.locator('pre')).to_contain_text('name: devstack-mail')
@@ -361,6 +384,7 @@ def exercise(browser):
                          {'extension': 'devstack-tools', 'action': 'sync', 'project': original, 'card': 'tools'})
     terminal(on, 'Automatyczne instrukcje włączone', 'success', LOCAL)
     terminal(sync_result, 'Synchronizacja instrukcji zakończona', 'success', LOCAL)
+    dismiss_notifications(page)
     plain_project = show_project(PLAIN)
     expect(plain_project.get_by_role('button', name=re.compile('DevStack Mail'))).to_have_count(0)
     expect(plain_project.get_by_role('button', name=re.compile('DevStack Playwright.*Zarządzane'))).to_be_visible()
@@ -382,7 +406,7 @@ def exercise(browser):
         # Keep the fault through the click, or the periodic audit may repair it.
         toasts = page.locator('[data-slot="toast"]')
         expect(toasts.get_by_text(failure['title'], exact=True)).to_be_visible(timeout=15000)
-        dismiss_retry_toasts(page, toasts)
+        dismiss_notifications(page, retry=retry)
         expected = {'extension': 'devstack-tools', 'action': 'sync', 'project': retry_project, 'card': 'tools'}
 
         def restore_for_retry(route):
