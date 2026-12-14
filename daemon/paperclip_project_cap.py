@@ -145,12 +145,17 @@ def dependency_tools():
         yield release, lock
 
 
+def _instruction_release(release, info):
+    return (release, info['version'], info['build'],
+            tuple((item['id'], sha256(item['text'].encode()).digest()) for item in info['instructions']))
+
+
 def native_tool_skills(binding):
-    # Only the two managed-session sections are applicable. Never copy a
-    # project's instruction files or interpolate manifest text into a prompt.
+    # Only managed session sections apply. Keep publication identity local
+    # to the owner, never pass host paths or manifest text to the provider.
     services = binding['services']
     if not set(services).intersection(SERVICES):
-        return []
+        return [], None
     from extension_instructions import desired_instructions
 
     with _tool_publication() as (release, _, info):
@@ -160,8 +165,22 @@ def native_tool_skills(binding):
             # This session has its own Mailpit, independent of host mail.
             facts.extend(('local_mail', 'mailpit_installed'))
         selected = desired_instructions(info, facts)
-        return [skill for service, skill in (('browser', 'devstack-playwright'), ('private_mail', 'devstack-mail'))
-                if service in services and skill in selected]
+        skills = [skill for service, skill in (('browser', 'devstack-playwright'), ('private_mail', 'devstack-mail'))
+                  if service in services and skill in selected]
+        return skills, _instruction_release(release, info)
+
+
+@contextmanager
+def prepared_tools(expected):
+    if expected is None:
+        yield
+        return
+    # Share the existing publication flock with the mount helper. An update
+    # between prepare and start must not silently change the instructions.
+    with _tool_publication() as (release, _, info):
+        if _instruction_release(release, info) != expected:
+            raise ValueError('Prepared DevStack Tools publication changed')
+        yield
 
 
 @contextmanager

@@ -123,13 +123,21 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
       checkCommand('php artisan migrate --no-interaction --force', 'migration-ok'),
       checkCommand('php native-db-test.php', 'native-db-ok'),
       "if bash native-ui/check.sh >/dev/null 2>&1; then echo native-browser-mail-ok; else "
-        + "grep -Ex 'browser|inbox|form|styles|websocket|hmr|css|submit|delivery|message|verification' /tmp/native-ui-stage 2>/dev/null; exit 1; fi",
+        + "grep -Ex 'browser|inbox|form|styles|websocket|hmr|css|responsive|submit|delivery|message|verification' /tmp/native-ui-stage 2>/dev/null; exit 1; fi",
     ] : ["cat native-mapping-proof.txt"];
+    if (kind === "mariadb") {
+      // Sample only the private tmpfs inside the existing command, never the host's /tmp.
+      steps.forEach((command, index) => {
+        steps[index] = command + " && stat -f -c 'tmp-blocks %S %b %f' /tmp";
+      });
+    }
     const workspace = await mkdtemp(join(tmpdir(), "native-runner-controller-"));
     const identity = {
       runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(), runId: randomUUID(),
       normalizedSessionId: randomUUID(), turnId: randomUUID(), itemId: randomUUID(),
     };
+    // A real image tool call on the same executor, with a local synthetic model endpoint.
+    const expectedCalls = steps.length + Number(kind === "mariadb");
     let step = 0;
     const observed = new Set<number>();
     let finished!: () => void;
@@ -152,7 +160,18 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
           if (body.length > 256_000) throw new Error("Unexpected local model request size");
         }
         const message = JSON.parse(body);
-        if (step > 0) {
+        if (step > steps.length) {
+          const output = message.input.find((item: Record<string, unknown>) =>
+            item.type === "function_call_output" && item.call_id === "installed-native-image")?.output;
+          if (!Array.isArray(output) || output.length !== 1 || output[0]?.type !== "input_image"
+              || !output[0].image_url?.startsWith("data:image/png;base64,")) {
+            throw new Error("Missing native viewport image");
+          }
+          const image = Buffer.from(output[0].image_url.split(",")[1], "base64");
+          expect(image.readUInt32BE(16)).toBe(360);
+          expect(image.readUInt32BE(20)).toBe(640);
+          observed.add(step - 1);
+        } else if (step > 0) {
           const previous = message.input.find((item: Record<string, unknown>) =>
             item.type === "function_call_output" && item.call_id === `installed-native-${step - 1}`);
           const stage = kind === "mariadb" ? ["package-policy-ok", "composer-ok", "font-package-ok", "npm-ci-ok",
@@ -162,6 +181,14 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
           const output = String(previous?.output).replace(/\x1b\[[0-9;]*m/g, "");
           if (kind === "mariadb") {
             expect(output.split(/\r?\n/)).toContain(stage);
+            const tmp = /^tmp-blocks (\d+) (\d+) (\d+)$/m.exec(output);
+            if (!tmp) throw new Error("Missing session tmpfs sample");
+            const total = Number(tmp[1]) * Number(tmp[2]);
+            const used = total - Number(tmp[1]) * Number(tmp[3]);
+            expect(total).toBe(1024 ** 3);
+            expect(used).toBeGreaterThanOrEqual(0);
+            expect(used).toBeLessThanOrEqual(total);
+            console.info(`Native ${stage} tmp_used_bytes=${used} tmp_bytes=${total}`);
           } else if (kind !== "fixture") {
             expect(output.split(/\r?\n/)).toContain("native-mapped-workspace-only");
           } else {
@@ -181,14 +208,17 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
           expect(observed.has(step - 1)).toBe(false);
           observed.add(step - 1);
         }
-        if (step === steps.length) {
+        if (step === expectedCalls) {
           // Keep the real turn active until its exact reservation is stopped.
           finished();
           return;
         }
         const command = steps[step]!;
         const response = { id: `installed-native-response-${step}` };
-        const item = {
+        const item = step === steps.length ? {
+          type: "function_call", name: "view_image", call_id: "installed-native-image",
+          arguments: JSON.stringify({ path: "/tmp/native-mobile.png" }),
+        } : {
           type: "function_call", name: "exec_command", call_id: `installed-native-${step}`,
           arguments: JSON.stringify({ cmd: command, workdir: "/workspace", login: true,
             ...(kind === "mariadb" ? { yield_time_ms: 30000 } : {}) }),
@@ -407,8 +437,8 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
         input: [{ type: "text", text: kind === "fixture" || kind === "mariadb" ? "Run the local PHP and Laravel checks." : "Read the mapped workspace marker." }],
       });
       await Promise.race([toolsExecuted, turn.then(() => toolsExecuted)]);
-      expect(step).toBe(steps.length);
-      expect([...observed]).toEqual(steps.map((_, index) => index));
+      expect(step).toBe(expectedCalls);
+      expect([...observed]).toEqual(Array.from({ length: expectedCalls }, (_, index) => index));
       if (wedge) {
         // A quiet real Runner survives more than one silence window without
         // tool output. Its stock pong/PRP activity keeps the ingress alive.
@@ -449,7 +479,8 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
             delay(10_000).then(() => { throw new Error("No exact stale Stop receipt"); }),
           ]);
         }
-        owner?.stdin?.end(kind === "runner-kill" ? kind + "\n" : "stop\n");
+        owner?.stdin?.end(kind === "runner-kill" ? kind + "\n" :
+          kind === "mariadb" ? "withdraw-mail\n" : "stop\n");
       }
       expect(await ownerDone, "protected owner receipt client termination").toMatchObject({ code: 0, signal: null });
       expect(settled).toBe(true);
@@ -457,7 +488,9 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
         console.info("PASS two native login-shell calls, command stderr, Git status/diff, PHP runtime, real Artisan child, SQLite and >64 KiB Blade compile (1 test / 12 assertions), exact settlement");
         console.info("PASS stock Runner budget above 120 s and exact early Stop with drained executor");
       } else if (kind === "mariadb") {
+        console.info("PASS three viewports, full page and element, stock view_image delivered the 360x640 PNG to the synthetic model");
         console.info("PASS stock Runner, public Composer/npm, Vite build/HMR, sandboxed browser and private Mailpit link, Laravel migration and MariaDB socket write/read, exact Stop and service withdrawal");
+        console.info("PASS active private Mailpit withdrawal, exact revoked receipt and drained executor and browser");
       } else if (wedge) {
         console.info("PASS quiet stock Runner survived; native PRP detected SIGSTOP, the checkpoint stayed unsettled, and the owner confirmed physical drain");
       } else if (kind === "runner-kill") {

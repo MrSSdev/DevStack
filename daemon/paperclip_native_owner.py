@@ -41,7 +41,8 @@ import paperclip_native_exec as native
 import paperclip_native_postdrain as postdrain
 from paperclip_native_lifetime import (Watchdog, lifetime_owner_stopped, owner_invocation_id,
                                        owner_unit_name, require_lifetime_owner)
-from paperclip_pc01 import NativeTaskAssignment, admission_time_left, json_object, load_policy, native_enrolled, peer_gone, uuid
+from paperclip_pc01 import (LedgerFull, LedgerUnavailable, NativeTaskAssignment, admission_time_left,
+                            json_object, load_policy, native_enrolled, peer_gone, uuid)
 from project_executor_sessions import (ERRORS, PendingNativeStart, encoded, native_registry_lock,
                                        private_file, replace_private, sync_directory)
 from project_registered_executor import current_boot_id, valid_boot_id
@@ -243,6 +244,8 @@ class Allocation:
             shutil.rmtree(self.root)
             raise
 
+    _instruction_release = None
+
     def prepare(self, project_id, identity, account_identity, read_only, *, check_channel=None):
         self.admission_phase = 'prepare_state'
         if self.stopped.is_set() or self.reservation is not None:
@@ -277,7 +280,8 @@ class Allocation:
             _, session, revision = PendingNativeStart.project_grant(row, allow_read_only=True)
             row = replace(row, read_only=session.request()['profile'] == 'read-only')
             grant = PendingNativeStart.grant_identity(session, revision)
-            skills = [] if project_id is None or read_only or row.read_only else native_tool_skills(session.entry['binding'])
+            skills, publication = ([], None) if project_id is None or read_only or row.read_only else (
+                native_tool_skills(session.entry['binding']))
         self.admission_phase = 'prepare_account'
         if (not isinstance(account_identity, str) or not account_identity.strip()
                 or len(account_identity) > 1024 or '\x00' in account_identity):
@@ -285,12 +289,13 @@ class Allocation:
         config_id = self.id + (':protected-read-only' if project_id is None or row.read_only else ':protected')
         attempt = (row, identity.copy(), account_identity, config_id, grant, read_only)
         self.admission_phase = 'prepare_checkpoint'
-        if self.prepared is not None and self.prepared != attempt:
+        if self.prepared is not None and (self.prepared != attempt or self._instruction_release != publication):
             raise ValueError('Protected preparation changed')
         check_prepare()
         if waited and check_channel is not None:
             check_channel()
         admission_time_left(deadline)
+        self._instruction_release = publication
         self.prepared = attempt
         return {'configurationId': config_id, 'home': str(self.host.home), 'codexHome': str(self.host.codex_home),
                 'state': str(self.host.state), 'cwd': '/workspace', 'command': CODEX, 'toolSkills': skills}
@@ -434,7 +439,8 @@ class Allocation:
 
         def execute():
             try:
-                with native.launch_runner(
+                from paperclip_project_cap import prepared_tools
+                with prepared_tools(self._instruction_release), native.launch_runner(
                     self.reservation, lambda current, *, deadline: current == generation and time.monotonic() < deadline,
                     self.host, ticket=ticket, identity=identity, version=self.settings['version'],
                     managed_auth=self.managed, launch_limits=launch,
@@ -1331,6 +1337,9 @@ def serve(conn, settings, *, watchdog=None):
                     # child error details into the parent worker's logs.
                     response['error'] = 'DevStack native owner could not confirm the requested operation'
                     admission_outcome = 'busy' if isinstance(exc, BlockingIOError) else 'refused'
+                    if operation == 'request_start' and isinstance(exc, LedgerUnavailable):
+                        admission_allocation.admission_phase = (
+                            'start_ledger_capacity' if isinstance(exc, LedgerFull) else 'start_ledger_storage')
                 try:
                     conn.sendall(json.dumps(response, separators=(',', ':')).encode() + b'\n')
                 finally:

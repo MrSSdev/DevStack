@@ -27,6 +27,8 @@ The browser accepts success from the Paperclip admin routes only with the respon
 
 The fixed local Paperclip link is navigation, not a health probe. A verified running session attests the observed execution path, not availability for the next task or the readiness of Codex or Qwen. Display a confirmed empty run list as idle, even if connection and model readiness are unknown. Never turn an absent/failed/expired snapshot into idle, use local admission as proof of ready or disconnected, or add polling/qualification to populate these labels.
 
+A run may include its requested `profile` (`developer` or `read-only`) and `executor: "native_runner"` for a verified native invocation. These are display hints only. Never infer them from the current project ceiling or a previous run. Missing or unsupported hints leave exact Stop available. A native invocation alone does not verify model-free execution or readiness for another task.
+
 The controller derives active invocations from the bound Paperclip run marker and verified executor lifecycle. A grant in `authorized` state can be idle. An admission lookup that returns no grant during an active invocation is insufficient for building this snapshot. Display the current effective profile independently of the operator's draft. A missing snapshot, passwordless refusal, or unknown row cannot be used to synthesize either a grant or a `none` confirmation.
 
 ## Change a cap or stop a run

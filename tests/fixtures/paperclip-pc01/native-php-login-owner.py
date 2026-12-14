@@ -133,6 +133,7 @@ def main():
               'wire_api = "responses"\nrequires_openai_auth = false\n'
               '[analytics]\nenabled = false\n'
               '[features]\nhooks = false\napps = false\nplugins = false\nshell_snapshot = false\n')
+    config += 'view_image = ' + ('true' if scenario == 'mariadb' else 'false') + '\n'
     with (host.codex_home / 'config.toml').open('x') as file:
         os.fchmod(file.fileno(), 0o600)
         os.fchown(file.fileno(), account.pw_uid, account.pw_gid)
@@ -306,7 +307,35 @@ def main():
                     assert pilot.read_settlement(task.run_id, sid) is None
                     print(json.dumps({'kind': 'stale-stop-observed', 'runId': task.run_id}), flush=True)
                     command = wait_command()
-                if scenario in ('runner-kill', 'runner-wedge'):
+                if scenario == 'mariadb':
+                    from paperclip_admin import mail_capture_live
+                    assert command == b'withdraw-mail\n' and runner.poll() is None
+                    assert mail_capture_live(session, time.monotonic() + 2, native=True)
+                    # Read only aggregate counters for this disposable task.
+                    browser_group = cgroup.parent / ('devstack-browser-' + sid + '.service')
+                    for role, group in (('executor', cgroup), ('browser', browser_group)):
+                        peak = int((group / 'memory.peak').read_text())
+                        cpu = dict(line.split() for line in (group / 'cpu.stat').read_text().splitlines())
+                        usage = int(cpu['usage_usec'])
+                        processes = len((group / 'cgroup.procs').read_text().splitlines())
+                        tasks = int((group / 'pids.current').read_text())
+                        assert min(peak, usage, processes, tasks) > 0
+                        task_peak = group / 'pids.peak'
+                        high = int(task_peak.read_text()) if task_peak.exists() else 'unavailable'
+                        print(f'Native {role} peak_bytes={peak} cpu_usec={usage} processes_now={processes} '
+                              f'tasks_now={tasks} peak_tasks={high}', file=sys.stderr, flush=True)
+                    # Remove just mail while the stock turn still awaits its model.
+                    # The owner cannot confirm drain until it leaves launch_runner.
+                    withdrawal = ('set-paperclip-project-cap', project, cap_revision, 'developer',
+                                  '--services', 'dependencies,browser,mariadb')
+                    first = subprocess.run(['/usr/bin/python3', '-I', '-S',
+                                            str(INSTALLED / 'daemon/project_executor_sessions.py'), *withdrawal],
+                                           capture_output=True, timeout=25)
+                    assert first.returncode == 2 and not first.stdout
+                    assert first.stderr.strip() == b'DevStack executor: Native Runner host drain is unconfirmed'
+                    assert reservation.native_stop_requested() and read_permit(permit_file) is None
+                    assert not lease_path.exists() and pilot.read_settlement(task.run_id, sid) is None
+                elif scenario in ('runner-kill', 'runner-wedge'):
                     assert command == scenario.encode('ascii') + b'\n'
                     assert runner.poll() is None and witnessed.is_set()
                     fault = signal.SIGKILL if scenario == 'runner-kill' else signal.SIGSTOP
@@ -337,7 +366,8 @@ def main():
         # The production launcher reaps its exact App Server and fences the
         # executor first. Only then may the owner acknowledge settlement.
         receipt = reservation.stop()
-        assert (receipt['run_id'], receipt['settlement'], receipt['outcome']) == (task.run_id, 'confirmed', 'stopped')
+        expected = 'revoked' if scenario == 'mariadb' else 'stopped'
+        assert (receipt['run_id'], receipt['settlement'], receipt['outcome']) == (task.run_id, 'confirmed', expected)
         assert not cgroup.exists() and not lease_path.exists()
         assert (receipt['session_id'], receipt['generation']) == (sid, grant_generation)
         assert not (SESSION_STATE / ('session-' + sid) / 'paperclip-lease.sock').exists()
@@ -349,7 +379,11 @@ def main():
         if scenario == 'mariadb':
             assert not (cgroup.parent / ('devstack-browser-' + sid + '.service')).exists()
             assert not (Path('/run') / session.runtime_directory / 'browser-channel').exists()
-            result = controller('set-paperclip-project-cap', project, cap_revision, 'developer', '--services', 'mariadb')
+            result = controller(*withdrawal)
+            assert result['drain'] == 'confirmed' and result['cap']['services'] == ['dependencies', 'browser', 'mariadb']
+            assert not mail_capture_live(session, time.monotonic() + 2, native=True)
+            result = controller('set-paperclip-project-cap', project, result['cap']['revision'], 'developer',
+                                '--services', 'mariadb')
             assert result['drain'] == 'confirmed' and result['cap']['services'] == ['mariadb']
             assert read_permit(permit_file) is None
             result = controller('set-paperclip-project-cap', project, result['cap']['revision'], 'developer', '--services', '')

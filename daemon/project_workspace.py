@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import contextmanager
 import ctypes
+from datetime import date, datetime, timezone
 import fcntl
 import http.client
 import io
@@ -88,11 +89,14 @@ def package_address(addresses):
 
 
 def package_contexts(work):
-    # A one-day, non-CA endpoint certificate is trusted only by commands in
-    # this session. Neither the installation CA nor its key signs public names.
+    # This non-CA leaf and its trust store exist only in the session. The
+    # private key file disappears before the worker starts. Bound usability
+    # to the helper's lifetime, without a second, one-day task deadline.
+    # Use -days on older OpenSSL too. Leave room for midnight during signing.
+    days = (date.max - datetime.now(timezone.utc).date()).days - 1
     with tempfile.TemporaryDirectory(dir=work) as directory:
         cert, key = (Path(directory) / name for name in ('leaf.pem', 'key.pem'))
-        subprocess.run(['/usr/bin/openssl', 'req', '-x509', '-newkey', 'ec', '-noenc', '-days', '1',
+        subprocess.run(['/usr/bin/openssl', 'req', '-x509', '-newkey', 'ec', '-noenc', '-days', str(days),
                         '-pkeyopt', 'ec_paramgen_curve:P-256', '-subj', '/CN=DevStack package relay',
                         '-addext', 'basicConstraints=critical,CA:FALSE',
                         '-addext', 'extendedKeyUsage=serverAuth', '-addext', 'keyUsage=critical,digitalSignature',

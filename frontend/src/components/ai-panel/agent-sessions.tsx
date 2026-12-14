@@ -30,6 +30,8 @@ export type AiSession = {
   run?: RunTarget
   agentName: string
   projectName: string
+  profileName?: string
+  executorName?: string
   state: SessionState
   stop: StopState
 }
@@ -60,6 +62,8 @@ function SessionRow({ session, onSelect }: {
       <div className="min-w-0 flex-1 basis-36">
         <h3 ref={heading} tabIndex={-1} className="wrap-anywhere text-sm font-medium">{session.agentName}</h3>
         <p className="wrap-anywhere text-sm text-muted-foreground">{session.projectName}</p>
+        {session.profileName && <p className="wrap-anywhere text-sm">Profil sesji: {session.profileName}</p>}
+        {session.executorName && <p className="wrap-anywhere text-sm">Wykonawca: {session.executorName}</p>}
         <p className="wrap-anywhere font-mono text-xs text-muted-foreground">{session.id}</p>
         {session.run && <p className="wrap-anywhere font-mono text-xs text-muted-foreground">
           {session.run.run_id}</p>}

@@ -195,6 +195,59 @@ class PendingNativeStartTests(unittest.TestCase):
         self.assertFalse(pilot.ledger_path(RUN).exists())
         self.assert_no_worker()
 
+    def test_admission_after_1025_settlements_preserves_pending_and_historical_claims(self):
+        ending = sessions.result(self.grant)
+        history = [str(uuid4()) for _ in range(1025)]
+        with sessions.registry_lock():
+            pilot.claim_run(OTHER)
+            pilot.prepare_settlement(OTHER, ending, 'stopped')
+            pilot.claim_run(ISSUE, subscription=True)
+            for run in history:
+                pilot.claim_run(run)
+                pilot.prepare_settlement(run, ending, 'stopped')
+                self.assertEqual(pilot.record_settlement(run, ending)['settlement'], 'confirmed')
+        list_directory = Path.iterdir
+
+        def no_history_scan(directory):
+            self.assertNotEqual(directory, pilot.ledger_path(RUN).parent)
+            return list_directory(directory)
+
+        with patch.object(Path, 'iterdir', no_history_scan):
+            with self.reserve().admit(self.approve) as (_, session):
+                self.assertEqual(session.session_id, SID)
+        self.assertEqual(sessions.Journal(self.base).record_for(SID), self.grant)
+        for run in (history[0], history[-1]):
+            self.assertEqual(pilot.read_settlement(run, SID)['run_id'], run)
+        self.assertEqual(pilot.settlement_entry(OTHER, SID)['settlement'], 'prepared')
+        for run in (OTHER, RUN, history[0], history[-1]):
+            with self.assertRaisesRegex(pilot.Refused, 'already claimed'):
+                pilot.claim_run(run)
+        with self.assertRaisesRegex(pilot.Refused, 'already claimed'):
+            pilot.claim_run(ISSUE, subscription=True)
+
+    def test_unavailable_claim_storage_refuses_before_launch(self):
+        with patch.object(sessions, 'private_directory', side_effect=ValueError('private')):
+            with self.assertRaises(pilot.LedgerUnavailable):
+                pilot.claim_run(RUN)
+        self.assertFalse(pilot.ledger_path(RUN).exists())
+        for code, error in ((errno.EDQUOT, pilot.LedgerFull), (errno.EIO, pilot.LedgerUnavailable)):
+            with self.subTest(code=code), patch.object(os, 'statvfs', side_effect=OSError(code, 'private')):
+                with self.assertRaises(error) as denied:
+                    self.reserve()
+                self.assertIs(type(denied.exception), error)
+                self.assertNotIn('private', str(denied.exception))
+                self.assertFalse(pilot.ledger_path(RUN).exists())
+                self.assert_no_worker()
+
+    def test_storage_exhaustion_after_claim_prevents_launch_and_preserves_fence(self):
+        with patch.object(sessions, 'sync_directory', side_effect=OSError(errno.ENOSPC, 'full')):
+            with self.assertRaisesRegex(pilot.LedgerFull, 'ledger capacity'):
+                self.reserve()
+        with self.assertRaisesRegex(pilot.Refused, 'already claimed'):
+            self.reserve()
+        self.assertIsNone(pilot.read_settlement(RUN, SID))
+        self.assert_no_worker()
+
     def test_one_exact_authorization_holds_registry_until_handoff(self):
         pending = self.reserve()
         with pending.admit(self.approve) as (_, session):
@@ -355,6 +408,9 @@ class PendingNativeStartTests(unittest.TestCase):
     def test_prepare_selects_only_managed_tools_for_the_current_grant(self):
         manifest = Path(__file__).resolve().parents[1] / 'extensions/devstack-tools/manifest.json'
         info = json.loads(manifest.read_text())
+        info['build'] = 'a' * 64
+        for item in info['instructions']:
+            item['text'] = (manifest.parent / 'skills' / item['id'] / 'SKILL.md').read_text()
         for tool in info['tools']:
             tool['installed'] = True
 
@@ -375,6 +431,19 @@ class PendingNativeStartTests(unittest.TestCase):
                 sessions.publish_permit(self.grant)
                 self.assertEqual(prepare(), expected)
                 companions.assert_called_with('release', services)
+            target, args = self.standard_allocation()
+            target.prepare(*args, False)
+            publication = target._instruction_release
+            with caps.prepared_tools(publication):
+                self.assertIsNotNone(publication)
+            for record, key in ((info, 'version'), (info, 'build'), (info['instructions'][0], 'text')):
+                before = record[key]
+                record[key] += 'changed'
+                with self.assertRaisesRegex(ValueError, 'preparation changed'):
+                    target.prepare(*args, False)
+                with self.assertRaisesRegex(ValueError, 'publication changed'), caps.prepared_tools(publication):
+                    self.fail('Changed publication reached launch')
+                record[key] = before
             # The next preparation selects against the current publication.
             info['instructions'] = [item for item in info['instructions'] if item['id'] == 'devstack-mail']
             self.assertEqual(prepare(), ['devstack-mail'])

@@ -4,6 +4,8 @@ from types import SimpleNamespace
 from pathlib import Path
 import socket
 import ssl
+import subprocess
+import time
 import struct
 import sys
 import threading
@@ -160,6 +162,16 @@ class WorkspaceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             pem, contexts = workspace.package_contexts(Path(temp))
             self.assertFalse(list(Path(temp).iterdir()))
+            leaf = Path(temp, 'session.pem')
+            leaf.write_text(pem)
+            # Verify with a future clock without changing the host or trusting
+            # any additional root. Each authorized package origin must work.
+            for host in workspace.PACKAGE_HOSTS:
+                subprocess.run(['/usr/bin/openssl', 'verify', '-attime', str(int(time.time()) + 26 * 3600),
+                                '-trusted', str(leaf), '-purpose', 'sslserver', '-verify_hostname', host,
+                                str(leaf)], check=True, capture_output=True)
+            self.assertNotIn('PRIVATE KEY', pem)
+            self.assertNotEqual(pem, workspace.package_contexts(Path(temp))[0])
         trust = ssl.create_default_context(cadata=pem)
         client, server = socket.socketpair()
         def respond():

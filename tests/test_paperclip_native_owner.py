@@ -370,6 +370,26 @@ class NativeOwnerTests(unittest.TestCase):
         path.chmod(0o644)
         self.assertFalse(target.prp_authenticated())
 
+    def test_changed_tools_between_prepare_and_dispatch_settles_without_runner(self):
+        target, _, _ = self.native_welcome_fixture()
+        target.stopped, target.drained = threading.Event(), threading.Event()
+        target.worker = target.startup = target.managed = target.exit_code = None
+        target.settings = {'version': 'fixture'}
+        target.scope = {'runId': str(uuid4())}
+        target.generation, target.launch_spec = 'fixture', ('fixture-ticket', {})
+        target.deadline = time.monotonic() + 10
+        target._instruction_release = ('old', '1', 'a' * 64, ())
+        target.reservation = SimpleNamespace(
+            stop=lambda: {'settlement': 'confirmed', 'run_id': target.scope['runId']})
+        info = {'version': '1', 'build': 'a' * 64, 'instructions': []}
+        with (patch('paperclip_project_cap._tool_publication', return_value=nullcontext(('other', 9, info))),
+              patch.object(native, 'launch_runner') as launch, patch.object(target, 'withdraw_prelaunch')):
+            target.decide_start(target.generation, True)
+            target.worker.join(2)
+            launch.assert_not_called()
+        self.assertFalse(target.worker.is_alive())
+        self.assertTrue(target.stopped.is_set() and target.drained.is_set())
+
     def test_secure_v3_outlives_startup_deadline_but_missing_welcome_still_times_out(self):
         for welcomed in (False, True):
             with self.subTest(welcomed=welcomed):
@@ -683,6 +703,12 @@ with socket.socket() as listener:
                     self.assertEqual(call('request_start', start), error)
                     event('request_start', 'start_reservation', 'busy')
                     self.assertIsNone(target.reservation)
+                    for error_type, phase in ((installed.LedgerFull, 'start_ledger_capacity'),
+                                              (installed.LedgerUnavailable, 'start_ledger_storage')):
+                        reserve.side_effect = error_type('synthetic-private-ledger-details')
+                        self.assertEqual(call('request_start', start), error)
+                        event('request_start', phase, 'refused')
+                        self.assertIsNone(target.reservation)
                     reserve.reset_mock(side_effect=True)
                     self.assertEqual(call('request_start', start), {'id': 1, 'result': {
                         'generation': start['gate']['generation'],
