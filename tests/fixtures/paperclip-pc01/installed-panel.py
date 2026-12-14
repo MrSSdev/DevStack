@@ -347,7 +347,9 @@ class InstalledPanel:
 
         def mutate_mapping(remote_id, local=project):
             select.select_option(local)
-            revision = state()['mapping']['revision']
+            mapping = state()['mapping']
+            revision = mapping['revision']
+            company = next(row for row in mapping['projects'] if row['project_id'] == local).get('paperclip_company_id')
             if remote_id is None:
                 button = mapping_region.get_by_role('button', name='Usuń powiązanie', exact=True)
             else:
@@ -362,7 +364,10 @@ class InstalledPanel:
                 button.press('Enter')
             response = received.value
             target = {'project_id': local, 'paperclip_project_id': remote_id, 'previous_revision': revision}
+            if remote_id is not None and company is not None:
+                target['paperclip_company_id'] = company
             self.verify_mutation(before, response, MAPPING, target)
+            assert response.json()['result'].get('paperclip_company_id') == target.get('paperclip_company_id')
             assert response.status == 200 and response.json()['ok'] is True
             result = response.json()['result']
             assert {key: result[key] for key in ('state', 'project_id', 'paperclip_project_id')} == {

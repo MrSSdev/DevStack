@@ -6328,25 +6328,53 @@ index c96461c3..2903f3fc 100644
            updatedAt: new Date(),
          })
 diff --git a/server/src/services/heartbeat/queue.test.ts b/server/src/services/heartbeat/queue.test.ts
-index 8a9374e4..5c461282 100644
+index 8a9374e4..4266a954 100644
 --- a/server/src/services/heartbeat/queue.test.ts
 +++ b/server/src/services/heartbeat/queue.test.ts
-@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
+@@ -1,8 +1,8 @@
+ import { randomUUID } from "node:crypto";
  import { contextCompactionService } from "../context-compaction.js";
  import { claimNativeSessionResumptions } from "../native-runtime/native-finalization-reconciler.js";
- import type { Db } from "@paperclipai/db";
+-import type { Db } from "@paperclipai/db";
 -import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, caseHandoffs, cases, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
++import { subscribeDatabaseWork, type Db } from "@paperclipai/db";
 +import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, caseHandoffs, cases, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
  import { eq, inArray, sql } from "drizzle-orm";
  import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
  import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
-@@ -962,6 +962,34 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
+@@ -931,17 +931,20 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
+     expect(await queue.claimQueuedRun(successor)).toBeNull();
+   });
+
+-  async function reassignedPredecessorFixture(previousStatus = "cancelled") {
++  async function reassignedPredecessorFixture(previousStatus = "cancelled", otherCompany = false) {
+     const f = await fixture("queued");
++    const previousCompany = otherCompany
++      ? (await db.insert(companies).values({ name: "Chat company", issuePrefix: "CHAT" }).returning())[0]
++      : f.company;
+     await db.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null })
+       .where(eq(issues.id, f.issue.id));
+-    const [previousAgent] = await db.insert(agents).values({ companyId: f.company.id, name: "Previous owner",
++    const [previousAgent] = await db.insert(agents).values({ companyId: previousCompany.id, name: "Previous owner",
+       role: "engineer", status: "idle", adapterType: "paperclip_runner", adapterConfig: {} }).returning();
+-    const [previous] = await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: previousAgent.id,
++    const [previous] = await db.insert(heartbeatRuns).values({ companyId: previousCompany.id, agentId: previousAgent.id,
+       status: previousStatus, runtimeMode: "native", invocationSource: "assignment", startedAt: new Date(),
+-      finishedAt: previousStatus === "running" ? null : new Date(), nativeIssueId: f.issue.id,
++      finishedAt: previousStatus === "running" ? null : new Date(), nativeIssueId: otherCompany ? null : f.issue.id,
+       errorCode: previousStatus === "cancelled" ? "issue_reassigned" : null,
+-      contextSnapshot: { issueId: f.issue.id, wakeReason: "issue_assigned" } }).returning();
++      contextSnapshot: otherCompany ? {} : { issueId: f.issue.id, wakeReason: "issue_assigned" } }).returning();
+     const [next] = await db.update(heartbeatRuns).set({ responsibleUserId: "queue-test-user",
+       contextSnapshot: { issueId: f.issue.id, wakeReason: "issue_assigned" } })
+       .where(eq(heartbeatRuns.id, f.run.id)).returning();
+@@ -962,6 +965,42 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
      expect(await f.queue.claimQueuedRun(f.next)).toMatchObject({ id: f.next.id, status: "running" });
    });
 
-+  it("dispatches a delegated issue once when a different chat releases DevStack Native", async () => {
-+    const f = await reassignedPredecessorFixture("running");
-+    const [env] = await db.insert(environments).values({ name: "One Runner", driver: "plugin",
++  it.each([false, true])("dispatches a delegated issue once when a different chat releases DevStack Native (other company %s)", async (otherCompany) => {
++    const f = await reassignedPredecessorFixture("running", otherCompany);
++    const [env] = await db.insert(environments).values({ name: randomUUID(), driver: "plugin",
 +      config: { pluginKey: "devstack.native-environment", driverKey: "devstack-native" } }).returning();
 +    const [agent] = await db.update(agents).set({ adapterType: "paperclip_runner", defaultEnvironmentId: env.id })
 +      .where(eq(agents.id, f.agent.id)).returning();
@@ -6354,10 +6382,17 @@ index 8a9374e4..5c461282 100644
 +    const [chat] = await db.update(heartbeatRuns).set({ nativeIssueId: null,
 +      contextSnapshot: { issueId: randomUUID(), paperclipEnvironment: { id: env.id } } })
 +      .where(eq(heartbeatRuns.id, f.previous.id)).returning();
++    if (otherCompany) {
++      // A foreign issue identifier alone must never trigger dispatch.
++      expect(await notifyOtherAgentsQueuedOnSettledIssue(db, { ...chat, contextSnapshot: { issueId: f.issue.id } })).toBe(false);
++    }
 +    expect(await f.queue.claimQueuedRun(f.next)).toBeNull();
 +    const claims: Promise<unknown>[] = [];
-+    const unsubscribe = subscribeDeliveryWork(db, DELIVERY_QUEUES.queuedRunDispatch, () => {
-+      claims.push(f.queue.claimQueuedRun(f.next));
++    const hints: string[] = [];
++    const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.queuedRunDispatch, (event, values) => {
++      if (event !== "settled") return;
++      hints.push(...(values ?? []));
++      if (values?.has(JSON.stringify({ companyId: f.next.companyId }))) claims.push(f.queue.claimQueuedRun(f.next));
 +    });
 +    try {
 +      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
@@ -6365,7 +6400,8 @@ index 8a9374e4..5c461282 100644
 +      expect(await f.queue.claimQueuedRun(f.next)).toBeNull();
 +      f.deps.activeRunExecutions.delete(chat.id);
 +      expect(await notifyOtherAgentsQueuedOnSettledIssue(db, chat)).toBe(true);
-+      await vi.waitFor(() => expect(claims).toHaveLength(1));
++      await vi.waitFor(() => expect(hints).toEqual([JSON.stringify({ companyId: f.next.companyId })]));
++      expect(claims).toHaveLength(1);
 +      expect(await claims[0]).toMatchObject({ id: f.next.id, status: "running" });
 +      expect(await notifyOtherAgentsQueuedOnSettledIssue(db, chat)).toBe(false);
 +      expect(await f.queue.claimQueuedRun(f.next)).toBeNull();
@@ -6376,7 +6412,7 @@ index 8a9374e4..5c461282 100644
      const f = await reassignedPredecessorFixture("running");
      expect(await f.queue.claimQueuedRun(f.next)).toMatchObject({ id: f.next.id, status: "running" });
 diff --git a/server/src/services/heartbeat/queue.ts b/server/src/services/heartbeat/queue.ts
-index 6ec65b4b..544c71b5 100644
+index 6ec65b4b..60e17aca 100644
 --- a/server/src/services/heartbeat/queue.ts
 +++ b/server/src/services/heartbeat/queue.ts
 @@ -201,7 +201,7 @@ import { readContinuationAttempt } from "../recovery/index.js";
@@ -6388,24 +6424,36 @@ index 6ec65b4b..544c71b5 100644
  import {
    evaluateAgentInvokability,
    shouldCancelRunsForNonInvokableAgent,
-@@ -448,12 +448,14 @@ export function unsavedWakeAdmissionCount() { return unsavedWakeAdmissions.size;
+@@ -448,15 +448,21 @@ export function unsavedWakeAdmissionCount() { return unsavedWakeAdmissions.size;
  export async function notifyOtherAgentsQueuedOnSettledIssue(db: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
    "companyId" | "agentId" | "runtimeMode" | "contextSnapshot">): Promise<boolean> {
    const issueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
 -  if (run.runtimeMode !== "native" || !issueId) return false;
+-  const [waiting] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+-    eq(heartbeatRuns.companyId, run.companyId),
 +  const environmentId = readNonEmptyString(parseObject(parseObject(run.contextSnapshot).paperclipEnvironment).id);
 +  if (run.runtimeMode !== "native" || (!issueId && !(environmentId && isUuidLike(environmentId)))) return false;
-   const [waiting] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-     eq(heartbeatRuns.companyId, run.companyId),
++  // An issue can wake only its own company. A released DevStack environment
++  // can wake each waiting company, with only its own ordinary dispatch hint.
++  const waiting = await db.selectDistinct({ companyId: heartbeatRuns.companyId }).from(heartbeatRuns).where(and(
      eq(heartbeatRuns.status, "queued"),
      ne(heartbeatRuns.agentId, run.agentId),
 -    sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
-+    or(issueId ? sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}` : undefined,
+-  )).limit(1);
+-  if (!waiting) return false;
+-  await db.transaction(tx => notifyQueuedRunDispatch(tx, { companyId: run.companyId }));
++    or(issueId ? and(eq(heartbeatRuns.companyId, run.companyId),
++      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`) : undefined,
 +      environmentId && isUuidLike(environmentId) ? queuedOnNativeEnvironment(environmentId) : undefined),
-   )).limit(1);
-   if (!waiting) return false;
-   await db.transaction(tx => notifyQueuedRunDispatch(tx, { companyId: run.companyId }));
-@@ -1681,7 +1683,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
++  ));
++  if (!waiting.length) return false;
++  await db.transaction(async tx => {
++    for (const { companyId } of waiting) await notifyQueuedRunDispatch(tx, { companyId });
++  });
+   return true;
+ }
+
+@@ -1681,7 +1687,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                  // live-comment discard gate below.
                  await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
                    await assertNoExternalOverlap(tx, run.companyId, run.agentId);
@@ -6414,7 +6462,7 @@ index 6ec65b4b..544c71b5 100644
                  });
                  await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
                  const [claimedRun] = await tx
-@@ -1780,7 +1782,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
+@@ -1780,7 +1786,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
                await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
                  await assertNoExternalOverlap(tx, run.companyId, run.agentId);
@@ -6423,7 +6471,7 @@ index 6ec65b4b..544c71b5 100644
                });
                await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
                await tx
-@@ -1903,7 +1905,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
+@@ -1903,7 +1909,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
              if (!lockedRun || lockedRun.status !== "queued") return null;
              await withExternalAdmissionGuard(claimTx, run.companyId, run.agentId, async () => {
                await assertNoExternalOverlap(claimTx, run.companyId, run.agentId);
@@ -6433,7 +6481,7 @@ index 6ec65b4b..544c71b5 100644
              await notifyChatRunMilestones(claimTx, { companyId: run.companyId, runId: run.id, issueId: issueId ?? undefined });
              const claimedRun = await claimTx.update(heartbeatRuns).set(claimValues).where(and(
 diff --git a/server/src/services/heartbeat/run-slot-admission.ts b/server/src/services/heartbeat/run-slot-admission.ts
-index ec70cc2e..7b7f6399 100644
+index ec70cc2e..692c3dce 100644
 --- a/server/src/services/heartbeat/run-slot-admission.ts
 +++ b/server/src/services/heartbeat/run-slot-admission.ts
 @@ -1,6 +1,6 @@
@@ -6445,7 +6493,7 @@ index ec70cc2e..7b7f6399 100644
  import { maxConcurrentRunsSql } from "./timer-policy.js";
 
  export class AgentRunSlotsFull extends Error {
-@@ -12,17 +12,50 @@ export class AgentRunSlotsFull extends Error {
+@@ -12,17 +12,52 @@ export class AgentRunSlotsFull extends Error {
 
  type ClaimingRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "retryOfRunId" | "contextSnapshot">;
 
@@ -6476,9 +6524,10 @@ index ec70cc2e..7b7f6399 100644
 +  if (!native) return;
 +  // Native success can precede provider shutdown. The existing executor
 +  // removes its run from this set immediately before notifying dispatch.
-+  const [holder] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-+    .innerJoin(agents, eq(heartbeatRuns.agentId, agents.id))
-+    .where(and(eq(heartbeatRuns.companyId, run.companyId),
++  const [holder] = await tx.select({ occupied: sql`true` }).from(heartbeatRuns)
++    // The environment is instance-wide. Only occupancy crosses company boundaries.
++    .innerJoin(agents, and(eq(heartbeatRuns.agentId, agents.id), eq(heartbeatRuns.companyId, agents.companyId)))
++    .where(and(
 +      or(eq(heartbeatRuns.status, "running"),
 +        activeRunExecutions?.size ? inArray(heartbeatRuns.id, [...activeRunExecutions]) : undefined),
 +      eq(agents.adapterType, "paperclip_runner"), sql`${heartbeatRuns.id} <> ${run.id}`,
@@ -6495,7 +6544,8 @@ index ec70cc2e..7b7f6399 100644
 +
 +export function queuedOnNativeEnvironment(environmentId: string) {
 +  return sql`exists (select 1 from ${agents} join ${environments} on ${environments.id} = ${defaultRunnerEnvironment}
-+    where ${agents.id} = ${heartbeatRuns.agentId} and ${agents.adapterType} = 'paperclip_runner'
++    where ${agents.id} = ${heartbeatRuns.agentId} and ${agents.companyId} = ${heartbeatRuns.companyId}
++    and ${agents.adapterType} = 'paperclip_runner'
 +    and ${environments.id} = ${environmentId} and ${nativeDriver})`;
  }
 diff --git a/server/src/services/native-runtime/native-session-executor.ts b/server/src/services/native-runtime/native-session-executor.ts

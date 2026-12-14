@@ -1540,13 +1540,14 @@ class PendingNativeStart:
 
     @staticmethod
     def project_grant(task, *, expected_revision=None, preparing=False):
-        from paperclip_pc01 import AGENT as PAPERCLIP_AGENT, load_policy, native_enrolled
+        from paperclip_pc01 import AGENT as PAPERCLIP_AGENT, load_policy, native_enrolled, project_company
         from paperclip_project_cap import allows, native_services, project_binding, read
 
         policy = load_policy()
         project = policy['projects'].get(task.project_id)
         chat = task.project_id is None and 'native_environment_id' in policy
-        if ((project is None and not chat) or 'codex_subscription' in policy or not native_enrolled(policy, {
+        if ((not chat and (project is None or project_company(policy, task.project_id) != task.company_id))
+                or 'codex_subscription' in policy or not native_enrolled(policy, {
                 'companyId': task.company_id, 'environmentId': task.environment_id, 'agentId': task.agent_id})):
             raise SessionError('Native Runner task is outside the approved mapping')
         approval = project_binding(project, policy)

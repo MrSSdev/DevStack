@@ -165,7 +165,15 @@ class PaperclipAuthority(unittest.TestCase):
                 self.assertEqual(policy['native_environment_id'], OTHER)
                 with self.assertRaises(pilot.Refused):
                     pilot.token_shape(request(), policy)
-                for bad in (base, dict(team, agent_id=AGENT), dict(team, native_environment_id=None),
+                scoped = dict(team, project_companies={PROJECT: OTHER}, project_revisions={PROJECT: [1, 2, 3, 4, 5]})
+                config.write_text(json.dumps(scoped))
+                self.assertEqual(pilot.project_company(pilot.load_policy(), PROJECT), OTHER)
+                for bad in (dict(scoped, project_companies={}), dict(scoped, project_companies={PROJECT: None}),
+                            dict(scoped, project_companies={PROJECT: COMPANY, RUN: OTHER}),
+                            dict(team, project_companies={PROJECT: COMPANY}),
+                            dict(base, agent_id=AGENT, project_companies={PROJECT: OTHER},
+                                 project_revisions=scoped['project_revisions']),
+                            base, dict(team, agent_id=AGENT), dict(team, native_environment_id=None),
                             dict(team, late_write_issue_ids=[ISSUE])):
                     config.write_text(json.dumps(bad))
                     with self.assertRaises(pilot.Refused):

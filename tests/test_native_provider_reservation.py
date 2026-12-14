@@ -145,6 +145,60 @@ class PendingNativeStartTests(unittest.TestCase):
                 sessions.PendingNativeStart.project_grant(replace(self.assignment, **{key: str(uuid4())}))
         self.assertFalse((self.base / ('session-' + SID) / 'paperclip-pc01.json').exists())
 
+    def test_other_enrolled_company_cannot_claim_a_sibling_or_reuse_a_grant(self):
+        policy = self.enroll_environment()
+        second = str(uuid4())
+        policy['projects'] = {PROJECT: LOCAL, OTHER: 'e' * 32}
+        policy['project_companies'] = {PROJECT: COMPANY, OTHER: second}
+        policy['project_revisions'] = dict.fromkeys(policy['projects'], list(policy['config_stamp']))
+        grant = sessions.PendingNativeStart.project_grant
+        grant(self.assignment, preparing=True)
+        other = replace(self.assignment, company_id=second, agent_id=str(uuid4()))
+        for task in (other, replace(self.assignment, project_id=OTHER)):
+            for preparing in (True, False):
+                with self.assertRaisesRegex(sessions.SessionError, 'outside'):
+                    grant(task, preparing=preparing)
+        policy['project_companies'][PROJECT] = second
+        with self.assertRaisesRegex(sessions.SessionError, 'outside'):
+            grant(self.assignment)
+        with self.assertRaisesRegex(sessions.SessionError, 'cap does not allow'):
+            grant(other, preparing=True)
+        self.assert_no_worker()
+
+    def test_secondary_organization_is_rechecked_after_waiting_for_mapping_change(self):
+        policy = self.enroll_environment()
+        second = str(uuid4())
+        scope = dict(companyId=second, environmentId=self.assignment.environment_id, agentId=AGENT)
+        mixed = dict(policy, project_companies={PROJECT: second})
+        with (patch.object(owner, 'load_policy', side_effect=[mixed, policy]),
+              self.assertRaisesRegex(ValueError, 'organization changed'), owner.enrollment_lock(scope)):
+            self.fail('Removed organization admitted')
+
+    def test_secondary_organization_exact_grant_and_stop(self):
+        policy = self.enroll_environment()
+        second = str(uuid4())
+        policy['projects'] = {PROJECT: LOCAL, OTHER: 'e' * 32}
+        policy['project_companies'] = {PROJECT: second, OTHER: COMPANY}
+        policy['project_revisions'] = dict.fromkeys(policy['projects'], list(policy['config_stamp']))
+        self.assignment = replace(self.assignment, company_id=second, agent_id=str(uuid4()))
+        self.approval = caps.project_binding(LOCAL, policy)
+        self.cap['binding'] = self.grant['paperclip_binding'] = self.approval
+        sessions.Journal(self.base).save(SID, self.grant)
+        sessions.publish_permit(self.grant)
+        task, prepared = self.prepare_standard()
+        pending = sessions.PendingNativeStart(task, self.generation, deadline=time.monotonic() + 10,
+                                              prepared_grant=prepared, lease_deadline_ns=fixture_lease_deadline(),
+                                              lifetime_owner=('devstack-paperclip-native@fixture.service', uuid4().hex))
+        with (self.staged_exec_peer(mock_stop=False) as (_, dispatched, _),
+              patch.object(sessions, 'wait_for_cleanup'),
+              pending.exec_server(self.approve, checkpoint_dispatch=Mock())):
+            marker, = dispatched
+            self.assertEqual(marker['native_agent_id'], task.agent_id)
+        receipt = pilot.read_settlement(task.run_id, SID)
+        self.assertEqual((receipt['settlement'], receipt['project_id']), ('confirmed', LOCAL))
+        with self.assertRaisesRegex(sessions.SessionError, 'outside'):
+            sessions.PendingNativeStart.project_grant(replace(task, company_id=COMPANY))
+
     def test_chat_uses_empty_workspace_without_project_tools_or_services(self):
         import project_registered_executor as executor
         self.assignment = replace(self.assignment, project_id=None)
@@ -176,6 +230,10 @@ class PendingNativeStartTests(unittest.TestCase):
         allocate.assert_not_called()
         for mappings in ({}, {PROJECT: LOCAL}, {PROJECT: LOCAL, OTHER: 'e' * 32}):
             policy['projects'] = mappings
+            if OTHER in mappings:
+                policy['project_companies'] = {PROJECT: COMPANY, OTHER: str(uuid4())}
+                policy['project_revisions'] = dict.fromkeys(mappings, list(policy['config_stamp']))
+                self.assignment = replace(self.assignment, company_id=policy['project_companies'][OTHER])
             self.assignment = replace(self.assignment, agent_id=str(uuid4()), run_id=str(uuid4()),
                                       lease_id=str(uuid4()), task_id=str(uuid4()))
             target, request = self.standard_allocation()

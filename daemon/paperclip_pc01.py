@@ -131,7 +131,7 @@ def load_policy():
             raise Refused('Paperclip policy changed while being read')
     principal = 'native_environment_id' if 'native_environment_id' in policy else 'agent_id'
     if (set(policy) - {'browser_issue_ids', 'mail_issue_ids', 'codex_issue_id',
-                       'complete_read_only_issue_id', 'codex_subscription', 'project_revisions'} != {
+                       'complete_read_only_issue_id', 'codex_subscription', 'project_revisions', 'project_companies'} != {
             'api_port', 'api_cert_sha256', 'company_id', principal, 'projects', 'late_write_issue_ids'}
             or type(policy['api_port']) is not int or not 1024 <= policy['api_port'] <= 65535
             or not isinstance(policy['api_cert_sha256'], str)
@@ -186,6 +186,13 @@ def load_policy():
                        or any(type(value) is not int or value < 0 for value in row)
                        or not all(row[1:]) for row in revisions.values())):
             raise Refused('Invalid native Paperclip mapping revisions')
+    if 'project_companies' in policy:
+        companies = policy['project_companies']
+        if (principal != 'native_environment_id' or not isinstance(companies, dict)
+                or companies.keys() != policy['projects'].keys() or 'project_revisions' not in policy):
+            raise Refused('Incomplete Paperclip organization mapping')
+        for company in companies.values():
+            uuid(company)
     policy['config_stamp'] = source
     return policy
 
@@ -350,11 +357,22 @@ class PaperclipAPI:
         return uuid(saved.get('id'))
 
 
+def project_company(policy, remote):
+    # Old policies have exactly one enrolled organization. A mixed map must
+    # name every organization explicitly, never infer one for a missing pair.
+    return policy['project_companies'][remote] if 'project_companies' in policy else policy['company_id']
+
+
+def company_enrolled(policy, company):
+    return company == policy['company_id'] or ('native_environment_id' in policy
+            and company in policy.get('project_companies', {}).values())
+
+
 def native_enrolled(policy, scope):
     # The protected enrollment chooses the organization and Environment Driver.
     # Paperclip alone selects the agent, still bound to the exact run and lease.
     agent = uuid(scope['agentId'])
-    if scope['companyId'] != policy['company_id']:
+    if not company_enrolled(policy, scope['companyId']):
         return False
     if 'native_environment_id' in policy:
         return ('agent_id' not in policy and uuid(scope['environmentId']) == policy['native_environment_id'])

@@ -134,6 +134,55 @@ class PaperclipMappingTest(unittest.TestCase):
             'project_id': SIBLING, 'paperclip_project_id': None,
             'previous_revision': panel.mapping_revision(self.policy, self.fence)})['state'])
 
+    def test_company_change_requires_withdrawal_and_never_transfers_a_grant(self):
+        company = '40000000-0000-4000-8000-000000000022'
+        def link():
+            return panel.mapping({'project_id': PROJECT, 'paperclip_project_id': RUN,
+                                  'paperclip_company_id': company,
+                                  'previous_revision': panel.mapping_revision(self.policy, self.fence)})
+
+        self.assertEqual('blocked', link()['state'])  # legacy pilot
+        self.policy['native_environment_id'] = self.policy.pop('agent_id')
+        self.policy.update(late_write_issue_ids=[], projects={SUCCESSOR: SIBLING, RUN: PROJECT})
+        sibling = project_caps.project_binding(SIBLING, self.policy)
+        before = project_caps.project_binding(PROJECT, self.policy)
+        saved = dict(project_caps.INITIAL, binding=before, profile='developer', revision=REVISION,
+                     services=['dependencies', 'browser'])
+        self.caps.records.side_effect = lambda local: (saved if local == PROJECT else project_caps.INITIAL, None)
+        self.assertEqual('blocked', link()['state'])
+        self.saved.assert_not_called()
+        self.caps.records.side_effect = None
+        self.assertEqual(link(), {'state': 'confirmed', 'project_id': PROJECT, 'paperclip_project_id': RUN,
+                                  'paperclip_company_id': company})
+        self.assertEqual(self.policy['project_companies'], {RUN: company, SUCCESSOR: SUCCESSOR})
+        self.assertEqual(panel.mapping_view(self.policy, self.fence, self.caps)['projects'][0]['paperclip_company_id'],
+                         company)
+        self.assertEqual(self.change()['state'], 'blocked')
+        after = project_caps.project_binding(PROJECT, self.policy)
+        self.assertNotEqual(before, after)
+        current = project_caps.snapshot(PROJECT, saved, None, after)
+        self.assertEqual(current['profile'], 'none')
+        self.assertFalse(current.get('services'))
+        # The local inventory is already idle. Owner cleanup can still be pending.
+        import paperclip_native_owner as owner
+        with (tempfile.TemporaryDirectory() as work, patch.object(owner, 'RUNTIME', Path(work)),
+              patch.object(panel, 'protected_parents'), patch.object(panel, 'protected_control'),
+              patch.object(owner, 'load_qualification_record') as record):
+            record.return_value = {'state': 'drain_pending'}
+            with patch.object(owner, 'native_task_resources_present', return_value=False):
+                self.assertEqual(self.change(None)['state'], 'blocked')
+            record.return_value = {'state': 'settled'}
+            with patch.object(owner, 'native_task_resources_present', return_value=True):
+                self.assertEqual(self.change(None)['state'], 'blocked')
+            self.assertTrue(panel.pc01.company_enrolled(self.policy, company))
+            with patch.object(owner, 'native_task_resources_present', return_value=False):
+                self.assertEqual(self.change(None)['state'], 'confirmed')
+        self.assertNotIn('project_companies', self.policy)
+        self.assertFalse(panel.pc01.company_enrolled(self.policy, company))
+        self.assertEqual(self.change()['state'], 'confirmed')
+        self.assertNotEqual(before, project_caps.project_binding(PROJECT, self.policy))
+        self.assertEqual(sibling, project_caps.project_binding(SIBLING, self.policy))
+
     def test_mapping_shows_only_affected_native_row_and_blocks_pending_intent(self):
         self.policy.update(late_write_issue_ids=[], projects={RUN: PROJECT, SUCCESSOR: SIBLING})
         self.caps.records.side_effect = lambda local: ({'profile': 'read-only' if local == PROJECT else 'none'}, None)

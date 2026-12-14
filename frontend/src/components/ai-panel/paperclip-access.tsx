@@ -135,6 +135,7 @@ export function PaperclipAccess({ state, pending, onRequest }: {
         {state.state !== 'ready' ? <ReadNotice read={state} /> : !project ? <PanelMessage>Brak projektów.</PanelMessage> : <>
           <ProjectPicker projects={items.map(item => ({ id: item.project_id, name: item.name }))}
             selected={project.project_id} onChange={setSelectedId} />
+          {project.paperclip_company_id && <p className="break-all text-sm">Organizacja Paperclip {project.paperclip_company_id}</p>}
           <div role="status" className="flex flex-wrap items-center gap-2 text-sm">
             <span>Zapisany limit</span><Badge>{project.cap ? profiles[project.cap.profile].name : 'Stan nieznany'}</Badge>
           </div>
@@ -156,6 +157,7 @@ export function PaperclipAccess({ state, pending, onRequest }: {
                 className="fixed left-1/2 top-1/2 z-50 w-[calc(100%-2rem)] max-w-md -translate-x-1/2 -translate-y-1/2 space-y-3 rounded-xl border bg-card p-4 shadow-xl">
                 <AlertDialog.Title className="font-semibold">Aktywować przydział dla {project.name}?</AlertDialog.Title>
                 <AlertDialog.Description className="text-sm text-muted-foreground">
+                  {project.paperclip_company_id && <span className="block break-all">Organizacja Paperclip {project.paperclip_company_id}</span>}
                   Przydział udostępnia Paperclip wyłącznie wskazany projekt w granicach zapisanego dostępu.
                   Nie uruchamia zadania ani dodatkowych usług. Po restarcie środowiska może wymagać ponownej aktywacji.
                 </AlertDialog.Description>
