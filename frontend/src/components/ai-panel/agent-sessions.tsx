@@ -134,7 +134,8 @@ export function AgentSessions({ sessions, onRequestStop }: AgentSessionsProps) {
 
   useLayoutEffect(() => {
     if (selected && !target) setSelected(null)
-  }, [selected, target])
+    if (sessions.state !== 'ready' && history) setHistory(false)
+  }, [selected, target, sessions.state, history])
 
   function select(session: AiSession, focus: StopFocus) {
     returnFocus.current = focus
@@ -154,10 +155,10 @@ export function AgentSessions({ sessions, onRequestStop }: AgentSessionsProps) {
     <Card>
       <CardHeader><CardTitle ref={title} id={titleId} aria-level={2} tabIndex={-1}>Sesje agentów</CardTitle></CardHeader>
       <CardContent>
-        <Button type="button" variant="outline" size="sm" className="mb-3" onClick={() => setHistory(!history)}>
+        {sessions.state === 'ready' && <Button type="button" variant="outline" size="sm" className="mb-3" onClick={() => setHistory(!history)}>
           {history ? 'Pokaż aktywne sesje' : 'Historia sesji'}
-        </Button>
-        {history ? <SessionHistory /> : sessions.state !== 'ready' ? <ReadNotice read={sessions} /> : sessions.value.length === 0
+        </Button>}
+        {sessions.state !== 'ready' ? <ReadNotice read={sessions} /> : history ? <SessionHistory /> : sessions.value.length === 0
           ? <PanelMessage>Brak sesji agentów.</PanelMessage>
           : <ul className="divide-y">
             {sessions.value.map(session => <SessionRow key={sessionKey(session)} session={session} onSelect={onRequestStop && select} />)}
