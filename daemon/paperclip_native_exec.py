@@ -506,8 +506,17 @@ def serve_relay(listener, endpoint, host, runner, reservation, app, observe_hand
         accept.join()
 
 
-def checkout_command(view_fd, filter_fd, *, readonly):
-    from project_executor import sandbox_argv
+def mariadb_mounts(fd):
+    if not stat.S_ISSOCK(os.fstat(fd).st_mode):
+        raise ValueError('Expected a pinned MariaDB socket')
+    mounts = ('--ro-bind-fd', str(fd), '/run/mysqld/mysqld.sock')
+    for index, name in enumerate(('mysqlnd', 'pdo_mysql'), start=90):
+        mounts += ('--ro-bind', f'/etc/php/8.5/mods-available/{name}.ini',
+                   f'/etc/php/devstack-cli/{index}-{name}.ini')
+    return mounts
+
+
+def checkout_mounts(readonly, mariadb_fd):
     from project_isolation_preflight import protected_control, protected_parents
 
     protected_parents(CODEX)
@@ -515,13 +524,24 @@ def checkout_command(view_fd, filter_fd, *, readonly):
     with CODEX.open('rb') as binary:
         if hashlib.file_digest(binary, 'sha256').hexdigest() != CODEX_DIGEST:
             raise ValueError('Unverified stock Codex executable')
+    mounts = ('--ro-bind', str(CODEX), EXEC_CODEX)
+    if mariadb_fd is not None:
+        if readonly:
+            raise ValueError('Read-only Exec Server cannot mount MariaDB')
+        mounts += mariadb_mounts(mariadb_fd)
+    return mounts
+
+
+def checkout_command(view_fd, filter_fd, *, readonly, mariadb_fd=None):
+    from project_executor import sandbox_argv
+    mounts = checkout_mounts(readonly, mariadb_fd)
     return sandbox_argv(view_fd, None, None, filter_fd, {
         'profile': 'read' if readonly else 'write-cli',
         'argv': [EXEC_CODEX, 'exec-server', '--listen', 'stdio'],
-    }, extra_mounts=('--ro-bind', str(CODEX), EXEC_CODEX), developer_tmp=not readonly)
+    }, extra_mounts=mounts, developer_tmp=not readonly)
 
 
-def prepare_checkout(resources, view_fd, mapping, marker, *, readonly):
+def prepare_checkout(resources, view_fd, mapping, marker, *, readonly, mariadb_fd=None, workspace=None):
     from types import SimpleNamespace
     from paperclip_pc01 import require_worker_window
     from project_executor import DEVELOPER_FILE_BYTES, EXECUTOR_FILE_BYTES, drop_credentials, socket_filter
@@ -530,10 +550,43 @@ def prepare_checkout(resources, view_fd, mapping, marker, *, readonly):
 
     view = os.dup(view_fd)
     resources.callback(os.close, view)
-    filter_fd = socket_filter()
-    resources.callback(os.close, filter_fd)
-    pinned = SimpleNamespace(fds=[view, filter_fd])
-    command = checkout_command(view, filter_fd, readonly=readonly)
+    pinned = SimpleNamespace(fds=[view])
+    if mariadb_fd is not None:
+        pinned.fds.append(mariadb_fd)
+    if workspace is None:
+        filter_fd = socket_filter()
+        resources.callback(os.close, filter_fd)
+        pinned.fds.append(filter_fd)
+        command = checkout_command(view, filter_fd, readonly=readonly, mariadb_fd=mariadb_fd)
+    else:
+        from project_workspace import prepare_network, workspace_args
+        from project_browser import start_browser
+        session, work, binding, release, lock = workspace
+        services = binding['services']
+        if (readonly or release is None or lock is None
+                or not set(services).intersection({'dependencies', 'browser', 'private_mail'})):
+            raise ValueError('Developer Tools are unavailable')
+        mounts = checkout_mounts(False, mariadb_fd)
+        domain = binding['routing'][0]
+        net, package_cert = prepare_network(mapping, Path(binding['path']).name, domain, lock, work,
+                                           browser='browser' in services, dependencies='dependencies' in services)
+        browser_dir = None
+        if net is not None:
+            try:
+                browser_dir = start_browser(session, work, domain, release, net, native=True)
+            finally:
+                os.close(net)
+        if ('browser' in services) != (browser_dir is not None):
+            raise ValueError('Missing or unexpected project browser')
+        pinned.path = work
+        first = len(pinned.fds)
+        try:
+            command = workspace_args(pinned, view, mapping, binding, release, package_cert,
+                                     browser_dir=browser_dir, private_mail='private_mail' in services,
+                                     native_mounts=mounts)
+        finally:
+            for fd in pinned.fds[first:]:
+                resources.callback(os.close, fd)
 
     def launch():
         require_worker_window(marker)

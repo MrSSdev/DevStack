@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, contextmanager
 from hashlib import sha256
+from itertools import combinations
 import os
 from pathlib import Path
 import secrets
@@ -13,7 +14,10 @@ from project_pilot import registered
 
 PROFILES = {'none': 0, 'read-only': 1, 'developer': 2}
 SERVICES = ('browser', 'private_mail')
-SERVICE_SELECTIONS = ([], ['browser'], ['private_mail'], list(SERVICES))
+NATIVE_ORDER = ('dependencies', *SERVICES, 'mariadb')
+NATIVE_SELECTIONS = tuple(list(items) for count in range(len(NATIVE_ORDER) + 1)
+                          for items in combinations(NATIVE_ORDER, count))
+SERVICE_SELECTIONS = NATIVE_SELECTIONS
 INITIAL_REVISION = '0' * 32
 INITIAL = {'profile': 'none', 'revision': INITIAL_REVISION, 'binding': None, 'services': []}
 
@@ -23,7 +27,7 @@ class StaleRevision(ValueError):
 
 
 def browser_runtime_available(policy):
-    if not policy or not policy.get('browser_issue_ids'):
+    if not policy or not (policy.get('browser_issue_ids') or native_workspace_policy(policy)):
         return False
     from project_browser import available
     from project_workspace import tools_release
@@ -92,12 +96,119 @@ def mail_enrolled(policy, spec):
             and bool(private_mail_files()))
 
 
+def native_workspace_policy(policy):
+    # Fixed PC-01 permissions must never be upgraded to a general browser or inbox.
+    return (policy.get('late_write_issue_ids') == [] and 'codex_subscription' not in policy
+            and not any(policy.get(field) for field in ('browser_issue_ids', 'mail_issue_ids',
+                                                        'codex_issue_id', 'complete_read_only_issue_id')))
+
+
+def native_services(cap):
+    from paperclip_pc01 import load_policy
+
+    selection = cap.get('services', [])
+    if set(selection).intersection(SERVICES) and not native_workspace_policy(load_policy()):
+        return []
+    return list(selection) if selection in NATIVE_SELECTIONS else []
+
+
+def require_companions(release, services):
+    from project_browser import available
+    from project_workspace import private_mail_files
+
+    if 'browser' in services and not available(release):
+        raise ValueError('Project browser is unavailable')
+    if 'private_mail' in services and not private_mail_files():
+        raise ValueError('Private Mailpit is unavailable')
+
+
+@contextmanager
+def _tool_publication():
+    from extension_manifest import REGISTRY, discover_one
+    from project_workspace import tools_release
+
+    with tools_release() as (release, lock):
+        if release is None or lock is None:
+            raise ValueError('Developer requires installed DevStack Tools')
+        # Verify the same protected publication the workspace helper holds.
+        base, marker = REGISTRY['devstack-tools']
+        info = discover_one('devstack-tools', base, marker)
+        if (info['state'] != 'active' or base / info['publication'] != release
+                or not all(item['installed'] for item in info['tools'])):
+            raise ValueError('DevStack Tools publication is unavailable')
+        yield release, lock, info
+
+
+@contextmanager
+def dependency_tools():
+    with _tool_publication() as (release, lock, _):
+        yield release, lock
+
+
+def native_tool_skills(binding):
+    # Only the two managed-session sections are applicable. Never copy a
+    # project's instruction files or interpolate manifest text into a prompt.
+    services = binding['services']
+    if not set(services).intersection(SERVICES):
+        return []
+    from extension_instructions import desired_instructions
+
+    with _tool_publication() as (release, _, info):
+        require_companions(release, services)
+        facts = ['web'] if binding['routing'][0] else []
+        if 'private_mail' in services:
+            # This session has its own Mailpit, independent of host mail.
+            facts.extend(('local_mail', 'mailpit_installed'))
+        selected = desired_instructions(info, facts)
+        return [skill for service, skill in (('browser', 'devstack-playwright'), ('private_mail', 'devstack-mail'))
+                if service in services and skill in selected]
+
+
+@contextmanager
+def require_dependencies(project, binding, services):
+    from paperclip_pc01 import load_policy
+
+    policy = load_policy()
+    if (not binding or 'codex_subscription' in policy or project_binding(project, policy) != binding
+            or set(services).intersection(SERVICES) and not native_workspace_policy(policy)):
+        raise ValueError('Developer services require native project enrollment')
+    with dependency_tools() as (release, lock):
+        require_companions(release, services)
+        yield release, lock
+
+
+def require_database(project, binding):
+    from paperclip_pc01 import load_policy
+
+    policy = load_policy()
+    spec, _, _ = registered(None, project_id=project)
+    if (binding is None or 'codex_subscription' in policy or project_binding(project, policy) != binding
+            or spec.get('isolated_database') is not True):
+        raise ValueError('MariaDB requires a mapped isolated Laravel project')
+    core = sessions.installed_core()
+    core._registered_isolated_database(spec['slug'], project_id=project)
+    with core._isolated_mariadb_pin() as (_, witness):
+        core._require_project_fpm_database(spec['slug'], project, witness)
+
+
 def require_service_increases(readiness, project, before, binding, services):
     added = set(services) - set(before['services'] if before['binding'] == binding else ())
+    if 'mariadb' in added:
+        require_database(project, binding)
+    if not added:
+        return
+    from paperclip_pc01 import load_policy
+    if native_workspace_policy(load_policy()):
+        if added - {'mariadb'}:
+            readiness.enter_context(require_dependencies(project, binding, services))
+        return
+    if set(services).intersection(SERVICES) and set(services).difference(SERVICES):
+        raise ValueError('Fixed Paperclip services cannot be mixed with native services')
+    if 'dependencies' in added:
+        readiness.enter_context(require_dependencies(project, binding, services))
     if 'browser' in added:
         readiness.enter_context(browser_enrollment(project, binding))
     if 'private_mail' in added:
-        from paperclip_pc01 import load_policy
         policy = load_policy()
         spec, _, _ = registered(None, project_id=project)
         if (binding is None or project_binding(project, policy) != binding or not mail_enrolled(policy, spec)
@@ -207,12 +318,18 @@ def read(project):
     return snapshot(project, current, intent, live_binding(project))
 
 
+def service_allowed(cap, profile, service):
+    required = service if isinstance(service, tuple) else (service,)
+    return service is None or (profile == 'developer' and bool(required) and
+                               all(item in cap.get('services', []) for item in required))
+
+
 def allows(cap, profile, *, revision=None, binding, service=None):
     return (binding is not None and binding == cap['binding'] and not cap['draining']
             and profile in ('read-only', 'developer')
             and (revision is None or cap['revision'] == revision)
             and PROFILES[profile] <= PROFILES[cap['profile']]
-            and (service is None or profile == 'developer' and service in cap.get('services', [])))
+            and service_allowed(cap, profile, service))
 
 
 def allows_running(project, profile, binding, *, service=None):
@@ -220,10 +337,10 @@ def allows_running(project, profile, binding, *, service=None):
     if binding is None or binding != live_binding(project) or binding != current['binding']:
         return False
     maximum = PROFILES[current['profile']]
-    if service is not None and (profile != 'developer' or service not in current['services']):
+    if not service_allowed(current, profile, service):
         return False
     if intent is not None:
-        if binding != intent['after']['binding'] or service is not None and service not in intent['after']['services']:
+        if binding != intent['after']['binding'] or not service_allowed(intent['after'], profile, service):
             return False
         maximum = min(PROFILES[intent['before']['profile']], PROFILES[intent['after']['profile']])
     return PROFILES[profile] <= maximum
@@ -284,7 +401,7 @@ def drain(project, profile, binding, *, removed_services=()):
         if record.get('paperclip_binding') != binding or PROFILES[record['request']['profile']] > PROFILES[profile]:
             return True
         services = (record.get('binding') or {}).get('services') or []
-        return len(services) == 1 and services[0] in removed_services
+        return any(service in removed_services for service in services)
 
     journal = sessions.Journal()
     with sessions.permit_lock():

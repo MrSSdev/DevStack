@@ -309,6 +309,94 @@ class ProjectCap(unittest.TestCase):
         self.assertEqual(result['drain'], 'confirmed')
         self.assertEqual(caps.read(PROJECT)['services'], ['browser'])
 
+    def test_native_companions_are_opt_in_and_fixed_pilots_never_grant_them(self):
+        policy = {**POLICY, 'late_write_issue_ids': []}
+        services = ['dependencies', 'browser', 'private_mail', 'mariadb']
+        with (patch.object(pilot, 'load_policy', return_value=policy) as load,
+              patch.object(caps, 'dependency_tools', side_effect=lambda: nullcontext(('release', 9))),
+              patch.object(caps, 'require_database'),
+              patch('project_browser.available', return_value=False) as browser,
+              patch('project_workspace.private_mail_files', return_value=()) as mail):
+            revision = self.configure()
+            self.assertEqual(caps.native_services(caps.read(PROJECT)), [])
+            for available, message in ((False, 'browser'), (True, 'Mailpit')):
+                browser.return_value = available
+                with self.assertRaisesRegex(ValueError, message):
+                    caps.set_cap(PROJECT, revision, 'developer', services=services)
+                self.assertEqual(caps.read(PROJECT)['revision'], revision)
+            mail.return_value = ('mailpit',)
+            with self.assertRaises(ValueError):
+                caps.set_cap(PROJECT, revision, 'read-only', services=['private_mail'])
+            enabled = caps.set_cap(PROJECT, revision, 'developer', services=services)
+            self.assertEqual(caps.native_services(caps.read(PROJECT)), services)
+            browser.assert_called_with('release')
+            for field in ('browser_issue_ids', 'mail_issue_ids', 'late_write_issue_ids'):
+                load.return_value = {**policy, field: [ISSUE]}
+                self.assertEqual(caps.native_services({'services': ['browser', 'private_mail']}), [])
+                with self.assertRaisesRegex(ValueError, 'native project'):
+                    with caps.require_dependencies(PROJECT, BINDING, services):
+                        self.fail('unexpected native enrollment')
+            load.return_value = policy
+            browser.return_value = False
+            mail.return_value = ()
+            with patch.object(caps, 'drain') as drain:
+                caps.set_cap(PROJECT, enabled['cap']['revision'], 'developer', services=['dependencies', 'mariadb'])
+            drain.assert_called_once_with(PROJECT, 'developer', BINDING, removed_services={'browser', 'private_mail'})
+            self.assertFalse(caps.allows_running(PROJECT, 'developer', BINDING, service=tuple(services)))
+
+    def test_native_packages_require_tools_and_stop_on_partial_withdrawal(self):
+        revision = self.configure()
+        with patch('project_workspace.tools_release', return_value=nullcontext((None, None))):
+            with self.assertRaisesRegex(ValueError, 'Tools'):
+                caps.set_cap(PROJECT, revision, 'developer', services=['dependencies'])
+        self.assertEqual(caps.read(PROJECT)['revision'], revision)
+        services = ['dependencies', 'mariadb']
+        release = Path('/opt/devstack-tools/releases/release-aaaaaaaa')
+        valid = dict(state='active', publication='releases/release-aaaaaaaa', tools=[{'installed': True}])
+        with (patch('project_workspace.tools_release', return_value=nullcontext((release, 9))),
+              patch('extension_manifest.discover_one', return_value=valid) as check,
+              patch.object(caps, 'require_database')):
+            for invalid in ({'state': 'absent'}, {'state': 'busy'}, {**valid, 'publication': 'releases/release-bbbbbbbb'},
+                            {**valid, 'tools': [{'installed': False}]}):
+                check.return_value = invalid
+                with self.assertRaisesRegex(ValueError, 'Tools'):
+                    caps.set_cap(PROJECT, revision, 'developer', services=services)
+                self.assertEqual(caps.read(PROJECT)['revision'], revision)
+            check.return_value = valid
+            enabled = caps.set_cap(PROJECT, revision, 'developer', services=services)
+        service = sessions.worker_service({'binding': {'services': services}}, 'native-exec')
+        self.assertTrue(caps.allows_running(PROJECT, 'developer', BINDING, service=service))
+        with patch.object(caps, 'drain') as drain:
+            caps.set_cap(PROJECT, enabled['cap']['revision'], 'developer', services=['mariadb'])
+        drain.assert_called_once_with(PROJECT, 'developer', BINDING, removed_services={'dependencies'})
+        self.assertFalse(caps.allows_running(PROJECT, 'developer', BINDING, service=service))
+        self.assertTrue(caps.allows_running(PROJECT, 'developer', BINDING, service='mariadb'))
+
+    def test_mariadb_requires_isolated_enrollment_and_withdrawal_fences_native_execution(self):
+        revision = self.configure()
+        for profile, services in (('read-only', ['mariadb']), ('developer', ['browser', 'mariadb']),
+                                  ('developer', ['mariadb'])):
+            with self.assertRaises(ValueError):
+                caps.set_cap(PROJECT, revision, profile, services=services)
+        self.assertEqual(caps.read(PROJECT)['revision'], revision)
+        spec = {'isolated': True, 'isolated_database': True, 'slug': 'dashboard'}
+        with (patch.object(caps, 'registered', return_value=(spec, PROJECT, None)),
+              patch.object(sessions, 'installed_core') as core):
+            core.return_value._isolated_mariadb_pin.return_value = nullcontext((44, 'socket'))
+            verify = core.return_value._require_project_fpm_database
+            verify.side_effect = ValueError('stale socket')
+            with self.assertRaisesRegex(ValueError, 'stale socket'):
+                caps.set_cap(PROJECT, revision, 'developer', services=['mariadb'])
+            verify.side_effect = None
+            receipt = caps.set_cap(PROJECT, revision, 'developer', services=['mariadb'])
+            verify.assert_called_with('dashboard', PROJECT, 'socket')
+        self.assertTrue(caps.allows_running(PROJECT, 'developer', BINDING, service='mariadb'))
+        with patch.object(caps, 'drain') as drain:
+            result = caps.set_cap(PROJECT, receipt['cap']['revision'], 'developer', services=[])
+            drain.assert_called_once_with(PROJECT, 'developer', BINDING, removed_services={'mariadb'})
+        self.assertEqual(result['drain'], 'confirmed')
+        self.assertFalse(caps.allows_running(PROJECT, 'developer', BINDING, service='mariadb'))
+
     def test_browser_reduction_fences_and_recovers_without_lowering_profile(self):
         revision = caps.set_cap(PROJECT, caps.read(PROJECT)['revision'], 'developer',
                                 services=['browser'])['cap']['revision']
@@ -530,6 +618,53 @@ class ProjectCap(unittest.TestCase):
             with self.assertRaisesRegex(sessions.SessionError, 'authenticated Paperclip dispatch'):
                 sessions.dispatch(None, SESSION, PROJECT, GENERATION, pilot.AGENT, 'developer')
         lookup.assert_not_called()
+
+    def test_withdrawing_one_service_drains_only_intersecting_grants(self):
+        revision = self.configure()
+        enabled = caps.set_cap(PROJECT, revision, 'developer', services=['browser', 'private_mail'])
+        revision = enabled['cap']['revision']
+
+        def grant(agent, services, project=PROJECT):
+            return {'request': {**REQUEST, 'agent_id': agent, 'project_id': project},
+                    'state': 'running', 'paperclip_binding': BINDING, 'binding': {'services': services}}
+
+        selected = ['browser', 'private_mail']
+        running = grant(pilot.AGENT, selected)
+        other = grant(SECOND_AGENT, ['browser'])
+        journal = SimpleNamespace(records={
+            'running': running, 'unaffected': other,
+            'ordinary': grant('ordinary', selected), 'sibling': grant(SECOND_AGENT, selected, SIBLING),
+        })
+        permits = {pilot.AGENT: running, SECOND_AGENT: other}
+
+        def revoke(current, project, agent):
+            self.assertIs(current, journal)
+            self.assertEqual((project, agent), (PROJECT, pilot.AGENT))
+            self.assertFalse(caps.allows_running(project, 'developer', BINDING, service='private_mail'))
+            self.assertTrue(caps.allows_running(project, 'developer', BINDING, service='browser'))
+            if running['state'] == 'running':
+                running['state'] = 'stopping'
+                raise sessions.SessionError('drain pending')
+            running['state'] = 'finished'
+            del permits[agent]
+
+        with (patch.object(pilot, 'MANAGED_GRANT_AGENTS', {pilot.AGENT, SECOND_AGENT}),
+              patch.object(sessions, 'Journal', return_value=journal),
+              patch.object(sessions, 'permit_lock', side_effect=nullcontext),
+              patch.object(sessions, 'permit_path', side_effect=lambda project, agent: (project, agent)),
+              patch.object(sessions, 'read_permit', side_effect=lambda key: permits.get(key[1])),
+              patch.object(sessions, 'require_tracked_resources') as tracked,
+              patch.object(sessions, 'revoke_agent', side_effect=revoke) as stop):
+            with self.assertRaisesRegex(sessions.SessionError, 'drain pending'):
+                caps.set_cap(PROJECT, revision, 'developer', services=['browser'])
+            self.assertTrue(caps.read(PROJECT)['draining'])
+            tracked.assert_not_called()
+            receipt = caps.set_cap(PROJECT, revision, 'developer', services=['browser'])
+        self.assertEqual(receipt['drain'], 'confirmed')
+        self.assertEqual(stop.call_count, 2)
+        self.assertEqual(permits, {SECOND_AGENT: other})
+        self.assertEqual(caps.read(PROJECT)['services'], ['browser'])
+        tracked.assert_called_once_with(journal, project_id=PROJECT)
 
     def test_revoke_drains_all_managed_identities_and_no_other_grants(self):
         revision = self.configure()

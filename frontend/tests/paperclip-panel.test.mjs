@@ -65,6 +65,26 @@ test('requires the new exact cap and verified drain before confirming withdrawal
   assert.equal(confirmsCapChange({ ...receipt, project_id: 'c'.repeat(32) }, change, 'developer'), false)
 })
 
+test('MariaDB is a separate Developer consent and cannot be combined with a pilot service', () => {
+  const candidate = { ...project, cap: { profile: 'developer', revision: 'b'.repeat(32), services: [] },
+    mariadb: { supported: true, consent: 'off', effective: 'inactive', set_consent: ['on'] } }
+  const action = cap => paperclipServiceState({ ...candidate, cap }, { state: 'unknown' }, 'mariadb')
+  assert.deepEqual(action(candidate.cap).selection, ['mariadb'])
+  assert.deepEqual(action({ ...candidate.cap, services: ['dependencies'] }).selection, ['dependencies', 'mariadb'])
+  const withDb = { ...candidate, cap: { ...candidate.cap, services: ['mariadb'] }, dependencies: candidate.mariadb }
+  const packages = input => paperclipServiceState(input, { state: 'unknown' }, 'dependencies')
+  assert.deepEqual(packages(withDb).selection, ['dependencies', 'mariadb'])
+  assert.equal(packages({ ...withDb, dependencies: { ...candidate.mariadb, supported: false } }), undefined)
+  assert.equal(packages({ ...withDb, cap: { ...candidate.cap, services: ['browser'] } }), undefined)
+  const native = { ...withDb, native_workspace: true, cap: { ...candidate.cap, services: ['browser', 'private_mail', 'mariadb'] } }
+  assert.deepEqual(packages(native).selection, ['dependencies', 'browser', 'private_mail', 'mariadb'])
+  assert.equal(packages({ ...native, native_workspace: false }), undefined)
+  assert.equal(packages({ ...native, cap: { ...candidate.cap, services: ['private_mail', 'browser'] } }), undefined)
+  assert.equal(action({ ...candidate.cap, profile: 'read-only' }), undefined)
+  assert.equal(action({ ...candidate.cap, services: ['browser'] }), undefined)
+  assert.equal(action({ ...candidate.cap, services: ['private_mail', 'mariadb'] }), undefined)
+})
+
 test('uses only a valid exact browser action for the saved Developer cap or recovery', () => {
   const control = candidate => browserConsentControl(candidate, { state: 'unknown' })
   const developer = { ...project, cap: { profile: 'developer', revision: 'b'.repeat(32), services: [] },

@@ -56,7 +56,7 @@ def companion_ready(session, *, timeout=2):
         return False
 
 
-def start_browser(session, work, domain, release, net, *, fixture_only=False):
+def start_browser(session, work, domain, release, net, *, fixture_only=False, native=False):
     # Full UUID, encoded to fit a Linux account name. PID 1 owns the separate
     # short-lived browser identity. A static account must never be selected.
     browser_user = 'dsb-' + base64.b32encode(bytes.fromhex(session.session_id)).decode().rstrip('=').lower()
@@ -109,7 +109,9 @@ def start_browser(session, work, domain, release, net, *, fixture_only=False):
         'ProtectKernelTunables=yes', 'ProtectKernelModules=yes', 'ProtectKernelLogs=yes',
         'ProtectControlGroups=yes', 'RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6',
         'CapabilityBoundingSet=', 'UMask=0077', 'Restart=no', 'KillMode=control-group',
-        'TimeoutStopSec=3s', 'RuntimeMaxSec=1800s', 'MemoryMax=1G', 'TasksMax=256',
+        # The native executor enforces the Paperclip budget and stop via BindsTo.
+        'TimeoutStopSec=3s', 'RuntimeMaxSec=infinity' if native and not fixture_only else 'RuntimeMaxSec=1800s',
+        'MemoryMax=1G', 'TasksMax=256',
         'LimitCORE=0', 'CPUQuota=200%', 'StandardOutput=null', 'StandardError=journal',
         'TemporaryFileSystem=/tmp:rw,nosuid,nodev,size=256M,mode=1777',
         'InaccessiblePaths=-/sys -/usr/lib/wsl -/run/host -/run/systemd -/run/dbus -/run/credentials',

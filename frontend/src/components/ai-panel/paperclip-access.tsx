@@ -22,6 +22,20 @@ const serviceLabels = {
     withdraw: 'Cofnij zgodę na przeglądarkę',
     description: 'Zgoda pozwala zadaniu Paperclip otworzyć ustaloną stronę tego projektu.',
   },
+  dependencies: {
+    name: 'Publiczne zależności projektu',
+    allow: 'Zezwól na pobieranie zależności',
+    save: 'Zapisz zgodę na zależności',
+    withdraw: 'Cofnij zgodę na zależności',
+    description: 'Programista może pobierać publiczne pakiety Composer i npm z dozwolonych źródeł. Wymaga DevStack Tools.',
+  },
+  mariadb: {
+    name: 'MariaDB projektu',
+    allow: 'Zezwól na dostęp do MariaDB projektu',
+    save: 'Zapisz zgodę na MariaDB',
+    withdraw: 'Cofnij zgodę na MariaDB',
+    description: 'Po aktywacji nowego przydziału Programista może zmieniać dane i wykonywać migracje. Zatrzymanie nie cofa zatwierdzonych zmian.',
+  },
   private_mail: {
     name: 'Prywatna skrzynka testowa',
     allow: 'Zezwól na prywatną skrzynkę testową',
@@ -31,7 +45,8 @@ const serviceLabels = {
   },
 }
 
-function ServiceConsent({ service, state, pending, onSave }: {
+function ServiceConsent({ service, state, pending, onSave, native }: {
+  native: boolean
   service: PaperclipService
   state: NonNullable<ReturnType<typeof paperclipServiceState>>
   pending: boolean
@@ -39,6 +54,10 @@ function ServiceConsent({ service, state, pending, onSave }: {
 }) {
   const help = useId()
   const labels = serviceLabels[service]
+  const description = native && service === 'browser' ?
+    'Pozwala testować stronę projektu w osobnej przeglądarce sesji, także wypełniać i wysyłać formularze.' :
+    native && service === 'private_mail' ?
+      'Udostępnia prywatny Mailpit tylko w tej sesji. Wiadomości znikają po jej zakończeniu.' : labels.description
   const [checked, setChecked] = useState(state.consent === 'on')
   const { action, selection } = state
   const canSubmit = !pending && action === (checked ? 'on' : 'off')
@@ -58,7 +77,7 @@ function ServiceConsent({ service, state, pending, onSave }: {
         onChange={event => setChecked(event.currentTarget.checked)} />
       {labels.allow}
     </label>}
-    <p id={help} className="text-xs text-muted-foreground">{labels.description}</p>
+    <p id={help} className="text-xs text-muted-foreground">{description}</p>
     {action && selection && <Button type="button" variant="outline" size="sm"
       className="h-auto min-h-8 max-w-full whitespace-normal py-1" disabled={!canSubmit} onClick={() => {
       if (canSubmit) onSave(selection)
@@ -87,7 +106,7 @@ function CapOptions({ project, cap, integration, pending, onRequest }: {
     </>}
     {draft === 'developer' && paperclipServices.map(service => {
       const state = paperclipServiceState(project, integration, service)
-      return state && <ServiceConsent key={JSON.stringify([service, state.action, state.consent])} service={service}
+      return state && <ServiceConsent native={project.native_workspace === true} key={JSON.stringify([service, state.action, state.consent])} service={service}
         state={state} pending={pending} onSave={services => onRequest({ ...target, profile: 'developer', services })} />
     })}
   </div>
@@ -124,6 +143,9 @@ export function PaperclipAccess({ state, pending, onRequest }: {
           </div> : project.access.state === 'recovery_required' ?
             <PanelMessage error>Nie potwierdzono zakończenia sesji. Wymagane odzyskanie.</PanelMessage> :
             <PanelMessage>Stan dostępu nieznany.</PanelMessage>}
+          {project.mariadb != null && <PanelMessage>
+            Pełny katalog projektu obejmuje plik .env także przy samym odczycie. Połączenie z MariaDB wymaga osobnej zgody i profilu Programista.
+          </PanelMessage>}
           {project.native_grant === 'authorized' && <PanelMessage>Przydział lokalny: aktywny.</PanelMessage>}
           {activation && <Button type="button" variant="outline" size="sm" disabled={pending}
             onClick={() => setGrantSelection(activation)}>Aktywuj przydział Paperclip</Button>}

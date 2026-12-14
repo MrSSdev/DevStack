@@ -16,8 +16,8 @@ runner="$paperclip/packages/paperclip-runner/runner/target/debug/paperclip-runne
 
 root=/run/devstack-native-php-ci
 account=devstack-native-php-ci
-cases=(fixture mapped)
-declare -A slugs=([fixture]=executor-accept-paperclip-a [mapped]=native-mapped-workspace)
+cases=(fixture mapped mariadb)
+declare -A slugs=([fixture]=executor-accept-paperclip-a [mapped]=native-mapped-workspace [mariadb]=native-db-workspace)
 fixture="$paperclip/packages/paperclip-runner/src/live/devstack-installed-php-login.test.ts"
 ca=/usr/local/share/ca-certificates/devstack-activation.crt
 [[ ! -e $root && ! -e /etc/devstack/paperclip-pc01.json && ! -e $fixture && ! -e $ca ]]
@@ -42,6 +42,9 @@ cleanup() {
     sudo -n /usr/bin/python3 -I -S "$root/owner.py" cleanup-mapped || result=1
   fi
   for slug in "${attempted[@]}"; do
+    # Database-backed projects remain protected against ordinary deletion.
+    # This database and its checkout exist only in the disposable hosted VM.
+    if [[ $slug == "${slugs[mariadb]}" ]]; then continue; fi
     # Deliberately leave the interrupted checkout fenced in this disposable VM.
     if [[ $crash_attempted == true && $slug == "${slugs[mapped]}" ]]; then continue; fi
     python3 - "$source_root/tests/project-activation-smoke.py" "$slug" <<'PY' || result=1
@@ -71,9 +74,14 @@ trap cleanup EXIT
 mkdir -p "$HOME/projects" "$HOME/.local/bin"
 ln -sf "$(command -v node)" "$HOME/.local/bin/node"
 ln -sf "$(command -v npm)" "$HOME/.local/bin/npm"
+# Match the installed Programmer fixture. Hosted Chrome can have writable
+# package paths, which the protected browser service correctly refuses.
+bash tests/programmer-installed-ci.sh chrome-only
 composer global require laravel/installer --no-interaction --no-ansi --no-progress --prefer-dist
 bash scripts/build-frontend.sh
 printf '2\nDISABLE\n' | sudo bash scripts/install.sh --core-only
+sudo bash scripts/install-mailpit.sh
+bash extensions/devstack-tools/install.sh
 [[ $(jq -er '.revision' /opt/devstack/core-release.json) == "$revision" ]]
 for module in project_executor paperclip_native_exec paperclip_native_lifetime project_executor_sessions paperclip_pc01 paperclip_project_cap; do
   cmp "$source_root/daemon/$module.py" "/opt/devstack/daemon/$module.py"
@@ -83,7 +91,7 @@ sudo install -m 0644 /var/lib/devstack/ca/rootCA.pem "$ca"
 ca_created=true
 # The browser readiness probe uses the canonical panel. Core provides its
 # own private Runner transport name independently.
-printf '127.0.0.1 devstack.local %s.test %s.test\n' "${slugs[fixture]}" "${slugs[mapped]}" | sudo tee -a /etc/hosts >/dev/null
+printf '127.0.0.1 devstack.local %s.test %s.test %s.test\n' "${slugs[fixture]}" "${slugs[mapped]}" "${slugs[mariadb]}" | sudo tee -a /etc/hosts >/dev/null
 if [[ ! -e /workspace ]]; then
   sudo mkdir -m 0755 /workspace
   workspace_created=true
@@ -119,6 +127,7 @@ for kind in "${cases[@]}"; do
   sudo install -d -o root -g root -m 0755 "$case_root"
   sudo install -d -o "$account" -g "$account" -m 0700 \
     "$case_root/private" "$case_root/private/codex" "$case_root/private/runner"
+  if [[ $kind == mariadb ]]; then sudo systemctl start mariadb.service; fi
   slug=${slugs[$kind]}
   attempted+=("$slug")
   project=$(python3 - "$source_root/tests/project-activation-smoke.py" "$slug" "$kind" <<'PY'
@@ -130,11 +139,110 @@ support = runpy.run_path(sys.argv[1])
 slug = sys.argv[2]
 assert slug not in support['registry']()
 support['wait_manager']()
-support['create'](slug, laravel=True, starter_kit='none', local_mail=False)
+database = sys.argv[3] == 'mariadb'
+if database:
+    support['rpc']('create', slug=slug, domain=slug + '.test', name=slug, webroot='public',
+                   database=True, database_transport='isolated-unix', https=True, local_mail=False,
+                   engine='laravel', starter_kit='none', installer_options={})
+else:
+    support['create'](slug, laravel=True, starter_kit='none', local_mail=False)
 project = support['wait_installer'](slug)
-assert support['pilot']('activate', slug)['project_id'] == project
+if not database:
+    assert support['pilot']('activate', slug)['project_id'] == project
 checkout = support['PROJECTS'] / slug
 checkout.chmod(0o700)
+if database:
+    assert support['registry']()[slug]['isolation_id'] == project
+    # Run an actual pending migration and test the same application connection.
+    with (checkout / 'database/migrations/2026_01_01_000000_native_probe.php').open('x') as migration:
+        migration.write(r'''<?php
+use Illuminate\Database\Migrations\Migration;
+use Illuminate\Support\Facades\Schema;
+return new class extends Migration {
+    public function up(): void {
+        Schema::create('native_probe', function ($table) { $table->integer('value'); });
+    }
+};
+''')
+    with (checkout / 'native-db-test.php').open('x') as test:
+        test.write(r'''<?php
+if (getenv('DB_PASSWORD') !== false || getenv('DB_URL') !== false) exit(1);
+require __DIR__.'/vendor/autoload.php';
+$app = require __DIR__.'/bootstrap/app.php';
+$app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+$db = $app['db']->connection();
+if ($db->getDriverName() !== 'mariadb' || $db->getConfig('unix_socket') !== '/run/mysqld/mysqld.sock'
+    || !str_contains($db->getPdo()->getAttribute(PDO::ATTR_CONNECTION_STATUS), 'UNIX socket')) exit(2);
+$db->table('native_probe')->insert(['value' => 208]);
+if ((int) $db->table('native_probe')->value('value') !== 208) exit(3);
+''')
+    from pathlib import Path
+    ui = checkout / 'native-ui'
+    ui.mkdir()
+    (ui / 'form.spec.cjs').write_bytes(Path('tests/fixtures/paperclip-pc01/native-php-login-browser.spec.cjs').read_bytes())
+    (ui / 'playwright.config.cjs').write_text("module.exports = { workers: 1, reporter: 'list', outputDir: '/tmp/report' };")
+    (ui / 'vite.config.mjs').write_text('''
+import { mergeConfig } from 'vite';
+import { writeFileSync } from 'node:fs';
+import base from '../vite.config.js';
+const host = process.env.DEVSTACK_PROJECT_DOMAIN;
+// The first stylesheet can load before Vite has an HMR subscriber.
+const connected = {
+    name: 'native-form-hmr-ready',
+    configureServer(server) {
+        server.ws.on('connection', () => writeFileSync('/tmp/native-vite-connected', 'ready'));
+    },
+};
+export default mergeConfig(base, {plugins: [connected], server: {
+    host: '127.0.0.1', port: 5173, strictPort: true, allowedHosts: [host],
+    // The Laravel plugin otherwise uses the asset origin for CORS too.
+    cors: { origin: 'https://' + host },
+    origin: 'https://' + host + ':5174', hmr: { protocol: 'wss', host, clientPort: 5174 }
+}});
+''')
+    (ui / 'check.sh').write_text('''set -eu
+php -S 127.0.0.1:8000 -t public /run/programmer/laravel-router.php &
+php_server=$!
+node node_modules/vite/bin/vite.js --config native-ui/vite.config.mjs &
+vite_server=$!
+trap 'kill "$php_server" "$vite_server" 2>/dev/null || true; wait || true' EXIT
+for ((i=0; i<50; i++)); do
+    if [[ -s public/hot ]] && curl -fsS "https://$DEVSTACK_PROJECT_DOMAIN/up" >/dev/null; then
+        /opt/devstack-tools/bin/playwright test --config native-ui/playwright.config.cjs
+        exit 0
+    fi
+    sleep .1
+done
+exit 1
+''')
+    with (checkout / 'resources/css/app.css').open('a') as css:
+        css.write('\n:root { --native-paperclip: ready; }\n')
+    (checkout / 'resources/views/native-form.blade.php').write_text('''
+<!DOCTYPE html><html><head>@vite('resources/css/app.css')</head>
+<body><form method="post">@csrf
+<label>Email<input name="email"></label><button>Send</button>
+</form></body></html>
+''')
+    with (checkout / 'routes/web.php').open('a') as routes:
+        routes.write(r'''
+\Illuminate\Support\Facades\Route::get('/native-db-check', static function () {
+    return (int) \Illuminate\Support\Facades\DB::table('native_probe')->value('value') === 208
+        ? 'native-db-host-ok' : abort(500);
+});
+if (PHP_SAPI === 'cli-server') {
+    \Illuminate\Support\Facades\Route::view('/native-form', 'native-form');
+    \Illuminate\Support\Facades\Route::post('/native-form', static function () {
+        abort_unless(request('email') === 'native-inbox@example.test', 422);
+        $url = \Illuminate\Support\Facades\URL::temporarySignedRoute('native-confirm', now()->addMinute());
+        \Illuminate\Support\Facades\Mail::raw($url, fn ($mail) => $mail->to(request('email'))->subject('Native form'));
+        return 'Sent';
+    });
+    \Illuminate\Support\Facades\Route::get('/native-confirm', static fn () => 'Confirmed')
+        ->name('native-confirm')->middleware('signed');
+}
+''')
+    print(project)
+    raise SystemExit(0)
 if sys.argv[3] == 'mapped':
     with (checkout / 'native-mapping-proof.txt').open('x') as witness:
         witness.write('native-mapped-workspace-only\n')
@@ -222,12 +330,15 @@ results = json.loads(Path(sys.argv[1]).read_text())['testResults']
 cases = [case for result in results if result['name'].endswith('/devstack-installed-php-login.test.ts')
          for case in result['assertionResults']]
 expected = {f'runs the installed native Codex path and settles ({kind})'
-            for kind in ('fixture', 'runner-kill', 'runner-wedge')}
+            for kind in ('fixture', 'mariadb', 'runner-kill', 'runner-wedge')}
 expected.add('reuses the established mapped project grant across two distinct installed Runner tasks')
 expected.add('routes a wedge close deadline through one scoped owner stop without killing the receipt client')
 assert len(cases) == len(expected) and {case['title'] for case in cases if case['status'] == 'passed'} == expected
 PY
 )
+
+# The isolated web runtime must still serve the same project after Stop and revoke.
+[[ $(curl --fail --silent --show-error --cacert "$ca" "https://${slugs[mariadb]}.test/native-db-check") == native-db-host-ok ]]
 
 # Exercise hard owner death last; its non-settled journal must survive until
 # the disposable hosted VM is destroyed, not be overwritten to make deletion pass.

@@ -378,12 +378,30 @@ def private_mail_files():
 
 def start_private_mail(*, in_memory=False):
     database = ':memory:' if in_memory else '/tmp/mailpit.db'
-    with open('/tmp/devstack-mailpit.log', 'wb') as log:
+    with open(os.devnull if in_memory else '/tmp/devstack-mailpit.log', 'wb') as log:
         return subprocess.Popen(['/opt/devstack-mailpit/mailpit', '--listen', '127.0.0.1:8025',
                                  '--smtp', '127.0.0.1:1025', '--database', database,
                                  '--disable-version-check', '--smtp-disable-rdns'],
                                 cwd='/tmp' if in_memory else None,
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+
+
+def start_native_mail():
+    # The worker is already inside the session-only network. There is no
+    # forwarding to the project's web mailbox or the host's Mailpit.
+    import time
+    process = start_private_mail(in_memory=True)
+    until = time.monotonic() + 3
+    while process.poll() is None and time.monotonic() < until:
+        try:
+            for port in (1025, 8025):
+                with socket.create_connection(('127.0.0.1', port), timeout=.2):
+                    pass
+            if process.poll() is None:
+                return
+        except OSError:
+            time.sleep(.05)
+    raise ValueError('Private Mailpit startup failed')
 
 
 def verify_private_test_message():
@@ -434,8 +452,25 @@ def verify_private_test_message():
         raise ValueError('Private Mailpit capture did not match the exact message')
 
 
+def laravel_router(*, private_inbox):
+    # Only the private HTTP worker receives these application defaults.
+    # Do not rewrite the checkout or configure the ordinary PHP-FPM site.
+    mail = """$_SERVER['MAIL_MAILER'] = 'smtp';
+$_SERVER['MAIL_URL'] = 'smtp://127.0.0.1:1025';
+$_SERVER['MAIL_HOST'] = '127.0.0.1';
+$_SERVER['MAIL_PORT'] = '1025';
+$_SERVER['QUEUE_CONNECTION'] = 'sync';
+""" if private_inbox else ''
+    return f"""<?php
+$_SERVER['HTTPS'] = 'on';
+$_SERVER['SERVER_PORT'] = '443';
+{mail}chdir('/workspace/public');
+return require '/workspace/vendor/laravel/framework/src/Illuminate/Foundation/resources/server.php';
+"""
+
+
 def workspace_args(mounts, view, mapping, binding, release, package_cert, browser_dir=None, *,
-                   private_mail=True, paperclip_deadline=None):
+                   private_mail=True, paperclip_deadline=None, native_mounts=None):
     from project_executor import sandbox_argv, socket_filter
     from project_isolation_preflight import protected_control, protected_parents
     domain, mail = binding['routing']
@@ -446,12 +481,7 @@ def workspace_args(mounts, view, mapping, binding, release, package_cert, browse
     # The private TLS listener terminates HTTPS before forwarding to port
     # 8000. Set the request scheme at the PHP SAPI, without trusting headers.
     # Delegate local static file handling to Laravel's own development router.
-    data('/run/programmer/laravel-router.php', """<?php
-$_SERVER['HTTPS'] = 'on';
-$_SERVER['SERVER_PORT'] = '443';
-chdir('/workspace/public');
-return require '/workspace/vendor/laravel/framework/src/Illuminate/Foundation/resources/server.php';
-""")
+    data('/run/programmer/laravel-router.php', laravel_router(private_inbox=native_mounts is not None and private_mail))
     uid, gid = mapping.runtime
     if package_cert is not None:
         data('/run/programmer/package-leaf.pem', package_cert)
@@ -505,13 +535,27 @@ return require '/workspace/vendor/laravel/framework/src/Illuminate/Foundation/re
         if paperclip_deadline is None:
             extra += ['--ro-bind', str(Path(__file__).with_name('programmer_browser_client.cjs')),
                       '/run/programmer/browser.cjs']
-    if private_mail and mail:
-        for path in private_mail_files():
+    if private_mail and (mail or native_mounts is not None):
+        mail_files = private_mail_files()
+        if native_mounts is not None and not mail_files:
+            raise ValueError('Private Mailpit is unavailable')
+        for path in mail_files:
             extra += ['--ro-bind', str(path), str(path)]
     extra += ['--setenv', 'DEVSTACK_PROJECT_DOMAIN', domain,
               '--setenv', 'SSL_CERT_FILE', '/etc/ssl/certs/ca-certificates.crt']
     mounts.fds.append(socket_filter(developer=True))
     argv = ['/usr/bin/python3', '-I', '-S', WORKER, 'worker']
+    if native_mounts is not None:
+        services = binding['services']
+        if (paperclip_deadline is not None or release is None
+                or ('dependencies' in services) != bool(package_cert)
+                or ('browser' in services) != (browser_dir is not None)
+                or ('private_mail' in services) != private_mail):
+            raise ValueError('Native workspace does not match the grant')
+        extra.extend(native_mounts)
+        argv[-1] = 'native-exec'
+        if private_mail:
+            argv.append('private-mail')
     if paperclip_deadline is not None:
         from paperclip_pc01 import BROWSER_MODE, WORKER as LEASE_WORKER
 
@@ -554,6 +598,16 @@ def run_command(channel):
         columns, rows = request['tty']
         line = f'stty rows {int(rows)} cols {int(columns)}; exec ' + shlex.join(argv)
         argv = ['/usr/bin/script', '--quiet', '--return', '--flush', '--command', line, '/dev/null']
+    prepare_trust()
+    if Path('/opt/devstack-mailpit/mailpit').is_file():
+        start_private_mail()
+    receipt(f'ready {os.getuid()} {os.getgid()}')
+    status = execute(channel, argv)
+    receipt('PASS: agent checkout rw')
+    return status
+
+
+def prepare_trust():
     ca = Path('/run/programmer/ca.pem')
     bundle = Path('/tmp/programmer-ca.pem')
     certificates = Path('/etc/ssl/certs/ca-certificates.crt').read_bytes() + b'\n' + ca.read_bytes()
@@ -568,12 +622,6 @@ def run_command(channel):
         with open('/run/programmer/ca.pem', 'rb') as pem:
             subprocess.run(['/usr/bin/python3', '-I', '-S', '/run/programmer/trust.py'],
                            stdin=pem, stdout=subprocess.DEVNULL, check=True)
-    if Path('/opt/devstack-mailpit/mailpit').is_file():
-        start_private_mail()
-    receipt(f'ready {os.getuid()} {os.getgid()}')
-    status = execute(channel, argv)
-    receipt('PASS: agent checkout rw')
-    return status
 
 
 def execute(channel, argv):
@@ -665,5 +713,13 @@ def stream_terminal(channel, payload):
         return status if 0 <= status <= 255 else 128 + min(abs(status), 127)
 
 
-if __name__ == '__main__' and sys.argv[1:] == ['worker']:
-    worker()
+if __name__ == '__main__':
+    if sys.argv[1:] == ['worker']:
+        worker()
+    elif sys.argv[1:] in (['native-exec'], ['native-exec', 'private-mail']):
+        private_socket_paths()
+        syscall_ok(ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0))
+        prepare_trust()
+        if sys.argv[2:]:
+            start_native_mail()
+        os.execv('/opt/pc01-codex', ['/opt/pc01-codex', 'exec-server', '--listen', 'stdio'])

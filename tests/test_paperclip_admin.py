@@ -113,6 +113,19 @@ class PaperclipMappingTest(unittest.TestCase):
             self.change()
         self.saved.assert_not_called()
 
+    def test_only_the_protected_isolated_database_reservation_is_mappable(self):
+        self.isolated.update(database=True, db_name='fixture', db_user='fixture')
+        self.assertEqual(self.change()['state'], 'blocked')
+        self.isolated['isolated_database_owner'] = REVISION
+        with patch.object(panel.sessions, 'installed_core') as core:
+            proof = core.return_value._registered_isolated_database
+            proof.return_value = {'reservation_id': NEXT_REVISION}
+            self.assertEqual(self.change()['state'], 'blocked')
+            self.assertEqual(panel.mapping_view(self.policy, self.fence, self.caps)['projects'], [])
+            proof.return_value = {'reservation_id': REVISION}
+            self.assertEqual(self.change()['state'], 'confirmed')
+            proof.assert_called_with('new-project', project_id=PROJECT)
+
     def test_panel_mapping_list_contains_only_local_choice_and_remote_id(self):
         row = panel.mapping_view(self.policy, self.fence, self.caps)
         self.assertEqual(row['projects'], [{'project_id': PROJECT, 'name': 'new-project', 'paperclip_project_id': None}])
@@ -248,6 +261,7 @@ class PaperclipAdminTest(unittest.TestCase):
     def test_bound_runtime_verification_requires_live_grant_binding_and_cap_revision(self):
         self.bind_run()
         caps = self.caps.return_value = Mock()
+        caps.dependency_tools.return_value = nullcontext()
         caps.project_binding.return_value = BINDING
         cap = {'profile': 'developer', 'revision': REVISION, 'binding': BINDING, 'draining': False}
         caps.records.return_value = (cap, None)
@@ -275,6 +289,7 @@ class PaperclipAdminTest(unittest.TestCase):
 
     def test_cap_projection_omits_profile_recovery_for_pending_service_change(self):
         caps = self.caps.return_value = Mock()
+        caps.dependency_tools.return_value = nullcontext()
         caps.project_binding.return_value = BINDING
         caps.snapshot.side_effect = project_caps.snapshot
         caps.needs_service_selection.side_effect = project_caps.needs_service_selection
@@ -392,6 +407,14 @@ class PaperclipAdminTest(unittest.TestCase):
             journal.records = {SESSION: entry}
             self.assertEqual(panel.sessions.activate_paperclip_grant(PROJECT, NEXT_REVISION, REVISION, 'developer')['grant'],
                              'authorized')
+            start.assert_not_called()
+            cap['services'] = ['mariadb']
+            with patch.object(project_caps, 'require_database') as verify:
+                panel.sessions.activate_paperclip_grant(PROJECT, NEXT_REVISION, REVISION, 'developer')
+                verify.assert_called_once_with(PROJECT, BINDING)
+                self.assertEqual(start.call_args.kwargs, {'profile': 'developer', 'services': ['mariadb']})
+            start.reset_mock()
+            cap['services'] = []
             self.marker.return_value = MARKER
             with self.assertRaisesRegex(panel.sessions.SessionError, 'already has work'):
                 panel.sessions.activate_paperclip_grant(PROJECT, NEXT_REVISION, REVISION, 'developer')
@@ -410,6 +433,7 @@ class PaperclipAdminTest(unittest.TestCase):
     def test_mail_status_requires_exact_current_cap_and_live_capture(self):
         self.bind_run()
         caps = self.caps.return_value = Mock()
+        caps.dependency_tools.return_value = nullcontext()
         cap = {'profile': 'developer', 'revision': REVISION, 'binding': BINDING, 'draining': False,
                'services': ['browser', 'private_mail']}
         caps.records.return_value = (cap, None)
@@ -429,8 +453,69 @@ class PaperclipAdminTest(unittest.TestCase):
             self.assertEqual(panel.snapshot({})['projects'][0]['private_mail']['effective'], 'unknown')
             observed.assert_not_called()
 
+    def test_packages_and_database_require_two_separate_confirmations(self):
+        caps = self.caps.return_value = Mock()
+        cap = {'profile': 'developer', 'revision': REVISION, 'binding': BINDING, 'services': []}
+        caps.read.return_value = cap
+        caps.records.return_value = (None, None)
+        caps.project_binding.return_value = BINDING
+        target = {**CAP_REQUEST, 'profile': 'developer', 'services': ['dependencies', 'mariadb']}
+        self.assertEqual(panel.access(target)['state'], 'unconfirmed')
+        cap['services'] = ['mariadb']
+        caps.dependency_tools.side_effect = ValueError('missing release')
+        self.assertEqual(panel.access(target)['state'], 'unconfirmed')
+        self.controller.assert_not_called()
+        caps.dependency_tools.side_effect = None
+        caps.dependency_tools.return_value = nullcontext()
+        receipt = {'state': 'confirmed', 'project_id': PROJECT, 'drain': 'not_required',
+                   'cap': {'profile': 'developer', 'revision': NEXT_REVISION, 'services': target['services']}}
+        self.controller.return_value = subprocess.CompletedProcess([], 0, stdout=json.dumps(receipt))
+        self.assertEqual(panel.access(target), receipt)
+        self.assertEqual(self.controller.call_args.args[0][-2:], ['--services', 'dependencies,mariadb'])
+
+    def test_native_inbox_requires_single_change_and_current_supported_publication(self):
+        caps = self.caps.return_value = Mock()
+        caps.native_workspace_policy.return_value = True
+        caps.dependency_tools.return_value = nullcontext()
+        caps.project_binding.return_value = BINDING
+        caps.records.return_value = (None, None)
+        caps.read.return_value = {'profile': 'developer', 'revision': REVISION,
+                                  'binding': BINDING, 'services': ['dependencies', 'browser', 'mariadb']}
+        services = ['dependencies', 'browser', 'private_mail', 'mariadb']
+        target = {**CAP_REQUEST, 'profile': 'developer', 'services': services}
+        receipt = {'state': 'confirmed', 'project_id': PROJECT, 'drain': 'not_required',
+                   'cap': {'profile': 'developer', 'revision': NEXT_REVISION, 'services': services}}
+        self.controller.return_value = subprocess.CompletedProcess([], 0, stdout=json.dumps(receipt))
+        with patch('project_workspace.private_mail_files', return_value=()) as files:
+            self.assertEqual(panel.access(target)['state'], 'unconfirmed')
+            self.controller.assert_not_called()
+            files.return_value = ('mailpit',)
+            self.assertEqual(panel.access(target), receipt)
+        self.assertEqual(self.controller.call_args.args[0][-2:], ['--services', ','.join(services)])
+
+    def test_mariadb_consent_only_for_isolated_native_project(self):
+        caps = self.caps.return_value = Mock()
+        caps.dependency_tools.return_value = nullcontext()
+        caps.read.return_value = {'profile': 'developer', 'revision': REVISION, 'binding': BINDING, 'services': []}
+        caps.records.return_value = (None, None)
+        caps.project_binding.return_value = BINDING
+        target = {**CAP_REQUEST, 'profile': 'developer', 'services': ['mariadb']}
+        self.assertEqual(panel.access({**target, 'services': ['browser', 'mariadb']})['state'], 'unconfirmed')
+        for invalid in ({'profile': 'read-only'}, {'services': ['mariadb', 'browser']}):
+            with self.assertRaises(ValueError):
+                panel.access({**target, **invalid})
+        self.assertEqual(panel.access(target)['state'], 'unconfirmed')
+        self.controller.assert_not_called()
+        receipt = {'state': 'confirmed', 'project_id': PROJECT, 'drain': 'not_required',
+                   'cap': {'profile': 'developer', 'revision': NEXT_REVISION, 'services': ['mariadb']}}
+        self.controller.return_value = subprocess.CompletedProcess([], 0, stdout=json.dumps(receipt))
+        with patch.object(panel, 'registered', return_value=({'isolated_database': True}, PROJECT, None)):
+            self.assertEqual(panel.access(target), receipt)
+            self.assertEqual(self.controller.call_args.args[0][-2:], ['--services', 'mariadb'])
+
     def test_inbox_withdrawal_requires_exact_preserved_selection_and_drain(self):
         caps = self.caps.return_value = Mock()
+        caps.dependency_tools.return_value = nullcontext()
         caps.read.return_value = {'profile': 'developer', 'revision': REVISION,
                                   'services': ['browser', 'private_mail']}
         caps.records.return_value = (None, None)

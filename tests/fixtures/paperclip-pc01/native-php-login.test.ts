@@ -84,13 +84,47 @@ it("routes a wedge close deadline through one scoped owner stop without killing 
   await expect(waitForProcess(owner.handle)).resolves.toMatchObject({ code: 0, signal: null });
 });
 
-type Scenario = "fixture" | "runner-kill" | "runner-wedge" | "mapped" | "mapped-next";
+type Scenario = "fixture" | "mariadb" | "runner-kill" | "runner-wedge" | "mapped" | "mapped-next";
 const newAssignment = () => ({ companyId: randomUUID(), environmentId: randomUUID(),
   agentId: randomUUID(), projectId: randomUUID() });
 
+// The synthetic model sees fixed stage results only. Keep the actual exit
+// status even when a package manager writes paths or URLs on stderr.
+const checkCommand = (command: string, marker: string) =>
+  "set -o pipefail; ( " + command + " ) 2>&1 | sed -nE 's/.*(" +
+  "EACCES|EPERM|ENOENT|ENOTFOUND|EAI_AGAIN|ERR_INVALID_ARG_TYPE|EINTEGRITY|ENOSPC|EUSAGE|EAGAIN|ECONNRESET|" +
+  "ETIMEDOUT|ERR_MODULE_NOT_FOUND|Cannot find native binding|Cannot find module|Invalid comparator|Unsupported engine|" +
+  "Permission denied|certificate verify failed|unable to get local issuer certificate|self[- ]signed certificate|" +
+  "Invalid URL|command not found|Could not resolve host|Failed to download|Failed to extract|curl error [0-9]{1,3}|" +
+  "HTTP\\/[0-9.]+ [45][0-9]{2}|SQLSTATE\\[[A-Z0-9]{5}\\]).*/\\1/p' | sort -u && echo " + marker;
+
 const runNative = async (kind: Scenario, assignment = newAssignment()) => {
     const home = join(root, kind, "private");
-    const steps = kind === "fixture" ? phpSteps : ["cat native-mapping-proof.txt"];
+    const steps = kind === "fixture" ? phpSteps : kind === "mariadb" ? [
+      'test "$DEVSTACK_PROJECT_DOMAIN" = native-db-workspace.test && test -r "$COMPOSER_CAFILE"'
+        + ' && test -r "$npm_config_cafile" && test -d /opt/devstack-tools/bin'
+        + ' && test "$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 -X POST https://registry.npmjs.org/)" = 403'
+        + ' && echo package-policy-ok',
+      checkCommand('mkdir package-check && cd package-check && composer require psr/log:3.0.2 --prefer-dist'
+        + ' --no-interaction --no-plugins --no-scripts', 'downloaded')
+        + ' && test -f package-check/vendor/psr/log/src/LoggerInterface.php && echo composer-ok',
+      // A clean install removes Laravel's downloaded Bunny cache. Keep the
+      // same font and weights, resolving them through the public npm grant.
+      checkCommand('npm install --save-dev --save-exact --no-audit --no-fund @fontsource/instrument-sans@5.3.1',
+        'font-package-ok'),
+      checkCommand('npm ci --no-audit --no-fund', 'npm-ci-ok'),
+      checkCommand(`test -f node_modules/@fontsource/instrument-sans/400.css &&
+        grep -Fq "bunny('Instrument Sans'" vite.config.js &&
+        ! getent hosts fonts.bunny.net &&
+        sed -i "s/{ bunny }/{ fontsource }/;s/bunny('Instrument Sans'/fontsource('Instrument Sans'/" vite.config.js &&
+        npm run build`, 'built')
+        + ' && test -s public/build/manifest.json && test -n "$(find public/build -name \'*.woff2\' -size +0c -print -quit)"'
+        + ' && echo vite-build-ok',
+      checkCommand('php artisan migrate --no-interaction --force', 'migration-ok'),
+      checkCommand('php native-db-test.php', 'native-db-ok'),
+      "if bash native-ui/check.sh >/dev/null 2>&1; then echo native-browser-mail-ok; else "
+        + "grep -Ex 'browser|inbox|form|styles|websocket|hmr|css|submit|delivery|message|verification' /tmp/native-ui-stage 2>/dev/null; exit 1; fi",
+    ] : ["cat native-mapping-proof.txt"];
     const workspace = await mkdtemp(join(tmpdir(), "native-runner-controller-"));
     const identity = {
       runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(), runId: randomUUID(),
@@ -121,10 +155,14 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
         if (step > 0) {
           const previous = message.input.find((item: Record<string, unknown>) =>
             item.type === "function_call_output" && item.call_id === `installed-native-${step - 1}`);
-          expect(previous?.output).toContain("Process exited with code 0");
+          const stage = kind === "mariadb" ? ["package-policy-ok", "composer-ok", "font-package-ok", "npm-ci-ok",
+            "vite-build-ok", "migration-ok", "native-db-ok", "native-browser-mail-ok"][step - 1] : undefined;
+          expect(previous?.output, stage).toContain("Process exited with code 0");
           expect(typeof previous?.output).toBe("string");
           const output = String(previous?.output).replace(/\x1b\[[0-9;]*m/g, "");
-          if (kind !== "fixture") {
+          if (kind === "mariadb") {
+            expect(output.split(/\r?\n/)).toContain(stage);
+          } else if (kind !== "fixture") {
             expect(output.split(/\r?\n/)).toContain("native-mapped-workspace-only");
           } else {
             expect(output).toContain("php-runtime-ok");
@@ -152,7 +190,8 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
         const response = { id: `installed-native-response-${step}` };
         const item = {
           type: "function_call", name: "exec_command", call_id: `installed-native-${step}`,
-          arguments: JSON.stringify({ cmd: command, workdir: "/workspace", login: true }),
+          arguments: JSON.stringify({ cmd: command, workdir: "/workspace", login: true,
+            ...(kind === "mariadb" ? { yield_time_ms: 30000 } : {}) }),
         };
         step += 1;
         const events = [
@@ -365,7 +404,7 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
     try {
       await bundle.transport.request("thread/start", { cwd: "/workspace", dynamicTools: [], model: "gpt-5.4" });
       const turn = bundle.transport.request("turn/start", {
-        input: [{ type: "text", text: kind === "fixture" ? "Run the local PHP and Laravel checks." : "Read the mapped workspace marker." }],
+        input: [{ type: "text", text: kind === "fixture" || kind === "mariadb" ? "Run the local PHP and Laravel checks." : "Read the mapped workspace marker." }],
       });
       await Promise.race([toolsExecuted, turn.then(() => toolsExecuted)]);
       expect(step).toBe(steps.length);
@@ -417,6 +456,8 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
       if (kind === "fixture") {
         console.info("PASS two native login-shell calls, command stderr, Git status/diff, PHP runtime, real Artisan child, SQLite and >64 KiB Blade compile (1 test / 12 assertions), exact settlement");
         console.info("PASS stock Runner budget above 120 s and exact early Stop with drained executor");
+      } else if (kind === "mariadb") {
+        console.info("PASS stock Runner, public Composer/npm, Vite build/HMR, sandboxed browser and private Mailpit link, Laravel migration and MariaDB socket write/read, exact Stop and service withdrawal");
       } else if (wedge) {
         console.info("PASS quiet stock Runner survived; native PRP detected SIGSTOP, the checkpoint stayed unsettled, and the owner confirmed physical drain");
       } else if (kind === "runner-kill") {
@@ -438,7 +479,7 @@ const runNative = async (kind: Scenario, assignment = newAssignment()) => {
     }
 };
 
-it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "runner-kill", "runner-wedge"] as const)(
+it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1").each(["fixture", "mariadb", "runner-kill", "runner-wedge"] as const)(
   "runs the installed native Codex path and settles (%s)", async kind => { await runNative(kind); }, 90_000);
 
 it.runIf(process.env.DEVSTACK_INSTALLED_NATIVE_CI === "1")(

@@ -31,9 +31,9 @@ def write_policy(path, policy):
 def main():
     assert os.geteuid() == 0 and sys.flags.isolated and sys.flags.no_site
     assert Path(__file__).resolve() == ROOT / 'owner.py'
-    assert len(sys.argv) == 2 and sys.argv[1] in ('fixture', 'mapped', 'mapped-next', 'cleanup-mapped', 'runner-kill', 'runner-wedge')
+    assert len(sys.argv) == 2 and sys.argv[1] in ('fixture', 'mariadb', 'mapped', 'mapped-next', 'cleanup-mapped', 'runner-kill', 'runner-wedge')
     scenario = sys.argv[1]
-    kind = 'fixture' if scenario == 'fixture' else 'mapped'
+    kind = scenario if scenario in ('fixture', 'mariadb') else 'mapped'
     case_root = ROOT / scenario
     assert Path('/proc/1/comm').read_text().strip() == 'systemd'
     assert 'VERSION_ID="26.04"' in Path('/etc/os-release').read_text()
@@ -92,7 +92,7 @@ def main():
     expiry = requested['leaseExpiresAt']
     lifetime_owner = None
     watchdog = None
-    if kind == 'mapped':
+    if kind != 'fixture':
         from paperclip_native_lifetime import Watchdog, require_lifetime_owner
         assert expiry is None
         lifetime_owner = require_lifetime_owner()
@@ -167,7 +167,15 @@ def main():
 
     keep_grant = False
     try:
-        if previous is None:
+        if scenario == 'mariadb':
+            assert spec.get('isolated_database') is True
+            with registry_lock():
+                revision = read_cap(project)['revision']
+            cap_revision = controller('set-paperclip-project-cap', project, revision, 'developer',
+                                      '--services', 'dependencies,browser,private_mail,mariadb')['cap']['revision']
+            sid = controller('grant', 'developer', project, uuid4().hex, pilot.AGENT,
+                             '--services', 'dependencies,browser,private_mail,mariadb')['session_id']
+        elif previous is None:
             granted = controller('grant', 'developer', project, uuid4().hex, pilot.AGENT, '--services', '')
             sid = granted['session_id']
             with registry_lock():
@@ -181,6 +189,9 @@ def main():
             permit = read_permit(permit_path(project, pilot.AGENT))
             assert bound and cap['binding'] == bound and cap['profile'] == 'developer'
             assert cap['revision'] == cap_revision
+            if scenario == 'mariadb':
+                assert cap['services'] == permit['binding']['services'] == ['dependencies', 'browser', 'private_mail', 'mariadb']
+                identifier(permit['binding']['database_owner'])
             assert permit['paperclip_binding'] == bound and permit['binding']['path'] == str(checkout)
             assert (permit['request']['project_id'], permit['request']['session_id']) == (project, sid)
             expected_authority = grant_authority_digest()
@@ -211,7 +222,7 @@ def main():
             # Use the real stock Runner with remaining budget beyond the old
             # ceiling, but stop it immediately after the normal smoke.
             runtime_ms = int(argv[argv.index('--max-runtime-ms') + 1])
-            assert (runtime_ms == 0 if kind == 'mapped' else 120_000 < runtime_ms <= 240_000)
+            assert (runtime_ms == 0 if kind != 'fixture' else 120_000 < runtime_ms <= 240_000)
             assert 'PAPERCLIP_CONFIGURED_ENV_KEYS' not in environment and sentinel not in environment
             if wedge:
                 native.require_local_prp_name()
@@ -335,6 +346,14 @@ def main():
         assert runner.poll() is not None and count == 1
         assert witnessed.is_set(), 'synthetic input was not confirmed in the stock App Server'
         assert not (host.codex_home / 'auth.json').exists()
+        if scenario == 'mariadb':
+            assert not (cgroup.parent / ('devstack-browser-' + sid + '.service')).exists()
+            assert not (Path('/run') / session.runtime_directory / 'browser-channel').exists()
+            result = controller('set-paperclip-project-cap', project, cap_revision, 'developer', '--services', 'mariadb')
+            assert result['drain'] == 'confirmed' and result['cap']['services'] == ['mariadb']
+            assert read_permit(permit_file) is None
+            result = controller('set-paperclip-project-cap', project, result['cap']['revision'], 'developer', '--services', '')
+            assert result['drain'] == 'confirmed' and result['cap']['services'] == []
         if scenario == 'fixture':
             setting = checkout / 'config/devstack_native_fixture.php'
             database = checkout / 'database/devstack-native-fixture.sqlite'

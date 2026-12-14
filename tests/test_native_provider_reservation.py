@@ -254,6 +254,59 @@ class PendingNativeStartTests(unittest.TestCase):
                 target.prepare(*request, True)
         return effective, grant
 
+    def test_native_mariadb_requires_fresh_matching_permit_and_same_consent_until_dispatch(self):
+        self.cap['services'] = ['mariadb']
+        with self.assertRaisesRegex(sessions.SessionError, 'grant is unavailable'):
+            self.prepare_standard()
+        entry = json.loads(json.dumps(self.grant))
+        entry['binding']['services'] = ['mariadb']
+        with self.assertRaises(sessions.SessionError):
+            sessions.validate_record(SID, entry)
+        entry['binding']['database_owner'] = '8' * 32
+        sessions.Journal(self.base).save(SID, entry)
+        self.permit.unlink()
+        sessions.publish_permit(entry)
+        self.assertEqual(self.prepare_standard()[0].profile, 'developer')
+        self.assertEqual(sessions.worker_service(entry, 'native-exec'), 'mariadb')
+        self.cap['services'] = []
+        with self.assertRaisesRegex(sessions.SessionError, 'grant is unavailable'):
+            self.prepare_standard()
+        self.enqueue.assert_not_called()
+
+    def test_prepare_selects_only_managed_tools_for_the_current_grant(self):
+        manifest = Path(__file__).resolve().parents[1] / 'extensions/devstack-tools/manifest.json'
+        info = json.loads(manifest.read_text())
+        for tool in info['tools']:
+            tool['installed'] = True
+
+        def prepare():
+            target, args = self.standard_allocation()
+            return target.prepare(*args, False)['toolSkills']
+
+        with (patch.object(caps, '_tool_publication', side_effect=lambda: nullcontext(('release', 9, info))) as load,
+              patch.object(caps, 'require_companions') as companions):
+            self.assertEqual(prepare(), [])
+            load.assert_not_called()
+            for services, expected in ((['browser'], ['devstack-playwright']),
+                                       (['private_mail'], ['devstack-mail']),
+                                       (['browser', 'private_mail'], ['devstack-playwright', 'devstack-mail'])):
+                self.grant['binding']['services'] = self.cap['services'] = services
+                sessions.Journal(self.base).save(SID, self.grant)
+                self.permit.unlink()
+                sessions.publish_permit(self.grant)
+                self.assertEqual(prepare(), expected)
+                companions.assert_called_with('release', services)
+            # The next preparation selects against the current publication.
+            info['instructions'] = [item for item in info['instructions'] if item['id'] == 'devstack-mail']
+            self.assertEqual(prepare(), ['devstack-mail'])
+            companions.side_effect = ValueError('unavailable')
+            with self.assertRaisesRegex(ValueError, 'unavailable'):
+                prepare()
+            self.cap.update(profile='read-only', services=[])
+            self.read_only_grant()
+            self.assertEqual(prepare(), [])
+        self.assert_no_worker()
+
     def test_standard_keeps_developer_only_with_matching_developer_grant(self):
         task, grant = self.prepare_standard()
         self.assertEqual(task.profile, 'developer')
