@@ -4,6 +4,7 @@ import base64
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
+import errno
 import hashlib
 import hmac
 import http.client
@@ -40,7 +41,6 @@ WRAPPER_SECONDS = 160
 REGISTRY_WAIT_SECONDS = 2
 MAX_REQUEST = 8192
 MAX_API_BODY = 512 * 1024
-MAX_RUNS = 1024
 LEDGER_SCRATCH = '.settlement.tmp'
 OUTCOMES = {'passed', 'denied', 'stopped', 'revoked', 'timed-out', 'probe-failed'}
 BROWSER_MODE = 'browser-homepage'
@@ -607,25 +607,38 @@ def ledger_path(run_id):
 
 
 def claim_run(run_id, *, deadline=None, subscription=False):
-    from project_executor_sessions import private_directory, sync_directory
+    from project_executor_sessions import MAX_LIVE, private_directory, sync_directory
 
     path = ledger_path(run_id)
     if subscription:
         path = path.with_name('subscription-' + path.name)
-    path.parent.mkdir(mode=0o700, exist_ok=True)
-    private_directory(path.parent)
-    if sum(1 for entry in path.parent.iterdir() if entry.name != LEDGER_SCRATCH) >= MAX_RUNS:
-        raise Refused('Paperclip pilot replay ledger is full')
-    if deadline is not None:
-        admission_time_left(deadline)
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    except FileExistsError:
-        raise Refused('Paperclip assignment was already claimed' if subscription
-                      else 'Paperclip run was already claimed') from None
-    os.close(fd)
-    sync_directory(path.parent)
-    sync_directory(path.parent.parent)
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        private_directory(path.parent)
+        # Admission is indexed by the exact UUID, independent of history.
+        # Leave space for live settlements, the next claim and atomic replace.
+        space = os.statvfs(path.parent)
+        if (space.f_favail < 2 or
+                space.f_bavail * space.f_frsize < (MAX_LIVE + 2) * max(4096, space.f_frsize)):
+            raise Refused('Insufficient Paperclip replay ledger capacity')
+        if deadline is not None:
+            admission_time_left(deadline)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        except FileExistsError:
+            raise Refused('Paperclip assignment was already claimed' if subscription
+                          else 'Paperclip run was already claimed') from None
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        sync_directory(path.parent)
+        sync_directory(path.parent.parent)
+    except OSError as exc:
+        # Never roll back an ambiguous claim. Recovery must see the same fence.
+        if exc.errno in (errno.ENOSPC, errno.EDQUOT):
+            raise Refused('Insufficient Paperclip replay ledger capacity') from None
+        raise
 
 
 def settlement_entry(run_id, sid):
