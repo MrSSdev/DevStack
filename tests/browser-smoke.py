@@ -5,6 +5,7 @@ real. The dedicated notification lifecycle scenario replays only engine_job in a
 """
 import argparse
 import base64
+import hashlib
 import json
 import os
 import pathlib
@@ -23,6 +24,7 @@ from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, expect, 
 BASE = 'https://devstack.local'
 EXTERNAL_HTTP = re.compile(rf'^(?!{re.escape(BASE)}(?:[/?#]|$))https?://', re.I)
 OUT = pathlib.Path('browser-results')
+BASELINE_REPLAY = os.environ.get('DEVSTACK_MARIADB_BASELINE_REPLAY') == '1'
 HTML_SUBJECT = 'HTML fixture — Zażółć gęślą jaźń'
 FIXTURE_LINK = 'https://example.invalid/reset?token=a%2Fb&signature=c%3D'
 FIXTURE_IMAGES = {'https://example.invalid/tracker', 'https://example.invalid/css-pixel.png'}
@@ -117,14 +119,16 @@ class BrowserAcceptance(unittest.TestCase):
         login = self.post('/api/login', {'password':os.environ['DEVSTACK_E2E_PASSWORD']})
         self.assertEqual(login.status, 200, login.text())
         self.csrf = login.json()['csrf']
-        self.context.tracing.start(screenshots=True, snapshots=True)
-        self.addCleanup(lambda: self.context.tracing.stop(path=str(OUT / (self._testMethodName+'.zip'))))
-        mailpit('DELETE', data={'IDs':[]})
-        # Wait for Mailpit's search index, not a fixed delay.
-        self.wait_total(0)
+        if not BASELINE_REPLAY:
+            self.context.tracing.start(screenshots=True, snapshots=True)
+            self.addCleanup(lambda: self.context.tracing.stop(path=str(OUT / (self._testMethodName+'.zip'))))
+            mailpit('DELETE', data={'IDs':[]})
+            # Wait for Mailpit's search index, not a fixed delay.
+            self.wait_total(0)
 
     def tearDown(self):
-        self.page.screenshot(path=str(OUT / (self._testMethodName+'-last.png')), full_page=True)
+        if not BASELINE_REPLAY:
+            self.page.screenshot(path=str(OUT / (self._testMethodName+'-last.png')), full_page=True)
         self.assertEqual(self.errors, [], 'Browser runtime errors')
         self.assert_mail_network()
 
@@ -266,6 +270,108 @@ class BrowserAcceptance(unittest.TestCase):
     def message_button(self, subject):
         return self.page.locator('main button').filter(has_text=subject)
 
+    def verify_empty_mariadb_baseline(self, slug, options, before):
+        migrations = [
+            '0001_01_01_000000_create_users_table',
+            '0001_01_01_000001_create_cache_table',
+            '0001_01_01_000002_create_jobs_table',
+            '2024_01_01_000000_create_passkeys_table',
+            '2025_08_14_170933_add_two_factor_columns_to_users_table',
+        ]
+        tables = ['users', 'password_reset_tokens', 'passkeys', 'jobs', 'job_batches', 'failed_jobs']
+        after = self.baseline_registrations(slug)
+        self.assertIn(slug, after)
+        self.assertNotIn(after[slug], before.values())
+        self.assertEqual({name: key for name, key in after.items() if name != slug}, before)
+        root = pathlib.Path.home() / 'projects' / slug
+        self.assertEqual(root.resolve(strict=True), root)
+        self.assertEqual(root.stat().st_uid, os.geteuid())
+
+        name = slug + '.test'
+        curl = ['/usr/bin/curl', '--silent', '--show-error', '--fail', '--max-time', '15',
+                '--resolve', name+':443:127.0.0.1']
+        https = subprocess.check_output(curl + ['-o', '/dev/null', '-w', '%{http_code}', 'https://' + name],
+                                        timeout=16, text=True)
+        self.assertEqual(https, '200')
+        # Output only fixed schema/count metadata through actual isolated FPM.
+        # This temporary probe changes no database rows and is not retained.
+        path = 'devstack-baseline-' + secrets.token_hex(8)
+        route = (r'''
+\Illuminate\Support\Facades\Route::get('/__BASELINE__', static function () {
+    $db = \Illuminate\Support\Facades\DB::connection();
+    $counts = [];
+    foreach (['users', 'password_reset_tokens', 'passkeys', 'jobs', 'job_batches', 'failed_jobs'] as $table) {
+        $counts[$table] = (int) $db->table($table)->count();
+    }
+    return response()->json([
+        'framework' => app()->version(),
+        'driver' => $db->getDriverName(),
+        'unix_socket' => str_contains(strtolower($db->getPdo()->getAttribute(\PDO::ATTR_CONNECTION_STATUS)), 'unix socket'),
+        'migrations' => $db->table('migrations')->orderBy('id')->get(['migration','batch']),
+        'empty_table_counts' => $counts,
+    ]);
+});
+''').replace('__BASELINE__', path).encode()
+        with os.fdopen(os.open(root / 'routes/web.php', os.O_RDWR | os.O_NOFOLLOW), 'r+b') as routes:
+            self.assertEqual(os.fstat(routes.fileno()).st_uid, os.geteuid())
+            original = routes.read(1 << 20)
+            self.assertTrue(original.startswith(b'<?php') and b'?>' not in original and len(original) < (1 << 20))
+            try:
+                routes.write(route)
+                routes.flush()
+                probe = json.loads(subprocess.check_output(curl + ['https://' + name + '/' + path], timeout=16))
+            finally:
+                routes.seek(0)
+                routes.write(original)
+                routes.truncate()
+        self.assertEqual((probe['driver'], probe['unix_socket']), ('mariadb', True))
+        self.assertEqual(probe['migrations'], [{'migration': name, 'batch': 1} for name in migrations])
+        self.assertEqual(probe['empty_table_counts'], dict.fromkeys(tables, 0))
+        release = json.loads(pathlib.Path('/opt/devstack/core-release.json').read_text())['revision']
+        self.assertEqual(release, os.environ['DEVSTACK_BASELINE_RELEASE_SHA'])
+        self.assertEqual(probe['framework'], '13.46.0')
+        lock_hashes = {}
+        for file in ('composer.lock', 'package-lock.json'):
+            self.assertFalse((root / file).is_symlink())
+            with (root / file).open('rb') as lock:
+                lock_hashes[file] = hashlib.file_digest(lock, 'sha256').hexdigest()
+        evidence = {'core_revision': release, 'starter': 'livewire', 'installer_options': options,
+                    'lock_sha256': lock_hashes, 'https': 200, 'fresh_registration': True,
+                    'no_inherited_mapping_or_permit': True, **probe}
+        (OUT / 'isolated-mariadb-baseline.json').write_text(json.dumps(evidence, indent=2) + '\n')
+
+    def baseline_registrations(self, slug):
+        # Fingerprint only protected registration identities on this disposable runner.
+        # No .env, credential values, or authorization records are read or copied.
+        observed = subprocess.check_output(['/usr/bin/sudo', '-n', '/usr/bin/python3', '-I', '-S', '-B', '-', slug],
+                                          text=True, timeout=10, input=r"""
+import json, os, re, sys
+sys.path.insert(0, '/opt/devstack/daemon')
+from devstackd import STATE_FILE
+from paperclip_pc01 import CONFIG, AGENT
+from paperclip_project_cap import state_path
+from project_executor_sessions import permit_path
+from project_isolation_preflight import read_control_json
+
+assert not os.path.lexists(CONFIG)
+slug = sys.argv[1]
+try:
+    state = read_control_json(STATE_FILE)
+except FileNotFoundError:
+    state = {}
+if slug in state:
+    record = state[slug]
+    project = record['project_id']
+    assert re.fullmatch(r'[0-9a-f]{32}', project)
+    assert record['isolation_id'] == project and record['domain'] == slug + '.test'
+    assert record['engine_status'] == 'ready' and record['isolated_database_owner']
+    assert sum(entry.get('project_id') == project for entry in state.values()) == 1
+    assert not any(os.path.lexists(state_path(project, suffix)) for suffix in ('.json', '.pending'))
+    assert not os.path.lexists(permit_path(project, AGENT))
+print(json.dumps({name: item.get('project_id') for name, item in state.items()}))
+""")
+        return json.loads(observed)
+
     @unittest.skipUnless(os.environ.get('DEVSTACK_E2E_ISOLATED_MARIADB') == '1'
                          and os.environ.get('GITHUB_ACTIONS') == 'true'
                          and os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted',
@@ -279,11 +385,16 @@ class BrowserAcceptance(unittest.TestCase):
         image = platform.freedesktop_os_release()
         self.assertEqual((image['ID'], image['VERSION_ID']), ('ubuntu', '26.04'))
         slug = 'browser-db-' + secrets.token_hex(4)
+        if BASELINE_REPLAY:
+            before = self.baseline_registrations(slug)
+            self.assertNotIn(slug, before)
         self.goto('new')
         form = self.page.locator('#new-project-form')
         expect(form).to_be_visible()
         form.get_by_role('textbox',name='Nazwa projektu',exact=True).fill(slug)
         form.get_by_role('combobox',name='Framework',exact=True).select_option('laravel')
+        if BASELINE_REPLAY:
+            form.get_by_role('combobox', name='Technologia frontendowa').select_option('livewire', timeout=45_000)
         form.get_by_role('combobox',name='Baza danych',exact=True).select_option('isolated-mariadb')
         auto_ssl = form.get_by_role('switch',name='Włącz Auto SSL',exact=True)
         if not auto_ssl.is_checked():
@@ -300,7 +411,13 @@ class BrowserAcceptance(unittest.TestCase):
         result = response.json()
         self.assertTrue(result['ok'])
         expected_job = result['result']['job_id']
-        options = response.request.post_data_json.get('installer_options') or {}
+        payload = response.request.post_data_json
+        options = payload.get('installer_options') or {}
+        if BASELINE_REPLAY:
+            self.assertEqual((payload['starter_kit'], payload['https'], payload['database_transport']),
+                             ('livewire', True, 'isolated-unix'))
+            self.assertEqual(options, {'auth-provider': 'laravel', 'livewire-components': 'single-file',
+                                      'teams': 'no', 'testing': 'pest', 'boost': 'no', 'assets': 'yes'})
 
         def installed(job_id, target):
             self.assertRegex(job_id, r'^[0-9a-f]{32}$')
@@ -325,6 +442,9 @@ class BrowserAcceptance(unittest.TestCase):
         check = self.post('/api/projects/test-db', {'slug':slug}).json()
         self.assertTrue(check['ok'], 'Installed API failed the scoped Unix FPM socket read/write check')
         self.assertIn('gniazdo izolowanego PHP',check['result']['message'])
+        if BASELINE_REPLAY:
+            self.verify_empty_mariadb_baseline(slug, options, before)
+            return
 
         # Installed code only. The runner supplies a previous boot ID in this one
         # protected registration, never in the kernel or the live database pin.
@@ -2318,6 +2438,9 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--group', choices=BROWSER_GROUPS)
     args = parser.parse_args()
+    if BASELINE_REPLAY and (args.group != 'isolated-mariadb' or
+            not re.fullmatch(r'[0-9a-f]{40}', os.environ.get('DEVSTACK_BASELINE_RELEASE_SHA', ''))):
+        parser.error('Baseline replay requires an exact Core SHA and the isolated-mariadb group.')
     if args.group == 'isolated-mariadb' and not (
             os.environ.get('DEVSTACK_E2E_ISOLATED_MARIADB') == '1'
             and os.environ.get('GITHUB_ACTIONS') == 'true'

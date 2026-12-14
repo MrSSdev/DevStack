@@ -25,6 +25,14 @@ on:
       - 'tests/windows-notification-systemd-smoke.py'
       - '.github/workflows/browser.yml'
   workflow_dispatch:
+    inputs:
+      isolated_mariadb_baseline_replay:
+        description: 'Replay the empty Livewire/MariaDB baseline only'
+        type: boolean
+        default: false
+      baseline_release_sha:
+        description: 'Full reviewed Core SHA installed on ASUS (required for baseline replay)'
+        type: string
   workflow_call:
 
 permissions:
@@ -40,9 +48,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
+      - name: Require an exact Core revision for baseline replay
+        if: github.event_name == 'workflow_dispatch' && inputs.isolated_mariadb_baseline_replay
+        env:
+          BASELINE_RELEASE_SHA: ${{ inputs.baseline_release_sha }}
+        run: test "${#BASELINE_RELEASE_SHA}" = 40 && grep -Eq '^[0-9a-f]{40}$' <<< "$BASELINE_RELEASE_SHA"
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.isolated_mariadb_baseline_replay && inputs.baseline_release_sha || github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -66,11 +80,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [tools, projects, mail, pwa, notifications, platform, isolated-mariadb]
+        group: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.isolated_mariadb_baseline_replay && '["isolated-mariadb"]' || '["tools","projects","mail","pwa","notifications","platform","isolated-mariadb"]') }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.isolated_mariadb_baseline_replay && inputs.baseline_release_sha || github.sha }}
       - uses: actions/download-artifact@v4
         with:
           name: devstack-browser-ui
@@ -85,6 +100,8 @@ jobs:
         with:
           node-version: '24'
       - name: Install real stack in the disposable runner
+        env:
+          BASELINE_REPLAY: ${{ github.event_name == 'workflow_dispatch' && inputs.isolated_mariadb_baseline_replay && '1' || '0' }}
         run: |
           if [[ '${{ matrix.group }}' != isolated-mariadb ]]; then
             sudo add-apt-repository -y ppa:ondrej/php
@@ -106,8 +123,13 @@ jobs:
           else
             printf '2\nDISABLE\n' | sudo bash tests/noble-fixture-apt.sh bash scripts/install.sh
           fi
-          sudo bash scripts/install-mailpit.sh
-          composer global require laravel/installer:^5.33 --no-interaction --no-progress
+          installer='^5.33'
+          if [[ "$BASELINE_REPLAY" == 1 ]]; then
+            installer='5.33.0'
+          else
+            sudo bash scripts/install-mailpit.sh
+          fi
+          composer global require "laravel/installer:$installer" --no-interaction --no-progress
           if [[ '${{ matrix.group }}' != isolated-mariadb ]]; then
             sudo bash tests/noble-fixture-apt.sh apt-get install -y libnss3-tools
           fi
@@ -218,6 +240,16 @@ jobs:
           DEVSTACK_E2E_ISOLATED: '1'
           NODE_EXTRA_CA_CERTS: /usr/local/share/ca-certificates/devstack-browser.crt
         run: /tmp/devstack-browser-venv/bin/python tests/extensions-browser-smoke.py
+      # Product files were installed from baseline_release_sha. Read only the
+      # opt-in audit harness from the workflow ref; never overlay the checkout.
+      - uses: actions/checkout@v4
+        if: github.event_name == 'workflow_dispatch' && inputs.isolated_mariadb_baseline_replay
+        with:
+          ref: ${{ github.sha }}
+          path: .baseline-replay-harness
+          persist-credentials: false
+          sparse-checkout: tests/browser-smoke.py
+          sparse-checkout-cone-mode: false
       - name: Exercise the assigned regression group on the installed stack
         if: matrix.group != 'tools'
         env:
@@ -225,7 +257,14 @@ jobs:
           DEVSTACK_E2E_ISOLATED: '1'
           DEVSTACK_E2E_ISOLATED_MARIADB: ${{ matrix.group == 'isolated-mariadb' && '1' || '0' }}
           NODE_EXTRA_CA_CERTS: /usr/local/share/ca-certificates/devstack-browser.crt
-        run: /tmp/devstack-browser-venv/bin/python tests/browser-smoke.py --group "$DEVSTACK_BROWSER_GROUP"
+          DEVSTACK_MARIADB_BASELINE_REPLAY: ${{ github.event_name == 'workflow_dispatch' && inputs.isolated_mariadb_baseline_replay && '1' || '0' }}
+          DEVSTACK_BASELINE_RELEASE_SHA: ${{ inputs.baseline_release_sha || '' }}
+        run: |
+          harness=tests/browser-smoke.py
+          if [[ "$DEVSTACK_MARIADB_BASELINE_REPLAY" == 1 ]]; then
+            harness=.baseline-replay-harness/tests/browser-smoke.py
+          fi
+          /tmp/devstack-browser-venv/bin/python "$harness" --group "$DEVSTACK_BROWSER_GROUP"
       - name: Diagnostics on failure
         if: failure() && matrix.group != 'isolated-mariadb'
         run: |
