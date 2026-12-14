@@ -1253,10 +1253,13 @@ with pilot.registry_lock():
         result['active'] = {'state': 'confirmed', 'runs': [{
             'project_id': 'a' * 32, 'session_id': 'b' * 32,
             'run_id': '40000000-0000-4000-8000-000000000001', 'state': 'running', 'can_stop': False,
+            'profile': 'developer', 'executor': 'native_runner',
         }]}
         result['admission'] = {'mode': 'draining', 'revision': 'c' * 32, 'action': 'disable'}
         expect(connection).to_contain_text('Potwierdzone dla aktywnej sesji')
         expect(execution).to_contain_text('Wykonanie potwierdzone')
+        expect(self.page.get_by_text('Profil sesji: Programista', exact=True)).to_be_visible()
+        expect(self.page.get_by_text('Wykonawca: Paperclip Runner', exact=True)).to_be_visible()
         expect(models).to_contain_text('Stan nieznany')
         expect(admission).to_contain_text('Wstrzymane, zatrzymanie niepotwierdzone')
         expect(panel.get_by_role('button', name='Ponów zatrzymanie sesji w DevStack')).to_be_visible()

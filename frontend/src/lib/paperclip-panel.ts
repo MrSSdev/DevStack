@@ -34,7 +34,8 @@ export type PaperclipProject = {
   mariadb?: unknown
 }
 export type RunTarget = Readonly<{ project_id: string; session_id: string; run_id: string }>
-export type PaperclipRun = RunTarget & { state: 'starting' | 'running' | 'stopping' | 'recovery_required'; can_stop: boolean }
+export type PaperclipRun = RunTarget & { state: 'starting' | 'running' | 'stopping' | 'recovery_required'; can_stop: boolean
+  profile?: unknown; executor?: unknown }
 export type ProjectCapChange = Readonly<{ project_id: string; previous_revision: string } & (
   { profile: AccessProfile; services?: never; activation_revision?: never } |
   { profile: 'developer'; services: readonly PaperclipService[]; activation_revision?: never } |
