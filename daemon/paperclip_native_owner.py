@@ -243,6 +243,8 @@ class Allocation:
             shutil.rmtree(self.root)
             raise
 
+    _instruction_release = None
+
     def prepare(self, project_id, identity, account_identity, read_only, *, check_channel=None):
         self.admission_phase = 'prepare_state'
         if self.stopped.is_set() or self.reservation is not None:
@@ -277,7 +279,7 @@ class Allocation:
             _, session, revision = PendingNativeStart.project_grant(row, allow_read_only=True)
             row = replace(row, read_only=session.request()['profile'] == 'read-only')
             grant = PendingNativeStart.grant_identity(session, revision)
-            skills = [] if row.read_only else native_tool_skills(session.entry['binding'])
+            skills, publication = ([], None) if row.read_only else native_tool_skills(session.entry['binding'])
         self.admission_phase = 'prepare_account'
         if (not isinstance(account_identity, str) or not account_identity.strip()
                 or len(account_identity) > 1024 or '\x00' in account_identity):
@@ -285,12 +287,13 @@ class Allocation:
         config_id = self.id + (':protected-read-only' if row.read_only else ':protected')
         attempt = (row, identity.copy(), account_identity, config_id, grant, read_only)
         self.admission_phase = 'prepare_checkpoint'
-        if self.prepared is not None and self.prepared != attempt:
+        if self.prepared is not None and (self.prepared != attempt or self._instruction_release != publication):
             raise ValueError('Protected preparation changed')
         check_prepare()
         if waited and check_channel is not None:
             check_channel()
         admission_time_left(deadline)
+        self._instruction_release = publication
         self.prepared = attempt
         return {'configurationId': config_id, 'home': str(self.host.home), 'codexHome': str(self.host.codex_home),
                 'state': str(self.host.state), 'cwd': '/workspace', 'command': CODEX, 'toolSkills': skills}
@@ -433,7 +436,8 @@ class Allocation:
 
         def execute():
             try:
-                with native.launch_runner(
+                from paperclip_project_cap import prepared_tools
+                with prepared_tools(self._instruction_release), native.launch_runner(
                     self.reservation, lambda current, *, deadline: current == generation and time.monotonic() < deadline,
                     self.host, ticket=ticket, identity=identity, version=self.settings['version'],
                     managed_auth=self.managed, launch_limits=launch,
