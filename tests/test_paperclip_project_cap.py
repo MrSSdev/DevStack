@@ -568,6 +568,35 @@ class ProjectCap(unittest.TestCase):
         self.assertFalse(caps.allows(caps.read(PROJECT), 'developer', binding=BINDING))
         self.assertEqual(caps.set_cap(PROJECT, initial, 'developer'), receipt)
 
+    def test_persistent_native_pair_revision_requires_exact_policy_and_instance(self):
+        path = self.base.parent / 'policy.json'
+        payload = {key: value for key, value in POLICY.items() if key != 'config_stamp'}
+        payload['late_write_issue_ids'] = []
+        stamps = {remote: list(POLICY['config_stamp']) for remote in payload['projects']}
+        with (patch.object(pilot, 'CONFIG', path), patch.object(preflight, 'protected_parents'),
+              patch.object(pilot, 'load_policy', side_effect=LOAD_POLICY)):
+            path.write_bytes(sessions.encoded(dict(payload, project_revisions=stamps)))
+            self.configure()
+            original = caps.read(PROJECT)
+            self.assertEqual(BINDING, original['binding'])
+            replacement = path.with_suffix('.next')
+            replacement.write_bytes(sessions.encoded(dict(payload, projects={REMOTE: PROJECT},
+                                                         project_revisions={REMOTE: stamps[REMOTE]})))
+            replacement.replace(path)
+            self.assertEqual(original, caps.read(PROJECT))
+            for key, changed in [('company_id', ISSUE), ('agent_id', RUN), ('api_port', 9443),
+                                 ('api_cert_sha256', '1' * 64)]:
+                path.write_bytes(sessions.encoded(dict(payload, project_revisions=stamps, **{key: changed})))
+                self.assertEqual('none', caps.read(PROJECT)['profile'])
+            for bad in [None, {}, {REMOTE: stamps[REMOTE]}, dict(stamps, extra=stamps[REMOTE]),
+                        {**stamps, REMOTE: [1, 2, False, 4, 5]}, {**stamps, REMOTE: 'x'}]:
+                path.write_bytes(sessions.encoded(dict(payload, project_revisions=bad)))
+                with self.assertRaises(pilot.Refused):
+                    LOAD_POLICY()
+            path.write_bytes(sessions.encoded(dict(payload, project_revisions=stamps, late_write_issue_ids=[RUN])))
+            with self.assertRaises(pilot.Refused):
+                LOAD_POLICY()
+
     def test_replacement_denies_old_cap_and_grant_after_reapproval(self):
         policy_file = self.base.parent / 'policy.json'
         payload = {key: value for key, value in POLICY.items() if key != 'config_stamp'}

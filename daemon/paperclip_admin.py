@@ -577,6 +577,29 @@ def mapping_revision(policy, fence):
     return sha256(sessions.encoded([policy['config_stamp'], fence['revision']])).hexdigest()
 
 
+def mapping_locks(policy, caps, locals_to_check):
+    # An edit cannot interleave with a partially committed cap change. Only
+    # native idle authorizations for unchanged, still bound pairs may survive.
+    native = caps.native_workspace_policy(policy) is True
+    blocked = set()
+    for local in locals_to_check:
+        current, intent = caps.records(local)
+        if intent is not None:
+            return True, set()
+        if current['profile'] != 'none':
+            blocked.add(local)
+    for path in sessions.boot_receipts():
+        if path.suffix != '.permit':
+            continue
+        entry = sessions.read_permit(path)
+        if entry and entry['request']['agent_id'] == pc01.AGENT:
+            local = entry['request']['project_id']
+            if local not in policy['projects'].values() or entry['state'] != 'authorized':
+                return True, set()
+            blocked.add(local)
+    return bool(blocked and not native), blocked
+
+
 def mapping_view(policy, fence, caps):
     if not policy or 'codex_subscription' in policy or fence['mode'] != 'off':
         return None
@@ -591,9 +614,11 @@ def mapping_view(policy, fence, caps):
             continue
         if local in bindings or mapping_eligible(record, local, slug):
             projects.append({'project_id': local, 'name': slug, 'paperclip_project_id': bindings.get(local)})
-    active_caps = any(current['profile'] != 'none' or intent is not None
-                      for current, intent in (caps.records(local) for local in bindings))
-    return {'revision': mapping_revision(policy, fence), 'projects': projects, 'needs_revoke': active_caps}
+    all_blocked, blocked = mapping_locks(policy, caps, bindings)
+    for row in projects:
+        if row['project_id'] in blocked:
+            row['needs_revoke'] = True
+    return {'revision': mapping_revision(policy, fence), 'projects': projects, 'needs_revoke': all_blocked}
 
 
 def mapping(data):
@@ -632,17 +657,9 @@ def mapping(data):
             caps = cap_controller()
             if caps is None or admission.inventory(sessions.Journal(recover=False)):
                 return {'state': 'blocked'}
-            for local in {*bindings.values(), project}:
-                current, intent = caps.records(local)
-                if current['profile'] != 'none' or intent is not None:
-                    return {'state': 'blocked'}
-            # The permit is distinct from the project ceiling; even an idle
-            # boot-local authorization must have been withdrawn, not retained.
-            for path in sessions.boot_receipts():
-                if path.suffix == '.permit':
-                    entry = sessions.read_permit(path)
-                    if entry and entry['request']['agent_id'] == pc01.AGENT:
-                        return {'state': 'blocked'}
+            all_blocked, blocked = mapping_locks(policy, caps, {*bindings.values(), project})
+            if all_blocked or project in blocked:
+                return {'state': 'blocked'}
 
             if previous == remote:
                 # A previous rename could have succeeded before fsync failed.
@@ -654,6 +671,14 @@ def mapping(data):
                 changed[remote] = project
             raw = {key: value for key, value in policy.items() if key != 'config_stamp'}
             raw['projects'] = changed
+            if caps.native_workspace_policy(policy) is True:
+                # The CAS witness is unique to this edit. For a legacy pair,
+                # retaining the pre-edit stamp also preserves its original
+                # binding byte for byte, without reauthorizing any grant.
+                stamp = list(policy['config_stamp'])
+                revisions = policy.get('project_revisions', {})
+                raw['project_revisions'] = {
+                    key: stamp if key == remote else revisions.get(key, stamp) for key in changed}
             payload = sessions.encoded(raw)
             if len(payload) > 4096:
                 return {'state': 'blocked'}

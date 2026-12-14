@@ -44,7 +44,7 @@ export type ProjectCapChange = Readonly<{ project_id: string; previous_revision:
 export type AdmissionChange = Readonly<{ action: 'enable' | 'disable'; previous_revision: string }>
 export type MappingChange = Readonly<{ project_id: string; paperclip_project_id: string | null; previous_revision: string }>
 export type PaperclipMapping = Readonly<{ revision: string; needs_revoke: boolean; projects: readonly {
-  project_id: string; name: string; paperclip_project_id: string | null
+  project_id: string; name: string; paperclip_project_id: string | null; needs_revoke?: boolean
 }[] }>
 export type PaperclipSnapshot = {
   owner_recovery_available?: unknown
@@ -80,6 +80,7 @@ export function paperclipMapping(snapshot: PaperclipSnapshot | undefined): Paper
   if (!record(mapping) || typeof mapping.revision !== 'string' || !/^[0-9a-f]{64}$/.test(mapping.revision) ||
       typeof mapping.needs_revoke !== 'boolean' || !Array.isArray(mapping.projects) ||
       !mapping.projects.every(item => record(item) && localId(item.project_id) && nonempty(item.name) &&
+        (item.needs_revoke === undefined || typeof item.needs_revoke === 'boolean') &&
         (item.paperclip_project_id === null || isPaperclipProjectId(item.paperclip_project_id))) ||
       !distinct(mapping.projects.map(item => item.project_id))) return
   return { revision: mapping.revision, needs_revoke: mapping.needs_revoke, projects: mapping.projects }
