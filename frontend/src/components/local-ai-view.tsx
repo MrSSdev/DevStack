@@ -195,6 +195,10 @@ export function LocalAiView({ csrf }: { csrf: string }) {
 
   const execution = paperclipExecutionState(state.state === 'ready' ? state.value : undefined)
   const admission = paperclipAdmission(freshSnapshot())
+  const integration = state.state === 'ready' ? state.value.integration : undefined
+  const idleOpen = execution === 'idle' && admission?.mode === 'open' && integration?.state === 'unknown' &&
+    integration.reason !== 'disabled'
+  const recentChannel = idleOpen && integration.channel === 'recent'
   const admissionChange = admission?.change
   const currentSelection = admissionSelection && admissionChange?.action === admissionSelection.action &&
     admissionChange.previous_revision === admissionSelection.previous_revision ? admissionSelection : null
@@ -246,8 +250,10 @@ export function LocalAiView({ csrf }: { csrf: string }) {
         {state.state === 'ready' ? <>
           <div role="status" aria-label="Połączenie wykonawcze Paperclip" className="flex flex-wrap items-center gap-2 text-sm">
             <span>Połączenie wykonawcze</span>
-            <StateBadge ready={execution === 'running'}>
-              {execution === 'running' ? 'Potwierdzone dla aktywnej sesji' : 'Brak potwierdzenia połączenia'}
+            <StateBadge ready={execution === 'running' || recentChannel}>
+              {execution === 'running' ? 'Potwierdzone dla aktywnej sesji' :
+                recentChannel ? 'Kanał ostatnio potwierdzony' :
+                idleOpen ? 'Brak świeżego sygnału podczas bezczynności' : 'Brak potwierdzenia połączenia'}
             </StateBadge>
           </div>
           <div role="status" aria-label="Stan wykonania Paperclip" className="flex flex-wrap items-center gap-2 text-sm">
@@ -258,7 +264,9 @@ export function LocalAiView({ csrf }: { csrf: string }) {
             <span>Gotowość modeli Codex i Qwen</span><StateBadge>Stan nieznany</StateBadge>
           </div>
           <p className="wrap-anywhere text-sm text-muted-foreground">
-            Ten odczyt nie potwierdza gotowości do nowego zadania. Brak aktywnej sesji nie oznacza rozłączenia Paperclip.
+            {recentChannel && 'Przy ostatnim odczycie sygnał wykonawcy miał mniej niż 30 sekund. '}
+            W Paperclip wybierz Environments → Test provider, aby sprawdzić środowisko bez uruchamiania modelu.
+            Gotowość modelu sprawdź w konfiguracji agenta w Paperclip.
           </p>
           <div role="status" aria-label="Blokada lokalna (DevStack)" className="flex flex-wrap items-center gap-2 text-sm">
             <span>Blokada lokalna (DevStack)</span><StateBadge ready={admission?.mode === 'off'}>

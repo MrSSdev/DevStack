@@ -354,6 +354,32 @@ class PaperclipAdminTest(unittest.TestCase):
         self.assertEqual(state['integration'], {'state': 'unknown'})
         self.assertEqual(state['active'], {'state': 'unknown'})
 
+    def test_idle_channel_is_advisory_only_and_requires_a_stable_view(self):
+        self.policy.return_value = dict(POLICY, native_environment_id=RUN, company_id=SUCCESSOR)
+        with patch.object(panel, 'idle_channel_observed', return_value=False) as observed:
+            before = panel.snapshot({})
+            observed.return_value = True
+            after = panel.snapshot({})
+            self.assertEqual(after['integration'].pop('channel'), 'recent')
+            self.assertEqual(after, before)
+            self.assertEqual(after['integration']['state'], 'unknown')
+            self.assertEqual(after['executors']['codex'], 'unknown')
+            self.assertFalse(after['capabilities']['stop_exact_run'])
+            with patch.object(maintenance, 'read', side_effect=[maintenance.INITIAL, dict(maintenance.INITIAL, mode='off')]):
+                self.assertNotIn('channel', panel.snapshot({})['integration'])
+            observed.reset_mock()
+            self.bind_run()
+            panel.snapshot({})
+            observed.assert_not_called()
+
+    def test_channel_timeout_does_not_hide_the_idle_state(self):
+        self.policy.return_value = dict(POLICY, native_environment_id=RUN, company_id=SUCCESSOR)
+        with (patch('paperclip_native_owner.enrolled_settings', return_value={'core_unit': 'fixture.service'}),
+              patch('paperclip_native_lifetime.recent_channel', side_effect=subprocess.TimeoutExpired('fixture', .5))):
+            state = panel.snapshot({})
+        self.assertEqual(state['integration'], {'state': 'unknown'})
+        self.assertEqual(state['active'], {'state': 'confirmed', 'runs': []})
+
     def test_chat_snapshot_and_stop_do_not_select_a_project(self):
         target = dict(TARGET, project_id=None)
         self.policy.return_value = dict(projects={}, native_environment_id=RUN, late_write_issue_ids=[],

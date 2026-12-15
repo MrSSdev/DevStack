@@ -82,9 +82,10 @@ def expected_core(conn, settings):
             raise ValueError('Native SDK peer is not the enrolled Core process')
     finally:
         os.close(live)
+    return pid
 
 
-def load_settings():
+def enrolled_settings():
     protected_parents(CONFIG)
     with os.fdopen(private_file(CONFIG, 4096), 'rb') as stream:
         settings = json_object(stream.read(4096))
@@ -94,6 +95,11 @@ def load_settings():
             or re.fullmatch(r'sha256:[a-f0-9]{64}', settings['digest']) is None
             or settings['runner'] != '/opt/devstack/paperclip-native/paperclip-runnerd'):
         raise ValueError('Invalid protected native owner configuration')
+    return settings
+
+
+def load_settings():
+    settings = enrolled_settings()
     binary = Path(settings['runner'])
     protected_parents(binary)
     protected_control(binary, directory=False)
@@ -1203,7 +1209,7 @@ class Qualification:
 
 
 def serve(conn, settings, *, watchdog=None):
-    expected_core(conn, settings)
+    peer_pid = expected_core(conn, settings)
     allocation = None
     allocation_cleaned = False
     qualification = None
@@ -1224,7 +1230,7 @@ def serve(conn, settings, *, watchdog=None):
                 return
             while True:
                 healthy = allocation is None or allocation.watchdog_healthy(watchdog.poll_seconds * 2)
-                watchdog.heartbeat(can_kick=healthy)
+                watchdog.heartbeat(can_kick=healthy, peer_pid=None if peer_gone(conn) else peer_pid)
                 if select.select([conn], [], [], watchdog.poll_seconds)[0]:
                     return
 
@@ -1398,6 +1404,8 @@ def serve(conn, settings, *, watchdog=None):
                     # observed drain after acknowledging it, before the next task.
                     allocation.journal_startup()
         finally:
+            if watchdog is not None:
+                watchdog.clear_channel()
             if qualification is not None:
                 qualification.close_unstarted()
             if allocation is not None and not allocation_cleaned:
