@@ -1467,7 +1467,7 @@ class PendingNativeStart:
     """
 
     def __init__(self, assignment, core_generation, *, deadline, lease_deadline_ns, runtime_limit_ms=None,
-                 prepared_grant=None, check_start=None, check_wait=None, wait_seconds=None,
+                 prepared_grant=None, check_start=None, check_wait=None,
                  lifetime_owner=None):
         from paperclip_maintenance import require_open
         from paperclip_pc01 import NativeTaskAssignment, RUN_ADMISSION_SECONDS, admission_time_left, claim_run, uuid
@@ -1502,8 +1502,7 @@ class PendingNativeStart:
         self._native_app_claim = None
         self._native_app_sent = False
         self._native_host_reaped = False
-        with native_registry_lock(self._deadline, check=check_start, check_wait=check_wait, update=True,
-                                  wait_seconds=wait_seconds) as waited:
+        with native_registry_lock(self._deadline, check=check_start, check_wait=check_wait, update=True) as waited:
             require_current_installation()
             self._admission_revision = require_open()
             _, session, self._cap_revision = self._current_grant()
@@ -1706,10 +1705,14 @@ class PendingNativeStart:
                 except TimeoutError:
                     phase = 'exec_accept_timeout'
                     raise
-                phase = 'exec_validation'
+                phase = 'exec_registry'
                 with stream, ExitStack() as channels:
                     listener.close()
-                    with native_registry_lock(self._deadline, check=self._require_pending, owner_lock=self._lock):
+                    # A second checkout can still be launching its services. Keep
+                    # the original admission deadline and recheck Stop and lease.
+                    with native_registry_lock(self._deadline, check=self._require_pending, owner_lock=self._lock,
+                                              wait_seconds=admission_time_left(self._deadline)):
+                        phase = 'exec_validation'
                         require_current_installation()
                         require_open(self._admission_revision)
                         current = lookup(Journal(SESSION_STATE, recover=False), self._ending['session_id'])

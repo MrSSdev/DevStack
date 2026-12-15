@@ -63,9 +63,8 @@ IDENTITY = {'runnerInstanceId', 'environmentLeaseId', 'runId', 'normalizedSessio
 SCOPE = {'companyId', 'environmentId', 'issueId', 'agentId', 'runId'}
 TLS_CA = Path('/var/lib/devstack/ca/rootCA.pem')
 JOURNAL_SOCKET = '/run/systemd/journal/socket'
-# These two calls run on the same connection as Stop. Do not retain the
-# parser for the executor worker's longer registry wait.
-OWNER_REGISTRY_WAIT_SECONDS = 0.25
+# Enrollment has no pending-channel callback. Keep its short bound.
+ENROLLMENT_WAIT_SECONDS = 0.25
 OWNER_PREPARE_SECONDS = 13  # OwnerChannel request window, not job runtime.
 PRP_AUTHENTICATION_SECONDS = 30  # Initial, before reconnect semantics can apply.
 
@@ -227,7 +226,7 @@ def enrollment_lock(scope, settings, task_id=None):
     if not dual and scope['companyId'] == policy['company_id']:
         yield
         return
-    with native_registry_lock(time.monotonic() + OWNER_REGISTRY_WAIT_SECONDS):
+    with native_registry_lock(time.monotonic() + ENROLLMENT_WAIT_SECONDS):
         if not native_enrolled(load_policy(), scope):
             raise ValueError('Native organization changed before allocation')
         if dual:
@@ -358,8 +357,9 @@ class Allocation:
 
         from paperclip_project_cap import native_tool_skills
         self.admission_phase = 'prepare_registry'
-        with native_registry_lock(deadline, check=check_prepare, check_wait=check_channel,
-                                  wait_seconds=OWNER_REGISTRY_WAIT_SECONDS) as waited:
+        # Prepare and request_start can wait through ordinary reconciliation.
+        # Both poll this same channel for Stop or disconnect while waiting.
+        with native_registry_lock(deadline, check=check_prepare, check_wait=check_channel) as waited:
             self.admission_phase = 'prepare_grant'
             _, session, revision = PendingNativeStart.project_grant(row, preparing=True)
             row = replace(row, read_only=session.request()['profile'] == 'read-only')
@@ -443,7 +443,7 @@ class Allocation:
                                               lease_deadline_ns=self.lease_deadline_ns, runtime_limit_ms=runtime_limit_ms,
                                               prepared_grant=grant,
                                               check_start=check_start, check_wait=check_channel,
-                                              wait_seconds=OWNER_REGISTRY_WAIT_SECONDS, lifetime_owner=self._lifetime_owner)
+                                              lifetime_owner=self._lifetime_owner)
         self.launch_spec = ticket, launch
         return {'generation': self.generation}
 

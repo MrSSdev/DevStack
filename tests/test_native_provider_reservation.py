@@ -1217,13 +1217,15 @@ class PendingNativeStartTests(unittest.TestCase):
             drain.assert_called_once_with(SID, RUN, expected_marker=dispatched[0], native_host_reaped=False)
 
     @contextmanager
-    def contend_registry(self, controller):
+    def contend_registry(self, controller, *, duration=0):
         held, collided = Event(), Event()
         registry = sessions.registry_lock
 
         def hold():
             held.set()
             self.assertTrue(collided.wait(2), 'startup did not try the held registry')
+            if duration:
+                time.sleep(duration)
 
         @contextmanager
         def observed_registry(*, blocking=True):
@@ -1284,10 +1286,11 @@ class PendingNativeStartTests(unittest.TestCase):
         self.cap['profile'] = 'read-only'
         self.read_only_grant()
         target, (project, identity, account) = self.standard_allocation()
-        with self.contend_registry(self.contend_reconcile):
+        # Installed periodic reconciliation held the registry for 427–458 ms.
+        with self.contend_registry(self.contend_reconcile, duration=0.46):
             paths = target.prepare(project, identity, account, False)
         request = self.native_start_request(target, project, identity, account, paths)
-        with self.contend_registry(self.contend_panel_snapshot):
+        with self.contend_registry(self.contend_panel_snapshot, duration=0.46):
             self.assertEqual(target.request_start(request), {'generation': self.generation})
         pending = target.reservation
         self.assertTrue(pilot.ledger_path(RUN).exists())
@@ -1331,6 +1334,53 @@ class PendingNativeStartTests(unittest.TestCase):
             self.assertEqual(len(dispatched), 1)
             drain.assert_called_once_with(SID, RUN, expected_marker=dispatched[0], native_host_reaped=False)
         self.assertEqual(waits, [True, False, False, False])  # dispatch, accept, Popen, FD
+
+    def delay_peer_validation(self, pending, holder):
+        registry_wait = sessions.native_registry_lock
+
+        @contextmanager
+        def delayed_validation(deadline, **options):
+            # The worker connected while another project still held the registry.
+            if options.get('update'):
+                with registry_wait(deadline, **options):
+                    yield
+            else:
+                self.assertEqual(deadline, pending._deadline)
+                with self.contend_registry(holder, duration=2.2), registry_wait(deadline, **options):
+                    yield
+
+        return patch.object(sessions, 'native_registry_lock', delayed_validation)
+
+    def test_peer_validation_waits_for_sibling_launch_inside_original_admission(self):
+        pending = self.reserve()
+
+        def launching(hold):
+            with sessions.registry_lock():
+                hold()
+
+        with (self.staged_exec_peer() as (checkout, dispatched, drain),
+              self.delay_peer_validation(pending, launching)):
+            with pending.exec_server(self.approve) as app:
+                app.sendall(b'once')
+                self.assertEqual(checkout.recv(4), b'once')
+            self.assertEqual(len(dispatched), 1)
+            drain.assert_called_once_with(SID, RUN, expected_marker=dispatched[0], native_host_reaped=False)
+
+    def test_revoke_during_peer_registry_wait_prevents_stream_release(self):
+        pending = self.reserve()
+
+        def revoke(hold):
+            with sessions.registry_lock():
+                hold()
+                self.cap.update(profile='none', revision='e' * 32)
+
+        with (self.staged_exec_peer() as (_, dispatched, drain),
+              self.delay_peer_validation(pending, revoke),
+              self.assertRaisesRegex(sessions.SessionError, 'Unexpected native Exec Server invocation')):
+            with pending.exec_server(self.approve):
+                self.fail('Revoked checkout released a stream')
+        self.assertEqual(len(dispatched), 1)
+        drain.assert_called_once_with(SID, RUN, expected_marker=dispatched[0], native_host_reaped=False)
 
     def test_pending_owner_stop_input_prevents_reservation_after_registry_wait(self):
         target, args = self.standard_allocation()
@@ -1461,6 +1511,33 @@ class PendingNativeStartTests(unittest.TestCase):
             read.assert_not_called()
             publish.assert_not_called()
             self.assert_no_worker()
+
+    def test_stop_interrupts_extended_registry_wait_before_release(self):
+        target, args = self.standard_allocation()
+        start = self.native_start_request(target, *args, target.prepare(*args, False))
+        task = {'taskId': target.id}
+        waiting, release = Event(), Event()
+
+        def held_registry(hold):
+            with sessions.registry_lock():
+                hold()
+                waiting.set()
+                self.assertTrue(release.wait(2))
+
+        with self.owner_channel(target) as (client, frame, receive):
+            with self.contend_registry(held_registry):
+                try:
+                    client.sendall(frame(2, 'request_start', {**task, **start}))
+                    self.assertTrue(waiting.wait(1))
+                    self.assertFalse(select.select([client], [], [], 0.35)[0], 'admission failed before Stop')
+                    client.sendall(frame(3, 'stop', task))
+                    self.assertIn('error', receive(2))
+                    self.assertEqual(receive(3), {'id': 3, 'result': None})
+                    self.assertTrue(target.stopped.is_set() and target.drained.is_set())
+                finally:
+                    release.set()
+        self.assertFalse(pilot.ledger_path(RUN).exists())
+        self.assert_no_worker()
 
     def test_buffered_owner_stop_refuses_start_before_claim_without_losing_stop(self):
         target, args = self.standard_allocation()
