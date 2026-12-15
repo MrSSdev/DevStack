@@ -67,6 +67,28 @@ class NativeNeverStagedTests(unittest.TestCase):
         return owner.settle_never_staged({'operation': operation, 'taskId': self.task, 'scope': self.scope,
                                           'leaseId': self.lease, **fields})
 
+    def test_same_owner_late_empty_snapshot_requires_exact_retirement(self):
+        params = dict(taskId=self.task, leaseId=self.lease, accountIdentity='synthetic-account')
+        run = self.scope['runId']
+        self.current.return_value = self.original
+        self.ticks.return_value = self.proof['start']
+        with self.assertRaises(ValueError):
+            owner.confirm_empty_retired_snapshot(params, run)
+        saved = dict(self.proof, pid=os.getpid(), acceptedGeneration=str(uuid4()))
+        owner.replace_private(self.checkpoint, owner.encoded(saved))
+        owner.retire_never_staged(saved)
+        self.assertIsNone(owner.confirm_empty_retired_snapshot(params, run))
+        for change in (dict(taskId=str(uuid4())), dict(leaseId=str(uuid4())), dict(accountIdentity='other')):
+            with self.assertRaises(ValueError):
+                owner.confirm_empty_retired_snapshot({**params, **change}, run)
+        with self.assertRaises(ValueError):
+            owner.confirm_empty_retired_snapshot(params, str(uuid4()))
+        with patch.object(owner.postdrain, 'witness_exists', return_value=True), self.assertRaises(ValueError):
+            owner.confirm_empty_retired_snapshot(params, run)
+        self.ticks.return_value += 1
+        with self.assertRaises(ValueError):
+            owner.confirm_empty_retired_snapshot(params, run)
+
     def test_exact_disconnected_no_stage_scope_can_finish_and_retry(self):
         self.assertTrue(owner.native_resources_present())
         self.assertFalse(self.call('status')['retired'])

@@ -2345,7 +2345,7 @@ index 00000000..6d9f132d
 +export default manifest;
 diff --git a/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts b/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts
 new file mode 100644
-index 00000000..2dd009b7
+index 00000000..e465ffcb
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts
 @@ -0,0 +1,284 @@
@@ -2630,7 +2630,7 @@ index 00000000..2dd009b7
 +  async complete() { await this.#call("complete"); }
 +  async readState(): ReturnType<ProtectedRunnerTask["readState"]> { return this.#call("state"); }
 +  async credentialSnapshot(accountIdentity: string): ReturnType<ProtectedRunnerTask["credentialSnapshot"]> {
-+    return this.#call("credentials", { accountIdentity });
++    return this.#call("credentials", { accountIdentity, leaseId: this.prepared?.identity.environmentLeaseId });
 +  }
 +}
 diff --git a/packages/plugins/sandbox-providers/devstack-native/src/ui/index.ts b/packages/plugins/sandbox-providers/devstack-native/src/ui/index.ts
@@ -3118,10 +3118,10 @@ index 00000000..c1970499
 +});
 diff --git a/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs b/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs
 new file mode 100644
-index 00000000..826bf1b2
+index 00000000..1aefe88b
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs
-@@ -0,0 +1,388 @@
+@@ -0,0 +1,403 @@
 +import assert from "node:assert/strict";
 +import { createRunnerProviderLaunch } from "@paperclipai/paperclip-runner";
 +import { spawn } from "node:child_process";
@@ -3298,6 +3298,17 @@ index 00000000..826bf1b2
 +      protectedPeer.write(JSON.stringify({ id: request.id, result: paths }) + "\n");
 +      return;
 +    }
++    if (request.op === "status") {
++      protectedPeer.write(JSON.stringify({ id: request.id, result: { phase: "cancelled", taskId: args.creationOperationId,
++        runId: scope.runId, executionStopped: true, preparationStopped: true } }) + "\n");
++      return;
++    }
++    if (request.op === "credentials") {
++      assert.deepEqual(request.params, { taskId: args.creationOperationId, leaseId: identity.environmentLeaseId,
++        accountIdentity: "fixture-selection" });
++      protectedPeer.write(JSON.stringify({ id: request.id, result: null }) + "\n");
++      return;
++    }
 +    assert.equal(request.op, "acquire");
 +    assert.deepEqual(request.params.scope, scope);
 +    assert.equal(request.params.creationId, args.creationOperationId);
@@ -3329,6 +3340,10 @@ index 00000000..826bf1b2
 +    operation: { kind: "prepare", projectIds, accountIdentity: "fixture-selection", requirements } });
 +  assert.equal(prepared.result?.kind, "prepared", prepared.error?.message);
 +  assert.equal(prepared.result.launch.configurationId, paths.configurationId);
++  const empty = await call("environmentTask", { ...scope, driverKey: args.driverKey, config: {},
++    taskId: args.creationOperationId, lease: { providerLeaseId: args.creationOperationId }, projectIds,
++    operation: { kind: "credentials", accountIdentity: "fixture-selection" } });
++  assert.equal(empty.result?.credential, null, empty.error?.message);
 +  const { provider } = prepared.result.launch;
 +  if (readOnly || chat) assert.equal(provider.instructions, requirements.instructions);
 +  else {
@@ -4600,10 +4615,10 @@ index ac39dc5e..88fc36e1 100644
      const { companyId, agentId } = await insertAgent();
      const { runId, wakeupRequestId } = await insertUnverifiableInterruptRun(companyId, agentId);
 diff --git a/server/src/__tests__/plugin-runner-task.integration.test.ts b/server/src/__tests__/plugin-runner-task.integration.test.ts
-index 515af4b2..d3b1e1d6 100644
+index 515af4b2..10cbcf65 100644
 --- a/server/src/__tests__/plugin-runner-task.integration.test.ts
 +++ b/server/src/__tests__/plugin-runner-task.integration.test.ts
-@@ -1,24 +1,31 @@
+@@ -1,24 +1,32 @@
  import * as pluginProbe from "../services/native-runtime/plugin-runner-probe.js";
  import { randomUUID } from "node:crypto";
 +import { createRequire } from "node:module";
@@ -4627,6 +4642,7 @@ index 515af4b2..d3b1e1d6 100644
 -import { resolvePluginTaskResume } from "../services/environment-task-runtime.js";
 +import { isConfirmedStoppedUnavailablePluginCheckpoint, resolvePluginTaskResume } from "../services/environment-task-runtime.js";
 +import { environmentService } from "../services/environments.js";
++import { postgresErrorCode } from "../services/transient-lock-contention.js";
 +import { fenceEnvironmentTaskStop } from "../services/environment-task-start.js";
 +import { buildHostServices } from "../services/plugin-host-services.js";
 +import { createPluginEventBus } from "../services/plugin-event-bus.js";
@@ -4640,17 +4656,17 @@ index 515af4b2..d3b1e1d6 100644
  import { recoveryPostgresSupport as support, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
  const ingress = vi.hoisted(() => ({ connect: vi.fn() }));
-@@ -63,6 +70,257 @@ databaseSuite("Core plugin Runner task lifecycle", () => {
+@@ -63,6 +71,291 @@ databaseSuite("Core plugin Runner task lifecycle", () => {
    }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
    afterAll(async () => { await stopDb?.(); });
 
-+  it.each(["review", "review-stale", "review-other", "review-human", "review-inactive", "chat", "chat-workspace", "chat-continued", "chat-other", "chat-project", "chat-linked", "lost-chat", "no-project", "fresh", "expired", "stopped", "reassigned", "cancelling", "startup-fenced", "retiring",
++  it.each(["review", "review-stale", "review-other", "review-human", "review-inactive", "chat", "chat-workspace", "chat-continued", "chat-busy", "chat-moved", "chat-stop", "chat-other", "chat-project", "chat-linked", "lost-chat", "no-project", "fresh", "expired", "stopped", "reassigned", "cancelling", "startup-fenced", "retiring",
 +    "project-moved", "project-proof-changed", "late-positive"] as const)("authorizes the exact provider submit once (%s)", async mode => {
 +    const companyId = randomUUID(), agentId = randomUUID(), pluginId = randomUUID(), environmentId = randomUUID();
 +    const runId = randomUUID(), leaseId = randomUUID(), issueId = randomUUID();
 +    const executionWorkspaceId = mode.startsWith("chat-") ? randomUUID() : null;
 +    const chat = mode === "chat" || mode === "lost-chat" || !!executionWorkspaceId;
-+    const accepted = mode === "review" || mode === "fresh" || mode === "chat" || mode === "chat-workspace" || mode === "chat-continued";
++    const accepted = mode === "review" || mode === "fresh" || mode === "chat" || mode === "chat-workspace" || mode === "chat-continued" || mode === "chat-busy" || mode === "chat-stop";
 +    const projectId = chat || mode === "no-project" ? null : randomUUID(), otherProjectId = randomUUID();
 +    const projectIds = projectId ? [projectId] : [];
 +    let leaseDeadline: number | undefined;
@@ -4717,6 +4733,30 @@ index 515af4b2..d3b1e1d6 100644
 +    const services = buildHostServices(db, pluginId, pluginId, createPluginEventBus());
 +    const sibling = buildHostServices(db, randomUUID(), "sibling-fixture", createPluginEventBus());
 +    const gate = services.environmentTasks.authorizeStart!;
++    async function underIssueLock<T>(start: () => Promise<T>) {
++      let result!: Promise<T>;
++      await db.transaction(async tx => {
++        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, issueId)).for("update");
++        const transactions = vi.spyOn(db, "transaction");
++        try {
++          result = start();
++          void result.catch(() => undefined);
++          // Observe the actual failed PostgreSQL transaction before releasing the row.
++          await vi.waitFor(() => expect(transactions).toHaveBeenCalled(), { timeout: 3000, interval: 10 });
++          const first = transactions.mock.results[0]!;
++          expect(first.type).toBe("return");
++          await expect(Promise.resolve(first.value).catch(postgresErrorCode)).resolves.toBe("55P03");
++          if (mode === "chat-moved") {
++            const [other] = await tx.insert(agents).values({ companyId, name: "Other", adapterType: "paperclip_runner" }).returning();
++            await tx.update(issues).set({ assigneeAgentId: other!.id, conversationAgentId: other!.id })
++              .where(eq(issues.id, issueId));
++          }
++        } finally {
++          transactions.mockRestore();
++        }
++      });
++      return result;
++    }
 +    let checks = 0;
 +    services.environmentTasks.authorizeStart = async (params, context) => {
 +      if (++checks === 1) {
@@ -4725,6 +4765,10 @@ index 515af4b2..d3b1e1d6 100644
 +        await expect(gate(params)).resolves.toBe(false);
 +        await expect(gate({ generation: randomUUID() }, context)).resolves.toBe(false);
 +        await expect(sibling.environmentTasks.authorizeStart!(params, context)).resolves.toBe(false);
++        if (mode === "chat-busy" || mode === "chat-moved") {
++          // A concurrent Chat update owns the issue during the worker's single authorization call.
++          return underIssueLock(() => gate(params, context));
++        }
 +        if (mode === "expired") await db.update(environmentLeases).set({ expiresAt: new Date(0) }).where(eq(environmentLeases.id, leaseId));
 +        if (mode === "stopped") await runtime.task({ companyId, leaseId, operation: { kind: "stop" } });
 +        if (mode === "chat-linked") await db.update(executionWorkspaces).set({ projectId: otherProjectId })
@@ -4804,7 +4848,13 @@ index 515af4b2..d3b1e1d6 100644
 +      const [saved] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
 +      expect(saved.metadata?.runnerTaskStartConsumed).toBe(accepted || mode === "late-positive" ? true : undefined);
 +      if (mode !== "project-moved" && mode !== "project-proof-changed") {
-+        await expect(runtime.task({ ...scope, operation })).rejects.toThrow(mode === "lost-chat" || mode === "chat-linked" ? "requires the assigned project" : "lease is not active");
++        await expect(runtime.task({ ...scope, operation })).rejects.toThrow(mode === "lost-chat" || mode === "chat-linked" || mode === "chat-moved" ? "requires the assigned project" : "lease is not active");
++      }
++      if (mode === "chat-stop") {
++        const stopping = underIssueLock(() => runtime.task({ ...scope, operation: { kind: "stop" } }));
++        await expect(stopping).resolves.toMatchObject({ kind: "accepted" });
++        const [after] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
++        expect(after!.metadata?.runnerTaskRetiring).toBe(true);
 +      }
 +      if (mode === "chat-continued") {
 +        await runtime.task({ ...scope, operation: { kind: "status" } });
@@ -6117,16 +6167,16 @@ index ded4de1a..acf80598 100644
        return parsed;
 diff --git a/server/src/services/environment-task-start.ts b/server/src/services/environment-task-start.ts
 new file mode 100644
-index 00000000..18ed99ed
+index 00000000..5d53e355
 --- /dev/null
 +++ b/server/src/services/environment-task-start.ts
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,181 @@
 +import { and, eq, sql } from "drizzle-orm";
 +import { environmentLeases, executionWorkspaces, heartbeatRuns, issues, issueThreadInteractions, plugins, projects, type Db } from "@paperclipai/db";
 +import type { WorkerHostCallContext } from "@paperclipai/plugin-sdk";
 +import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-runtime/native-review-participant.js";
 +import { nativeSha256 } from "./native-runtime/canonical.js";
-+import { postgresErrorCode } from "./transient-lock-contention.js";
++import { postgresErrorCode, retryTransientLockContention } from "./transient-lock-contention.js";
 +
 +// Paperclip persists an adapter-managed workspace even for Agent Chat.
 +// This row identifies the conversation. It cannot grant a checkout.
@@ -6164,9 +6214,12 @@ index 00000000..18ed99ed
 +  // Reply after the database commit. The provider calls without its own registry
 +  // lock, then rechecks and consumes the decision under its local Stop fence.
 +  try {
-+    const authorized = await db.transaction(async tx => {
++    const authorized = await retryTransientLockContention(() => db.transaction(async tx => {
++      // Only retry a rolled-back transaction. Chat delivery may briefly own the
++      // issue. Revalidate the invocation and all ownership on every attempt.
++      if (!live()) return false;
 +      // Match Stop and reassignment's task -> run order, then serialize with
-+      // lease retirement on the lease row. A busy owner is a refusal.
++      // lease retirement on the lease row. Never wait while holding locks.
 +      const [issue] = await tx.select().from(issues)
 +        .where(and(eq(issues.companyId, companyId), eq(issues.id, scope.issueId))).for("update", { noWait: true });
 +      if (!issue || issue.projectId !== scope.projectId || issue.assigneeUserId ||
@@ -6235,7 +6288,7 @@ index 00000000..18ed99ed
 +        and (${environmentLeases.expiresAt} is null or clock_timestamp() < ${environmentLeases.expiresAt})`))
 +        .returning({ id: environmentLeases.id });
 +      return claimed.length === 1;
-+    });
++    }));
 +    return authorized && Boolean(live());
 +  } catch (error) {
 +    if (postgresErrorCode(error) === "55P03") return false;
@@ -6258,7 +6311,7 @@ index 00000000..18ed99ed
 +  generation: unknown;
 +  startScope: unknown;
 +}): Promise<Record<string, unknown>> {
-+  const fenced = await db.transaction(async tx => {
++  const fenced = await retryTransientLockContention(() => db.transaction(async tx => {
 +    // Match start's lock order even if the issue now belongs to a different run.
 +    await tx.select({ id: issues.id }).from(issues)
 +      .where(and(eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId))).for("update", { noWait: true });
@@ -6295,7 +6348,7 @@ index 00000000..18ed99ed
 +      metadata: sql`${environmentLeases.metadata} || '{"runnerTaskStartPolicy":1,"runnerTaskRetiring":true}'::jsonb`,
 +    }).where(leaseScope).returning({ metadata: environmentLeases.metadata });
 +    return retired?.metadata ?? false;
-+  });
++  }));
 +  if (!fenced) throw new Error("Plugin Runner termination scope changed");
 +  return fenced;
 +}

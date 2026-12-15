@@ -531,6 +531,71 @@ def check_stalled_refresh(browser, origin):
         expect(checkbox).not_to_be_checked()
         assert not mutations
 
+        # A hidden tab must not keep polling or reuse the last Stop target on return.
+        stop.press("Enter")
+        expect(dialog.get_by_text(RUNS[0], exact=True)).to_be_visible()
+        page.clock.pause_at(page.evaluate("Date.now() + 500"))
+        def visibility(hidden):
+            page.evaluate("""hidden => {
+                Object.defineProperty(document, 'hidden', { value: hidden, configurable: true })
+                document.dispatchEvent(new Event('visibilitychange'))
+            }""", hidden)
+
+        visibility(True)
+        count = len(reads)
+        page.clock.run_for(12500)
+        expect(dialog).to_have_count(0)
+        expect(stop).to_have_count(0)
+        assert len(reads) == count, 'Hidden AI tab polled Paperclip state'
+        snapshot["active"]["runs"] = [active_run(RUNS[2], can_stop=True)]
+        with page.expect_response(lambda response: urlparse(response.url).path == STATE and response.ok):
+            visibility(False)
+        expect(page.get_by_text(RUNS[2], exact=True)).to_be_visible()
+        expect(page.get_by_text(RUNS[0], exact=True)).to_have_count(0)
+        expect(dialog).to_have_count(0)
+        assert len(reads) == count + 1 and not mutations
+
+        # Suspend during an outstanding read. Its abort must not start a second timer.
+        stall = True
+        with page.expect_console_message(predicate=lambda message: message.text == intercept_marker):
+            page.clock.run_for(2000)
+        assert len(held) == 2
+        with page.expect_event("requestfailed", predicate=lambda request: request == held[1].request):
+            visibility(True)
+        held[1].abort()
+        expect(stop).to_have_count(0)
+        snapshot["active"]["runs"] = []
+        snapshot["admission"] = {"mode": "open", "revision": "b" * 32, "action": "disable"}
+        project["native_grant"] = "inactive"
+        stall = False
+        with page.expect_response(lambda response: urlparse(response.url).path == STATE and response.ok):
+            visibility(False)
+        expect(integration.get_by_text("Brak aktywnych sesji", exact=True)).to_be_visible()
+        with page.expect_response(lambda response: urlparse(response.url).path == STATE and response.ok):
+            page.clock.run_for(2000)
+        assert len(reads) == count + 4 and not mutations
+        page.clock.resume()
+
+        # Even an unchanged revision must not reopen an old confirmation.
+        activate = page.get_by_role("button", name="Aktywuj przydział Paperclip", exact=True)
+        grant = page.get_by_role("alertdialog", name="Aktywować przydział dla Przeglądarka?", exact=True)
+        activate.press("Enter")
+        expect(grant).to_be_visible()
+        visibility(True)
+        expect(grant).to_have_count(0)
+        visibility(False)
+        expect(activate).to_be_visible()
+        expect(grant).to_have_count(0)
+        block = page.get_by_role("button", name="Zablokuj lokalnie i zatrzymaj sesje", exact=True)
+        block.press("Enter")
+        expect(page.get_by_role("alertdialog")).to_be_visible()
+        visibility(True)
+        expect(page.get_by_role("alertdialog")).to_have_count(0)
+        visibility(False)
+        expect(block).to_be_visible()
+        expect(page.get_by_role("alertdialog")).to_have_count(0)
+        assert not mutations
+
 
 def check_settings(browser, origin):
     # Untrusted settings must not enable recovery or change the fixed panel link.
