@@ -15,14 +15,11 @@ const fixtureHeader = 'x-devstack-ai-fixture';
 
 async function assertPanelHasNoControls(page) {
   const access = page.getByRole('region', { name: 'Dostęp do projektu', exact: true });
-  const sessions = page.getByRole('region', { name: 'Sesje agentów', exact: true });
-  assert.equal(await access.getByLabel('Projekt', { exact: true }).count(), 0);
-  assert.equal(await access.getByRole('radio').count(), 0);
-  assert.equal(await access.getByRole('checkbox').count(), 0);
-  assert.equal(await access.getByRole('button').count(), 0);
-  const history = mode !== 'passwordless' ? 1 : 0;
-  assert.equal(await sessions.getByRole('button').count(), history);
-  assert.equal(await sessions.getByRole('button', { name: 'Historia sesji', exact: true }).count(), history);
+  const sessions = page.getByRole('region', { name: 'Sesje wykonawcze', exact: true });
+  assert.equal(await access.count(), 0);
+  assert.equal(await sessions.getByRole('button').count(), 2);
+  assert.equal(await sessions.getByRole('button', { name: 'Historia', exact: true }).count(), 1);
+  assert.equal(await sessions.getByRole('button', { name: 'Aktywne', exact: true }).count(), 1);
   assert.equal(await page.getByRole('region', { name: 'Dostawcy i modele', exact: true }).count(), 0);
   assert.equal(await page.getByLabel('Agent', { exact: true }).count(), 0);
   assert.equal(await page.getByRole('heading', { name: 'Zadanie dla modelu' }).count(), 0);
@@ -74,17 +71,15 @@ async function exercise(browser, mobile) {
     }
     async function checkPanel() {
       const integration = page.getByRole('region', { name: 'Integracja Paperclip', exact: true });
-      const access = page.getByRole('region', { name: 'Dostęp do projektu', exact: true });
-      const sessions = page.getByRole('region', { name: 'Sesje agentów', exact: true });
-      await integration.getByRole('status').getByText(passwordless ?
+      const sessions = page.getByRole('region', { name: 'Sesje wykonawcze', exact: true });
+      await integration.getByText(passwordless ?
         'Stan połączenia i blokady niedostępny.' : 'Brak aktywnych sesji', { exact: true }).waitFor();
       if (!passwordless) {
-        await integration.getByText('Brak potwierdzenia połączenia', { exact: true }).waitFor();
-        await integration.getByRole('status', { name: 'Gotowość modeli' }).getByText('Stan nieznany', { exact: true }).waitFor();
+        await integration.getByText('Zablokowane', { exact: true }).waitFor();
+        assert.equal(await integration.getByRole('status', { name: 'Gotowość modeli' }).count(), 0);
         await integration.getByText('Blokada lokalna (DevStack)', { exact: true }).waitFor();
       }
-      await access.getByText(passwordless ? 'Stan nieznany' : 'Brak projektów.', { exact: true }).waitFor();
-      await sessions.getByText(passwordless ? 'Stan nieznany' : 'Brak sesji agentów.', { exact: true }).waitFor();
+      await sessions.getByText(passwordless ? 'Stan nieznany' : 'Brak aktywnych sesji.', { exact: true }).waitFor();
       await assertPanelHasNoControls(page);
     }
     await page.goto(origin);
@@ -99,8 +94,8 @@ async function exercise(browser, mobile) {
       if (response.status() !== 200) return false;
       return (await response.json()).result?.integration?.state === 'blocked';
     });
-    await page.getByRole('navigation', { name: 'Rozszerzenia' }).getByRole('button', { name: 'AI', exact: true }).click();
-    await page.getByRole('heading', { name: 'Panel AI' }).waitFor();
+    await page.getByRole('navigation', { name: 'Rozszerzenia' }).getByRole('button', { name: 'Paperclip', exact: true }).click();
+    await page.getByRole('heading', { name: 'Paperclip', exact: true }).waitFor();
     assert.equal(new URL(page.url()).hash, '#/extensions/local-ai');
     const { status: sessionStatus, body: session } = await probe('/api/session');
     assert.equal(sessionStatus, 200);
@@ -116,6 +111,8 @@ async function exercise(browser, mobile) {
       assert.equal(paperclip.error, 'Wymagane logowanie hasłem administratora.');
       assert.equal(paperclip.result, undefined);
       for (const [endpoint, data] of [
+        ['/api/paperclip/admin/projects', { action: 'connect' }],
+        ['/api/qwen', { action: 'start' }],
         ['/api/paperclip/admin/access', { project_id: project, profile: 'developer',
           previous_revision: randomBytes(16).toString('hex') }],
         ['/api/paperclip/admin/stop', { project_id: project, session_id: randomBytes(16).toString('hex'),
@@ -198,7 +195,7 @@ async function exercise(browser, mobile) {
         assert.equal((await snapshot()).sessions.find(row => row.session_id === restricted.session_id).reason, 'revoked');
         await page.evaluate(() => navigator.serviceWorker.ready);
         await page.reload();
-        await page.getByRole('heading', { name: 'Panel AI' }).waitFor();
+        await page.getByRole('heading', { name: 'Paperclip', exact: true }).waitFor();
         await page.waitForFunction(() => !!navigator.serviceWorker.controller);
         await checkPanel();
         const { status: manifestStatus, body: manifest } = await probe('/manifest.webmanifest');

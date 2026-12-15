@@ -473,11 +473,14 @@ def set_cap(project, expected_revision, profile, *, services=None):
     # A profile-only request may preserve existing explicit consent for the
     # same Developer binding. Legacy and replaced bindings start empty.
     if services is None:
-        if needs_service_selection(intent, binding):
+        if profile != 'none' and needs_service_selection(intent, binding):
             raise StaleRevision('Paperclip project cap requires explicit service recovery')
         services = view.get('services', []) if profile == 'developer' else []
     services = validated_services(profile, services)
-    require_project(project, binding, allow_previous=profile == 'none' and (current != INITIAL or intent is not None))
+    # Revocation only consumes existing protected evidence. A failed runtime
+    # preflight must not prevent withdrawing an issued permit.
+    if profile != 'none' or current == INITIAL and intent is None:
+        require_project(project, binding, allow_previous=False)
     with ExitStack() as readiness:
         return apply_cap(project, expected_revision, profile, services, current, intent, binding, view, readiness)
 
@@ -498,7 +501,7 @@ def apply_cap(project, expected_revision, profile, services, current, intent, bi
     else:
         if expected_revision != view['revision']:
             raise StaleRevision('Paperclip project cap revision changed')
-        if intent is not None and not (profile == 'none' and binding != intent['after']['binding']):
+        if intent is not None and profile != 'none':
             raise StaleRevision('Paperclip project cap requires the pending change to finish')
         if intent is None and (current['profile'], current['binding'], current['services']) == (profile, binding, services):
             if profile == 'none':

@@ -71,11 +71,16 @@ run and author. A failed or ambiguous post is never retried automatically.
 File content is written to an anonymous inode in the pinned directory.
 Creation publishes with an exclusive link. Replacing an existing file
 preserves ordinary permission bits, keeps hard-link siblings intact and
-uses a short link/rename interval. A handled failure removes only the
-pinned staging inode. SIGKILL between link and rename can still leave a
-named file. Never clean by filename pattern. Stop cannot undo a completed
-publication. Keep #224 open until this interval and the full session drain
-have been tested on the installed path.
+uses a short link/rename interval. Stop and revoke take the same lock as
+publication before draining the worker. A handled failure removes only the
+pinned staging inode. A hard kill between link and rename can still leave
+a named file. The protected worker output at offset 4096 records its exact
+parent, name and inode before linking. Recovery verifies absence in the
+same registered checkout and refuses settlement on a leftover or changed
+parent. Inspect that single entry before recovering, preserve unknown
+files and never clean by pattern. The host controller never deletes a
+project file. Stop cannot undo a completed publication. Keep #224 open
+until the full drain has been tested on the installed path.
 
 A live model-only test, a fixture API and a browser test are separate
 evidence. Production acceptance requires an actual assigned run, a verified

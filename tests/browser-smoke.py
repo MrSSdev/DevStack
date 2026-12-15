@@ -2342,7 +2342,7 @@ BROWSER_GROUPS = {
         'test_04b_live_external_service_status',
         'test_04c_live_unexpected_service_failure',
         'test_04d_ai_panel_separates_connection_execution_and_local_admission',
-        'test_04e_paperclip_mapping_is_per_project',
+        'test_04e_monitor_excludes_project_configuration',
         'test_05_login_screen_and_form',
         'test_05b_password_change_invalidates_two_browser_contexts',
         # Rate limiting is deliberately shared by all sessions in this runner.

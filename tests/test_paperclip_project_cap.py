@@ -515,6 +515,19 @@ class ProjectCap(unittest.TestCase):
         self.assertEqual(receipt['drain'], 'confirmed')
         self.assertFalse(caps.read(PROJECT)['draining'])
 
+    def test_emergency_withdrawal_supersedes_interrupted_service_change_without_preflight(self):
+        revision = self.configure()
+        revision = caps.set_cap(PROJECT, revision, 'developer', services=['browser'])['cap']['revision']
+        with patch.object(caps, 'drain', side_effect=OSError), self.assertRaises(OSError):
+            caps.set_cap(PROJECT, revision, 'developer', services=[])
+        with patch.object(caps, 'registered', side_effect=ValueError), patch.object(caps, 'drain') as drain:
+            with self.assertRaises(caps.StaleRevision):
+                caps.set_cap(PROJECT, 'e' * 32, 'none')
+            self.assertEqual(caps.set_cap(PROJECT, revision, 'none')['drain'], 'confirmed')
+            drain.assert_called_once_with(PROJECT, 'none', BINDING, removed_services={'browser'})
+        self.assertEqual(caps.read(PROJECT)['profile'], 'none')
+        self.assertFalse(caps.read(PROJECT)['draining'])
+
     def test_incomplete_intent_stays_fenced_for_manual_recovery(self):
         revision = self.configure()
         encode = sessions.encoded

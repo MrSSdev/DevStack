@@ -624,7 +624,8 @@ def exercise(browser):
     page.goto(ORIGIN + EXTENSION)
     refresh()
     expect(menu.get_by_role('button', name='Tools', exact=True)).to_have_count(0)
-    expect(menu.get_by_role('button', name='AI', exact=True)).to_be_visible()
+    for label in ('Paperclip', 'Qwen'):
+        expect(menu.get_by_role('button', name=label, exact=True)).to_be_visible()
     expect(page.get_by_text('Rozszerzenie nie jest zainstalowane.')).to_be_visible(timeout=20000)
     wait_for(lambda: not (local / MAIL).is_symlink(), 'uninstall did not detach managed instructions')
     assert personal.read_text() == 'fixture from developer'

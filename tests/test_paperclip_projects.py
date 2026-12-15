@@ -126,6 +126,17 @@ class ProjectFlow(unittest.TestCase):
         self.assertNotIn('paperclip', job)
         self.assertEqual(self.calls, [])
 
+    def test_restart_after_registration_never_replays_consent(self):
+        job = {'state': 'succeeded', 'message': 'OK', 'share_registration': LOCAL, 'paperclip': self.choice}
+        with patch.object(core, 'engine_job', return_value=job), patch.object(core, 'write_json_atomic') as write:
+            core.recover_engine_job()
+            core.recover_engine_job()
+        write.assert_called_once()
+        self.assertIn('Ponów', job['message'])
+        self.assertNotIn('paperclip', job)
+        self.assertNotIn('share_registration', job)
+        self.assertFalse(self.calls or self.created)
+
     def test_read_only_never_inherits_services(self):
         self.choice.update(profile='read-only')
         self.assertNotEqual(flow.dispatch(self.data)['state'], 'confirmed')

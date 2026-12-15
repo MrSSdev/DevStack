@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import fcntl
 import json
 import os
+import re
 import select
 import socket
 import threading
@@ -78,10 +79,58 @@ def slot_idle(transport, timeout=4):
         time.sleep(.1)
 
 
+def publication_clean(root, pending):
+    """A crash can leave an exact name to investigate. Never unlink from the host."""
+    from project_isolation_preflight import directory_chain
+    from project_mounts import mount_id
+    parts, name, device, directory, inode = json.loads(pending)
+    if (not isinstance(parts, list) or len(parts) > 23 or not re.fullmatch(r'\.ai-edit-[a-f0-9]{32}', name)
+            or not all(type(value) is int for value in (device, directory, inode))):
+        raise sessions.SessionError('Invalid edit receipt')
+    with directory_chain(root, parts, mount_id(root)) as parent:
+        info = os.fstat(parent)
+        if (info.st_dev, info.st_ino) != (device, directory):
+            return False
+        try:
+            file = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return True
+        if (file.st_dev, file.st_ino) != (device, inode):
+            raise sessions.SessionError('Unexpected file in place of unfinished edit')
+        return False
+
+
+def drain_worker(session):
+    try:
+        fd = sessions.private_file(session.output, 65536)
+    except FileNotFoundError:
+        return session.observe()[0] in sessions.STOPPED
+    with os.fdopen(fd, 'rb') as stream:
+        deadline = time.monotonic() + 2
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(.025)
+        sessions.drain_known(session)
+        stream.seek(4096)
+        pending = stream.read()
+        if not pending:
+            return True
+        from project_registered_executor import checkout_binding
+        with checkout_binding(session, session.entry['binding']) as (root, _, _):
+            return publication_clean(root, pending)
+
+
 def fence(session, marker):
     # Called under the registry lock. Removing this exact endpoint prevents
     # further model or tool dispatch and wakes the HTTP cancellation watcher.
     sessions.remove_channel(session)
+    if not drain_worker(session):
+        return False
     fd = sessions.private_file(session.record / 'paperclip-pc01.json', 1024)
     with os.fdopen(fd, 'rb') as stream:
         if json.load(stream) != marker:

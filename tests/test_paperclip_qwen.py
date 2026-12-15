@@ -185,6 +185,54 @@ class ModelTools(unittest.TestCase):
                 self.assertEqual(Path('note').read_text(), 'old')
                 self.assertEqual([p.read_text() for p in Path('.').glob('.ai-edit-*')], ['other'] if swapped else [])
 
+    def test_forced_kill_between_link_and_rename_requires_exact_cleanup_evidence(self):
+        from contextlib import chdir
+        with tempfile.TemporaryDirectory() as work, chdir(work), tempfile.TemporaryFile() as output:
+            Path('note').write_text('old')
+            Path('.ai-edit-unrelated').write_text('keep')
+            output.write(b'ready 1 1\n')
+            output.flush()
+            child = os.fork()
+            if not child:
+                try:
+                    with patch.object(os, 'replace', side_effect=lambda *a, **k: os.kill(os.getpid(), signal.SIGKILL)):
+                        q.ai.tools.file_action('project_write', {'path': 'note', 'content': 'new'}, receipt=output.fileno())
+                finally:
+                    os._exit(1)
+            self.assertEqual(os.waitpid(child, 0)[1], signal.SIGKILL)
+            pending = os.pread(output.fileno(), 4096, 4096)
+            root = os.open('.', os.O_DIRECTORY)
+            self.addCleanup(os.close, root)
+            self.assertFalse(q.publication_clean(root, pending))
+            self.assertEqual(Path('note').read_text(), 'old')
+            leftover = Path(json.loads(pending)[1])
+            self.assertEqual(leftover.read_text(), 'new')
+            leftover.rename('preserved')
+            leftover.write_text('other')
+            with self.assertRaises(q.sessions.SessionError):
+                q.publication_clean(root, pending)
+            self.assertEqual(leftover.read_text(), 'other')
+            leftover.unlink()
+            self.assertTrue(q.publication_clean(root, pending))
+            self.assertEqual(Path('.ai-edit-unrelated').read_text(), 'keep')
+
+    def test_stop_excludes_publication_and_success_clears_the_receipt(self):
+        from contextlib import chdir
+        with tempfile.TemporaryDirectory() as work, chdir(work):
+            Path('note').write_text('old')
+            with open('output', 'wb') as worker, open('output', 'rb') as controller:
+                worker.write(b'ready 1 1\n')
+                worker.flush()
+                q.fcntl.flock(controller, q.fcntl.LOCK_EX)
+                args = {'path': 'note', 'content': 'new'}
+                with self.assertRaises(BlockingIOError):
+                    q.ai.tools.file_action('project_write', args, receipt=worker.fileno())
+                self.assertEqual(Path('note').read_text(), 'old')
+                q.fcntl.flock(controller, q.fcntl.LOCK_UN)
+                q.ai.tools.file_action('project_write', args, receipt=worker.fileno())
+                self.assertEqual(controller.read(), b'ready 1 1\n')
+                self.assertEqual(Path('note').read_text(), 'new')
+
     def test_launcher_needs_an_owned_process_and_confirmed_idle_slot(self):
         model = q.ai.LocalAI(lambda: {'dev_user': 'root', 'llama_cpp': {'host': '127.0.0.1', 'port': 9931}})
         with (patch.object(q.ai, 'admin_enabled', return_value=True),

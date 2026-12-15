@@ -1,4 +1,5 @@
 """Fixed project tools. Execution occurs inside the registered Bubblewrap session."""
+import fcntl
 import json
 import os
 import re
@@ -55,7 +56,38 @@ def validate(name, args, profile):
         raise ValueError('Expected a test name')
 
 
-def file_action(name, args):
+def publish_edit(parent, source, fd, leaf, directories, receipt):
+    # The controller owns the output descriptor and drains the worker under
+    # this same lock. A Stop either precedes publication or waits for rename.
+    tmp = '.ai-edit-' + os.urandom(16).hex()
+    if receipt is not None:
+        fcntl.flock(receipt, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        if receipt is not None:
+            info = os.fstat(parent)
+            pending = json.dumps([directories, tmp, info.st_dev, info.st_ino, os.fstat(fd).st_ino]).encode()
+            offset = os.fstat(receipt).st_size
+            if offset >= 4096 or os.pwrite(receipt, pending, 4096) != len(pending):
+                raise ValueError('Unconfirmed edit receipt')
+            os.fsync(receipt)
+        os.link(source, tmp, dst_dir_fd=parent, follow_symlinks=True)
+        try:
+            os.replace(tmp, leaf, src_dir_fd=parent, dst_dir_fd=parent)
+        except BaseException:
+            pending = os.stat(tmp, dir_fd=parent, follow_symlinks=False)
+            if os.path.samestat(os.fstat(fd), pending):
+                os.unlink(tmp, dir_fd=parent)
+            raise
+        os.fsync(parent)
+        if receipt is not None:
+            os.ftruncate(receipt, offset)
+            os.fsync(receipt)
+    finally:
+        if receipt is not None:
+            fcntl.flock(receipt, fcntl.LOCK_UN)
+
+
+def file_action(name, args, *, receipt=None):
     components = args['path'].split('/')
     directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     with ExitStack() as handles:
@@ -97,21 +129,12 @@ def file_action(name, args):
                 # A concurrent creator wins. Never replace their file.
                 os.link(source, leaf, dst_dir_fd=parent, follow_symlinks=True)
             else:
-                # Linux requires a name for renameat. Keep this interval short
-                # and only ever clean the inode that is still pinned by fd.
-                tmp = '.ai-edit-' + os.urandom(16).hex()
                 current = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
                 if not os.path.samestat(previous, current) or current.st_ctime_ns != previous.st_ctime_ns:
                     raise ValueError('Project file changed during edit')
-                os.link(source, tmp, dst_dir_fd=parent, follow_symlinks=True)
-                try:
-                    os.replace(tmp, leaf, src_dir_fd=parent, dst_dir_fd=parent)
-                except BaseException:
-                    pending = os.stat(tmp, dir_fd=parent, follow_symlinks=False)
-                    if os.path.samestat(os.fstat(fd), pending):
-                        os.unlink(tmp, dir_fd=parent)
-                    raise
-            os.fsync(parent)
+                publish_edit(parent, source, fd, leaf, components[:-1], receipt)
+            if previous is None:
+                os.fsync(parent)
         return 'saved'
 
 
@@ -168,9 +191,9 @@ def visit_homepage(argv, request):
             server.wait()
 
 
-def execute_one(name, args):
+def execute_one(name, args, *, receipt=None):
     if name in ('project_read', 'project_write'):
-        return file_action(name, args)
+        return file_action(name, args, receipt=receipt)
     if name == 'project_browser':
         return open_project()
     argv = ['/usr/bin/npm', 'run', 'build'] if name == 'project_build' else ['/usr/bin/php', 'artisan', 'test']
@@ -181,7 +204,7 @@ def execute_one(name, args):
     return 'passed'
 
 
-def execute(batch, profile):
+def execute(batch, profile, *, receipt=None):
     if os.getuid() == 0 or Path.cwd() != Path('/workspace'):
         raise ValueError('Managed project session required')
     if profile == 'read-only' and not os.statvfs('.').f_flag & os.ST_RDONLY:
@@ -193,7 +216,7 @@ def execute(batch, profile):
     results = []
     for name, args in batch:
         try:
-            result = execute_one(name, args)
+            result = execute_one(name, args, receipt=receipt)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             raise ToolFailed(name) from exc
         results.append({'tool': name, 'result': result})
@@ -238,7 +261,7 @@ def paperclip_worker(profile):
             if not line.endswith(b'\n') or len(line) > 32769:
                 raise ValueError('Invalid tool request')
             try:
-                reply = execute(json.loads(line), profile)
+                reply = execute(json.loads(line), profile, receipt=1)
             except ToolFailed as exc:
                 reply = json.dumps({'failed': exc.status}).encode()
             channel.sendall(reply + b'\n')

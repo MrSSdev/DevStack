@@ -2796,6 +2796,12 @@ def share_installed_project(job):
 
 def recover_engine_job() -> None:
     job = engine_job()
+    if job.get('state') == 'succeeded' and 'share_registration' in job:
+        job.pop('share_registration')
+        job.pop('paperclip', None)
+        job['message'] += ' Udostępnianie w Paperclip przerwane. Ponów w karcie projektu.'
+        write_json_atomic(ENGINE_JOB_FILE, job)
+        return
     if job.get('state') in ENGINE_ACTIVE:
         stopped = stop_engine_unit(job['unit']) if job.get('unit') else job.get('state') == 'preparing'
         finish_engine_job(job, success=False, allow_db_cleanup=stopped,
