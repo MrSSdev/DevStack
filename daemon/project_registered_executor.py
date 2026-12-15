@@ -542,7 +542,9 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
     from paperclip_pc01 import BROWSER_MODE, CODEX_MODES, CODEX_SUBSCRIPTION, MAIL_MODE, SERVICE_WORKLOADS
     from paperclip_native_exec import MODE as NATIVE_EXEC, prepare_checkout
 
+    from paperclip_pc01 import QWEN_MODE
     mode = paperclip['mode'] if paperclip is not None else None
+    managed_checkout = mode in (NATIVE_EXEC, QWEN_MODE)
     if request['project_id'] is None or (paperclip and paperclip.get('native_chat')):
         from paperclip_pc01 import require_worker_window
         if (request['project_id'] is not None or mode != NATIVE_EXEC or paperclip.get('native_chat') is not True
@@ -567,9 +569,9 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
         if paperclip is not None and (channel or profile not in AGENT_PROFILES):
             raise ValueError('Invalid Paperclip checkout mode')
         services = binding.get('services', [] if readonly else None)
-        if ('database_owner' in binding or 'mariadb' in (services or ())) and mode != NATIVE_EXEC:
+        if ('database_owner' in binding or 'mariadb' in (services or ())) and not managed_checkout:
             raise ValueError('MariaDB checkout is native-only')
-        if mode == NATIVE_EXEC:
+        if managed_checkout:
             from paperclip_project_cap import NATIVE_SELECTIONS
             if (resources is None or services not in NATIVE_SELECTIONS
                     or services and (profile != 'developer' or not paperclip.get('paperclip_binding'))
@@ -577,7 +579,7 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
                 raise ValueError('Native Exec Server requires an exact supported service selection')
         # Use the same executable idmapped view as the regular Programmer
         # (still nosuid,nodev), only for the admitted writable native checkout.
-        native_developer = mode == NATIVE_EXEC and profile == 'developer' and not readonly
+        native_developer = managed_checkout and profile == 'developer' and not readonly
         pinned.fds.append(mapped_view(root, work / 'workspace', mapping, readonly=readonly,
                                       executable=terminal or native_developer))
         if channel:
@@ -616,7 +618,7 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
         elif mode == MAIL_MODE:
             from paperclip_pc01 import mail_argv
             args = mail_argv(pinned, binding, paperclip)
-        elif mode == NATIVE_EXEC:
+        elif managed_checkout:
             # Prepare only after revalidating the pinned checkout below.
             pass
         elif mode in CODEX_MODES:
@@ -639,10 +641,12 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
         if paperclip is not None:
             from paperclip_pc01 import connect_worker_lease, require_worker_window
             require_worker_window(paperclip)
-            if mode == NATIVE_EXEC:
+            if managed_checkout:
                 # Connect only after main releases the registry lock. The
                 # owner can then verify the exact invocation before handoff.
                 options = {}
+                if mode == QWEN_MODE:
+                    options['tool_endpoint'] = session.record / 'paperclip-lease.sock'
                 if 'mariadb' in services:
                     core = installed_core()
                     project = request['project_id']

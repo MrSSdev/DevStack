@@ -1,0 +1,333 @@
+"""One owner-approved Paperclip board connection and project-scoped changes."""
+import http.client
+import json
+import os
+import re
+import socket
+import ssl
+import time
+from contextlib import closing
+from hashlib import sha256
+from pathlib import Path
+
+import panel_domains as panels
+import paperclip_admin as admin
+import paperclip_maintenance as admission
+import paperclip_pc01 as pc
+import paperclip_project_cap as caps
+import project_executor_sessions as sessions
+from project_isolation_preflight import REGISTRY, SLUG, protected_parents, read_control_json
+from project_pilot import registered
+
+BOARD = Path('/etc/devstack/paperclip-board.json')
+PENDING = Path('/run/devstack/paperclip-board.pending')
+ERRORS = sessions.ERRORS + (http.client.HTTPException, TypeError, AttributeError)
+
+
+class Failure(ValueError):
+    def __init__(self, state):
+        self.state = state
+        super().__init__('Nie potwierdzono operacji Paperclip.')
+
+
+def require(condition, state='invalid'):
+    if not condition:
+        raise Failure(state)
+
+
+def digest(value):
+    return sha256(sessions.encoded(value)).hexdigest()
+
+
+def unique(pairs):
+    result = dict(pairs)
+    require(len(pairs) == len(result))
+    return result
+
+
+def private(path):
+    protected_parents(path)
+    with os.fdopen(sessions.private_file(path, 4096), 'rb') as stream:
+        return pc.json_object(stream.read(4097))
+
+
+class Board:
+    """Only the enrolled canonical ingress. No redirects, proxies, DNS or caller URLs."""
+    def __init__(self):
+        self.route = panels.observe_paperclip()
+        require(self.route, 'offline')
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        self.context.sslsocket_class = pc.AdmissionSocket
+        self.context.load_verify_locations(cafile=panels.CA)
+        self.token = None
+
+    def request(self, path, body=None, *, run_id=None):
+        deadline = time.monotonic() + 3
+        headers = {'Accept': 'application/json', 'Origin': 'https://paperclip.local'}
+        if run_id is not None:
+            headers['X-Paperclip-Run-Id'] = pc.uuid(run_id)
+        if self.token:
+            headers['Authorization'] = 'Bearer ' + self.token
+        if body is not None:
+            headers['Content-Type'] = 'application/json'
+            body = json.dumps(body).encode()
+        with closing(http.client.HTTPSConnection(panels.PAPERCLIP_NAME, panels.HTTPS_PORT,
+                                                 context=self.context, timeout=3)) as connection:
+            with socket.create_connection(('127.0.0.1', panels.HTTPS_PORT), timeout=3) as sock:
+                sock.settimeout(pc.admission_time_left(deadline))
+                connection.sock = self.context.wrap_socket(sock, server_hostname=panels.PAPERCLIP_NAME)
+            connection.sock.deadline = deadline
+            connection.request('GET' if body is None else 'POST', '/api/' + path, body, headers)
+            with connection.getresponse() as reply:
+                require(reply.headers.get_all('X-DevStack-Paperclip-Route') == [self.route.witness], 'offline')
+                require(reply.status not in (401, 403), 'denied')
+                require(reply.status not in (404, 409, 410), 'stale')
+                require(reply.status in (200, 201) and reply.headers.get_content_type() == 'application/json', 'api')
+                raw = reply.read(pc.MAX_API_BODY + 1)
+                require(len(raw) <= pc.MAX_API_BODY, 'api')
+                return json.loads(raw, object_pairs_hook=unique)
+
+    def authorize(self, path=BOARD):
+        try:
+            auth = private(path)
+        except FileNotFoundError:
+            raise Failure('connect') from None
+        owner = private(admin.RECOVERY_ENROLLMENT)['owner_user_id']
+        require(auth['owner'] == owner and re.fullmatch(r'[!-~]{16,2048}', auth['token']), 'denied')
+        self.token = auth['token']
+        require(self.request('cli-auth/me')['userId'] == owner, 'denied')
+        return auth
+
+    def companies(self):
+        rows = self.request('companies?scope=accessible')
+        return directory(rows, company=True)
+
+    def projects(self, company):
+        return directory(self.request('companies/' + pc.uuid(company) + '/projects'), parent=company)
+
+    def create(self, company, name, key):
+        row = self.request('companies/' + pc.uuid(company) + '/projects',
+                           {'name': name, 'idempotencyKey': 'devstack-' + key})
+        require(row['companyId'] == company and row['name'] == name, 'stale')
+        return pc.uuid(row['id'])
+
+
+def directory(rows, *, company=False, parent=None):
+    require(isinstance(rows, list) and len(rows) <= 1000, 'api')
+    found = {}
+    for row in rows:
+        key = pc.uuid(row['id'])
+        require(key not in found and (company or row['companyId'] == parent), 'api')
+        if row.get('archivedAt') or row.get('status') in ('archived', 'deleted'):
+            continue
+        name = row['name']
+        require(isinstance(name, str) and 0 < len(name.strip()) <= 255, 'api')
+        item = {'id': key, 'name': name}
+        if company:
+            require(re.fullmatch(r'[a-zA-Z0-9_-]{1,48}', row['issuePrefix']), 'api')
+            item['prefix'] = row['issuePrefix']
+        item['revision'] = digest([item, row.get('updatedAt'), parent])
+        found[key] = item
+    return found
+
+
+def connect(data):
+    """The CLI approval link contains a one-use challenge, never the board key."""
+    require(data in ({'action': 'connect'}, {'action': 'confirm'}))
+    board = Board()
+    if data['action'] == 'connect':
+        owner = private(admin.RECOVERY_ENROLLMENT)['owner_user_id']
+        result = board.request('cli-auth/challenges', {'command': 'DevStack project catalogue',
+                               'clientName': 'DevStack', 'requestedAccess': 'board'})
+        path = result['approvalPath']
+        require(re.fullmatch(r'/cli-auth/[a-zA-Z0-9_-]+\?token=[a-zA-Z0-9_%-]+', path))
+        protected_parents(PENDING)
+        sessions.replace_private(PENDING, sessions.encoded({'owner': owner, 'token': result['boardApiToken']}))
+        return {'state': 'approval', 'path': path}
+    auth = board.authorize(PENDING)
+    board.companies()
+    protected_parents(BOARD)
+    sessions.replace_private(BOARD, sessions.encoded(auth))
+    PENDING.unlink()
+    return {'state': 'confirmed'}
+
+
+def current(project=None):
+    policy, fence = admin.pilot_policy(), admission.read()
+    require(policy and 'native_environment_id' in policy and caps.native_workspace_policy(policy), 'disabled')
+    remote = next((key for key, local in policy['projects'].items() if local == project), None)
+    cap, intent = caps.records(project) if project else (None, None)
+    binding = caps.project_binding(project, policy) if remote else None
+    view = caps.snapshot(project, cap, intent, binding) if remote else None
+    if view and intent and intent['after']['binding'] == binding and intent['after']['profile'] != 'none':
+        view['recovery'] = {key: intent['after'][key] for key in ('profile', 'services')}
+    revision = digest([project, admin.mapping_revision(policy, fence), cap, intent])
+    return policy, fence, remote, view, revision
+
+
+def availability(policy, spec, account):
+    browser = caps.browser_runtime_available(policy)
+    return [service for service in caps.NATIVE_ORDER
+            if admin.service_supported(caps, service, policy, spec, account, browser) is True]
+
+
+def catalogue(data):
+    require(set(data) <= {'slug', 'company'})
+    project = None
+    spec, account = {'isolated_database': True}, None
+    eligible = True
+    if 'slug' in data:
+        slug = data['slug']
+        require(SLUG.fullmatch(slug))
+        record = read_control_json(REGISTRY)[slug]
+        project = sessions.identifier(record['project_id'])
+        eligible = admin.mapping_eligible(record, project, slug)
+        if eligible:
+            try:
+                spec, actual, account = registered(None, project_id=project)
+                eligible = actual == project and spec['isolated']
+            except ERRORS:
+                # A failed preflight prevents granting, never withdrawal.
+                eligible = False
+    policy, fence, remote, cap, revision = current(project)
+    company = pc.project_company(policy, remote) if remote else None
+    view = {'project_id': project, 'revision': revision, 'eligible': eligible, 'gate': fence['mode'],
+            'company': company, 'remote': remote, 'cap': None, 'grant': 'unknown', 'state': 'offline',
+            'supported': []}
+    if eligible:
+        try:
+            view['supported'] = availability(policy, spec, account)
+        except ERRORS:
+            view['eligible'] = False
+    if cap:
+        view['cap'] = {'profile': cap['profile'], 'services': cap.get('services', []), 'draining': cap['draining']}
+        if 'recovery' in cap:
+            view['recovery'] = cap['recovery']
+        if not cap['draining'] and fence['mode'] == 'open':
+            try:
+                with sessions.registry_lock(blocking=False):
+                    require(current(project)[-1] == revision, 'stale')
+                    view['grant'] = admin.native_grant_status(project, cap['profile'], cap['binding'],
+                                                             *admin.pilot_records(), cap.get('services', [])) or 'unknown'
+            except ERRORS:
+                # Mutations still check the exact revision under the controller lock.
+                pass
+    try:
+        board = Board()
+        board.authorize()
+        companies = board.companies()
+        selected = pc.uuid(data['company']) if data.get('company') else company
+        view['companies'] = list(companies.values())
+        if selected:
+            require(selected in companies, 'missing')
+            projects = board.projects(selected)
+            view['projects'] = list(projects.values())
+            view['selected'] = selected
+            if selected == company and remote and 'company' not in data:
+                require(remote in projects, 'missing')
+        view['state'] = 'ready'
+    except Failure as exc:
+        view['state'] = exc.state
+    except ERRORS:
+        pass
+    return view
+
+
+def validate(choice):
+    require(isinstance(choice, dict) and set(choice) == {
+        'company', 'company_revision', 'remote', 'remote_revision', 'profile', 'services', 'revision'})
+    pc.uuid(choice['company'])
+    if choice['remote'] is not None:
+        pc.uuid(choice['remote'])
+        require(pc.SCOPE.fullmatch(choice['remote_revision']))
+    else:
+        require(choice['remote_revision'] is None)
+    require(pc.SCOPE.fullmatch(choice['revision']) and pc.SCOPE.fullmatch(choice['company_revision']))
+    caps.validated_services(choice['profile'], choice['services'])
+    require(choice['profile'] in sessions.AGENT_PROFILES and choice['services'] in caps.NATIVE_SELECTIONS)
+
+
+def verified_remote(choice, project, name):
+    board = Board()
+    board.authorize()
+    company, remote = choice['company'], choice['remote']
+    require(board.companies().get(company, {}).get('revision') == choice['company_revision'], 'stale')
+    if remote is None:
+        # The same immutable registration and owner replay Paperclip's own receipt.
+        remote = board.create(company, name, digest([company, project]))
+    row = board.projects(company).get(remote)
+    require(row and (row['revision'] == choice['remote_revision'] if choice['remote'] else row['name'] == name), 'stale')
+    return remote
+
+
+def confirmed(result):
+    require(result.get('state') == 'confirmed', result.get('state', 'unconfirmed'))
+    return result
+
+
+def change(data, *, newly_registered=False):
+    action = data['action']
+    apply = action == 'share'
+    require(action in ('share', 'unlink', 'revoke'))
+    require(set(data) == {'action', 'project_id', 'choice' if apply else 'revision'})
+    project = sessions.identifier(data['project_id'])
+    policy, fence, previous, cap, revision = current(project)
+    choice = data.get('choice')
+    if apply:
+        validate(choice)
+        require(fence['mode'] == 'open', 'blocked')
+        if newly_registered:
+            require(not previous and current()[-1] == choice['revision'], 'stale')
+        else:
+            require(revision == choice['revision'], 'stale')
+        spec, actual, account = registered(None, project_id=project)
+        record = read_control_json(REGISTRY)[spec['slug']]
+        require(actual == project and spec['isolated'] and admin.mapping_eligible(record, project, spec['slug']), 'ineligible')
+        require(set(choice['services']) <= set(availability(policy, spec, account)), 'unsupported')
+        company = choice['company']
+        remote = verified_remote(choice, project, record['name'])
+        require(remote not in policy['projects'] or policy['projects'][remote] == project, 'duplicate')
+        require(current(project)[-1] == revision, 'stale')
+        replacing = previous != remote or pc.project_company(policy, previous) != company
+    else:
+        require(cap and revision == data['revision'], 'stale')
+        remote, replacing = None, action == 'unlink'
+
+    if previous and (replacing or not apply):
+        result = confirmed(admin.access({'project_id': project, 'profile': 'none', 'previous_revision': cap['revision']}))
+        require(result['drain'] == 'confirmed', 'unconfirmed')
+    if replacing:
+        mapping = {'project_id': project, 'paperclip_project_id': remote,
+                   'previous_revision': admin.mapping_revision(policy, fence)}
+        if remote:
+            mapping['paperclip_company_id'] = company
+        receipt = confirmed(admin.mapping(mapping, scoped=True))
+        if apply:
+            policy, after, linked, cap, _ = current(project)
+            require(linked == remote and pc.project_company(policy, remote) == company and after == fence
+                    and cap['profile'] == 'none' and cap['revision'] == receipt['cap_revision'], 'stale')
+    if not apply:
+        return {'state': 'confirmed', 'action': action, 'project_id': project, 'drain': 'confirmed'}
+
+    target = {'project_id': project, 'profile': choice['profile'], 'previous_revision': cap['revision']}
+    if cap['draining'] or cap['profile'] != target['profile'] or cap.get('services', []) != choice['services']:
+        options = {'services': choice['services']} if target['profile'] == 'developer' else {}
+        saved = confirmed(admin.access({**target, **options}, bundle=True))
+        target['previous_revision'] = saved['cap']['revision']
+    grant = confirmed(admin.access({**target, 'activation_revision': fence['revision']}))
+    require(grant['grant'] == 'authorized', 'unconfirmed')
+    return {'state': 'confirmed', 'action': action, 'project_id': project, 'remote': remote, 'company': company}
+
+
+def dispatch(data, *, newly_registered=False):
+    try:
+        admin.require_admin_mode()
+        if data.get('action') in ('connect', 'confirm'):
+            return connect(data)
+        if 'action' not in data:
+            return catalogue(data)
+        return change(data, newly_registered=newly_registered)
+    except Failure as exc:
+        return {'state': exc.state}
+    except ERRORS:
+        return {'state': 'unconfirmed'}

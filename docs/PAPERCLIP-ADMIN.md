@@ -4,7 +4,9 @@ The loopback DevStack panel uses its existing password-bound administrator sessi
 
 ## Read and exact Stop
 
-For a registered, mapped project, saving the limit is separate from activating the current native permit. An administrator can confirm **Aktywuj przydział Paperclip** on the project with a saved Read-only or Developer cap and open admissions. The same password-bound session, same-origin check and CSRF header apply. The controller checks both observed revisions under its lock, uses the fixed Paperclip identity and the explicitly saved native services for that project, and will not replace any active or unsettled task. An exact idle permit is not duplicated. It is boot-local and does not start a task; each native submission still needs current authenticated Paperclip authorization. A later task can use the existing permit without another click. A reboot or checkout/controller change may require reactivation; the durable cap does not itself revive permission. If the current Core updater requires terminal sessions, withdraw the grant using the supported controls before maintenance.
+Open **Rozszerzenia → Paperclip** for the execution connection, observed
+channel count, local block, active runs and history. Unknown capacity is
+shown as a dash. Use the individual project for access decisions.
 
 `GET /api/paperclip/admin/state` reports `blocked` with reason `disabled` when the protected policy is absent and the controller confirms an empty run inventory. Idle and uncertain observations report `unknown`. A verified observation requires the live worker's readiness, systemd invocation, boot-local permit, cgroup and deadline. The controller must also confirm that the protected grant and worker marker match the current integration and project binding and that the marker's cap revision still allows the grant profile. Legacy markers can still identify exact Stop targets.
 
@@ -35,71 +37,59 @@ the immediately preceding task only with matching evidence that it never
 staged the account. If confirmation remains unavailable, preserve the
 evidence for recovery and avoid submitting further work to that environment.
 
-The AI panel shows the local conversation executor separately from project
+The Paperclip panel shows the local conversation executor separately from project
 access. For Chat only, the status, history and Stop target include an explicit
 `project_id: null` and the exact session and run IDs. A missing field is invalid.
 The native session becomes visible as running after the owner confirms the
 Runner's authenticated connection and the controller checks the live unit,
 lease and permission. A local settlement says nothing about task success.
 
-## Bind a project
+## Share or change one project
 
-Create a Laravel project using SQLite or isolated MariaDB and let DevStack finish publishing its
-isolated HTTPS registration. In the existing Paperclip project panel, obtain
-the project's UUID, not the slug displayed in its address. In DevStack → AI,
-confirm **Zablokuj lokalnie i zatrzymaj sesje**, withdraw access for
-the project being changed and select the local project. In a native team
-enrollment check the prefilled organization UUID. For a different organization
-enter its UUID. Paste the project UUID from that same organization. Save
-the mapping, select **Zdejmij lokalną blokadę DevStack**, set the requested
-cap, then activate the native permit. The local DevStack controls do not pause
-or resume the separate Paperclip queue. Mapping alone does not grant filesystem
-or tool access; native Core still verifies the actual company, project, issue,
-agent and run.
+Install the matching Core and Tools 0.4.0. Select **Udostępnij w Paperclip**
+in a new Laravel project or **Paperclip** in its DevStack Tools card.
+Choose isolated HTTPS with SQLite or the isolated MariaDB socket.
+The first connection requires the Paperclip owner to approve the official
+CLI challenge in Paperclip and confirm the connection in DevStack. The
+server verifies the enrolled owner with `/api/cli-auth/me`. Only the one-use
+approval link goes to the browser. The board key stays in a root-only file
+(`/etc/devstack/paperclip-board.json`, mode 0600). Revoke the integration key
+in Paperclip to disconnect it. Never copy it into a project or a report.
 
-Saving the first mapping for another organization also enables its empty
-Chat workspace and native qualification on the enrolled environment. Verify
-the organization again before activating access. A wrong project UUID
-cannot authorize a task for another organization. To disconnect a secondary
-organization, withdraw its grants and unlink its last project when the Runner
-has finished cleanup. The original organization keeps projectless Chat.
-Do this before reverting to a Core predating multi-organization mappings.
-A mixed map cannot be read by that Core.
+Choose an organization by name. Create the matching project or explicitly
+select an existing project from that organization. Choose **Tylko odczyt**
+or **Odczyt i zapis**, select available services and confirm once. This
+never starts a task or model. The same selection applies to every supported
+agent working in this project. Paperclip owns task assignment and model choice.
 
-`POST /api/paperclip/admin/mapping` accepts `project_id`, `paperclip_project_id`
-(UUID or null to unlink) and the opaque mapping `previous_revision`. Native
-team clients also send `paperclip_company_id` on link and verify the same
-UUID on the receipt. Mixed maps require it on every link. Unlink omits it.
-The usual password-bound admin, same panel origin and
-CSRF checks apply. The protected native map changes only with a confirmed
-closed admission fence, no outstanding Paperclip work or pending cap changes,
-and no permit or non-none cap for the project being edited. Other idle native
-grants survive. The whole policy stamp and fence still guard concurrent edits.
-On the first native edit, the protected policy records the previous file stamp
-for each unchanged pair in `project_revisions`. A new pair gets the stamp of the
-policy immediately before its own edit. Relinking requires a fresh decision.
-Each binding includes both project IDs, company, API port, certificate pin
-and the native environment UUID. Legacy enrollments retain the pilot agent UUID. Fixed pilot policies retain the original global withdrawal rule. A repeated same-value result is only confirmed after
-the directory sync. The browser does not receive credentials or an
-authoritative list of remote projects from this endpoint.
+`GET /api/paperclip/admin/projects` returns the accessible directory, with
+optional `company` and local `slug`. The backend uses the witnessed private
+HTTPS ingress and the official company/project API. It validates every
+selection again before applying it. `POST` supports `connect`, `confirm`,
+`share`, `revoke` and `unlink`. The ordinary installer accepts an optional
+`paperclip` choice. The choice is kept out of the framework process.
+Only a successful registration with a ready isolated route can proceed.
+The board creates with an idempotency key scoped to company and immutable
+local registration. Retries reuse that receipt. The API never matches names
+to existing projects or deletes remote records.
 
-## Change a project cap
+A failed share leaves the new local project available. Reopen its card,
+refresh the catalogue, review the saved state and confirm the missing step.
+An interrupted installer never replays access on boot. A mapping change
+requires a confirmed project drain. An unrelated native project retains
+its binding revision. A projectless Chat lease can block a change because
+its binding includes the entire policy. No global stop is implicit.
+If the local block is active, only the operator can reopen it. The original
+low-level mapping and cap routes remain for controlled administration and
+the regression fixtures. They keep their existing admission rules.
 
-For native Runner tasks, a normal registered isolated project can use a cap
-when its DevStack ID is explicitly paired with a Paperclip project UUID in the
-existing protected policy. No particular checkout name is required and the
-mapping may be empty (deny all). A new or changed binding starts at `none` and
-needs a fresh cap and matching grant. The existing supported executor project
-requirements still apply. Legacy PC-01 workloads and their optional services
-remain restricted to the disposable fixtures.
-
-`POST /api/paperclip/admin/access` accepts exactly `project_id`, `profile`, and `previous_revision`. It uses the same administrator login, exact origin and CSRF boundary as Stop. The installed controller makes the compare-and-set decision and confirms drain when required. Native activation uses the same endpoint with an additional `activation_revision` for the observed open admission fence, without a `services` selection. Its dedicated stale exit maps to HTTP `409`. Any unsettlement, unreadable controller response or invalid receipt maps to HTTP `503`. While a validated pending change fences admission, the panel exposes `recovery_required` and the controller's exact retry profile. A failed observation supplies no writable profiles.
-
-Confirming an existing `none` cap rechecks withdrawal even if a managed grant was enrolled after the last revoke. The controller keeps the same revision and reports confirmed drain only after withdrawing any remaining managed grants and verifying cleanup. A project removed from the protected mapping is omitted from the panel. A root operator can use the protected cap read and exact controller command to narrow a previously enrolled project to `none` using its current revision. Malformed protected state requires local recovery before the controller can confirm that operation.
-
-The same access POST accepts an optional `services` field for Developer. Supply the full ordered subset of `dependencies`, `browser`, `private_mail`, `mariadb`, changing only one service at a time. Only projects with `native_workspace: true` offer native browser and mail. Fixed pilot consents remain separate. An explicit successful request returns the stored selection under `cap.services`. For a fixed pilot the controller checks the configured workload, registered fixture, and supported installed browser and tools again after validating the cap revision and before storing an increase. The Tools release stays pinned through commit. Withdrawal can proceed after browser eligibility is lost. The controller enforces the same revision and drains affected browser grants and companions on withdrawal while preserving the Developer checkout ceiling.
-
-The read reports saved `browser.consent`, observed `browser.effective`, and the exact available `browser.set_consent` actions per project. Live observation requires the exact protected browser grant, current cap and revision, registered checkout, ready workload and populated companion. During an incomplete observation it remains unknown. The fixed private Mailpit pilot uses the same revisioned project cap. Native MariaDB is separate from both pilot services. The [controller contract](PAPERCLIP-PROJECT-CAP.md) describes the protected binding, revision, and drain rules.
+**Cofnij dostęp** keeps the link. **Usuń powiązanie** withdraws access and
+removes the local mapping. Both can run when the remote board is offline.
+If Tools disappears, the project still offers revocation in Core. A new
+target starts with an empty service selection and requires explicit approval.
+A saved cap and a boot-local permit remain separate controller records.
+After a WSL restart, inspect the permit and explicitly confirm access as needed.
+Stop never rolls back writes already committed by an application or database.
 
 ## Native Laravel with isolated MariaDB
 
@@ -112,8 +102,7 @@ TCP projects, Read-only and Developer without consent get no database mount.
 
 1. With MariaDB running, choose Laravel, HTTPS and isolated MariaDB in the
    normal creation form. Verify the .test site and bind the project as above.
-2. Save **Programista**, select **Zezwól na dostęp do MariaDB projektu**,
-   save consent, then activate a fresh grant. A previous grant cannot gain
+2. Select **Odczyt i zapis** and **MariaDB projektu**, then confirm once. A previous grant cannot gain
    that socket. The protected reservation and the PHP runtime's socket must
    still match at launch. No change starts MariaDB.
 3. After the independent Runner readiness check, use a pending additive
@@ -129,7 +118,7 @@ TCP projects, Read-only and Developer without consent get no database mount.
 ## Public packages in a native Developer session
 
 Use the matching Paperclip provider and a published DevStack Tools release.
-Save **Zezwól na pobieranie zależności** separately, then activate the grant.
+Include **Publiczne zależności** in the project access selection.
 This can be combined with isolated MariaDB. The existing Programmer workspace
 provides package retrieval, certificate trust and the project Vite origin.
 Package access by itself grants neither browser nor mail. An unavailable Tools release
@@ -158,7 +147,7 @@ A successful asset build alone does not demonstrate browser HMR.
 ## Browser and private mail for the native Developer
 
 On a normal mapped project enable the browser and the private test inbox
-individually and activate the resulting grant. A missing Tools publication,
+in the same access decision. A missing Tools publication,
 unsupported Chrome or missing Mailpit blocks the corresponding selection.
 Read-only has neither service. The browser has its own profile, network and
 lifetime bound to the executor. Use the existing Playwright helper at

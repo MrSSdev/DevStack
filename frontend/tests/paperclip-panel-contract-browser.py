@@ -25,7 +25,7 @@ def app_responses():
     return {
         "/api/session": {"authenticated": True, "csrf": "panel-fixture", "password_required": True},
         "/api/state": {"services": {}, "projects": [], "preferences": {"theme": "light"}},
-        "/api/extensions": [{"id": "local-ai", "menu": {"label": "AI", "icon": "package", "order": 90}}],
+        "/api/extensions": [{"id": "local-ai", "menu": {"label": "Paperclip", "icon": "paperclip", "order": 90}}],
         "/api/notifications/poll": {"items": [], "unread": 0, "categories": [], "push_categories": []},
     }
 
@@ -91,15 +91,11 @@ def check_panel(browser, origin, width):
         page.goto(origin.rstrip("/") + "/#/extensions/local-ai")
         integration = page.get_by_role("region", name="Integracja Paperclip", exact=True)
         access = page.get_by_role("region", name="Dostęp do projektu", exact=True)
-        sessions = page.get_by_role("region", name="Sesje agentów", exact=True)
+        sessions = page.get_by_role("region", name="Sesje wykonawcze", exact=True)
         dialog = page.get_by_role("alertdialog", name="Zatrzymać tę sesję?", exact=True)
-        apply = access.get_by_role("button", name="Zleć zmianę profilu", exact=True)
-        rw = access.get_by_role("radio", name="Odczyt i zapis", exact=True)
-        confirmed = access.get_by_role("status").filter(has_text="Potwierdzony profil")
         stop = sessions.get_by_role("button", name="Zatrzymaj sesję", exact=True)
         confirm_stop = dialog.get_by_role("button", name="Potwierdź zatrzymanie", exact=True)
         expect(integration.get_by_text("Stan połączenia i blokady niedostępny.", exact=True)).to_be_visible()
-        expect(confirmed).to_have_count(0)
         expect(stop).to_have_count(0)
         with page.expect_response(lambda response: urlparse(response.url).path == STATE and response.status == 200):
             read_mode = "invalid"
@@ -115,47 +111,38 @@ def check_panel(browser, origin, width):
         expect(stop).to_have_count(0)
         read_mode = "snapshot"
         expect(integration.get_by_text("Brak aktywnych sesji", exact=True)).to_be_visible()
-        expect(integration.get_by_text("Brak potwierdzenia połączenia", exact=True)).to_be_visible()
+        expect(integration.get_by_text("Zablokowane", exact=True)).to_be_visible()
         expect(integration.get_by_text("Wstrzymane, zatrzymanie potwierdzone", exact=True)).to_be_visible()
-        expect(sessions.get_by_text("Brak sesji agentów.", exact=True)).to_be_visible()
-        access.get_by_label("Projekt", exact=True).select_option(PROJECT)
-        expect(access.get_by_role("status").filter(has_text="Zapisany limit")).to_contain_text("Stan nieznany")
-        expect(confirmed).to_have_count(0)
-        expect(apply.and_(page.locator(":enabled"))).to_have_count(0)
+        expect(sessions.get_by_text("Brak aktywnych sesji.", exact=True)).to_be_visible()
         expect(stop).to_have_count(0)
 
         # A fresh install has an open local gate but no enrolled integration.
         snapshot["admission"]["mode"] = "open"
         expect(integration.get_by_text("Brak lokalnej blokady", exact=True)).to_be_visible()
-        expect(integration.get_by_text("Brak potwierdzenia połączenia", exact=True)).to_be_visible()
+        expect(integration.get_by_text("Zablokowane", exact=True)).to_be_visible()
         snapshot["integration"] = {"state": "unknown"}
         snapshot["active"] = {"state": "unknown"}
         project["cap"] = {"profile": "developer", "revision": "stored-rw"}
         project["access"] = {"state": "unknown"}
         expect(integration.get_by_text("Brak lokalnej blokady", exact=True)).to_be_visible()
         expect(integration.get_by_text("Niepotwierdzone", exact=True)).to_be_visible()
-        expect(access.get_by_role("status").filter(has_text="Zapisany limit")).to_contain_text("Odczyt i zapis")
-        expect(confirmed).to_have_count(0)
         expect(sessions.get_by_text("Stan nieznany", exact=True)).to_be_visible()
-        expect(sessions.get_by_text("Brak sesji agentów.", exact=True)).to_have_count(0)
-        expect(apply.and_(page.locator(":enabled"))).to_have_count(0)
+        expect(sessions.get_by_text("Brak aktywnych sesji.", exact=True)).to_have_count(0)
         expect(stop).to_have_count(0)
 
         connection = integration.get_by_role("status", name="Połączenie wykonawcze Paperclip")
         snapshot["active"] = {"state": "confirmed", "runs": []}
-        expect(connection).to_contain_text("Brak świeżego sygnału podczas bezczynności")
+        expect(connection).to_contain_text("Brak potwierdzenia połączenia")
         snapshot["integration"]["channel"] = "recent"
         expect(connection).to_contain_text("Kanał ostatnio potwierdzony")
-        expect(integration.get_by_role("status", name="Gotowość modeli")).to_contain_text("Stan nieznany")
+        expect(integration.get_by_role("status", name="Gotowość modeli")).to_have_count(0)
         expect(integration.get_by_text("Brak aktywnych sesji", exact=True)).to_be_visible()
-        expect(integration.get_by_text("Environments → Test provider", exact=False)).to_be_visible()
         expect(stop).to_have_count(0)
-        expect(apply.and_(page.locator(":enabled"))).to_have_count(0)
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         snapshot["integration"]["channel"] = True
-        expect(connection).to_contain_text("Brak świeżego sygnału podczas bezczynności")
+        expect(connection).to_contain_text("Brak potwierdzenia połączenia")
         snapshot["integration"] = {"state": "verified"}
-        expect(sessions.get_by_text("Brak sesji agentów.", exact=True)).to_be_visible()
+        expect(sessions.get_by_text("Brak aktywnych sesji.", exact=True)).to_be_visible()
         expect(integration.get_by_text("Wykonanie potwierdzone", exact=True)).to_have_count(0)
 
         snapshot["admission"]["mode"] = "draining"
@@ -165,19 +152,7 @@ def check_panel(browser, origin, width):
         expect(integration.get_by_text("Wykonanie potwierdzone", exact=True)).to_be_visible()
         expect(connection).to_contain_text("Potwierdzone dla aktywnej sesji")
         expect(integration.get_by_text("Wstrzymane, zatrzymanie niepotwierdzone", exact=True)).to_be_visible()
-        expect(access.get_by_role("status").filter(has_text="Zapisany limit")).to_contain_text("Stan nieznany")
-        expect(confirmed).to_have_count(0)
-        expect(apply.and_(page.locator(":enabled"))).to_have_count(0)
 
-        # Cap writes are exercised only after a future backend advertises a known revision and allowed profiles.
-        project["cap"] = {"profile": "read-only", "revision": "confirmed-ro"}
-        project["access"] = {"state": "confirmed", "profile": "read-only"}
-        project["set_cap_profiles"] = ["none", "read-only"]
-        expect(confirmed).to_contain_text("Tylko odczyt")
-        expect(rw.and_(page.locator(":enabled"))).to_have_count(0)
-        access.get_by_role("radio", name="Brak dostępu", exact=True).check()
-        expect(apply).to_be_enabled()
-        expect(confirmed).to_contain_text("Tylko odczyt")
         expect(sessions.get_by_text(RUNS[0], exact=True)).to_be_visible()
         expect(sessions.get_by_text("Profil sesji: Tylko odczyt", exact=True)).to_be_visible()
         expect(sessions.get_by_text("Wykonawca: Paperclip Runner", exact=True)).to_be_visible()
@@ -210,8 +185,7 @@ def check_panel(browser, origin, width):
         confirm_stop.press("Enter")
         expect(sessions.get_by_text(RUNS[2], exact=True)).to_be_visible()
         expect(sessions.get_by_text(RUNS[1], exact=True)).to_have_count(0)
-        expect(sessions.get_by_role("heading", name="Sesje agentów", exact=True)).to_be_focused()
-        expect(confirmed).to_contain_text("Tylko odczyt")
+        expect(sessions.get_by_role("heading", name="Sesje wykonawcze", exact=True)).to_be_focused()
         assert stops == [({"project_id": PROJECT, "session_id": SESSION, "run_id": RUNS[1]}, "panel-fixture")]
 
         stop.press("Enter")
@@ -227,242 +201,12 @@ def check_panel(browser, origin, width):
         expect(sessions.get_by_text(RUNS[2], exact=True)).to_be_visible()
         assert len(stops) == 3 and stops[2] == stops[1]
 
-        no_access = access.get_by_role("radio", name="Brak dostępu", exact=True)
-        no_access.press("Space")
-        expect(no_access).to_be_checked()
-        apply.press("Enter")
-        expect(integration.get_by_role("alert")).to_contain_text("Nie potwierdzono cofnięcia dostępu")
-        expect(access.get_by_role("alert")).to_contain_text("Wymagane odzyskanie")
-        expect(access.get_by_role("status").filter(has_text="Zapisany limit")).to_contain_text("Tylko odczyt")
-        expect(confirmed).to_have_count(0)
-        expect(sessions.get_by_text(RUNS[2], exact=True)).to_be_visible()
-        no_access.press("Space")
-        expect(no_access).to_be_checked()
-        apply.press("Enter")
-        expect(confirmed).to_contain_text("Brak dostępu")
-        expect(sessions.get_by_text("Brak sesji agentów.", exact=True)).to_be_visible()
-        assert grant_changes == [({"project_id": PROJECT, "profile": "none", "previous_revision": "confirmed-ro"},
-                                  "panel-fixture")] * 2
-        expect(access.get_by_role("checkbox")).to_have_count(0)
         expect(page.get_by_role("button", name=re.compile("awaryjn|wyślij do modelu", re.I))).to_have_count(0)
         expect(page.get_by_label("Model", exact=True)).to_have_count(0)
         expect(page.get_by_role("textbox", name="Polecenie")).to_have_count(0)
         expect(page.get_by_text("Lokalny llama.cpp", exact=True)).to_have_count(0)
-        assert not unexpected, unexpected
-        assert not errors, errors
-
-
-def check_browser_consent(browser, origin, width):
-    with browser.new_context(viewport={"width": width, "height": 640}, is_mobile=True, has_touch=True,
-                             service_workers="block") as context:
-        page = context.new_page()
-        page.set_default_timeout(8000)
-        revisions = [f"{i:032x}" for i in range(1, 9)]
-        project = {"project_id": PROJECT, "name": "Projekt z przeglądarką", "access": {"state": "unknown"},
-                   "set_cap_profiles": ["none", "read-only", "developer"]}
-        snapshot = {"integration": {"state": "unknown"}, "projects": [project],
-                    "active": {"state": "confirmed", "runs": []}, "capabilities": {"services_write": False}}
-        shell = app_responses()
-        mutations, unexpected, errors = [], [], []
-        reply = None
-        page.on("pageerror", lambda error: errors.append(str(error)))
-
-        def observe(profile, revision, *, consent="off", effective="inactive", action=(), recovery=False):
-            project["cap"] = {"profile": profile, "revision": revisions[revision],
-                              "services": ["browser"] if profile == "developer" and consent == "on" else []}
-            project["browser"] = {"consent": consent, "effective": effective, "supported": True, "set_consent": list(action)}
-            project["access"] = {"state": "recovery_required" if recovery else "unknown"}
-            project["set_cap_profiles"] = [] if recovery else ["none", "read-only", "developer"]
-
-        def respond(route):
-            request = route.request
-            path = urlparse(request.url).path
-            if (request.method, path) == ("GET", STATE):
-                result = snapshot
-            elif (request.method, path) == ("POST", ACCESS):
-                mutations.append((request.post_data_json, request.header_value("x-csrf-token")))
-                if reply is not None:
-                    reply(route)
-                    return
-                route.fulfill(status=500, json={"ok": False})
-                return
-            elif path.startswith(("/api/ai/", "/api/paperclip/")):
-                unexpected.append((request.method, path))
-                route.fulfill(status=404, json={"ok": False})
-                return
-            else:
-                result = shell.get(path, {})
-            route.fulfill(json={"ok": True, "result": result})
-
-        def accepted(route, profile, revision, drain, services=None):
-            cap = {"profile": profile, "revision": revisions[revision]}
-            if services is not None:
-                cap["services"] = services
-            route.fulfill(json={"ok": True, "result": {"state": "confirmed", "project_id": PROJECT,
-                                                      "cap": cap, "drain": drain}})
-
-        def assert_request(profile, revision, services=None):
-            target = {"project_id": PROJECT, "profile": profile, "previous_revision": revisions[revision]}
-            if services is not None:
-                target["services"] = services
-            assert mutations[-1] == (target, "panel-fixture")
-
-        observe("developer", 0, action=("on",))
-        page.route("**/api/**", respond)
-        page.goto(origin.rstrip("/") + "/#/extensions/local-ai")
-        integration = page.get_by_role("region", name="Integracja Paperclip", exact=True)
-        access = page.get_by_role("region", name="Dostęp do projektu", exact=True)
-        checkbox = access.get_by_role("checkbox", name="Zezwól na zarządzaną przeglądarkę", exact=True)
-        saved = access.get_by_role("status").filter(has_text="Zapisana zgoda")
-        effective = access.get_by_role("status").filter(has_text="Zaobserwowane użycie")
-        apply = access.get_by_role("button", name="Zleć zmianę profilu", exact=True)
-        enable = access.get_by_role("button", name="Zapisz zgodę na przeglądarkę", exact=True)
-        disable = access.get_by_role("button", name="Cofnij zgodę na przeglądarkę", exact=True)
-        rw = access.get_by_role("radio", name="Odczyt i zapis", exact=True)
-        ro = access.get_by_role("radio", name="Tylko odczyt", exact=True)
-        saved_cap = access.get_by_role("status").filter(has_text="Zapisany limit")
-
-        # Unknown integration status permits first consent when the project is eligible.
-        expect(checkbox).to_be_visible()
-        checkbox.press("Space")
-        expect(enable).to_be_enabled()
-
-        def assert_browser_refused():
-            expect(checkbox).to_have_count(0)
-            expect(effective).to_have_count(0)
-            expect(enable).to_have_count(0)
-            expect(disable).to_have_count(0)
-            page.keyboard.press("Enter")
-            assert not mutations
-
-        observe("developer", 0, effective="active", action=("on",))
-        assert_browser_refused()
-        snapshot["integration"] = {"state": "blocked", "reason": "disabled"}
-        snapshot["admission"] = {"mode": "off", "revision": "c" * 32, "action": None}
-        observe("developer", 0, action=("on",))
-        expect(integration.get_by_text("Wstrzymane, zatrzymanie potwierdzone", exact=True)).to_be_visible()
-        expect(integration.get_by_text("Brak aktywnych sesji", exact=True)).to_be_visible()
-        expect(integration.get_by_text("Brak potwierdzenia połączenia", exact=True)).to_be_visible()
-        expect(integration.get_by_role("status", name="Gotowość modeli")).to_contain_text("Stan nieznany")
-        assert_browser_refused()
-
-        # Even a server-advertised action cannot make a read-only cap eligible.
-        snapshot["integration"] = {"state": "unknown"}
-        snapshot["admission"]["mode"] = "open"
-        observe("read-only", 0, action=("on",))
-        expect(saved_cap).to_contain_text("Tylko odczyt")
-        rw.press("Space")
-        expect(checkbox).to_have_count(0)
-        assert not mutations
-
-        def promote(route):
-            observe("developer", 1)
-            accepted(route, "developer", 1, "not_required")
-
-        reply = promote
-        apply.press("Enter")
-        expect(saved_cap).to_contain_text("Odczyt i zapis")
-        expect(apply).to_be_disabled()
-        expect(checkbox).to_have_count(0)
-        assert_request("developer", 0)
-        assert len(mutations) == 1
-
-        observe("developer", 1, action=("on",))
-        expect(checkbox).to_be_visible()
-        expect(checkbox).not_to_be_checked()
-        checkbox.press("Space")
-        expect(checkbox).to_be_focused()
-        expect(checkbox).to_be_checked()
-        expect(saved).to_contain_text("Wyłączona")
-        expect(effective).to_contain_text("Nieaktywne")
-        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-
-        observe("developer", 1)
-        expect(checkbox).to_have_count(0)
-        expect(enable).to_have_count(0)
-        expect(apply).to_be_disabled()
-        page.keyboard.press("Enter")
-        assert len(mutations) == 1
-        observe("developer", 1, action=("on",))
-        expect(checkbox).not_to_be_checked()
-        checkbox.press("Space")
-        expect(enable).to_be_enabled()
-
-        observe("developer", 2, action=("on",))
-        expect(checkbox).not_to_be_checked()
-        expect(enable).to_have_count(0)
-        expect(disable).to_be_disabled()
-        assert len(mutations) == 1
-
-        def stale(route):
-            observe("developer", 3, action=("on",))
-            route.fulfill(status=409, json={"ok": False, "result": {"state": "stale", "project_id": PROJECT}})
-
-        reply = stale
-        checkbox.press("Space")
-        enable.press("Enter")
-        expect(integration.get_by_role("alert")).to_contain_text("Nie potwierdzono zgody")
-        expect(checkbox).not_to_be_checked()
-        assert_request("developer", 2, ["browser"])
-        assert len(mutations) == 2
-
-        def enable_saved(route):
-            observe("developer", 4, consent="on", effective="unknown", action=("off",))
-            accepted(route, "developer", 4, "not_required", ["browser"])
-
-        reply = enable_saved
-        checkbox.press("Space")
-        enable.press("Enter")
-        expect(saved).to_contain_text("Włączona")
-        expect(effective).to_contain_text("Stan nieznany")
-        expect(checkbox).to_be_checked()
-        assert_request("developer", 3, ["browser"])
-        project["browser"]["effective"] = "active"
-        expect(effective.get_by_text("Aktywne", exact=True)).to_be_visible()
-
-        def missing_drain(route):
-            observe("developer", 4, consent="on", effective="unknown", action=("off",), recovery=True)
-            accepted(route, "developer", 5, "not_required", [])
-
-        reply = missing_drain
-        checkbox.press("Space")
-        disable.press("Enter")
-        expect(integration.get_by_role("alert")).to_contain_text("Nie potwierdzono cofnięcia zgody")
-        expect(access.get_by_role("alert")).to_contain_text("Wymagane odzyskanie")
-        expect(saved).to_contain_text("Włączona")
-        expect(effective).to_contain_text("Stan nieznany")
-        expect(checkbox).to_be_checked()
-        assert_request("developer", 4, [])
-
-        def recovered(route):
-            observe("developer", 5, action=("on",))
-            accepted(route, "developer", 5, "confirmed", [])
-
-        reply = recovered
-        checkbox.press("Space")
-        disable.press("Enter")
-        expect(saved).to_contain_text("Wyłączona")
-        expect(effective).to_contain_text("Nieaktywne")
-        expect(checkbox).not_to_be_checked()
-        expect(saved_cap).to_contain_text("Odczyt i zapis")
-        assert_request("developer", 4, [])
-
-        # Leaving Developer discards the browser draft and sends only the profile change.
-        def downgrade(route):
-            observe("read-only", 6)
-            accepted(route, "read-only", 6, "confirmed")
-
-        reply = downgrade
-        checkbox.press("Space")
-        expect(enable).to_be_enabled()
-        ro.press("Space")
-        expect(checkbox).to_have_count(0)
-        expect(enable).to_have_count(0)
-        apply.press("Enter")
-        expect(saved_cap).to_contain_text("Tylko odczyt")
-        expect(checkbox).to_have_count(0)
-        assert_request("read-only", 5)
-        assert len(mutations) == 6
+        expect(access).to_have_count(0)
+        assert not grant_changes
         assert not unexpected, unexpected
         assert not errors, errors
 
@@ -507,7 +251,7 @@ def check_parallel_stop(browser, origin):
             target = {key: expected[key] for key in ("project_id", "session_id", "run_id")}
             assert route.request.post_data_json == target
             route.fulfill(json={"ok": True, "result": dict(target, settlement="confirmed", outcome="stopped")})
-        expect(page.get_by_text("Brak sesji agentów.", exact=True)).to_be_visible()
+        expect(page.get_by_text("Brak aktywnych sesji.", exact=True)).to_be_visible()
 
 
 def check_stalled_refresh(browser, origin):
@@ -544,9 +288,6 @@ def check_stalled_refresh(browser, origin):
         page.route("**/api/**", respond)
         page.goto(origin.rstrip("/") + "/#/extensions/local-ai")
         integration = page.get_by_role("region", name="Integracja Paperclip", exact=True)
-        checkbox = page.get_by_role("checkbox", name="Zezwól na zarządzaną przeglądarkę", exact=True)
-        checkbox.press("Space")
-        expect(checkbox).to_be_checked()
         stop = page.get_by_role("button", name="Zatrzymaj sesję", exact=True)
         dialog = page.get_by_role("alertdialog", name="Zatrzymać tę sesję?", exact=True)
         stop.focus()
@@ -566,7 +307,6 @@ def check_stalled_refresh(browser, origin):
         expect(integration.get_by_text("Stan połączenia i blokady niedostępny.", exact=True)).to_be_visible()
         expect(dialog).to_have_count(0)
         expect(stop).to_have_count(0)
-        expect(checkbox).to_have_count(0)
         page.keyboard.press("Enter")
         assert not mutations
 
@@ -585,8 +325,6 @@ def check_stalled_refresh(browser, origin):
         expect(integration.get_by_text("Wykonanie potwierdzone", exact=True)).to_be_visible()
         expect(stop).to_be_visible()
         expect(dialog).to_have_count(0)
-        expect(checkbox).to_be_visible()
-        expect(checkbox).not_to_be_checked()
         assert not mutations
 
         # A hidden tab must not keep polling or reuse the last Stop target on return.
@@ -604,7 +342,7 @@ def check_stalled_refresh(browser, origin):
         page.clock.run_for(12500)
         expect(dialog).to_have_count(0)
         expect(stop).to_have_count(0)
-        assert len(reads) == count, 'Hidden AI tab polled Paperclip state'
+        assert len(reads) == count, 'Hidden Paperclip tab polled Paperclip state'
         snapshot["active"]["runs"] = [active_run(RUNS[2], can_stop=True)]
         with page.expect_response(lambda response: urlparse(response.url).path == STATE and response.ok):
             visibility(False)
@@ -635,16 +373,7 @@ def check_stalled_refresh(browser, origin):
         page.clock.resume()
 
         # Even an unchanged revision must not reopen an old confirmation.
-        activate = page.get_by_role("button", name="Aktywuj przydział Paperclip", exact=True)
-        grant = page.get_by_role("alertdialog", name="Aktywować przydział dla Przeglądarka?", exact=True)
-        activate.press("Enter")
-        expect(grant).to_be_visible()
-        visibility(True)
-        expect(grant).to_have_count(0)
-        visibility(False)
-        expect(activate).to_be_visible()
-        expect(grant).to_have_count(0)
-        block = page.get_by_role("button", name="Zablokuj lokalnie i zatrzymaj sesje", exact=True)
+        block = page.get_by_role("button", name="Zablokuj i zatrzymaj sesje", exact=True)
         block.press("Enter")
         expect(page.get_by_role("alertdialog")).to_be_visible()
         visibility(True)
@@ -687,8 +416,8 @@ def check_settings(browser, origin):
         recovery = "Odzyskiwanie konta Paperclip"
         opener = page.get_by_role("button", name=recovery, exact=True)
         expect(opener).to_have_count(0)
-        expect(page.get_by_role("region", name="Dostęp do projektu", exact=True)).to_be_visible()
-        expect(page.get_by_role("region", name="Sesje agentów", exact=True)).to_be_visible()
+        expect(page.get_by_role("region", name="Dostęp do projektu", exact=True)).to_have_count(0)
+        expect(page.get_by_role("region", name="Sesje wykonawcze", exact=True)).to_be_visible()
         page.goto(origin.rstrip("/") + "/#/settings/access")
         expect(page.get_by_role("button", name="Dostęp", exact=True)).to_have_attribute("aria-pressed", "true")
         unavailable = "Odzyskiwanie konta Paperclip jest niedostępne w tej instalacji."
@@ -818,17 +547,179 @@ def check_owner_recovery(browser, origin):
         assert len(requests) == 3
 
 
+def check_projects(browser, origin, width, theme):
+    import json
+    from pathlib import Path
+    from urllib.parse import parse_qs
+
+    cards = json.loads((Path(__file__).resolve().parents[2] /
+                        "extensions/devstack-tools/project-cards.json").read_text())["cards"]
+    shell = app_responses()
+    shell["/api/extensions"].append({"id": "qwen", "menu": {"label": "Qwen", "icon": "cpu", "order": 91}})
+    local = {"slug": "demo", "name": "Demo", "path": "/projects/demo", "webroot": "public", "engine": "laravel",
+             "domain": "demo.test", "https": True, "local_mail": False, "database": False, "engine_status": "ready"}
+    shell["/api/state"].update(projects=[local], preferences={"theme": theme}, engine_access_allowed=True,
+        engines={"laravel": {"label": "Laravel", "default_option": "none", "option_label": "Starter",
+            "webroot": "public", "database_options": [{"id": "sqlite", "label": "SQLite"}]}})
+    shell["/api/engines/laravel"] = {"installed": "1.0", "starter_kits": [{"id": "none", "label": "Blade"}],
+                                   "installer_options": []}
+    shell["/api/qwen"] = {"state": "ready", "models": ["Model testowy"], "slots": {"busy": 1, "total": 1}}
+    extension = {"id": "devstack-tools", "build": "test", "cards": cards, "automatic": True,
+                 "local_mail": False, "mailpit": "active", "tools": [
+                     {"id": name, "ready": True, "installed": True}
+                     for name in ("playwright-test", "playwright-cli", "devstack-mail")],
+                 "instructions": [], "project": {"id": PROJECT, "automatic": True, "status": "linked",
+                    "conflicts": [], "manual": [], "results": {}, "wanted": {}}}
+    companies = [{"id": rid, "prefix": f"OR{i}", "name": f"Firma {i}", "revision": str(i) * 64}
+                 for i, rid in enumerate(RUNS[:2])]
+    row = {"id": RUNS[2], "name": "Istniejący", "revision": "4" * 64}
+    state = {"state": "ready", "revision": "a" * 64, "companies": companies, "gate": "open", "eligible": True,
+             "supported": ["dependencies", "browser", "private_mail", "mariadb"]}
+    mutations, errors = [], []
+    installed = True
+    with browser.new_context(viewport={"width": width, "height": 720}, is_mobile=True, has_touch=True,
+                             color_scheme=theme, service_workers="block") as context:
+        page = context.new_page()
+        page.set_default_timeout(6000)
+        page.on("pageerror", lambda error: errors.append(str(error)))
+
+        def respond(route):
+            request = route.request
+            url = urlparse(request.url)
+            result = shell.get(url.path, {})
+            if url.path.startswith("/api/extensions/project-cards"):
+                result = {"extensions": [extension] if installed else []}
+            if url.path == "/api/paperclip/admin/projects":
+                query = parse_qs(url.query)
+                company = query.get("company", [state.get("company")])[0]
+                result = dict(state, selected=company, projects=[row] if company == RUNS[1] else [])
+                if "company" not in query and state.get("remote") and state["remote"] != row["id"]:
+                    result["state"] = "missing"
+                if "slug" in query:
+                    assert query["slug"] == ["demo"]
+                    result.update(project_id=PROJECT)
+            if request.method == "POST" and not url.path.startswith("/api/notifications/"):
+                assert request.header_value("x-csrf-token") == "panel-fixture"
+                data = request.post_data_json
+                mutations.append((url.path, data))
+                if url.path == "/api/projects":
+                    result = {"message": "Test", "job_id": "e" * 32}
+                else:
+                    assert url.path == "/api/paperclip/admin/projects" and data["project_id"] == PROJECT
+                    if data["action"] == "share":
+                        choice = data["choice"]
+                        state.update(remote=choice["remote"], company=choice["company"], grant="authorized",
+                                     revision="b" * 64 if choice["revision"] == "a"*64 else "c" * 64,
+                                     cap={"profile": choice["profile"], "services": choice["services"], "draining": False})
+                    else:
+                        assert data["action"] == "revoke" and data["revision"] == "c" * 64
+                        state.update(grant="inactive", cap={"profile": "none", "services": [], "draining": False})
+                    result = {"state": "confirmed", "action": data["action"], "project_id": PROJECT, "drain": "confirmed"}
+            route.fulfill(json={"ok": True, "result": result})
+
+        page.route("**/api/**", respond)
+        base = origin.rstrip("/") + "/#/"
+        page.goto(base + "new")
+        switch = page.get_by_role("switch", name="Udostępnij w Paperclip")
+        expect(switch).not_to_be_checked()
+        page.get_by_label("Nazwa projektu", exact=True).fill("Nowy")
+        page.get_by_label("Framework", exact=True).select_option("laravel")
+        page.get_by_label("Baza danych", exact=True).select_option("sqlite")
+        switch.tap()
+        organization = page.get_by_role("combobox", name="Organizacja")
+        organization.select_option(RUNS[0])
+        expect(page.get_by_role("combobox", name="Projekt Paperclip", exact=True)).to_have_value("create")
+        expect(page.get_by_text("Firma 0 · Nowy")).to_be_visible()
+        expect(page.get_by_label("MariaDB projektu", exact=False)).to_be_disabled()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        page.locator("#new-project-form").get_by_role("button", name="Utwórz projekt", exact=True).tap()
+        page.wait_for_timeout(250)
+        assert mutations[0][0] == "/api/projects"
+        assert mutations[0][1]["paperclip"] == {"company": RUNS[0], "company_revision": "0"*64, "revision": "a"*64,
+            "remote": None, "remote_revision": None, "profile": "read-only", "services": []}
+
+        page.goto(base + "project/demo")
+        tools = page.get_by_role("region", name="DevStack Tools")
+        mail = tools.get_by_role("button", name=re.compile("^Poczta testowa"))
+        browser_tool = tools.get_by_role("button", name=re.compile("^Testy przeglądarkowe"))
+        share = tools.get_by_role("button", name=re.compile("^Paperclip"))
+        for badge in (mail, browser_tool, share):
+            expect(badge).to_have_attribute("aria-expanded", "false")
+        mail.tap()
+        expect(tools.get_by_text("Mailpit · Działa")).to_be_visible()
+        expect(tools.get_by_text("Lokalna poczta · Nie skonfigurowano dla projektu")).to_be_visible()
+        browser_tool.tap()
+        expect(mail).to_have_attribute("aria-expanded", "false")
+        expect(tools.get_by_text("Chromium · Dostępny")).to_be_visible()
+        browser_tool.tap()
+        expect(browser_tool).to_have_attribute("aria-expanded", "false")
+        share.tap()
+        organization.select_option(RUNS[0])
+        page.get_by_role("combobox", name="Projekt Paperclip", exact=True).select_option("link")
+        target = page.get_by_label("Istniejący projekt Paperclip", exact=True)
+        expect(target).to_contain_text("Brak projektów")
+        organization.select_option(RUNS[1])
+        page.get_by_role("combobox", name="Projekt Paperclip", exact=True).select_option("link")
+        expect(target).to_have_value("")
+        target.select_option(RUNS[2])
+        page.get_by_label("Maksymalny dostęp").select_option("developer")
+        page.get_by_label("Testy przeglądarkowe · Chromium", exact=False).check()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        assert len(mutations) == 1
+        page.get_by_role("button", name="Zapisz i udostępnij").press("Enter")
+        expect(tools.get_by_role("link", name="Otwórz projekt w Paperclip")).to_have_attribute(
+            "href", "https://paperclip.local/OR1/projects/" + RUNS[2])
+        assert mutations[1][1]["choice"] == {"company": RUNS[1], "company_revision": "1"*64, "revision": "a"*64,
+            "remote": RUNS[2], "remote_revision": "4"*64, "profile": "developer", "services": ["browser"]}
+        tools.get_by_role("button", name="Zmień powiązanie").tap()
+        expect(page.get_by_label("Maksymalny dostęp")).to_have_value("read-only")
+        expect(organization).to_have_value("")
+        # A deleted remote can be replaced in the same organization without
+        # unlinking first or inheriting the old project's write access.
+        row = {"id": "40000000-0000-4000-8000-000000000004", "name": "Inny", "revision": "5" * 64}
+        page.reload()
+        share.tap()
+        expect(tools.get_by_text("Projekt lub organizacja są niedostępne")).to_be_visible()
+        tools.get_by_role("button", name="Zmień powiązanie").tap()
+        with page.expect_request(lambda r: "company=" + RUNS[1] in r.url and "slug=demo" in r.url):
+            organization.select_option(RUNS[1])
+        page.get_by_role("combobox", name="Projekt Paperclip", exact=True).select_option("link")
+        target.select_option(row["id"])
+        expect(page.get_by_label("Maksymalny dostęp")).to_have_value("read-only")
+        expect(page.get_by_label("Testy przeglądarkowe · Chromium", exact=False)).not_to_be_checked()
+        assert len(mutations) == 2
+        page.get_by_role("button", name="Zapisz i udostępnij").press("Enter")
+        expect(tools.get_by_role("link", name="Otwórz projekt w Paperclip")).to_have_attribute(
+            "href", "https://paperclip.local/OR1/projects/" + row["id"])
+        assert mutations[2][1]["choice"] == {"company": RUNS[1], "company_revision": "1"*64, "revision": "b"*64,
+            "remote": row["id"], "remote_revision": "5"*64, "profile": "read-only", "services": []}
+        installed = False
+        state["state"] = "offline"
+        page.reload()
+        expect(tools).to_have_count(0)
+        page.get_by_role("button", name="Cofnij dostęp").tap()
+        page.get_by_role("button", name="Potwierdź", exact=True).tap()
+        expect(page.get_by_text("Bez dostępu · Brak przydziału")).to_be_visible()
+        page.goto(base + "extensions/qwen")
+        expect(page.get_by_text("W trakcie pracy")).to_be_visible()
+        expect(page.get_by_text("Zatrzymaj Qwen", exact=True)).to_have_count(0)
+        assert len(mutations) == 4 and not errors, (mutations, errors)
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        assert page.evaluate("document.documentElement.classList.contains('dark')") == (theme == "dark")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--origin", required=True, help="Origin serving the implemented Paperclip panel")
     parser.add_argument("--chromium", default="/usr/bin/chromium")
     args = parser.parse_args()
     with sync_playwright() as playwright, playwright.chromium.launch(executable_path=args.chromium) as browser:
+        for width, theme in ((320, "dark"), (390, "light")):
+            check_projects(browser, args.origin, width, theme)
+            print(f"PASS project sharing, Tools, emergency revoke and Qwen at {width}px ({theme})")
         for width in (320, 360):
             check_panel(browser, args.origin, width)
-            print(f"PASS Paperclip panel contract at {width}px, including replacement, exact Stop and revoke")
-            check_browser_consent(browser, args.origin, width)
-            print(f"PASS Paperclip browser consent at {width}px, including keyboard, revisions, drain and downgrade")
+            print(f"PASS Paperclip panel contract at {width}px, including replacement and exact Stop")
         check_settings(browser, args.origin)
         print("PASS Access settings keyboard and touch, exact local link and no administrative mutations")
         check_owner_recovery(browser, args.origin)

@@ -63,7 +63,7 @@ def check_panel(browser, origin, width, height, theme, output):
     expect(providers.get_by_text("Stan nieznany")).to_be_visible()
     check_layout(page)
     access = page.get_by_role("region", name="Dostęp do projektu")
-    sessions = page.get_by_role("region", name="Sesje agentów")
+    sessions = page.get_by_role("region", name="Sesje wykonawcze")
     access_box, session_box = access.bounding_box(), sessions.bounding_box()
     if width < 1280:
         assert session_box["y"] >= access_box["y"] + access_box["height"]
@@ -167,7 +167,7 @@ def check_stop_refresh(browser, origin, width, height, theme):
     page = context.new_page()
     for outcome in ("finished", "removed"):
         page.goto(origin + "/tests/ai-panel/?theme=" + theme)
-        sessions = page.get_by_role("region", name="Sesje agentów")
+        sessions = page.get_by_role("region", name="Sesje wykonawcze")
         row = sessions.get_by_role("listitem").filter(has_text="session-alpha")
         row.get_by_role("button", name="Zatrzymaj sesję").click()
         dialog = page.get_by_role("alertdialog", name="Zatrzymać tę sesję?")
@@ -181,7 +181,7 @@ def check_stop_refresh(browser, origin, width, height, theme):
             expect(row.get_by_role("heading", name="Agent A")).to_be_focused()
         else:
             expect(row).to_have_count(0)
-            expect(sessions.get_by_role("heading", name="Sesje agentów")).to_be_focused()
+            expect(sessions.get_by_role("heading", name="Sesje wykonawcze")).to_be_focused()
         page.keyboard.press("Enter")
         assert page.evaluate("aiPanelFixture.stopRequests") == []
     context.close()

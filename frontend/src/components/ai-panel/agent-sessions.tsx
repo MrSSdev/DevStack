@@ -120,7 +120,7 @@ function SessionHistory() {
         <p>{row.outcome === 'recovery_required' ? 'Sprzątanie niepotwierdzone' :
           'Sprzątanie potwierdzone · ' + new Date(row.recorded_at).toLocaleString('pl-PL')}</p>
         {row.project_id === null ? <p>Paperclip Chat · bez dostępu do projektów</p> :
-          <p>Projekt <code>{row.project_id}</code></p>}
+          <p>Sesja projektowa</p>}
         <p>Sesja <code>{row.session_id}</code></p>
         <p>Uruchomienie <code>{row.run_id}</code></p>
       </li>)}</ul>}
@@ -139,7 +139,6 @@ export function AgentSessions({ sessions, onRequestStop }: AgentSessionsProps) {
 
   useLayoutEffect(() => {
     if (selected && !target) setSelected(null)
-    if (sessions.state !== 'ready' && history) setHistory(false)
   }, [selected, target, sessions.state, history])
 
   function select(session: AiSession, focus: StopFocus) {
@@ -158,13 +157,15 @@ export function AgentSessions({ sessions, onRequestStop }: AgentSessionsProps) {
 
   return <section aria-labelledby={titleId} className="min-w-0">
     <Card>
-      <CardHeader><CardTitle ref={title} id={titleId} aria-level={2} tabIndex={-1}>Sesje agentów</CardTitle></CardHeader>
+      <CardHeader><CardTitle ref={title} id={titleId} aria-level={2} tabIndex={-1}>Sesje wykonawcze</CardTitle></CardHeader>
       <CardContent>
-        {sessions.state === 'ready' && <Button type="button" variant="outline" size="sm" className="mb-3" onClick={() => setHistory(!history)}>
-          {history ? 'Pokaż aktywne sesje' : 'Historia sesji'}
-        </Button>}
-        {sessions.state !== 'ready' ? <ReadNotice read={sessions} /> : history ? <SessionHistory /> : sessions.value.length === 0
-          ? <PanelMessage>Brak sesji agentów.</PanelMessage>
+        <div className="mb-3 flex flex-wrap gap-1">
+          {['Aktywne', 'Historia'].map((label, index) => <Button key={label} type="button" size="sm"
+            aria-pressed={history === !!index} variant={history === !!index ? 'default' : 'outline'}
+            onClick={() => { setSelected(null); setHistory(!!index) }}>{label}</Button>)}
+        </div>
+        {history ? <SessionHistory /> : sessions.state !== 'ready' ? <ReadNotice read={sessions} /> : sessions.value.length === 0
+          ? <PanelMessage>Brak aktywnych sesji.</PanelMessage>
           : <ul className="divide-y">
             {sessions.value.map(session => <SessionRow key={sessionKey(session)} session={session} onSelect={onRequestStop && select} />)}
           </ul>}

@@ -1,4 +1,5 @@
 """Fixed project tools. Execution occurs inside the registered Bubblewrap session."""
+import fcntl
 import json
 import os
 import re
@@ -55,7 +56,38 @@ def validate(name, args, profile):
         raise ValueError('Expected a test name')
 
 
-def file_action(name, args):
+def publish_edit(parent, source, fd, leaf, directories, receipt):
+    # The controller owns the output descriptor and drains the worker under
+    # this same lock. A Stop either precedes publication or waits for rename.
+    tmp = '.ai-edit-' + os.urandom(16).hex()
+    if receipt is not None:
+        fcntl.flock(receipt, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        if receipt is not None:
+            info = os.fstat(parent)
+            pending = json.dumps([directories, tmp, info.st_dev, info.st_ino, os.fstat(fd).st_ino]).encode()
+            offset = os.fstat(receipt).st_size
+            if offset >= 4096 or os.pwrite(receipt, pending, 4096) != len(pending):
+                raise ValueError('Unconfirmed edit receipt')
+            os.fsync(receipt)
+        os.link(source, tmp, dst_dir_fd=parent, follow_symlinks=True)
+        try:
+            os.replace(tmp, leaf, src_dir_fd=parent, dst_dir_fd=parent)
+        except BaseException:
+            pending = os.stat(tmp, dir_fd=parent, follow_symlinks=False)
+            if os.path.samestat(os.fstat(fd), pending):
+                os.unlink(tmp, dir_fd=parent)
+            raise
+        os.fsync(parent)
+        if receipt is not None:
+            os.ftruncate(receipt, offset)
+            os.fsync(receipt)
+    finally:
+        if receipt is not None:
+            fcntl.flock(receipt, fcntl.LOCK_UN)
+
+
+def file_action(name, args, *, receipt=None):
     components = args['path'].split('/')
     directory = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     with ExitStack() as handles:
@@ -75,26 +107,34 @@ def file_action(name, args):
                     raise ValueError('Project read exceeds the text limit')
                 return data.decode()
         mode = 0o600
+        previous = None
         try:
             info = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
             if not stat.S_ISREG(info.st_mode):
                 raise ValueError('Expected a project file')
+            previous = info
             mode = stat.S_IMODE(info.st_mode) & 0o777
         except FileNotFoundError:
             pass
-        # Rename within the pinned directory. Never truncate a symlink or another hard link.
-        tmp = '.ai-edit-' + os.urandom(16).hex()
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
-        try:
-            with os.fdopen(fd, 'wb') as file:
-                file.write(args['content'].encode())
-                os.fchmod(fd, mode)
-            os.replace(tmp, leaf, src_dir_fd=parent, dst_dir_fd=parent)
-        finally:
-            try:
-                os.unlink(tmp, dir_fd=parent)
-            except FileNotFoundError:
-                pass
+        # No pathname (and no cleanup after SIGKILL) while writing the content.
+        # Fail closed on filesystems without O_TMPFILE instead of staging in /tmp.
+        fd = os.open('.', os.O_WRONLY | os.O_TMPFILE, 0o600, dir_fd=parent)
+        with os.fdopen(fd, 'wb') as file:
+            file.write(args['content'].encode())
+            file.flush()
+            os.fchmod(fd, mode)
+            os.fsync(fd)
+            source = '/proc/self/fd/' + str(fd)
+            if previous is None:
+                # A concurrent creator wins. Never replace their file.
+                os.link(source, leaf, dst_dir_fd=parent, follow_symlinks=True)
+            else:
+                current = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
+                if not os.path.samestat(previous, current) or current.st_ctime_ns != previous.st_ctime_ns:
+                    raise ValueError('Project file changed during edit')
+                publish_edit(parent, source, fd, leaf, components[:-1], receipt)
+            if previous is None:
+                os.fsync(parent)
         return 'saved'
 
 
@@ -151,9 +191,9 @@ def visit_homepage(argv, request):
             server.wait()
 
 
-def execute_one(name, args):
+def execute_one(name, args, *, receipt=None):
     if name in ('project_read', 'project_write'):
-        return file_action(name, args)
+        return file_action(name, args, receipt=receipt)
     if name == 'project_browser':
         return open_project()
     argv = ['/usr/bin/npm', 'run', 'build'] if name == 'project_build' else ['/usr/bin/php', 'artisan', 'test']
@@ -164,7 +204,7 @@ def execute_one(name, args):
     return 'passed'
 
 
-def execute(batch, profile):
+def execute(batch, profile, *, receipt=None):
     if os.getuid() == 0 or Path.cwd() != Path('/workspace'):
         raise ValueError('Managed project session required')
     if profile == 'read-only' and not os.statvfs('.').f_flag & os.ST_RDONLY:
@@ -176,7 +216,7 @@ def execute(batch, profile):
     results = []
     for name, args in batch:
         try:
-            result = execute_one(name, args)
+            result = execute_one(name, args, receipt=receipt)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             raise ToolFailed(name) from exc
         results.append({'tool': name, 'result': result})
@@ -208,8 +248,29 @@ def read_worker():
             channel.sendall(struct.pack('!Ii', 0, status))
 
 
+def paperclip_worker(profile):
+    # This is the existing private worker lease. The checkout receives only
+    # validated tool requests. No model connection, API credential or shell.
+    if (os.getuid() == 0 or profile not in ('read-only', 'developer') or Path.cwd() != Path('/workspace')
+            or bool(os.statvfs('.').f_flag & os.ST_RDONLY) != (profile == 'read-only')):
+        raise ValueError('Unexpected checkout')
+    with socket.socket(fileno=os.dup(0)) as channel, channel.makefile('rb') as stream:
+        print('ready', os.getuid(), os.getgid(), flush=True)
+        channel.sendall(b'+')
+        while line := stream.readline(32770):
+            if not line.endswith(b'\n') or len(line) > 32769:
+                raise ValueError('Invalid tool request')
+            try:
+                reply = execute(json.loads(line), profile, receipt=1)
+            except ToolFailed as exc:
+                reply = json.dumps({'failed': exc.status}).encode()
+            channel.sendall(reply + b'\n')
+
+
 if __name__ == '__main__':
-    if sys.argv[1:] == ['read']:
+    if len(sys.argv) == 3 and sys.argv[1] == 'paperclip':
+        paperclip_worker(sys.argv[2])
+    elif sys.argv[1:] == ['read']:
         read_worker()
     elif len(sys.argv) == 2:
         try:

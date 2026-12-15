@@ -48,13 +48,15 @@ BROWSER_PROOF = 'fixture homepage title verified'
 MAIL_MODE = 'private-mail'
 MAIL_PROOF = 'private test message verified'
 SERVICE_WORKLOADS = {BROWSER_MODE: 'browser', MAIL_MODE: 'private_mail'}
+QWEN_MODE = 'qwen-process'
+QWEN_PROOF = 'Local model response and worker settlement'
 CODEX_MODE = 'codex-fixture'
 CODEX_SUBSCRIPTION = 'codex-subscription'
 CODEX_MODES = {CODEX_MODE, CODEX_SUBSCRIPTION}
 SUBSCRIPTION_PROOF = 'Stock ChatGPT subscription turn and executor stdout verified'
 CODEX_PROOF = 'Codex read, edit, application test and stock output stream verified'
 OPERATIONS = {'late write verified', 'write denied (EROFS)', 'create, edit and delete verified',
-              BROWSER_PROOF, MAIL_PROOF, CODEX_PROOF, SUBSCRIPTION_PROOF}
+              BROWSER_PROOF, MAIL_PROOF, CODEX_PROOF, SUBSCRIPTION_PROOF, QWEN_PROOF}
 
 
 def worker_seconds(mode):
@@ -197,13 +199,15 @@ def load_policy():
     return policy
 
 
-def token_shape(request, policy):
+def token_shape(request, policy, *, team=False):
     if set(request) != {'company_id', 'agent_id', 'run_id', 'token'}:
         raise Refused('Invalid Paperclip request')
     company, agent, run = (uuid(request[key]) for key in ('company_id', 'agent_id', 'run_id'))
     token = request['token']
     match = TOKEN.fullmatch(token) if isinstance(token, str) and len(token) <= 4096 else None
-    if not match or (company, agent) != (policy['company_id'], policy.get('agent_id')):
+    enrolled = ('native_environment_id' in policy and company_enrolled(policy, company) if team else
+                (company, agent) == (policy['company_id'], policy.get('agent_id')))
+    if not match or not enrolled:
         raise Refused('Expected the configured Process identity')
     header, claims = (json_object(base64.urlsafe_b64decode(part + '=' * (-len(part) % 4)))
                       for part in match.groups())
@@ -220,6 +224,9 @@ def token_shape(request, policy):
 
 
 class PaperclipAPI:
+    commit = PAPERCLIP_SHA
+    arguments = ARGS
+
     def __init__(self, policy, request):
         self.policy = policy
         self.company, self.agent, self.run = token_shape(request, policy)
@@ -272,12 +279,12 @@ class PaperclipAPI:
     def active_issue(self, *, deadline=None, max_age=RUN_ADMISSION_SECONDS):
         health = self.call('health', deadline=deadline)
         if tuple(health.get(k) for k in ('status', 'commit', 'deploymentMode', 'deploymentExposure')) != (
-                'ok', PAPERCLIP_SHA, 'authenticated', 'private'):
+                'ok', self.commit, 'authenticated', 'private'):
             raise Refused('Expected the pinned private Paperclip instance')
         agent = self.call('agents/me', deadline=deadline)
         command = agent.get('adapterConfig')
         if ((agent.get('id'), agent.get('companyId'), agent.get('adapterType')) != (self.agent, self.company, 'process')
-                or not isinstance(command, dict) or command.get('command') != COMMAND or command.get('args') != ARGS):
+                or not isinstance(command, dict) or command.get('command') != COMMAND or command.get('args') != self.arguments):
             raise Refused('Unexpected Process configuration')
         run = self.call('heartbeat-runs/' + self.run, deadline=deadline)
         if (tuple(run.get(k) for k in ('id', 'agentId', 'companyId', 'status', 'scopeKind', 'runtimeMode'))
@@ -1142,7 +1149,7 @@ def run_probe(conn, api, binding, admission_revision=None):
     return result
 
 
-def serve(conn, expected_uid):
+def serve(conn, expected_uid, *, qwen=False):
     if expected_uid == 0 or peer_uid(conn) != expected_uid:
         raise Refused('Unexpected local Paperclip peer')
     conn.settimeout(5)
@@ -1163,6 +1170,9 @@ def serve(conn, expected_uid):
 
     request = json_object(line)
     admission_revision = require_open()
+    if qwen:
+        from paperclip_qwen import serve_run
+        return serve_run(conn, request, admission_revision)
     api = PaperclipAPI(load_policy(), request)
     binding = api.active_context()
     receipt = run_probe(conn, api, binding, admission_revision)
@@ -1171,14 +1181,14 @@ def serve(conn, expected_uid):
         conn.sendall(json.dumps(receipt, ensure_ascii=True).encode('ascii') + b'\n')
 
 
-def wrapper(environ):
+def wrapper(environ, *, qwen=False):
     request = {field: environ.get(variable) for field, variable in (
         ('company_id', 'PAPERCLIP_COMPANY_ID'), ('agent_id', 'PAPERCLIP_AGENT_ID'),
         ('run_id', 'PAPERCLIP_RUN_ID'), ('token', 'PAPERCLIP_API_KEY'))}
     if not all(isinstance(value, str) and 0 < len(value) <= 4096 for value in request.values()):
         raise Refused('Missing Paperclip Process environment')
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-        conn.settimeout(WRAPPER_SECONDS)
+        conn.settimeout(930 if qwen else WRAPPER_SECONDS)
         conn.connect(SOCKET)
         if peer_uid(conn) != 0:
             raise Refused('Unexpected DevStack socket owner')
@@ -1186,6 +1196,14 @@ def wrapper(environ):
         with conn.makefile('rb') as stream:
             result = json_object(stream.readline(1024))
     outcome = result.get('outcome')
+    if qwen:
+        if outcome == 'passed':
+            uuid(result.get('comment_id'))
+            print('DevStack Qwen · wynik przekazano do zadania', flush=True)
+            return 0
+        print('DevStack Qwen · ' + ('model niedostępny lub zajęty' if outcome == 'unavailable'
+                                  else 'wykonanie przerwane lub niepotwierdzone'), file=sys.stderr, flush=True)
+        return 1
     if outcome not in OUTCOMES:
         raise Refused('No confirmed synthetic receipt')
     uuid(result.get('comment_id'))
@@ -1195,7 +1213,7 @@ def wrapper(environ):
 
 def main():
     try:
-        if sys.argv[1:] == ['serve'] and os.geteuid() == 0 and sys.flags.isolated and sys.flags.no_site:
+        if sys.argv[1:] in (['serve'], ['serve-qwen']) and os.geteuid() == 0 and sys.flags.isolated and sys.flags.no_site:
             import pwd
 
             sys.path.append(str(Path(__file__).absolute().parent))
@@ -1205,12 +1223,20 @@ def main():
 
             sessions.check_installation()
             with socket.socket(fileno=os.dup(0)) as conn:
-                serve(conn, pwd.getpwnam(ACCOUNT).pw_uid)
+                if sys.argv[1:] == ['serve-qwen']:
+                    serve(conn, pwd.getpwnam('paperclip-sdk-check').pw_uid, qwen=True)
+                else:
+                    serve(conn, pwd.getpwnam(ACCOUNT).pw_uid)
             return 0
+        if sys.argv[1:] == ['qwen'] and os.geteuid() != 0:
+            return wrapper(os.environ, qwen=True)
         if not sys.argv[1:] and os.geteuid() != 0:
             return wrapper(os.environ)
     except Exception:
         pass
+    if sys.argv[1:] in (['qwen'], ['serve-qwen']):
+        print('DevStack Qwen · nie potwierdzono sesji lub dostępu do modelu', file=sys.stderr, flush=True)
+        return 1
     # Neither Paperclip nor the service journal should receive endpoint
     # details, tokens, project file contents, or response/exception bodies.
     print('DevStack synthetic PC-01: refused or unconfirmed', file=sys.stderr, flush=True)

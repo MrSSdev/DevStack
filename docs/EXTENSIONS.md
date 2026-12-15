@@ -72,13 +72,23 @@ a stable `id`, plain `title`, a known `icon`, sort `order`, `slot`,
 section alongside the project's local-mail setting. An empty slot occupies
 no space. A section declares its `id`, accessible `label`, typed `kind`, and
 an `operations` subset of those permitted by the extension's base manifest.
-Contract 1 currently renders `instructions` sections. Additional section
-kinds and locations require an explicit Core implementation. [Tools example](../extensions/devstack-tools/project-cards.json)
+The `project-create` slot accepts one `paperclip` section with no prerequisites
+or extension operations. Core reads it at `GET /api/extensions/project-cards`.
+The slug-specific route still supplies existing project cards. Tools 0.4.0
+combines `browser`, `mail`, `paperclip` and `instructions` in the same card.
+Only the instruction section may declare operations. The other sections select
+fixed Core views. Neither the execution policy nor any API key is part of the
+manifest. [Tools example](../extensions/devstack-tools/project-cards.json)
+
+The browser and mail buttons report installation, runtime and project
+configuration separately from the instruction links. Mail remains visible
+when local delivery is disabled. Local Mailpit is separate from the private
+inbox of a Paperclip session. **Automatycznie** controls only instructions.
+With Tools absent, disabled or rolled back, Core keeps the global block,
+exact Stop and a project-level revoke for existing assignments.
 
 Cards reuse the instruction registry, queue, notifications and controls in the
-global Projects view. The initial display is a compact title with controls and
-a list of instruction names with status icons. Details such as selection
-reasons and timestamps are available on demand. Preview and mutations are
+global Projects view. Instruction previews and mutations are
 bound to the active card, its supported capabilities and the current project
 registration ID. The project API checks these again after a rollback or a
 project's re-registration. Card metadata never declares paths, endpoints or

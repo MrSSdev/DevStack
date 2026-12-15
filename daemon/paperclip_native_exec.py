@@ -585,7 +585,7 @@ def checkout_command(view_fd, filter_fd, *, readonly, mariadb_fd=None):
     }, extra_mounts=mounts, developer_tmp=not readonly)
 
 
-def prepare_checkout(resources, view_fd, mapping, marker, *, readonly, mariadb_fd=None, workspace=None):
+def prepare_checkout(resources, view_fd, mapping, marker, *, readonly, mariadb_fd=None, workspace=None, tool_endpoint=None):
     from types import SimpleNamespace
     from paperclip_pc01 import require_worker_window
     from project_executor import DEVELOPER_FILE_BYTES, EXECUTOR_FILE_BYTES, drop_credentials, socket_filter
@@ -597,11 +597,28 @@ def prepare_checkout(resources, view_fd, mapping, marker, *, readonly, mariadb_f
     pinned = SimpleNamespace(fds=[view])
     if mariadb_fd is not None:
         pinned.fds.append(mariadb_fd)
+    tools = tool_endpoint is not None
+    if tools:
+        from paperclip_pc01 import QWEN_MODE
+        from project_workspace import file_data
+        if marker['mode'] != QWEN_MODE or readonly and mariadb_fd is not None:
+            raise ValueError('Unexpected tool lease')
+        source = file_data(Path(__file__).with_name('ai_project_tools.py').read_text(), pinned)
+        resources.callback(os.close, int(source))
+        mounts = mariadb_mounts(mariadb_fd) if mariadb_fd is not None else ()
     if workspace is None:
         filter_fd = socket_filter()
         resources.callback(os.close, filter_fd)
         pinned.fds.append(filter_fd)
-        command = checkout_command(view, filter_fd, readonly=readonly, mariadb_fd=mariadb_fd)
+        if tools:
+            from project_executor import sandbox_argv
+            command = sandbox_argv(view, None, source, filter_fd, {
+                'profile': 'read' if readonly else 'write-cli',
+                'argv': ['/usr/bin/python3', '-I', '-S', '/run/devstack-proof.py', 'paperclip',
+                         'read-only' if readonly else 'developer'],
+            }, extra_mounts=mounts, developer_tmp=not readonly)
+        else:
+            command = checkout_command(view, filter_fd, readonly=readonly, mariadb_fd=mariadb_fd)
     else:
         from project_workspace import prepare_network, workspace_args
         from project_browser import start_browser
@@ -610,7 +627,10 @@ def prepare_checkout(resources, view_fd, mapping, marker, *, readonly, mariadb_f
         if (readonly or release is None or lock is None
                 or not set(services).intersection({'dependencies', 'browser', 'private_mail'})):
             raise ValueError('Developer Tools are unavailable')
-        mounts = checkout_mounts(False, mariadb_fd)
+        if tools:
+            mounts = (*mounts, '--ro-bind-data', source, '/run/programmer/project-tools.py')
+        else:
+            mounts = checkout_mounts(False, mariadb_fd)
         domain = binding['routing'][0]
         net, package_cert = prepare_network(mapping, Path(binding['path']).name, domain, lock, work,
                                            browser='browser' in services, dependencies='dependencies' in services)
@@ -627,7 +647,7 @@ def prepare_checkout(resources, view_fd, mapping, marker, *, readonly, mariadb_f
         try:
             command = workspace_args(pinned, view, mapping, binding, release, package_cert,
                                      browser_dir=browser_dir, private_mail='private_mail' in services,
-                                     native_mounts=mounts)
+                                     native_mounts=mounts, **({'project_tools': True} if tools else {}))
         finally:
             for fd in pinned.fds[first:]:
                 resources.callback(os.close, fd)
@@ -637,10 +657,16 @@ def prepare_checkout(resources, view_fd, mapping, marker, *, readonly, mariadb_f
         if 'native_owner_unit' in marker:
             from paperclip_native_lifetime import verify_lifetime_owner
             verify_lifetime_owner(marker['native_owner_unit'], marker['native_owner_invocation'])
-        endpoint = native_lease_socket(marker)
+        endpoint = tool_endpoint if tools else native_lease_socket(marker)
         if endpoint is None:
             raise ValueError('Native Exec Server lease is unavailable')
-        attach_checkout_stdio(endpoint)
+        if tools:
+            with socket.socket(socket.AF_UNIX) as stream:
+                stream.connect(str(endpoint))
+                root_peer(stream)
+                os.dup2(stream.fileno(), 0)
+        else:
+            attach_checkout_stdio(endpoint)
         drop_credentials(mapping)
         hard_limit = EXECUTOR_FILE_BYTES if readonly else DEVELOPER_FILE_BYTES
         if resource.getrlimit(resource.RLIMIT_FSIZE) != (EXECUTOR_FILE_BYTES, hard_limit):

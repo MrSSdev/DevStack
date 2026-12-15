@@ -2466,6 +2466,7 @@ def revoke_grant_without_masking_fixture_failure(project):
 
 
 def exercise_native_admin_browser(browser, panel, local, projects, company, agent, tls_port, cert_pin):
+    import faulthandler
     # This proves the installed controller's idle native-grant contract, not
     # connectivity or Runner binary enrollment; the separate native job tests those.
     assert not os.path.lexists(NATIVE_POLICY) and not os.path.lexists(POLICY)
@@ -2483,7 +2484,13 @@ def exercise_native_admin_browser(browser, panel, local, projects, company, agen
 
     try:
         install_policy(tls_port, cert_pin, company, agent, {}, [])
-        browser.native_mapping_flow(project, projects[A], local[B], projects[B], panel.state, permit)
+        # Stack locations only, without arguments or the contents of the
+        # authenticated session. Keep the fixture's normal cleanup on error.
+        faulthandler.dump_traceback_later(90)
+        try:
+            browser.native_mapping_flow(project, projects[A], local[B], projects[B], panel.state, permit)
+        finally:
+            faulthandler.cancel_dump_traceback_later()
         assert json.loads(admin('cat', POLICY).stdout)['projects'] == {}
         assert not admin('systemctl', 'list-units', '--state=active,activating,deactivating', '--no-legend',
                          'devstack-executor-session-*').stdout.strip()

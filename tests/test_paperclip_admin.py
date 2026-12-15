@@ -80,6 +80,24 @@ class PaperclipMappingTest(unittest.TestCase):
         self.assertEqual('confirmed', self.change(None)['state'])
         self.assertIsNone(project_caps.project_binding(PROJECT, self.policy))
 
+    def test_scoped_board_change_keeps_busy_sibling_and_fences_chat_and_target(self):
+        self.policy['native_environment_id'] = self.policy.pop('agent_id')
+        self.policy.update(late_write_issue_ids=[], projects={SUCCESSOR: SIBLING})
+        self.fence['mode'] = 'open'
+        before = project_caps.project_binding(SIBLING, self.policy)
+        request = {'project_id': PROJECT, 'paperclip_project_id': RUN, 'paperclip_company_id': SUCCESSOR,
+                   'previous_revision': panel.mapping_revision(self.policy, self.fence)}
+        self.permits.return_value = None
+        self.assertEqual(panel.mapping(request)['state'], 'blocked')
+        for target in (PROJECT, None):
+            self.inventory.return_value = [{'project_id': target}]
+            self.assertEqual(panel.mapping(request, scoped=True)['state'], 'blocked')
+        self.inventory.return_value = [{'project_id': SIBLING}]
+        self.caps.read.return_value = {'revision': REVISION}
+        self.assertEqual(panel.mapping(request, scoped=True)['cap_revision'], REVISION)
+        self.assertEqual(before, project_caps.project_binding(SIBLING, self.policy))
+        self.assertEqual(self.fence['mode'], 'open')
+
     def test_team_mapping_preserves_sibling_and_fences_environment_change(self):
         self.policy['native_environment_id'] = self.policy.pop('agent_id')
         self.test_native_mapping_preserves_other_idle_grants_and_rejects_stale_unlink()
@@ -358,8 +376,9 @@ class PaperclipAdminTest(unittest.TestCase):
         self.policy.return_value = dict(POLICY, native_environment_id=RUN, company_id=SUCCESSOR)
         with patch.object(panel, 'idle_channel_observed', return_value=False) as observed:
             before = panel.snapshot({})
-            observed.return_value = True
+            observed.return_value = 2
             after = panel.snapshot({})
+            self.assertEqual(after['integration'].pop('channels'), 2)
             self.assertEqual(after['integration'].pop('channel'), 'recent')
             self.assertEqual(after, before)
             self.assertEqual(after['integration']['state'], 'unknown')
@@ -369,8 +388,9 @@ class PaperclipAdminTest(unittest.TestCase):
                 self.assertNotIn('channel', panel.snapshot({})['integration'])
             observed.reset_mock()
             self.bind_run()
-            panel.snapshot({})
-            observed.assert_not_called()
+            active = panel.snapshot({})
+            observed.assert_called_once()
+            self.assertNotIn('channel', active['integration'])
 
     def test_channel_timeout_does_not_hide_the_idle_state(self):
         self.policy.return_value = dict(POLICY, native_environment_id=RUN, company_id=SUCCESSOR)

@@ -119,6 +119,22 @@ def decode_health(status_code: int, body: bytes) -> Discovery:
     return Discovery('unknown', issue='invalid_payload')
 
 
+def decode_slots(status_code: int, body: bytes):
+    """Return only the confirmed occupancy, never slot prompts or generated text."""
+    if status_code != 200:
+        return None
+    try:
+        rows = json.loads(_decode_utf8(body), object_pairs_hook=_unique_object, parse_constant=_reject_json_constant)
+        if (not isinstance(rows, list) or not 1 <= len(rows) <= 64
+                or any(not isinstance(row, dict) or type(row.get('id')) is not int or row['id'] < 0
+                       or type(row.get('is_processing')) is not bool for row in rows)
+                or len({row['id'] for row in rows}) != len(rows)):
+            return None
+        return {'total': len(rows), 'busy': sum(row['is_processing'] for row in rows)}
+    except (ValueError, RecursionError):
+        return None
+
+
 def decode_models(status_code: int, body: bytes) -> Discovery:
     """Decode the OpenAI-style list from GET /v1/models."""
     response = _response(status_code, body, {'object', 'data', 'models'})

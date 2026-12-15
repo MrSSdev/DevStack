@@ -576,9 +576,13 @@ def native_grant_status(project, profile, binding, records, markers, services):
             return 'inactive'
         if len(rows) == 1 and permit is not None:
             sid, entry = rows[0]
-            if sid in markers or entry['state'] != 'authorized':
-                return 'unknown'
             worker = sessions.DurableSession(sessions.SESSION_STATE, sid, entry)
+            if sid in markers:
+                if (entry['state'] not in ('starting', 'running') or markers[sid].get('paperclip_binding') != binding
+                        or not live_worker(worker, markers[sid], timeout=.5)):
+                    return 'unknown'
+            elif entry['state'] != 'authorized':
+                return 'unknown'
             saved = (entry['binding'] or {})
             old_profile = entry['request']['profile']
             previous = saved.get('services', [] if old_profile == 'read-only' else None)
@@ -689,7 +693,7 @@ def owner_settled():
     return True
 
 
-def mapping(data):
+def mapping(data, *, scoped=False):
     require_admin_mode()
     explicit = 'paperclip_company_id' in data
     if set(data) - {'paperclip_company_id'} != {'project_id', 'paperclip_project_id', 'previous_revision'}:
@@ -707,11 +711,13 @@ def mapping(data):
         raise ValueError('Invalid Paperclip mapping revision')
 
     try:
-        # Keep the existing update/admission lock order; the off fence also
-        # invalidates all outstanding start requests from before the drain.
+        # Only the verified board workflow can request a scoped edit. Native
+        # project revisions preserve sibling bindings under the registry lock.
         with sessions.update_read_lock(), admission.operation_lock(time.monotonic() + 4):
             policy, fence = pilot_policy(), admission.read()
-            if not policy or 'codex_subscription' in policy or fence['mode'] != 'off':
+            if (not policy or 'codex_subscription' in policy or
+                    (scoped and ('native_environment_id' not in policy or fence['mode'] not in ('off', 'open'))) or
+                    (not scoped and fence['mode'] != 'off')):
                 return {'state': 'blocked'}
             if revision != mapping_revision(policy, fence):
                 return {'state': 'stale'}
@@ -735,11 +741,22 @@ def mapping(data):
             elif previous is None:
                 return {'state': 'stale'}
             caps = cap_controller()
-            if caps is None or admission.inventory(sessions.Journal(recover=False)):
+            if caps is None:
                 return {'state': 'blocked'}
-            all_blocked, blocked = mapping_locks(policy, caps, {*bindings.values(), project})
-            if all_blocked or project in blocked:
-                return {'state': 'blocked'}
+            running = admission.inventory(sessions.Journal(recover=False))
+            if scoped:
+                # Projectless Chat still depends on the whole policy stamp.
+                # Never disturb its permit, nor a project being settled.
+                current, pending = caps.records(project)
+                if (not caps.native_workspace_policy(policy) or pending or current['profile'] != 'none'
+                        or any(run['project_id'] in (None, project) for run in running)
+                        or any(sessions.read_permit(sessions.permit_path(local, pc01.AGENT)) is not None
+                               for local in (None, project))):
+                    return {'state': 'blocked'}
+            else:
+                all_blocked, blocked = mapping_locks(policy, caps, {*bindings.values(), project})
+                if running or all_blocked or project in blocked:
+                    return {'state': 'blocked'}
 
             if previous == remote and pc01.project_company(policy, remote) == company:
                 # A previous rename could have succeeded before fsync failed.
@@ -782,6 +799,8 @@ def mapping(data):
             if saved['config_stamp'] == policy['config_stamp'] or {
                     key: value for key, value in saved.items() if key != 'config_stamp'} != raw:
                 return {'state': 'unconfirmed'}
+            if scoped and remote:
+                receipt['cap_revision'] = caps.read(project)['revision']
             return receipt
     except sessions.ERRORS:
         return {'state': 'unconfirmed'}
@@ -849,7 +868,8 @@ def idle_channel_observed():
         from paperclip_native_lifetime import recent_channel
         from paperclip_native_owner import enrolled_settings
         settings = enrolled_settings()
-        return recent_channel(settings['core_unit'], owners=2 if 'second_runner_user' in settings else 1)
+        owners = 2 if 'second_runner_user' in settings else 1
+        return owners if recent_channel(settings['core_unit'], owners=owners) else None
     except sessions.ERRORS + (ImportError, TypeError):
         return False
 
@@ -928,7 +948,7 @@ def snapshot(data):
                            'run_id': marker['run_id'], 'state': state, 'can_stop': state != 'stopping',
                            'profile': request['profile']})
 
-        channel = (not active and mode == 'open' and policy and 'native_environment_id' in policy
+        channel = (mode == 'open' and policy and 'native_environment_id' in policy
                    and idle_channel_observed())
         with sessions.registry_lock(blocking=False):
             current_policy = pilot_policy()
@@ -986,12 +1006,12 @@ def snapshot(data):
                     from paperclip_native_exec import MODE as native_exec
                     mail = [run['session_id'] for run in runs
                             if markers[run['session_id']]['mode'] == pc01.MAIL_MODE
-                            or (row.get('native_workspace') and markers[run['session_id']]['mode'] == native_exec
+                            or (row.get('native_workspace') and markers[run['session_id']]['mode'] in (native_exec, pc01.QWEN_MODE)
                                 and 'private_mail' in (records[run['session_id']].get('binding') or {}).get('services', []))]
                     if not mail and not (row.get('native_workspace') and using('private_mail')):
                         row['private_mail']['effective'] = 'inactive'
                     elif any(mail_capture_live(sessions.DurableSession(sessions.SESSION_STATE, sid, records[sid]),
-                                               deadline, native=markers[sid]['mode'] == native_exec) for sid in mail):
+                                               deadline, native=markers[sid]['mode'] in (native_exec, pc01.QWEN_MODE)) for sid in mail):
                         row['private_mail']['effective'] = 'active'
             if active and len(verified) == len(active):
                 view['integration'] = {'state': 'verified'}
@@ -1000,7 +1020,9 @@ def snapshot(data):
                     view['executors']['model_free'] = 'verified'
         if channel:
             # Informational only. Never authorize an action or infer readiness from this.
-            view['integration']['channel'] = 'recent'
+            view['integration']['channels'] = channel
+            if not active:
+                view['integration']['channel'] = 'recent'
         view['active'] = {'state': 'confirmed', 'runs': active}
         view['capabilities']['stop_exact_run'] = any(run['can_stop'] for run in active)
         if not active and (policy is None or mode == 'off'):
@@ -1036,7 +1058,7 @@ def maintenance(data):
         return unavailable
 
 
-def access(data):
+def access(data, *, bundle=False):
     require_admin_mode()
     services = data.get('services')
     explicit = 'services' in data
@@ -1057,7 +1079,13 @@ def access(data):
     if caps is None:
         return unconfirmed
     try:
-        if explicit:
+        if explicit and bundle:
+            # The installed controller checks the whole ordered selection,
+            # pins added services and drains withdrawn ones under its CAS lock.
+            if caps.native_workspace_policy(pilot_policy() or {}) is not True:
+                return unconfirmed
+            before = caps.read(project).get('services', [])
+        elif explicit:
             with stop_scope_lock():
                 current = caps.read(project)
                 if current['revision'] != revision:

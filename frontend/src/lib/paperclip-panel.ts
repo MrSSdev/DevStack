@@ -53,7 +53,7 @@ export type PaperclipSnapshot = {
 
   mapping?: unknown
   admission?: unknown
-  integration: { state: 'blocked' | 'unknown' | 'verified'; reason?: unknown; channel?: unknown }
+  integration: { state: 'blocked' | 'unknown' | 'verified'; reason?: unknown; channel?: unknown; channels?: unknown }
   projects: PaperclipProject[]
   active: { state: 'confirmed'; runs: PaperclipRun[] } | { state: 'unknown' }
 }

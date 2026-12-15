@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { BookOpen, Copy, ExternalLink, Package, RefreshCw, Wrench } from 'lucide-react'
+import { BookOpen, Copy, ExternalLink, Paperclip, Cpu, Package, RefreshCw, Wrench } from 'lucide-react'
 import { PageHeader } from '@/components/page-header'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -11,7 +11,7 @@ import {
   useInstructionOperations, type Operation, type OperationData, type ProjectInstructionState,
 } from '@/components/extension-instructions'
 
-const icons = { wrench: Wrench, package: Package, book: BookOpen }
+const icons = { paperclip: Paperclip, cpu: Cpu, wrench: Wrench, package: Package, book: BookOpen }
 export type ExtensionIconName = keyof typeof icons
 export type ExtensionNav = { id: string; menu: { label: string; icon: ExtensionIconName; order: number }; title: string }
 type Section = { id: string; label: string; kind: 'overview' | 'instructions' | 'projects' | 'automations' }

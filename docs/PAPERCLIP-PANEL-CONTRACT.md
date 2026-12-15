@@ -1,8 +1,9 @@
 # Paperclip panel acceptance contract
 
-This draft defines the admin boundary and its frontend consumer, based on the [direct-chat removal in #103](https://github.com/MrSSdev/DevStack/pull/103), [protected grant lookup in #109](https://github.com/MrSSdev/DevStack/pull/109), and [private Qwen pilot in #111](https://github.com/MrSSdev/DevStack/pull/111).
-
-The [coordinated backend draft #115](https://github.com/MrSSdev/DevStack/pull/115) implements the read and exact Stop subset. At that stage, project rows have `cap: null`, `access.state: "unknown"`, and `set_cap_profiles: []`. The frontend displays them without enabling cap edits. The proposed access mutation becomes available only when the controller can enforce the shared cap and advertises allowed edits for a known revision. Optional backend metadata such as `default_project_access` or executor inventory cannot establish a project's effective cap or integration verification.
+The [administrator API](PAPERCLIP-ADMIN.md) is shared by the Core monitor
+and the project cards. Configuration belongs to the project. The monitor
+keeps the existing `/#/extensions/local-ai` route for bookmarks. Qwen uses
+`/#/extensions/qwen` with its [separate server controls](LOCAL-AI.md).
 
 ## Backend ownership
 
@@ -58,12 +59,14 @@ Use `409` for stale or replaced targets, `403` for authorization denial, and `50
 
 The panel expires accepted observations after five seconds and aborts reads that take ten seconds. Expiry clears stale capabilities and dismisses a stale Stop confirmation without submitting it. The backend still makes the final authorization decision for the exact tuple.
 
-The #111 pilot only admits its Developer fixture with an explicit empty service list. This contract has no add-on controls. A later addition needs a backend capability that verifies both enforceable selection and effective service state for the particular scope. Emergency integration Stop also has no control here. It would need an integration-wide fence against new admissions and verified drain of all affected workers, with recovery when the drain cannot be confirmed.
+## Browser acceptance
 
-## Frontend handoff and acceptance
-
-Keep `/#/extensions/local-ai`, `PanelRead`/`ReadNotice`, and `runOperation`. Use the verified integration status in place of the legacy model inventory on this page. Reuse the labeled project/profile fields in `frontend/src/components/ai-panel/project-access.tsx` with a single cap form per project. Reuse the `AlertDialog` in `frontend/src/components/ai-panel/agent-sessions.tsx`, keyed by session and run. For the Polish UI, use named regions **Integracja Paperclip**, **Dostęp do projektu**, and **Sesje agentów**. Use text statuses **Zablokowana**, **Stan nieznany**, and **Zweryfikowana**. Keep **Zapisany limit** and **Potwierdzony profil** distinct. The Stop dialog shows the exact session and run IDs and focuses **Anuluj**. Escape returns focus to a surviving opener. Confirming Stop returns focus to the stable sessions heading while the run list refreshes.
-
-- `frontend/tests/local-ai-controls-browser.py --origin URL` exercises the #103 baseline in its own checkout. It checks 320px reflow, keyboard dialog behavior, stale session replacement and chat absence alongside the baseline authorization and recovery behavior.
-- `frontend/tests/paperclip-panel-contract-browser.py --origin URL` exercises the frontend consumer in this draft at 320px and 360px. Its intercepted API replies cover the read/Stop-only subset and the future cap mutation contract. It checks malformed envelopes, expiry and retry during a hung refresh, keyboard focus after Stop, same-session successor runs, wrong Stop receipts, and revoke with unconfirmed cleanup followed by verified drain.
-- On installed disposable Ubuntu, prove that the server enforces the default and shared cap for both registered workload identities. Exercise denied, RO and RW, no optional services, stale revision and stale exact stop, confirmed drain on downgrade/revoke, and no side effect on a sibling project. Keep the #103 upgrade/legacy-request regression and installed PWA checks. A passing browser fixture does not establish controller enforcement.
+Run `frontend/tests/paperclip-panel-contract-browser.py --origin URL` against
+the candidate. Controlled replies exercise the two themes, touch at 320 and
+390 pixels, optional creation, an explicit link, one service submission, the
+emergency control after Tools removal and the Qwen busy state. The independent
+monitor checks cover keyboard use, replacement, exact and parallel Stop,
+stale reads, visibility changes and account recovery. The installed Process
+pilot continues to exercise its original controller routes over HTTPS.
+Use the real service for deployment acceptance. A browser fixture alone
+cannot prove an execution or a physical slot drain.

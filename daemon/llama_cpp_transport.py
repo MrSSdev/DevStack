@@ -81,6 +81,9 @@ class LocalTransport:
     def health(self):
         return _Call(self, "GET", "/health")
 
+    def slots(self):
+        return _Call(self, "GET", "/slots")
+
     def models(self):
         return _Call(self, "GET", "/v1/models")
 

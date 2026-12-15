@@ -1,9 +1,11 @@
 """One local llama.cpp adapter attached to the existing registered session controller."""
 from collections import OrderedDict
-from contextlib import closing
+from contextlib import closing, contextmanager
 import fcntl
 import json
 import os
+import pwd
+import re
 from pathlib import Path
 import select
 import secrets
@@ -103,6 +105,37 @@ def discover(transport):
     if len(result.model_ids) > 32 or any(len(m.encode()) > 256 for m in result.model_ids):
         return {'state': 'unknown', 'models': []}
     return {'state': 'ready', 'models': list(result.model_ids)}
+
+
+def slots(transport):
+    try:
+        with transport.slots().open() as reply:
+            if reply.content_type == 'application/json':
+                return protocol.decode_slots(reply.status, b''.join(reply.chunks))
+    except (OSError, TransportError, ValueError):
+        pass
+    return None
+
+
+@contextmanager
+def qwen_lock():
+    # One physical slot. Refuse concurrent claims or shutdown without queuing.
+    fd = os.open(Path(__file__).with_name('local_ai.py'), os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def launcher_receipt(payload):
+    value = payload.strip()
+    if value == b'stopped':
+        return {'status': 'stopped'}
+    match = re.fullmatch(rb'started ([1-9][0-9]{0,8}) ([1-9][0-9]{16,18})', value)
+    if match:
+        return {'status': 'started', 'identity': tuple(int(part) for part in match.groups())}
+    return {'status': 'unavailable'}
 
 
 def invoke_tools(req, batch):
@@ -304,6 +337,9 @@ class LocalAI:
         self.config = config
         self.responses = OrderedDict()
         self.discovery_lock = threading.Lock()
+        self.last_ready = None
+        self.windows_server = None
+        self.started_at = 0
         self.peer = None
         self.discovery = {'state': 'unknown', 'models': []}
         self.expires = 0
@@ -327,9 +363,10 @@ class LocalAI:
         transport = LocalTransport(transport.host, transport.port, max_response_bytes=transport.max_response_bytes)
         with self.discovery_lock:
             if self.peer != transport:
+                self.last_ready = None
                 self.peer = transport
                 self.expires = 0
-                self.discovery = {'state': 'loading', 'models': []}
+                self.discovery = {'state': 'checking', 'models': []}
             if not self.discovering and time.monotonic() >= self.expires:
                 self.discovering = True
                 threading.Thread(target=self.probe, args=(transport,), daemon=True).start()
@@ -339,15 +376,72 @@ class LocalAI:
         result = {'state': 'unknown', 'models': []}
         try:
             result = discover(transport)
+            if result['state'] == 'ready':
+                result['slots'] = slots(transport)
         except TransportError as exc:
             result = {'state': 'offline' if exc.code in ('unreachable', 'connect_timeout') else 'unknown',
                       'models': [], 'reason': exc.code}
         finally:
             with self.discovery_lock:
                 if transport == self.peer:
+                    if result['state'] == 'ready':
+                        self.last_ready = int(time.time())
+                        self.started_at = 0
                     self.discovery = result
                     self.expires = time.monotonic() + 2
                 self.discovering = False
+
+    def qwen(self, data):
+        if not data:
+            return self.server_control(data)
+        try:
+            with qwen_lock():
+                return self.server_control(data)
+        except BlockingIOError:
+            raise ValueError('Trwa wykonanie Qwen lub zmiana stanu serwera.') from None
+
+    def server_control(self, data):
+        import windows_widgets_version as windows
+        if data and (set(data) != {'action'} or data['action'] not in ('start', 'stop')):
+            raise ValueError('Nieprawidłowa operacja Qwen.')
+        status = self.availability()
+        script = windows.SCRIPT.with_name('qwen-launcher.ps1')
+        try:
+            peer = self.transport()
+            supported = (peer.host, peer.port) == ('127.0.0.1', 9931) and windows.POWERSHELL.is_file() and script.is_file()
+        except (ValueError, OSError):
+            supported = False
+        loading = self.started_at and time.monotonic() - self.started_at < 120
+        if not data:
+            if loading and status.get('state') == 'offline':
+                status['state'] = 'loading'
+            status['models'] = [name.replace(chr(92), '/').rsplit('/', 1)[-1] for name in status['models']]
+            status['last_ready'] = self.last_ready
+            status['can_start'] = bool(supported and status['state'] == 'offline' and not loading)
+            status['can_stop'] = bool(supported and self.windows_server and status.get('slots') == {'busy': 0, 'total': 1})
+            return status
+        if not supported or not admin_enabled():
+            raise ValueError('Niedostępny launcher Windows.')
+        account = pwd.getpwnam(self.config()['dev_user'])
+        starting = data['action'] == 'start'
+        if starting:
+            if loading or status['state'] != 'offline':
+                raise ValueError('Nie potwierdzono wyłączenia modelu.')
+            operation = 'Start-DevStackQwen'
+        else:
+            if not self.windows_server or slots(peer) != {'busy': 0, 'total': 1}:
+                raise ValueError('Brak potwierdzenia wolnego slotu lub tożsamości serwera.')
+            operation = 'Stop-DevStackQwen %d %d' % self.windows_server
+        result = windows.windows_action(Path('/run/devstack'), account.pw_uid, account.pw_gid,
+                                        script, operation, launcher_receipt)
+        if result['status'] != ('started' if starting else 'stopped'):
+            raise ValueError('Nie potwierdzono zmiany stanu serwera w Windows.')
+        with self.discovery_lock:
+            self.windows_server = result.get('identity')
+            self.started_at = time.monotonic() if starting else 0
+            self.discovery = {'state': 'checking', 'models': []}
+            self.expires = 0
+        return {'state': result['status']}
 
     def snapshot(self, data):
         fields(data)

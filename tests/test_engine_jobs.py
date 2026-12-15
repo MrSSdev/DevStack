@@ -23,7 +23,7 @@ spec.loader.exec_module(d)
 
 class EngineJobTests(unittest.TestCase):
     def create_installer_project(self, *, database=False, https=True, failure=None, backend_error=None,
-                                 isolated_mariadb=False, scaffold_failure=None):
+                                 isolated_mariadb=False, scaffold_failure=None, share=False):
         slug = "demo"
         neighbor = {"project_id": "a" * 32, "engine_status": "ready"}
         tool = {"installed": "5.33.0", "starter_kits": [{"id": "none", "label": "Blade"}],
@@ -36,6 +36,10 @@ class EngineJobTests(unittest.TestCase):
                 return stack.enter_context(patch.object(module, name, **options))
 
             def start_engine_phase(job, state, action, args, message, settings=None):
+                if share:
+                    self.assertNotIn('paperclip', job['request'])
+                    self.assertNotIn('paperclip', settings)
+                    self.assertNotIn(job['paperclip']['company'], json.dumps([args, settings]))
                 if isolated_mariadb:
                     self.assertEqual(settings['database_transport'], 'isolated-unix')
                     self.assertEqual((settings['db_name'], settings['db_user']), d._isolated_db_identifiers(slug))
@@ -129,6 +133,14 @@ class EngineJobTests(unittest.TestCase):
             if isolated_mariadb:
                 self.assertFalse(d.SECRET_FILE.exists(), "Cover a first database project with no credentials file")
                 payload['database_transport'] = 'isolated-unix'
+            if share:
+                import paperclip_admin
+                use(paperclip_admin, 'require_admin_mode')
+                payload['paperclip'] = {
+                    'company': '40000000-0000-4000-8000-000000000033', 'company_revision': 'a' * 64,
+                    'remote': None, 'remote_revision': None, 'revision': 'b' * 64,
+                    'profile': 'developer', 'services': ['mariadb'] if isolated_mariadb else [],
+                }
             reply = json.loads(d.handle(json.dumps({"op": "create", "data": payload}).encode(), serialize=True))
             self.assertTrue(reply["ok"], reply)
             job = d.engine_job()
@@ -161,6 +173,8 @@ class EngineJobTests(unittest.TestCase):
                                       {'ok': False, 'keep_db': scaffold_failure == 'uncertain'}))
                 d.poll_engine_results()
                 self.assertEqual(d.public_engine_job()['state'], 'failed')
+                self.assertNotIn('paperclip', d.engine_job())
+                self.assertNotIn('share_registration', d.engine_job())
                 self.assertNotIn('installer_uid', d.public_engine_job())
                 self.assertNotIn(slug, d.read_json(d.STATE_FILE))
                 held = d._held_database_path(slug)
@@ -168,7 +182,7 @@ class EngineJobTests(unittest.TestCase):
                     self.assertFalse(d.ENGINE_DB_FILE.exists())
                     self.assertTrue(held.read_bytes() == original)
                     with self.assertRaisesRegex(d.InputError, 'rezerwacje'):
-                        d.create({k: v for k, v in payload.items() if k not in ('engine', 'database_transport')})
+                        d.create({k: v for k, v in payload.items() if k not in ('engine', 'database_transport', 'paperclip')})
                 else:
                     self.assertTrue(d.ENGINE_DB_FILE.read_bytes() == original)
                     self.assertFalse(held.exists())
@@ -200,6 +214,16 @@ class EngineJobTests(unittest.TestCase):
 
             project = registry[slug]
             project_id = project["project_id"]
+            if share:
+                self.assertNotIn('paperclip', job)
+                self.assertNotIn('share_registration', job)
+                self.assertNotIn('paperclip', project)
+                if failure:
+                    self.assertNotIn('paperclip', d.engine_job())
+                    self.assertNotIn('share_registration', d.engine_job())
+                else:
+                    self.assertEqual(d.engine_job()['paperclip'], payload['paperclip'])
+                    self.assertEqual(d.engine_job()['share_registration'], project_id)
             self.assertNotIn("agent_grants", project)
             binding = "e" * 64
             with patch.object(caps, "state_directory", return_value=root / "caps"), \
@@ -295,6 +319,12 @@ class EngineJobTests(unittest.TestCase):
         for failure in (None, "startup"):
             with self.subTest(failure=failure):
                 self.create_installer_project(database=True, isolated_mariadb=True, failure=failure)
+
+    def test_paperclip_choice_preserves_isolated_database_recovery_and_stays_private(self):
+        for scenario in ({}, {'failure': 'startup'}, {'scaffold_failure': 'confirmed'}, {'scaffold_failure': 'uncertain'}):
+            with self.subTest(scenario=scenario):
+                self.create_installer_project(database=True, isolated_mariadb=True, share=True, **scenario)
+        self.create_installer_project(share=True)
 
     def test_only_confirmed_failed_scaffold_can_leave_the_global_slot(self):
         for case in ('confirmed', 'uid', 'pin', 'job', 'phase', 'identity', 'legacy-record', 'unit', 'uncertain'):
