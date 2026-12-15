@@ -96,7 +96,14 @@ function devstack_paperclip_stop(array $body, ?string $origin, callable $respond
     $target = ['project_id' => $project, 'session_id' => $session, 'run_id' => $run];
     $unconfirmed = $target + ['settlement' => 'unconfirmed', 'outcome' => null];
     try {
-        $result = devstack_rpc('paperclip_admin_stop', $target);
+        // The native owner may still be draining after the controller fenced
+        // this run. Wait outside devstackd's accept loop, without replaying Stop.
+        $deadline = hrtime(true) + 24_000_000_000;
+        $result = devstack_rpc('paperclip_admin_stop', $target, $deadline);
+        while ($result === $unconfirmed + ['reason' => 'pending'] && hrtime(true) + 500_000_000 < $deadline) {
+            usleep(500_000);
+            $result = devstack_rpc('paperclip_admin_state', ['view' => 'settlement'] + $target, $deadline);
+        }
     } catch (Throwable) {
         $result = [];
     }

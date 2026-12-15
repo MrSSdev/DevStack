@@ -5,6 +5,19 @@ require_once __DIR__ . '/../backend/security.php';
 function check(bool $ok, string $message): void {
     if (!$ok) { fwrite(STDERR, "FAIL: {$message}\n"); exit(1); }
 }
+// A stalled receipt lookup must not restart the normal 30 s read timeout.
+[$client, $peer] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, 0);
+$start = hrtime(true);
+try {
+    devstack_rpc_exchange($client, 'paperclip_admin_state', ['view' => 'settlement'], $start + 50_000_000);
+    check(false, 'A stalled receipt lookup returned success');
+} catch (RuntimeException) {
+    check(stream_get_meta_data($client)['timed_out'], 'Receipt lookup timed out while reading');
+    check(hrtime(true) - $start < 2_000_000_000, 'Receipt lookup exceeded shared Stop budget');
+} finally {
+    fclose($client);
+    fclose($peer);
+}
 $_SERVER['HTTP_HOST'] = $_SERVER['SERVER_NAME'] = 'devstack.local';
 check(devstack_is_panel_origin('https://devstack.local'), 'Exact canonical browser origin accepted');
 check(!devstack_is_panel_origin('http://devstack.local'), 'HTTP origin rejected');
