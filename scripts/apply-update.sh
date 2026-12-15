@@ -707,11 +707,12 @@ else
         cmp -s -- "$previous" "$staged"; then
       if [[ "$name" == recover-owner ]]; then
         launcher_hash="$(sha256sum < "$previous")"
-        # #236 (776e085) and #245 (84ea049). Keep the 702 source verifier's
-        # narrower historical inventory separate from forward staging.
+        # Preserve #236, #245 and #246 on forward updates only. Historical
+        # source and rollback inventories keep their original pins.
         case "${launcher_hash%% *}" in
           70493793a2575b4a4fd8472f5ef7596a9a13918b1afb01a450b67e5defc2e9f4|\
-          8fa8c9908b3376b796e934b7e0514fff2c1616434e23c6e179cf762d1773defa) ;;
+          8fa8c9908b3376b796e934b7e0514fff2c1616434e23c6e179cf762d1773defa|\
+          e0c47b43cfca99ff2b4ad5134fa4e758148faac6a8c4d73197cd07dc49a1803c) ;;
           *) continue ;;
         esac
       fi

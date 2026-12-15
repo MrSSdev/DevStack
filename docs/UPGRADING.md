@@ -45,6 +45,14 @@ updater checks the installed source as the ordinary operator. If the inventory
 is unreadable or the check refuses an entry, review the installed release before
 retrying. The deployment step repeats the source check under its own locks.
 
+If you use the [optional Paperclip recovery launcher](../integrations/paperclip/owner-recovery.md),
+verify its SHA-256 and mode before and after the update. Core preserves mode
+`0755` for an identical, protected copy of a recognized launcher. The updater
+in `36e44f2` and earlier releases does not recognize the launcher from #246.
+Use an updater that includes its digest. If the launcher already lost its
+executable mode, follow the reviewed installation procedure for that file.
+Verify availability in the AI panel without resetting the account.
+
 For an existing installation whose source checkout predates the flag, first
 verify and advance the source checkout while the installed Core remains in
 service. Use the full SHA independently confirmed by the owner for the tip of

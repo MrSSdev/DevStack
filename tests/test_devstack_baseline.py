@@ -29,6 +29,7 @@ class CoreUpdateRenameRollbackTests(unittest.TestCase):
         reviewed = {
             '236': b'#!/bin/sh\ntouch "$fixture/recovery-invoked"\n# synthetic #236\n',
             '245': b'#!/bin/sh\ntouch "$fixture/recovery-invoked"\n# synthetic #245\n',
+            'current': (Path(__file__).resolve().parents[1] / 'integrations/paperclip/recover-owner').read_bytes(),
         }
         body = updater[start:end].replace('/opt/devstack', '$fixture/source').replace(
             pinned, hashlib.sha256(reviewed['236']).hexdigest()).replace(
@@ -47,6 +48,9 @@ chown() { :; }
         for generation, staged_matches, installed_mode, expected_mode in (
             ('236', True, 0o755, 0o755),
             ('245', True, 0o755, 0o755),
+            ('current', True, 0o755, 0o755),
+            ('current', False, 0o755, 0o644),
+            ('current', True, 0o644, 0o644),
             ('unknown', True, 0o755, 0o644),
             ('245', False, 0o755, 0o644),
             ('245', True, 0o644, 0o644),
