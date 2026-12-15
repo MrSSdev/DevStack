@@ -72,6 +72,12 @@ def lifetime_owner_stopped(unit, invocation):
         if (fields.get('MainPID') != '0' or fields.get('ControlGroup') not in ('', group)
                 or fields.get('InvocationID') not in (invocation, '', '0' * 32)):
             return None
+        # systemctl may enumerate the same dependencies in a different
+        # order on every read. Keep multiplicity and all other fields exact.
+        fields = fields.copy()
+        for key in ('After', 'BindsTo'):
+            if key in fields:
+                fields[key] = tuple(sorted(fields[key].split()))
         if status == 0 and loaded == 'loaded' and active in ('failed', 'inactive'):
             return fields
         if status in (0, 1) and loaded == 'not-found' and active == 'inactive' and fields.get('ControlGroup') == '':

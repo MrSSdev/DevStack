@@ -50,6 +50,21 @@ class LifetimeWitness(unittest.TestCase):
                 life.verify_lifetime_owner(unit, inv)
             command.assert_not_called()
 
+    def test_inactive_dependencies_can_reorder_but_cannot_change(self):
+        inactive = {**FIELDS, 'ActiveState': 'inactive', 'MainPID': '0',
+                    'InvocationID': '', 'ControlGroup': '',
+                    'BindsTo': 'a.service devstackd.service',
+                    'After': r'sysinit.target "system-devstack\\x2dnative.slice" devstackd.service'}
+        reordered = {**inactive, 'BindsTo': 'devstackd.service a.service',
+                     'After': r'devstackd.service sysinit.target "system-devstack\\x2dnative.slice"'}
+        with tempfile.TemporaryDirectory() as root, patch.object(life, 'CGROUP_ROOT', Path(root)):
+            for change in ({}, {'After': 'devstackd.service'}, {'BindsTo': 'b.service devstackd.service'},
+                           {'InvocationID': INV}, {'MainPID': '123'}, {'ActiveState': 'failed'}):
+                with self.subTest(change=change), patch.object(life, '_show_owner', side_effect=[
+                        (0, inactive.copy()), (0, reordered | change)]) as show:
+                    self.assertEqual(life.lifetime_owner_stopped(UNIT, INV), not change)
+                    self.assertEqual(show.call_count, 2)
+
     def test_stopped_lifetime_requires_both_manager_and_kernel(self):
         inactive = {**FIELDS, 'ActiveState': 'failed', 'MainPID': '0'}
         with tempfile.TemporaryDirectory() as root:
