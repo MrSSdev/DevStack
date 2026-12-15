@@ -141,27 +141,60 @@ def package_request(data, name):
     return b'\r\n'.join(parts) + b'\r\n\r\n'
 
 
+def package_error(writer, status):
+    # Fixed statuses only. Never return exception text, URLs or response data.
+    writer.write(b'HTTP/1.1 ' + status + b'\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+
+
 async def fetch_package(reader, writer, name, trust):
     try:
         data = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 10)
         request = package_request(data, name)
     except (ValueError, http.client.HTTPException, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
-        writer.write(b'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+        package_error(writer, b'403 Forbidden')
         await writer.drain()
         return
-    rows = await asyncio.get_running_loop().getaddrinfo(name, 443, family=socket.AF_INET,
-                                                       type=socket.SOCK_STREAM)
-    address = package_address(row[4][0] for row in rows)
-    upstream, remote = await asyncio.wait_for(asyncio.open_connection(
-        address, 443, ssl=trust, server_hostname=name), 10)
+    # Composer can retry a gateway error, but treats an empty reply as
+    # terminal. Once forwarding starts, never append a second HTTP response.
+    remote = None
+    stage = b'DNS'
     try:
+        rows = await asyncio.get_running_loop().getaddrinfo(name, 443, family=socket.AF_INET,
+                                                           type=socket.SOCK_STREAM)
+        try:
+            address = package_address(row[4][0] for row in rows)
+        except ValueError:
+            # GitHub's 403 path can trigger a Composer authentication prompt.
+            package_error(writer, b'400 DevStack address rejected')
+            return
+        stage = b'connect'
+        upstream, remote = await asyncio.wait_for(asyncio.open_connection(
+            address, 443, ssl=trust, server_hostname=name), 10)
+        stage = b'send'
         remote.write(request)
         await remote.drain()
-        while chunk := await asyncio.wait_for(upstream.read(65536), 60):
+        stage = b'receive'
+        chunk = await asyncio.wait_for(upstream.read(65536), 60)
+        if not chunk:
+            package_error(writer, b'502 DevStack empty response')
+            return
+        stage = None
+        while chunk:
             writer.write(chunk)
             await writer.drain()
+            chunk = await asyncio.wait_for(upstream.read(65536), 60)
+    except OSError as error:
+        if stage is None:
+            raise
+        if isinstance(error, ssl.SSLError):
+            package_error(writer, b'502 DevStack TLS')
+        elif isinstance(error, TimeoutError):
+            package_error(writer, b'504 DevStack ' + stage)
+        else:
+            package_error(writer, b'502 DevStack ' + stage)
     finally:
-        remote.close()
+        if remote is not None:
+            remote.close()
 
 
 async def serve(endpoints, *, package):
@@ -172,6 +205,8 @@ async def serve(endpoints, *, package):
         nonlocal active
         remote = None
         if active >= 128:
+            if package:
+                package_error(writer, b'503 DevStack busy')
             writer.close()
             return
         active += 1

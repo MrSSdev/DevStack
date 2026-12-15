@@ -143,6 +143,14 @@ the Laravel Vite plugin's `fontsource` provider instead of `bunny` for Instrumen
 Sans. Keep the weights and commit the project lockfile. A clean `npm ci` then
 lets Vite build the same font locally without relying on the installer cache.
 
+If a download fails, keep the first failing stage and HTTP status. A
+`502 DevStack` response identifies a relay failure before the first byte
+arrived. The suffix identifies the stage, such as DNS, TLS or an empty
+response. `503 DevStack busy` means the session reached its connection limit.
+`504 DevStack` indicates a timeout. Let Composer finish its own retries.
+For `400 DevStack address rejected`, check resolution of the public package
+host. Keep the existing network rules and credentials unchanged.
+
 Withdraw only package consent during a watch. Confirm that the execution ends,
 MariaDB consent remains saved and a new grant is needed to continue.
 A successful asset build alone does not demonstrate browser HMR.

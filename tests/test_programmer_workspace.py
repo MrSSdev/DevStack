@@ -1,3 +1,4 @@
+import asyncio
 import io
 import tempfile
 from types import SimpleNamespace
@@ -10,12 +11,110 @@ import struct
 import sys
 import threading
 import unittest
-from unittest.mock import MagicMock, mock_open, patch
+from unittest.mock import AsyncMock, MagicMock, mock_open, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
 import project_browser
 import project_workspace as workspace
 from project_executor import sandbox_argv
+
+
+class PackageRelayTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.host = 'api.github.com'
+        self.request = b'GET /repos/fixture/project/zipball/main HTTP/1.1\r\nHost: api.github.com\r\n\r\n'
+        self.resolve = self.enterContext(patch.object(asyncio.get_running_loop(), 'getaddrinfo', new_callable=AsyncMock))
+        self.resolve.return_value = [(None, None, None, None, ('1.1.1.1', 443))]
+        self.connect = self.enterContext(patch.object(asyncio, 'open_connection', new_callable=AsyncMock))
+        self.upstream = AsyncMock()
+        self.remote = MagicMock(drain=AsyncMock())
+        self.connect.return_value = self.upstream, self.remote
+        self.client = MagicMock(drain=AsyncMock())
+        self.trust = object()
+
+    async def fetch(self):
+        reader = asyncio.StreamReader()
+        reader.feed_data(self.request)
+        reader.feed_eof()
+        await workspace.fetch_package(reader, self.client, self.host, self.trust)
+
+    def check_error(self, status):
+        self.client.write.assert_called_once_with(
+            b'HTTP/1.1 ' + status + b'\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+
+    async def test_pre_response_errors_have_fixed_status_and_no_exception_text(self):
+        for target, failure, status in [
+                (self.resolve, socket.gaierror('private'), b'502 DevStack DNS'),
+                (self.connect, ConnectionRefusedError('private'), b'502 DevStack connect'),
+                (self.connect, ssl.SSLError('private'), b'502 DevStack TLS'),
+                (self.connect, TimeoutError('private'), b'504 DevStack connect'),
+                (self.remote.drain, BrokenPipeError('private'), b'502 DevStack send'),
+                (self.upstream.read, TimeoutError('private'), b'504 DevStack receive'),
+                (self.upstream.read, ConnectionResetError('private'), b'502 DevStack receive'),
+                (self.upstream.read, [b''], b'502 DevStack empty response')]:
+            with self.subTest(status=status):
+                self.client.reset_mock()
+                self.remote.reset_mock()
+                target.side_effect = failure
+                await self.fetch()
+                target.side_effect = None
+                self.check_error(status)
+                self.assertEqual(self.remote.close.call_count, int(target is self.remote.drain or target is self.upstream.read))
+
+    async def test_local_refusal_is_not_a_retryable_gateway_error(self):
+        self.resolve.return_value = [(None, None, None, None, ('127.0.0.1', 443))]
+        await self.fetch()
+        self.check_error(b'400 DevStack address rejected')
+        self.connect.assert_not_awaited()
+
+    async def test_bad_request_still_returns_forbidden_without_contacting_origin(self):
+        self.request = self.request.replace(b'GET ', b'POST ')
+        await self.fetch()
+        self.check_error(b'403 Forbidden')
+        self.resolve.assert_not_awaited()
+
+    async def test_busy_relay_does_not_start_another_fetch(self):
+        full, release = asyncio.Event(), asyncio.Event()
+
+        async def hold(*args):
+            if fetch.await_count == 128:
+                full.set()
+            await release.wait()
+
+        async def start(connected, **kwargs):
+            async def run():
+                async with asyncio.TaskGroup() as group:
+                    for _ in range(128):
+                        group.create_task(connected(None, MagicMock()))
+                    await asyncio.wait_for(full.wait(), 2)
+                    try:
+                        await asyncio.wait_for(connected(None, self.client), 2)
+                        self.check_error(b'503 DevStack busy')
+                        self.client.close.assert_called_once()
+                        self.assertEqual(fetch.await_count, 128)
+                    finally:
+                        release.set()
+            return SimpleNamespace(serve_forever=run)
+
+        with (patch.object(workspace, 'fetch_package', side_effect=hold) as fetch,
+              patch.object(ssl, 'create_default_context'), patch.object(asyncio, 'start_server', new=start)):
+            await workspace.serve([(None, self.host, None)], package=True)
+
+    async def test_real_response_is_forwarded_unchanged_including_error_status(self):
+        chunks = [b'HTTP/1.1 429 Too Many Requests\r\nContent-Length: 4\r\n\r\n', b'wait']
+        self.upstream.read.side_effect = [*chunks, b'']
+        await self.fetch()
+        self.connect.assert_awaited_once_with('1.1.1.1', 443, ssl=self.trust, server_hostname=self.host)
+        self.assertEqual([call.args[0] for call in self.client.write.call_args_list], chunks)
+        self.remote.close.assert_called_once()
+
+    async def test_mid_response_timeout_never_appends_an_error_to_the_archive(self):
+        prefix = b'HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\npart'
+        self.upstream.read.side_effect = [prefix, TimeoutError('private')]
+        with self.assertRaises(TimeoutError):
+            await self.fetch()
+        self.client.write.assert_called_once_with(prefix)
+        self.remote.close.assert_called_once()
 
 
 class WorkspaceTests(unittest.TestCase):
