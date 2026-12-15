@@ -40,8 +40,7 @@ def check_panel(browser, origin, width):
         snapshot = {"integration": {"state": "blocked", "reason": "disabled"}, "projects": [project],
                     "admission": {"mode": "off", "revision": "c" * 32, "action": None},
                     "active": {"state": "confirmed", "runs": []}, "default_project_access": "none",
-                    "executors": {"model_free": {"state": "unknown"}, "qwen": {"state": "unknown"},
-                                  "codex": {"state": "unknown"}}}
+                    "executors": {"model_free": "unknown", "qwen": "unknown", "codex": "unknown"}}
         shell = app_responses()
         stops, grant_changes, unexpected, errors = [], [], [], []
         read_mode = "missing"
@@ -125,8 +124,11 @@ def check_panel(browser, origin, width):
         expect(apply.and_(page.locator(":enabled"))).to_have_count(0)
         expect(stop).to_have_count(0)
 
-        snapshot["integration"] = {"state": "unknown"}
+        # A fresh install has an open local gate but no enrolled integration.
         snapshot["admission"]["mode"] = "open"
+        expect(integration.get_by_text("Brak lokalnej blokady", exact=True)).to_be_visible()
+        expect(integration.get_by_text("Brak potwierdzenia połączenia", exact=True)).to_be_visible()
+        snapshot["integration"] = {"state": "unknown"}
         snapshot["active"] = {"state": "unknown"}
         project["cap"] = {"profile": "developer", "revision": "stored-rw"}
         project["access"] = {"state": "unknown"}
@@ -139,8 +141,20 @@ def check_panel(browser, origin, width):
         expect(apply.and_(page.locator(":enabled"))).to_have_count(0)
         expect(stop).to_have_count(0)
 
-        snapshot["integration"] = {"state": "verified"}
+        connection = integration.get_by_role("status", name="Połączenie wykonawcze Paperclip")
         snapshot["active"] = {"state": "confirmed", "runs": []}
+        expect(connection).to_contain_text("Brak świeżego sygnału podczas bezczynności")
+        snapshot["integration"]["channel"] = "recent"
+        expect(connection).to_contain_text("Kanał ostatnio potwierdzony")
+        expect(integration.get_by_role("status", name="Gotowość modeli")).to_contain_text("Stan nieznany")
+        expect(integration.get_by_text("Brak aktywnych sesji", exact=True)).to_be_visible()
+        expect(integration.get_by_text("Environments → Test provider", exact=False)).to_be_visible()
+        expect(stop).to_have_count(0)
+        expect(apply.and_(page.locator(":enabled"))).to_have_count(0)
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        snapshot["integration"]["channel"] = True
+        expect(connection).to_contain_text("Brak świeżego sygnału podczas bezczynności")
+        snapshot["integration"] = {"state": "verified"}
         expect(sessions.get_by_text("Brak sesji agentów.", exact=True)).to_be_visible()
         expect(integration.get_by_text("Wykonanie potwierdzone", exact=True)).to_have_count(0)
 
@@ -149,6 +163,7 @@ def check_panel(browser, origin, width):
                                        "executor": "native_runner"}]
         project["cap"] = None
         expect(integration.get_by_text("Wykonanie potwierdzone", exact=True)).to_be_visible()
+        expect(connection).to_contain_text("Potwierdzone dla aktywnej sesji")
         expect(integration.get_by_text("Wstrzymane, zatrzymanie niepotwierdzone", exact=True)).to_be_visible()
         expect(access.get_by_role("status").filter(has_text="Zapisany limit")).to_contain_text("Stan nieznany")
         expect(confirmed).to_have_count(0)

@@ -132,6 +132,36 @@ def require_lifetime_owner():
     return unit, invocation
 
 
+def recent_channel(core_unit):
+    """Observe the last authenticated peer heartbeat without opening the private socket."""
+    query = 'Id,MainPID,ActiveState,InvocationID,NotifyAccess,StatusText,ControlGroup'
+    result = subprocess.run(['/usr/bin/systemctl', 'show', '--no-pager', '--all', '--property=' + query,
+                             '--', core_unit, 'devstack-paperclip-native@*.service'],
+                            timeout=0.5, check=True, encoding='ascii', stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'})
+    active = {}
+    for block in result.stdout.strip().split('\n\n'):
+        pairs = [line.split('=', 1) for line in block.splitlines()]
+        fields = dict(pairs)
+        if len(pairs) != len(fields) or set(fields) != set(query.split(',')):
+            return False
+        if fields['ActiveState'] == 'active':
+            if fields['Id'] in active or not re.fullmatch(r'[1-9][0-9]{0,15}', fields['MainPID']):
+                return False
+            active[fields['Id']] = fields
+    if len(active) != 2 or core_unit not in active:
+        return False
+    core = active.pop(core_unit)
+    unit, owner = active.popitem()
+    if (not owner_unit_name(unit) or owner['ControlGroup'] != OWNER_SLICE + unit
+            or owner['NotifyAccess'] != 'main' or not owner_invocation_id(owner['InvocationID'])):
+        return False
+    match = re.fullmatch(r'channel ([a-f0-9]{32}) ([0-9]+) ([0-9]{1,20})', owner['StatusText'])
+    if not match or match[1] != owner['InvocationID'] or match[2] != core['MainPID']:
+        return False
+    return 0 <= time.clock_gettime_ns(time.CLOCK_BOOTTIME) - int(match[3]) < 30_000_000_000
+
+
 class Watchdog:
     """Notify only from the supervised service main loop at healthy boundaries."""
     def __init__(self, address, watchdog_usec=OWNER_WATCHDOG_US):
@@ -152,13 +182,27 @@ class Watchdog:
             raise ValueError('Native owner watchdog is unconfirmed')
         return None
 
-    def heartbeat(self, *, can_kick=True, force=False):
+    def _notify(self, message):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as notify:
+            notify.sendto(message, self.address)
+
+    def clear_channel(self):
+        try:
+            self._notify(b'STATUS=')
+        except OSError:
+            pass  # A missed status update must never prevent cleanup.
+
+    def heartbeat(self, *, can_kick=True, force=False, peer_pid=None):
         if not can_kick:
             return False
         now = time.monotonic()
         if not force and self.last is not None and now - self.last < self.poll_seconds:
             return False
-        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK) as notify:
-            notify.sendto(b'WATCHDOG=1', self.address)
+        message = b'WATCHDOG=1'
+        invocation = os.environ.get('INVOCATION_ID')
+        if peer_pid is not None and owner_invocation_id(invocation):
+            stamp = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+            message += f'\nSTATUS=channel {invocation} {peer_pid} {stamp}'.encode('ascii')
+        self._notify(message)
         self.last = now
         return True

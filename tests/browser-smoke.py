@@ -2095,9 +2095,16 @@ except sqlite3.OperationalError as error:
         expect(panel.get_by_text('Brak powiadomień',exact=True)).to_be_visible()
         toasts=self.page.locator('[data-slot="toast"]')
         dot='[aria-label="Nieprzeczytane"]'
+
+        def history_for_mail(subject):
+            matches = [row['ID'] for row in mailpit()['messages'] if row['Subject'] == subject]
+            self.assertEqual(len(matches), 1)
+            self.assertRegex(matches[0], r'^[A-Za-z0-9]{22}$')
+            return panel.locator(f'[data-notification-id="mail-{matches[0]}"]').filter(has_text=subject)
+
         send('Toast expiry fixture')
         self.wait_total(1)
-        expiry=panel.locator('[data-notification-id]').filter(has_text='Toast expiry fixture')
+        expiry=history_for_mail('Toast expiry fixture')
         expiry_toast=toasts.filter(has_text='Toast expiry fixture')
         expect(expiry_toast).to_be_visible(timeout=20000)
         expect(expiry.locator(dot)).to_have_count(1)
@@ -2108,7 +2115,7 @@ except sqlite3.OperationalError as error:
         # A real close button must use the same exact-event path.
         send('Toast close fixture')
         self.wait_total(2)
-        manual=panel.locator('[data-notification-id]').filter(has_text='Toast close fixture')
+        manual=history_for_mail('Toast close fixture')
         manual_toast=toasts.filter(has_text='Toast close fixture')
         expect(manual_toast).to_be_visible(timeout=20000)
         expect(manual.locator(dot)).to_have_count(1)
@@ -2123,7 +2130,7 @@ except sqlite3.OperationalError as error:
         self.page.evaluate("Object.defineProperty(document,'visibilityState',{configurable:true,get:()=> 'hidden'})")
         send('Toast hidden fixture')
         self.wait_total(3)
-        hidden=panel.locator('[data-notification-id]').filter(has_text='Toast hidden fixture')
+        hidden=history_for_mail('Toast hidden fixture')
         hidden_toast=toasts.filter(has_text='Toast hidden fixture')
         expect(hidden_toast).to_be_visible(timeout=20000)
         expect(hidden.locator(dot)).to_have_count(1)

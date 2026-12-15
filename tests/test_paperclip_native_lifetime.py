@@ -113,6 +113,46 @@ class LifetimeWitness(unittest.TestCase):
             with patch.object(life, '_show_owner', return_value=(0, core | fields)), self.assertRaises(ValueError):
                 life.require_controller_watchdog()
 
+    def test_recent_channel_requires_one_current_owner_and_its_verified_peer(self):
+        def unit(name, pid, **overrides):
+            fields = dict(Id=name, MainPID=pid, ActiveState='active', InvocationID=INV,
+                          NotifyAccess='main', StatusText='', ControlGroup=GROUP)
+            return '\n'.join(f'{k}={v}' for k, v in (fields | overrides).items())
+
+        core = unit('fixture.service', 456)
+        current = dict(StatusText=f'channel {INV} 456 100')
+        owner = unit(UNIT, 123, **current)
+        with patch.object(life.subprocess, 'run') as command, patch.object(life.time, 'clock_gettime_ns') as now:
+            def observe(*blocks, clock=101):
+                command.return_value.stdout = '\n\n'.join(blocks) + '\n'
+                now.return_value = clock
+                return life.recent_channel('fixture.service')
+
+            self.assertTrue(observe(owner, core))
+            self.assertTrue(observe(core, owner, clock=30_000_000_099))
+            self.assertFalse(observe(core, owner, clock=30_000_000_100))
+            self.assertFalse(observe(core, owner, clock=99))
+            self.assertFalse(observe(core, owner, owner))
+            self.assertFalse(observe(core))
+            self.assertFalse(observe(unit('fixture.service', 789), owner))
+            for change in (dict(StatusText=''), dict(ActiveState='deactivating'), dict(InvocationID='9' * 32),
+                           dict(ControlGroup='/other'), dict(MainPID=0), dict(NotifyAccess='all')):
+                with self.subTest(change=change):
+                    self.assertFalse(observe(core, unit(UNIT, 123, **(current | change))))
+
+    def test_authenticated_idle_status_uses_existing_heartbeat_and_clears_on_exit(self):
+        daemon = life.Watchdog('/run/fixture')
+        with (patch.dict(os.environ, INVOCATION_ID=INV), patch.object(life.time, 'clock_gettime_ns', return_value=123),
+              patch.object(daemon, '_notify') as notify):
+            self.assertFalse(daemon.heartbeat(can_kick=False, peer_pid=456))
+            notify.assert_not_called()
+            self.assertTrue(daemon.heartbeat(peer_pid=456))
+            notify.assert_called_once_with(f'WATCHDOG=1\nSTATUS=channel {INV} 456 123'.encode())
+            daemon.clear_channel()
+            notify.assert_called_with(b'STATUS=')
+            notify.side_effect = OSError()
+            daemon.clear_channel()
+
     def test_only_healthy_main_loop_ticks_send_datagram(self):
         daemon = life.Watchdog('/run/fixture')
         with patch.object(life.socket, 'socket') as sock, patch.object(life.time, 'monotonic', side_effect=[100, 103, 116]):

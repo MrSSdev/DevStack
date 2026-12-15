@@ -53,7 +53,7 @@ export type PaperclipSnapshot = {
 
   mapping?: unknown
   admission?: unknown
-  integration: { state: 'blocked' | 'unknown' | 'verified'; reason?: unknown }
+  integration: { state: 'blocked' | 'unknown' | 'verified'; reason?: unknown; channel?: unknown }
   projects: PaperclipProject[]
   active: { state: 'confirmed'; runs: PaperclipRun[] } | { state: 'unknown' }
 }
@@ -174,7 +174,7 @@ export function isPaperclipSnapshot(value: unknown): value is PaperclipSnapshot 
     active.runs.every(run) && distinct(active.runs.map(item => item.session_id)) && distinct(active.runs.map(item => item.run_id)))
 }
 
-// The snapshot can attest a running executor, not an idle Paperclip connection.
+// A recent channel heartbeat cannot attest an executing task.
 export function paperclipExecutionObserved(snapshot: PaperclipSnapshot | undefined): boolean {
   return snapshot?.integration.state === 'verified' && snapshot.integration.reason !== 'disabled' &&
     snapshot.active.state === 'confirmed' && snapshot.active.runs.some(run => run.state === 'running')

@@ -624,7 +624,24 @@ with socket.socket() as listener:
                 with self.assertRaisesRegex(ValueError, 'not the enrolled Core'):
                     installed.expected_core(sock, settings)
             with patch.object(installed.subprocess, 'check_output', return_value=str(os.getpid()).encode()):
-                installed.expected_core(sock, settings)
+                self.assertEqual(installed.expected_core(sock, settings), os.getpid())
+
+    def test_verified_idle_channel_is_cleared_on_eof(self):
+        server, client = socket.socketpair()
+        tick = threading.Event()
+        watchdog = Mock(poll_seconds=1)
+        watchdog.heartbeat.side_effect = lambda **kwargs: tick.set()
+        with server, client, patch.object(installed, 'expected_core', return_value=567):
+            thread = threading.Thread(target=installed.serve, args=(server, {}), kwargs={'watchdog': watchdog})
+            thread.start()
+            try:
+                self.assertTrue(tick.wait(2))
+                watchdog.heartbeat.assert_any_call(can_kick=True, peer_pid=567)
+            finally:
+                client.shutdown(socket.SHUT_WR)
+                thread.join(2)
+            self.assertFalse(thread.is_alive())
+            watchdog.clear_channel.assert_called_once_with()
 
     def test_private_channel_has_no_shell_or_unknown_task_operation(self):
         server, client = socket.socketpair()

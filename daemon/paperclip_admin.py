@@ -823,6 +823,15 @@ def session_history():
     return {'sessions': rows}
 
 
+def idle_channel_observed():
+    try:
+        from paperclip_native_lifetime import recent_channel
+        from paperclip_native_owner import enrolled_settings
+        return recent_channel(enrolled_settings()['core_unit'])
+    except sessions.ERRORS + (ImportError, TypeError):
+        return False
+
+
 def snapshot(data):
     require_admin_mode()
     if data == {'view': 'history'}:
@@ -889,6 +898,8 @@ def snapshot(data):
                            'can_stop': True,
                            'profile': request['profile']})
 
+        channel = (not active and mode == 'open' and policy and 'native_environment_id' in policy
+                   and idle_channel_observed())
         with sessions.registry_lock(blocking=False):
             current_policy = pilot_policy()
             if fence != admission.read():
@@ -952,6 +963,9 @@ def snapshot(data):
                 if any(markers[run['session_id']]['mode'] in ('probe', 'late-write', *pc01.SERVICE_WORKLOADS)
                        for run in active):
                     view['executors']['model_free'] = 'verified'
+        if channel:
+            # Informational only. Never authorize an action or infer readiness from this.
+            view['integration']['channel'] = 'recent'
         view['active'] = {'state': 'confirmed', 'runs': active}
         view['capabilities']['stop_exact_run'] = bool(active)
         if not active and (policy is None or mode == 'off'):
