@@ -34,6 +34,23 @@ receives a local agent JWT for a legacy run. It does not own a native
 Runner lease. The optional Process binding below reuses the existing
 PC-01 socket and registered executor. It leaves the native owners alone.
 
+OpenCode and Pi can target a custom OpenAI-compatible endpoint. The pinned
+Paperclip configuration builders accepted the local model in both cases.
+For a plugin environment the execution target resolver returned no target
+for `opencode_local` or `pi_local`. The shipped DevStack driver accepts only
+`paperclip_runner` leases. Its preparation step rejected both OpenCode and
+ACPX with Pi before launch. The project MCP tools select workspaces and
+repositories but do not provide the registered file and test session.
+Keep the existing project isolation. Pointing a local adapter at the
+developer's checkout would bypass the controller.
+
+The Process candidate handles individual assignments using the issue title
+and description. It does not import agent instructions, follow-up comments,
+connection instructions or conversation history. Paperclip can normalize a
+comment before returning it. A changed response body leaves delivery
+unconfirmed even if a comment exists. Check the original issue and run
+before deciding whether another attempt is needed.
+
 On the ASUS installation, an administrator must first verify that the
 previous disposable Process pilot is offline, its socket is unused and
 Paperclip runs as the dedicated `paperclip-sdk-check` service user. During

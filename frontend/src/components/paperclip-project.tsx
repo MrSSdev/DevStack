@@ -71,18 +71,21 @@ export function useSharing(active: boolean, slug?: string, database = true, crea
     return () => clearInterval(timer)
   }, [slug, active, editing, pending, approval, draft.company])
 
+  // A deleted target leaves its company selected in the initial response.
+  // Fetch that company's directory explicitly before approving a replacement.
+  const reuseDirectory = draft.company === snapshot.selected && snapshot.state === 'ready'
   useEffect(() => {
     setList(undefined)
-    if (!active || !draft.company || draft.company === snapshot.selected || snapshot.state === 'loading') return
+    if (!active || !draft.company || reuseDirectory || snapshot.state === 'loading') return
     const controller = new AbortController()
     const params = new URLSearchParams({ company: draft.company, ...(slug ? { slug } : {}) })
     void request<Snapshot>('GET', endpoint + '?' + params, undefined, undefined, controller.signal)
       .then(reply => { if (!controller.signal.aborted) setList(reply) })
       .catch(() => { if (!controller.signal.aborted) setList({ state: 'offline' }) })
     return () => controller.abort()
-  }, [active, draft.company, slug, snapshot])
+  }, [active, draft.company, slug, snapshot, reuseDirectory])
 
-  const source = draft.company === snapshot.selected ? snapshot : list
+  const source = reuseDirectory ? snapshot : list
   const company = snapshot.companies?.find(item => item.id === draft.company)
   const projects = source?.selected === draft.company ? source?.projects : undefined
   const remote = projects?.find(item => item.id === draft.remote)

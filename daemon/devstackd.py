@@ -2668,8 +2668,6 @@ def finish_engine_job(job: dict[str, Any], *, success: bool, message: str,
         message += release_engine_database(job, allow_cleanup=allow_db_cleanup)
         if success and 'paperclip' in job and isinstance(project, dict):
             job['share_registration'] = project.get('project_id')
-        else:
-            job.pop('paperclip', None)
     hold = False
     if (not success and allow_db_cleanup and 'project_id' in job and job.get('state') == 'scaffolding'
             and job.get('unit') == 'devstack-engine-' + job['id'] + '-scaffold'
@@ -2679,6 +2677,10 @@ def finish_engine_job(job: dict[str, Any], *, success: bool, message: str,
             hold = read_control_json(ENGINE_JOB_FILE, confidential=True) == job
         except (OSError, ValueError, RuntimeError):
             pass
+    # Compare the complete private job before discarding an unused choice.
+    # A confirmed failure can then move its own reservation out of the active slot.
+    if 'share_registration' not in job:
+        job.pop('paperclip', None)
     job.update(state='succeeded' if success else 'failed', message=message)
     if log:
         job['log'] = log

@@ -593,6 +593,8 @@ def check_projects(browser, origin, width, theme):
                 query = parse_qs(url.query)
                 company = query.get("company", [state.get("company")])[0]
                 result = dict(state, selected=company, projects=[row] if company == RUNS[1] else [])
+                if "company" not in query and state.get("remote") and state["remote"] != row["id"]:
+                    result["state"] = "missing"
                 if "slug" in query:
                     assert query["slug"] == ["demo"]
                     result.update(project_id=PROJECT)
@@ -605,10 +607,12 @@ def check_projects(browser, origin, width, theme):
                 else:
                     assert url.path == "/api/paperclip/admin/projects" and data["project_id"] == PROJECT
                     if data["action"] == "share":
-                        state.update(remote=RUNS[2], company=RUNS[1], grant="authorized", revision="b" * 64,
-                                     cap={"profile": "developer", "services": ["browser"], "draining": False})
+                        choice = data["choice"]
+                        state.update(remote=choice["remote"], company=choice["company"], grant="authorized",
+                                     revision="b" * 64 if choice["revision"] == "a"*64 else "c" * 64,
+                                     cap={"profile": choice["profile"], "services": choice["services"], "draining": False})
                     else:
-                        assert data["action"] == "revoke" and data["revision"] == "b" * 64
+                        assert data["action"] == "revoke" and data["revision"] == "c" * 64
                         state.update(grant="inactive", cap={"profile": "none", "services": [], "draining": False})
                     result = {"state": "confirmed", "action": data["action"], "project_id": PROJECT, "drain": "confirmed"}
             route.fulfill(json={"ok": True, "result": result})
@@ -670,6 +674,25 @@ def check_projects(browser, origin, width, theme):
         tools.get_by_role("button", name="Zmień powiązanie").tap()
         expect(page.get_by_label("Maksymalny dostęp")).to_have_value("read-only")
         expect(organization).to_have_value("")
+        # A deleted remote can be replaced in the same organization without
+        # unlinking first or inheriting the old project's write access.
+        row = {"id": "40000000-0000-4000-8000-000000000004", "name": "Inny", "revision": "5" * 64}
+        page.reload()
+        share.tap()
+        expect(tools.get_by_text("Projekt lub organizacja są niedostępne")).to_be_visible()
+        tools.get_by_role("button", name="Zmień powiązanie").tap()
+        with page.expect_request(lambda r: "company=" + RUNS[1] in r.url and "slug=demo" in r.url):
+            organization.select_option(RUNS[1])
+        page.get_by_role("combobox", name="Projekt Paperclip", exact=True).select_option("link")
+        target.select_option(row["id"])
+        expect(page.get_by_label("Maksymalny dostęp")).to_have_value("read-only")
+        expect(page.get_by_label("Testy przeglądarkowe · Chromium", exact=False)).not_to_be_checked()
+        assert len(mutations) == 2
+        page.get_by_role("button", name="Zapisz i udostępnij").press("Enter")
+        expect(tools.get_by_role("link", name="Otwórz projekt w Paperclip")).to_have_attribute(
+            "href", "https://paperclip.local/OR1/projects/" + row["id"])
+        assert mutations[2][1]["choice"] == {"company": RUNS[1], "company_revision": "1"*64, "revision": "b"*64,
+            "remote": row["id"], "remote_revision": "5"*64, "profile": "read-only", "services": []}
         installed = False
         state["state"] = "offline"
         page.reload()
@@ -680,7 +703,7 @@ def check_projects(browser, origin, width, theme):
         page.goto(base + "extensions/qwen")
         expect(page.get_by_text("W trakcie pracy")).to_be_visible()
         expect(page.get_by_text("Zatrzymaj Qwen", exact=True)).to_have_count(0)
-        assert len(mutations) == 3 and not errors, (mutations, errors)
+        assert len(mutations) == 4 and not errors, (mutations, errors)
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         assert page.evaluate("document.documentElement.classList.contains('dark')") == (theme == "dark")
 
