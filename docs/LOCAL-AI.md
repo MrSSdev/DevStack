@@ -44,12 +44,14 @@ repositories but do not provide the registered file and test session.
 Keep the existing project isolation. Pointing a local adapter at the
 developer's checkout would bypass the controller.
 
-The Process candidate handles individual assignments using the issue title
+The Process adapter handles individual assignments using the issue title
 and description. It does not import agent instructions, follow-up comments,
-connection instructions or conversation history. Paperclip can normalize a
-comment before returning it. A changed response body leaves delivery
-unconfirmed even if a comment exists. Check the original issue and run
-before deciding whether another attempt is needed.
+connection instructions or conversation history. For a revision, provide
+complete instructions in a new assignment. Automatic recovery and repair
+attempts cannot replay the previous file edits. A fresh assignment, explicit
+invocation or a Paperclip status change that resumes work can start a run.
+Check the original issue, worktree and run before retrying. An interrupted
+run may have already saved a change.
 
 On the ASUS installation, an administrator must first verify that the
 previous disposable Process pilot is offline, its socket is unused and
@@ -81,7 +83,22 @@ stay outside the checkout. The adapter processes at most 16 responses,
 with at most eight tools each, in a 15-minute invocation. It does not create
 follow-up tasks. After local settlement it rechecks the assignment and
 publishes the final text only to the same issue, verifying the comment's
-run and author. A failed or ambiguous post is never retried automatically.
+run and author. It never marks an issue done based on a model response.
+
+For a task created by a person without a review workflow, the adapter
+submits one issue update with the comment and hands the result back to
+that person in `in_review`. A separate QA task on the same project lets
+Codex inspect the result after the Qwen run. A configured review stage
+takes precedence. Paperclip may cancel the outgoing legacy run during
+an agent-to-agent reassignment. Verify both the comment and the next
+participant in Paperclip before taking further action. For an agent-created
+task without a configured reviewer, the adapter only publishes a comment.
+The team must decide how to proceed. No ambiguous update is retried.
+
+Stop in DevStack settles a single execution. To withdraw a task as well,
+cancel it in Paperclip. Revoke removes the project's access for all models.
+After a model outage, start the local server explicitly, check its slot
+and issue a fresh assignment. Do not rely on an automatic recovery run.
 
 ## Editing and acceptance
 

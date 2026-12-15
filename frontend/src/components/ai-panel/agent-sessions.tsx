@@ -91,18 +91,32 @@ function SessionHistory() {
   const [revision, setRevision] = useState(0)
   useLayoutEffect(() => {
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 10000)
-    let current = true
+    let retry: ReturnType<typeof setTimeout> | undefined
+    const deadline = setTimeout(() => {
+      clearTimeout(retry)
+      controller.abort()
+      setHistory('unknown')
+    }, 10000)
+    async function read(canRetry: boolean) {
+      try {
+        const reply = await request<unknown>('GET', paperclipRoutes.history, undefined, undefined, controller.signal)
+        if (!controller.signal.aborted) setHistory(isPaperclipHistory(reply) ? reply : 'unknown')
+      } catch (error) {
+        if (controller.signal.aborted) return
+        // A session transition can briefly hold the registry lock. Both reads share one deadline.
+        if (canRetry && error instanceof Error && 'status' in error && error.status === 503) {
+          retry = setTimeout(() => void read(false), 500)
+          return
+        }
+        setHistory('unknown')
+      }
+      clearTimeout(deadline)
+    }
     setHistory('loading')
-    void request<unknown>('GET', paperclipRoutes.history, undefined, undefined, controller.signal)
-      .then(reply => {
-        if (current) setHistory(isPaperclipHistory(reply) ? reply : 'unknown')
-      })
-      .catch(() => { if (current) setHistory('unknown') })
-      .finally(() => clearTimeout(timer))
+    void read(true)
     return () => {
-      current = false
-      clearTimeout(timer)
+      clearTimeout(retry)
+      clearTimeout(deadline)
       controller.abort()
     }
   }, [revision])

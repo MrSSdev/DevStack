@@ -211,6 +211,69 @@ def check_panel(browser, origin, width):
         assert not errors, errors
 
 
+def check_history_retry(browser, origin):
+    with browser.new_page(service_workers="block") as page:
+        page.clock.install()
+        shell = app_responses()
+        shell[STATE] = {"integration": {"state": "verified"}, "projects": [],
+                        "active": {"state": "confirmed", "runs": [active_run(RUNS[0], can_stop=True)]}}
+        statuses, reads, stops = [], [], []
+
+        def respond(route):
+            request = route.request
+            url = urlparse(request.url)
+            if url.path == STATE and url.query == "view=history":
+                assert request.method == "GET"
+                status = statuses.pop(0) if statuses else 200
+                reads.append(status)
+                if status == 200:
+                    route.fulfill(json={"ok": True, "result": {"sessions": []}})
+                    return
+            elif url.path == STOP:
+                stops.append(request.post_data_json)
+                status = 503
+            else:
+                route.fulfill(json={"ok": True, "result": shell.get(url.path, {})})
+                return
+            route.fulfill(status=status, json={"ok": False, "error": "Stan Paperclip jest niedostępny."})
+
+        page.route("**/api/**", respond)
+        page.goto(origin.rstrip("/") + "/#/extensions/local-ai")
+        page.get_by_role("button", name="Historia", exact=True).press("Enter")
+        refresh = page.get_by_role("button", name="Odśwież historię")
+        empty = page.get_by_text("Brak zakończonych sesji.", exact=True)
+        unknown = page.get_by_text("Nie można potwierdzić historii sesji.", exact=True)
+        expect(empty).to_be_visible()
+        reads.clear()
+        statuses.extend([503, 200])
+        refresh.press("Enter")
+        expect(empty).to_be_visible()
+        assert reads == [503, 200]
+        for failures in ([503, 503], [403]):
+            reads.clear()
+            statuses.extend(failures)
+            refresh.press("Enter")
+            expect(unknown).to_be_visible()
+            expect(empty).to_have_count(0)
+            assert reads == failures
+
+        # Leave history during the retry delay. A 503 on Stop must never replay it.
+        reads.clear()
+        statuses.append(503)
+        page.clock.pause_at(page.evaluate("Date.now() + 500"))
+        with page.expect_event("requestfinished", predicate=lambda request: request.url.endswith(STATE + "?view=history")):
+            refresh.press("Enter")
+        page.clock.run_for(50)
+        page.get_by_role("button", name="Aktywne", exact=True).press("Enter")
+        page.get_by_role("button", name="Zatrzymaj sesję", exact=True).press("Enter")
+        page.get_by_role("button", name="Potwierdź zatrzymanie", exact=True).press("Enter")
+        integration = page.get_by_role("region", name="Integracja Paperclip", exact=True)
+        expect(integration.get_by_role("alert")).to_contain_text(f"Nie potwierdzono zatrzymania uruchomienia {RUNS[0]}")
+        page.clock.fast_forward(12000)
+        assert reads == [503]
+        assert stops == [{"project_id": PROJECT, "session_id": SESSION, "run_id": RUNS[0]}]
+
+
 def check_parallel_stop(browser, origin):
     with browser.new_page(service_workers="block") as page:
         page.set_default_timeout(8000)
@@ -724,6 +787,8 @@ def main():
         print("PASS Access settings keyboard and touch, exact local link and no administrative mutations")
         check_owner_recovery(browser, args.origin)
         print("PASS Access settings owner form, non-echoing exact receipt and clearing")
+        check_history_retry(browser, args.origin)
+        print("PASS one history retry on 503, cancellation on tab change and no Stop retry")
         check_parallel_stop(browser, args.origin)
         print("PASS independent Stop while another native receipt is pending")
         check_stalled_refresh(browser, args.origin)

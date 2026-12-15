@@ -49,7 +49,7 @@ async function send<T>(method: 'GET'|'POST', path: string, csrf?: string, data?:
     acknowledgeOperation(id,csrf,client)
     if(typeof id==='string'&&id.startsWith('job-'))window.dispatchEvent(new Event(notificationChange))
   }
-  if (!response.ok || !body.ok) throw new Error(body.error || `Błąd HTTP ${response.status}.`)
+  if (!response.ok || !body.ok) throw Object.assign(new Error(body.error || `Błąd HTTP ${response.status}.`), { status: response.status })
   if (paperclipAdmin) return body.result as T
   return (body.result ?? body) as T
 }
