@@ -492,6 +492,51 @@ class PaperclipAdminTest(unittest.TestCase):
             self.assertEqual(panel.stop(TARGET)['reason'], 'unavailable')
         self.controller.assert_not_called()
 
+    def test_fenced_native_drain_keeps_sibling_stop_but_never_claims_service_access(self):
+        self.bind_run()
+        sibling = 'f' * 32
+        self.hot.return_value[sibling] = dict(LIVE, request=dict(LIVE['request'], project_id=SIBLING))
+        draining = dict(MARKER, mode='native-exec', native_host_fence=True, native_lease_id=SUCCESSOR)
+        self.marker.side_effect = lambda worker: draining if worker.session_id == SESSION else dict(MARKER, run_id=SUCCESSOR)
+        self.ready.side_effect = lambda worker, marker: worker.session_id == sibling
+        with patch.object(panel.sessions, 'native_host_state', return_value='stopping') as host, \
+                patch.object(panel.sessions, 'native_lease_socket', return_value=None) as lease:
+            view = panel.snapshot({})
+            self.assertEqual(view['active'], {'state': 'confirmed', 'runs': [
+                {**TARGET, 'profile': 'developer', 'state': 'stopping', 'can_stop': False},
+                {'project_id': SIBLING, 'session_id': sibling, 'run_id': SUCCESSOR,
+                 'profile': 'developer', 'state': 'running', 'can_stop': True}]})
+            self.assertEqual(view['integration']['state'], 'unknown')
+            self.assertEqual(view['projects'][0]['access']['state'], 'unknown')
+            lease.return_value = object()
+            self.assertEqual(panel.snapshot({})['active'], {'state': 'unknown'})
+            lease.return_value = None
+            host.side_effect = ['stopping', 'drained']
+            self.assertEqual(panel.snapshot({})['active'], {'state': 'unknown'})
+
+    def test_native_stop_waits_for_exact_receipt_without_stopping_again(self):
+        self.bind_run()
+        self.marker.return_value = dict(MARKER, mode='native-exec', native_task_id=SUCCESSOR)
+        self.controller.side_effect = panel.sessions.SessionError('Native Runner host drain is unconfirmed')
+        pending = dict(TARGET, settlement='unconfirmed', outcome=None, reason='pending')
+        self.assertEqual(panel.stop(TARGET), pending)
+        query = dict(TARGET, view='settlement')
+        self.marker.return_value = dict(MARKER, run_id=SUCCESSOR)
+        self.assertEqual(panel.snapshot(query), pending)
+        confirmed = dict(TARGET, settlement='confirmed', outcome='stopped')
+        self.receipt.return_value = dict(confirmed, project_id=SIBLING)
+        self.assertEqual(panel.snapshot(query)['reason'], 'stale')
+        self.receipt.return_value = dict(confirmed, profile='developer')
+        self.assertEqual(panel.snapshot(query), confirmed)
+        self.receipt.assert_called_with(RUN, SESSION)
+        self.controller.assert_called_once()
+        self.scope.assert_called_once()
+        with self.assertRaises(ValueError):
+            panel.snapshot(dict(query, extra=True))
+        self.admin.side_effect = ValueError('administrator required')
+        with self.assertRaisesRegex(ValueError, 'administrator required'):
+            panel.snapshot(query)
+
     def test_stop_requires_durable_receipt_even_when_cli_reports_success(self):
         self.bind_run()
         self.controller.return_value = subprocess.CompletedProcess([], 0, stdout='successful-looking-stdout')

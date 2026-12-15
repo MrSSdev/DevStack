@@ -24,7 +24,9 @@ export function LocalAiView({ csrf }: { csrf: string }) {
   const [mappingChoice, setMappingChoice] = useState<{ project: string; revision: string }>()
   const [paperclipUuid, setPaperclipUuid] = useState('')
   const [companyUuid, setCompanyUuid] = useState('')
-  const [pending, setPending] = useState(false)
+  const [changing, setChanging] = useState(false)
+  const [stopping, setStopping] = useState<RunTarget[]>([])
+  const pending = changing || stopping.length > 0
   const [refresh, setRefresh] = useState(0)
   const [error, setError] = useState<string>()
   const [admissionSelection, setAdmissionSelection] = useState<AdmissionChange | null>(null)
@@ -33,7 +35,7 @@ export function LocalAiView({ csrf }: { csrf: string }) {
   const readGeneration = useRef(0)
 
   useEffect(() => {
-    if (pending) return
+    if (changing) return
     const generation = readGeneration.current
     let cancelled = false
     let controller: AbortController | undefined
@@ -75,7 +77,7 @@ export function LocalAiView({ csrf }: { csrf: string }) {
       document.removeEventListener('visibilitychange', visibilityChanged)
       suspend()
     }
-  }, [pending, refresh])
+  }, [changing, refresh])
 
   useEffect(() => {
     if (observation.state !== 'ready') return
@@ -85,10 +87,10 @@ export function LocalAiView({ csrf }: { csrf: string }) {
   }, [observation])
 
   async function operate(action: () => Promise<unknown>, failure: string) {
-    if (mutation.current) return
+    if (mutation.current || stopping.length) return
     mutation.current = true
     ++readGeneration.current
-    setPending(true)
+    setChanging(true)
     setError(undefined)
     try {
       if (await action() === undefined) setError(failure)
@@ -96,7 +98,7 @@ export function LocalAiView({ csrf }: { csrf: string }) {
       // Refresh capabilities and receipts before accepting another command.
       setObservation({ state: 'loading' })
       mutation.current = false
-      setPending(false)
+      setChanging(false)
       setRefresh(value => value + 1)
     }
   }
@@ -176,12 +178,17 @@ export function LocalAiView({ csrf }: { csrf: string }) {
     }), failure)
   }
 
-  function stopRun(target: RunTarget) {
+  async function stopRun(target: RunTarget) {
+    if (mutation.current || stopping.some(run => samePaperclipRun(run, target))) return
     const snapshot = freshSnapshot()
     if (snapshot?.active.state !== 'confirmed' || !snapshot.active.runs.some(run =>
       samePaperclipRun(run, target) && run.can_stop && run.state !== 'stopping')) return
     const failure = `Nie potwierdzono zatrzymania uruchomienia ${target.run_id}.`
-    void operate(() => runOperation(paperclipRoutes.stop, csrf, target, {
+    // A native receipt can arrive after the next poll. Keep Stop available
+    // for other runs while continuing to require a fresh exact target.
+    setStopping(current => [...current, target])
+    setError(undefined)
+    const result = await runOperation(paperclipRoutes.stop, csrf, target, {
       title: 'Zatrzymywanie uruchomienia',
       onResult: reply => {
         const outcome = confirmedStopOutcome(reply, target)
@@ -190,7 +197,12 @@ export function LocalAiView({ csrf }: { csrf: string }) {
         return outcome.stopped ? title : { kind: 'info', title }
       },
       formatError: () => new Error(failure),
-    }), failure)
+    })
+    if (result === undefined) setError(failure)
+    setStopping(current => current.filter(run => !samePaperclipRun(run, target)))
+    ++readGeneration.current
+    setObservation({ state: 'loading' })
+    setRefresh(value => value + 1)
   }
 
   const execution = paperclipExecutionState(state.state === 'ready' ? state.value : undefined)
@@ -234,7 +246,8 @@ export function LocalAiView({ csrf }: { csrf: string }) {
       projectName: run.project_id === null ? 'Bez dostępu do projektów' :
         state.value.projects.find(project => project.project_id === run.project_id)?.name ?? run.project_id,
       state: run.state,
-      stop: { state: run.can_stop && !pending ? 'available' : 'unavailable' },
+      stop: { state: run.state === 'stopping' || stopping.some(target => samePaperclipRun(run, target))
+        ? 'pending' : run.can_stop && !changing ? 'available' : 'unavailable' },
     })) }
 
   return <AiPanel status={<section aria-labelledby={title} className="min-w-0">

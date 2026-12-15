@@ -309,6 +309,14 @@ def interrupted_target(worker, marker):
             and sessions.native_host_state(worker.record, marker) == 'owner-lost')
 
 
+def stopping_target(worker, marker):
+    from paperclip_native_exec import MODE
+    return (worker.entry['state'] in ('starting', 'running') and marker.get('mode') == MODE
+            and marker.get('native_host_fence') is True and 'native_lease_id' in marker
+            and sessions.native_host_state(worker.record, marker) == 'stopping'
+            and sessions.native_lease_socket(marker) is None)
+
+
 def live_worker(worker, marker, *, timeout=5):
     from paperclip_pc01 import worker_expired
     entry = worker.entry
@@ -850,6 +858,8 @@ def snapshot(data):
     require_admin_mode()
     if data == {'view': 'history'}:
         return session_history()
+    if data.get('view') == 'settlement':
+        return stop_receipt(stop_target({k: v for k, v in data.items() if k != 'view'}), pending=True)
     if data:
         raise ValueError('Paperclip state does not accept parameters')
     view = {
@@ -904,12 +914,18 @@ def snapshot(data):
                     return view
                 continue
             worker = sessions.DurableSession(sessions.SESSION_STATE, sid, entry)
-            interrupted = interrupted_target(worker, marker)
-            if time.monotonic() >= deadline or not (interrupted or live_worker(worker, marker)):
+            if time.monotonic() >= deadline:
+                return view
+            if interrupted_target(worker, marker):
+                state = 'recovery_required'
+            elif stopping_target(worker, marker):
+                state = 'stopping'
+            elif live_worker(worker, marker):
+                state = 'running'
+            else:
                 return view
             active.append({'project_id': request['project_id'], 'session_id': sid,
-                           'run_id': marker['run_id'], 'state': 'recovery_required' if interrupted else 'running',
-                           'can_stop': True,
+                           'run_id': marker['run_id'], 'state': state, 'can_stop': state != 'stopping',
                            'profile': request['profile']})
 
         channel = (not active and mode == 'open' and policy and 'native_environment_id' in policy
@@ -926,6 +942,11 @@ def snapshot(data):
                            if records[sid]['state'] == 'recovery_required' else pc01.worker_expired(marker)
                            for sid, marker in markers.items())):
                 return view
+            for run in active:
+                sid = run['session_id']
+                worker = sessions.DurableSession(sessions.SESSION_STATE, sid, records[sid])
+                if stopping_target(worker, markers[sid]) != (run['state'] == 'stopping'):
+                    return view
             verified = verified_profiles(active, records, markers, current_caps, caps,
                                          min(deadline, time.monotonic() + 2.5))
             if current_policy != pilot_policy():
@@ -981,7 +1002,7 @@ def snapshot(data):
             # Informational only. Never authorize an action or infer readiness from this.
             view['integration']['channel'] = 'recent'
         view['active'] = {'state': 'confirmed', 'runs': active}
-        view['capabilities']['stop_exact_run'] = bool(active)
+        view['capabilities']['stop_exact_run'] = any(run['can_stop'] for run in active)
         if not active and (policy is None or mode == 'off'):
             view['integration'] = {'state': 'blocked', 'reason': 'disabled'}
             view['executors']['model_free'] = 'disabled'
@@ -1135,14 +1156,29 @@ def settlement_evidence(run_id):
     return entry
 
 
-def stop(data):
-    require_admin_mode()
+def stop_target(data):
     if set(data) != TARGET_FIELDS:
         raise ValueError('Paperclip Stop requires the exact project, session and run')
     project = None if data['project_id'] is None else sessions.identifier(data['project_id'])
     sid = sessions.identifier(data['session_id'])
     run_id = pc01.uuid(data['run_id'])
-    target = {'project_id': project, 'session_id': sid, 'run_id': run_id}
+    return {'project_id': project, 'session_id': sid, 'run_id': run_id}
+
+
+def stop_receipt(target, *, pending):
+    # Read only the immutable, confirmed result. A successor can already own
+    # the session, so never consult its current marker or send another Stop.
+    receipt = pc01.read_settlement(target['run_id'], target['session_id'])
+    if receipt is not None and all(receipt[key] == value for key, value in target.items()):
+        return {**target, 'settlement': 'confirmed', 'outcome': receipt['outcome']}
+    reason = 'stale' if receipt is not None else 'pending' if pending else 'unavailable'
+    return {**target, 'settlement': 'unconfirmed', 'outcome': None, 'reason': reason}
+
+
+def stop(data):
+    require_admin_mode()
+    target = stop_target(data)
+    project, sid, run_id = target['project_id'], target['session_id'], target['run_id']
     stale = {**target, 'settlement': 'unconfirmed', 'outcome': None, 'reason': 'stale'}
     unavailable = {**stale, 'reason': 'unavailable'}
     try:
@@ -1170,11 +1206,6 @@ def stop(data):
                           'stop-paperclip', sid, run_id], timeout=24)
         except sessions.ERRORS:
             pass
-        receipt = pc01.read_settlement(run_id, sid)
-        if receipt is None:
-            return unavailable
-        if any(receipt[key] != value for key, value in target.items()):
-            return stale
-        return {**target, 'settlement': 'confirmed', 'outcome': receipt['outcome']}
+        return stop_receipt(target, pending='native_task_id' in marker)
     except sessions.ERRORS:
         return unavailable

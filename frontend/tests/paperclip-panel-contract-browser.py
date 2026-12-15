@@ -467,6 +467,49 @@ def check_browser_consent(browser, origin, width):
         assert not errors, errors
 
 
+def check_parallel_stop(browser, origin):
+    with browser.new_page(service_workers="block") as page:
+        page.set_default_timeout(8000)
+        shell, held = app_responses(), []
+        a = active_run(RUNS[0], can_stop=True)
+        b = dict(active_run(RUNS[1], can_stop=True), project_id="c" * 32, session_id="d" * 32)
+        runs = [a, b]
+
+        def respond(route):
+            path = urlparse(route.request.url).path
+            if path == STOP:
+                held.append(route)
+                return
+            result = shell.get(path, {})
+            if path == STATE:
+                result = {"integration": {"state": "unknown"}, "projects": [],
+                          "active": {"state": "confirmed", "runs": runs}}
+            route.fulfill(json={"ok": True, "result": result})
+
+        page.route("**/api/**", respond)
+        page.goto(origin.rstrip("/") + "/#/extensions/local-ai")
+        stop = page.get_by_role("button", name="Zatrzymaj sesję", exact=True)
+        confirm = page.get_by_role("button", name="Potwierdź zatrzymanie", exact=True)
+        expect(stop).to_have_count(2)
+        stop.last.click()
+        confirm.click()
+        pending = page.get_by_text("Oczekiwanie na potwierdzenie zatrzymania.", exact=True)
+        expect(pending).to_have_count(1)
+        expect(stop).to_have_count(1)
+        with page.expect_response(lambda r: urlparse(r.url).path == STATE):
+            runs[1] = dict(b, state="stopping", can_stop=False)
+        stop.click()
+        confirm.click()
+        expect(pending).to_have_count(2)
+        expect(stop).to_have_count(0)
+        runs.clear()
+        for route, expected in zip(reversed(held), [a, b], strict=True):
+            target = {key: expected[key] for key in ("project_id", "session_id", "run_id")}
+            assert route.request.post_data_json == target
+            route.fulfill(json={"ok": True, "result": dict(target, settlement="confirmed", outcome="stopped")})
+        expect(page.get_by_text("Brak sesji agentów.", exact=True)).to_be_visible()
+
+
 def check_stalled_refresh(browser, origin):
     with browser.new_context(viewport={"width": 320, "height": 640}, service_workers="block") as context:
         page = context.new_page()
@@ -790,6 +833,8 @@ def main():
         print("PASS Access settings keyboard and touch, exact local link and no administrative mutations")
         check_owner_recovery(browser, args.origin)
         print("PASS Access settings owner form, non-echoing exact receipt and clearing")
+        check_parallel_stop(browser, args.origin)
+        print("PASS independent Stop while another native receipt is pending")
         check_stalled_refresh(browser, args.origin)
         print("PASS stalled refresh expires the open Stop dialog, aborts the hung read and recovers without a mutation")
 
