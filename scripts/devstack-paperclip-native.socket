@@ -16,5 +16,5 @@ SocketUser=root
 SocketGroup=devstack-paperclip
 SocketMode=0660
 Accept=yes
-MaxConnections=1
+MaxConnections=2
 RemoveOnStop=yes

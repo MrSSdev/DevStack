@@ -1326,7 +1326,7 @@ def paperclip_run(session):
 
 def verify_reaped_stop(session, marker):
     """Only for exact Stop under the registry lock, after the lost-owner fence."""
-    from paperclip_native_owner import RUNTIME as owner_runtime, load_settings
+    from paperclip_native_owner import controller_runtime, load_settings
     from paperclip_native_postdrain import verify_controller_reap
     from paperclip_pc01 import check_settlement_request, ledger_path, load_policy, settlement_entry
     from paperclip_project_cap import project_binding
@@ -1365,7 +1365,8 @@ def verify_reaped_stop(session, marker):
         if withdrawn is None:
             raise SessionError('Native interrupted session withdrawal is unconfirmed')
         wait_response_reader(withdrawn)
-    verify_controller_reap(owner_runtime, load_settings(), marker, request, policy)
+    owner_runtime, settings = controller_runtime(load_settings(), marker['native_task_id'])
+    verify_controller_reap(owner_runtime, settings, marker, request, policy)
     wait_for_cleanup(session, session.identity())
     # This object exists for one registry-locked Stop only. Leave owner-lost
     # on disk until the ordinary controller publishes the exact receipt.

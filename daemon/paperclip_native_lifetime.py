@@ -132,7 +132,7 @@ def require_lifetime_owner():
     return unit, invocation
 
 
-def recent_channel(core_unit):
+def recent_channel(core_unit, *, owners=1):
     """Observe the last authenticated peer heartbeat without opening the private socket."""
     query = 'Id,MainPID,ActiveState,InvocationID,NotifyAccess,StatusText,ControlGroup'
     result = subprocess.run(['/usr/bin/systemctl', 'show', '--no-pager', '--all', '--property=' + query,
@@ -149,10 +149,15 @@ def recent_channel(core_unit):
             if fields['Id'] in active or not re.fullmatch(r'[1-9][0-9]{0,15}', fields['MainPID']):
                 return False
             active[fields['Id']] = fields
-    if len(active) != 2 or core_unit not in active:
+    if owners not in (1, 2) or len(active) != owners + 1 or core_unit not in active:
         return False
     core = active.pop(core_unit)
-    unit, owner = active.popitem()
+    if len({item['MainPID'] for item in active.values()}) != owners:
+        return False
+    return all(current_channel(unit, owner, core) for unit, owner in active.items())
+
+
+def current_channel(unit, owner, core):
     if (not owner_unit_name(unit) or owner['ControlGroup'] != OWNER_SLICE + unit
             or owner['NotifyAccess'] != 'main' or not owner_invocation_id(owner['InvocationID'])):
         return False

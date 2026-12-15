@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from dataclasses import replace
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -51,7 +52,10 @@ from project_isolation_preflight import protected_control, protected_parents
 
 
 CONFIG = Path('/etc/devstack/paperclip-native.json')
-RUNTIME = Path('/run/devstack-paperclip-native')
+PRIMARY = Path('/run/devstack-paperclip-native')
+SECONDARY = Path('/run/devstack-paperclip-native-2')
+# One accepted systemd service process, one immutable choice before serving RPCs.
+RUNTIME = PRIMARY
 CODEX = str(native.CODEX)
 FRAME_BYTES = 256 * 1024
 PROVIDER = 'devstack-native'
@@ -89,13 +93,53 @@ def enrolled_settings():
     protected_parents(CONFIG)
     with os.fdopen(private_file(CONFIG, 4096), 'rb') as stream:
         settings = json_object(stream.read(4096))
-    if (set(settings) != {'core_user', 'core_unit', 'runner_user', 'version', 'runner', 'digest'}
+    if (set(settings) - {'second_runner_user'} != {'core_user', 'core_unit', 'runner_user', 'version', 'runner', 'digest'}
             or re.fullmatch(r'[A-Za-z0-9_.@-]+\.service', settings['core_unit']) is None
             or re.fullmatch(r'[A-Za-z0-9._+-]{1,64}', settings['version']) is None
             or re.fullmatch(r'sha256:[a-f0-9]{64}', settings['digest']) is None
             or settings['runner'] != '/opt/devstack/paperclip-native/paperclip-runnerd'):
         raise ValueError('Invalid protected native owner configuration')
+    if 'second_runner_user' in settings:
+        accounts = [pwd.getpwnam(settings[key]) for key in ('core_user', 'runner_user', 'second_runner_user')]
+        if any(len({getattr(user, field) for user in accounts} | {0}) != 4 for field in ('pw_uid', 'pw_gid')):
+            raise ValueError('Native Runner identities must be independent')
     return settings
+
+
+def runtime_settings(settings, runtime):
+    if runtime == SECONDARY:
+        return {**settings, 'runner_user': settings['second_runner_user']}
+    return settings
+
+
+def controller_runtime(settings, task_id):
+    """Resolve the protected witness before checking its exact run, lease and owner."""
+    if 'second_runner_user' not in settings:
+        return RUNTIME, settings
+    name = 'task-' + uuid(task_id)
+    matches = []
+    for root in (PRIMARY, SECONDARY):
+        protected_control(root, directory=True)
+        try:
+            (root / name).lstat()
+        except FileNotFoundError:
+            continue
+        matches.append(root)
+    if len(matches) != 1:
+        raise ValueError('Native task directory is ambiguous')
+    return matches[0], runtime_settings(settings, matches[0])
+
+
+def select_runtime(settings, frames):
+    if 'second_runner_user' not in settings:
+        return PRIMARY
+    # Core sends the binding before passing this channel to the trusted Worker.
+    frame = frames.read()
+    if frame == {'id': 0, 'op': 'bind', 'params': {'slot': 'primary'}}:
+        return PRIMARY
+    if frame == {'id': 0, 'op': 'bind', 'params': {'slot': 'secondary'}}:
+        return SECONDARY
+    raise ValueError('Missing native owner binding')
 
 
 def load_settings():
@@ -106,7 +150,7 @@ def load_settings():
     with binary.open('rb') as stream:
         if settings['digest'] != 'sha256:' + hashlib.file_digest(stream, 'sha256').hexdigest():
             raise ValueError('Wrong enrolled Runner artifact')
-    return settings
+    return runtime_settings(settings, RUNTIME)
 
 
 def verify_local_profile():
@@ -175,16 +219,34 @@ class RunnerStartupObservation:
 
 
 @contextmanager
-def enrollment_lock(scope):
+def enrollment_lock(scope, settings, task_id=None):
     # Only secondary organizations can lose enrollment via a mapping edit.
     # Publish their runtime directory under the same lock as the final unlink.
     policy = load_policy()
-    if scope['companyId'] == policy['company_id']:
+    dual = 'second_runner_user' in settings
+    if not dual and scope['companyId'] == policy['company_id']:
         yield
         return
     with native_registry_lock(time.monotonic() + OWNER_REGISTRY_WAIT_SECONDS):
         if not native_enrolled(load_policy(), scope):
             raise ValueError('Native organization changed before allocation')
+        if dual:
+            # Both task creation and qualification publish directories under
+            # this lock. Do not reuse the other owner's current or retired ID.
+            other = PRIMARY if RUNTIME == SECONDARY else SECONDARY
+            protected_control(other, directory=True)
+            if task_id is None:
+                if RUNTIME != PRIMARY or native_task_resources_present(other):
+                    raise ValueError('Qualification requires both owners idle')
+            else:
+                record = load_qualification_record(PRIMARY)
+                if (record and record.get('state') != 'settled'
+                        or any(p.name.startswith('qualification-') and p.name != QUALIFICATION_RECORD
+                               for p in PRIMARY.iterdir())
+                        or any(p.name == 'task-' + task_id for p in other.iterdir())
+                        or any(row and row['taskId'] == task_id for row in (
+                            protected_never_staged(other / NEVER_STAGED_RETIRED), postdrain.load(other / postdrain.RETIRED)))):
+                    raise ValueError('Native task is already bound or qualification is pending')
         yield
 
 
@@ -235,7 +297,7 @@ class Allocation:
             raise ValueError('Native Runner requires its own non-Core account')
         protected_parents(RUNTIME)
         protected_control(RUNTIME, directory=True)
-        # The socket admits one Core channel. A prior private directory left
+        # Each owner admits one Core channel. A prior private directory left
         # by an interrupted owner is not an authority to read or start anew.
         if native_resources_present():
             raise ValueError('Prior native allocation requires reconciliation')
@@ -243,12 +305,12 @@ class Allocation:
             if old is not None and old['taskId'] == self.id:
                 raise ValueError('Native allocation was already retired')
         self.root = RUNTIME / ('task-' + self.id)
-        with enrollment_lock(scope):
+        with enrollment_lock(scope, settings, self.id):
             self.root.mkdir(mode=0o700)
         self.root.chmod(0o711)
         home = self.root / 'private'
         self.host = native.RunnerHost(Path(settings['runner']), settings['digest'], account.pw_uid, account.pw_gid,
-                                      home, home / 'codex', home / 'runner')
+                                      home, home / 'codex', home / 'runner', secondary=RUNTIME == SECONDARY)
         try:
             for path in (home, self.host.codex_home, self.host.state):
                 path.mkdir(mode=0o700)
@@ -523,12 +585,13 @@ class Allocation:
             if self.exit_code is not None:
                 result['exitCode'] = self.exit_code
             return result
-        return {'phase': 'running' if self.process is not None and native.owns_prp_listener(self.process) else 'preparing'}
+        return {'phase': 'running' if self.process is not None and native.owns_prp_listener(self.process, secondary=self.host.secondary) else 'preparing'}
 
     def connection(self):
         if self.stopped.is_set() or self.process is None:
             raise ValueError('Native private connection is unavailable')
-        endpoint = native.private_prp_endpoint(self.process, self.scope['runId'], self.generation)
+        endpoint = native.private_prp_endpoint(self.process, self.scope['runId'], self.generation,
+                                               secondary=self.host.secondary)
         # This confirms only the protected listener and endpoint, not PRP authentication.
         self.startup.note('prpEndpoint', 'available')
         return endpoint
@@ -776,9 +839,9 @@ def qualification_outcome(admission, returncode, output, deadline):
     return None, failure
 
 
-def load_qualification_record():
+def load_qualification_record(runtime=None):
     try:
-        fd = private_file(RUNTIME / QUALIFICATION_RECORD, 8192)
+        fd = private_file((runtime or RUNTIME) / QUALIFICATION_RECORD, 8192)
     except FileNotFoundError:
         return None
     with os.fdopen(fd, 'rb') as stream:
@@ -807,7 +870,7 @@ def protected_never_staged(path):
     fields = {'schema', 'taskId', 'scope', 'boot', 'pid', 'start', 'rootIdentity', 'prepared', 'phase'}
     if saved.get('schema') == 2:
         fields.update(('owner', 'acceptedGeneration'))
-    elif (saved.get('schema') != 1 or path != RUNTIME / NEVER_STAGED_RETIRED
+    elif (saved.get('schema') != 1 or path not in (RUNTIME / NEVER_STAGED_RETIRED, PRIMARY / NEVER_STAGED_RETIRED)
           or saved.get('phase') not in ('retiring', 'retired')):
         raise ValueError('Invalid native no-stage version')
     if (set(saved) != fields or type(saved['schema']) is not int
@@ -969,12 +1032,13 @@ def settle_prior_termination(params, settings):
     return {**settle_never_staged(params), 'proof': 'never_staged'}
 
 
-def native_task_resources_present():
+def native_task_resources_present(runtime=None):
+    runtime = runtime or RUNTIME
     # The owner publishes "retiring" before removing its directory. Read
     # every settlement witness after enumeration, even for qualification.
     present = any(path.name not in (QUALIFICATION_RECORD, NEVER_STAGED_RETIRED, postdrain.RETIRED)
-                  for path in RUNTIME.iterdir())
-    for retired in (protected_never_staged(RUNTIME / NEVER_STAGED_RETIRED), postdrain.load(RUNTIME / postdrain.RETIRED)):
+                  for path in runtime.iterdir())
+    for retired in (protected_never_staged(runtime / NEVER_STAGED_RETIRED), postdrain.load(runtime / postdrain.RETIRED)):
         if retired is not None and retired['phase'] != 'retired':
             return True
     return present
@@ -1115,7 +1179,7 @@ class Qualification:
             raise ValueError('Native qualification requires the enrolled Runner account')
         if native_resources_present():
             raise ValueError('Unsettled native allocation')
-        with enrollment_lock(admission):
+        with enrollment_lock(admission, settings):
             self.root = Path(tempfile.mkdtemp(prefix='qualification-', dir=RUNTIME))
         self.root.chmod(0o711)
         home = self.root / 'private'
@@ -1208,7 +1272,7 @@ class Qualification:
             shutil.rmtree(self.root)
 
 
-def serve(conn, settings, *, watchdog=None):
+def serve(conn, settings, *, watchdog=None, frames=None):
     peer_pid = expected_core(conn, settings)
     allocation = None
     allocation_cleaned = False
@@ -1217,7 +1281,7 @@ def serve(conn, settings, *, watchdog=None):
     retired = None
 
     with conn.makefile('rb', buffering=0) as stream:
-        frames = OwnerFrames(stream)
+        frames = frames or OwnerFrames(stream)
 
         def check_channel():
             # Detect queued input without consuming any part of the next
@@ -1271,9 +1335,15 @@ def serve(conn, settings, *, watchdog=None):
                         if native_resources_present():
                             raise ValueError('Native readiness requires an idle protected owner')
                         if target:
+                            if 'second_runner_user' in settings:
+                                protected_control(SECONDARY, directory=True)
+                                if RUNTIME != PRIMARY or native_task_resources_present(SECONDARY):
+                                    raise ValueError('Qualification requires both owners idle')
                             assert_qualification_cgroup_idle()
                         value = {'ready': True, 'runnerDigest': settings['digest']} if target else {'ready': True}
                     elif operation == 'qualify':
+                        if RUNTIME == SECONDARY:
+                            raise ValueError('Qualification requires the primary owner')
                         expected_core(conn, settings)
                         if load_settings() != settings:
                             raise ValueError('Native qualification owner configuration changed')
@@ -1415,11 +1485,18 @@ def serve(conn, settings, *, watchdog=None):
 if __name__ == '__main__':
     try:
         os.umask(0o077)
-        protected_parents(RUNTIME)
-        protected_control(RUNTIME, directory=True)
-        if (RUNTIME.stat().st_gid, stat.S_IMODE(RUNTIME.stat().st_mode)) != (0, 0o711):
-            raise ValueError('Invalid native owner runtime directory')
-        with socket.socket(fileno=os.dup(0)) as peer:
-            serve(peer, load_settings(), watchdog=Watchdog.from_environment())
+        with socket.socket(fileno=os.dup(0)) as peer, peer.makefile('rb', buffering=0) as source:
+            settings = load_settings()
+            expected_core(peer, settings)
+            frames = OwnerFrames(source)
+            RUNTIME = select_runtime(settings, frames)
+            protected_parents(RUNTIME)
+            protected_control(RUNTIME, directory=True)
+            if (RUNTIME.stat().st_gid, stat.S_IMODE(RUNTIME.stat().st_mode)) != (0, 0o711):
+                raise ValueError('Invalid native owner runtime directory')
+            # Keep the lock for this process lifetime, including final cleanup.
+            directory = os.open(RUNTIME, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            serve(peer, runtime_settings(settings, RUNTIME), watchdog=Watchdog.from_environment(), frames=frames)
     except (KeyError, TypeError, OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         sys.exit('Protected native owner unavailable')
