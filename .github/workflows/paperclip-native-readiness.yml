@@ -182,7 +182,7 @@ jobs:
         working-directory: ${{ runner.temp }}/paperclip/server
         run: |
           report="$RUNNER_TEMP/native-credential-writeback-tests.json"
-          env -u DATABASE_URL -u DATABASE_MIGRATION_URL -u PAPERCLIP_TEST_POSTGRES_ADMIN_URL -u TEST_DATABASE_URL \
+          env -u DATABASE_URL -u DATABASE_MIGRATION_URL -u PAPERCLIP_TEST_DATABASE_URL -u PAPERCLIP_TEST_POSTGRES_ADMIN_URL -u TEST_DATABASE_URL \
             pnpm exec vitest run src/__tests__/plugin-task-credential-writeback.test.ts --maxWorkers 1 \
             --reporter=default --reporter=json --outputFile.json="$report"
           node --input-type=module - "$report" <<'JS'
@@ -222,6 +222,75 @@ jobs:
           if (!Array.isArray(cases) || cases.length !== remaining.size ||
               !cases.every(test => test?.status === "passed" && remaining.delete(test.title)))
             throw new Error("Every distinct pinned credential writeback case must run and pass");
+          JS
+      - name: Verify native subscription expiry and reconnect with disposable PostgreSQL
+        timeout-minutes: 5
+        working-directory: ${{ runner.temp }}/paperclip/server
+        run: |
+          unset DATABASE_URL DATABASE_MIGRATION_URL PAPERCLIP_TEST_DATABASE_URL PAPERCLIP_TEST_POSTGRES_ADMIN_URL TEST_DATABASE_URL
+          node --import tsx --input-type=module - "$RUNNER_TEMP/native-subscription-tests.json" <<'JS'
+          import assert from "node:assert/strict";
+          import { execFileSync } from "node:child_process";
+          import fs from "node:fs";
+          import { resolve } from "node:path";
+          import { aiBindingForAuthRecovery, isAiAuthenticationRepairable } from "./src/services/ai-auth-failure.ts";
+          import { classifyRunLiveness } from "./src/services/run-liveness.ts";
+
+          const failures = ["refresh_token_reused", "refresh_token_expired", "refresh_token_invalidated"];
+          const expected = new Map([
+            ["src/services/ai-auth-failure.test.ts", [
+              ...failures.map(code => `recognizes ${code}`),
+              'maps paperclip_runner {"provider":"codex"} to openai',
+            ]],
+            ["src/__tests__/ai-auth-failure.test.ts", [
+              ...["startup", "turn"].map(phase =>
+                `routes a typed ${phase} authentication failure through the persisted reconnect request`),
+              ...["quota_exhausted", "permission", "rate_limit"].map(code => `does not reconnect for typed ${code} failures`),
+              "does not offer model sign-in for sandbox authentication",
+              "only classifies a failed preflight as an inline wait after the card is persisted",
+            ]],
+            ["src/__tests__/ai-connections.test.ts", [
+              ...["rotation", "secret_metadata", "activity", "commit"].map(step =>
+                `fails truthfully after ${step} persistence failure and permits sign-in recovery without a journal`),
+              ...["reconnected", "expired_reconnect", "revoked"].map(state =>
+                `does not apply a pending refresh over a ${state} identity`),
+              "does not let a stale write-back overwrite an authorized secret rotation that commits while cleanup waits on the credential lock",
+            ]],
+            ["src/__tests__/redact-sensitive.test.ts", [
+              "drops provider credential envelopes and redacts provider keys outside them",
+              "removes raw, JSON-escaped, and URL-encoded submitted credentials from prose",
+            ]],
+            ["src/services/native-runtime/native-failure-redaction.test.ts", [
+              "redacts a read-only message and stack without throwing",
+              "redacts an ordinary error in place and keeps its type",
+            ]],
+          ]);
+          const report = process.argv[2];
+          const names = [...expected.values()].flat();
+          assert.equal(new Set(names).size, 23);
+          execFileSync("pnpm", ["exec", "vitest", "run", ...expected.keys(), "-t",
+            "(?:" + names.map(name => RegExp.escape(name)).join("|") + ")$",
+            "--maxWorkers", "1", "--reporter=default", "--reporter=json", "--outputFile.json=" + report],
+            { stdio: "inherit" });
+          const { testResults } = JSON.parse(fs.readFileSync(report, "utf8"));
+          assert.equal(testResults.length, expected.size);
+          for (const [file, titles] of expected) {
+            const cases = testResults.find(result => result.name === resolve(file)).assertionResults;
+            const selected = cases.filter(test => titles.includes(test.title) || test.status === "passed");
+            assert.deepEqual(selected.map(test => test.title).sort(), titles.sort());
+            assert(selected.every(test => test.status === "passed"));
+          }
+          // Classify explicit expiration before and after the stock reconnect request is persisted.
+          for (const errorCode of failures) {
+            const run = { errorCode, runStatus: "failed", issue: null };
+            assert(isAiAuthenticationRepairable(run));
+            assert.deepEqual(aiBindingForAuthRecovery("paperclip_runner", { provider: "codex" }, run),
+              { provider: "openai", method: "subscription", mode: "responsible_user" });
+            assert.equal(classifyRunLiveness({ ...run, authenticationRepairRequested: false }).livenessState, "failed");
+            assert.equal(classifyRunLiveness({ ...run, authenticationRepairRequested: true }).livenessState, "blocked");
+          }
+          for (const errorCode of ["rate_limit", "permission_denied", "native_session_interrupted"])
+            assert(!isAiAuthenticationRepairable({ errorCode }));
           JS
       - name: Run stock StdIO RO and installed native PHP login-shell regressions
         run: |

@@ -48,25 +48,25 @@ def bounded(check, seconds=10):
 
 def owner():
     from paperclip_native_lifetime import Watchdog, require_lifetime_owner
-    from paperclip_pc01 import AGENT, NativeTaskAssignment
+    from paperclip_pc01 import AGENT, NativeTaskAssignment, load_policy
     from paperclip_project_cap import read as read_cap
     from project_executor_sessions import PendingNativeStart
 
     watchdog = Watchdog.from_environment(required=True)
     watchdog.heartbeat()
     lifetime_owner = require_lifetime_owner()
-    values = [str(uuid4()) for _ in range(7)]
-    company, environment, lease, run, issue, agent, remote_project = values
-    project = fixture()
-    assignment = NativeTaskAssignment(company, environment, lease, 'ci-owner-crash', run, issue, agent,
-                                      remote_project, read_only=False)
-    assert not POLICY.exists() and not POLICY.is_symlink()
-    with POLICY.open('x') as policy:
-        json.dump({'api_port': 3443, 'api_cert_sha256': '0' * 64, 'company_id': company, 'agent_id': agent,
-                   'projects': {remote_project: project}, 'late_write_issue_ids': []}, policy)
+    checkpoint = sys.stdin.buffer.read(1)
+    assert checkpoint in (b'D', b'L')
+    policy = load_policy()
+    (remote_project, project), = policy['projects'].items()
+    assert project == fixture()
+    environment, lease, run, issue = (str(uuid4()) for _ in range(4))
+    assignment = NativeTaskAssignment(policy['company_id'], environment, lease, 'ci-owner-crash', run, issue,
+                                      policy['agent_id'], remote_project, read_only=False)
     granted = controller('grant', 'developer', project, uuid4().hex, AGENT, '--services', '')
     sid = granted['session_id']
-    controller('set-paperclip-project-cap', project, read_cap(project)['revision'], 'developer')
+    if checkpoint == b'D':
+        controller('set-paperclip-project-cap', project, read_cap(project)['revision'], 'developer')
     generation = str(uuid4())
     reservation = PendingNativeStart(assignment, generation, deadline=time.monotonic() + 15,
                                      lease_deadline_ns=None, lifetime_owner=lifetime_owner)
@@ -76,10 +76,16 @@ def owner():
         # the real durable once-only host launch fence before SIGKILL.
         def spawn(runtime_ms):
             assert runtime_ms == 0
-            return subprocess.Popen(['/usr/bin/sleep', '120'], start_new_session=True,
+            command = ['/usr/bin/true'] if checkpoint == b'D' else ['/usr/bin/sleep', '120']
+            return subprocess.Popen(command, start_new_session=True,
                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         child = reservation.launch_native_runner(app, spawn)
+        if checkpoint == b'D':
+            # This one-shot child creates no descendants. Only the original
+            # owner can record its reap while the Exec Server is still alive.
+            assert child.wait(timeout=5) == 0
+            reservation.native_host_drained()
         session = reservation._native_session
         print(json.dumps({'owner': lifetime_owner, 'pid': os.getpid(), 'child': child.pid,
                           'run': run, 'sid': sid, 'executor': session.unit}), flush=True)
@@ -100,7 +106,7 @@ def check():
     from paperclip_native_exec import CODEX
     from paperclip_native_lifetime import CGROUP_ROOT, OWNER_SLICE, lifetime_owner_stopped, verify_lifetime_owner
     from paperclip_pc01 import AGENT, read_settlement, settlement_entry
-    from project_executor_sessions import (Journal, UNIT_PREFIX, identifier, lookup, native_host_state,
+    from project_executor_sessions import (Journal, STOPPED, UNIT_PREFIX, identifier, lookup, native_host_state,
                                            paperclip_run, permit_path, read_permit, registry_lock)
 
     # Load the *installed* socket and owner template in the hosted CI
@@ -118,16 +124,13 @@ def check():
                        for d in (Path('/etc/systemd/system'), Path('/usr/lib/systemd/system')))
     created = []
     owner_unit = ''
-    try:
-        for path, content in files.items():
-            with path.open('x') as unit:
-                created.append(path)
-                unit.write(content)
-        subprocess.run([SYS, 'daemon-reload'], check=True, timeout=15)
-        subprocess.run([SYS, 'start', SOCK], check=True, timeout=15)
+
+    def interrupt(*, drained):
+        nonlocal owner_unit
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
             conn.settimeout(35)
             conn.connect(SOCKETPATH)
+            conn.sendall(b'D' if drained else b'L')
             with conn.makefile('rb', buffering=0) as frames:
                 info = json.loads(frames.readline(1024))
                 owner_unit, invocation = info['owner']
@@ -155,7 +158,13 @@ def check():
                 try:
                     verify_lifetime_owner(owner_unit, invocation, pid=info['pid'])
                     assert populated(owner_group) and populated(executor_group)
-                    assert str(info['child']) in (owner_group / 'cgroup.procs').read_text().split()
+                    members = (owner_group / 'cgroup.procs').read_text().split()
+                    assert (str(info['child']) in members) == (not drained)
+                    with registry_lock():
+                        session = lookup(Journal(), info['sid'])
+                        marker = paperclip_run(session)
+                        assert marker['run_id'] == info['run']
+                        assert native_host_state(session.record, marker) == ('drained' if drained else 'launching')
                     assert read_settlement(info['run'], info['sid']) is None
                     signal.pidfd_send_signal(pidfd, signal.SIGKILL)
                 finally:
@@ -163,10 +172,22 @@ def check():
                 assert frames.read(1) == b''
         bounded(lambda: not populated(owner_group) and not populated(executor_group), 10)
         bounded(lambda: lifetime_owner_stopped(owner_unit, invocation))
-        # The CLI returns a JSON result and exits 2 for an intentionally
-        # fenced recovery_required session. Exit 2 alone is also a generic
-        # error, so require JSON for this exact session and project.
+        # cgroup emptiness can precede the end of systemd deactivation.
+        bounded(lambda: session.observe()[0] in STOPPED)
+        # Both outcomes exit 2. Require the exact JSON, never just the exit code.
         result = controller('status', info['sid'], expected_exit=2)
+        if drained:
+            assert (result['session_id'], result['project_id'], result['agent_id'], result['state'], result['reason']) == (
+                info['sid'], fixture(), AGENT, 'failed', 'proof-incomplete')
+            with registry_lock():
+                assert read_permit(permit_path(fixture(), AGENT)) is None
+                assert paperclip_run(lookup(Journal(), info['sid'])) is None
+                receipt = read_settlement(info['run'], info['sid'])
+                assert receipt and (receipt['settlement'], receipt['outcome']) == ('confirmed', 'stopped')
+                assert all(receipt[key] == value for key, value in result.items())
+            assert controller('stop-paperclip', info['sid'], info['run'], expected_exit=2) == receipt
+            print('PASS native accepted-owner SIGKILL after host drain: exact stopped receipt, failed task, no replay')
+            return info
         assert (result['session_id'], result['project_id'], result['agent_id'], result['state'], result['reason']) == (
             info['sid'], fixture(), AGENT, 'recovery_required', 'cleanup-unconfirmed')
         with registry_lock():
@@ -182,6 +203,25 @@ def check():
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
         assert failed.returncode != 0 and read_settlement(info['run'], info['sid']) is None
         print('PASS native accepted-owner SIGKILL: EOF; owner and executor cgroups drained; same run fenced for recovery without settlement or replay')
+        return info
+
+    try:
+        for path, content in files.items():
+            with path.open('x') as unit:
+                created.append(path)
+                unit.write(content)
+        subprocess.run([SYS, 'daemon-reload'], check=True, timeout=15)
+        subprocess.run([SYS, 'start', SOCK], check=True, timeout=15)
+        with POLICY.open('x') as policy:
+            os.fchmod(policy.fileno(), 0o600)
+            json.dump({'api_port': 3443, 'api_cert_sha256': '0' * 64, 'company_id': str(uuid4()),
+                       'agent_id': str(uuid4()), 'projects': {str(uuid4()): fixture()}, 'late_write_issue_ids': []}, policy)
+        # Regrant in the disposable fixture after the first owner's death.
+        # Leave the unconfirmed case last so its retained evidence survives.
+        first = interrupt(drained=True)
+        second = interrupt(drained=False)
+        assert first['run'] != second['run'] and first['sid'] != second['sid']
+        assert read_settlement(first['run'], first['sid'])['outcome'] == 'stopped'
     finally:
         if owner_unit:
             subprocess.run([SYS, 'stop', owner_unit], check=True, timeout=20)
