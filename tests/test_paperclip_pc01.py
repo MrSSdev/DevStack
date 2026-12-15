@@ -1120,6 +1120,37 @@ class PaperclipSettlementRecovery(unittest.TestCase):
         self.assertEqual({p.name for p in path.parent.iterdir()}, {RUN, OTHER})
 
 
+class InstalledAssignmentWitness(unittest.TestCase):
+    def test_first_assignment_has_one_run_and_cannot_replace_board_retry(self):
+        fixture = runpy.run_path(str(ROOT / 'tests/fixtures/paperclip-pc01/installed-smoke.py'))
+        board = fixture['Paperclip']('http://fixture.invalid')
+        row = {'runId': RUN, 'wakeupRequestId': COMMENT}
+        detail = {'id': RUN, 'wakeupRequestId': COMMENT, 'issueId': ISSUE, 'agentId': AGENT,
+                  'invocationSource': 'assignment'}
+        initial = {'wakeReason': 'issue_assigned', 'source': 'issue.assigned_todo_liveness_dispatch'}
+
+        def assign(context, rows=None, **changes):
+            todo = {'id': ISSUE, 'status': 'todo', 'assigneeAgentId': None}
+            board.request = Mock(side_effect=[todo, [], {**todo, 'assigneeAgentId': AGENT},
+                                              rows or [row], {**detail, 'contextSnapshot': context, **changes}])
+            return board.start_unassigned_task(AGENT, ISSUE, allow_initial_liveness=True)
+
+        self.assertEqual(assign(initial), RUN)
+        self.assertEqual(assign({**initial, 'source': 'issue.update'}), RUN)
+        with self.assertRaises(AssertionError):
+            assign({**initial, 'source': 'foreign'})
+        with self.assertRaises(AssertionError):
+            assign(initial, [row, {**row, 'runId': OTHER}])
+        with self.assertRaises(AssertionError):
+            assign(initial, id=OTHER)
+        with self.assertRaises(AssertionError):
+            assign(initial, retryOfRunId=OTHER)
+        board.request = Mock(side_effect=[[row], {**detail, 'contextSnapshot': {
+            **initial, 'previousRunId': OTHER, 'taskRetryRequestId': PROJECT}}])
+        with self.assertRaises(AssertionError):
+            board.wait_task_attempt(AGENT, ISSUE, previous_run=OTHER, retry_id=PROJECT)
+
+
 class InstalledCancellationWitness(unittest.TestCase):
     def test_status_and_release_wait_for_confirmed_receipt_and_passive_marker_removal(self):
         fixture = runpy.run_path(str(ROOT / 'tests/fixtures/paperclip-pc01/installed-smoke.py'))

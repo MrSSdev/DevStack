@@ -480,7 +480,8 @@ class Paperclip:
                 assert isinstance(identifier, str) and RUN_UUID.fullmatch(identifier)
             detail = self.request('heartbeat-runs/' + row['runId'])
             context = detail['contextSnapshot']
-            assert (detail['wakeupRequestId'], detail['issueId'], detail['agentId']) == (row['wakeupRequestId'], issue, agent)
+            assert (detail['id'], detail['wakeupRequestId'], detail['issueId'], detail['agentId']) == (
+                row['runId'], row['wakeupRequestId'], issue, agent)
             if retry_id is None:
                 sources = {'issue.update'}
                 if allow_initial_liveness:
@@ -1367,7 +1368,8 @@ with registry_lock():
         issue = self.late[name]
         for file in CONTROL_FILES:
             (self.root / file).unlink(missing_ok=True)
-        run = self.paperclip.start_unassigned_task(self.agent, issue) if name in WITHDRAWAL_CASES else self.wake(issue)
+        run = (self.paperclip.start_unassigned_task(self.agent, issue, allow_initial_liveness=True)
+               if name in WITHDRAWAL_CASES else self.wake(issue))
         observed_runs = set()
         ready_file_seen = False
 
