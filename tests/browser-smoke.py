@@ -1267,7 +1267,7 @@ with pilot.registry_lock():
         result['admission'] = {'mode': 'draining', 'revision': 'c' * 32, 'action': 'disable'}
         expect(connection).to_contain_text('Potwierdzone dla aktywnej sesji')
         expect(execution).to_contain_text('Wykonanie potwierdzone')
-        expect(self.page.get_by_text('Profil sesji: Programista', exact=True)).to_be_visible()
+        expect(self.page.get_by_text('Profil sesji: Odczyt i zapis', exact=True)).to_be_visible()
         expect(self.page.get_by_text('Wykonawca: Paperclip Runner', exact=True)).to_be_visible()
         expect(models).to_contain_text('Stan nieznany')
         expect(admission).to_contain_text('Wstrzymane, zatrzymanie niepotwierdzone')
@@ -1283,6 +1283,101 @@ with pilot.registry_lock():
         self.assertEqual(seen.count(('POST', maintenance)), 1)
         self.assertTrue(all(record in {('GET', path), ('POST', maintenance)} for record in seen))
         self.assertEqual(queue_requests, [])
+
+    def test_04e_paperclip_mapping_is_per_project(self):
+        first = {'project_id': 'a' * 32, 'name': 'Pierwszy', 'needs_revoke': True,
+                 'paperclip_project_id': '40000000-0000-4000-8000-000000000001'}
+        primary = '40000000-0000-4000-8000-000000000033'
+        secondary = '40000000-0000-4000-8000-000000000044'
+        first['paperclip_company_id'] = primary
+        other = {'project_id': 'b' * 32, 'name': 'Drugi', 'paperclip_project_id': None, 'paperclip_company_id': primary}
+        remote = '40000000-0000-4000-8000-000000000002'
+        mapping = {'revision': 'f' * 64, 'needs_revoke': False, 'projects': [first, other]}
+        state = {'integration': {'state': 'blocked', 'reason': 'disabled'}, 'projects': [],
+                 'admission': {'mode': 'off', 'revision': 'c' * 32, 'action': 'enable'},
+                 'active': {'state': 'confirmed', 'runs': []}, 'mapping': mapping}
+        changes = []
+
+        def respond(route):
+            request = route.request
+            if request.method == 'GET' and request.url == BASE + '/api/paperclip/admin/state':
+                route.fulfill(json={'ok': True, 'result': state})
+                return
+            changes.append((request.method, request.url, request.headers.get('x-csrf-token') == self.csrf,
+                            request.post_data_json))
+            if len(changes) == 1:
+                mapping['revision'] = '1' * 64
+                route.fulfill(status=409, json={'ok': False, 'error': 'Powiązanie lub blokada zmieniły się. Odśwież panel.'})
+                return
+            change = request.post_data_json
+            other['paperclip_project_id'] = change['paperclip_project_id']
+            other['paperclip_company_id'] = change.get('paperclip_company_id', primary)
+            mapping['revision'] = str(len(changes)) * 64
+            reply = {'state': 'confirmed', 'project_id': other['project_id'],
+                     'paperclip_project_id': other['paperclip_project_id']}
+            if other['paperclip_project_id']:
+                reply['paperclip_company_id'] = other['paperclip_company_id']
+            route.fulfill(json={'ok': True, 'result': reply})
+
+        self.page.route(BASE + '/api/paperclip/admin/**', respond)
+        self.page.set_viewport_size({'width': 1366, 'height': 850})
+        self.goto('extensions/local-ai')
+        panel = self.page.get_by_role('region', name='Powiązanie projektu Paperclip')
+        select = panel.get_by_label('Projekt DevStack')
+        select.select_option(first['project_id'])
+        expect(panel.get_by_text('Najpierw cofnij dostęp', exact=False)).to_be_visible()
+        expect(panel.get_by_role('button')).to_have_count(0)
+        select.select_option(other['project_id'])
+        field = panel.get_by_label('UUID projektu z Paperclip')
+        save = panel.get_by_role('button', name='Zapisz powiązanie')
+        company = panel.get_by_label('UUID organizacji Paperclip', exact=True)
+        expect(company).to_have_value(primary)
+        field.fill('slug')
+        expect(save).to_be_disabled()
+        field.fill(remote)
+        company.fill('Moja Firma')
+        expect(save).to_be_disabled()
+        company.fill(secondary)
+        save.click()
+        expect(self.page.get_by_text('Powiązanie lub blokada zmieniły się. Odśwież panel.', exact=True)).to_be_visible()
+        expect(select).to_have_value('')
+        self.assertIsNone(other['paperclip_project_id'])
+        self.dismiss_visible_toasts()
+        select.select_option(other['project_id'])
+        expect(company).to_have_value(primary)
+        field.fill(remote)
+        company.fill(secondary)
+        save.click()
+        expect(select).to_have_value('')
+        self.dismiss_visible_toasts()
+        self.page.set_viewport_size({'width': 390, 'height': 850})
+        select.select_option(other['project_id'])
+        expect(panel.get_by_text('Obecny UUID projektu ' + remote)).to_be_visible()
+        expect(panel.get_by_text('Obecny UUID organizacji ' + secondary)).to_be_visible()
+        expect(company).to_have_value(secondary)
+        field.fill(remote)
+        expect(save).to_be_disabled()
+        self.assertTrue(self.page.evaluate('document.documentElement.scrollWidth <= innerWidth'))
+        company.fill(primary)
+        expect(save).to_be_enabled()
+        save.click()
+        expect(select).to_have_value('')
+        self.dismiss_visible_toasts()
+        select.select_option(other['project_id'])
+        expect(panel.get_by_text('Obecny UUID projektu ' + remote)).to_be_visible()
+        expect(panel.get_by_text('Obecny UUID organizacji ' + primary)).to_be_visible()
+        panel.get_by_role('button', name='Usuń powiązanie').click()
+        expect(select).to_have_value('')
+        self.assertIsNone(other['paperclip_project_id'])
+        target = ('POST', BASE + '/api/paperclip/admin/mapping', True)
+        stale = (*target, {'project_id': other['project_id'], 'paperclip_project_id': remote, 'previous_revision': 'f' * 64})
+        link = (*target, {'project_id': other['project_id'], 'paperclip_project_id': remote, 'previous_revision': '1' * 64})
+        transfer = (*target, {'project_id': other['project_id'], 'paperclip_project_id': remote,
+                              'paperclip_company_id': primary, 'previous_revision': '2' * 64})
+        unlink = (*target, {'project_id': other['project_id'], 'paperclip_project_id': None, 'previous_revision': '3' * 64})
+        stale[-1]['paperclip_company_id'] = secondary
+        link[-1]['paperclip_company_id'] = secondary
+        self.assertEqual(changes, [stale, link, transfer, unlink])
 
     def test_05b_password_change_invalidates_two_browser_contexts(self):
         endpoint = BASE + '/api/admin/change-password'
@@ -2321,6 +2416,7 @@ BROWSER_GROUPS = {
         'test_04b_live_external_service_status',
         'test_04c_live_unexpected_service_failure',
         'test_04d_ai_panel_separates_connection_execution_and_local_admission',
+        'test_04e_paperclip_mapping_is_per_project',
         'test_05_login_screen_and_form',
         'test_05b_password_change_invalidates_two_browser_contexts',
         # Rate limiting is deliberately shared by all sessions in this runner.

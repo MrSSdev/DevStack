@@ -4,7 +4,7 @@ import { Square } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { PanelMessage, ReadNotice, StateBadge, type PanelList } from './panel-state'
-import { isPaperclipHistory, paperclipRoutes, settlementLabels, type PaperclipHistory, type RunTarget } from '@/lib/paperclip-panel'
+import { paperclipSessionAccess, isPaperclipHistory, paperclipRoutes, settlementLabels, type PaperclipHistory, type RunTarget } from '@/lib/paperclip-panel'
 import { request } from '@/lib/api'
 
 const sessionLabels = {
@@ -116,7 +116,7 @@ function SessionHistory() {
       history === 'unknown' ? <PanelMessage error>Nie można potwierdzić historii sesji.</PanelMessage> :
       history.sessions.length === 0 ? <PanelMessage>Brak zakończonych sesji.</PanelMessage> :
       <ul className="divide-y">{history.sessions.map(row => <li key={row.run_id} className="wrap-anywhere py-3 text-sm">
-        <p className="font-medium">{settlementLabels[row.outcome]} · {row.profile === 'developer' ? 'Programista' : 'Tylko odczyt'}</p>
+        <p className="font-medium">{settlementLabels[row.outcome]} · {paperclipSessionAccess(row.profile)}</p>
         <p>{row.outcome === 'recovery_required' ? 'Sprzątanie niepotwierdzone' :
           'Sprzątanie potwierdzone · ' + new Date(row.recorded_at).toLocaleString('pl-PL')}</p>
         {row.project_id === null ? <p>Paperclip Chat · bez dostępu do projektów</p> :

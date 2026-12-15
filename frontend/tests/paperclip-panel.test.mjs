@@ -220,6 +220,13 @@ test('mapping requires a confirmed stopped fence and exact project and receipt i
   assert.equal(paperclipMapping({ ...admissible, mapping: { ...mapping,
     projects: [{ ...local, paperclip_project_id: 'a-project-slug' }] } }), undefined)
   const unlink = { project_id: local.project_id, paperclip_project_id: null, previous_revision: mapping.revision }
+  const scoped = { ...unlink, paperclip_project_id: target.run_id, paperclip_company_id: '40000000-0000-4000-8000-000000000044' }
+  assert.ok(confirmsMapping({ state: 'confirmed', ...scoped }, scoped))
+  for (const company of [undefined, null, target.run_id]) {
+    assert.equal(confirmsMapping({ state: 'confirmed', ...scoped, paperclip_company_id: company }, scoped), false)
+  }
+  assert.equal(paperclipMapping({ ...admissible, mapping: { ...mapping,
+    projects: [{ ...local, paperclip_company_id: 'missing' }] } }), undefined)
   assert.ok(confirmsMapping({ state: 'confirmed', ...unlink }, unlink))
   assert.equal(confirmsMapping({ state: 'confirmed', project_id: local.project_id }, unlink), false)
   assert.equal(confirmsMapping({ state: 'confirmed', ...unlink, project_id: target.session_id }, unlink), false)

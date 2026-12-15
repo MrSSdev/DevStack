@@ -1,4 +1,5 @@
 """Private SDK lifecycle endpoint for the installed native Paperclip driver."""
+from contextlib import contextmanager
 from dataclasses import replace
 import errno
 import hashlib
@@ -42,7 +43,7 @@ import paperclip_native_postdrain as postdrain
 from paperclip_native_lifetime import (Watchdog, lifetime_owner_stopped, owner_invocation_id,
                                        owner_unit_name, require_lifetime_owner)
 from paperclip_pc01 import (LedgerFull, LedgerUnavailable, NativeTaskAssignment, admission_time_left,
-                            json_object, load_policy, native_enrolled, peer_gone, uuid)
+                            company_enrolled, json_object, load_policy, native_enrolled, peer_gone, uuid)
 from project_executor_sessions import (ERRORS, PendingNativeStart, encoded, native_registry_lock,
                                        private_file, replace_private, sync_directory)
 from project_registered_executor import current_boot_id, valid_boot_id
@@ -167,6 +168,20 @@ class RunnerStartupObservation:
         journal_event(record)
 
 
+@contextmanager
+def enrollment_lock(scope):
+    # Only secondary organizations can lose enrollment via a mapping edit.
+    # Publish their runtime directory under the same lock as the final unlink.
+    policy = load_policy()
+    if scope['companyId'] == policy['company_id']:
+        yield
+        return
+    with native_registry_lock(time.monotonic() + OWNER_REGISTRY_WAIT_SECONDS):
+        if not native_enrolled(load_policy(), scope):
+            raise ValueError('Native organization changed before allocation')
+        yield
+
+
 class Allocation:
     def __init__(self, settings, scope, creation, expiry):
         if set(scope) != SCOPE:
@@ -222,7 +237,8 @@ class Allocation:
             if old is not None and old['taskId'] == self.id:
                 raise ValueError('Native allocation was already retired')
         self.root = RUNTIME / ('task-' + self.id)
-        self.root.mkdir(mode=0o700)
+        with enrollment_lock(scope):
+            self.root.mkdir(mode=0o700)
         self.root.chmod(0o711)
         home = self.root / 'private'
         self.host = native.RunnerHost(Path(settings['runner']), settings['digest'], account.pw_uid, account.pw_gid,
@@ -931,17 +947,21 @@ def settle_prior_termination(params, settings):
 
 
 def native_task_resources_present():
+    # The owner publishes "retiring" before removing its directory. Read
+    # every settlement witness after enumeration, even for qualification.
+    present = any(path.name not in (QUALIFICATION_RECORD, NEVER_STAGED_RETIRED, postdrain.RETIRED)
+                  for path in RUNTIME.iterdir())
     for retired in (protected_never_staged(RUNTIME / NEVER_STAGED_RETIRED), postdrain.load(RUNTIME / postdrain.RETIRED)):
         if retired is not None and retired['phase'] != 'retired':
             return True
-    return any(path.name not in (QUALIFICATION_RECORD, NEVER_STAGED_RETIRED, postdrain.RETIRED)
-               for path in RUNTIME.iterdir())
+    return present
 
 
 def native_resources_present():
+    if native_task_resources_present():
+        return True
     record = load_qualification_record()
-    return ((record is not None and record.get('state') != 'settled')
-            or native_task_resources_present())
+    return record is not None and record.get('state') != 'settled'
 
 
 def qualification_settlement(settings, params):
@@ -1072,7 +1092,8 @@ class Qualification:
             raise ValueError('Native qualification requires the enrolled Runner account')
         if native_resources_present():
             raise ValueError('Unsettled native allocation')
-        self.root = Path(tempfile.mkdtemp(prefix='qualification-', dir=RUNTIME))
+        with enrollment_lock(admission):
+            self.root = Path(tempfile.mkdtemp(prefix='qualification-', dir=RUNTIME))
         self.root.chmod(0o711)
         home = self.root / 'private'
         self.cwd = self.root / 'empty'
@@ -1205,7 +1226,7 @@ def serve(conn, settings, *, watchdog=None):
                         target = set(params) == {'companyId', 'agentId', 'runnerDigest'}
                         agent = uuid(params['agentId']) if target else None
                         if ((not target and set(params) != {'companyId'})
-                                or uuid(params['companyId']) != policy['company_id']
+                                or not company_enrolled(policy, uuid(params['companyId']))
                                 or (target and (('agent_id' in policy and agent != policy['agent_id'])
                                     or params['runnerDigest'] != settings['digest']))):
                             raise ValueError('Native readiness scope is unavailable')

@@ -33,16 +33,29 @@ Create a Laravel project using SQLite or isolated MariaDB and let DevStack finis
 isolated HTTPS registration. In the existing Paperclip project panel, obtain
 the project's UUID, not the slug displayed in its address. In DevStack → AI,
 confirm **Zablokuj lokalnie i zatrzymaj sesje**, withdraw access for
-the project being changed, select the local project and paste the UUID. Save
+the project being changed and select the local project. In a native team
+enrollment check the prefilled organization UUID. For a different organization
+enter its UUID. Paste the project UUID from that same organization. Save
 the mapping, select **Zdejmij lokalną blokadę DevStack**, set the requested
 cap, then activate the native permit. The local DevStack controls do not pause
 or resume the separate Paperclip queue. Mapping alone does not grant filesystem
 or tool access; native Core still verifies the actual company, project, issue,
 agent and run.
 
-`POST /api/paperclip/admin/mapping` accepts only `project_id`,
-`paperclip_project_id` (UUID or null to unlink), and the opaque mapping
-`previous_revision`. The usual password-bound admin, same panel origin and
+Saving the first mapping for another organization also enables its empty
+Chat workspace and native qualification on the enrolled environment. Verify
+the organization again before activating access. A wrong project UUID
+cannot authorize a task for another organization. To disconnect a secondary
+organization, withdraw its grants and unlink its last project when the Runner
+has finished cleanup. The original organization keeps projectless Chat.
+Do this before reverting to a Core predating multi-organization mappings.
+A mixed map cannot be read by that Core.
+
+`POST /api/paperclip/admin/mapping` accepts `project_id`, `paperclip_project_id`
+(UUID or null to unlink) and the opaque mapping `previous_revision`. Native
+team clients also send `paperclip_company_id` on link and verify the same
+UUID on the receipt. Mixed maps require it on every link. Unlink omits it.
+The usual password-bound admin, same panel origin and
 CSRF checks apply. The protected native map changes only with a confirmed
 closed admission fence, no outstanding Paperclip work or pending cap changes,
 and no permit or non-none cap for the project being edited. Other idle native

@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import time
 
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, expect, sync_playwright
 
 ORIGIN = 'https://devstack.local'
 EXTERNAL_HTTP = re.compile(rf'^(?!{re.escape(ORIGIN)}(?:[/?#]|$))https?://', re.I)
@@ -23,6 +23,43 @@ MAIL = 'devstack-mail'
 PLAIN = 'e2-plain-fixture'
 LOCAL = 'e2-mail-fixture'
 CONTEXT = 'e2-context-fixture'
+
+
+def dismiss_notifications(page, *, retry=None):
+    # Finish each batch before a modal moves the live toast host or a new
+    # operation changes the stack. A loading card must finish on its own.
+    toasts = page.locator('[data-slot="toast"]')
+    active = page.locator('[data-slot="toast"]:not([data-ending-style])')
+    close = active.first.get_by_role('button', name='Zamknij powiadomienie', exact=True)
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if not active.count():
+            page.mouse.move(1, 1)
+            page.wait_for_timeout(250)
+            if toasts.count():
+                continue
+            if retry is not None:
+                # A late collector batch can cover the button again. Check
+                # actionability without submitting or repeating a POST.
+                try:
+                    retry.click(trial=True, timeout=2500)
+                except PlaywrightTimeoutError:
+                    if active.count():
+                        continue
+                    raise
+                if toasts.count():
+                    continue
+            break
+        try:
+            close.click(timeout=2500)
+        except PlaywrightTimeoutError:
+            # The front card may expire while Playwright waits for stability.
+            continue
+    states = toasts.evaluate_all('''cards => cards.map(c => ({
+        type: c.dataset.toastType, ending: c.hasAttribute("data-ending-style"),
+        animations: c.getAnimations().length, closable: !!c.querySelector('[data-slot="toast-close"]')
+    }))''')
+    expect(toasts, f'Unsettled notification stack: {states}').to_have_count(0, timeout=1000)
 
 
 def command(*args, check=True):
@@ -223,7 +260,7 @@ def exercise(browser):
     for tool in ('Playwright Test', 'Playwright CLI', 'DevStack Mail'):
         expect(page.get_by_role('heading', name=re.compile(tool))).to_be_visible()
     first_build = detail()['build']
-    assert detail()['version'] == '0.3.2'
+    assert detail()['version'] == '0.3.3'
     assert all(tool['installed'] and tool['ready'] for tool in detail()['tools'])
     results = Path('browser-results')
     results.mkdir(exist_ok=True)
@@ -250,6 +287,7 @@ def exercise(browser):
     page.keyboard.press('Enter')
     page.get_by_role('button', name='Podgląd instrukcji').first.click()
     expect(page.locator('pre')).to_contain_text('name: devstack-playwright')
+    expect(page.locator('pre')).to_contain_text((SRC / 'skills' / PLAYWRIGHT / 'SKILL.md').read_text().strip())
     catalogue = page.get_by_role('region', name='Instrukcje')
     expect(catalogue.get_by_text(re.compile(r'Projekty \(1\).*' + LOCAL)).first).to_be_visible()
 
@@ -295,6 +333,7 @@ def exercise(browser):
     card = show_project(CONTEXT)
     legacy_button = card.get_by_role('button', name=re.compile('starsza instrukcja.*Podłączono ręcznie'))
     expect(legacy_button).to_be_visible()
+    dismiss_notifications(page)
     legacy_button.click()
     legacy_preview = page.get_by_role('dialog', name=re.compile('starsza instrukcja'))
     expect(legacy_preview.locator('pre')).to_contain_text('name: devstack-tools')
@@ -323,6 +362,7 @@ def exercise(browser):
     card.get_by_role('button', name='Szczegóły instrukcji').click()
     expect(card.get_by_text('Ostatnia synchronizacja', exact=False)).to_be_visible()
     expect(card.get_by_text('Włączona lokalna poczta', exact=False)).to_be_visible()
+    dismiss_notifications(page)
     mail_button.click()
     preview = page.get_by_role('dialog', name='DevStack Mail', exact=True)
     expect(preview.locator('pre')).to_contain_text('name: devstack-mail')
@@ -344,6 +384,7 @@ def exercise(browser):
                          {'extension': 'devstack-tools', 'action': 'sync', 'project': original, 'card': 'tools'})
     terminal(on, 'Automatyczne instrukcje włączone', 'success', LOCAL)
     terminal(sync_result, 'Synchronizacja instrukcji zakończona', 'success', LOCAL)
+    dismiss_notifications(page)
     plain_project = show_project(PLAIN)
     expect(plain_project.get_by_role('button', name=re.compile('DevStack Mail'))).to_have_count(0)
     expect(plain_project.get_by_role('button', name=re.compile('DevStack Playwright.*Zarządzane'))).to_be_visible()
@@ -362,12 +403,10 @@ def exercise(browser):
         failure = terminal(failed, 'Synchronizacja instrukcji zakończona z problemami', 'error', CONTEXT)
         retry = card.get_by_role('button', name='Ponów synchronizację')
         expect(retry).to_be_visible()
-        # Hover pauses the toast. Keep the fault until the button can receive
-        # a normal click, or the periodic audit may repair it during the wait.
+        # Keep the fault through the click, or the periodic audit may repair it.
         toasts = page.locator('[data-slot="toast"]')
         expect(toasts.get_by_text(failure['title'], exact=True)).to_be_visible(timeout=15000)
-        page.mouse.move(1, 1)
-        expect(toasts).to_have_count(0, timeout=20000)
+        dismiss_notifications(page, retry=retry)
         expected = {'extension': 'devstack-tools', 'action': 'sync', 'project': retry_project, 'card': 'tools'}
 
         def restore_for_retry(route):

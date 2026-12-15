@@ -217,30 +217,34 @@ function devstack_paperclip_mapping(array $body, ?string $origin, callable $resp
     $project = $body['project_id'] ?? null;
     $remote = $body['paperclip_project_id'] ?? null;
     $revision = $body['previous_revision'] ?? null;
-    if (count($body) !== 3 || !array_key_exists('paperclip_project_id', $body) ||
+    $explicit = array_key_exists('paperclip_company_id', $body);
+    $company = $body['paperclip_company_id'] ?? null;
+    $uuid = static fn($value): bool => is_string($value) && $value !== '00000000-0000-0000-0000-000000000000'
+        && preg_match('/\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/', $value) === 1;
+    if (count($body) !== ($explicit ? 4 : 3) || !array_key_exists('paperclip_project_id', $body) ||
         !is_string($project) || !preg_match('/\A[0-9a-f]{32}\z/', $project) ||
         !is_string($revision) || !preg_match('/\A[0-9a-f]{64}\z/', $revision) ||
-        ($remote !== null && (!is_string($remote) || $remote === '00000000-0000-0000-0000-000000000000' ||
-         !preg_match('/\A[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\z/', $remote)))) {
-        $respond(422, ['ok' => false, 'error' => 'Wymagany projekt DevStack, UUID projektu Paperclip i aktualna rewizja.']);
+        ($remote !== null && !$uuid($remote)) || ($explicit && ($remote === null || !$uuid($company)))) {
+        $respond(422, ['ok' => false, 'error' => 'Sprawdź projekt DevStack, UUID projektu i organizacji Paperclip oraz aktualną rewizję.']);
     }
     session_write_close();
     try {
-        $result = devstack_rpc('paperclip_admin_mapping', [
-            'project_id' => $project, 'paperclip_project_id' => $remote, 'previous_revision' => $revision,
-        ]);
+        $result = devstack_rpc('paperclip_admin_mapping', $body);
     } catch (Throwable) {
         $result = [];
     }
     if (($result['state'] ?? null) === 'confirmed' && ($result['project_id'] ?? null) === $project &&
-        array_key_exists('paperclip_project_id', $result) && $result['paperclip_project_id'] === $remote) {
+        array_key_exists('paperclip_project_id', $result) && $result['paperclip_project_id'] === $remote &&
+        array_key_exists('paperclip_company_id', $result) === $explicit &&
+        (!$explicit || $result['paperclip_company_id'] === $company)) {
         $respond(200, ['ok' => true, 'result' => [
             'state' => 'confirmed', 'project_id' => $project, 'paperclip_project_id' => $remote,
+            ...($explicit ? ['paperclip_company_id' => $company] : []),
         ]]);
     }
     $error = match ($result['state'] ?? null) {
         'stale' => 'Powiązanie lub blokada zmieniły się. Odśwież panel.',
-        'blocked' => 'Wstrzymaj uruchomienia i cofnij uprawnienia dla wszystkich powiązanych projektów przed zmianą.',
+        'blocked' => 'Zmiana powiązania jest zablokowana. Odśwież panel i sprawdź stan lokalnej blokady oraz dostęp do wybranego projektu.',
         'duplicate' => 'Ten UUID Paperclip jest już powiązany z innym projektem DevStack.',
         default => null,
     };

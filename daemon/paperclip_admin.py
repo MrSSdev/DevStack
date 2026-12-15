@@ -368,7 +368,7 @@ def service_supported(caps, service, policy, spec, account, browser_available):
 def observe_projects(view, policy, caps, browser_available=False):
     rows, caps_by_project = [], {}
     if policy is not None:
-        for project in sorted(policy['projects'].values()):
+        for remote, project in sorted(policy['projects'].items(), key=lambda pair: pair[1]):
             try:
                 spec, _, account = registered(None, project_id=project)
                 if not spec['isolated']:
@@ -377,6 +377,8 @@ def observe_projects(view, policy, caps, browser_available=False):
                 continue
             row = {'project_id': project, 'name': spec['slug'], 'cap': None,
                    'access': {'state': 'unknown'}, 'set_cap_profiles': []}
+            if 'native_environment_id' in policy:
+                row['paperclip_company_id'] = pc01.project_company(policy, remote)
             services = (*SERVICES, 'mariadb') if spec.get('isolated_database') is True else SERVICES
             if caps is not None and 'codex_subscription' not in policy:
                 services = (*services, 'dependencies')
@@ -643,7 +645,11 @@ def mapping_view(policy, fence, caps):
         except ValueError:
             continue
         if local in bindings or mapping_eligible(record, local, slug):
-            projects.append({'project_id': local, 'name': slug, 'paperclip_project_id': bindings.get(local)})
+            remote = bindings.get(local)
+            row = {'project_id': local, 'name': slug, 'paperclip_project_id': remote}
+            if 'native_environment_id' in policy:
+                row['paperclip_company_id'] = pc01.project_company(policy, remote) if remote else policy['company_id']
+            projects.append(row)
     all_blocked, blocked = mapping_locks(policy, caps, bindings)
     for row in projects:
         if row['project_id'] in blocked:
@@ -651,14 +657,30 @@ def mapping_view(policy, fence, caps):
     return {'revision': mapping_revision(policy, fence), 'projects': projects, 'needs_revoke': all_blocked}
 
 
+def owner_settled():
+    from paperclip_native_owner import RUNTIME, native_resources_present
+
+    protected_parents(RUNTIME)
+    try:
+        protected_control(RUNTIME, directory=True)
+    except FileNotFoundError:
+        return True  # systemd has not created the native runtime this boot.
+    return not native_resources_present()
+
+
 def mapping(data):
     require_admin_mode()
-    if set(data) != {'project_id', 'paperclip_project_id', 'previous_revision'}:
+    explicit = 'paperclip_company_id' in data
+    if set(data) - {'paperclip_company_id'} != {'project_id', 'paperclip_project_id', 'previous_revision'}:
         raise ValueError('Paperclip mapping requires exact project and revision')
     project = sessions.identifier(data['project_id'])
     remote = data['paperclip_project_id']
     if remote is not None:
         pc01.uuid(remote)
+    if explicit:
+        if remote is None:
+            raise ValueError('Paperclip organization requires a project')
+        pc01.uuid(data['paperclip_company_id'])
     revision = data['previous_revision']
     if not isinstance(revision, str) or not pc01.SCOPE.fullmatch(revision):
         raise ValueError('Invalid Paperclip mapping revision')
@@ -674,6 +696,13 @@ def mapping(data):
                 return {'state': 'stale'}
             bindings = policy['projects']
             previous = next((key for key, local in bindings.items() if local == project), None)
+            if (explicit and 'native_environment_id' not in policy
+                    or remote is not None and not explicit and 'project_companies' in policy):
+                return {'state': 'blocked'}
+            company = data.get('paperclip_company_id', policy['company_id'])
+            receipt = {'state': 'confirmed', 'project_id': project, 'paperclip_project_id': remote}
+            if explicit:
+                receipt['paperclip_company_id'] = company
             if remote is not None:
                 if remote in bindings and bindings[remote] != project:
                     return {'state': 'duplicate'}
@@ -691,10 +720,10 @@ def mapping(data):
             if all_blocked or project in blocked:
                 return {'state': 'blocked'}
 
-            if previous == remote:
+            if previous == remote and pc01.project_company(policy, remote) == company:
                 # A previous rename could have succeeded before fsync failed.
                 sessions.sync_directory(pc01.CONFIG.parent)
-                return {'state': 'confirmed', 'project_id': project, 'paperclip_project_id': remote}
+                return receipt
 
             changed = {key: value for key, value in bindings.items() if key != previous}
             if remote is not None:
@@ -709,6 +738,17 @@ def mapping(data):
                 revisions = policy.get('project_revisions', {})
                 raw['project_revisions'] = {
                     key: stamp if key == remote else revisions.get(key, stamp) for key in changed}
+            if 'native_environment_id' in policy:
+                companies = {key: company if key == remote else pc01.project_company(policy, key) for key in changed}
+                # A local Stop may precede the owner's final Paperclip receipt.
+                # Preserve the last organization binding until settlement.
+                removed = set(policy.get('project_companies', {}).values()) - set(companies.values())
+                if removed - {policy['company_id']} and not owner_settled():
+                    return {'state': 'blocked'}
+                if any(value != policy['company_id'] for value in companies.values()):
+                    raw['project_companies'] = companies
+                else:
+                    raw.pop('project_companies', None)
             payload = sessions.encoded(raw)
             if len(payload) > 4096:
                 return {'state': 'blocked'}
@@ -721,7 +761,7 @@ def mapping(data):
             if saved['config_stamp'] == policy['config_stamp'] or {
                     key: value for key, value in saved.items() if key != 'config_stamp'} != raw:
                 return {'state': 'unconfirmed'}
-            return {'state': 'confirmed', 'project_id': project, 'paperclip_project_id': remote}
+            return receipt
     except sessions.ERRORS:
         return {'state': 'unconfirmed'}
 

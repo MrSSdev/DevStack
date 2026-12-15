@@ -169,7 +169,9 @@ warning still warrants inspection when the prior state or handoff could
 not be confirmed.
 
 Paperclip's existing queue serializes claims on the same DevStack Native
-environment while its single owner socket is occupied. Completion wakes
+environment across companies while its single owner socket is occupied.
+Only occupancy is shared. Each waiting company receives its own dispatch
+notification. Issue-based notifications stay within one company. Completion wakes
 queued work for other agents even when the delegated issue differs from the
 original Chat. There is no separate DevStack queue. A regular task still
 needs its exact mapped project. Local emergency Stop drains the current run

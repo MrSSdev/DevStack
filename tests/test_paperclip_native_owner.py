@@ -30,6 +30,23 @@ def synthetic_auth(account='fixture-seat', segment='fixture-original'):
 
 
 class NativeOwnerTests(unittest.TestCase):
+    def test_last_directory_can_disappear_while_retirement_is_still_pending(self):
+        for kind in ('task', 'never_staged', 'qualification'):
+            state = {}
+            def scan(_):
+                # The owner published a retirement record and removed its
+                # directory between the two observations, then stopped.
+                state[kind] = 'retiring'
+                return iter(())
+            with (self.subTest(kind=kind), patch.object(Path, 'iterdir', scan),
+                  patch.object(installed, 'protected_never_staged',
+                               side_effect=lambda _: {'phase': state.get('never_staged', 'retired')}),
+                  patch.object(installed.postdrain, 'load',
+                               side_effect=lambda _: {'phase': state.get('task', 'retired')}),
+                  patch.object(installed, 'load_qualification_record',
+                               side_effect=lambda: {'state': state.get('qualification', 'settled')})):
+                self.assertTrue(installed.native_resources_present())
+
     def test_owner_framing_keeps_partial_pending_input_and_reports_truncated_eof(self):
         first = b'{"id":1,"op":"status","params":{}}\n'
         trailing = b'{"id":2,"op":"stop"'

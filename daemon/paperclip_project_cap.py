@@ -315,7 +315,8 @@ def project_binding(project, policy):
         return None
     # A mapping edit preserves the revision of each unchanged pair.
     revision = policy['project_revisions'][remote[0]] if 'project_revisions' in policy else policy['config_stamp']
-    identity = [policy[key] for key in ('api_cert_sha256', 'api_port', 'company_id')]
+    from paperclip_pc01 import project_company
+    identity = [policy['api_cert_sha256'], policy['api_port'], project_company(policy, remote[0])]
     if 'native_environment_id' in policy:
         identity.extend(['native_environment_id', policy['native_environment_id']])
     else:

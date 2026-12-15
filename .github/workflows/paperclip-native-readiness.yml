@@ -174,7 +174,7 @@ jobs:
           const { testResults } = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
           const cases = testResults.flatMap(file => file.assertionResults).filter(test =>
             /authorizes the exact provider submit once|keeps a delegated task|dispatches a delegated issue/.test(test.title));
-          if (cases.length !== 25 || cases.some(test => test.status !== "passed"))
+          if (cases.length !== 26 || cases.some(test => test.status !== "passed"))
             throw new Error("All pinned authorization and handoff scenarios must run and pass");
           JS
       - name: Verify native credential writeback with disposable PostgreSQL
