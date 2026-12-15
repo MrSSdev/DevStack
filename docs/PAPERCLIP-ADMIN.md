@@ -20,6 +20,19 @@ has no checkout, browser, mail or database. Delegate a task to the mapped
 Paperclip project to work on its files. Adding agents in Paperclip requires
 no change to the project grant.
 
+When a completion notification fails before the Runner connects, check the
+latest run and the original conversation before resubmitting work. Paperclip
+can deliver the result in a later turn. A transient database lock during
+start or Stop retries the transaction with the same task and lease. A changed
+assignment or expired start still prevents execution.
+
+If Paperclip shows `pending_cleanup`, keep the original receipt and let
+Paperclip retry cleanup. A locally stopped process alone does not confirm
+the provider handoff. The current owner can confirm an empty result for
+the immediately preceding task only with matching evidence that it never
+staged the account. If confirmation remains unavailable, preserve the
+evidence for recovery and avoid submitting further work to that environment.
+
 The AI panel shows the local conversation executor separately from project
 access. For Chat only, the status, history and Stop target include an explicit
 `project_id: null` and the exact session and run IDs. A missing field is invalid.

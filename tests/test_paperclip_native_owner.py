@@ -814,6 +814,11 @@ with socket.socket() as listener:
                     self.assertEqual(call('acquire', {**acquired, 'creationId': next_id})['result']['taskId'], next_id)
                     self.assertFalse((root / first_id).exists())
                     self.assertEqual(call('status', {'taskId': first_id})['result']['phase'], 'cancelled')
+                    late = dict(taskId=first_id, leaseId=str(uuid4()), accountIdentity='fixture-selection')
+                    self.assertIn('error', call('credentials', late))
+                    with patch.object(installed, 'confirm_empty_retired_snapshot', return_value=None) as confirm:
+                        self.assertIsNone(call('credentials', late)['result'])
+                        confirm.assert_called_once_with(late, run)
                     self.assertEqual(call('status', {'taskId': next_id})['result']['phase'], 'preparing')
                     self.assertIsNone(call('retire', {'taskId': next_id})['result'])
                     self.assertEqual(call('status', {'taskId': next_id})['result']['phase'], 'cancelled')

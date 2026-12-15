@@ -884,6 +884,23 @@ def retire_never_staged(saved):
     replace_private(path, encoded({**saved, 'phase': 'retired'}))
 
 
+def confirm_empty_retired_snapshot(params, run_id):
+    """Late copyback on the same channel, for a task that never launched."""
+    saved = protected_never_staged(RUNTIME / NEVER_STAGED_RETIRED)
+    if (not saved or saved['schema'] != 2 or saved['phase'] != 'retired'
+            or saved['taskId'] != params['taskId'] or saved['scope']['runId'] != run_id
+            or saved['boot'] != current_boot_id() or saved['pid'] != os.getpid()
+            or saved['start'] != owner_start_ticks(os.getpid())
+            or saved['owner'] != list(require_lifetime_owner())
+            or saved['acceptedGeneration'] is None
+            or saved['prepared'] != {'leaseId': uuid(params['leaseId']),
+                                     'accountDigest': postdrain.account_digest(params['accountIdentity'])}
+            or os.path.lexists(no_stage_root(saved)) or postdrain.witness_exists(RUNTIME, saved['taskId'])):
+        raise ValueError('Retired native no-stage snapshot is unconfirmed')
+    # A null snapshot is the only possible response. Never consult a successor.
+    return None
+
+
 def settle_never_staged(params):
     operation = params.get('operation')
     fields = {'operation', 'taskId', 'scope', 'leaseId'}
@@ -1311,6 +1328,10 @@ def serve(conn, settings, *, watchdog=None):
                                 or qualification is not None):
                             raise ValueError('Native replacement owner is not idle')
                         value = settle_prior_termination(params, settings)
+                    elif operation == 'credentials' and retired and params.get('taskId') == retired['taskId']:
+                        value = confirm_empty_retired_snapshot(params, retired['runId'])
+                    elif operation == 'credentials' and allocation_cleaned and params.get('taskId') == allocation.id:
+                        value = confirm_empty_retired_snapshot(params, allocation.scope['runId'])
                     elif retired and params.get('taskId') == retired['taskId'] and operation in ('stop', 'complete', 'retire', 'status'):
                         value = retired if operation == 'status' else None
                     elif allocation is None or params.pop('taskId', None) != allocation.id:

@@ -3260,13 +3260,13 @@ if __name__ == '__main__':
         required = sys.argv[1:] == ['--require-core-browser-domain']
         try:
             add_installed_daemon_import_path()
-            from panel_domains import INVENTORY_FILE, publish
+            from panel_domains import INVENTORY_FILE, browser_commit_lock, publish
             from project_executor_sessions import update_read_lock
             from project_pilot import registry_lock
 
             with update_read_lock():
                 reconcile, message = publish(STATE_FILE.parent / INVENTORY_FILE, write_json_atomic,
-                                             lambda: registry_lock(blocking=False),
+                                             lambda: browser_commit_lock(lambda: registry_lock(blocking=False)),
                                              core_attempts=4 if required else 1)
             print(message)
             if not reconcile and required:

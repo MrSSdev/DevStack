@@ -55,11 +55,20 @@ class PanelDomainCliTests(unittest.TestCase):
         '''))
         (self.daemon / 'project_pilot.py').write_text(textwrap.dedent('''
             from contextlib import nullcontext
+            busy = True
             def registry_lock(*, blocking):
+                global busy
                 assert blocking is False
+                if busy:
+                    busy = False
+                    raise BlockingIOError
                 return nullcontext()
         '''))
+        (self.daemon / 'project_isolation_preflight.py').write_text(
+            'protected_control = protected_parents = read_control_json = None\n')
+        shutil.copyfile(ROOT / 'daemon/panel_domains.py', self.daemon / 'installed_panel.py')
         (self.daemon / 'panel_domains.py').write_text(textwrap.dedent('''
+            from installed_panel import browser_commit_lock
             import sys
             INVENTORY_FILE = 'panel-domains.json'
             def publish(path, write, lock, *, core_attempts):
