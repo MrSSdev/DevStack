@@ -174,6 +174,19 @@ class PendingNativeStartTests(unittest.TestCase):
               self.assertRaisesRegex(ValueError, 'organization changed'), owner.enrollment_lock(scope)):
             self.fail('Removed organization admitted')
 
+    def test_secondary_organization_requires_a_readable_current_mapping(self):
+        policy = self.enroll_environment()
+        second = str(uuid4())
+        scope = dict(companyId=second, environmentId=self.assignment.environment_id, agentId=AGENT)
+        mixed = dict(policy, project_companies={PROJECT: second})
+        before = self.permit.read_bytes()
+        with (patch.object(owner, 'load_policy', side_effect=[mixed, OSError(errno.EIO, 'fixture')]),
+              self.assertRaises(OSError) as failure, owner.enrollment_lock(scope)):
+            self.fail('Unreadable organization mapping admitted')
+        self.assertEqual(failure.exception.errno, errno.EIO)
+        self.assertEqual(self.permit.read_bytes(), before)
+        self.assert_no_worker()
+
     def test_secondary_organization_exact_grant_and_stop(self):
         policy = self.enroll_environment()
         second = str(uuid4())
