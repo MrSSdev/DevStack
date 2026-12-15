@@ -168,10 +168,21 @@ Check the reply in the same thread to verify the result. A continuity
 warning still warrants inspection when the prior state or handoff could
 not be confirmed.
 
-Paperclip's existing queue serializes claims on the same DevStack Native
-environment across companies while its single owner socket is occupied.
-Only occupancy is shared. Each waiting company receives its own dispatch
-notification. Issue-based notifications stay within one company. Completion wakes
+Paperclip's queue defaults to one active run. To enable two, first drain
+Paperclip and close local admission. Install the matching Worker, Core,
+systemd socket and instance template, and reload the loopback Nginx route.
+Reserve loopback ports 43127 and 43128. Set `second_runner_user` in the
+protected native JSON to a dedicated non-login system user with its own
+group, no supplemental groups and no project rights. Set
+`PAPERCLIP_DEVSTACK_NATIVE_SLOTS=2` in the Paperclip Core service alongside
+`PAPERCLIP_DEVSTACK_NATIVE_OWNER=1`. Apply the two settings together.
+Check both owner instances and run Test provider before reopening admission.
+To return to one slot, drain both owners and remove both new settings together.
+
+Two tasks can run at once on different projects. Another task on the same
+checkout waits for cleanup. A projectless conversation runs alone. Each
+owner retains its own process group, private state and stop receipt.
+Each waiting company receives its own dispatch notification. Issue-based notifications stay within one company. Completion wakes
 queued work for other agents even when the delegated issue differs from the
 original Chat. There is no separate DevStack queue. A regular task still
 needs its exact mapped project. Local emergency Stop drains the current run

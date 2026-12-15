@@ -30,6 +30,7 @@ PYTHON = '/usr/bin/python3'
 PEER_PIDFD = getattr(socket, 'SO_PEERPIDFD', 77)
 AUTH_BYTES = 65_536
 PRIVATE_PRP_PORT = 43127
+SECOND_PRP_PORT = 43128
 
 MANAGED_CODEX_DEFAULTS = '''cli_auth_credentials_store = "file"
 forced_login_method = "chatgpt"
@@ -75,6 +76,7 @@ class RunnerHost:
     home: Path
     codex_home: Path
     state: Path
+    secondary: bool = False
 
     def verify_installation(self):
         from project_isolation_preflight import protected_control, protected_parents
@@ -280,7 +282,7 @@ def launch_runner(reservation, authorize_start, host, *, ticket, identity, versi
             or re.fullmatch(r'[A-Za-z0-9._+-]{1,64}', version) is None):
         raise ValueError('Unbound native Runner launch')
     if connect_url is None:
-        transport = ['--listen-address', '127.0.0.1', '--listen-port', str(PRIVATE_PRP_PORT),
+        transport = ['--listen-address', '127.0.0.1', '--listen-port', str(SECOND_PRP_PORT if host.secondary else PRIVATE_PRP_PORT),
                      '--listen-path', private_prp_path(task.run_id)]
     else:
         route = urlsplit(connect_url)
@@ -414,15 +416,16 @@ def private_prp_path(run_id):
     return '/api/runner/v1/connect/' + uuid(run_id)
 
 
-def private_prp_endpoint(runner, run_id, generation):
+def private_prp_endpoint(runner, run_id, generation, *, secondary=False):
     """Use native PRP authentication on the preconfigured private TLS route."""
     from paperclip_pc01 import uuid
 
-    if not owns_prp_listener(runner):
+    if not owns_prp_listener(runner, secondary=secondary):
         raise ValueError('Exact private Runner listener is unavailable')
     require_local_prp_name()
     return {'kind': 'authenticated_websocket', 'websocketUrl': 'wss://devstack.test' + private_prp_path(run_id),
-            'generation': uuid(generation), 'secretHeaders': []}
+            'generation': uuid(generation),
+            'secretHeaders': [{'name': 'X-DevStack-Runner', 'value': '2'}] if secondary else []}
 
 
 def require_local_prp_name():
@@ -432,11 +435,12 @@ def require_local_prp_name():
         raise ValueError('DevStack PRP ingress did not resolve only to loopback')
 
 
-def owns_prp_listener(runner):
+def owns_prp_listener(runner, *, secondary=False):
     if runner.poll() is not None:
         return False
     fd_dir = Path(f'/proc/{runner.pid}/fd')
-    address = f'0100007F:{PRIVATE_PRP_PORT:04X}'
+    port = SECOND_PRP_PORT if secondary else PRIVATE_PRP_PORT
+    address = f'0100007F:{port:04X}'
     try:
         sockets = {os.readlink(fd) for fd in fd_dir.iterdir() if fd.is_symlink()}
         with Path(f'/proc/{runner.pid}/net/tcp').open(encoding='ascii') as net:

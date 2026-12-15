@@ -47,6 +47,41 @@ class NativeOwnerTests(unittest.TestCase):
                                side_effect=lambda: {'state': state.get('qualification', 'settled')})):
                 self.assertTrue(installed.native_resources_present())
 
+    def test_binding_preserves_next_frame_and_rejects_an_unknown_slot(self):
+        def frames(name):
+            bind = json.dumps(dict(id=0, op='bind', params={'slot': name})).encode()
+            return installed.OwnerFrames(BytesIO(bind + b'\n{"id":1,"op":"status","params":{}}\n'))
+
+        settings = {'second_runner_user': 'runner2', 'runner_user': 'runner'}
+        for name, directory in [('primary', installed.PRIMARY), ('secondary', installed.SECONDARY)]:
+            channel = frames(name)
+            self.assertEqual(installed.select_runtime(settings, channel), directory)
+            self.assertEqual(channel.read()['op'], 'status')
+        with self.assertRaises(ValueError):
+            installed.select_runtime(settings, frames('third'))
+        channel = frames('secondary')
+        self.assertEqual(installed.select_runtime({}, channel), installed.PRIMARY)
+        self.assertEqual(channel.read()['op'], 'bind')
+
+    def test_reap_selects_exact_task_and_rejects_duplicate_directory(self):
+        with tempfile.TemporaryDirectory() as work:
+            primary, secondary = Path(work) / 'one', Path(work) / 'two'
+            primary.mkdir()
+            secondary.mkdir()
+            settings = {'second_runner_user': 'runner2', 'runner_user': 'runner'}
+            task = str(uuid4())
+            with (patch.object(installed, 'PRIMARY', primary), patch.object(installed, 'SECONDARY', secondary),
+                  patch.object(installed, 'protected_control')):
+                with self.assertRaises(ValueError):
+                    installed.controller_runtime(settings, task)
+                (secondary / ('task-' + task)).mkdir()
+                root, selected = installed.controller_runtime(settings, task)
+                self.assertEqual((root, selected['runner_user']), (secondary, 'runner2'))
+                self.assertEqual(settings['runner_user'], 'runner')
+                (primary / ('task-' + task)).mkdir()
+                with self.assertRaises(ValueError):
+                    installed.controller_runtime(settings, task)
+
     def test_owner_framing_keeps_partial_pending_input_and_reports_truncated_eof(self):
         first = b'{"id":1,"op":"status","params":{}}\n'
         trailing = b'{"id":2,"op":"stop"'
@@ -585,6 +620,37 @@ class NativeOwnerTests(unittest.TestCase):
             auth.snapshot('managed')
         auth.forget(writeback_complete=True)
         self.assertEqual(unrelated.read_text(), 'disposable')
+
+    def test_private_routes_remain_bound_to_their_own_process(self):
+        code = """import socket, sys
+with socket.socket() as listener:
+    listener.bind(('127.0.0.1', 0))
+    listener.listen()
+    print(listener.getsockname()[1], flush=True)
+    sys.stdin.readline()
+"""
+        def start():
+            return subprocess.Popen([sys.executable, '-c', code], stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, text=True)
+        with start() as first, start() as second:
+            try:
+                with (patch.object(native, 'PRIVATE_PRP_PORT', int(first.stdout.readline())),
+                      patch.object(native, 'SECOND_PRP_PORT', int(second.stdout.readline())),
+                      patch.object(native, 'require_local_prp_name')):
+                    run, generation = str(uuid4()), str(uuid4())
+                    self.assertTrue(native.owns_prp_listener(first))
+                    for process, secondary in ((first, True), (second, False)):
+                        with self.assertRaisesRegex(ValueError, 'listener is unavailable'):
+                            native.private_prp_endpoint(process, run, generation, secondary=secondary)
+                    endpoint = native.private_prp_endpoint(second, run, generation, secondary=True)
+                    self.assertEqual(endpoint['secretHeaders'], [{'name': 'X-DevStack-Runner', 'value': '2'}])
+                    first.stdin.close()
+                    self.assertEqual(first.wait(timeout=3), 0)
+                    self.assertFalse(native.owns_prp_listener(first))
+                    self.assertEqual(native.private_prp_endpoint(second, run, generation, secondary=True), endpoint)
+            finally:
+                first.stdin.close()
+                second.stdin.close()
 
     def test_exact_runner_pid_owns_the_private_loopback_listener(self):
         parent = socket.socket()

@@ -658,14 +658,27 @@ def mapping_view(policy, fence, caps):
 
 
 def owner_settled():
-    from paperclip_native_owner import RUNTIME, native_resources_present
+    from paperclip_native_owner import RUNTIME, SECONDARY, native_resources_present, native_task_resources_present
 
-    protected_parents(RUNTIME)
-    try:
-        protected_control(RUNTIME, directory=True)
-    except FileNotFoundError:
-        return True  # systemd has not created the native runtime this boot.
-    return not native_resources_present()
+    found = set()
+    for path in (RUNTIME, SECONDARY):
+        protected_parents(path)
+        try:
+            protected_control(path, directory=True)
+        except FileNotFoundError:
+            continue
+        found.add(path)
+        busy = native_resources_present() if path == RUNTIME else native_task_resources_present(path)
+        if busy:
+            return False
+    if not found:  # systemd has not created either runtime this boot.
+        return True
+    if RUNTIME not in found:
+        return False
+    if SECONDARY not in found:
+        from paperclip_native_owner import enrolled_settings
+        return 'second_runner_user' not in enrolled_settings()
+    return True
 
 
 def mapping(data):
@@ -827,7 +840,8 @@ def idle_channel_observed():
     try:
         from paperclip_native_lifetime import recent_channel
         from paperclip_native_owner import enrolled_settings
-        return recent_channel(enrolled_settings()['core_unit'])
+        settings = enrolled_settings()
+        return recent_channel(settings['core_unit'], owners=2 if 'second_runner_user' in settings else 1)
     except sessions.ERRORS + (ImportError, TypeError):
         return False
 

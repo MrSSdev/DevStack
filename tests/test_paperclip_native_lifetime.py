@@ -123,12 +123,18 @@ class LifetimeWitness(unittest.TestCase):
         current = dict(StatusText=f'channel {INV} 456 100')
         owner = unit(UNIT, 123, **current)
         with patch.object(life.subprocess, 'run') as command, patch.object(life.time, 'clock_gettime_ns') as now:
-            def observe(*blocks, clock=101):
+            def observe(*blocks, clock=101, owners=1):
                 command.return_value.stdout = '\n\n'.join(blocks) + '\n'
                 now.return_value = clock
-                return life.recent_channel('fixture.service')
+                return life.recent_channel('fixture.service', owners=owners)
 
+            other = UNIT.replace('@0-', '@1-')
+            second = unit(other, 124, ControlGroup=life.OWNER_SLICE + other, **current)
             self.assertTrue(observe(owner, core))
+            self.assertTrue(observe(core, owner, second, owners=2))
+            self.assertFalse(observe(core, owner, owners=2))
+            self.assertFalse(observe(core, owner, second))
+            self.assertFalse(observe(core, owner, second.replace('channel ', 'old '), owners=2))
             self.assertTrue(observe(core, owner, clock=30_000_000_099))
             self.assertFalse(observe(core, owner, clock=30_000_000_100))
             self.assertFalse(observe(core, owner, clock=99))

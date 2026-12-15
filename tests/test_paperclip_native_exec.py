@@ -159,7 +159,8 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                 home = root / case
                 home.mkdir(mode=0o700)
                 host = SimpleNamespace(verify=lambda: None, binary=home / 'runner', digest='fixture',
-                                       home=home, codex_home=home, state=home, uid=os.getuid(), gid=os.getgid())
+                                       home=home, codex_home=home, state=home, uid=os.getuid(), gid=os.getgid(),
+                                       secondary=case == 'ro')
                 auth = native.ManagedCodexAuth(host, 'fixture-account', 'fixture-version', content)
                 config = home / 'config.toml'
                 if case == 'existing_config':
@@ -201,6 +202,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                         with launch:
                             spawn.assert_called_once()
                             argv = spawn.call_args.args[0]
+                            self.assertEqual(argv[argv.index('--listen-port') + 1], '43128' if case == 'ro' else '43127')
                             self.assertEqual(argv[argv.index('--max-runtime-ms') + 1], runtime_ms)
                             self.assertEqual(spawn.call_args.args[2].get('PAPERCLIP_RUNNER_DEVSTACK_RO_EXECUTOR'),
                                              '1' if read_only or case == 'chat' else None)
@@ -258,7 +260,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                 home = root / outcome
                 home.mkdir()
                 host = SimpleNamespace(binary=home / 'runner', digest='fixture', home=home, codex_home=home,
-                                       state=home, uid=os.getuid(), gid=os.getgid(), verify=lambda: None)
+                                       state=home, uid=os.getuid(), gid=os.getgid(), verify=lambda: None, secondary=False)
                 events = []
                 pre_spawn = []
 
