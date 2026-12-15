@@ -2519,6 +2519,17 @@ def start_engine_phase(job: dict[str, Any], state: str, action: str, args: list[
 def create(data: dict[str, Any]) -> dict[str, Any]:
     selected_db = 'database_transport' in data
     engine = data.get('engine', 'none')
+    if 'paperclip' in data:
+        from paperclip_admin import require_admin_mode
+        from paperclip_projects import validate
+        require_admin_mode()
+        if (engine != 'laravel' or data.get('https') is not True
+                or data.get('database') is not False and not selected_db):
+            raise InputError('Paperclip wymaga izolowanego Laravel z HTTPS.')
+        try:
+            validate(data['paperclip'])
+        except (ValueError, KeyError, TypeError):
+            raise InputError('Sprawdź konfigurację Paperclip.') from None
     if selected_db and not _explicit_isolated_database_request({**data, 'webroot': data.get('webroot') or 'public'}):
         raise InputError('Izolowana MariaDB wymaga Laravel, HTTPS oraz braku dodatkowej uslugi.')
     ensure_engine_idle()
@@ -2582,6 +2593,9 @@ def create(data: dict[str, Any]) -> dict[str, Any]:
                'installer_options': selected, 'installer_option_labels': list(labels.values())}
     job = {'id': secrets.token_hex(16), 'action': 'create', 'engine': engine,
            'slug': slug, 'request': request}
+    if 'paperclip' in data:
+        # Keep the choice in the private job, outside the scaffold input.
+        job['paperclip'] = data['paperclip']
     if selected_db:
         request['database_transport'] = 'isolated-unix'
         job['project_id'] = new_project_id(state)
@@ -2652,6 +2666,10 @@ def finish_engine_job(job: dict[str, Any], *, success: bool, message: str,
                 project['engine_status'] = 'failed'
                 write_json_atomic(STATE_FILE, state)
         message += release_engine_database(job, allow_cleanup=allow_db_cleanup)
+        if success and 'paperclip' in job and isinstance(project, dict):
+            job['share_registration'] = project.get('project_id')
+        else:
+            job.pop('paperclip', None)
     hold = False
     if (not success and allow_db_cleanup and 'project_id' in job and job.get('state') == 'scaffolding'
             and job.get('unit') == 'devstack-engine-' + job['id'] + '-scaffold'
@@ -2756,6 +2774,24 @@ def poll_engine_results() -> None:
             # Do not leak database settings or arbitrary command output.
             finish_engine_job(job, success=False,
                               message='Nie zakonczono konfiguracji. Pliki i ewentualny utworzony projekt zachowano.')
+
+
+def share_installed_project(job):
+    # Runs once after publication and outside registry_lock. A restart never
+    # replays an old grant decision. The local installation stays successful.
+    registration = job.pop('share_registration')
+    choice = job.pop('paperclip')
+    job['message'] += ' Paperclip: nie potwierdzono udostępnienia. Ponów w karcie projektu.'
+    try:
+        write_json_atomic(ENGINE_JOB_FILE, job)
+        from paperclip_projects import dispatch
+        result = dispatch({'action': 'share', 'project_id': registration, 'choice': choice},
+                          newly_registered=True)
+        if result['state'] == 'confirmed':
+            job['message'] = job['message'].rsplit(' Paperclip:', 1)[0] + ' Udostępniono w Paperclip.'
+            write_json_atomic(ENGINE_JOB_FILE, job)
+    except Exception:
+        print('Paperclip project sharing unconfirmed', file=sys.stderr)
 
 
 def recover_engine_job() -> None:
@@ -2897,8 +2933,10 @@ def instruction_manager():
 
 def extension_navigation(data):
     installed = instruction_manager().navigation(data)
-    return [*installed, {'id': 'local-ai', 'menu': {'label': 'AI', 'icon': 'package', 'order': 90},
-                         'view': 'local-ai', 'title': 'Panel AI'}]
+    return [*installed, {'id': 'local-ai', 'menu': {'label': 'Paperclip', 'icon': 'paperclip', 'order': 90},
+                         'view': 'local-ai', 'title': 'Paperclip'},
+            {'id': 'qwen', 'menu': {'label': 'Qwen', 'icon': 'cpu', 'order': 95},
+             'view': 'qwen', 'title': 'Qwen'}]
 
 
 def extension_detail(data):
@@ -2994,6 +3032,12 @@ def change_panel_password(data):
         return {'state': 'unconfirmed'}
 
 
+def paperclip_admin_projects(data):
+    from paperclip_projects import dispatch
+
+    return dispatch(data)
+
+
 def paperclip_admin_mapping(data):
     from paperclip_admin import mapping
 
@@ -3012,7 +3056,8 @@ OPS = {'paperclip_admin_state': paperclip_admin_state, 'paperclip_admin_stop': p
        'change_panel_password': change_panel_password,
 
        'paperclip_admin_mapping': paperclip_admin_mapping,
-       'ai_availability': ai_operation('availability', privileged=False), 'ai_state': ai_operation('snapshot'),
+       'paperclip_admin_projects': paperclip_admin_projects,
+       'qwen': ai_operation('qwen'), 'ai_availability': ai_operation('availability', privileged=False), 'ai_state': ai_operation('snapshot'),
        'ai_profile': ai_operation('profile'), 'ai_stop': ai_operation('stop'),
        'extension_navigation': extension_navigation, 'extension_detail': extension_detail,
        'extension_preview': extension_preview, 'extension_projects': extension_projects,
@@ -3217,6 +3262,9 @@ def serve() -> None:
         if engine_busy():
             with registry_lock():
                 poll_engine_results()
+                completed = engine_job()
+            if completed.get('state') == 'succeeded' and 'share_registration' in completed:
+                share_installed_project(completed)
             manager.dirty |= not engine_busy()
         manager.tick()
         # A healthy boundary of the actual control loop. Never acknowledge

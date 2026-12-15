@@ -509,7 +509,7 @@ return require '/workspace/vendor/laravel/framework/src/Illuminate/Foundation/re
 
 
 def workspace_args(mounts, view, mapping, binding, release, package_cert, browser_dir=None, *,
-                   private_mail=True, paperclip_deadline=None, native_mounts=None):
+                   private_mail=True, paperclip_deadline=None, native_mounts=None, project_tools=False):
     from project_executor import sandbox_argv, socket_filter
     from project_isolation_preflight import protected_control, protected_parents
     domain, mail = binding['routing']
@@ -592,7 +592,7 @@ def workspace_args(mounts, view, mapping, binding, release, package_cert, browse
                 or ('private_mail' in services) != private_mail):
             raise ValueError('Native workspace does not match the grant')
         extra.extend(native_mounts)
-        argv[-1] = 'native-exec'
+        argv[-1] = 'project-tools' if project_tools else 'native-exec'
         if private_mail:
             argv.append('private-mail')
     if paperclip_deadline is not None:
@@ -755,10 +755,13 @@ def stream_terminal(channel, payload):
 if __name__ == '__main__':
     if sys.argv[1:] == ['worker']:
         worker()
-    elif sys.argv[1:] in (['native-exec'], ['native-exec', 'private-mail']):
+    elif sys.argv[1:] in (['native-exec'], ['native-exec', 'private-mail'], ['project-tools'], ['project-tools', 'private-mail']):
         private_socket_paths()
         syscall_ok(ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0))
         prepare_trust()
         if sys.argv[2:]:
             start_native_mail()
+        if sys.argv[1] == 'project-tools':
+            os.execv('/usr/bin/python3', ['/usr/bin/python3', '-I', '-S', '/run/programmer/project-tools.py',
+                                          'paperclip', 'developer'])
         os.execv('/opt/pc01-codex', ['/opt/pc01-codex', 'exec-server', '--listen', 'stdio'])

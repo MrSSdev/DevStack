@@ -199,7 +199,7 @@ class ManagerTests(unittest.TestCase):
         state = instructions.new_state()
         row = {'status': 'manual', 'automatic': True, 'links': {}, 'manual': ['devstack-tools'], 'legacy_receipts': {'devstack-tools': [1, 2, 3]}}
         state['projects'][project_id] = {'extensions': {'devstack-tools': row}}
-        core = SimpleNamespace(SLUG=re.compile(r'webapp'))
+        core = SimpleNamespace(SLUG=re.compile(r'webapp'), mailpit_status=lambda: 'active')
         manager = instructions.Manager(core)
         extension = {
             **MANIFEST, 'state': 'active', 'build': 'c' * 64, 'project_cards': CARDS['cards'],
@@ -217,6 +217,12 @@ class ManagerTests(unittest.TestCase):
              patch.object(manager, 'load', return_value=state), patch.object(manager, 'save'):
             shown = manager.project_cards({'slug': 'webapp'})['extensions']
             self.assertEqual([item['id'] for item in shown], ['devstack-tools'])
+            create = manager.project_cards({'slot': 'project-create'})['extensions']
+            self.assertEqual([card['slot'] for card in create[0]['cards']], ['project-create'])
+            self.assertEqual([card['slot'] for card in shown[0]['cards']], ['project-details'])
+            self.assertFalse(shown[0]['local_mail'])
+            self.assertTrue(shown[0]['tools'][-1]['installed'])
+            self.assertEqual(shown[0]['mailpit'], 'active')
             self.assertTrue(shown[0]['project']['migratable'])
             self.assertEqual(set(shown[0]['project']['wanted']), {'devstack-playwright'})
             self.assertEqual(manager.preview({**scoped, 'instruction': 'devstack-tools'})['text'], 'legacy text')

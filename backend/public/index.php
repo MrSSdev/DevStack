@@ -138,6 +138,39 @@ $respond = static function(int $status, array $value, bool $executionFailed = fa
 
 // Authenticated route dispatch (guarded by notification policy).
 try {
+    if ($method === 'GET' && $path === '/api/paperclip/admin/projects') {
+        if (!devstack_ai_admin()) $respond(403, ['ok' => false, 'error' => 'Zaloguj się hasłem administratora.']);
+        session_write_close();
+        $query = array_intersect_key($_GET, ['slug' => true, 'company' => true]);
+        $respond(200, ['ok' => true, 'result' => devstack_rpc('paperclip_admin_projects', $query)]);
+    }
+    if ($method === 'POST' && $path === '/api/paperclip/admin/projects') {
+        if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
+            $respond(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem i żądanie z panelu DevStack.']);
+        }
+        session_write_close();
+        $action = $body['action'] ?? null;
+        if (!in_array($action, ['connect', 'confirm', 'share', 'revoke', 'unlink'], true)) {
+            $respond(422, ['ok' => false, 'error' => 'Nieznana operacja Paperclip.']);
+        }
+        $result = devstack_rpc('paperclip_admin_projects', $body);
+        $state = $result['state'] ?? null;
+        if (($action === 'connect' && $state === 'approval') ||
+            ($action === 'confirm' && $state === 'confirmed') ||
+            ($state === 'confirmed' && ($result['action'] ?? null) === $action &&
+             ($result['project_id'] ?? null) === ($body['project_id'] ?? null))) {
+            $respond(200, ['ok' => true, 'result' => $result]);
+        }
+        $error = match ($state) {
+            'denied', 'connect' => 'Wymagane połączenie z kontem właściciela Paperclip.',
+            'duplicate' => 'Ten projekt Paperclip ma już inne powiązanie.',
+            'unsupported', 'ineligible' => 'Projekt lub wybrane usługi nie są gotowe.',
+            'blocked' => 'Dokończ aktywną sesję lub sprawdź lokalną blokadę.',
+            'stale' => 'Konfiguracja lub lista projektów uległa zmianie. Sprawdź aktualne dane.',
+            default => 'Nie potwierdzono operacji. Sprawdź stan projektu przed ponowieniem.',
+        };
+        $respond($state === 'stale' ? 409 : 503, ['ok' => false, 'error' => $error], true);
+    }
     if ($method === 'GET' && $path === '/api/paperclip/admin/state') {
         devstack_paperclip_read($respond);
     }
@@ -152,6 +185,21 @@ try {
     }
     if ($method === 'POST' && $path === '/api/paperclip/admin/access') {
         devstack_paperclip_access($body, $origin, $respond);
+    }
+    if ($method === 'GET' && $path === '/api/qwen') {
+        if (!devstack_ai_admin()) $respond(403, ['ok' => false, 'error' => 'Zaloguj się hasłem administratora.']);
+        session_write_close();
+        $respond(200, ['ok' => true, 'result' => devstack_rpc('qwen', [])]);
+    }
+    if ($method === 'POST' && $path === '/api/qwen') {
+        if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
+            $respond(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem i żądanie z panelu DevStack.']);
+        }
+        if (count($body) !== 1 || !in_array($body['action'] ?? null, ['start', 'stop'], true)) {
+            $respond(422, ['ok' => false, 'error' => 'Nieprawidłowa operacja Qwen.']);
+        }
+        session_write_close();
+        $respond(200, ['ok' => true, 'result' => devstack_rpc('qwen', $body)]);
     }
     if ($method === 'GET' && $path === '/api/ai/state') {
         $admin = devstack_ai_admin();
@@ -205,6 +253,10 @@ try {
         // The fast read must not hold the PHP session lock across systemd RPC.
         session_write_close();
         $respond(200, ['ok' => true, 'result' => devstack_rpc('service_status', [])]);
+    }
+    if ($method === 'GET' && $path === '/api/extensions/project-cards') {
+        session_write_close();
+        $respond(200, ['ok' => true, 'result' => devstack_rpc('extension_project_cards', ['slot' => 'project-create'])]);
     }
     if ($method === 'GET' && preg_match('~^/api/extensions/project-cards/([a-z][a-z0-9-]{1,39})$~D', $path, $match)) {
         session_write_close();
@@ -388,6 +440,12 @@ try {
             $respond(403, ['ok' => false, 'error' => 'Instalatory wymagają logowania lub jednorazowej zgody administratora na pracę bez hasła.']);
         }
         $transport = [];
+        if (array_key_exists('paperclip', $body)) {
+            if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
+                $respond(403, ['ok' => false, 'error' => 'Udostępnianie wymaga logowania hasłem z panelu DevStack.']);
+            }
+            $transport['paperclip'] = $body['paperclip'];
+        }
         if (array_key_exists('database_transport', $body)) {
             if ($body['database_transport'] !== 'isolated-unix' || $engine !== 'laravel' ||
                 ($body['database'] ?? false) !== true || ($body['https'] ?? false) !== true ||

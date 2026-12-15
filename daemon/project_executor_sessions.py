@@ -30,7 +30,8 @@ MODULES = (
     'project_pilot.py', 'project_isolation_preflight.py', 'project_runtime_identity.py',
     'project_idmap.py', 'project_mounts.py', 'project_access.py', 'project_data_views.py',
     'project_runtime.py', 'project_http.py', 'project_lifecycle.py', 'devstackd.py',
-    'managed_services.py', 'ai_project_tools.py', 'paperclip_pc01.py', 'paperclip_project_cap.py', 'paperclip_maintenance.py',
+    'managed_services.py', 'ai_project_tools.py', 'paperclip_qwen.py', 'local_ai.py', 'llama_cpp_protocol.py',
+    'llama_cpp_transport.py', 'panel_domains.py', 'paperclip_admin.py', 'paperclip_projects.py', 'paperclip_pc01.py', 'paperclip_project_cap.py', 'paperclip_maintenance.py',
     'paperclip_codex_fixture.py', 'paperclip_native_exec.py', 'paperclip_native_owner.py',
     'paperclip_native_lifetime.py', 'paperclip_native_postdrain.py',
 )
@@ -647,9 +648,9 @@ class DurableSession(RegisteredSession):
         paperclip = paperclip_run(self)
         if paperclip is not None:
             from paperclip_native_exec import MODE as NATIVE_EXEC
-            from paperclip_pc01 import CODEX_MODE, CODEX_SUBSCRIPTION, worker_runtime_ms, worker_seconds
+            from paperclip_pc01 import CODEX_MODE, CODEX_SUBSCRIPTION, QWEN_MODE, worker_runtime_ms, worker_seconds
 
-            if paperclip['mode'] == NATIVE_EXEC:
+            if paperclip['mode'] in (NATIVE_EXEC, QWEN_MODE):
                 runtime_ms = worker_runtime_ms(paperclip)
                 runtime = f'{runtime_ms}ms' if runtime_ms else 'infinity'
                 native_developer = developer and not paperclip.get('native_chat')
@@ -1224,6 +1225,10 @@ def fence_native_host(session, marker):
         return True
     from paperclip_native_exec import MODE
 
+    from paperclip_pc01 import QWEN_MODE
+    if marker.get('mode') == QWEN_MODE:
+        from paperclip_qwen import fence
+        return fence(session, marker)
     if marker.get('mode') != MODE:
         return True
     # The exact worker lease lives on /run. Withdraw it before updating the
@@ -1256,7 +1261,7 @@ def read_paperclip_marker(record):
         fd = private_file(marker, 1024)
     except FileNotFoundError:
         return None
-    from paperclip_pc01 import CODEX_MODES, CODEX_SUBSCRIPTION, SERVICE_WORKLOADS, SCOPE, uuid
+    from paperclip_pc01 import CODEX_MODES, CODEX_SUBSCRIPTION, SERVICE_WORKLOADS, SCOPE, QWEN_MODE, uuid
     from paperclip_native_exec import MODE as NATIVE_EXEC
 
     with os.fdopen(fd, 'rb') as stream:
@@ -1267,10 +1272,13 @@ def read_paperclip_marker(record):
             or set(invocation) - {'cap_revision', 'paperclip_binding', 'account_sha256',
                                   'business_prolite_workspace_id', 'native_host_fence', 'native_chat', 'native_agent_id'} - owner_fields - task_fields
                != {'run_id', 'mode', 'deadline'}
-            or invocation['mode'] not in ('probe', 'late-write', *CODEX_MODES, *SERVICE_WORKLOADS, NATIVE_EXEC)):
+            or invocation['mode'] not in ('probe', 'late-write', *CODEX_MODES, *SERVICE_WORKLOADS, QWEN_MODE, NATIVE_EXEC)):
         raise SessionError('Invalid Paperclip invocation')
     deadline = invocation['deadline']
     owner_fields_present = owner_fields & invocation.keys()
+    if invocation['mode'] == QWEN_MODE and (set(invocation) != {
+            'run_id', 'mode', 'deadline', 'paperclip_binding', 'cap_revision'} or deadline is None):
+        raise SessionError('Invalid Qwen invocation')
     if 'native_chat' in invocation or 'native_agent_id' in invocation:
         if not task_fields.issubset(invocation) or invocation.get('native_chat', True) is not True:
             raise SessionError('Invalid native conversation binding')
@@ -1307,7 +1315,7 @@ def read_paperclip_marker(record):
         binding = invocation['paperclip_binding']
         if 'cap_revision' not in invocation or not isinstance(binding, str) or not SCOPE.fullmatch(binding):
             raise SessionError('Invalid Paperclip invocation binding')
-    if invocation['mode'] in (*SERVICE_WORKLOADS, *CODEX_MODES, NATIVE_EXEC) and 'paperclip_binding' not in invocation:
+    if invocation['mode'] in (*SERVICE_WORKLOADS, *CODEX_MODES, QWEN_MODE, NATIVE_EXEC) and 'paperclip_binding' not in invocation:
         raise SessionError('Service workload requires a bound Paperclip revision')
     return invocation
 
@@ -1986,9 +1994,9 @@ class PendingNativeStart:
 
 def worker_service(entry, mode):
     from paperclip_native_exec import MODE as NATIVE_EXEC
-    from paperclip_pc01 import SERVICE_WORKLOADS
+    from paperclip_pc01 import SERVICE_WORKLOADS, QWEN_MODE
 
-    if mode == NATIVE_EXEC:
+    if mode in (NATIVE_EXEC, QWEN_MODE):
         services = (entry.get('binding') or {}).get('services')
         if services:
             return tuple(services) if len(services) > 1 else services[0]
@@ -2023,6 +2031,10 @@ def settle_paperclip(journal, session, run_id, output_fd=None, *, outcome='stopp
                 return settled
         raise SessionError('Paperclip invocation is no longer active')
     if not fence_native_host(session, invocation):
+        from paperclip_pc01 import QWEN_MODE
+        if invocation['mode'] == QWEN_MODE:
+            drain_known(session)
+            raise SessionError('Local inference drain is unconfirmed')
         raise SessionError('Native Runner host drain is unconfirmed')
     state = session.entry['state']
     if state in TERMINAL:
@@ -2118,6 +2130,10 @@ def stop(journal, session, reason='stopped'):
             wait_response_reader(withdrawn)
         raise
     if not native_drained:
+        from paperclip_pc01 import QWEN_MODE
+        if (paperclip_run(session) or {}).get('mode') == QWEN_MODE:
+            drain_known(session)
+            raise SessionError('Local inference drain is unconfirmed') from fence_error
         # Persist grant withdrawal before reporting owner loss. Do not
         # equate absence of processes with a credential copyback or receipt.
         if fence_error is None and native_host_state(session.record, paperclip_run(session)) == 'owner-lost':

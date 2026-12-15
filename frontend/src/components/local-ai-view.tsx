@@ -1,15 +1,14 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { AlertDialog } from '@base-ui/react/alert-dialog'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
-import { AiPanel, type AiSession, type PanelList, type PanelRead } from './ai-panel'
+import { ExternalLink } from 'lucide-react'
+import { PageHeader } from './page-header'
+import { AgentSessions, type AiSession, type PanelList, type PanelRead } from './ai-panel'
 import { PanelMessage, ReadNotice, StateBadge, type UnavailableRead } from './ai-panel/panel-state'
-import { PaperclipAccess } from './ai-panel/paperclip-access'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { request, runOperation } from '@/lib/api'
-import { paperclipSessionAccess, paperclipAdmission, paperclipExecutionState, paperclipPanelUrl, confirmsAdmission, selectedServiceChange, capChangeNeedsDrain, confirmsCapChange, confirmsNativeGrant, nativeGrantChange, confirmedStopOutcome, isPaperclipSnapshot, paperclipRoutes, samePaperclipRun,
-  paperclipMapping, isPaperclipProjectId, confirmsMapping,
-  type AdmissionChange, type MappingChange, type PaperclipSnapshot, type ProjectCapChange, type RunTarget } from '@/lib/paperclip-panel'
+import { paperclipSessionAccess, paperclipAdmission, paperclipExecutionState, paperclipPanelUrl, confirmsAdmission, confirmedStopOutcome, isPaperclipSnapshot, paperclipRoutes, samePaperclipRun,
+  type AdmissionChange, type PaperclipSnapshot, type RunTarget } from '@/lib/paperclip-panel'
 
 const admissionLabels = { open: 'Brak lokalnej blokady', draining: 'Wstrzymane, zatrzymanie niepotwierdzone',
   off: 'Wstrzymane, zatrzymanie potwierdzone' }
@@ -21,9 +20,6 @@ type Observation = UnavailableRead | { state: 'ready'; value: PaperclipSnapshot;
 export function LocalAiView({ csrf }: { csrf: string }) {
   const title = useId()
   const [observation, setObservation] = useState<Observation>({ state: 'loading' })
-  const [mappingChoice, setMappingChoice] = useState<{ project: string; revision: string }>()
-  const [paperclipUuid, setPaperclipUuid] = useState('')
-  const [companyUuid, setCompanyUuid] = useState('')
   const [changing, setChanging] = useState(false)
   const [stopping, setStopping] = useState<RunTarget[]>([])
   const pending = changing || stopping.length > 0
@@ -109,75 +105,6 @@ export function LocalAiView({ csrf }: { csrf: string }) {
   const state: PanelRead<PaperclipSnapshot> = observation.state === 'ready' && !freshSnapshot()
     ? { state: 'unknown' } : observation
 
-  function changeCap(change: ProjectCapChange) {
-    const snapshot = freshSnapshot()
-    const project = snapshot?.projects.find(item => item.project_id === change.project_id)
-    const cap = project?.cap
-    if (!snapshot || !project || !cap || cap.revision !== change.previous_revision) return
-    if (change.activation_revision !== undefined) {
-      const current = nativeGrantChange(snapshot, project)
-      if (!current || current.activation_revision !== change.activation_revision || current.profile !== change.profile) return
-      const failure = 'Nie potwierdzono aktywacji przydziału. Odśwież stan dostępu do projektu.'
-      void operate(() => runOperation(paperclipRoutes.access, csrf, change, {
-        title: 'Aktywacja przydziału Paperclip',
-        onResult: reply => {
-          if (!confirmsNativeGrant(reply, change)) throw new Error(failure)
-          return 'Przydział Paperclip jest aktywny'
-        },
-        formatError: () => new Error(failure),
-      }), failure)
-      return
-    }
-    const selection = change.services ? selectedServiceChange(project, snapshot.integration, change) : undefined
-    if (change.services ? !selection : !project.set_cap_profiles.includes(change.profile)) return
-    const serviceName = selection?.service === 'dependencies' ? 'publiczne zależności' :
-      selection?.service === 'mariadb' ? 'bazę MariaDB projektu' :
-      selection?.service === 'private_mail' ? 'prywatną skrzynkę testową' : 'przeglądarkę'
-    const failure = selection?.action === 'off' ? `Nie potwierdzono cofnięcia zgody na ${serviceName} i zakończenia pracy.` :
-      selection?.action === 'on' ? `Nie potwierdzono zgody na ${serviceName}. Sprawdź stan projektu po odświeżeniu.` :
-      change.profile === 'none' ? 'Nie potwierdzono cofnięcia dostępu i zakończenia sesji projektu.' :
-      capChangeNeedsDrain(cap.profile, change.profile) ? 'Nie potwierdzono obniżenia limitu i zakończenia sesji projektu.' :
-        'Nie potwierdzono zmiany limitu dostępu. Sprawdź stan projektu po odświeżeniu.'
-    void operate(() => runOperation(paperclipRoutes.access, csrf, change, {
-      title: selection ? `Zmiana zgody na ${serviceName}` : 'Zmiana limitu dostępu',
-      onResult: reply => {
-        if (!confirmsCapChange(reply, change, cap.profile, selection)) throw new Error(failure)
-        if (selection) return `${selection.action === 'on' ? 'Zapisano' : 'Cofnięto'} zgodę na ${serviceName}`
-        return change.profile === 'none' ? 'Cofnięto dostęp do projektu' : 'Potwierdzono zmianę limitu dostępu'
-      },
-      formatError: () => new Error(failure),
-    }), failure)
-  }
-
-  const mapping = paperclipMapping(freshSnapshot())
-  const mappedProject = mappingChoice?.revision === mapping?.revision &&
-    mapping?.projects.find(project => project.project_id === mappingChoice?.project)
-  const uuid = paperclipUuid.trim()
-  const company = companyUuid.trim()
-  const canLink = mappedProject && isPaperclipProjectId(uuid) &&
-    (!mappedProject.paperclip_company_id || isPaperclipProjectId(company)) &&
-    (uuid !== mappedProject.paperclip_project_id || (!!mappedProject.paperclip_company_id && company !== mappedProject.paperclip_company_id))
-
-  function changeMapping(remote: string | null) {
-    const current = paperclipMapping(freshSnapshot())
-    const project = current?.projects.find(item => item.project_id === mappingChoice?.project)
-    if (!current || mappingChoice?.revision !== current.revision || current.needs_revoke || !project || project.needs_revoke ||
-        (remote === null ? !project.paperclip_project_id : !canLink || remote !== uuid)) return
-    const change: MappingChange = { project_id: project.project_id, paperclip_project_id: remote,
-      ...(remote && project.paperclip_company_id ? { paperclip_company_id: company } : {}),
-      previous_revision: current.revision }
-    const failure = 'Nie potwierdzono zmiany powiązania projektu. Sprawdź stan po odświeżeniu.'
-    void operate(() => runOperation(paperclipRoutes.mapping, csrf, change, {
-      title: 'Powiązanie projektu Paperclip',
-      onResult: reply => {
-        if (!confirmsMapping(reply, change)) throw new Error(failure)
-        setPaperclipUuid('')
-        setMappingChoice(undefined)
-        return remote === null ? 'Usunięto powiązanie projektu' : 'Zapisano powiązanie projektu'
-      },
-    }), failure)
-  }
-
   async function stopRun(target: RunTarget) {
     if (mutation.current || stopping.some(run => samePaperclipRun(run, target))) return
     const snapshot = freshSnapshot()
@@ -244,43 +171,39 @@ export function LocalAiView({ csrf }: { csrf: string }) {
       profileName: paperclipSessionAccess(run.profile),
       executorName: run.executor === 'native_runner' ? 'Paperclip Runner' : 'Niepotwierdzony',
       projectName: run.project_id === null ? 'Bez dostępu do projektów' :
-        state.value.projects.find(project => project.project_id === run.project_id)?.name ?? run.project_id,
+        state.value.projects.find(project => project.project_id === run.project_id)?.name ?? 'Projekt niepotwierdzony',
       state: run.state,
       stop: { state: run.state === 'stopping' || stopping.some(target => samePaperclipRun(run, target))
         ? 'pending' : run.can_stop && !changing ? 'available' : 'unavailable' },
     })) }
 
-  return <AiPanel status={<section aria-labelledby={title} className="min-w-0">
+  const channels = integration?.channels
+  const capacity = channels === 1 || channels === 2 ? channels : undefined
+  const count = sessions.state === 'ready' ? sessions.value.length : undefined
+  return <div role="region" aria-label="Integracja Paperclip" className="min-w-0 space-y-3">
+    <PageHeader title="Paperclip" actions={<a className="inline-flex min-h-10 items-center gap-2 rounded-md border bg-card px-3 text-sm font-medium hover:bg-secondary"
+      href={paperclipPanelUrl} target="_blank" rel="noopener noreferrer"><ExternalLink className="size-4" />Otwórz Paperclip</a>} />
+    <div className="grid gap-3 sm:grid-cols-2">
+      <Card><CardContent className="space-y-2" role="status" aria-label="Połączenie wykonawcze Paperclip">
+        <p className="text-sm font-medium">Połączenie wykonawcze</p>
+        <StateBadge ready={execution === 'running' || recentChannel}>
+          {execution === 'running' ? 'Potwierdzone dla aktywnej sesji' : recentChannel ? 'Kanał ostatnio potwierdzony' :
+            integration?.state === 'blocked' ? 'Zablokowane' : 'Brak potwierdzenia połączenia'}
+        </StateBadge>
+      </CardContent></Card>
+      <Card><CardContent className="space-y-2" role="status" aria-label="Stan wykonania Paperclip">
+        <p className="text-sm font-medium">Aktywne wykonania / kanały</p>
+        <p className="flex flex-wrap items-center gap-2"><strong>{count ?? '—'} / {capacity ?? '—'}</strong>
+          <span className="text-xs text-muted-foreground">{executionLabels[execution]}</span>
+          {!capacity && <span className="text-xs text-muted-foreground">Liczba kanałów niepotwierdzona</span>}
+        </p>
+      </CardContent></Card>
+    </div>
+    <section aria-labelledby={title} className="min-w-0">
     <Card>
-      <CardHeader>
-        <CardTitle id={title} aria-level={2}>Integracja Paperclip</CardTitle>
-      </CardHeader>
+      <CardHeader><CardTitle id={title} aria-level={2}>Dostęp lokalny</CardTitle></CardHeader>
       <CardContent className="space-y-3">
-        <a className="inline-flex min-h-11 items-center gap-1 text-sm font-medium underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          href={paperclipPanelUrl} target="_blank" rel="noopener noreferrer">
-          Otwórz panel Paperclip <span className="sr-only">(nowa karta)</span>
-        </a>
         {state.state === 'ready' ? <>
-          <div role="status" aria-label="Połączenie wykonawcze Paperclip" className="flex flex-wrap items-center gap-2 text-sm">
-            <span>Połączenie wykonawcze</span>
-            <StateBadge ready={execution === 'running' || recentChannel}>
-              {execution === 'running' ? 'Potwierdzone dla aktywnej sesji' :
-                recentChannel ? 'Kanał ostatnio potwierdzony' :
-                idleOpen ? 'Brak świeżego sygnału podczas bezczynności' : 'Brak potwierdzenia połączenia'}
-            </StateBadge>
-          </div>
-          <div role="status" aria-label="Stan wykonania Paperclip" className="flex flex-wrap items-center gap-2 text-sm">
-            <span>Stan wykonania</span>
-            <StateBadge ready={execution === 'running'}>{executionLabels[execution]}</StateBadge>
-          </div>
-          <div role="status" aria-label="Gotowość modeli" className="flex flex-wrap items-center gap-2 text-sm">
-            <span>Gotowość modeli Codex i Qwen</span><StateBadge>Stan nieznany</StateBadge>
-          </div>
-          <p className="wrap-anywhere text-sm text-muted-foreground">
-            {recentChannel && 'Przy ostatnim odczycie sygnał wykonawcy miał mniej niż 30 sekund. '}
-            W Paperclip wybierz Environments → Test provider, aby sprawdzić środowisko bez uruchamiania modelu.
-            Gotowość modelu sprawdź w konfiguracji agenta w Paperclip.
-          </p>
           <div role="status" aria-label="Blokada lokalna (DevStack)" className="flex flex-wrap items-center gap-2 text-sm">
             <span>Blokada lokalna (DevStack)</span><StateBadge ready={admission?.mode === 'off'}>
               {admission ? admissionLabels[admission.mode] : 'Stan blokady niedostępny'}
@@ -293,8 +216,8 @@ export function LocalAiView({ csrf }: { csrf: string }) {
         </p>
         {admissionChange && <Button type="button" variant="outline" size="sm" disabled={pending}
           className="h-auto min-h-8 max-w-full whitespace-normal py-1" onClick={() => setAdmissionSelection(admissionChange)}>
-          {admissionChange.action === 'enable' ? 'Zdejmij lokalną blokadę DevStack' : admission?.mode === 'draining' ?
-            'Ponów zatrzymanie sesji w DevStack' : 'Zablokuj lokalnie i zatrzymaj sesje'}
+          {admissionChange.action === 'enable' ? 'Zdejmij lokalną blokadę' : admission?.mode === 'draining' ?
+            'Ponów zatrzymanie sesji w DevStack' : 'Zablokuj i zatrzymaj sesje'}
         </Button>}
         <AlertDialog.Root open={!!currentSelection} onOpenChange={open => { if (!open) setAdmissionSelection(null) }}>
           <AlertDialog.Portal>
@@ -316,60 +239,10 @@ export function LocalAiView({ csrf }: { csrf: string }) {
             </AlertDialog.Popup>
           </AlertDialog.Portal>
         </AlertDialog.Root>
-        <section className="space-y-2 border-t pt-3" aria-label="Powiązanie projektu Paperclip">
-          <h3 className="text-sm font-semibold">Powiązanie projektu Paperclip</h3>
-          {!mapping ? <p className="text-sm text-muted-foreground">Aby zmienić powiązanie, włącz lokalną blokadę DevStack i zakończ aktywne sesje.</p> :
-          mapping.needs_revoke ? <p className="text-sm text-muted-foreground">Zmiana powiązań jest zablokowana. Sprawdź stan sesji oraz przydziałów Paperclip i odśwież panel.</p> :
-          mapping.projects.length === 0 ? <p className="text-sm text-muted-foreground">Nie ma jeszcze gotowego, izolowanego projektu Laravel z SQLite lub MariaDB.</p> :
-          <form className="space-y-2" onSubmit={event => { event.preventDefault(); changeMapping(uuid) }}>
-            <label className="block space-y-1 text-sm">
-              <span>Projekt DevStack</span>
-              <select className="block h-8 w-full rounded-md border bg-background px-2" value={mappedProject ? mappedProject.project_id : ''}
-                disabled={pending} onChange={event => {
-                  setMappingChoice({ project: event.target.value, revision: mapping.revision })
-                  setPaperclipUuid('')
-                  setCompanyUuid(mapping.projects.find(item => item.project_id === event.target.value)?.paperclip_company_id ?? '')
-                }}>
-                <option value="">Wybierz projekt</option>
-                {mapping.projects.map(item => <option key={item.project_id} value={item.project_id}>{item.name}</option>)}
-              </select>
-            </label>
-            {mappedProject && mappedProject.paperclip_project_id && <p className="break-all text-sm">Obecny UUID projektu {mappedProject.paperclip_project_id}</p>}
-            {mappedProject && mappedProject.needs_revoke && <p className="text-sm text-muted-foreground">
-              Najpierw cofnij dostęp Paperclip do wybranego projektu. Pozostałe powiązania zachowają swoje uprawnienia.
-            </p>}
-            {mappedProject && mappedProject.paperclip_project_id && mappedProject.paperclip_company_id &&
-              <p className="break-all text-sm">Obecny UUID organizacji {mappedProject.paperclip_company_id}</p>}
-            {mappedProject && !mappedProject.needs_revoke && <>
-              {mappedProject.paperclip_company_id && <>
-                <label className="block space-y-1 text-sm">
-                  <span>UUID organizacji Paperclip</span>
-                  <Input value={companyUuid} onChange={event => setCompanyUuid(event.target.value)}
-                    disabled={pending} autoComplete="off" spellCheck={false} />
-                </label>
-                <p className="text-sm text-muted-foreground">Sprawdź, czy oba UUID pochodzą z tej samej organizacji.
-                  Zapis umożliwia organizacji rozmowy bez dostępu do plików. Dostęp do projektu przyznasz osobno.</p>
-              </>}
-              <label className="block space-y-1 text-sm">
-                <span>UUID projektu z Paperclip</span>
-                <Input value={paperclipUuid} onChange={event => setPaperclipUuid(event.target.value)}
-                  disabled={pending} maxLength={36} autoComplete="off" spellCheck={false} />
-              </label>
-              <p className="text-sm text-muted-foreground">Skopiuj UUID z projektu w Paperclip. Powiązanie nie przyznaje dostępu. Paperclip sprawdzi przydział projektu przy uruchomieniu zadania.</p>
-              <div className="flex flex-wrap gap-2">
-                <Button type="submit" size="sm" disabled={pending || !canLink}>
-                  Zapisz powiązanie
-                </Button>
-                {mappedProject.paperclip_project_id && <Button type="button" size="sm" variant="outline" disabled={pending}
-                  onClick={() => changeMapping(null)}>Usuń powiązanie</Button>}
-              </div>
-            </>}
-          </form>}
-        </section>
         {error && <PanelMessage error>{error}</PanelMessage>}
       </CardContent>
     </Card>
-  </section>}
-  projectAccess={<PaperclipAccess state={state} pending={pending} onRequest={changeCap} />}
-  agentSessions={{ sessions, onRequestStop: session => { if (session.run) stopRun(session.run) } }} />
+    </section>
+    <AgentSessions sessions={sessions} onRequestStop={session => { if (session.run) void stopRun(session.run) }} />
+  </div>
 }

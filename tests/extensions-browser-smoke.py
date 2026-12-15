@@ -260,7 +260,7 @@ def exercise(browser):
     for tool in ('Playwright Test', 'Playwright CLI', 'DevStack Mail'):
         expect(page.get_by_role('heading', name=re.compile(tool))).to_be_visible()
     first_build = detail()['build']
-    assert detail()['version'] == '0.3.3'
+    assert detail()['version'] == '0.4.0'
     assert all(tool['installed'] and tool['ready'] for tool in detail()['tools'])
     results = Path('browser-results')
     results.mkdir(exist_ok=True)
@@ -331,6 +331,7 @@ def exercise(browser):
     with page.expect_response(lambda response: response.url.endswith('/api/state') and response.ok):
         refresh()
     card = show_project(CONTEXT)
+    card.get_by_role('button', name=re.compile('^Testy przeglądarkowe')).click()
     legacy_button = card.get_by_role('button', name=re.compile('starsza instrukcja.*Podłączono ręcznie'))
     expect(legacy_button).to_be_visible()
     dismiss_notifications(page)
@@ -355,11 +356,11 @@ def exercise(browser):
 
     card = show_project(LOCAL)
     mail_button = card.get_by_role('button', name=re.compile('DevStack Mail.*Zarządzane'))
-    expect(mail_button).to_be_visible()
+    expect(mail_button).to_have_count(0)
     expect(card.get_by_text('Ostatnia synchronizacja', exact=False)).not_to_be_visible()
     expect(card.get_by_text(re.compile(r'BUILD|Dokumentacja|1\.65\.1'))).to_have_count(0)
     page.screenshot(path=results / 'extensions-project-card.png', full_page=True)
-    card.get_by_role('button', name='Szczegóły instrukcji').click()
+    card.get_by_role('button', name=re.compile('^Poczta testowa')).click()
     expect(card.get_by_text('Ostatnia synchronizacja', exact=False)).to_be_visible()
     expect(card.get_by_text('Włączona lokalna poczta', exact=False)).to_be_visible()
     dismiss_notifications(page)
@@ -386,14 +387,18 @@ def exercise(browser):
     terminal(sync_result, 'Synchronizacja instrukcji zakończona', 'success', LOCAL)
     dismiss_notifications(page)
     plain_project = show_project(PLAIN)
+    plain_project.get_by_role('button', name=re.compile('^Poczta testowa')).click()
+    expect(plain_project.get_by_text('Instrukcja nieprzypisana')).to_be_visible()
+    plain_project.get_by_role('button', name=re.compile('^Testy przeglądarkowe')).click()
     expect(plain_project.get_by_role('button', name=re.compile('DevStack Mail'))).to_have_count(0)
-    expect(plain_project.get_by_role('button', name=re.compile('DevStack Playwright.*Zarządzane'))).to_be_visible()
+    expect(plain_project.get_by_role('button', name=re.compile('Testy przeglądarkowe.*Zarządzane'))).to_be_visible()
 
     # A replaced parent directory is rejected by the real worker. Retry
     # through the card, restoring the fixture before the server sees the retry.
     unsafe = PROJECTS / CONTEXT / '.agents'
     saved = unsafe.with_name('.agents-fixture-backup')
     card = show_project(CONTEXT)
+    card.get_by_role('button', name=re.compile('^Testy przeglądarkowe')).click()
     retry_project = project(CONTEXT)['id']
     unsafe.rename(saved)
     unsafe.symlink_to(plain.parent, target_is_directory=True)
@@ -435,6 +440,7 @@ def exercise(browser):
     global_off = submit(global_mode.click)
     expect(global_mode).not_to_be_checked(timeout=15000)
     card = show_project(LOCAL)
+    card.get_by_role('button', name=re.compile('^Poczta testowa')).click()
     expect(card.get_by_text('Automatyzacja wyłączona dla rozszerzenia.')).to_be_visible()
     expect(card.get_by_role('switch')).to_be_checked()
     page.go_back(wait_until='commit')
@@ -452,6 +458,7 @@ def exercise(browser):
         assert (local / MAIL).lstat().st_ino == mail_inode
         assert MAIL in project(LOCAL)['wanted']
         stopped_card = show_project(LOCAL)
+        stopped_card.get_by_role('button', name=re.compile('^Poczta testowa')).click()
         expect(stopped_card.get_by_role('button', name=re.compile('DevStack Mail.*Zarządzane'))).to_be_visible()
     finally:
         command('sudo', 'systemctl', 'start', 'devstack-mailpit')
@@ -464,8 +471,9 @@ def exercise(browser):
     terminal(conflict, 'Konflikt synchronizacji instrukcji', 'error', PLAIN)
     assert replacement.read_text() == 'custom instruction file'
     conflict_card = show_project(PLAIN)
+    conflict_card.get_by_role('button', name=re.compile('^Testy przeglądarkowe')).click()
     expect(conflict_card.get_by_text('Konflikty · devstack-playwright')).to_be_visible()
-    expect(conflict_card.get_by_role('button', name=re.compile('DevStack Playwright.*Konflikt'))).to_be_visible()
+    expect(conflict_card.get_by_role('button', name=re.compile('Testy przeglądarkowe.*Konflikt'))).to_be_visible()
     page.goto(ORIGIN + EXTENSION)
 
     with staged_release() as (payload, publisher):
@@ -600,6 +608,7 @@ def exercise(browser):
         mobile_page.screenshot(path=results / 'extensions-mobile-dark.png', full_page=True)
         mobile_page.goto(ORIGIN + '/#/project/' + LOCAL)
         mobile_card = mobile_page.get_by_role('region', name='DevStack Tools')
+        mobile_card.get_by_role('button', name=re.compile('^Poczta testowa')).click()
         mobile_mail = mobile_card.get_by_role('button', name=re.compile('DevStack Mail'))
         expect(mobile_mail).to_be_visible()
         assert mobile_page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')

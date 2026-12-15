@@ -69,7 +69,7 @@ def selection_facts(project, mailpit):
 
 
 def project_cards(extension, facts):
-    return [card for card in extension.get('project_cards', []) if set(card['requires']) <= set(facts)]
+    return [card for card in extension.get('project_cards', []) if card['slot'] != 'project-create' and set(card['requires']) <= set(facts)]
 
 
 def project_instruction_state(project_id, project, row, extension, facts, global_automatic):
@@ -621,6 +621,12 @@ class Manager:
         raise ValueError('Instrukcja niedostępna w aktywnym wydaniu.')
 
     def project_cards(self, data):
+        if data == {'slot': 'project-create'}:
+            return {'extensions': [
+                {'id': key, 'build': extension['build'], 'cards': cards}
+                for key, extension in discover().items() if extension['state'] == 'active'
+                if (cards := [card for card in extension.get('project_cards', []) if card['slot'] == 'project-create'])
+            ]}
         if set(data) != {'slug'} or not isinstance(data['slug'], str) or not self.core.SLUG.fullmatch(data['slug']):
             raise ValueError('Nieprawidłowy projekt.')
         for project_id, (slug, project) in registered(self.core).items():
@@ -630,7 +636,8 @@ class Manager:
             return {'extensions': []}
         state = self.load()
         rows = state['projects'].get(project_id, {}).get('extensions', {})
-        facts = selection_facts(project, installed_service('mailpit'))
+        mailpit = installed_service('mailpit')
+        facts = selection_facts(project, mailpit)
         found = []
         for extension_id, extension in discover().items():
             if extension['state'] != 'active':
@@ -643,6 +650,10 @@ class Manager:
             found.append({
                 'id': extension_id, 'build': extension['build'], 'cards': cards, 'automatic': global_automatic,
                 'project': {**project_state, 'slug': slug, 'name': project.get('name', slug)},
+                'local_mail': 'local_mail' in facts,
+                'mailpit': self.core.mailpit_status() if mailpit else 'not-installed',
+                'tools': [{'id': tool['id'], 'installed': tool['installed'],
+                           'ready': tool.get('runtime_ready', False)} for tool in extension['tools']],
                 'instructions': [{'id': item['id'], 'name': item['name']} for item in extension['instructions']]
                                 + [{'id': name, 'name': extension['name'] + ' (starsza instrukcja)'} for name in extension['legacy']],
             })

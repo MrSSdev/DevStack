@@ -18,9 +18,9 @@ RELEASE = re.compile(r'releases/release-[0-9A-Za-z]{8}\Z')
 # come from a project, an HTTP request, or a release's manifest.
 REGISTRY = {'devstack-tools': (pathlib.Path('/opt/devstack-tools'), 'devstack-tools-v1')}
 BLOCKS = {'overview', 'instructions', 'projects', 'automations'}
-PROJECT_SLOTS = {'project-details', 'project-mail'}
-PROJECT_SECTIONS = {'instructions'}
-ICONS = {'wrench', 'package', 'book'}
+PROJECT_SLOTS = {'project-details', 'project-mail', 'project-create'}
+PROJECT_SECTIONS = {'instructions', 'browser', 'mail', 'paperclip'}
+ICONS = {'wrench', 'package', 'book', 'paperclip'}
 OPERATIONS = {'sync', 'set_automatic', 'migrate'}
 EVENTS = {'startup', 'project_created', 'framework_ready', 'project_changed',
           'project_removed', 'extension_installed', 'extension_updated',
@@ -161,6 +161,8 @@ def validate_project_cards(raw, manifest):
             plain(section['label'], 60)
             require(isinstance(section['kind'], str) and section['kind'] in PROJECT_SECTIONS)
             require(section['kind'] != 'instructions' or bool(manifest['instructions']))
+            require(section['kind'] == 'instructions' or not section['operations'])
+            require(card['slot'] != 'project-create' or section['kind'] == 'paperclip' and not card['requires'])
             choices(section['operations'], set(manifest['operations']))
             if 'sync' in section['operations']:
                 require(any('manual' in rule['events'] for rule in manifest['automations']))

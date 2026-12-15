@@ -25,6 +25,8 @@ final class DevStackNotices
     // raw request bodies. Columns: category, destination, success title,
     // error title, Windows eligibility, project scope, public RPC message.
     public const POST_OPERATIONS = [
+        '/api/qwen' => ['project', '/#/extensions/qwen', 'Obsłużono żądanie Qwen', 'Serwer Qwen', false, 'none', false],
+        '/api/paperclip/admin/projects' => ['project', '/#/projects', 'Paperclip · obsłużono żądanie', 'Zmiana ustawień Paperclip', false, 'none', false],
         '/api/paperclip/admin/maintenance' => ['project', '/#/extensions/local-ai', 'Potwierdzono zmianę blokady Paperclip', 'Zmiana blokady Paperclip', false, 'none', false],
         '/api/paperclip/admin/mapping' => ['project', '/#/extensions/local-ai', 'Potwierdzono powiązanie projektu Paperclip', 'Zmiana powiązania projektu Paperclip', false, 'none', false],
         '/api/paperclip/admin/access' => ['project', '/#/extensions/local-ai', 'Potwierdzono zmianę limitu Paperclip', 'Zmiana limitu Paperclip', false, 'none', false],

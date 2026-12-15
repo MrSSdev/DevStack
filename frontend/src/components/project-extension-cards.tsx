@@ -1,22 +1,24 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
-import { Check, ChevronDown, CircleDashed, Clock3, Link, Pause, TriangleAlert, X } from 'lucide-react'
+import { Check, CircleMinus, TriangleAlert, X } from 'lucide-react'
 import { ExtensionIcon, type ExtensionIconName } from '@/components/extension-view'
 import {
-  InstructionPreview, ProjectInstructionActions, compactIconStyle, instructionStatuses, shortcutStyle, timeLabel,
+  InstructionPreview, ProjectInstructionActions, instructionStatuses, shortcutStyle, timeLabel,
   useInstructionOperations, type Operation, type ProjectInstructionState,
 } from '@/components/extension-instructions'
+import { SharingForm, useSharing } from './paperclip-project'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { request } from '@/lib/api'
 import { cn } from '@/lib/utils'
 
-type Slot = 'project-details' | 'project-mail'
-type Section = { id: string; label: string; kind: 'instructions'; operations: Operation[] }
+type Slot = 'project-details' | 'project-mail' | 'project-create'
+type Section = { id: string; label: string; kind: 'instructions' | 'mail' | 'browser' | 'paperclip'; operations: Operation[] }
 type CardDefinition = {
   id: string; title: string; icon: ExtensionIconName; slot: Slot; order: number; sections: Section[]
 }
 type ProjectExtension = {
   id: string; build: string; cards: CardDefinition[]; automatic: boolean
+  local_mail: boolean; mailpit: string; tools: { id: string; installed: boolean; ready: boolean }[]
   instructions: { id: string; name: string }[]; project: ProjectInstructionState
 }
 
@@ -28,7 +30,7 @@ export function useProjectExtensions(slug: string | undefined, revision: number)
   const refresh = useCallback(() => setReload(value => value + 1), [])
 
   useEffect(() => {
-    if (!slug) return
+    if (!slug) { setSnapshot(undefined); return }
     const controller = new AbortController()
     const projectSlug = slug
     let timer: number
@@ -36,7 +38,7 @@ export function useProjectExtensions(slug: string | undefined, revision: number)
       try {
         if (!document.hidden) {
           const value = await request<{ extensions: ProjectExtension[] }>(
-            'GET', '/api/extensions/project-cards/' + projectSlug, undefined, undefined, controller.signal,
+            'GET', '/api/extensions/project-cards' + (projectSlug === '@create' ? '' : '/' + projectSlug), undefined, undefined, controller.signal,
           )
           if (!controller.signal.aborted) setSnapshot({ slug: projectSlug, extensions: value.extensions })
         }
@@ -74,11 +76,6 @@ function InstructionDialog({ extension, card, instruction, close }: {
   </dialog>
 }
 
-const statusIcons = {
-  linked: Check, manual: Link, pending: Clock3, selected: CircleDashed, detached: Pause,
-  disabled: Pause, conflict: TriangleAlert, error: TriangleAlert,
-}
-
 function instructionStatus(name: string, project: ProjectInstructionState, automatic: boolean) {
   const result = project.results[name]
   if (project.conflicts.includes(name)) return 'conflict'
@@ -88,94 +85,120 @@ function instructionStatus(name: string, project: ProjectInstructionState, autom
   return project.status === 'pending' ? 'pending' : 'selected'
 }
 
-function ProjectInstructionSection({ extension, card, section, sending }: {
-  extension: ProjectExtension; card: CardDefinition; section: Section; sending: boolean
-}) {
-  const [preview, setPreview] = useState<string>()
-  const [expanded, setExpanded] = useState(false)
-  const detail = useId()
-  const project = extension.project
-  const rows = extension.instructions.filter(item => item.id in project.wanted ||
-    project.manual.includes(item.id) || ['linked', 'conflict', 'error'].includes(project.results[item.id]))
-  const selected = rows.find(item => item.id === preview)
-  const error = ['error', 'unsafe_directory', 'directory_changed', 'missing'].includes(project.status)
-  return <>
-    <div className="flex min-w-0 flex-wrap items-center gap-x-2">
-      <ul aria-label={section.label} className="flex min-w-0 flex-wrap items-center gap-x-1 text-xs">
-        {rows.map(item => {
-          const state = instructionStatus(item.id, project, extension.automatic)
-          const Icon = statusIcons[state]
-          const label = instructionStatuses[state]
-          return <li key={item.id} className="min-w-0">
-            <button type="button" title={label} onClick={() => setPreview(item.id)}
-              className="inline-flex min-h-7 max-w-full items-center gap-1 rounded-md px-1.5 text-left wrap-anywhere hover:bg-secondary focus-visible:outline-2 focus-visible:outline-ring">
-              <Icon aria-hidden="true" className={cn('size-3.5 shrink-0', state === 'linked' ? 'text-emerald-700 dark:text-emerald-400'
-                : ['conflict', 'error'].includes(state) ? 'text-destructive' : 'text-muted-foreground')} />
-              <span>{item.name}</span><span className="sr-only"> · {label}</span>
-            </button>
-          </li>
-        })}
-        {rows.length === 0 && <li className="text-muted-foreground">Brak instrukcji</li>}
-      </ul>
-      <Button type="button" size="icon" variant="ghost" className={compactIconStyle}
-        aria-label="Szczegóły instrukcji" aria-expanded={expanded} aria-controls={detail} title="Szczegóły instrukcji"
-        onClick={() => setExpanded(value => !value)}>
-        <ChevronDown className={cn(expanded && 'rotate-180')} />
-      </Button>
-      {(sending || project.pending || project.status === 'pending') && <span role="status" className="text-xs text-muted-foreground">Oczekuje na synchronizację</span>}
-    </div>
-    {(!extension.automatic || project.conflicts.length > 0 || error) && <div className="space-y-0.5 text-xs" role="status">
-      {!extension.automatic && <p className="text-muted-foreground">Automatyzacja wyłączona dla rozszerzenia.</p>}
-      {project.conflicts.length > 0 && <p className="wrap-anywhere text-destructive">Konflikty · {project.conflicts.join(', ')}</p>}
-      {error && <p className="text-destructive">{instructionStatuses[project.status]}</p>}
-    </div>}
-    <div id={detail} hidden={!expanded} className="space-y-1 rounded-md bg-secondary/45 p-2 text-xs">
-      <p>Zarządzane · {rows.filter(item => project.results[item.id] === 'linked').length} · Ręczne · {project.manual.length}</p>
-      {!project.automatic && <p>Automatyzacja wyłączona dla projektu.</p>}
-      {project.last_sync && <p>Ostatnia synchronizacja · <time dateTime={project.last_sync}>{timeLabel(project.last_sync)}</time></p>}
-      {rows.some(item => project.wanted[item.id]) && <ul className="space-y-0.5">
-        {rows.filter(item => project.wanted[item.id]).map(item => <li key={item.id}>{item.name} · {project.wanted[item.id]}</li>)}
-      </ul>}
-    </div>
-    {selected && <InstructionDialog extension={extension} card={card} instruction={selected} close={() => setPreview(undefined)} />}
-  </>
+
+type Status = 'ready' | 'inactive' | 'problem'
+
+function toolStatus(extension: ProjectExtension, kind: Section['kind']): Status {
+  const ids = kind === 'browser' ? ['playwright-test', 'playwright-cli'] : ['devstack-mail']
+  const rows = ids.map(id => extension.tools.find(tool => tool.id === id))
+  const skill = kind === 'browser' ? 'devstack-playwright' : 'devstack-mail'
+  const state = instructionStatus(skill, extension.project, extension.automatic)
+  if (state === 'conflict' || state === 'error' || ['error', 'unsafe_directory', 'directory_changed', 'missing'].includes(extension.project.status)) return 'problem'
+  if (kind === 'mail' && !extension.local_mail) return 'inactive'
+  if (!rows.every(tool => tool?.installed && tool.ready) || kind === 'mail' && extension.mailpit !== 'active') return 'problem'
+  return 'ready'
 }
 
-function ProjectExtensionCard({ extension, card, csrf, refresh }: {
+function ToolDetail({ extension, card, kind }: { extension: ProjectExtension; card: CardDefinition; kind: Section['kind'] }) {
+  const [preview, setPreview] = useState<string>()
+  const project = extension.project
+  const mail = kind === 'mail'
+  const tools = extension.tools.filter(item => mail ? item.id === 'devstack-mail' : item.id.startsWith('playwright-'))
+  const instructions = extension.instructions.filter(item => mail ? item.id === 'devstack-mail' :
+    item.id !== 'devstack-mail' && (item.id === 'devstack-playwright' || project.manual.includes(item.id) || item.id in project.results))
+  const selected = instructions.find(item => item.id === preview)
+  const status = toolStatus(extension, kind)
+  return <div className="space-y-2 text-xs">
+    <div className="flex flex-wrap gap-x-4 gap-y-1">
+      {tools.map(tool => <p key={tool.id}>{tool.id === 'playwright-test' ? 'Playwright Test' : tool.id === 'playwright-cli' ? 'Playwright CLI' : 'DevStack Mail'} · {tool.installed ? 'Zainstalowano' : 'Brak instalacji'}</p>)}
+      {!mail && <p>Chromium · {tools.some(tool => tool.ready) ? 'Dostępny' : 'Nie potwierdzono'}</p>}
+      {mail && <><p>Mailpit · {extension.mailpit === 'active' ? 'Działa' : extension.mailpit === 'not-installed' ? 'Brak instalacji' : extension.mailpit === 'inactive' ? 'Zatrzymany' : 'Nie potwierdzono działania'}</p>
+        <p>Lokalna poczta · {extension.local_mail ? 'Skonfigurowana' : 'Nie skonfigurowano dla projektu'}</p></>}
+    </div>
+    <p>{status === 'ready' ? 'Narzędzia dostępne' : status === 'inactive' ? 'Poczta lokalna jest wyłączona dla projektu.' : 'Sprawdź narzędzia i synchronizację instrukcji.'}
+      {mail && ' Lokalna poczta projektu jest niezależna od prywatnej skrzynki sesji Paperclip.'}</p>
+    {instructions.map(item => project.wanted[item.id] && <p key={item.id}>{project.wanted[item.id]}</p>)}
+    {instructions.map(item => {
+      const shown = item.id in project.wanted || project.manual.includes(item.id) || ['linked', 'conflict', 'error'].includes(project.results[item.id])
+      return shown ? <button type="button" className="mr-2 min-h-9 rounded-md border px-2 hover:bg-secondary" key={item.id} onClick={() => setPreview(item.id)}>
+        {item.name} · {instructionStatuses[instructionStatus(item.id, project, extension.automatic)]} · Podgląd
+      </button> : <p key={item.id}>Instrukcja nieprzypisana</p>
+    })}
+    {['error', 'unsafe_directory', 'directory_changed', 'missing'].includes(project.status) &&
+      <p className="text-destructive">{instructionStatuses[project.status]}</p>}
+    {project.pending && <p role="status">Oczekuje na synchronizację</p>}
+    {!extension.automatic && <p>Automatyzacja wyłączona dla rozszerzenia.</p>}
+    {project.conflicts.length > 0 && <p>Konflikty · {project.conflicts.join(', ')}</p>}
+    <p className="text-muted-foreground">Ostatnia synchronizacja · {project.last_sync ? timeLabel(project.last_sync) : 'Brak potwierdzenia'}</p>
+    {selected && <InstructionDialog extension={extension} card={card} instruction={selected} close={() => setPreview(undefined)} />}
+  </div>
+}
+
+type Sharing = ReturnType<typeof useSharing>
+type Placement = { sharing: Sharing; name: string; eligible?: boolean }
+
+function ProjectExtensionCard({ extension, card, csrf, refresh, sharing, name, eligible }: Placement & {
   extension: ProjectExtension; card: CardDefinition; csrf: string; refresh: () => void
 }) {
   const title = useId()
+  const detail = useId()
+  const [open, setOpen] = useState<string>()
   const { send, pending } = useInstructionOperations(csrf, refresh)
+  const instructions = card.sections.find(section => section.kind === 'instructions')
+  const create = card.slot === 'project-create'
+  const sections = card.sections.filter(section => section.kind !== 'instructions')
+  const current = sections.find(item => item.id === open)
+  const view = sharing.snapshot
+  const paperclip: Status = view.state !== 'ready' || view.cap?.draining ? 'problem' :
+    !view.remote || view.cap?.profile === 'none' || view.gate === 'off' ? 'inactive' :
+    view.grant === 'authorized' ? 'ready' : view.grant === 'inactive' ? 'inactive' : 'problem'
+  const actions = (automatic: boolean) => instructions && <ProjectInstructionActions compact project={extension.project}
+    operations={instructions.operations.filter(item => automatic === (item === 'set_automatic'))}
+    pending={pending} send={data => { void send(extension.id, { ...data, card: card.id }) }} />
   const body = <>
-    <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1">
-      <h3 id={title} className="flex min-w-0 items-center gap-1.5 text-sm font-semibold wrap-anywhere">
-        <ExtensionIcon name={card.icon} />{card.title}
-      </h3>
-      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-        {card.sections.map(section => section.kind === 'instructions' &&
-          <ProjectInstructionActions key={section.id} compact project={extension.project}
-            operations={section.operations} pending={pending} send={data => { void send(extension.id, { ...data, card: card.id }) }} />,
-        )}
-      </div>
+    <div className="flex min-w-0 flex-wrap items-center justify-between gap-1">
+      <h3 id={title} className="flex items-center gap-1.5 text-sm font-semibold wrap-anywhere"><ExtensionIcon name={card.icon} />{card.title}</h3>
+      {actions(true)}
     </div>
-    {card.sections.map(section => section.kind === 'instructions' &&
-      <ProjectInstructionSection key={section.id} extension={extension} card={card} section={section} sending={pending} />,
-    )}
+    {create ? <SharingForm create sharing={sharing} name={name} eligible={eligible} csrf={csrf} /> :
+      <div className="flex min-w-0 flex-wrap gap-1.5">{sections.map(section => {
+        const status = section.kind === 'paperclip' ? paperclip : toolStatus(extension, section.kind)
+        const Icon = status === 'ready' ? Check : status === 'problem' ? TriangleAlert : CircleMinus
+        return <button key={section.id} type="button" aria-expanded={open === section.id} aria-controls={detail}
+          onClick={() => setOpen(value => value === section.id ? undefined : section.id)}
+          className={cn('inline-flex min-h-8 max-w-full items-center gap-1 rounded-full px-2.5 text-xs font-medium hover:underline aria-expanded:ring-1 pointer-coarse:min-h-10',
+            status === 'ready' ? 'bg-emerald-500/10 text-emerald-800 dark:text-emerald-300' :
+              status === 'problem' ? 'bg-orange-500/10 text-orange-800 dark:text-orange-300' : 'bg-secondary text-muted-foreground')}>
+          <Icon aria-hidden className="size-3.5 shrink-0" />{section.label}
+          <span className="sr-only"> · {status === 'ready' ? 'Dostępne' : status === 'inactive' ? 'Nieaktywne' : 'Wymaga sprawdzenia'}</span>
+        </button>
+      })}</div>}
+    <div id={detail} hidden={!current && sections.length > 0} className="space-y-2 border-t pt-2">
+      {current?.kind === 'paperclip' ? <SharingForm sharing={sharing} name={name} csrf={csrf} /> :
+        (current || !sections.length) && <>
+          {current ? <ToolDetail key={current.id} extension={extension} card={card} kind={current.kind} /> :
+            (['browser', 'mail'] as const).map(kind => <ToolDetail key={kind} extension={extension} card={card} kind={kind} />)}
+          <div className="flex flex-wrap items-center gap-2 text-xs">{actions(false)}Synchronizacja instrukcji projektu</div>
+        </>}
+    </div>
   </>
-  const className = 'min-w-0 space-y-0.5 px-2.5 py-1.5'
-  return card.slot === 'project-details'
-    ? <Card role="region" aria-labelledby={title} className={className}>{body}</Card>
-    : <section aria-labelledby={title} className={className}>{body}</section>
+  const className = 'min-w-0 space-y-2 px-3 py-2'
+  return card.slot === 'project-mail' ? <section aria-labelledby={title} className={className}>{body}</section> :
+    <Card role="region" aria-labelledby={title} className={className}>{body}</Card>
 }
 
-export function ProjectExtensionCards({ slot, extensions, csrf, refresh }: {
+export function hasPaperclip(extensions: ProjectExtension[], slot: Slot) {
+  return extensions.some(extension => extension.cards.some(card => card.slot === slot && card.sections.some(section => section.kind === 'paperclip')))
+}
+
+export function ProjectExtensionCards({ slot, extensions, csrf, refresh, ...placement }: Placement & {
   slot: Slot; extensions: ProjectExtension[]; csrf: string; refresh: () => void
 }) {
   const cards = extensions.flatMap(extension => extension.cards
     .filter(card => card.slot === slot).map(card => ({ extension, card })))
   cards.sort((a, b) => a.card.order - b.card.order || a.extension.id.localeCompare(b.extension.id) || a.card.id.localeCompare(b.card.id))
   return <>{cards.map(({ extension, card }) =>
-    <ProjectExtensionCard key={extension.project.id + '/' + extension.id + '/' + card.id}
-      extension={extension} card={card} csrf={csrf} refresh={refresh} />,
+    <ProjectExtensionCard key={(extension.project?.id ?? slot) + '/' + extension.id + '/' + card.id}
+      extension={extension} card={card} csrf={csrf} refresh={refresh} {...placement} />,
   )}</>
 }

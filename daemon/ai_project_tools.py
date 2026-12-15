@@ -75,26 +75,43 @@ def file_action(name, args):
                     raise ValueError('Project read exceeds the text limit')
                 return data.decode()
         mode = 0o600
+        previous = None
         try:
             info = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
             if not stat.S_ISREG(info.st_mode):
                 raise ValueError('Expected a project file')
+            previous = info
             mode = stat.S_IMODE(info.st_mode) & 0o777
         except FileNotFoundError:
             pass
-        # Rename within the pinned directory. Never truncate a symlink or another hard link.
-        tmp = '.ai-edit-' + os.urandom(16).hex()
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
-        try:
-            with os.fdopen(fd, 'wb') as file:
-                file.write(args['content'].encode())
-                os.fchmod(fd, mode)
-            os.replace(tmp, leaf, src_dir_fd=parent, dst_dir_fd=parent)
-        finally:
-            try:
-                os.unlink(tmp, dir_fd=parent)
-            except FileNotFoundError:
-                pass
+        # No pathname (and no cleanup after SIGKILL) while writing the content.
+        # Fail closed on filesystems without O_TMPFILE instead of staging in /tmp.
+        fd = os.open('.', os.O_WRONLY | os.O_TMPFILE, 0o600, dir_fd=parent)
+        with os.fdopen(fd, 'wb') as file:
+            file.write(args['content'].encode())
+            file.flush()
+            os.fchmod(fd, mode)
+            os.fsync(fd)
+            source = '/proc/self/fd/' + str(fd)
+            if previous is None:
+                # A concurrent creator wins. Never replace their file.
+                os.link(source, leaf, dst_dir_fd=parent, follow_symlinks=True)
+            else:
+                # Linux requires a name for renameat. Keep this interval short
+                # and only ever clean the inode that is still pinned by fd.
+                tmp = '.ai-edit-' + os.urandom(16).hex()
+                current = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
+                if not os.path.samestat(previous, current) or current.st_ctime_ns != previous.st_ctime_ns:
+                    raise ValueError('Project file changed during edit')
+                os.link(source, tmp, dst_dir_fd=parent, follow_symlinks=True)
+                try:
+                    os.replace(tmp, leaf, src_dir_fd=parent, dst_dir_fd=parent)
+                except BaseException:
+                    pending = os.stat(tmp, dir_fd=parent, follow_symlinks=False)
+                    if os.path.samestat(os.fstat(fd), pending):
+                        os.unlink(tmp, dir_fd=parent)
+                    raise
+            os.fsync(parent)
         return 'saved'
 
 
@@ -208,8 +225,29 @@ def read_worker():
             channel.sendall(struct.pack('!Ii', 0, status))
 
 
+def paperclip_worker(profile):
+    # This is the existing private worker lease. The checkout receives only
+    # validated tool requests. No model connection, API credential or shell.
+    if (os.getuid() == 0 or profile not in ('read-only', 'developer') or Path.cwd() != Path('/workspace')
+            or bool(os.statvfs('.').f_flag & os.ST_RDONLY) != (profile == 'read-only')):
+        raise ValueError('Unexpected checkout')
+    with socket.socket(fileno=os.dup(0)) as channel, channel.makefile('rb') as stream:
+        print('ready', os.getuid(), os.getgid(), flush=True)
+        channel.sendall(b'+')
+        while line := stream.readline(32770):
+            if not line.endswith(b'\n') or len(line) > 32769:
+                raise ValueError('Invalid tool request')
+            try:
+                reply = execute(json.loads(line), profile)
+            except ToolFailed as exc:
+                reply = json.dumps({'failed': exc.status}).encode()
+            channel.sendall(reply + b'\n')
+
+
 if __name__ == '__main__':
-    if sys.argv[1:] == ['read']:
+    if len(sys.argv) == 3 and sys.argv[1] == 'paperclip':
+        paperclip_worker(sys.argv[2])
+    elif sys.argv[1:] == ['read']:
         read_worker()
     elif len(sys.argv) == 2:
         try:

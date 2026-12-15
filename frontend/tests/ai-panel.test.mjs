@@ -29,12 +29,12 @@ test('renders labeled sections and distinguishes unavailable reads from confirme
     projectAccess: createElement(ProjectAccess, { ...projectAccess, projects: { state: 'loading' } }),
     agentSessions: { sessions: ready([]) },
   })
-  for (const label of ['Panel AI', 'Dostawcy i modele', 'Dostęp do projektu', 'Sesje agentów']) {
+  for (const label of ['Panel AI', 'Dostawcy i modele', 'Dostęp do projektu', 'Sesje wykonawcze']) {
     assert.match(panel, new RegExp(label))
   }
   assert.match(panel, /role="status"[^>]*>Poza siecią/)
   assert.match(panel, /role="status"[^>]*>Odczytywanie…/)
-  assert.match(panel, /Brak sesji agentów/)
+  assert.match(panel, /Brak aktywnych sesji/)
   assert.doesNotMatch(panel, /Brak dostawców|Brak projektów|Zatrzymaj sesję/)
   assert.match(render(ProviderModelStatus, { providers: ready([]) }), /Brak dostawców/)
   assert.match(render(ProjectAccess, { ...projectAccess, projects: ready([]) }), /Brak projektów/)
