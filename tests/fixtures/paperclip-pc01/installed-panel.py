@@ -178,20 +178,27 @@ class InstalledPanel:
         state = self.context.request.get(ORIGIN + STATE).json()['result']
         return next(row for row in state['projects'] if row['project_id'] == project)
 
+    def controller_request(self, path, target, headers):
+        assert path in (MAPPING, ACCESS)
+        try:
+            return self.context.request.post(ORIGIN + path, data=target, timeout=29000,
+                                             max_redirects=0, max_retries=0, headers=headers)
+        except PlaywrightError:
+            # Playwright transport errors may include the request headers.
+            raise AssertionError('PC-01 controller transport failed: ' + path) from None
+
     def controller(self, path, target):
         # The disposable PC-01 pilot has no board catalogue. Exercise its
         # retained controller over the authenticated origin, outside the UI.
-        before = len(self.mutations)
-        with self.page.expect_response(lambda response: urlsplit(response.url).path == path
-                                       and response.request.method == 'POST') as received:
-            self.page.evaluate("""async ([path, target, csrf]) => {
-                await fetch(path, {method: "POST", headers: {"X-CSRF-Token": csrf,
-                    "Content-Type": "application/json"}, body: JSON.stringify(target)})
-            }""", [path, target, self.csrf])
-        response = received.value
-        self.verify_mutation(before, response, path, target)
-        assert response.status == 200 and response.json()['ok'] is True
-        result = response.json()['result']
+        # A page.evaluate promise has no Playwright action timeout. Bound the
+        # request itself, never follow redirects and never replay a mutation.
+        print('PC-01 controller begin', path, flush=True)
+        response = self.controller_request(path, target, {'Origin': ORIGIN, 'X-CSRF-Token': self.csrf})
+        print('PC-01 controller response', path, response.status, flush=True)
+        assert response.url == ORIGIN + path and response.status == 200
+        envelope = response.json()
+        assert envelope['ok'] is True
+        result = envelope['result']
         assert result['state'] == 'confirmed' and result['project_id'] == target['project_id']
         return result
 
@@ -283,11 +290,18 @@ class InstalledPanel:
         self.change_admission({'action': 'disable', 'previous_revision': state()['admission']['revision']}, 320)
 
         def mutate_mapping(remote_id, local=project):
+            print('PC-01 read mapping revision', flush=True)
             mapping = state()['mapping']
             company = next(row for row in mapping['projects'] if row['project_id'] == local).get('paperclip_company_id')
             target = {'project_id': local, 'paperclip_project_id': remote_id, 'previous_revision': mapping['revision']}
             if remote_id is not None and company is not None:
                 target['paperclip_company_id'] = company
+            if local == project and remote_id == remote:
+                # Verify both boundaries before the first valid write.
+                for headers in ({'Origin': ORIGIN}, {'Origin': 'https://invalid.test', 'X-CSRF-Token': self.csrf}):
+                    denied = self.controller_request(MAPPING, target, headers)
+                    assert denied.status == 403
+                assert state()['mapping']['revision'] == mapping['revision']
             result = self.controller(MAPPING, target)
             assert result.get('paperclip_company_id') == target.get('paperclip_company_id')
             assert result['paperclip_project_id'] == remote_id
