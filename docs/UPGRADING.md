@@ -51,7 +51,10 @@ verify its SHA-256 and mode before and after the update. Core preserves mode
 in `36e44f2` and earlier releases does not recognize the launcher from #246.
 Use an updater that includes its digest. If the launcher already lost its
 executable mode, follow the reviewed installation procedure for that file.
-Verify availability in the AI panel without resetting the account.
+After switching Paperclip packages, check that `working_directory` and
+`module` in the protected recovery configuration match the active service
+and the verified module digest. Sign in to DevStack with a password and check
+**Ustawienia → Dostęp → Konto Paperclip** without resetting the account.
 
 For an existing installation whose source checkout predates the flag, first
 verify and advance the source checkout while the installed Core remains in
