@@ -62,6 +62,16 @@ class ProcessContract(unittest.TestCase):
         with self.assertRaises(q.pc.Refused):
             q.ProcessAPI(dict(request(), company_id=OTHER))
 
+    def test_scoped_mapping_changes_only_fence_the_affected_project(self):
+        newer = dict(self.policy, projects={PROJECT: LOCAL, OTHER: 'd' * 32}, config_stamp=[6] * 5,
+                     project_revisions={PROJECT: list(self.policy['config_stamp']), OTHER: [5] * 5})
+        with patch.object(q.pc, 'load_policy', return_value=newer):
+            self.assertTrue(self.api.same_project(PROJECT))
+            newer['project_revisions'][PROJECT] = [7] * 5
+            self.assertFalse(self.api.same_project(PROJECT))
+            newer['projects'].pop(PROJECT)
+            self.assertFalse(self.api.same_project(PROJECT))
+
     def test_missing_model_never_claims_a_project_or_falls_back(self):
         client = Mock()
         with (patch.object(q, 'model_transport'), patch.object(q.ai, 'discover', return_value={'models': []}),
@@ -234,7 +244,14 @@ class ModelTools(unittest.TestCase):
                 self.assertEqual(Path('note').read_text(), 'new')
 
     def test_launcher_needs_an_owned_process_and_confirmed_idle_slot(self):
+        # Isolate the fixture lock from an actual local inference on the same checkout.
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        script = Path(folder) / 'local_ai.py'
+        script.touch()
+        self.enterContext(patch.object(q.ai, '__file__', str(script)))
         model = q.ai.LocalAI(lambda: {'dev_user': 'root', 'llama_cpp': {'host': '127.0.0.1', 'port': 9931}})
+        with q.ai.qwen_lock(), self.assertRaisesRegex(ValueError, 'Trwa wykonanie'):
+            model.qwen({'action': 'stop'})
         with (patch.object(q.ai, 'admin_enabled', return_value=True),
               patch.object(model, 'availability', side_effect=lambda: dict(state='ready', models=[r'C:\private\Qwen.gguf'], slots=q.IDLE)),
               patch('windows_widgets_version.POWERSHELL') as ps, patch('windows_widgets_version.windows_action') as run,

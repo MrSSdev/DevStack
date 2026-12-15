@@ -51,9 +51,19 @@ class ProcessAPI(pc.PaperclipAPI):
         issue = self.active_issue(deadline=deadline, max_age=RUNTIME + 120)
         return issue['id'], issue['projectId']
 
+    def same_project(self, remote):
+        # A scoped edit preserves every unaffected registration's binding.
+        # The whole policy stamp also changes on unrelated mapping updates.
+        current = pc.load_policy()
+        project = self.policy['projects'][remote]
+        return (current['projects'].get(remote) == project
+                and 'native_environment_id' in current and caps.native_workspace_policy(current)
+                and pc.project_company(current, remote) == self.company
+                and caps.project_binding(project, current) == caps.project_binding(project, self.policy))
+
     def deliver(self, conn, binding, text):
         current, _ = self.assignment()
-        if current != binding or self.policy != pc.load_policy() or pc.peer_gone(conn):
+        if current != binding or not self.same_project(binding[1]) or pc.peer_gone(conn):
             raise pc.Refused('Task changed before delivery')
         saved = self.call('issues/' + binding[0] + '/comments', {'body': text})
         if (saved.get('issueId'), saved.get('authorAgentId'), saved.get('createdByRunId'), saved.get('body')) != (
@@ -220,7 +230,7 @@ def reserve(conn, api, binding, listener, revision):
     project = api.policy['projects'][binding[1]]
     with pc.admission_locks(conn, api, binding, revision) as deadline:
         sessions.require_current_installation()
-        if pc.load_policy() != api.policy:
+        if not api.same_project(binding[1]):
             raise pc.Refused('Paperclip mapping changed')
         bound = caps.project_binding(project, api.policy)
         cap = caps.read(project)
@@ -301,7 +311,7 @@ def process(conn, api, binding, revision, transport, model):
                     with pc.admission_locks(conn, api, binding, revision):
                         current = sessions.lookup(sessions.Journal(), sid)
                         cap = caps.read(req['project_id'])
-                        if (not live() or pc.load_policy() != api.policy or current.request() != req
+                        if (not live() or not api.same_project(binding[1]) or current.request() != req
                                 or current.entry['state'] not in ('starting', 'running') or not sessions.permitted(current)
                                 or sessions.paperclip_run(current) != marker or current.proof() != 'ready'
                                 or cap['revision'] != marker['cap_revision'] or cap['binding'] != marker['paperclip_binding']
