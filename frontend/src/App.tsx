@@ -2,7 +2,7 @@ import { Children, cloneElement, isValidElement, useCallback, useEffect, useId, 
 import {
   Activity, ArrowLeft, ArrowRight, Check, ChevronRight,
   Copy, Database, ExternalLink, FileCode2, FolderCode, Pencil, ChevronDown, ChevronUp,
-  LayoutDashboard, LockKeyhole, LogOut, Mail, Menu, Moon, Plus, RefreshCw,
+  Github, LayoutDashboard, LockKeyhole, LogOut, Mail, Menu, Moon, Plus, RefreshCw,
   Search, Settings2, ShieldCheck, Sun, Trash2, X,
 } from 'lucide-react'
 import brandIcon from '@/assets/devstack.svg'
@@ -27,10 +27,11 @@ import { ExtensionIcon, ExtensionView, type ExtensionNav } from '@/components/ex
 import { LocalAiView } from '@/components/local-ai-view'
 import { LocalGitChoice, LocalGitStatus } from '@/components/local-git'
 import { QwenView } from '@/components/qwen-view'
+import { EmergencyGitHubAccess, GitHubView } from '@/components/github-view'
 import { AdminPasswordSettings } from '@/components/admin-password-settings'
 import { PaperclipAccountSettings } from '@/components/paperclip-account-settings'
 import { SharingForm, SharingPreview, useSharing } from '@/components/paperclip-project'
-import { ProjectExtensionCards, useProjectExtensions, hasPaperclip } from '@/components/project-extension-cards'
+import { ProjectExtensionCards, useProjectExtensions, hasSection } from '@/components/project-extension-cards'
 import { ManagedServices, WidgetServiceSettings, type ManagedService } from '@/components/managed-services'
 
 type BuiltinView = 'dashboard' | 'projects' | 'new' | 'project' | 'mail' | 'settings'
@@ -43,6 +44,7 @@ const accessSettingsHash = '#/settings/access'
 // The native Windows Widgets link to /#/projects and /#/new. Keep this
 // routing entirely client-side: no new server endpoints or auth bypass.
 function viewFromHash(): View {
+  if(notificationRouteHash()==='#/github')return 'extensions/github'
   const extension = notificationRouteHash().match(/^#\/extensions\/([a-z][a-z0-9-]{0,39})$/)?.[1]
   if(extension)return `extensions/${extension}`
   if(/^#\/mail\/[A-Za-z0-9]{22}$/.test(notificationRouteHash()))return 'mail'
@@ -199,7 +201,7 @@ export function App() {
   const engineBusy=!!awaitingEngineJob || (!!engineJob && !['succeeded','failed'].includes(engineJob.state))
   const current=projects.find(p=>p.slug===selected)
   const projectExtensions=useProjectExtensions(view==='new'?'@create':view==='project'?current?.slug:undefined,lastRefreshed?.getTime()??0)
-  const createCard=view==='new'&&hasPaperclip(projectExtensions.extensions,'project-create')
+  const createCard=view==='new'&&hasSection(projectExtensions.extensions,'project-create','paperclip')
   const eligible=draft.engine==='laravel'&&draft.https&&(!draft.database||draft.database_transport==='isolated-unix'&&!draft.local_mail)
   const sharing=useSharing(createCard||view==='project'&&!!current,view==='project'?current?.slug:undefined,view!=='new'||draft.database_transport==='isolated-unix',view==='new')
   const gitAllowed=passwordRequired&&window.location.origin===DEVSTACK_PANEL_ORIGIN
@@ -208,7 +210,9 @@ export function App() {
   // Do not clear or rehydrate the editor in a post-render effect.
   const rules=rulesDraft&&rulesDraft.slug===current?.slug?rulesDraft.value:nginxRules(current)
   const extensionId=view.startsWith('extensions/')?view.slice('extensions/'.length):null
-  const extensionMenus=[...(server.extensions??[])].sort((a,b)=>a.menu.order-b.menu.order||a.id.localeCompare(b.id))
+  const extensionMenus=[...(server.extensions??[]).filter(item=>item.id!=='github'),
+    {id:'github',menu:{label:'GitHub',icon:'github',order:96}} as const,
+  ].sort((a,b)=>a.menu.order-b.menu.order||a.id.localeCompare(b.id))
   const title:Record<BuiltinView,string>={dashboard:'Przegląd',projects:'Projekty',new:'Nowy projekt',project:current?.name??'Projekt',mail:'E-mail',settings:'Ustawienia'}
 
   const refresh=useCallback(async(manual=false)=>{
@@ -675,7 +679,7 @@ export function App() {
         <p className="px-3 pb-2 pt-5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Rozszerzenia</p>
         {extensionMenus.map(item=><button key={item.id} type="button" aria-current={extensionId===item.id?'page':undefined}
           onClick={()=>go(`extensions/${item.id}`)} className={linkStyle(extensionId===item.id)}>
-          <ExtensionIcon name={item.menu.icon}/>{item.menu.label}
+          {item.menu.icon==='github'?<Github/>:<ExtensionIcon name={item.menu.icon}/>}{item.menu.label}
         </button>)}
       </nav>}
       <p className="px-3 pb-2 pt-5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">System</p><button onClick={()=>go('settings')} className={linkStyle(view==='settings')}><Settings2 className="size-4"/>Ustawienia</button>
@@ -688,10 +692,13 @@ export function App() {
         </nav>}</>}/></>}
       {extensionId==='local-ai'&&<LocalAiView csrf={csrf}/>}
       {extensionId==='qwen'&&<QwenView csrf={csrf}/>}
-      {extensionId&&extensionId!=='local-ai'&&extensionId!=='qwen'&&<ExtensionView key={extensionId} id={extensionId} csrf={csrf} revision={lastRefreshed?.getTime()??0} copy={value=>{void copy(value)}}/>}
+      {extensionId==='github'&&<GitHubView csrf={csrf}/>}
+      {extensionId&&extensionId!=='local-ai'&&extensionId!=='qwen'&&extensionId!=='github'&&<ExtensionView key={extensionId} id={extensionId} csrf={csrf} revision={lastRefreshed?.getTime()??0} copy={value=>{void copy(value)}}/>}
       {view==='project'&&current&&<ProjectExtensionCards slot="project-details" csrf={csrf} {...projectExtensions} sharing={sharing} name={current.name}/>}
-      {view==='project'&&current&&!hasPaperclip(projectExtensions.extensions,'project-details')&&
+      {view==='project'&&current&&!hasSection(projectExtensions.extensions,'project-details','paperclip')&&
         <SharingForm sharing={sharing} csrf={csrf} name={current.name} emergency/>}
+      {view==='project'&&current&&gitAllowed&&projectExtensions.resolved&&!hasSection(projectExtensions.extensions,'project-details','github')&&
+        <EmergencyGitHubAccess key={current.slug} slug={current.slug} csrf={csrf}/>}
       {view==='project'&&!current&&<Card><CardContent className="space-y-3 p-4"><p className="text-sm text-muted-foreground">{lastRefreshed?'Projekt nie jest dostępny.':'Wczytywanie projektu…'}</p><Button size="sm" variant="outline" onClick={()=>go('projects')}>Lista projektów</Button></CardContent></Card>}
       {view==='dashboard'&&<><div className="grid grid-cols-2 gap-3 xl:grid-cols-4"><Metric label="Projekty" value={String(projects.length)} foot="Domeny .test" icon={<FolderCode className="size-5"/>}/><Metric label="Aktywne usługi" value={serviceStatusUnavailable?'—':`${managed.filter(s=>s.state==='active').length}/${managed.length}`} foot="Uruchomione / wszystkie" icon={<Activity className="size-5"/>}/><Metric label="HTTPS" value={String(projects.filter(p=>p.https).length)} foot="Auto SSL" icon={<LockKeyhole className="size-5"/>}/><Metric label="Bazy danych" value={String(projects.filter(p=>p.database).length)} foot="MariaDB" icon={<Database className="size-5"/>}/></div>
         <div className="grid gap-3 xl:grid-cols-[1.1fr_0.9fr]"><ManagedServices services={managed} csrf={csrf} refresh={()=>refresh()} statusUnavailable={serviceStatusUnavailable} blocked={engineBusy||!!server.service_action_pending} onAutostartSaved={(id,enabled)=>{

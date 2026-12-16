@@ -9,7 +9,7 @@ import ts from 'typescript'
 // Node 20/22 build or when native type stripping is disabled).
 const clientSource=readFileSync(new URL('../src/lib/notification-client.ts',import.meta.url),'utf8')
 const compiled=ts.transpileModule(clientSource,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText
-const { notificationClickId, notificationRouteHash, protocolLaunchHash, readNoticeOnClose, notificationClient, notificationDismissed } =
+const { notificationClickId, notificationRouteHash, notificationProjectRoute, protocolLaunchHash, readNoticeOnClose, notificationClient, notificationDismissed } =
   await import('data:text/javascript;base64,'+Buffer.from(compiled).toString('base64'))
 
 const base='https://devstack.test'
@@ -72,6 +72,21 @@ test('fragment parser keeps the normal route and validates the complete journal 
   assert.equal(notificationClickId('#/unknown?notice='+id),undefined)
   assert.equal(notificationClickId(hash+'&other=1'),undefined)
   assert.equal(notificationClickId('#/mail/'+mailId),undefined)
+})
+
+test('Windows project clicks resolve only the matching authenticated approval notice while the marker is current',()=>{
+  const opened='op-'+'a'.repeat(32),other='op-'+'b'.repeat(32)
+  const hash='#/projects?notice='+opened
+  const item={id:opened,category:'project',kind:'info',route:'/#/project/site-docs'}
+  const unrelated={...item,id:other,route:'/#/project/other'}
+  assert.equal(notificationProjectRoute(opened,[unrelated,item],hash),item.route)
+  for(const rows of [[],[unrelated],[item,item],[{...item,category:'mail'}],[{...item,kind:'success'}],
+    ...['/#/projects','/#/project/../other','/#/project/site?x=1','https://example.invalid/'].map(route=>[{...item,route}])]){
+    assert.equal(notificationProjectRoute(opened,rows,hash),undefined)
+  }
+  for(const next of ['#/projects','#/settings','#/projects?notice='+other,'#/project/other?notice='+opened,hash+'&x=1']){
+    assert.equal(notificationProjectRoute(opened,[item],next),undefined)
+  }
 })
 
 test('manifest protocol launches normalize to the existing route and exact journal marker',()=>{

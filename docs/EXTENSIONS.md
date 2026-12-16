@@ -75,11 +75,23 @@ no space. A section declares its `id`, accessible `label`, typed `kind`, and
 an `operations` subset of those permitted by the extension's base manifest.
 The `project-create` slot accepts one `paperclip` section with no prerequisites
 or extension operations. Core reads it at `GET /api/extensions/project-cards`.
-The slug-specific route still supplies existing project cards. Tools 0.4.0
-combines `browser`, `mail`, `paperclip` and `instructions` in the same card.
+The slug-specific route still supplies existing project cards. Tools 0.4.1
+adds `github` to the existing `browser`, `mail`, `paperclip` and `instructions`
+sections in one card. Only `project-details` accepts `github`. Update Core
+first. Older Core versions can reject the entire companion file. Tools 0.4.0
+continues to work with the previous three badges on the new Core.
 Only the instruction section may declare operations. The other sections select
 fixed Core views. Neither the execution policy nor any API key is part of the
 manifest. [Tools example](../extensions/devstack-tools/project-cards.json)
+
+The GitHub badge reflects a local repository assignment. Its initial read
+uses the registered project slug. Only the expanded section polls for
+requests to approve or deny a write scope. The central **GitHub** view
+refreshes the installation catalogue when returning from GitHub. Neither
+installing Tools nor sharing the project in Paperclip grants repository
+access. Changing the scope can stop an execution using the service.
+Disconnecting disables the service for every project. Operations already
+sent to GitHub cannot be undone by this change.
 
 The browser and mail buttons report installation, runtime and project
 configuration separately from the instruction links. Mail remains visible

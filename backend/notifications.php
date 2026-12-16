@@ -25,6 +25,10 @@ final class DevStackNotices
     // raw request bodies. Columns: category, destination, success title,
     // error title, Windows eligibility, project scope, public RPC message.
     public const POST_OPERATIONS = [
+        '/api/github/connect' => ['settings', '/#/extensions/github', 'Rozpoczęto łączenie z GitHub', 'Łączenie z GitHub', false, 'none', false],
+        '/api/github/disconnect' => ['settings', '/#/extensions/github', 'Rozłączono GitHub w DevStack', 'Rozłączanie GitHub', false, 'none', false],
+        '/api/github/project' => ['project', '/#/projects', 'Zapisano dostęp do GitHub', 'Zmiana dostępu do GitHub', false, 'project', false],
+        '/api/github/approval' => ['project', '/#/projects', 'Zapisano decyzję o zapisie w GitHub', 'Decyzja o zapisie w GitHub', false, 'project', false],
         '/api/qwen' => ['project', '/#/extensions/qwen', 'Obsłużono żądanie Qwen', 'Serwer Qwen', false, 'none', false],
         '/api/paperclip/admin/projects' => ['project', '/#/projects', 'Paperclip · obsłużono żądanie', 'Zmiana ustawień Paperclip', false, 'none', false],
         '/api/paperclip/admin/maintenance' => ['project', '/#/extensions/local-ai', 'Potwierdzono zmianę blokady Paperclip', 'Zmiana blokady Paperclip', false, 'none', false],
@@ -252,7 +256,7 @@ final class DevStackNotices
         if ($key===null) return null;
         [$category,$route,$successTitle,$errorTitle,$push,$scope,$publicMessage] = self::POST_OPERATIONS[$key];
         $slug = $scope==='none' ? '' : self::project($body['slug'] ?? null);
-        $description = $slug;
+        $description = str_starts_with($key, '/api/github/') ? '' : $slug;
         $title = $ok ? $successTitle : $errorTitle;
         $kind = $ok ? 'success' : 'error';
         $receipt = '';
@@ -427,6 +431,36 @@ final class DevStackNotices
         $this->execute('DELETE FROM service_results_seen WHERE stamp<?', [$now-31*86400]);
         $this->db->exec('DELETE FROM service_results_seen WHERE id IN
             (SELECT id FROM service_results_seen ORDER BY stamp DESC,id DESC LIMIT -1 OFFSET 20000)');
+    }
+
+    // The notification only routes to the project. Its opaque journal ID is
+    // neither the current revision nor an authorization to write.
+    public function observeGitHubRequests(array $requests): void
+    {
+        if (!array_is_list($requests)) return;
+        $this->atomic(function () use ($requests) {
+            $now = time();
+            $active = [];
+            foreach (array_slice($requests, 0, self::LIMIT) as $request) {
+                if (!is_array($request)) continue;
+                $id = $request['id'] ?? null;
+                $slug = self::project($request['slug'] ?? null);
+                $stamp = $request['stamp'] ?? null;
+                if (!is_string($id) || !preg_match('~^op-[a-f0-9]{32}$~D', $id) ||
+                    $slug === '' || !is_int($stamp) || $stamp < $now-3600 || $stamp > $now+5) continue;
+                $active[$id] = true;
+                $this->insertResult($id, $stamp, 'project', 'GitHub · prośba o zgodę na zapis',
+                    'Otwórz projekt i sprawdź zakres w sekcji GitHub.', '/#/project/'.$slug, 'info', 'github-request');
+            }
+            // A decision, expiry or Stop can precede the next delivery cycle.
+            foreach ($this->execute("SELECT id FROM notices WHERE revision='github-request' AND delivery='pending'")->fetchAll() as $row) {
+                if (!isset($active[$row['id']])) {
+                    $this->execute("UPDATE notices SET delivery='history' WHERE id=?", [$row['id']]);
+                }
+            }
+            $this->pruneResults($now);
+            $this->prune();
+        });
     }
 
     public function observeInstructionResults(array $results): void
@@ -643,12 +677,12 @@ final class DevStackNotices
             // panel or without opt-in. Never clear categories or history.
             $this->unsubscribe();
             if ($windowsEnabledSince===null || $this->anyPresent()) return null;
-            // Automatic mail events have no initiating operation toast to
+            // Automatic mail and approval requests have no operation toast to
             // acknowledge. Once no client is present, dispatch in the same
             // collector cycle instead of waiting for the next timer tick.
             // Keep the existing grace period for all other events.
             foreach ($this->execute("SELECT * FROM notices WHERE delivery='pending' AND kind!='loading' AND push=1
-                AND updated>=? AND ((category='mail' AND direct=0) OR updated<=?) ORDER BY updated,id LIMIT 200",
+                AND updated>=? AND (((category='mail' OR revision='github-request') AND direct=0) OR updated<=?) ORDER BY updated,id LIMIT 200",
                 [$windowsEnabledSince,time()-2])->fetchAll() as $row) {
                 if (!in_array($row['category'],$this->categories(),true)) continue;
                 // Claim once before the network call. Unknown delivery is not

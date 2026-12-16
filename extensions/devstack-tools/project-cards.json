@@ -38,6 +38,12 @@
           "kind": "paperclip",
           "label": "Paperclip",
           "operations": []
+        },
+        {
+          "id": "github",
+          "kind": "github",
+          "label": "GitHub",
+          "operations": []
         }
       ]
     },

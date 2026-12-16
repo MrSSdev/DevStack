@@ -19,6 +19,10 @@ try {
     fclose($peer);
 }
 $_SERVER['HTTP_HOST'] = $_SERVER['SERVER_NAME'] = 'devstack.local';
+$_SERVER['HTTPS'] = 'on';
+devstack_boot(session: false);
+check(session_status() === PHP_SESSION_NONE, 'Returning to GitHub settings must not replace the Strict login session');
+unset($_SERVER['HTTPS']);
 check(devstack_is_panel_origin('https://devstack.local'), 'Exact canonical browser origin accepted');
 check(!devstack_is_panel_origin('http://devstack.local'), 'HTTP origin rejected');
 check(!devstack_is_panel_origin('https://devstack.local:444'), 'Unexpected port rejected');
@@ -87,6 +91,49 @@ check(is_object($statusRpc->data), 'Empty PHP array encoded as JSON object');
 check($statusRpc->op === 'status', 'RPC operation is preserved');
 $createRpc = json_decode(devstack_rpc_wire('create', ['slug' => 'demo']));
 check(is_object($createRpc->data) && $createRpc->data->slug === 'demo', 'Non-empty RPC data is preserved');
+
+$browser = str_repeat('a', 64);
+$state = str_repeat('b', 64);
+$code = 'synthetic_Code-42';
+$callback = DEVSTACK_GITHUB_CALLBACK . '?';
+foreach (["code=$code&state=$state", "state=$state&code=$code"] as $query) {
+    $payload = devstack_github_callback_payload($callback . $query, $browser);
+    check($payload == compact('code', 'state', 'browser'), 'GitHub return includes only the expected challenge fields');
+}
+foreach ([null, ['unexpected'], '', str_repeat('a', 63), $browser . "\n"] as $invalid) {
+    check(devstack_github_callback_payload($callback . "code=$code&state=$state", $invalid) === null,
+        'A valid one-time browser cookie is required');
+}
+foreach (["code=$code", "state=$state", "state=$state&state=$state", "code=$code&state=short",
+          "code=$code&state=$state&allow=1", "code=$code&state=$state&code=duplicate",
+          "code[]=$code&state=$state", "code=../other&state=$state", "code=$code&state=$state\n"] as $query) {
+    check(devstack_github_callback_payload($callback . $query, $browser) === null, 'Unexpected GitHub callback rejected');
+}
+$revision = str_repeat('c', 64);
+$approval = ['slug' => 'demo', 'id' => 'op-' . substr($revision, 0, 32), 'revision' => $revision, 'allow' => false];
+$save = ['slug' => 'demo', 'revision' => $revision, 'repositories' => [
+    (object)['id' => 10, 'access' => 'read'], (object)['id' => 11, 'access' => 'write'], (object)['id' => 12, 'access' => 'ask'],
+]];
+foreach ([
+    ['status', []], ['connect', []], ['disconnect', ['revision' => str_repeat('c', 32)]],
+    ['project', ['slug' => 'demo']], ['approval', $approval], ['approval', ['allow' => true] + $approval],
+    ['save', $save], ['save', ['repositories' => []] + $save],
+] as [$action, $data]) check(devstack_github_valid_input($action, $data), 'GitHub panel input accepted for ' . $action);
+foreach ([
+    ['status', ['browser' => $browser]], ['connect', ['browser' => $browser]], ['disconnect', []],
+    ['callback', $payload], ['project', ['slug' => '../demo']], ['project', $approval],
+    ['approval', ['allow' => 1] + $approval], ['approval', ['revision' => $state] + $approval],
+    ['approval', $approval + ['extra' => true]], ['approval', ['id' => $approval['id']]],
+    ['save', ['repositories' => (object)[]] + $save], ['save', $save + ['allow' => true]],
+] as [$action, $data]) check(!devstack_github_valid_input($action, $data), 'GitHub panel input rejected for ' . $action);
+foreach ([
+    null, ['id' => 33, 'access' => 'ask'], (object)['id' => 0, 'access' => 'read'],
+    (object)['id' => 9007199254740992, 'access' => 'read'], (object)['id' => 10, 'access' => 'write'],
+    (object)['id' => 14, 'access' => 'admin'], (object)['id' => 14, 'access' => 'write', 'name' => 'extra'],
+] as $invalid) {
+    check(!devstack_github_valid_input('save', ['repositories' => [...$save['repositories'], $invalid]] + $save),
+        'Malformed or repeated GitHub repository rejected');
+}
 $passwordChange = static fn(string $next, ?string $confirmation = null, ?string $current = null): array => [
     'current_password' => $current ?? str_repeat('c', 14),
     'new_password' => $next,

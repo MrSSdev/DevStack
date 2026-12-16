@@ -260,7 +260,7 @@ def exercise(browser):
     for tool in ('Playwright Test', 'Playwright CLI', 'DevStack Mail'):
         expect(page.get_by_role('heading', name=re.compile(tool))).to_be_visible()
     first_build = detail()['build']
-    assert detail()['version'] == '0.4.0'
+    assert detail()['version'] == '0.4.1'
     assert all(tool['installed'] and tool['ready'] for tool in detail()['tools'])
     results = Path('browser-results')
     results.mkdir(exist_ok=True)
@@ -331,7 +331,14 @@ def exercise(browser):
     with page.expect_response(lambda response: response.url.endswith('/api/state') and response.ok):
         refresh()
     card = show_project(CONTEXT)
+    github = card.get_by_role('button', name=re.compile('^GitHub'))
+    expect(github).to_have_attribute('aria-expanded', 'false')
+    with page.expect_response(lambda response: response.url.endswith('/api/github/project/' + CONTEXT) and response.ok):
+        github.click()
+    expect(card.get_by_role('link', name='Ustawienia połączenia GitHub')).to_be_visible()
+    expect(card.get_by_role('button', name='Zapisz dostęp')).to_have_count(0)
     card.get_by_role('button', name=re.compile('^Testy przeglądarkowe')).click()
+    expect(github).to_have_attribute('aria-expanded', 'false')
     legacy_button = card.get_by_role('button', name=re.compile('starsza instrukcja.*Podłączono ręcznie'))
     expect(legacy_button).to_be_visible()
     dismiss_notifications(page)
@@ -608,6 +615,9 @@ def exercise(browser):
         mobile_page.screenshot(path=results / 'extensions-mobile-dark.png', full_page=True)
         mobile_page.goto(ORIGIN + '/#/project/' + LOCAL)
         mobile_card = mobile_page.get_by_role('region', name='DevStack Tools')
+        mobile_card.get_by_role('button', name=re.compile('^GitHub')).tap()
+        expect(mobile_card.get_by_role('link', name='Ustawienia połączenia GitHub')).to_be_visible()
+        assert mobile_page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
         mobile_card.get_by_role('button', name=re.compile('^Poczta testowa')).click()
         mobile_mail = mobile_card.get_by_role('button', name=re.compile('DevStack Mail'))
         expect(mobile_mail).to_be_visible()
@@ -624,9 +634,14 @@ def exercise(browser):
     page.goto(ORIGIN + EXTENSION)
     refresh()
     expect(menu.get_by_role('button', name='Tools', exact=True)).to_have_count(0)
-    for label in ('Paperclip', 'Qwen'):
+    for label in ('Paperclip', 'Qwen', 'GitHub'):
         expect(menu.get_by_role('button', name=label, exact=True)).to_be_visible()
     expect(page.get_by_text('Rozszerzenie nie jest zainstalowane.')).to_be_visible(timeout=20000)
+    menu.get_by_role('button', name='GitHub', exact=True).click()
+    expect(page.get_by_text(re.compile('GitHub App wymaga lokalnej konfiguracji'))).to_be_visible()
+    expect(page.get_by_role('button', name='Połącz z GitHub')).to_have_count(0)
+    with page.expect_response(lambda response: response.url.endswith('/api/github') and response.ok):
+        page.evaluate("window.dispatchEvent(new Event('focus'))")
     wait_for(lambda: not (local / MAIL).is_symlink(), 'uninstall did not detach managed instructions')
     assert personal.read_text() == 'fixture from developer'
     assert replacement.read_text() == 'custom instruction file'

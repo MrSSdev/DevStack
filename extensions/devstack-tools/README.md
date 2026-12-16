@@ -1,6 +1,6 @@
 # DevStack Tools
 
-Optional, independently managed tools for local development. Version 0.4.0 provides Playwright Test and its built-in CLI (1.65.1), DevStack Mail (1.0.0), and separate discoverable instructions for Playwright and Mail. The core installer/updater does not install this extension.
+Optional, independently managed tools for local development. Version 0.4.1 provides Playwright Test and its built-in CLI (1.65.1), DevStack Mail (1.0.0), and separate discoverable instructions for Playwright and Mail. The core installer/updater does not install this extension.
 
 ## Panel and project instructions
 
@@ -46,6 +46,16 @@ default. One confirmation covers the organization, new or existing project,
 access limit and services. Core retains revocation, exact Stop and the local
 block even if Tools is removed.
 
+With the matching Core, **GitHub** shows the project's repository assignments
+and pending write approvals. Use **Rozszerzenia → GitHub** for connection
+status and the installation catalogue. A missing local configuration keeps
+connection setup disabled. Sharing a project or installing Tools grants no
+repository access. Assign each repository explicitly. A write permission
+defaults to **Pytaj o zgodę** for the current task's requested scope.
+Changing access can stop an execution using it. Disconnecting disables the
+service for all projects. Neither action reverses operations already sent
+to GitHub. See the [integration scope](../../docs/PAPERCLIP-GITHUB.md).
+
 Use **Automatycznie** for instruction synchronization only and the
 refresh button to synchronize or retry. When an exact legacy manual link can
 be migrated, the card offers the same confirmation and safeguards as the
@@ -53,7 +63,9 @@ global Projects tab. A queued request reports acceptance and the card updates
 from Core as synchronization completes. The global Tools tabs remain
 available for managing multiple projects.
 
-Install a Core version with project cards before using the contextual controls.
+Update Core before installing Tools 0.4.1. A Core without the `github`
+section kind can hide the entire project card. Restore Tools 0.4.0 to
+recover its previous three badges on the corresponding older Core.
 A rollback to Tools 0.3.0 hides the project card and leaves its global Tools view
 and established links available. The card returns when a compatible release
 with `project-cards.json` is reactivated.

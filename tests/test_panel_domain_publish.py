@@ -119,12 +119,15 @@ class PanelPublishTests(unittest.TestCase):
         self.assertEqual(len(writes), 1)
 
     def test_required_browser_witness_refuses_to_commit_new_site_until_trusted(self):
-        required = ([b'x-devstack-core: ' + WITNESS.encode()], b'<div id="root"></div>')
+        previous = ([b'x-devstack-core: ' + WITNESS.encode()], b'<div id="root"></div>')
+        required = ([*previous[0], b'x-devstack-github-callback: private-v1'], previous[1])
         with (patch.object(panel, 'protected_release', return_value=PRIOR),
-              patch.object(panel, 'probe', side_effect=[None, required]) as probe,
+              patch.object(panel, 'probe', side_effect=[None, previous, required]) as probe,
               patch.object(panel.time, 'sleep')):
             self.assertIsNone(panel.verify_required_browser())
-        self.assertEqual(probe.call_count, 2)
+        self.assertEqual(probe.call_count, 3)
+        with patch.object(panel, 'probe', return_value=previous):
+            self.assertTrue(panel.confirm_core_browser(PRIOR), 'Prior release remains eligible for rollback')
         with (patch.object(panel, 'protected_release', return_value=PRIOR),
               patch.object(panel, 'probe', return_value=None),
               patch.object(panel.time, 'sleep')):

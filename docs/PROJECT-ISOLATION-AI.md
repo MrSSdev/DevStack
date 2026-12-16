@@ -4,7 +4,8 @@
 
 The approved workflow in [#302](https://github.com/MrSSdev/DevStack/pull/302)
 and [#303](https://github.com/MrSSdev/DevStack/pull/303) shipped with Core `4c4e97d`
-and Tools 0.4.0. DevStack provides the environment and enforces the maximum
+and Tools 0.4.0. Tools 0.4.1 adds [repository controls](EXTENSIONS.md#project-cards)
+without extending access through project sharing. DevStack provides the environment and enforces the maximum
 access to each registered project. Paperclip manages organizations, agents,
 roles, models, instructions, internal permissions, conversations and tasks.
 Each adapter must stay within the same project limit. Availability of a tool

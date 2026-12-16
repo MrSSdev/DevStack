@@ -36,6 +36,15 @@ export function notificationClickId(hash=window.location.hash):string|undefined{
 export function notificationRouteHash(hash=window.location.hash):string{
   return notificationClickId(hash)?hash.slice(0,hash.indexOf('?notice=')):hash
 }
+// Windows provides an opaque event ID and the generic project list. Resolve
+// the project only from authenticated history while that click is current.
+export function notificationProjectRoute(opened:string,items:Notice[],hash=window.location.hash):string|undefined{
+  if(!opened.startsWith('op-')||notificationClickId(hash)!==opened||notificationRouteHash(hash)!=='#/projects')return
+  const matches=items.filter(item=>item.id===opened)
+  if(matches.length!==1)return
+  const {category,kind,route}=matches[0]
+  if(category==='project'&&kind==='info'&&typeof route==='string'&&route.startsWith('/#/project/')&&isNoticeRoute(route))return route
+}
 // Edge maps registered web+devstack URIs to a percent-encoded manifest
 // fragment. Normalize before React reads the route or acknowledges a notice.
 // Only fixed local destinations are accepted; never navigate to a supplied URL.

@@ -106,12 +106,14 @@ of the web request, and interrupted jobs retain files for review. See the
 
 ## Working with Paperclip
 
-With the integration enrolled and Tools 0.4.0 installed, choose
+With the integration enrolled and Tools 0.4.0 or 0.4.1 installed, choose
 **Udostępnij w Paperclip** during project creation or **DevStack Tools →
 Paperclip** in an existing eligible project. Sharing starts off. Choose an
 organization by name, create the matching project or select an existing one,
 then confirm the access limit and optional services together. Paperclip
 manages agents, roles, instructions, models and tasks. Sharing starts no work.
+Tools 0.4.1 adds the [GitHub section](docs/EXTENSIONS.md#project-cards)
+on matching Core. Repository access requires a separate project decision.
 
 Use **Rozszerzenia → Paperclip** to check local execution, stop a run or
 block local access. Use **Rozszerzenia → Qwen** to check the local server.

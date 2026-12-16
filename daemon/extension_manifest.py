@@ -19,7 +19,7 @@ RELEASE = re.compile(r'releases/release-[0-9A-Za-z]{8}\Z')
 REGISTRY = {'devstack-tools': (pathlib.Path('/opt/devstack-tools'), 'devstack-tools-v1')}
 BLOCKS = {'overview', 'instructions', 'projects', 'automations'}
 PROJECT_SLOTS = {'project-details', 'project-mail', 'project-create'}
-PROJECT_SECTIONS = {'instructions', 'browser', 'mail', 'paperclip'}
+PROJECT_SECTIONS = {'instructions', 'browser', 'mail', 'paperclip', 'github'}
 ICONS = {'wrench', 'package', 'book', 'paperclip'}
 OPERATIONS = {'sync', 'set_automatic', 'migrate'}
 EVENTS = {'startup', 'project_created', 'framework_ready', 'project_changed',
@@ -162,6 +162,7 @@ def validate_project_cards(raw, manifest):
             require(isinstance(section['kind'], str) and section['kind'] in PROJECT_SECTIONS)
             require(section['kind'] != 'instructions' or bool(manifest['instructions']))
             require(section['kind'] == 'instructions' or not section['operations'])
+            require(section['kind'] != 'github' or card['slot'] == 'project-details')
             require(card['slot'] != 'project-create' or section['kind'] == 'paperclip' and not card['requires'])
             choices(section['operations'], set(manifest['operations']))
             if 'sync' in section['operations']:

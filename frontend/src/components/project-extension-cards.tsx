@@ -6,13 +6,14 @@ import {
   useInstructionOperations, type Operation, type ProjectInstructionState,
 } from '@/components/extension-instructions'
 import { SharingForm, useSharing } from './paperclip-project'
+import { GitHubProject, useGitHubProject } from './github-view'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { request } from '@/lib/api'
 import { cn } from '@/lib/utils'
 
 type Slot = 'project-details' | 'project-mail' | 'project-create'
-type Section = { id: string; label: string; kind: 'instructions' | 'mail' | 'browser' | 'paperclip'; operations: Operation[] }
+type Section = { id: string; label: string; kind: 'instructions' | 'mail' | 'browser' | 'paperclip' | 'github'; operations: Operation[] }
 type CardDefinition = {
   id: string; title: string; icon: ExtensionIconName; slot: Slot; order: number; sections: Section[]
 }
@@ -38,12 +39,13 @@ export function useProjectExtensions(slug: string | undefined, revision: number)
       try {
         if (!document.hidden) {
           const value = await request<{ extensions: ProjectExtension[] }>(
-            'GET', '/api/extensions/project-cards' + (projectSlug === '@create' ? '' : '/' + projectSlug), undefined, undefined, controller.signal,
+            'GET', '/api/extensions/project-cards' + (projectSlug === '@create' ? '' : '/' + projectSlug), undefined, undefined,
+            AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
           )
           if (!controller.signal.aborted) setSnapshot({ slug: projectSlug, extensions: value.extensions })
         }
       } catch {
-        if (!controller.signal.aborted) setSnapshot(undefined)
+        if (!controller.signal.aborted) setSnapshot({ slug: projectSlug, extensions: emptyExtensions })
       } finally {
         if (!controller.signal.aborted) timer = window.setTimeout(read, 2000)
       }
@@ -51,7 +53,8 @@ export function useProjectExtensions(slug: string | undefined, revision: number)
     void read()
     return () => { controller.abort(); window.clearTimeout(timer) }
   }, [slug, revision, reload])
-  return { extensions: snapshot?.slug === slug ? snapshot?.extensions ?? emptyExtensions : emptyExtensions, refresh }
+  const resolved = !!slug && snapshot?.slug === slug
+  return { extensions: resolved ? snapshot.extensions ?? emptyExtensions : emptyExtensions, resolved, refresh }
 }
 
 function InstructionDialog({ extension, card, instruction, close }: {
@@ -148,6 +151,8 @@ function ProjectExtensionCard({ extension, card, csrf, refresh, sharing, name, e
   const create = card.slot === 'project-create'
   const sections = card.sections.filter(section => section.kind !== 'instructions')
   const current = sections.find(item => item.id === open)
+  const github = useGitHubProject(card.slot === 'project-details' && sections.some(item => item.kind === 'github')
+    ? extension.project.slug : undefined, current?.kind === 'github')
   const view = sharing.snapshot
   const paperclip: Status = view.state !== 'ready' || view.cap?.draining ? 'problem' :
     !view.remote || view.cap?.profile === 'none' || view.gate === 'off' ? 'inactive' :
@@ -162,7 +167,10 @@ function ProjectExtensionCard({ extension, card, csrf, refresh, sharing, name, e
     </div>
     {create ? <SharingForm create sharing={sharing} name={name} eligible={eligible} csrf={csrf} /> :
       <div className="flex min-w-0 flex-wrap gap-1.5">{sections.map(section => {
-        const status = section.kind === 'paperclip' ? paperclip : toolStatus(extension, section.kind)
+        const status = section.kind === 'paperclip' ? paperclip : section.kind === 'github' ? github.status : toolStatus(extension, section.kind)
+        const description = section.kind === 'github' && github.data?.pending && !github.failed ? 'Oczekuje na zgodę' :
+          status === 'ready' ? section.kind === 'github' ? 'Przypisano repozytoria' : 'Dostępne' :
+          status === 'inactive' ? 'Nieaktywne' : 'Wymaga sprawdzenia'
         const Icon = status === 'ready' ? Check : status === 'problem' ? TriangleAlert : CircleMinus
         return <button key={section.id} type="button" aria-expanded={open === section.id} aria-controls={detail}
           onClick={() => setOpen(value => value === section.id ? undefined : section.id)}
@@ -170,11 +178,12 @@ function ProjectExtensionCard({ extension, card, csrf, refresh, sharing, name, e
             status === 'ready' ? 'bg-emerald-500/10 text-emerald-800 dark:text-emerald-300' :
               status === 'problem' ? 'bg-orange-500/10 text-orange-800 dark:text-orange-300' : 'bg-secondary text-muted-foreground')}>
           <Icon aria-hidden className="size-3.5 shrink-0" />{section.label}
-          <span className="sr-only"> · {status === 'ready' ? 'Dostępne' : status === 'inactive' ? 'Nieaktywne' : 'Wymaga sprawdzenia'}</span>
+          <span className="sr-only"> · {description}</span>
         </button>
       })}</div>}
     <div id={detail} hidden={!current && sections.length > 0} className="space-y-2 border-t pt-2">
       {current?.kind === 'paperclip' ? <SharingForm sharing={sharing} name={name} csrf={csrf} /> :
+        current?.kind === 'github' ? <GitHubProject slug={extension.project.slug} csrf={csrf} project={github} /> :
         (current || !sections.length) && <>
           {current ? <ToolDetail key={current.id} extension={extension} card={card} kind={current.kind} /> :
             (['browser', 'mail'] as const).map(kind => <ToolDetail key={kind} extension={extension} card={card} kind={kind} />)}
@@ -187,8 +196,8 @@ function ProjectExtensionCard({ extension, card, csrf, refresh, sharing, name, e
     <Card role="region" aria-labelledby={title} className={className}>{body}</Card>
 }
 
-export function hasPaperclip(extensions: ProjectExtension[], slot: Slot) {
-  return extensions.some(extension => extension.cards.some(card => card.slot === slot && card.sections.some(section => section.kind === 'paperclip')))
+export function hasSection(extensions: ProjectExtension[], slot: Slot, kind: Section['kind']) {
+  return extensions.some(extension => extension.cards.some(card => card.slot === slot && card.sections.some(section => section.kind === kind)))
 }
 
 export function ProjectExtensionCards({ slot, extensions, csrf, refresh, ...placement }: Placement & {

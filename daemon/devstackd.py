@@ -2891,7 +2891,12 @@ def notification_snapshot(_: dict[str, Any]) -> dict[str, Any]:
     except Exception:
         print('DevStack instruction completion receipts unavailable', file=sys.stderr)
         instructions = []
-    return {'engine_job': public_engine_job(), 'services': managed_services.public_rows(),
+    try:
+        from github_projects import notifications
+        requests = notifications()
+    except Exception:
+        requests = None
+    return {'engine_job': public_engine_job(), 'services': managed_services.public_rows(), 'github_requests': requests,
             'service_results': completions, 'instruction_results': instructions}
 
 
@@ -3126,7 +3131,15 @@ def paperclip_admin_maintenance(data):
     return maintenance(data)
 
 
-OPS = {'paperclip_admin_state': paperclip_admin_state, 'paperclip_admin_stop': paperclip_admin_stop,
+def github_service(data):
+    from github_connection import dispatch
+    return dispatch(data)
+
+
+GITHUB_SLOTS = threading.BoundedSemaphore(3)
+
+OPS = {'github_service': github_service,
+       'paperclip_admin_state': paperclip_admin_state, 'paperclip_admin_stop': paperclip_admin_stop,
        'paperclip_admin_access': paperclip_admin_access, 'paperclip_admin_maintenance': paperclip_admin_maintenance,
        'paperclip_admin_recover_owner': paperclip_admin_recover_owner,
        'change_panel_password': change_panel_password,
@@ -3155,7 +3168,7 @@ PROJECT_WRITERS = {'create', 'delete_project', 'update_config', 'update_full_con
                    'initialize_local_git'}
 
 
-def handle(raw: bytes, *, serialize=False, owner_recovery=None, password_change=None) -> bytes | None:
+def handle(raw: bytes, *, serialize=False, owner_recovery=None, password_change=None, github_dispatch=None) -> bytes | None:
     try:
         if len(raw) > 65536:
             raise InputError('Zbyt dlugie zadanie.')
@@ -3169,6 +3182,8 @@ def handle(raw: bytes, *, serialize=False, owner_recovery=None, password_change=
             return owner_recovery(request['data'])
         if operation == 'change_panel_password' and password_change is not None:
             return password_change(request['data'])
+        if operation == 'github_service' and github_dispatch is not None:
+            return github_dispatch(request['data'])
         lock = nullcontext()
         if serialize and operation in PROJECT_WRITERS | {'service_control', 'extension_operation'}:
             from project_pilot import registry_lock
@@ -3241,6 +3256,9 @@ def serve_client(conn, uid, recovery_slot):
                 if b'\n' in part:
                     break
             response = handle(bytes(data).split(b'\n', 1)[0], serialize=True,
+                              github_dispatch=lambda request: dispatch_credential_change(
+                                  conn, GITHUB_SLOTS, request, action=github_service,
+                                  busy=b'{"ok":false,"error":"GitHub busy"}\n'),
                               owner_recovery=lambda request: dispatch_credential_change(
                                   conn, recovery_slot, request, action=paperclip_admin_recover_owner,
                                   busy=OWNER_RECOVERY_UNCONFIRMED),
