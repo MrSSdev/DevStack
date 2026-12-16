@@ -3187,6 +3187,7 @@ def serve() -> None:
                                            recovery_registry_lock)
     from project_pilot import registry_lock
     from paperclip_native_lifetime import CORE_WATCHDOG_US, Watchdog
+    from paperclip_projects import restart_targets, restore_one
 
     import windows_widgets_version
     from panel_routing import remember_private_runner_host
@@ -3202,6 +3203,7 @@ def serve() -> None:
         # name is unavailable. Its own exact loopback checks still refuse it.
         print('Private Runner name setup blocked: ' + str(exc), file=sys.stderr)
     ensure_project_registry()
+    restart_grants = None
     with recovery_registry_lock():
         try:
             reconcile_sessions(restart=True)
@@ -3236,16 +3238,20 @@ def serve() -> None:
     recovery_slot = threading.BoundedSemaphore(1)
     mariadb_sites = {}
     allow_database_recovery = False
-    database_worker = None
+    recovery_worker = None
 
-    def recover_database_sites():
+    def recover_sites_and_access():
         try:
             with recovery_registry_lock(blocking=False):
                 recover_registered_mariadb_sites(mariadb_sites)
+            # Board I/O and the installed controller must never run under
+            # the hosting registry lock or block the Core watchdog.
+            if restart_grants and not engine_busy() and not managed_services.action_pending():
+                restore_one(restart_grants)
         except BlockingIOError:
             pass
         except SESSION_ERRORS as exc:
-            print('MariaDB site recovery deferred: ' + type(exc).__name__, file=sys.stderr)
+            print('Project recovery deferred: ' + type(exc).__name__, file=sys.stderr)
 
     while True:
         if time.monotonic() >= next_session_check:
@@ -3253,12 +3259,16 @@ def serve() -> None:
             try:
                 with recovery_registry_lock(blocking=False):
                     reconcile_sessions()
+                    if restart_grants is None:
+                        # A peer may need additional time to finish cleanup.
+                        # Collect only once, on the first clean pass.
+                        restart_grants = restart_targets()
                 # Optional runtime startup must not stall Core's accept loop or watchdog.
-                if (allow_database_recovery and (database_worker is None or not database_worker.is_alive())
-                        and any(isinstance(p, dict) and 'isolated_database_owner' in p
-                                for p in read_json(STATE_FILE).values())):
-                    database_worker = threading.Thread(target=recover_database_sites, daemon=True)
-                    database_worker.start()
+                if (allow_database_recovery and (recovery_worker is None or not recovery_worker.is_alive())
+                        and (restart_grants or any(isinstance(p, dict) and 'isolated_database_owner' in p
+                                                   for p in read_json(STATE_FILE).values()))):
+                    recovery_worker = threading.Thread(target=recover_sites_and_access, daemon=True)
+                    recovery_worker.start()
                 allow_database_recovery = True
                 previous_session_error = None
             except BlockingIOError:

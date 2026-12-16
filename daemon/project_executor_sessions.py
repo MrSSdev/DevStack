@@ -966,12 +966,26 @@ def permitted(session):
                                       for k in ('request', 'nonce', 'identity', 'binding', 'paperclip_binding'))
 
 
-def withdraw(path, entry, *, revoked=False):
-    # Rename in root-private /run before touching persistent state. Only an
-    # explicit new grant can publish a permit; restart never reconstructs it.
+def invalidate_activation(req):
+    from paperclip_pc01 import AGENT as PAPERCLIP_AGENT
+    if req['project_id'] and req['agent_id'] == PAPERCLIP_AGENT:
+        from paperclip_project_cap import forget_activation
+        forget_activation(req['project_id'], session=req['session_id'])
+
+
+def withdraw(path, entry, *, revoked=False, emergency=False):
     original = read_permit(path)
     if original is not None and (original['nonce'], original['request']) == (entry['nonce'], entry['request']):
         sid = entry['request']['session_id']
+        # A cold boot loses /run, including any withdrawal marker. Retire
+        # only this generation's evidence first. Storage failure must never
+        # prevent the physical fence and the caller's independent drain.
+        failure = None
+        if revoked or emergency:
+            try:
+                invalidate_activation(entry['request'])
+            except ERRORS as exc:
+                failure = exc
         prefix = sid + (REVOKED_RECEIPT_TAG if revoked else '.')
         # Preserve explicit PC-01 revocation in the same atomic rename that
         # fences access. A controller restart can recover it before any
@@ -985,6 +999,8 @@ def withdraw(path, entry, *, revoked=False):
             target = Path(name)
         os.replace(path, target)
         sync_directory(PERMITS)
+        if failure is not None:
+            raise SessionError('Paperclip restart evidence withdrawal unconfirmed') from failure
         return target
 
 
@@ -1049,13 +1065,16 @@ def drain_boot_receipts(*, project=None, agent=None, sid=None, journal=None):
             session = DurableSession(SESSION_STATE, req['session_id'], entry)
             try:
                 if path.suffix == '.permit':
-                    path = withdraw(path, entry) or path.with_suffix('.withdrawn')
+                    path = withdraw(path, entry, emergency=journal is None) or path.with_suffix('.withdrawn')
             finally:
                 # Even if the boot filesystem rejects the rename or fsync, a
                 # readable receipt can still identify a worker to stop.
                 drain_and_confirm(session)
             if path is not None:
                 wait_response_reader(path)
+            if journal is None and path.suffix == '.withdrawn':
+                # Retry an earlier failure even if /run was already fenced.
+                invalidate_activation(req)
             if journal is not None:
                 durable = journal.record_for(session.session_id)
                 if (durable is None or durable['state'] not in TERMINAL or durable['request'] != req
@@ -2433,10 +2452,16 @@ def revoke_agent(journal, project_id, agent_id):
                 raise SessionError('Prior agent session requires recovery')
     drain_boot_receipts(project=project_id, agent=agent_id, journal=journal)
     require_tracked_resources(journal, project_id=project_id)
+    from paperclip_pc01 import AGENT as PAPERCLIP_AGENT
+    if agent_id == PAPERCLIP_AGENT and project_id is not None:
+        # Also covers 'grant none' while hosting is still recovering and no
+        # technical permission exists. Never infer consent from a cap alone.
+        from paperclip_project_cap import forget_activation
+        forget_activation(project_id)
     return {'agent_id': agent_id, 'project_id': project_id, 'profile': 'none', 'state': 'revoked'}
 
 
-def start(journal, project_id, generation, agent_id, *, profile=PROFILE, services=None):
+def start(journal, project_id, generation, agent_id, *, profile=PROFILE, services=None, activation=None):
     identifier(project_id)
     identifier(generation)
     if not isinstance(agent_id, str) or not AGENT.fullmatch(agent_id):
@@ -2470,13 +2495,18 @@ def start(journal, project_id, generation, agent_id, *, profile=PROFILE, service
             # maintenance lock is nonblocking, so a fresh grant cannot deadlock.
             with recover_on_storage_error(project=project_id, agent=agent_id):
                 locks.enter_context(update_read_lock())
-            with replacement(journal, project_id, agent_id):
+            # Restart has no prior permit to replace. Preserve its settled
+            # evidence through transient preflight failures, then consume
+            # it exactly once before reserving any new credentials.
+            restoring = activation is not None and activation[1] is not None
+            with permit_lock() if restoring else replacement(journal, project_id, agent_id):
                 return issue(journal, project_id, generation, agent_id, profile, services=policy,
-                             paperclip_binding=paperclip_binding)
+                             paperclip_binding=paperclip_binding, activation=activation)
     return issue(journal, project_id, generation, agent_id, profile)
 
 
-def issue(journal, project_id, generation, agent_id, profile, *, services=None, paperclip_binding=None):
+def issue(journal, project_id, generation, agent_id, profile, *, services=None, paperclip_binding=None,
+          activation=None):
     agent = profile in AGENT_PROFILES
     if journal.ambiguous_dirs:
         raise SessionError('Untracked executor resources require administrator recovery')
@@ -2516,6 +2546,10 @@ def issue(journal, project_id, generation, agent_id, profile, *, services=None, 
     sid = secrets.token_hex(16)
     if journal.record_for(sid) is not None:
         raise SessionError('Session ID collision')
+    if activation is not None and activation[1] is not None:
+        from paperclip_project_cap import forget_activation, verify_restart
+        verify_restart(project_id, activation[1], activation[0], journal)
+        forget_activation(project_id)
     request = {'schema': 1, 'session_id': sid, 'project_id': project_id,
                'generation': generation, 'agent_id': agent_id, 'profile': profile}
     entry = {'request': request, 'nonce': secrets.token_hex(16), 'state': 'reserved', 'binding': None,
@@ -2537,9 +2571,19 @@ def issue(journal, project_id, generation, agent_id, profile, *, services=None, 
         if agent:
             if services is not None:
                 binding['services'] = services
+            if activation is not None:
+                from paperclip_project_cap import activation_receipt, checkout_stamp, read, save_activation
+                approved, restart = activation
+                stamp = checkout_stamp(registration, binding)
+                if ((restart is not None and stamp != restart['checkout'])
+                        or approved != read(project_id) or approved['binding'] != paperclip_binding
+                        or approved['profile'] != profile or approved.get('services', []) != binding.get('services', [])):
+                    raise SessionError('Paperclip approval changed during activation')
             session.entry = journal.save(sid, {**entry, 'identity': identity,
                                                'binding': binding, 'state': 'authorized'})
             publish_permit(session.entry)
+            if activation is not None:
+                save_activation(project_id, activation_receipt('active', session.entry, approved, stamp))
             return result(session.entry)
     except ERRORS:
         return stop(journal, session, 'start-failed')
@@ -2818,6 +2862,54 @@ def require_tracked_resources(journal, *, project_id=None, deadline=None):
     return resources
 
 
+def restart_candidate(session):
+    """Observe *before* Stop clears launch evidence. Never promote an interrupted run."""
+    from paperclip_pc01 import AGENT as PAPERCLIP_AGENT
+    import paperclip_project_cap as caps
+
+    entry, request = session.entry, session.request()
+    project = request['project_id']
+    if (entry['state'] != 'authorized' or not project or request['agent_id'] != PAPERCLIP_AGENT
+            or entry['invocation'] is not None or not entry.get('paperclip_binding')):
+        return None
+    receipt = caps.restart_record(project)
+    if receipt is None:
+        return None
+    cap = caps.read(project)
+    if (cap['draining'] or cap['profile'] != request['profile'] or cap['binding'] != entry['paperclip_binding']
+            or receipt != caps.activation_receipt('active', entry, cap, receipt['checkout'])
+            or paperclip_run(session) is not None or session.observe()[0] != 'absent'
+            or os.path.lexists(RUNTIME / session.runtime_directory)
+            or {p.name for p in session.record.iterdir()} != {'identity-s.json'}):
+        return None
+    # A missing permit on the same boot may be an emergency withdrawal.
+    # Across kernel boots no positive runtime evidence may survive.
+    same_boot = entry['binding']['boot'] == current_boot_id()
+    permit = read_permit(permit_path(project, PAPERCLIP_AGENT))
+    if (same_boot and not permitted(session)) or (not same_boot and permit is not None):
+        return None
+    return cap, receipt
+
+
+def checkpoint_restart(journal, session):
+    import paperclip_project_cap as caps
+
+    try:
+        candidate = restart_candidate(session)
+    except ERRORS:
+        # A bad optional receipt must never prevent the mandatory Stop.
+        candidate = None
+    ended = stop(journal, session, 'controller-restarted')
+    if candidate is not None and ended['state'] == 'failed' and ended['reason'] == 'controller-restarted':
+        cap, previous = candidate
+        project = session.request()['project_id']
+        terminal = journal.records[session.session_id]
+        if (terminal['state'] == 'failed' and terminal['reason'] == 'controller-restarted'
+                and previous == caps.restart_record(project) and cap == caps.read(project)):
+            caps.save_activation(project, caps.activation_receipt('settled', terminal, cap, previous['checkout']))
+    return ended
+
+
 def reconcile(*, restart=False, project_id=None, revoke=False):
     """Called with the registry lock, before any conflicting hosting change."""
     with recover_on_storage_error(project=project_id):
@@ -2830,8 +2922,10 @@ def reconcile(*, restart=False, project_id=None, revoke=False):
         try:
             if entry['state'] in TERMINAL and paperclip_run(session) is None:
                 continue
-            if restart or revoke:
-                observed = stop(journal, session, 'controller-restarted' if restart else 'revoked')
+            if restart:
+                observed = checkpoint_restart(journal, session)
+            elif revoke:
+                observed = stop(journal, session, 'revoked')
             else:
                 observed = refresh(journal, session)
         except ERRORS:
@@ -2927,7 +3021,7 @@ def replacement(journal, project, agent):
         yield revoke_agent(journal, project, agent)
 
 
-def activate_paperclip_grant(project, revision, admission_revision, profile):
+def activate_paperclip_grant(project, revision, admission_revision, profile, *, restart=None):
     """Issue only the normal, idle boot-local native permit for the saved cap."""
     from paperclip_maintenance import read as admission
     from paperclip_native_owner import CONFIG as NATIVE_CONFIG
@@ -2946,6 +3040,8 @@ def activate_paperclip_grant(project, revision, admission_revision, profile):
         require_current_installation()
         fence = admission()
         cap = read(project)
+        if restart is not None and fence['revision'] != admission_revision:
+            raise SessionError('Paperclip admissions changed during restart')
         if fence['revision'] != admission_revision or cap['revision'] != revision:
             raise StaleRevision('Paperclip grant authority changed')
         if fence['mode'] != 'open':
@@ -2972,6 +3068,22 @@ def activate_paperclip_grant(project, revision, admission_revision, profile):
             (entry['request']['agent_id'], entry['request']['project_id']) == (PAPERCLIP_AGENT, project)
         ]
         permit = read_permit(permit_path(project, PAPERCLIP_AGENT))
+        enrollment = {}
+        if 'native_environment_id' in policy:
+            enrollment['activation'] = (cap, None)
+        if restart is not None:
+            from paperclip_maintenance import require_open
+            from paperclip_project_cap import checkout_stamp, verify_restart
+
+            require_open(admission_revision)
+            if candidates or permit is not None or not enrollment:
+                raise SessionError('Paperclip restart cannot replace an existing permission')
+            verify_restart(project, restart, cap, journal)
+            if checkout_stamp(current_registration(project)) != restart['checkout']:
+                from paperclip_project_cap import forget_activation
+                forget_activation(project)
+                raise SessionError('Paperclip checkout changed since activation')
+            enrollment['activation'] = (cap, restart)
         matching = False
         if candidates or permit is not None:
             if len(candidates) != 1 or permit is None:
@@ -2991,9 +3103,16 @@ def activate_paperclip_grant(project, revision, admission_revision, profile):
 
         if not matching:
             granted = start(journal, project, secrets.token_hex(16), PAPERCLIP_AGENT, profile=profile,
-                            services=services if profile == 'developer' else None)
+                            services=services if profile == 'developer' else None, **enrollment)
             if granted['state'] != 'authorized' or not permitted(lookup(journal, granted['session_id'])):
                 raise SessionError('Paperclip grant could not be confirmed')
+        elif enrollment:
+            from paperclip_project_cap import activation_receipt, checkout_stamp, save_activation
+            with permit_lock():
+                if not permitted(current):
+                    raise SessionError('Paperclip grant was withdrawn')
+                stamp = checkout_stamp(current_registration(project), entry['binding'])
+                save_activation(project, activation_receipt('active', entry, cap, stamp))
         return {'state': 'confirmed', 'project_id': project, 'cap': {'profile': profile, 'revision': revision},
                 'drain': 'not_required', 'grant': 'authorized'}
 
@@ -3090,6 +3209,21 @@ def main(argv):
             except StaleRevision as exc:
                 print('DevStack executor: ' + str(exc), file=sys.stderr)
                 raise SystemExit(PAPERCLIP_CAP_STALE_EXIT) from None
+        case ['restore-paperclip-project-grant', project, expected]:
+            import paperclip_projects as projects
+            from paperclip_project_cap import StaleRevision
+
+            try:
+                cap, gate, receipt = projects.verify_restart_target(identifier(project), expected)
+                return activate_paperclip_grant(project, cap['revision'], gate, cap['profile'], restart=receipt)
+            except StaleRevision:
+                raise SystemExit(PAPERCLIP_CAP_STALE_EXIT) from None
+            except projects.Failure as exc:
+                if exc.state in ('stale', 'missing', 'disabled'):
+                    raise SystemExit(PAPERCLIP_CAP_STALE_EXIT) from None
+                raise SessionError('Paperclip restart confirmation unavailable') from None
+            except projects.ERRORS:
+                raise SessionError('Paperclip restart confirmation unavailable') from None
         case ['activate-paperclip-project-grant', project, revision, admission_revision, profile]:
             from paperclip_project_cap import StaleRevision
 

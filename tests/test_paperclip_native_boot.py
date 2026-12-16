@@ -41,6 +41,11 @@ class NativeBootOrdering(unittest.TestCase):
             wants.mkdir()
             for name in ('devstackd.service', SOCKET):
                 (wants / name).symlink_to(f'../{name}')
+            # On installations with the optional native socket enabled, it
+            # must come back on a warm Core restart as well as a cold boot.
+            core_wants = root / 'devstackd.service.wants'
+            core_wants.mkdir()
+            (core_wants / SOCKET).symlink_to(f'../{SOCKET}')
 
             def verify():
                 return subprocess.run(

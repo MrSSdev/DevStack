@@ -118,6 +118,11 @@ block local access. Use **Rozszerzenia → Qwen** to check the local server.
 For conversations, open Agent Chat in Paperclip. For changes to a checkout,
 assign a task in the linked Paperclip project.
 
+After restarting WSL or Core, check access in **DevStack Tools → Paperclip**.
+Core can [restore a previously activated idle grant](docs/PAPERCLIP-ADMIN.md#after-a-wsl-restart)
+after verifying the same project and scope. Older grants without an
+activation receipt require explicit confirmation. No task is replayed.
+
 ## Documentation
 
 - [Installation and Windows integration](docs/INSTALL-WINDOWS-WSL.md)

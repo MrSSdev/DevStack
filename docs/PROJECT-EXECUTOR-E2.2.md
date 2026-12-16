@@ -81,8 +81,11 @@ grants. A lost binding stops that session. The referenced inode stays pinned
 between checks. A pathname replacement cannot redirect the mount. Managed
 hosting changes drain affected sessions before changing the route or runtime.
 Daemon restart drains all outstanding grants, including ones awaiting
-dispatch. Reauthorization requires an explicit grant using a fresh generation
-and the currently validated registration. The fixed worker has a bounded
+dispatch. Generic grants require explicit reauthorization with a fresh
+generation and the currently validated registration. For an eligible idle
+Paperclip project, [restart checks](PAPERCLIP-PROJECT-CAP.md#restart-checks)
+can authorize a new generation automatically. The old session stays
+terminal. The fixed worker has a bounded
 systemd lifetime and the same private namespaces and syscall restrictions as
 the administrator checkout proof.
 
@@ -130,7 +133,7 @@ checkpoint beside an already published catalog requires administrator recovery.
 
 Agent dispatch, the systemd launcher and live reconciliation all require the
 matching root-private positive permission in `/run/devstack-agent-permits`.
-Only explicit grant issuance creates it. A controller invocation that claims a
+Only the controller's grant issuance creates it. A controller invocation that claims a
 worker can update an existing permission with its verified InvocationID.
 Downgrade and no-access first withdraw the permission on the boot filesystem
 and drain the exact transient unit. The controller checks the unit's command,

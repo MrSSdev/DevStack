@@ -80,6 +80,19 @@ or `unlink`. The monitor keeps project configuration out of the session list.
 It uses [maintenance](PAPERCLIP-ADMIN.md#maintenance-and-emergency-stop)
 for the local block and the exact Stop route below for a single execution.
 
+The project response separates `cap`, `gate` and `grant`. A permit can
+change between `inactive` and `authorized` while the configuration
+`revision` stays the same. Render the latest accepted grant observation.
+Treat an expired observation as `unknown`. Neither the saved cap nor the
+channel count can prove that a permit exists.
+
+The project card checks again while visible, on return to the tab and
+after cancelling an edit. Preserve an open draft while its old grant
+indication expires. A read never activates a grant. For regression coverage,
+simulate permit loss and restoration with the same revision, check the
+badge and expanded status, and verify that no mutation was submitted.
+This tests presentation separately from [controller recovery](PAPERCLIP-PROJECT-CAP.md#restart-checks).
+
 ## Lower-level cap and Stop routes
 
 - `POST /api/paperclip/admin/access` takes `{project_id, profile, previous_revision}`. The backend compares the revision and checks the advertised capability again under its controller locks. `profile: "none"` revokes this integration's access to the project. Revocation and downgrade fence further admission with the old cap before draining its affected runs and resources. Confirm success only after verifying drain, with `{state: "confirmed", project_id, cap: {profile, revision}, drain: "confirmed"}`. A change that requires no drain uses `drain: "not_required"`. On unconfirmed cleanup, return an error and expose `recovery_required` on refresh while the old access stays fenced. A replaced or stale revision must fail without changing the cap. Leave other projects alone.

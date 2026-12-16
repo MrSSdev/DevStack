@@ -638,11 +638,12 @@ def check_projects(browser, origin, width, theme):
     row = {"id": RUNS[2], "name": "Istniejący", "revision": "4" * 64}
     state = {"state": "ready", "revision": "a" * 64, "companies": companies, "gate": "open", "eligible": True,
              "supported": ["dependencies", "browser", "private_mail", "mariadb"]}
-    mutations, errors = [], []
+    mutations, errors, project_reads = [], [], []
     installed = True
     with browser.new_context(viewport={"width": width, "height": 720}, is_mobile=True, has_touch=True,
                              color_scheme=theme, service_workers="block") as context:
         page = context.new_page()
+        page.clock.install()
         page.set_default_timeout(6000)
         page.on("pageerror", lambda error: errors.append(str(error)))
 
@@ -660,6 +661,7 @@ def check_projects(browser, origin, width, theme):
                     result["state"] = "missing"
                 if "slug" in query:
                     assert query["slug"] == ["demo"]
+                    project_reads.append(request.url)
                     result.update(project_id=PROJECT)
             if request.method == "POST" and not url.path.startswith("/api/notifications/"):
                 assert request.header_value("x-csrf-token") == "panel-fixture"
@@ -734,6 +736,43 @@ def check_projects(browser, origin, width, theme):
             "href", "https://paperclip.local/OR1/projects/" + RUNS[2])
         assert mutations[1][1]["choice"] == {"company": RUNS[1], "company_revision": "1"*64, "revision": "a"*64,
             "remote": RUNS[2], "remote_revision": "4"*64, "profile": "developer", "services": ["browser"]}
+
+        # A restart affects the permit independently of the project revision.
+        def visibility(hidden):
+            page.evaluate("""hidden => {
+                Object.defineProperty(document, 'hidden', { value: hidden, configurable: true })
+                document.dispatchEvent(new Event('visibilitychange'))
+            }""", hidden)
+
+        authorized = tools.get_by_text("Odczyt i zapis · Aktywny przydział", exact=True)
+        inactive = tools.get_by_text("Odczyt i zapis · Brak przydziału", exact=True)
+        expect(authorized).to_be_visible()
+        tools.get_by_role("button", name="Ustaw dostęp i usługi").tap()
+        page.get_by_label("Maksymalny dostęp").select_option("read-only")
+        count = len(project_reads)
+        state["grant"] = "inactive"
+        visibility(True)
+        page.clock.fast_forward(21000)
+        visibility(False)
+        expect(tools.get_by_text("Odczyt i zapis · Przydział niepotwierdzony")).to_be_visible()
+        expect(page.get_by_label("Maksymalny dostęp")).to_have_value("read-only")
+        assert len(project_reads) == count
+        tools.get_by_role("button", name="Anuluj", exact=True).tap()
+        expect(inactive).to_be_visible()
+        expect(share).to_have_accessible_name("Paperclip · Nieaktywne")
+        state["grant"] = "authorized"
+        page.clock.fast_forward(21000)
+        expect(authorized).to_be_visible()
+        expect(share).to_have_accessible_name("Paperclip · Dostępne")
+        visibility(True)
+        count = len(project_reads)
+        state["grant"] = "inactive"
+        page.clock.fast_forward(21000)
+        assert len(project_reads) == count
+        visibility(False)
+        expect(inactive).to_be_visible()
+        assert len(project_reads) == count + 1 and len(mutations) == 2
+
         tools.get_by_role("button", name="Zmień powiązanie").tap()
         expect(page.get_by_label("Maksymalny dostęp")).to_have_value("read-only")
         expect(organization).to_have_value("")
