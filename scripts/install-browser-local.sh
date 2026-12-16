@@ -48,6 +48,8 @@ for dir in /opt/devstack /opt/devstack/scripts /etc/devstack "$certs" /var/lib/d
 done
 
 files=("$leaf" "$key" "$available" "$enabled")
+# Exact pre-callback browser template. A custom site is never upgraded.
+previous_browser_sha=93ed2f17778d108c9b992f40b88418afd51666584bff45cd75ce9a2a21dd039f
 
 sha256() {
   sha256sum -- "$1" | cut -d' ' -f1
@@ -78,6 +80,13 @@ rollback_prepared_site() {
   }
   local -a expected=()
   mapfile -t expected < "$receipt"
+  if [[ "${expected[0]:-}" == replace-browser-vhost ]]; then
+    [[ "${#expected[@]}" -eq 4 || "${#expected[@]}" -eq 5 ]] || return 1
+    replace_browser_vhost restore "${expected[@]:1}"
+    nginx -t && systemctl reload nginx || return 1
+    rm -f -- "$receipt"
+    return
+  fi
   [[ "${#expected[@]}" -eq "${#files[@]}" ]] || return 1
   for i in "${!files[@]}"; do
     file="${files[i]}"
@@ -94,45 +103,117 @@ rollback_prepared_site() {
   rm -f -- "$receipt"
 }
 
-if [[ "$mode" == --rollback-update ]]; then
-  rollback_prepared_site
-  exit
-fi
-
 protected_browser_file() {
   local file="$1" mode="$2"
   [[ -f "$file" && ! -L "$file" &&
      "$(stat -c '%u %a %h' -- "$file")" == "0 $mode 1" ]]
 }
 
-has_known_browser_site() {
+has_protected_browser_site() {
   protected_browser_file "$leaf" 644 &&
     protected_browser_file "$key" 600 &&
     protected_browser_file "$available" 644 &&
     protected_browser_file "$template" 644 &&
     [[ -L "$enabled" && "$(stat -c '%u' -- "$enabled")" == 0 &&
-       "$(readlink -- "$enabled")" == "$available" ]] &&
-    cmp -s -- "$template" "$available"
+       "$(readlink -- "$enabled")" == "$available" ]]
 }
 
 browser_witness() {
   /usr/bin/python3 -I -B -c "import sys; sys.path.insert(0, '/opt/devstack/daemon'); from panel_domains import verify_required_browser; verify_required_browser()"
 }
 
+check_browser_nginx() {
+  local nginx_check
+  if ! nginx_check="$(LC_ALL=C nginx -t 2>&1)"; then
+    printf '%s\n' "$nginx_check" >&2
+    return 1
+  fi
+  if [[ "$nginx_check" == *'conflicting server name "devstack.local"'* ]]; then
+    echo 'An existing Nginx vhost claims devstack.local; no browser mapping was added.' >&2
+    return 1
+  fi
+}
+
+# Keep the prior vhost and the exact planned replacement identity in the
+# existing private update receipt. No key, certificate or link is replaced.
+replace_browser_vhost() (
+  local stage record='' expected prior
+  stage="$(mktemp -- "${available%/*}/.browser-vhost.XXXXXXXX")"
+  trap 'rm -f -- "$stage"; if [[ -n "$record" ]]; then rm -f -- "$record"; fi' EXIT
+  if [[ "$1" == prepare ]]; then
+    expected="$(identity "$available") $previous_browser_sha"
+    install -m 0644 -o root -g root "$template" "$stage"
+    record="$(mktemp -- "${receipt}.XXXXXXXX")"
+    printf '%s\n' replace-browser-vhost "$expected" "$(identity "$stage") $(sha256 "$stage")" > "$record"
+    base64 -w0 -- "$available" >> "$record"
+    ln -T -- "$record" "$receipt"
+    rm -- "$record"
+    record=''
+    sync -f "$receipt"
+  else
+    prior="$2"
+    expected="$3"
+    [[ "${prior#* }" == "$previous_browser_sha" && "${expected#* }" == "$(sha256 "$template")" ]] || exit 1
+    has_protected_browser_site || exit 1
+    if [[ "$#" -eq 5 ]]; then
+      [[ "${5#* }" == "$previous_browser_sha" ]] || exit 1
+      if owns_artifact "$available" "$5"; then exit 0; fi # restored, reload still pending
+    elif owns_artifact "$available" "$prior"; then
+      exit 0 # interrupted before upgrade
+    fi
+    owns_artifact "$available" "$expected" || exit 1
+    base64 --decode <<< "$4" > "$stage"
+    [[ "$(sha256 "$stage")" == "$previous_browser_sha" ]] || exit 1
+    chmod 0644 -- "$stage"
+    # Persist the planned restore inode before the rename. A retry can
+    # finish the reload without adopting an identical operator replacement.
+    record="$(mktemp -- "${receipt}.XXXXXXXX")"
+    printf '%s\n' replace-browser-vhost "$prior" "$expected" "$4" "$(identity "$stage") $previous_browser_sha" > "$record"
+    mv -T -- "$record" "$receipt"
+    record=''
+    sync -f "$receipt"
+  fi
+  if ! has_protected_browser_site || ! owns_artifact "$available" "$expected"; then
+    echo 'The managed browser vhost changed; refusing to replace it.' >&2
+    exit 1
+  fi
+  mv -T -- "$stage" "$available"
+  sync -f "$available"
+)
+
+if [[ "$mode" == --rollback-update ]]; then
+  rollback_prepared_site
+  exit
+fi
+
 for file in "$leaf" "$key" "$available" "$enabled"; do
   if [[ -e "$file" || -L "$file" ]]; then
     # A deliberate downgrade can withdraw the publication but leave its
     # managed vhost. Reuse only the exact protected site after a new trusted
-    # witness. Do not copy, replace or claim ownership of any prior artifact.
-    if [[ "$mode" == --prepare-update ]] && has_known_browser_site; then
-      browser_witness
-      exit 0
+    # witness, or replace the one supported older template under receipt.
+    if [[ "$mode" == --prepare-update ]] && has_protected_browser_site; then
+      if cmp -s -- "$template" "$available"; then
+        browser_witness
+        exit 0
+      fi
+      if [[ "$(sha256 "$available")" == "$previous_browser_sha" ]]; then
+        replace_browser_vhost prepare
+        if ! check_browser_nginx || ! systemctl reload nginx || ! browser_witness; then
+          rollback_prepared_site
+          exit 1
+        fi
+        exit 0
+      fi
     fi
     echo 'A browser certificate or vhost already exists; refusing to replace or adopt it.' >&2
     if [[ "$mode" == --prepare-update ]]; then exit 3; fi
     exit 1
   fi
 done
+if [[ "$mode" == --prepare-update && -f "$2/panel-domains.before.json" ]]; then
+  echo 'Previously published browser site is missing; refusing to recreate it.' >&2
+  exit 1
+fi
 for file in "$ca/rootCA.pem" "$ca/rootCA-key.pem" "$template"; do
   [[ -f "$file" && ! -L "$file" && "$(stat -c '%u %h' -- "$file")" == '0 1' &&
     $((8#$(stat -c '%a' -- "$file") & 022)) -eq 0 ]] || {
@@ -222,14 +303,7 @@ for i in "${!files[@]}"; do
 done
 rmdir -- "$link_stage"
 link_stage=''
-if ! nginx_check="$(LC_ALL=C nginx -t 2>&1)"; then
-  printf '%s\n' "$nginx_check" >&2
-  exit 1
-fi
-if [[ "$nginx_check" == *'conflicting server name "devstack.local"'* ]]; then
-  echo 'An existing Nginx vhost claims devstack.local; no browser mapping was added.' >&2
-  exit 1
-fi
+check_browser_nginx
 reload_attempted=1
 systemctl reload nginx
 browser_witness

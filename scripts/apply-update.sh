@@ -542,7 +542,8 @@ rollback() {
   fi
   if [[ -n "${browser_migration_receipt:-}" &&
         ( -e "$browser_migration_receipt" || -L "$browser_migration_receipt" ) ]]; then
-    # Undo only artifacts prepared by this updater, never a reused vhost.
+    # Undo only artifacts prepared by this updater, including an exact
+    # template upgrade. A reused site has no preparation receipt.
     if ! /bin/bash /opt/devstack/scripts/install-browser-local.sh --rollback-update "$backup_dir"; then
       hosts_ready=0
       echo 'Could not clean up the prepared browser vhost; inspect the protected backup.' >&2
@@ -750,6 +751,8 @@ import sys
 root = pathlib.Path(sys.argv[1])
 files = ('daemon/devstackd.py', 'daemon/extension_manifest.py', 'daemon/extension_instructions.py', 'daemon/extension_instruction_worker.py', 'daemon/wsl_ca.py', 'daemon/project_frameworks.py', 'daemon/project_isolation_preflight.py', 'daemon/project_pilot.py', 'daemon/project_runtime_identity.py', 'daemon/project_idmap.py', 'daemon/project_mounts.py', 'daemon/project_access.py', 'daemon/project_data_views.py', 'daemon/project_runtime.py', 'daemon/project_http.py', 'daemon/project_lifecycle.py', 'daemon/managed_services.py', 'framework-installers/common.py', 'framework-installers/registry.py', 'framework-installers/runner.py', 'framework-installers/laravel/adapter.py', 'scripts/list-domains.py', 'scripts/watch-domains.py')
 if not sys.argv[2]:
+    files += ('daemon/github_access.py', 'daemon/github_connection.py', 'daemon/github_installation.py',
+              'daemon/github_projects.py', 'daemon/github_transport.py', 'daemon/github_relay.py', 'daemon/github_channel.py')
     files += ('daemon/project_local_git.py', 'daemon/windows_widgets_version.py', 'daemon/panel_domains.py', 'daemon/panel_routing.py', 'scripts/core-release.py')
     files += ('daemon/project_executor.py', 'daemon/project_registered_executor.py',
               'daemon/project_executor_sessions.py', 'daemon/paperclip_pc01.py', 'daemon/paperclip_admin.py', 'daemon/paperclip_projects.py', 'daemon/paperclip_qwen.py',
@@ -967,9 +970,8 @@ fi
 if [[ -z "$baseline_id" ]]; then
   browser_step /opt/devstack private-site
   if [[ -f "$backup_dir/devstack-manager.before.conf" ]]; then remember_config devstack-manager.before.conf; fi
-  if [[ ! -f "$browser_backup" ]]; then
-    /bin/bash /opt/devstack/scripts/install-browser-local.sh --prepare-update "$backup_dir"
-  fi
+  # Even a previously published site must carry the private callback route.
+  /bin/bash /opt/devstack/scripts/install-browser-local.sh --prepare-update "$backup_dir"
   browser_publication_release="$(browser_step /opt/devstack candidate-release)"
   browser_step /opt/devstack publish "$browser_publication_release"
 fi

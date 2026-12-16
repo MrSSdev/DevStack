@@ -58,6 +58,7 @@ fi
         self.exe('systemctl', '''
 [[ "$*" == 'reload nginx' ]]
 echo reload >> "$TRACE"
+[[ "${RELOAD_FAIL:-0}" == 0 ]]
 ''')
         self.exe('witness', '''
 [[ "$1" == -I && "$2" == -B && "$3" == -c && "$4" == *verify_required_browser* ]]
@@ -98,6 +99,102 @@ echo witness >> "$TRACE"
     def assert_prior_untouched(self):
         for path, data in self.prior_files.items():
             self.assertEqual(path.read_bytes(), data, str(path))
+
+    def previous_browser(self):
+        template = self.core / 'devstack-browser-local-nginx.conf'
+        current = (ROOT / 'scripts' / template.name).read_text()
+        start = current.index('    # Keep the one-time registration')
+        stop = current.index('    location /assets/', start)
+        previous = (current[:start] + current[stop:]).replace(
+            '        fastcgi_param DEVSTACK_GITHUB_CALLBACK_PRIVATE 1;\n', '')
+        template.write_text(previous)
+        result = self.phase('--prepare-update')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.receipt.unlink()
+        self.trace.unlink()
+        (self.backup / 'panel-domains.before.json').write_text('{}')
+        template.write_text(current)
+        return previous, current
+
+    def test_exact_vhost_upgrade_and_rollback_preserve_certificates_and_link(self):
+        previous, current = self.previous_browser()
+        retained = [self.files[index] for index in (0, 1, 3)]
+        identities = [path.lstat().st_ino for path in retained]
+        result = self.phase('--prepare-update')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.files[2].read_text(), current)
+        self.assertEqual(self.receipt.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.trace.read_text().splitlines(), ['check', 'reload', 'witness'])
+        result = self.phase('--rollback-update')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.receipt.exists())
+        self.assertEqual(self.files[2].read_text(), previous)
+        self.assertEqual(identities, [path.lstat().st_ino for path in retained])
+        self.assert_prior_untouched()
+
+    def test_failed_upgrade_witness_restores_exact_previous_site(self):
+        previous, _ = self.previous_browser()
+        failed = self.phase('--prepare-update', HTTPS_WITNESS_FAIL='1')
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(self.files[2].read_text(), previous)
+        self.assertFalse(self.receipt.exists())
+        self.assertEqual(self.trace.read_text().splitlines(), ['check', 'reload', 'witness', 'check', 'reload'])
+
+    def test_retry_rollback_after_failed_reload_reuses_only_its_restored_vhost(self):
+        previous, _ = self.previous_browser()
+        self.assertEqual(self.phase('--prepare-update').returncode, 0)
+        site = self.files[2]
+        self.assertNotEqual(self.phase('--rollback-update', RELOAD_FAIL='1').returncode, 0)
+        self.assertEqual(site.read_text(), previous)
+        restored = site.stat()
+        self.assertTrue(self.receipt.exists())
+        retry = self.phase('--rollback-update')
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertTrue(os.path.samestat(restored, site.stat()))
+        self.assertEqual(self.trace.read_text().splitlines()[-4:], ['check', 'reload', 'check', 'reload'])
+        self.assertFalse(self.receipt.exists())
+        self.assert_prior_untouched()
+
+    def test_retry_rollback_refuses_identical_replacement_after_failed_reload(self):
+        previous, _ = self.previous_browser()
+        self.assertEqual(self.phase('--prepare-update').returncode, 0)
+        self.assertNotEqual(self.phase('--rollback-update', RELOAD_FAIL='1').returncode, 0)
+        site = self.files[2]
+        foreign = site.with_name('foreign')
+        foreign.write_text(previous)
+        foreign.chmod(0o644)
+        foreign.replace(site)
+        before = site.stat()
+        self.trace.unlink()
+        self.assertNotEqual(self.phase('--rollback-update').returncode, 0)
+        self.assertTrue(os.path.samestat(before, site.stat()))
+        self.assertTrue(self.receipt.exists())
+        self.assertFalse(self.trace.exists())
+        self.assert_prior_untouched()
+
+    def test_template_upgrade_rejects_changes_before_and_after_publication(self):
+        previous, current = self.previous_browser()
+        site = self.files[2]
+        site.write_text(previous + '# customized\n')
+        self.assertEqual(self.phase('--prepare-update').returncode, 3)
+        self.assertFalse(self.receipt.exists())
+        self.assertEqual(site.read_text(), previous + '# customized\n')
+        site.write_text(previous)
+        self.assertEqual(self.phase('--prepare-update').returncode, 0)
+        foreign = site.with_name('foreign')
+        foreign.write_text(current)
+        foreign.chmod(0o644)
+        foreign.replace(site)
+        self.assertNotEqual(self.phase('--rollback-update').returncode, 0)
+        self.assertTrue(self.receipt.exists())
+        self.assertEqual(site.read_text(), current)
+        self.assert_prior_untouched()
+
+    def test_previously_published_missing_site_is_never_recreated(self):
+        (self.backup / 'panel-domains.before.json').write_text('{}')
+        self.assertNotEqual(self.phase('--prepare-update').returncode, 0)
+        self.assertFalse(self.trace.exists())
+        self.assertFalse(self.receipt.exists())
 
     def test_prepare_uses_existing_ca_and_rolls_back_only_owned_site(self):
         result = self.phase('--prepare-update')

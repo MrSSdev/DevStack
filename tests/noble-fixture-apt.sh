@@ -7,7 +7,9 @@ source /etc/os-release
 apt-get() (
   set -euo pipefail
   case "$1" in
-    update) exec /usr/bin/apt-get --error-on=any "$@" ;;
+    # Retry transient HTTP failures only during acquisition. Keep the same
+    # signed sources and require every index before running the installer.
+    update) exec /usr/bin/apt-get --error-on=any -o Acquire::Retries=5 "$@" ;;
     install) ;;
     *) echo "Unsupported fixture apt-get command: $1" >&2; exit 1 ;;
   esac
@@ -40,7 +42,7 @@ apt-get() (
   unshare --mount --propagation private bash -eu -c '
     mount --bind "$1" "$2"
     shift 2
-    exec /usr/bin/apt-get --download-only -o Acquire::Retries=0 "$@"
+    exec /usr/bin/apt-get --download-only -o Acquire::Retries=5 "$@"
   ' bash "$work/mirrors" "$mirrors" -o "$archives" "$@"
   /usr/bin/apt-get --no-download -o "$archives" "$@"
 )

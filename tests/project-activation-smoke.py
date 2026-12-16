@@ -1571,6 +1571,12 @@ def update_and_rollback(*, legacy=False):
     wait_manager(legacy=legacy)
     worker = source / 'scripts/notifications-worker.php'
     original = worker.read_bytes()
+    # The first rollback restores the exact #57 source installed by
+    # project-activation-ci.sh. Its worker predates GitHub notifications.
+    installed = '/opt/devstack/scripts/notifications-worker.php'
+    previous = (run('git', 'show', '42d48173b4e4e89359b05f18a587e7d115c087b8:scripts/notifications-worker.php',
+                    cwd=source).stdout.encode() if legacy else original)
+    assert run('sudo', 'cat', installed).stdout.encode() == previous
     if legacy:
         populate_legacy_cache()
     try:
@@ -1591,10 +1597,11 @@ def update_and_rollback(*, legacy=False):
         run('npm', 'run', 'build', cwd=source / 'frontend')
     wait_manager(legacy=legacy)
     assert json.loads(http('/isolation-probe'))['uid'] != os.getuid()
-    assert run('sudo', 'cat', '/opt/devstack/scripts/notifications-worker.php').stdout.encode() == original
+    assert run('sudo', 'cat', installed).stdout.encode() == previous
     result = run('sudo', 'bash', 'scripts/apply-update.sh', cwd=source, check=False, timeout=120)
     assert result.returncode == 0, (result.stdout, result.stderr)
     wait_manager()
+    assert run('sudo', 'cat', installed).stdout.encode() == original
     assert json.loads(http('/isolation-probe'))['uid'] != os.getuid()
     run('systemctl', 'is-active', '--quiet', 'devstack-notifications.timer')
     if legacy:

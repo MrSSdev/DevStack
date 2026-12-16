@@ -5,7 +5,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Switch } from '@/components/ui/switch'
 import { toast, fail as failLocal } from '@/components/ui/toast'
 import { cn } from '@/lib/utils'
-import { acknowledgeRetiredNotificationClients, consumeNotificationClick, emptyNoticeState, isNoticeRoute, leaveNotifications, notificationCategories, notificationChange, notificationClickId, notificationClient, notificationDismissed, readNoticeOnClose, renewNotificationClient, retiredNotificationClients, updateAppBadge, type Notice, type NoticeRequest, type NoticeState } from '@/lib/notification-client'
+import { acknowledgeRetiredNotificationClients, consumeNotificationClick, emptyNoticeState, isNoticeRoute, leaveNotifications, notificationCategories, notificationChange, notificationClickId, notificationClient, notificationDismissed, notificationProjectRoute, readNoticeOnClose, renewNotificationClient, retiredNotificationClients, updateAppBadge, type Notice, type NoticeRequest, type NoticeState } from '@/lib/notification-client'
 
 export function useNotificationCenter(authenticated:boolean,csrf:string,request:NoticeRequest,navigate:(route:string)=>void){
   const [state,setState]=useState<NoticeState>(emptyNoticeState)
@@ -46,7 +46,9 @@ export function useNotificationCenter(authenticated:boolean,csrf:string,request:
       if(!active.current||suspended.current||version!==generation.current)return
       acknowledgeRetiredNotificationClients(retired)
       if(opened){
+        const project=clicked===opened?notificationProjectRoute(opened,result.items):undefined
         consumeNotificationClick(opened)
+        if(project)navigateRef.current(project)
         toast.close(opened)
         pendingOpened.current.delete(opened)
         if(pendingOpened.current.size)queued.current=true

@@ -241,11 +241,13 @@ def probe(domain):
     return head.lower().splitlines()[1:], body
 
 
-def core_healthy(probe_panel, release):
+def core_healthy(probe_panel, release, *, private_callback=False):
     response = probe_panel(CORE_NAME)
     if response is None:
         return False
     headers, body = response
+    if private_callback and b'x-devstack-github-callback: private-v1' not in headers:
+        return False
     witness = release_digest(release).encode('ascii')
     return b'x-devstack-core: ' + witness in headers and b'<div id="root"></div>' in body
 
@@ -304,9 +306,9 @@ def protected_release():
         return ReleaseWitness(stream.read(), (info.st_dev, info.st_ino, info.st_ctime_ns))
 
 
-def confirm_core_browser(release, *, attempts=1):
+def confirm_core_browser(release, *, attempts=1, private_callback=False):
     for attempt in range(attempts):
-        if core_healthy(probe, release.content):
+        if core_healthy(probe, release.content, private_callback=private_callback):
             return True
         if attempt + 1 < attempts:
             time.sleep(0.25)
@@ -314,9 +316,9 @@ def confirm_core_browser(release, *, attempts=1):
 
 
 def verify_required_browser():
-    """Read-only readiness witness for the fresh installer before it commits its site."""
-    if not confirm_core_browser(protected_release(), attempts=4):
-        raise ValueError('The trusted devstack.local HTTPS browser panel is not ready.')
+    """Wait for the new Nginx generation. Rollback still accepts the previous Core."""
+    if not confirm_core_browser(protected_release(), attempts=4, private_callback=True):
+        raise ValueError('Panel devstack.local nie został potwierdzony. Sprawdź HTTPS, wersję Core i obsługę powrotu z GitHub.')
 
 
 def publish(path, write, lock, *, core_attempts=1, expected_attempt=None):

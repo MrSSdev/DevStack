@@ -585,12 +585,26 @@ def checkout_command(view_fd, filter_fd, *, readonly, mariadb_fd=None):
     }, extra_mounts=mounts, developer_tmp=not readonly)
 
 
-def prepare_checkout(resources, view_fd, mapping, marker, *, readonly, mariadb_fd=None, workspace=None, tool_endpoint=None):
+def prepare_checkout(resources, view_fd, mapping, marker, *, readonly, mariadb_fd=None, workspace=None,
+                     tool_endpoint=None, github=None):
     from types import SimpleNamespace
     from paperclip_pc01 import require_worker_window
     from project_executor import DEVELOPER_FILE_BYTES, EXECUTOR_FILE_BYTES, drop_credentials, socket_filter
     from project_executor_sessions import native_lease_socket
     from project_mounts import exec_pinned
+
+    if github is not None:
+        from github_channel import validate_scope
+        if (readonly or workspace is None or tool_endpoint is not None or marker.get('mode') != MODE
+                or marker.get('native_chat') or not marker.get('paperclip_binding')):
+            raise ValueError('GitHub requires a registered Native Developer workspace')
+        session, _, binding, _, _ = workspace
+        request = session.request()
+        if (request != binding.get('request') or request.get('profile') != 'developer'
+                or ('mariadb' in binding.get('services', ())) != (mariadb_fd is not None)
+                or not request.get('project_id') or request.get('session_id') != session.session_id):
+            raise ValueError('GitHub project session changed')
+        validate_scope(github, Path(binding['path']).name, session.session_id, marker.get('run_id'))
 
     view = os.dup(view_fd)
     resources.callback(os.close, view)
@@ -625,7 +639,7 @@ def prepare_checkout(resources, view_fd, mapping, marker, *, readonly, mariadb_f
         session, work, binding, release, lock = workspace
         services = binding['services']
         if (readonly or release is None or lock is None
-                or not set(services).intersection({'dependencies', 'browser', 'private_mail'})):
+                or (github is None and not set(services).intersection({'dependencies', 'browser', 'private_mail'}))):
             raise ValueError('Developer Tools are unavailable')
         if tools:
             mounts = (*mounts, '--ro-bind-data', source, '/run/programmer/project-tools.py')
@@ -633,7 +647,8 @@ def prepare_checkout(resources, view_fd, mapping, marker, *, readonly, mariadb_f
             mounts = checkout_mounts(False, mariadb_fd)
         domain = binding['routing'][0]
         net, package_cert = prepare_network(mapping, Path(binding['path']).name, domain, lock, work,
-                                           browser='browser' in services, dependencies='dependencies' in services)
+                                           browser='browser' in services, dependencies='dependencies' in services,
+                                           **({'github': github} if github is not None else {}))
         browser_dir = None
         if net is not None:
             try:
@@ -647,6 +662,7 @@ def prepare_checkout(resources, view_fd, mapping, marker, *, readonly, mariadb_f
         try:
             command = workspace_args(pinned, view, mapping, binding, release, package_cert,
                                      browser_dir=browser_dir, private_mail='private_mail' in services,
+                                     **({'github': True} if github is not None else {}),
                                      native_mounts=mounts, **({'project_tools': True} if tools else {}))
         finally:
             for fd in pinned.fds[first:]:

@@ -44,7 +44,13 @@ class ContractTests(unittest.TestCase):
                     contract.validate(invalid, 'devstack-tools')
 
     def test_cards_validate_capabilities_conditions_and_placement(self):
-        self.assertEqual(contract.validate_project_cards(CARDS, MANIFEST)[0]['slot'], 'project-details')
+        details, create = contract.validate_project_cards(CARDS, MANIFEST)
+        self.assertEqual(details['slot'], 'project-details')
+        self.assertEqual([s['kind'] for s in details['sections']], ['instructions', 'browser', 'mail', 'paperclip', 'github'])
+        self.assertEqual([s['kind'] for s in create['sections']], ['paperclip'])
+        previous = copy.deepcopy(CARDS)
+        previous['cards'][0]['sections'].pop()
+        self.assertEqual(contract.validate_project_cards(previous, MANIFEST), previous['cards'])
         for mutant in (
             lambda raw: raw.update(contract=True),
             lambda raw: raw['cards'][0].update(slot='somewhere'),
@@ -52,6 +58,9 @@ class ContractTests(unittest.TestCase):
             lambda raw: raw['cards'][0]['sections'][0].update(kind='html'),
             lambda raw: raw['cards'][0]['sections'][0].update(operations=['execute']),
             lambda raw: raw['cards'][0]['sections'][0].update(endpoint='/api'),
+            lambda raw: raw['cards'][0]['sections'][-1].update(operations=['sync']),
+            lambda raw: raw['cards'][0].update(slot='project-mail'),
+            lambda raw: raw['cards'][1]['sections'][0].update(kind='github'),
             lambda raw: raw['cards'].append(copy.deepcopy(raw['cards'][0])),
         ):
             with self.subTest(mutant=mutant):
@@ -219,7 +228,13 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual([item['id'] for item in shown], ['devstack-tools'])
             create = manager.project_cards({'slot': 'project-create'})['extensions']
             self.assertEqual([card['slot'] for card in create[0]['cards']], ['project-create'])
+            self.assertTrue(create[0]['github'])
+            old_cards = json.loads(json.dumps(CARDS['cards']))
+            old_cards[0]['sections'] = [s for s in old_cards[0]['sections'] if s['kind'] != 'github']
+            with patch.dict(extension, project_cards=old_cards):
+                self.assertFalse(manager.project_cards({'slot': 'project-create'})['extensions'][0]['github'])
             self.assertEqual([card['slot'] for card in shown[0]['cards']], ['project-details'])
+            self.assertEqual(shown[0]['project']['slug'], 'webapp')
             self.assertFalse(shown[0]['local_mail'])
             self.assertTrue(shown[0]['tools'][-1]['installed'])
             self.assertEqual(shown[0]['mailpit'], 'active')

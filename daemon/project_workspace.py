@@ -32,6 +32,19 @@ PACKAGE_HOSTS = {
     'codeload.github.com': '127.60.0.4',
     'registry.npmjs.org': '127.60.0.5',
 }
+GITHUB_HOSTS = {
+    'api.github.com': PACKAGE_HOSTS['api.github.com'],
+    'github.com': '127.60.0.6',
+    'uploads.github.com': '127.60.0.7',
+}
+# Native passes XDG_CONFIG_HOME to commands but can filter GH_TOKEN. This
+# public placeholder starts gh in API mode. The TLS relay discards it.
+GH_CONFIG = {
+    'config.yml': 'version: "1"\n',
+    'hosts.yml': ('github.com:\n    git_protocol: https\n    user: devstack\n'
+                  '    oauth_token: devstack-local-marker\n    users:\n'
+                  '        devstack:\n            oauth_token: devstack-local-marker\n'),
+}
 GITHUB_REPO = rb'/[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*'
 GITHUB_REF = rb'(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+'
 GITHUB_ARCHIVES = {
@@ -88,7 +101,12 @@ def package_address(addresses):
     return str(ips[0])
 
 
-def package_contexts(work):
+def service_hosts(dependencies, github):
+    return (PACKAGE_HOSTS if dependencies else {}) | (GITHUB_HOSTS if github else {})
+
+
+def package_contexts(work, hosts=None):
+    hosts = PACKAGE_HOSTS if hosts is None else hosts
     # This non-CA leaf and its trust store exist only in the session. The
     # private key file disappears before the worker starts. Bound usability
     # to the helper's lifetime, without a second, one-day task deadline.
@@ -100,11 +118,11 @@ def package_contexts(work):
                         '-pkeyopt', 'ec_paramgen_curve:P-256', '-subj', '/CN=DevStack package relay',
                         '-addext', 'basicConstraints=critical,CA:FALSE',
                         '-addext', 'extendedKeyUsage=serverAuth', '-addext', 'keyUsage=critical,digitalSignature',
-                        '-addext', 'subjectAltName=' + ','.join('DNS:' + name for name in PACKAGE_HOSTS),
+                        '-addext', 'subjectAltName=' + ','.join('DNS:' + name for name in hosts),
                         '-out', str(cert), '-keyout', str(key)], stdin=subprocess.DEVNULL,
                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=5)
         contexts = {}
-        for name in PACKAGE_HOSTS:
+        for name in hosts:
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(cert, key)
             context.set_alpn_protocols(['http/1.1'])
@@ -146,9 +164,9 @@ def package_error(writer, status):
     writer.write(b'HTTP/1.1 ' + status + b'\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
 
 
-async def fetch_package(reader, writer, name, trust):
+async def fetch_package(reader, writer, name, trust, *, header=None):
     try:
-        data = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 10)
+        data = header if header is not None else await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 10)
         request = package_request(data, name)
     except (ValueError, http.client.HTTPException, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
         package_error(writer, b'403 Forbidden')
@@ -197,9 +215,13 @@ async def fetch_package(reader, writer, name, trust):
             remote.close()
 
 
-async def serve(endpoints, *, package):
+async def serve(endpoints, *, package, github=None, dependencies=True):
     active = 0
     trust = ssl.create_default_context(cafile='/etc/ssl/certs/ca-certificates.crt') if package else None
+    if github is not None:
+        import github_relay
+        # Bound the buffered Git/API bodies independently of streamed package downloads.
+        transfers = asyncio.Semaphore(2)
 
     async def forward(reader, writer, destination):
         nonlocal active
@@ -211,8 +233,30 @@ async def serve(endpoints, *, package):
             return
         active += 1
         try:
-            if package:
+            if package and github is not None and destination in GITHUB_HOSTS:
+                try:
+                    header = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 10)
+                except (asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+                    package_error(writer, b'403 Forbidden')
+                    return
+                if dependencies and destination == 'api.github.com':
+                    # Preserve the existing anonymous Composer archive path.
+                    # A failed GitHub authorization never falls back to it.
+                    try:
+                        package_request(header, destination)
+                    except (ValueError, http.client.HTTPException):
+                        pass
+                    else:
+                        await fetch_package(reader, writer, destination, trust, header=header)
+                        return
+                async with asyncio.timeout(90), transfers:
+                    await github_relay.forward(reader, writer, destination, github, header=header)
+                return
+            if package and dependencies:
                 await fetch_package(reader, writer, destination, trust)
+                return
+            if package:
+                package_error(writer, b'403 Forbidden')
                 return
             peer, remote = await asyncio.wait_for(asyncio.open_connection('127.0.0.1', destination), 10)
             await asyncio.gather(copy_stream(reader, remote), copy_stream(peer, writer))
@@ -268,7 +312,7 @@ def workspace_output(mapping, *, readonly=False):
     worker.close()
 
 
-def helper(endpoints, mapping, *, original_net=None, tools_lock=None):
+def helper(endpoints, mapping, *, original_net=None, tools_lock=None, github=None, dependencies=True):
     """Unprivileged helpers inherit only listeners, never the registry flock or terminal."""
     if os.fork() == 0:
         try:
@@ -283,11 +327,17 @@ def helper(endpoints, mapping, *, original_net=None, tools_lock=None):
             close_extra_fds(keep)
             os.chdir('/')
             os.environ.clear()
+            channel = None
+            if github is not None:
+                if original_net is None or tools_lock is not None:
+                    raise ValueError('GitHub requires the private TLS helper')
+                from github_channel import start
+                channel = start(github)
             from project_executor import drop_credentials
             drop_credentials(mapping)
             # Even a same-UID debugger must not read the TLS context.
             syscall_ok(ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0))
-            asyncio.run(serve(endpoints, package=original_net is not None))
+            asyncio.run(serve(endpoints, package=original_net is not None, github=channel, dependencies=dependencies))
         finally:
             os._exit(1)
     for listener, _, _ in endpoints:
@@ -301,7 +351,7 @@ def listener(ip, port):
     return sock
 
 
-def prepare_network(mapping, slug, domain, tools_lock, work, *, browser=False, dependencies=True):
+def prepare_network(mapping, slug, domain, tools_lock, work, *, browser=False, dependencies=True, github=None):
     from project_isolation_preflight import DOMAIN, SLUG, protected_control, protected_parents
     if not SLUG.fullmatch(slug) or not DOMAIN.fullmatch(domain) or domain == 'devstack.test':
         raise ValueError('Invalid project TLS identity')
@@ -313,10 +363,11 @@ def prepare_network(mapping, slug, domain, tools_lock, work, *, browser=False, d
         subprocess.run(['/usr/sbin/ip', 'link', 'set', 'lo', 'up'], check=True,
                        env={'PATH': '/usr/bin:/bin'}, close_fds=True)
         package_cert = None
-        if dependencies:
-            package_cert, contexts = package_contexts(work)
-            helper([(listener(ip, 443), name, contexts[name]) for name, ip in PACKAGE_HOSTS.items()],
-                   mapping, original_net=host_net)
+        hosts = service_hosts(dependencies, github is not None)
+        if hosts:
+            package_cert, contexts = package_contexts(work, hosts)
+            helper([(listener(ip, 443), name, contexts[name]) for name, ip in hosts.items()],
+                   mapping, original_net=host_net, github=github, dependencies=dependencies)
     finally:
         os.close(host_net)
     # Only the TLS helper retains the installed leaf key after exec.
@@ -509,13 +560,20 @@ return require '/workspace/vendor/laravel/framework/src/Illuminate/Foundation/re
 
 
 def workspace_args(mounts, view, mapping, binding, release, package_cert, browser_dir=None, *,
-                   private_mail=True, paperclip_deadline=None, native_mounts=None, project_tools=False):
+                   private_mail=True, paperclip_deadline=None, native_mounts=None, project_tools=False, github=False):
     from project_executor import sandbox_argv, socket_filter
     from project_isolation_preflight import protected_control, protected_parents
     domain, mail = binding['routing']
     extra = []
     def data(path, content):
         extra.extend(['--ro-bind-data', file_data(content, mounts), path])
+
+    if github:
+        if native_mounts is None or project_tools or paperclip_deadline is not None or not package_cert:
+            raise ValueError('GitHub requires the Native project workspace')
+        for name, contents in GH_CONFIG.items():
+            data('/tmp/home/.config/gh/' + name, contents)
+        extra += ['--setenv', 'GH_PROMPT_DISABLED', '1', '--setenv', 'GH_NO_UPDATE_NOTIFIER', '1']
 
     # The private TLS listener terminates HTTPS before forwarding to port
     # 8000. Set the request scheme at the PHP SAPI, without trusting headers.
@@ -528,7 +586,8 @@ def workspace_args(mounts, view, mapping, binding, release, package_cert, browse
     data('/etc/group', f'programmer:x:{gid}:\n')
     hosts = f'127.0.0.1 localhost {domain}\n::1 localhost\n'
     if package_cert is not None:
-        hosts += ''.join(f'{ip} {name}\n' for name, ip in PACKAGE_HOSTS.items())
+        names = service_hosts(not github or 'dependencies' in binding['services'], github)
+        hosts += ''.join(f'{ip} {name}\n' for name, ip in names.items())
     data('/etc/hosts', hosts)
     data('/etc/nsswitch.conf', 'hosts: files\npasswd: files\ngroup: files\n')
     sources = [(Path(__file__), WORKER),
@@ -587,7 +646,7 @@ def workspace_args(mounts, view, mapping, binding, release, package_cert, browse
     if native_mounts is not None:
         services = binding['services']
         if (paperclip_deadline is not None or release is None
-                or ('dependencies' in services) != bool(package_cert)
+                or ('dependencies' in services or github) != bool(package_cert)
                 or ('browser' in services) != (browser_dir is not None)
                 or ('private_mail' in services) != private_mail):
             raise ValueError('Native workspace does not match the grant')

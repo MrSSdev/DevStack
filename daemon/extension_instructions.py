@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 
-from extension_manifest import ID, REGISTRY, discover, pin_publications, skills_target
+from extension_manifest import ID, REGISTRY, discover, pin_publications, skills_target, supports_github
 
 PROJECT_ID = re.compile(r'[0-9a-f]{32}\Z')
 MAILPIT_VERSION = pathlib.Path('/opt/devstack-mailpit/VERSION')
@@ -623,7 +623,7 @@ class Manager:
     def project_cards(self, data):
         if data == {'slot': 'project-create'}:
             return {'extensions': [
-                {'id': key, 'build': extension['build'], 'cards': cards}
+                {'id': key, 'build': extension['build'], 'cards': cards, 'github': supports_github(extension)}
                 for key, extension in discover().items() if extension['state'] == 'active'
                 if (cards := [card for card in extension.get('project_cards', []) if card['slot'] == 'project-create'])
             ]}

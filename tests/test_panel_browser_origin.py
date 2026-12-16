@@ -18,6 +18,16 @@ PHP = shutil.which('php')
 
 
 class BrowserVhostTests(unittest.TestCase):
+    def test_github_return_goes_directly_to_php_without_query_logging(self):
+        template = PANEL_TEMPLATE.read_text(encoding='utf-8')
+        callback = template.split('location = /api/github/callback {', 1)[1].split('}', 1)[0]
+        for directive in ('access_log off;', 'error_log /dev/null emerg;', 'include fastcgi_params;',
+                          'fastcgi_param SCRIPT_FILENAME /opt/devstack/public/index.php;',
+                          'fastcgi_pass unix:/run/php/devstack-manager.sock;'):
+            self.assertIn(directive, callback)
+        self.assertNotIn('try_files', callback)
+        self.assertIn('fastcgi_param DEVSTACK_GITHUB_CALLBACK_PRIVATE 1;', template)
+
     def test_exact_local_server_and_private_protocol_separation(self):
         template = PANEL_TEMPLATE.read_text(encoding='utf-8')
         self.assertEqual(re.findall(r'^\s*listen (.*);$', template, re.M),

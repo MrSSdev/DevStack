@@ -5,10 +5,25 @@ require_once __DIR__ . '/../notifications.php';
 require_once __DIR__ . '/../paperclip-admin.php';
 require_once __DIR__ . '/../versions.php';
 
-devstack_boot();
 $path = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH);
 $path = is_string($path) ? rtrim($path, '/') ?: '/' : '/';
 $method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+
+// A cross-site return can omit the Strict session on both the callback
+// and its redirect. Neither response should replace the panel's cookie.
+$githubCallback = $method === 'GET' && $path === DEVSTACK_GITHUB_CALLBACK;
+devstack_boot(session: str_starts_with($path, '/api/') && !$githubCallback);
+if ($githubCallback) {
+    devstack_github_cookie(null);
+    try {
+        $payload = devstack_github_callback_payload($_SERVER['REQUEST_URI'], $_COOKIE[DEVSTACK_GITHUB_COOKIE] ?? null);
+        if ($payload !== null) devstack_rpc('github_service', ['action' => 'callback', 'payload' => $payload]);
+    } catch (Throwable) {
+        // Never log a conversion code or include it in a UI response.
+    }
+    header('Location: /#/github', true, 303);
+    exit;
+}
 
 if (!str_starts_with($path, '/api/')) {
     if ($method !== 'GET' || !is_file(__DIR__ . '/index.html')) {
@@ -35,6 +50,9 @@ if (!str_starts_with($path, '/api/')) {
     $core = devstack_version_record(__DIR__ . '/../core-release.json');
     if ($core !== null && devstack_core_version($core, hash('sha256', $html))['version'] !== null) {
         header('X-DevStack-Core: ' . hash('sha256', $core));
+        if (($_SERVER['DEVSTACK_GITHUB_CALLBACK_PRIVATE'] ?? null) === '1') {
+            header('X-DevStack-GitHub-Callback: private-v1');
+        }
     }
     header('Content-Type: text/html; charset=utf-8');
     echo devstack_theme_html($html, $theme);
@@ -63,7 +81,8 @@ if ($method === 'POST') {
     if (!devstack_csrf_valid($token)) {
         devstack_json(403, ['ok' => false, 'error' => 'Nieprawidłowy token CSRF. Odśwież stronę.']);
     }
-    if ($path === '/api/paperclip/admin/recover-owner' || $path === '/api/admin/change-password') {
+    if ($path === '/api/paperclip/admin/recover-owner' || $path === '/api/admin/change-password' ||
+        str_starts_with($path, '/api/github/')) {
         if (($_SERVER['REQUEST_URI'] ?? '') !== $path || !devstack_is_panel_origin($origin)) {
             devstack_json(403, ['ok' => false, 'error' => 'Wymagane lokalne żądanie z panelu DevStack.']);
         }
@@ -138,6 +157,24 @@ $respond = static function(int $status, array $value, bool $executionFailed = fa
 
 // Authenticated route dispatch (guarded by notification policy).
 try {
+    if ($method === 'GET' && $path === '/api/github') {
+        devstack_github('status', [], $respond);
+    }
+    if ($method === 'GET' && preg_match('~^/api/github/project/([a-z][a-z0-9-]{1,39})$~D', $path, $match)) {
+        devstack_github('project', ['slug' => $match[1]], $respond);
+    }
+    if ($method === 'POST' && $path === '/api/github/connect') {
+        devstack_github('connect', $body, $respond);
+    }
+    if ($method === 'POST' && $path === '/api/github/disconnect') {
+        devstack_github('disconnect', $body, $respond);
+    }
+    if ($method === 'POST' && $path === '/api/github/project') {
+        devstack_github('save', $body, $respond);
+    }
+    if ($method === 'POST' && $path === '/api/github/approval') {
+        devstack_github('approval', $body, $respond);
+    }
     if ($method === 'GET' && $path === '/api/paperclip/admin/projects') {
         if (!devstack_ai_admin()) $respond(403, ['ok' => false, 'error' => 'Zaloguj się hasłem administratora.']);
         session_write_close();
@@ -461,6 +498,16 @@ try {
                 }
                 $transport['local_git'] = true;
             }
+        }
+        if (array_key_exists('github', $body)) {
+            $choice = $body['github'];
+            if (!isset($transport['local_git']) || !$choice instanceof stdClass ||
+                count((array)$choice) !== 2 ||
+                !devstack_github_valid_input('save', ['slug' => $body['slug'] ?? null] + (array)$choice) ||
+                empty($choice->repositories)) {
+                throw new InvalidArgumentException('Sprawdź wybór repozytoriów GitHub.');
+            }
+            $transport['github'] = $choice;
         }
         if (array_key_exists('paperclip', $body)) {
             if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {

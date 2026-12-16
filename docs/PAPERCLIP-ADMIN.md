@@ -61,7 +61,9 @@ lease and permission. A local settlement says nothing about task success.
 
 ## Share or change one project
 
-Install the matching Core and Tools 0.4.0. Select **Udostępnij w Paperclip**
+Install the matching Core before Tools 0.4.1. Tools 0.4.0 also supports
+Paperclip sharing. The [GitHub badge](EXTENSIONS.md#project-cards) in 0.4.1
+has separate repository assignments. Select **Udostępnij w Paperclip**
 in a new Laravel project or **Paperclip** in its DevStack Tools card.
 Choose isolated HTTPS with SQLite or the isolated MariaDB socket.
 The first connection requires the Paperclip owner to approve the official

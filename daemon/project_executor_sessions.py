@@ -25,6 +25,8 @@ import time
 INSTALLED = Path('/opt/devstack/daemon/project_executor_sessions.py')
 MODULES = (
     'project_executor_sessions.py', 'project_registered_executor.py', 'project_executor.py', 'project_workspace.py', 'project_browser.py',
+    'github_access.py', 'github_connection.py', 'github_installation.py',
+    'github_projects.py', 'github_transport.py', 'github_relay.py', 'github_channel.py',
     'extension_manifest.py',
     'programmer_browser.cjs', 'programmer_browser_client.cjs',
     'project_pilot.py', 'project_isolation_preflight.py', 'project_runtime_identity.py',

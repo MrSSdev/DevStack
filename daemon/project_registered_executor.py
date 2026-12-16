@@ -659,13 +659,18 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
                     fd, witness = resources.enter_context(core._isolated_mariadb_pin())
                     core._require_project_fpm_database(slug, project, witness)
                     options['mariadb_fd'] = fd
-                if set(services) - {'mariadb'}:
+                if mode == NATIVE_EXEC and native_developer:
+                    from github_projects import scope_for
+                    scope = scope_for(session, binding, paperclip)
+                    if scope:
+                        options['github'] = scope
+                if set(services) - {'mariadb'} or 'github' in options:
                     from paperclip_project_cap import allows, native_services, read, require_dependencies
                     project = request['project_id']
                     bound = paperclip['paperclip_binding']
                     cap = read(project)
                     if (services != native_services(cap) or not allows(cap, profile, binding=bound,
-                            revision=paperclip['cap_revision'], service=tuple(services))):
+                            revision=paperclip['cap_revision'], service=tuple(services) or None)):
                         raise ValueError('Stale native Developer services')
                     release, lock = resources.enter_context(require_dependencies(project, bound, services))
                     options['workspace'] = (session, work, binding, release, lock)
