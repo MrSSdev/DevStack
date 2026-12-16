@@ -227,6 +227,28 @@ class LocalClients(unittest.TestCase):
         self.assertIn(('POST', '/team/site.git/git-receive-pack', Route(101, True)), self.server.observed)
 
     @unittest.skipUnless(shutil.which('gh'), 'gh CLI required')
+    def test_filtered_native_shell_with_a_read_only_gh_profile(self):
+        from project_workspace import GH_CONFIG
+        config = Path(self.server.directory) / '.config'
+        profile = config / 'gh'
+        profile.mkdir(parents=True)
+        env = dict(PATH='/usr/bin:/bin', HOME=self.server.directory, XDG_CONFIG_HOME=str(config),
+                   GH_NO_UPDATE_NOTIFIER='1', GH_PROMPT_DISABLED='1', HTTPS_PROXY=self.url)
+        def invoke():
+            return subprocess.run(['gh', 'api', self.url + '/repos/team/docs/issues'],
+                                  cwd=self.server.directory, env=env, capture_output=True, timeout=5)
+
+        self.assertNotEqual(invoke().returncode, 0)
+        self.assertFalse(self.server.observed)
+        for name, content in GH_CONFIG.items():
+            (profile / name).write_text(content)
+            (profile / name).chmod(0o444)
+        result = invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {'id': 202, 'write': False})
+        self.assertEqual(self.server.observed, [('GET', '/repos/team/docs/issues', Route(202, False))])
+
+    @unittest.skipUnless(shutil.which('gh'), 'gh CLI required')
     def test_real_gh_api_reads_and_writes_on_loopback(self):
         url = self.url + '/repos/team/docs/issues'
         self.assertEqual(json.loads(self.client('gh', 'api', url)), {'id': 202, 'write': False})

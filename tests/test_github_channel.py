@@ -234,7 +234,10 @@ class NativeWorkspace(unittest.TestCase):
                     binding, Path('/fixture/releases/release-12345678'), cert, native_mounts=[],
                     private_mail=False, github=True)
             extra = build.call_args.kwargs['extra_mounts']
-            self.assertEqual(extra[extra.index('GH_TOKEN') + 1], 'devstack-local-marker')
+            self.assertNotIn('GH_TOKEN', extra)
+            for name, contents in workspace.GH_CONFIG.items():
+                self.assertEqual(extra[extra.index('/tmp/home/.config/gh/' + name) - 2], '--ro-bind-data')
+                self.assertIn(contents, [call.args[0] for call in files.call_args_list])
             hosts = next(call.args[0] for call in files.call_args_list if 'localhost' in call.args[0])
             self.assertIn(' github.com\n', hosts)
             self.assertEqual(' repo.packagist.org\n' in hosts, bool(services))

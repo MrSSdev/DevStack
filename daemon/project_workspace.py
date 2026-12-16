@@ -37,6 +37,14 @@ GITHUB_HOSTS = {
     'github.com': '127.60.0.6',
     'uploads.github.com': '127.60.0.7',
 }
+# Native passes XDG_CONFIG_HOME to commands but can filter GH_TOKEN. This
+# public placeholder starts gh in API mode. The TLS relay discards it.
+GH_CONFIG = {
+    'config.yml': 'version: "1"\n',
+    'hosts.yml': ('github.com:\n    git_protocol: https\n    user: devstack\n'
+                  '    oauth_token: devstack-local-marker\n    users:\n'
+                  '        devstack:\n            oauth_token: devstack-local-marker\n'),
+}
 GITHUB_REPO = rb'/[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*'
 GITHUB_REF = rb'(?:/[A-Za-z0-9_-][A-Za-z0-9_.-]*)+'
 GITHUB_ARCHIVES = {
@@ -557,14 +565,15 @@ def workspace_args(mounts, view, mapping, binding, release, package_cert, browse
     from project_isolation_preflight import protected_control, protected_parents
     domain, mail = binding['routing']
     extra = []
+    def data(path, content):
+        extra.extend(['--ro-bind-data', file_data(content, mounts), path])
+
     if github:
         if native_mounts is None or project_tools or paperclip_deadline is not None or not package_cert:
             raise ValueError('GitHub requires the Native project workspace')
-        # Non-secret CLI marker. The private TLS relay discards it.
-        extra += ['--setenv', 'GH_TOKEN', 'devstack-local-marker',
-                  '--setenv', 'GH_PROMPT_DISABLED', '1', '--setenv', 'GH_NO_UPDATE_NOTIFIER', '1']
-    def data(path, content):
-        extra.extend(['--ro-bind-data', file_data(content, mounts), path])
+        for name, contents in GH_CONFIG.items():
+            data('/tmp/home/.config/gh/' + name, contents)
+        extra += ['--setenv', 'GH_PROMPT_DISABLED', '1', '--setenv', 'GH_NO_UPDATE_NOTIFIER', '1']
 
     # The private TLS listener terminates HTTPS before forwarding to port
     # 8000. Set the request scheme at the PHP SAPI, without trusting headers.
