@@ -431,6 +431,19 @@ try {
             'engine' => $engineMatch[1], 'action' => $body['action'],
         ])]);
     }
+    if ($method === 'GET' && preg_match('~^/api/projects/local-git/([a-z][a-z0-9-]{1,39})$~D', $path, $match)) {
+        if (!devstack_ai_admin()) $respond(403, ['ok' => false, 'error' => 'Zaloguj się hasłem administratora.']);
+        $respond(200, ['ok' => true, 'result' => devstack_rpc('local_git_status', ['slug' => $match[1]])]);
+    }
+    if ($method === 'POST' && $path === '/api/projects/local-git') {
+        if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
+            $respond(403, ['ok' => false, 'error' => 'Konfiguracja Git wymaga logowania hasłem z panelu DevStack.']);
+        }
+        if (count($body) !== 2 || !is_string($body['slug'] ?? null) || !is_string($body['revision'] ?? null)) {
+            throw new InvalidArgumentException('Odśwież stan projektu.');
+        }
+        $respond(200, ['ok' => true, 'result' => devstack_rpc('initialize_local_git', $body)]);
+    }
     if ($method === 'POST' && $path === '/api/projects') {
         $engine = $body['engine'] ?? 'none';
         if (!is_string($engine) || !preg_match('~^[a-z][a-z0-9-]{1,39}$~D', $engine)) {
@@ -440,6 +453,15 @@ try {
             $respond(403, ['ok' => false, 'error' => 'Instalatory wymagają logowania lub jednorazowej zgody administratora na pracę bez hasła.']);
         }
         $transport = [];
+        if (array_key_exists('local_git', $body)) {
+            if (!is_bool($body['local_git'])) throw new InvalidArgumentException('Nieprawidłowy wybór Git.');
+            if ($body['local_git']) {
+                if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
+                    $respond(403, ['ok' => false, 'error' => 'Konfiguracja Git wymaga logowania hasłem z panelu DevStack.']);
+                }
+                $transport['local_git'] = true;
+            }
+        }
         if (array_key_exists('paperclip', $body)) {
             if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
                 $respond(403, ['ok' => false, 'error' => 'Udostępnianie wymaga logowania hasłem z panelu DevStack.']);

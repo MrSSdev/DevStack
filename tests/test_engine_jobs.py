@@ -23,7 +23,7 @@ spec.loader.exec_module(d)
 
 class EngineJobTests(unittest.TestCase):
     def create_installer_project(self, *, database=False, https=True, failure=None, backend_error=None,
-                                 isolated_mariadb=False, scaffold_failure=None, share=False):
+                                 isolated_mariadb=False, scaffold_failure=None, share=False, git_result=None):
         slug = "demo"
         neighbor = {"project_id": "a" * 32, "engine_status": "ready"}
         tool = {"installed": "5.33.0", "starter_kits": [{"id": "none", "label": "Blade"}],
@@ -36,6 +36,8 @@ class EngineJobTests(unittest.TestCase):
                 return stack.enter_context(patch.object(module, name, **options))
 
             def start_engine_phase(job, state, action, args, message, settings=None):
+                self.assertNotIn('local_git', job['request'])
+                self.assertNotIn('local_git', settings)
                 if share:
                     self.assertNotIn('paperclip', job['request'])
                     self.assertNotIn('paperclip', settings)
@@ -130,6 +132,14 @@ class EngineJobTests(unittest.TestCase):
 
             payload = {"slug": slug, "name": "Demo", "domain": "demo.test", "webroot": "public",
                        "database": database, "https": https, "engine": "laravel", "starter_kit": "none"}
+            def setup_git(slug, *, initialize):
+                self.assertTrue(initialize)
+                self.assertEqual(d.read_json(d.STATE_FILE)[slug]['engine_status'], 'ready')
+                return {'state': git_result, 'message': 'Git'}
+            import project_local_git
+            git = use(project_local_git, 'operate', side_effect=setup_git)
+            if git_result:
+                payload['local_git'] = True
             if isolated_mariadb:
                 self.assertFalse(d.SECRET_FILE.exists(), "Cover a first database project with no credentials file")
                 payload['database_transport'] = 'isolated-unix'
@@ -190,6 +200,11 @@ class EngineJobTests(unittest.TestCase):
                 return
             d.ENGINE_RESULTS.put((job["id"], job["unit"], "scaffold", {"ok": True, "result": receipt}))
             d.poll_engine_results()
+            if git_result and not failure:
+                git.assert_called_once_with(slug, initialize=True)
+            else:
+                git.assert_not_called()
+            self.assertNotIn('local_git', d.engine_job())
             self.assertEqual(source.read_text(), "scaffolded source")
             registry = d.read_json(d.STATE_FILE)
             self.assertEqual(registry["neighbor"], neighbor)
@@ -218,9 +233,11 @@ class EngineJobTests(unittest.TestCase):
                 self.assertNotIn('paperclip', job)
                 self.assertNotIn('share_registration', job)
                 self.assertNotIn('paperclip', project)
-                if failure:
+                if failure or git_result and git_result != 'created':
                     self.assertNotIn('paperclip', d.engine_job())
                     self.assertNotIn('share_registration', d.engine_job())
+                    if not failure:
+                        self.assertIn('Wstrzymano', job['message'])
                 else:
                     self.assertEqual(d.engine_job()['paperclip'], payload['paperclip'])
                     self.assertEqual(d.engine_job()['share_registration'], project_id)
@@ -325,6 +342,13 @@ class EngineJobTests(unittest.TestCase):
             with self.subTest(scenario=scenario):
                 self.create_installer_project(database=True, isolated_mariadb=True, share=True, **scenario)
         self.create_installer_project(share=True)
+
+    def test_local_git_only_after_publication_and_before_paperclip(self):
+        for scenario in ({'git_result': 'created'}, {'git_result': 'conflict'},
+                         {'git_result': 'created', 'failure': 'startup'},
+                         {'git_result': 'created', 'database': True, 'isolated_mariadb': True}):
+            with self.subTest(scenario=scenario):
+                self.create_installer_project(share=True, **scenario)
 
     def test_only_confirmed_failed_scaffold_can_leave_the_global_slot(self):
         for case in ('confirmed', 'uid', 'pin', 'job', 'phase', 'identity', 'legacy-record', 'unit', 'uncertain'):

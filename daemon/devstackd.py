@@ -1498,7 +1498,8 @@ def create_environment(data: dict[str, Any], *, prepared_db: tuple[str, str, str
             run(['/usr/bin/systemctl', 'reload', 'nginx'])
             # A synchronous FPM reload kills the live FastCGI request (HTTP 502).
             # Validate now, schedule the actual reload for after the API response.
-            defer_php_fpm_reload()
+            if not (data.get('engine', 'none') == 'none' and data.get('local_git') is True):
+                defer_php_fpm_reload()
         state[slug] = {
             'project_id': project_id,
             'name': name, 'domain': domain, 'path': str(root), 'webroot': webroot,
@@ -2516,9 +2517,60 @@ def start_engine_phase(job: dict[str, Any], state: str, action: str, args: list[
     threading.Thread(target=worker, daemon=True).start()
 
 
+def require_local_git_admin():
+    from paperclip_admin import require_admin_mode
+
+    try:
+        require_admin_mode()
+    except ValueError:
+        raise InputError('Konfiguracja Git wymaga logowania hasłem administratora.') from None
+
+
+def local_git_status(data):
+    from project_local_git import operate
+
+    require_local_git_admin()
+    if set(data) != {'slug'}:
+        raise InputError('Wybierz projekt.')
+    return operate(check_slug(data['slug']))
+
+
+def initialize_local_git(data):
+    from project_local_git import REVISION, operate
+
+    require_local_git_admin()
+    ensure_engine_idle()
+    if (set(data) != {'slug', 'revision'} or not isinstance(data['revision'], str)
+            or not REVISION.fullmatch(data['revision'])):
+        raise InputError('Odśwież stan projektu przed utworzeniem repozytorium.')
+    try:
+        result = operate(check_slug(data['slug']), initialize=True, expected=data['revision'])
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError):
+        raise InputError('Nie potwierdzono inicjalizacji Git. Sprawdź katalog i aktywne sesje projektu.') from None
+    if result['state'] != 'created':
+        raise InputError(result['message'])
+    return result
+
+
+def setup_new_project_git(slug):
+    # Called once under the same registry lock as successful publication.
+    # Local hosting is already committed. Never undo it or share on a Git error.
+    try:
+        from project_local_git import operate
+        require_local_git_admin()
+        return operate(slug, initialize=True)
+    except Exception:
+        return {'state': 'unknown', 'message': 'Nie potwierdzono inicjalizacji Git. Sprawdź szczegóły projektu.'}
+
+
 def create(data: dict[str, Any]) -> dict[str, Any]:
     selected_db = 'database_transport' in data
     engine = data.get('engine', 'none')
+    local_git = data.get('local_git', False)
+    if type(local_git) is not bool:
+        raise InputError('Nieprawidłowy wybór Git.')
+    if local_git:
+        require_local_git_admin()
     if 'paperclip' in data:
         from paperclip_admin import require_admin_mode
         from paperclip_projects import validate
@@ -2534,7 +2586,14 @@ def create(data: dict[str, Any]) -> dict[str, Any]:
         raise InputError('Izolowana MariaDB wymaga Laravel, HTTPS oraz braku dodatkowej uslugi.')
     ensure_engine_idle()
     if engine == 'none':
-        return create_environment(data)
+        if local_git and 'webroot' in data:
+            data = {**data, 'webroot': check_webroot(data['webroot']).removesuffix('/')}
+        response = create_environment(data)
+        if local_git:
+            response['message'] += ' ' + setup_new_project_git(data['slug'])['message']
+            # Start the FPM countdown after the bounded Git worker has exited.
+            defer_php_fpm_reload()
+        return response
     require_engine_auth()
     local_mail = require_local_mail(data)
     definition = engine_definition(engine)
@@ -2593,6 +2652,8 @@ def create(data: dict[str, Any]) -> dict[str, Any]:
                'installer_options': selected, 'installer_option_labels': list(labels.values())}
     job = {'id': secrets.token_hex(16), 'action': 'create', 'engine': engine,
            'slug': slug, 'request': request}
+    if local_git:
+        job['local_git'] = True
     if 'paperclip' in data:
         # Keep the choice in the private job, outside the scaffold input.
         job['paperclip'] = data['paperclip']
@@ -2666,6 +2727,12 @@ def finish_engine_job(job: dict[str, Any], *, success: bool, message: str,
                 project['engine_status'] = 'failed'
                 write_json_atomic(STATE_FILE, state)
         message += release_engine_database(job, allow_cleanup=allow_db_cleanup)
+        if success and job.pop('local_git', False):
+            git = setup_new_project_git(slug)
+            message += ' ' + git['message']
+            if git['state'] != 'created' and 'paperclip' in job:
+                job.pop('paperclip')
+                message += ' Wstrzymano udostępnianie w Paperclip. Ponów w karcie projektu.'
         if success and 'paperclip' in job and isinstance(project, dict):
             job['share_registration'] = project.get('project_id')
     hold = False
@@ -2681,6 +2748,7 @@ def finish_engine_job(job: dict[str, Any], *, success: bool, message: str,
     # A confirmed failure can then move its own reservation out of the active slot.
     if 'share_registration' not in job:
         job.pop('paperclip', None)
+    job.pop('local_git', None)
     job.update(state='succeeded' if success else 'failed', message=message)
     if log:
         job['log'] = log
@@ -3073,6 +3141,7 @@ OPS = {'paperclip_admin_state': paperclip_admin_state, 'paperclip_admin_stop': p
        'extension_project_cards': extension_project_cards,
        'notification_snapshot': notification_snapshot, 'show_windows_notification': show_windows_notification,
        'status': status, 'service_status': managed_service_status, 'create': create, 'reveal': reveal,
+       'local_git_status': local_git_status, 'initialize_local_git': initialize_local_git,
        'engine_tool_status': engine_tool_status, 'engine_tool_action': engine_tool_action,
        'test_project_database': test_project_database, 'delete_project': delete_project,
        'update_config': update_config, 'update_full_config': update_full_config,
@@ -3082,7 +3151,8 @@ OPS = {'paperclip_admin_state': paperclip_admin_state, 'paperclip_admin_stop': p
        'public_ca_certificate': public_ca_certificate, 'install_wsl_ca': install_wsl_ca}
 
 
-PROJECT_WRITERS = {'create', 'delete_project', 'update_config', 'update_full_config', 'engine_tool_action'}
+PROJECT_WRITERS = {'create', 'delete_project', 'update_config', 'update_full_config', 'engine_tool_action',
+                   'initialize_local_git'}
 
 
 def handle(raw: bytes, *, serialize=False, owner_recovery=None, password_change=None) -> bytes | None:

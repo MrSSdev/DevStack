@@ -38,6 +38,7 @@ final class DevStackNotices
         '/api/config' => ['project', '/#/projects', 'Zapisano konfigurację Nginx', 'Zapis konfiguracji Nginx', true, 'project', true],
         '/api/config/full' => ['project', '/#/projects', 'Zapisano konfigurację Nginx', 'Zapis konfiguracji Nginx', true, 'project', true],
         '/api/projects/test-db' => ['project', '/#/projects', 'Sprawdzono połączenie z bazą', 'Test połączenia z bazą', false, 'project', true],
+        '/api/projects/local-git' => ['project', '/#/projects', 'Utworzono lokalne repozytorium Git', 'Inicjalizacja Git', false, 'project', true],
         '/api/engines/:engine' => ['installer', '/#/projects', 'Operacja instalatora', 'Operacja instalatora', true, 'project', false],
         '/api/services/control' => ['service', '/#/dashboard', 'Polecenie usługi przyjęte', 'Sterowanie usługą', true, 'none', false],
         '/api/services/autostart' => ['settings', '/#/dashboard', 'Zapisano autostart usługi', 'Zapis autostartu usługi', false, 'none', false],
