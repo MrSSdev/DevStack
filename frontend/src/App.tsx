@@ -2,7 +2,7 @@ import { Children, cloneElement, isValidElement, useCallback, useEffect, useId, 
 import {
   Activity, ArrowLeft, ArrowRight, Check, ChevronRight,
   Copy, Database, ExternalLink, FileCode2, FolderCode, Pencil, ChevronDown, ChevronUp,
-  Github, LayoutDashboard, LockKeyhole, LogOut, Mail, Menu, Moon, Plus, RefreshCw,
+  LayoutDashboard, LockKeyhole, LogOut, Mail, Menu, Moon, Plus, RefreshCw,
   Search, Settings2, ShieldCheck, Sun, Trash2, X,
 } from 'lucide-react'
 import brandIcon from '@/assets/devstack.svg'
@@ -682,7 +682,7 @@ export function App() {
         <p className="px-3 pb-2 pt-5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Rozszerzenia</p>
         {extensionMenus.map(item=><button key={item.id} type="button" aria-current={extensionId===item.id?'page':undefined}
           onClick={()=>go(`extensions/${item.id}`)} className={linkStyle(extensionId===item.id)}>
-          {item.menu.icon==='github'?<Github/>:<ExtensionIcon name={item.menu.icon}/>}{item.menu.label}
+          <ExtensionIcon name={item.menu.icon}/>{item.menu.label}
         </button>)}
       </nav>}
       <p className="px-3 pb-2 pt-5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">System</p><button onClick={()=>go('settings')} className={linkStyle(view==='settings')}><Settings2 className="size-4"/>Ustawienia</button>

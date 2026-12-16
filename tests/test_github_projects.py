@@ -65,7 +65,8 @@ class ProjectTests(unittest.TestCase):
         self.mock(sessions, 'paperclip_run', return_value=self.marker)
 
     def start(self):
-        self.records[self.sid] = dict(state='running', request=self.request, paperclip_binding=self.cap['binding'])
+        self.records[self.sid] = dict(state='running', invocation='3' * 32, request=self.request,
+                                      paperclip_binding=self.cap['binding'])
         self.gate = self.mock(gate, 'read', return_value={'mode': 'open'})
         self.mock(admin, 'live_worker', return_value=True)
         self.mock(owner, 'controller_runtime', return_value=(Path('/synthetic'), {}))
@@ -150,6 +151,60 @@ class ProjectTests(unittest.TestCase):
             projects.authorize(scope, 101, True)
         self.assertEqual(self.api('approval', **args)['state'], 'error')
         self.assertEqual(self.install.call_count, 3)
+
+    def test_transient_registry_contention_rechecks_current_project(self):
+        self.save((101, 'read'))
+        scope = self.start()
+        sessions.registry_lock.side_effect = [BlockingIOError(), nullcontext()]
+        with patch.object(sessions.time, 'sleep') as pause:
+            projects.authorize(scope, 101, False)
+        pause.assert_called_once()
+        self.install.assert_called_once()
+
+    def test_withdrawal_while_waiting_does_not_authorize_stale_scope(self):
+        self.save((101, 'write'))
+        scope = self.start()
+        sessions.registry_lock.side_effect = [BlockingIOError(), nullcontext()]
+        with patch.object(sessions.time, 'sleep', side_effect=lambda _: self.files.pop(self.key + '.policy')) as pause:
+            with self.assertRaises(PermissionError):
+                projects.authorize(scope, 101, True)
+        pause.assert_called_once()
+        self.install.assert_not_called()
+
+    def test_busy_registry_has_a_deadline(self):
+        self.save((101, 'read'))
+        scope = self.start()
+        sessions.registry_lock.side_effect = BlockingIOError()
+        with patch.object(sessions.time, 'monotonic', return_value=0) as clock, patch.object(
+                sessions.time, 'sleep', side_effect=lambda _: setattr(clock, 'return_value', 10)) as pause:
+            with self.assertRaises(PermissionError):
+                projects.authorize(scope, 101, False)
+        pause.assert_called_once()
+        self.install.assert_not_called()
+
+    def test_native_stdio_pending_notice_while_starting(self):
+        self.save((101, 'ask'))
+        scope = self.start()
+        entry = self.records[self.sid]
+        entry['state'] = 'starting'
+        with self.assertRaisesRegex(PermissionError, 'AWAITING'):
+            projects.authorize(scope, 101, True)
+        pending = self.api()['pending']
+        before = deepcopy(self.files)
+        admin.live_worker.reset_mock()
+        self.assertEqual([x['id'] for x in projects.notifications()], [pending['id']])
+        admin.live_worker.assert_not_called()
+        self.assertEqual(self.files, before)
+        for change in (dict(invocation=None), dict(state='stopping')):
+            with patch.dict(entry, change):
+                self.assertFalse(projects.notifications())
+        for change in (dict(mode='other'), dict(run_id=str(uuid4()))):
+            with patch.dict(self.marker, change):
+                self.assertFalse(projects.notifications())
+        admin.live_worker.return_value = False
+        self.assertEqual(self.api('approval', id=pending['id'], revision=pending['revision'],
+                                  allow=True)['state'], 'error')
+        self.install.assert_not_called()
 
     def test_expiry_denial_no_reprompt_and_read_only(self):
         self.save((101, 'read'), (202, 'ask'))

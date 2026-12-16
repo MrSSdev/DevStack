@@ -186,8 +186,12 @@ def check(context, sid, repo_id, write):
 def authorize(scope, repo_id, write):
     # No remote traffic under the registry lock. The relay repeats this
     # check after minting, before transmission and before returning data.
+    from paperclip_pc01 import REGISTRY_WAIT_SECONDS
+
     try:
-        with sessions.registry_lock(blocking=False):
+        # A Git transfer needs several checks. Wait only for the registry,
+        # then read the current grant from scratch. Never retry a transfer.
+        with sessions.native_registry_lock(time.monotonic() + REGISTRY_WAIT_SECONDS):
             context = project(scope['slug'])
             sid = scope['session_id']
             participant = store.read(context.key + '.participant')
@@ -229,18 +233,22 @@ def reply(context, data):
 
 def notifications():
     """Cheap snapshot only. The panel separately checks the live receipt."""
+    from paperclip_native_exec import MODE
+
     if not store.ROOT.exists() or not (store.read(store.CONNECTION) or {}).get('verified'):
         return []
     notices = []
     for sid, entry in admin.hot_records().items():
         key = entry['request']['project_id']
-        if not key or entry['state'] != 'running':
+        # Native stdio workers can stay in starting. Only check() after live()
+        # can publish a pending request for this exact session and run.
+        if not key or entry['state'] not in ('starting', 'running') or entry['invocation'] is None:
             continue
         row = store.read(key + '.decision')
         if (row and row['state'] == 'pending' and row['session_id'] == sid
                 and row['request']['created_at'] <= clock() < row['request']['expires_at']):
             marker = sessions.paperclip_run(sessions.DurableSession(sessions.SESSION_STATE, sid, entry))
-            if marker and row['run_id'] == marker['run_id']:
+            if marker and marker['mode'] == MODE and row['run_id'] == marker['run_id']:
                 notices.append(dict(id=row['request']['id'], slug=row['slug'], stamp=row['stamp']))
     return notices
 

@@ -25,6 +25,14 @@ LOCAL = 'e2-mail-fixture'
 CONTEXT = 'e2-context-fixture'
 
 
+def check_menu_icons(page):
+    menu = page.get_by_role('navigation', name='Rozszerzenia')
+    expect(menu.get_by_role('button', name='GitHub', exact=True).locator('svg')).to_be_visible()
+    sizes = page.locator('#main-navigation nav button > svg').evaluate_all(
+        'icons => icons.map(icon => [icon.clientWidth, icon.clientHeight])')
+    assert sizes and all(size == [16, 16] for size in sizes), sizes
+
+
 def dismiss_notifications(page, *, retry=None):
     # Finish each batch before a modal moves the live toast host or a new
     # operation changes the stack. A loading card must finish on its own.
@@ -608,6 +616,7 @@ def exercise(browser):
         mobile_page = mobile.new_page()
         mobile_page.goto(ORIGIN + '/#/projects')
         mobile_page.get_by_role('button', name='Otwórz menu').tap()
+        check_menu_icons(mobile_page)
         mobile_page.get_by_role('button', name='Tools').tap()
         expect(mobile_page.get_by_role('heading', name='DevStack Tools', exact=True)).to_be_visible()
         expect(mobile_page.locator('html')).to_have_class(re.compile('dark'))
@@ -636,6 +645,7 @@ def exercise(browser):
     expect(menu.get_by_role('button', name='Tools', exact=True)).to_have_count(0)
     for label in ('Paperclip', 'Qwen', 'GitHub'):
         expect(menu.get_by_role('button', name=label, exact=True)).to_be_visible()
+    check_menu_icons(page)
     expect(page.get_by_text('Rozszerzenie nie jest zainstalowane.')).to_be_visible(timeout=20000)
     menu.get_by_role('button', name='GitHub', exact=True).click()
     expect(page.get_by_text(re.compile('GitHub App wymaga lokalnej konfiguracji'))).to_be_visible()
