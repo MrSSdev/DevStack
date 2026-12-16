@@ -134,7 +134,7 @@ activation receipt require explicit confirmation. No task is replayed.
 - [Troubleshooting](docs/TROUBLESHOOTING.md)
 - [Security](SECURITY.md)
 - [Current project access and isolation decisions](docs/PROJECT-ISOLATION-AI.md#current-paperclip-decisions)
-- [GitHub in Paperclip, MCP permissions and terminal Git](docs/PAPERCLIP-GITHUB.md)
+- [Local Git, GitHub CLI and the proposed project service](docs/PAPERCLIP-GITHUB.md)
 - [DevStack Tools and project cards](docs/EXTENSIONS.md#project-cards)
 
 Use DevStack for trusted local development. Keep credentials, certificate keys and backups private.

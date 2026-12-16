@@ -1,10 +1,57 @@
-# GitHub in Paperclip on DevStack Native
+# Local Git and GitHub on DevStack Native
 
-Assessment for [#232](https://github.com/MrSSdev/DevStack/issues/232) and [#233](https://github.com/MrSSdev/DevStack/issues/233), 16 December 2026. Applies to the deployed Paperclip tree `d9afd1d`. No new provider patch, DevStack panel, credential store or approval service is approved by this assessment.
+Assessment for [#232](https://github.com/MrSSdev/DevStack/issues/232) and [#233](https://github.com/MrSSdev/DevStack/issues/233), 16 December 2026. Applies to Paperclip `d9afd1d` and DevStack Core `6b48c28`. Remote access for agents remains unimplemented.
 
-**Recommendation.** Keep GitHub disconnected from the working team pending a scoped test. Evaluate Paperclip's built-in **Connect your own MCP server** with the official GitHub endpoint in an isolated test organization first. The branded GitHub connection can trigger a terminal credential requirement that the installed provider cannot meet. A successful connection test alone would miss this failure.
+**Owner decision.** Use standard Git and the official GitHub CLI as the primary tools. Assess GitHub as an optional service in the existing DevStack Tools card. Paperclip still assigns work. GitHub enforces repository policy. There is no dependency on Paperclip Cloud or its terminal broker. Keep any independent Paperclip connection disabled for the team until the same project restrictions can be demonstrated through that path.
 
-## What is available
+## What standard tools cover
+
+| Need | Existing mechanism | Missing evidence |
+| --- | --- | --- |
+| Local development | Git in the registered checkout supports init, branches, history, diff, editing, commits and tags. Native Codex has a terminal. The separate Qwen Process tool set has no general shell. | Explicit setup, local author and file selection. Confirm persistence between assigned tasks. |
+| History synchronization | Git HTTPS supports clone, fetch, pull and push. | Enforce the repository grant and confirm the same commit locally, at the remote branch and at the PR head before merge. |
+| Collaboration | [GitHub CLI](https://cli.github.com/manual/) supports Issues, PRs, reviews, checks, merge, workflow runs, logs and releases. Official [gh api](https://cli.github.com/manual/gh_api) covers additional REST and GraphQL operations such as review replies. | Check each operation with the actual installation identity. Separate required reviewers must still satisfy GitHub rules. An agent's review within Paperclip does not grant GitHub approval. |
+| Multiple repositories | Ordinary separate checkouts can live inside one registered project. The same remote can be used by multiple projects with independent local histories. | The entire workspace has one local file profile. A remote read-only grant prevents remote writes. It cannot independently make part of a writable checkout read-only. Never mount another project's directory. |
+
+On the ASUS, Git 2.53.0 and gh 2.46.0 were present. In a clean temporary home all 22 selected gh help pages were available, including log download, merge with an expected head and release with a verified tag. Temporary, file-only Git tests confirmed preservation of untracked files, matching commit IDs after push and clone, refusal of a nonempty clone destination and fetch without changing the current branch. A separate checkout validation accepted independent copies and rejected external hardlinks. These checks used no GitHub credentials or live agent.
+
+## Why configuration alone is insufficient
+
+- [The current service limit](../daemon/paperclip_project_cap.py#L414-L419) accepts combinations of four services for Developer only. It has no repository IDs, per-repository rights or approval mode. Seven local fixture checks on Core bdc1d46 and 6b48c28 covered the service combinations, limits, checkout structure, transport and restart evidence. The [package relay](../daemon/project_workspace.py#L120-L138) admits selected anonymous archives. It cannot transport authenticated Git or arbitrary API requests. The [executor](../daemon/project_executor.py#L265-L324) has an isolated home.
+- A [fine-grained personal token](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens) limits repositories and permissions but has no DevStack run lifecycle. A global login, forwarded SSH agent or common environment variable cannot represent different rights on the same repository in two projects. A [gh environment token](https://cli.github.com/manual/gh_help_environment) authenticates commands. It does not enforce task approval.
+- A [GitHub App installation](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation) supports HTTP Git, REST and GraphQL. GitHub can [narrow an installation token](https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app) to explicit repository IDs and a permission set. Omitting either restriction defaults to installation access along that dimension. Permissions apply to the set as a whole. Separate unlike scopes and never request an empty or unconfirmed set. Tokens expire after an hour and support [early revocation](https://docs.github.com/en/rest/apps/installations#revoke-an-installation-access-token). GitHub does not bind them to a DevStack permit or Paperclip issue, or to an individual branch, PR or release. A single app identity cannot supply an independent required reviewer for its own PR.
+- GitHub [job log downloads](https://docs.github.com/en/rest/actions/workflow-jobs#download-job-logs-for-a-workflow-run) redirect to a short-lived URL. GraphQL can involve several repositories. Domain allowlists alone cannot prove repository scope, including for public reads. The same applies to remote MCP calls made outside the project. Without a verified enforcement point these operations must stay unavailable.
+
+## Smallest proposal for review
+
+1. Use one GitHub App installation per GitHub resource owner as needed, with selected repositories and no bypass rights. The installation belongs to GitHub. DevStack assignments remain independent of Paperclip organizations, agents and models. Keep any signing material outside the execution account. The owner approved a dedicated test app restricted to disposable repositories. Confirmation in the GitHub account is still required. Do not copy host login data or rely on GitHub Actions runners as project executors.
+2. Extend the existing project service decision with the stable local project ID, numeric GitHub repository IDs and rights per relationship. Offer no access, read-only or read and write, with automatic or confirmed writes. The service limit must bind the exact revision and repository set. Removing one repository, narrowing access or switching to confirmation must invalidate previous authority even if the service name is unchanged. For a read-only local profile any future remote service must be read-only and explicitly supported. Do not turn on the four Developer services for that profile.
+3. Add a narrow trusted transport for Git HTTPS and GitHub API calls to the existing session lifecycle. Use official GitHub authorization and existing clients. Keep credentials and outbound access confined to approved operations. Check the current binding, running task, service revision, repository and approved scope before use. Validate REST, GraphQL, redirects and cancellation separately. If this would require a second Git implementation, arbitrary network access, a full GitHub API proxy or broader credentials, stop at the feasibility test. No such component is deployed.
+4. Reuse the [protected Native run record](../daemon/paperclip_native_postdrain.py#L144-L181) with company, issue, run, task, lease, project, generation and boot. An issue ID alone can also occur in projectless chat. Deny missing projects and unassigned repositories. [Returning to a permit](../daemon/project_executor_sessions.py#L2244-L2285) can reuse its session and generation. Bind one decision to a visible set of repositories and rights for work in that task, with expiry and a live execution check. Ordinary commands within the approved scope need no further prompt. An approval for an entire repository write must never be described as branch-only approval.
+5. Show the pending scope in Tools. The [existing Windows notification](../scripts/windows-local-notification.ps1#L129-L168) may open the authenticated panel. Reading or dismissing it grants nothing. Confirm or deny through an administrator action with password authentication, panel origin and CSRF checks on the current request. Never block startup or hold a registry lock while waiting. Stop, revoke, completion and loss of continuity must retire pending decisions, active access and in-flight work before confirming cleanup. After confirmed cleanup and revalidation, [restart recovery](PAPERCLIP-PROJECT-CAP.md) issues a fresh idle permit for the same approved project scope. It must never restore a task-specific write approval or replay work. Completed remote writes remain.
+
+## Creation and later opt-in
+
+Keep the [existing project lifecycle](../daemon/devstackd.py#L2519-L2602), database selection, starter, hosting, HTTPS and domain handling. Reuse the choice in existing project details. Keep credentials out of the browser and installer. Do not change any existing repository or remote on upgrade.
+
+| Choice | Minimum behavior |
+| --- | --- |
+| No Git, default | Run the current flow. Leave any existing history alone. |
+| Local Git | Check the registered directory, parent repository and any separate Git metadata after installation and before enabling access. Initialize only on explicit request. Preserve untracked files. Avoid the Laravel installer's automatic staging and commit. |
+| New GitHub repository | Confirm owner, visibility and name. [Repository creation](https://docs.github.com/en/rest/repos/repos#create-an-organization-repository) needs separate GitHub authority. Use an empty remote, verify its ID and installation selection, review the first file set and workflows, then publish. Resolve ambiguous results before retrying. Never delete a successful local project on a remote failure. |
+| Existing GitHub repository | Determine whether history exists before scaffolding. Clone populated repositories into an empty location. Do not overlay a framework starter or run imported scripts automatically. Plain directory registration does not provide [Native admission](../daemon/project_registered_executor.py#L256-L275). A qualifying import needs isolated HTTPS and verified Laravel and database readiness. |
+
+For later opt-in check the working tree and remote identity again. Preserve existing remotes and divergent histories pending an explicit choice. Do not reset, force-push or auto-merge. The current [project catalogue client](../daemon/paperclip_projects.py#L112-L116) sends a name and idempotency key. Paperclip's repository selections identify workspaces but do not grant credentials.
+
+## Required live acceptance
+
+Use disposable code and documentation repositories and a real Native assignment. Verify clone, branch, edit, test, commit, push, PR, independent review, reply, CI logs, protected merge, pull, Issues, tag and release. Exercise the same remote from separate projects with different rights. Verify projectless denial, read-only denial, changed scope, expired and denied approval, Stop and revoke during use, stale mappings and restart. Confirm actual GitHub state after each decision. Keep both issues open until all criteria have evidence.
+
+## Earlier Paperclip connector assessment
+
+The ASUS enrollment endpoint reported `configured=false` and `status=not_configured`. The managed `github.code` method is filtered by available Paperclip Cloud Connector profiles. A generic remote MCP test is optional and cannot establish terminal Git readiness.
+
+### Available connector methods
 
 The local Board API returned only `mcp-key` for GitHub in both active organizations. Neither had a GitHub connection. Both reported zero hidden connections. The definition in `packages/shared/src/app-definitions/github.json` includes managed OAuth via `github.code`, but the running gallery did not offer that profile. The available method uses a personal access token in Paperclip and the [official remote MCP server](https://github.com/github/github-mcp-server/blob/main/docs/remote-server.md).
 
@@ -19,7 +66,7 @@ The local Board API returned only `mcp-key` for GitHub in both active organizati
 | Revocation | The gateway rechecks tool access and connection state. A Paperclip rule change, ending a gateway session, revoking the GitHub credential and withdrawing a DevStack permit are distinct operations. Never assume one revokes all others. Completed remote writes remain. |
 | GitHub policy | Test with a principal without bypass privileges. Verify required reviews and checks, forbidden direct pushes and blocked merges under the repository's [protected branches](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches) and [rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets). No live enforcement claim is made here. |
 
-## Why a task can fail before the first tool call
+### Why a task can fail before the first tool call
 
 Paths below are relative to the pinned Paperclip source. The relevant five server chunks and the DevStack Native worker were compared byte for byte with the installed runtime.
 
@@ -30,10 +77,10 @@ Paths below are relative to the pinned Paperclip source. The relevant five serve
 
 For generic connections the default configuration sets `unverifiedServer: true` and `quarantineNewEntries: false`. Check how policy handles newly discovered tools as well as today's list. The assigned-tool path described here concerns ordinary Native tasks. The special `nativeReview` path and the separate Qwen Process adapter require their own verification.
 
-## Evidence and remaining acceptance
+### Connector evidence
 
 On the ASUS, 358 pinned server tests across eight suites and 104 policy and access tests passed using local fixtures. Another 17 selected gateway cases passed, including GitHub reachability, organization boundaries and session revocation. The other 113 cases in that suite were outside the selection. Eleven selector and condition cases matched expectations for two projects, two repositories, different issues, no project, missing arguments and different tools. With a synthetic broker and the installed provider's declared capabilities, preparation stopped before provider dispatch both with and without a project. With GitHub unconfigured no broker was produced. The generic form and connection selector were checked without a credential or network request.
 
 No live GitHub account was linked. These results do not prove private reads, write, push, PR, merge, effective revocation or matching of a stale DevStack mapping. In a separate acceptance, start with a test identity limited to selected disposable repositories and read access. Check a real Native assignment, an unrelated project and projectless chat. Confirm denial of unassigned repositories and writes before enabling any test writes. Verify the review card, changed arguments, branch rules, removal of access during a run and behavior after local revocation. Check the actual remote state after each decision. Keep terminal Git authentication out of this MCP test.
 
-No DevStack code is needed to evaluate that path. If local revocation must immediately govern every remote call, a supported per-call check of the current mapping and authorization would first have to be demonstrated. For authenticated terminal Git, require compatible upstream provider support and a way to enforce the chosen write policy. Keep both paths disabled where these conditions cannot be established.
+Another 139 repository and workspace tests and 44 launcher tests passed locally. An independent MCP connection would require a supported per-call check of the current mapping and authorization. Keep it disabled where those conditions cannot be established. The proposed Git and gh path above does not require the Paperclip GitHub broker.
