@@ -31,17 +31,26 @@ the fixed pilot are outside this path.
    journal entry, exact cap and checkout identity. Explicit confirmation
    of an identical idle grant can record the receipt without replacing the
    permit. A missing or invalid receipt cannot authorize restoration.
-2. At Core startup, only a previously authorized idle session with matching
-   evidence and no run or remaining worker qualifies. A same-boot restart
+2. At Core startup an idle grant requires matching evidence and no
+   remaining worker. For a starting or running Native or Qwen session,
+   Core compares the original authorization, marker, binding and cap revision.
+   It records the run ID and expected terminal record in the same protected
+   receipt before Stop. This pending state cannot issue a permit. A same-boot restart
    requires its original positive permission. A cold boot requires the old
    permission to be absent. The old generation remains terminal with
-   `controller-restarted`. Only confirmed cleanup allows a settled receipt.
+   `controller-restarted`. For an interrupted run the exact ledger entry must
+   confirm `stopped` for that run, session and generation, with the invocation
+   marker cleared. An uncertain owner or incomplete drain blocks restoration.
 3. Core checks that the enrolled operator can still see the exact
    organization and project through the Paperclip catalogue. It never
    creates a project or changes a mapping here. The controller rechecks
    local admission, the current binding and cap revision, the registered
    checkout, hosting and all selected services. Temporary unavailability
    can defer one project's check without extending another project's scope.
+   Core scans for missed receipts again at intervals of at least 15 seconds
+   after reconciliation. It preserves delayed checks and skips an explicitly
+   rejected digest for the life of the daemon. A missing policy file during
+   startup never authorizes issuance and does not by itself withdraw consent.
 4. The controller verifies the settled receipt again under its normal
    activation locks. An outstanding permit, an unfinished session or
    uncertain cleanup blocks replacement. A successful check creates one
