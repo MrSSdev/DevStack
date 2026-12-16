@@ -119,8 +119,8 @@ For conversations, open Agent Chat in Paperclip. For changes to a checkout,
 assign a task in the linked Paperclip project.
 
 After restarting WSL or Core, check access in **DevStack Tools → Paperclip**.
-Core can [restore a previously activated idle grant](docs/PAPERCLIP-ADMIN.md#after-a-wsl-restart)
-after verifying the same project and scope. Older grants without an
+Core can [restore a previously activated grant](docs/PAPERCLIP-ADMIN.md#after-a-wsl-restart)
+after verifying cleanup, the same project and scope. Older grants without an
 activation receipt require explicit confirmation. No task is replayed.
 
 ## Documentation
@@ -134,6 +134,7 @@ activation receipt require explicit confirmation. No task is replayed.
 - [Troubleshooting](docs/TROUBLESHOOTING.md)
 - [Security](SECURITY.md)
 - [Current project access and isolation decisions](docs/PROJECT-ISOLATION-AI.md#current-paperclip-decisions)
+- [GitHub in Paperclip, MCP permissions and terminal Git](docs/PAPERCLIP-GITHUB.md)
 - [DevStack Tools and project cards](docs/EXTENSIONS.md#project-cards)
 
 Use DevStack for trusted local development. Keep credentials, certificate keys and backups private.
