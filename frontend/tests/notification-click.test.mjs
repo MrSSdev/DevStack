@@ -9,7 +9,7 @@ import ts from 'typescript'
 // Node 20/22 build or when native type stripping is disabled).
 const clientSource=readFileSync(new URL('../src/lib/notification-client.ts',import.meta.url),'utf8')
 const compiled=ts.transpileModule(clientSource,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText
-const { notificationClickId, notificationRouteHash, notificationProjectRoute, protocolLaunchHash, readNoticeOnClose, notificationClient, notificationDismissed } =
+const { notificationClickId, notificationRouteHash, notificationProjectNotice, githubNoticeTarget, protocolLaunchHash, readNoticeOnClose, notificationClient, notificationDismissed } =
   await import('data:text/javascript;base64,'+Buffer.from(compiled).toString('base64'))
 
 const base='https://devstack.test'
@@ -79,13 +79,24 @@ test('Windows project clicks resolve only the matching authenticated approval no
   const hash='#/projects?notice='+opened
   const item={id:opened,category:'project',kind:'info',route:'/#/project/site-docs'}
   const unrelated={...item,id:other,route:'/#/project/other'}
-  assert.equal(notificationProjectRoute(opened,[unrelated,item],hash),item.route)
+  assert.equal(notificationProjectNotice(opened,[unrelated,item],hash),item)
   for(const rows of [[],[unrelated],[item,item],[{...item,category:'mail'}],[{...item,kind:'success'}],
     ...['/#/projects','/#/project/../other','/#/project/site?x=1','https://example.invalid/'].map(route=>[{...item,route}])]){
-    assert.equal(notificationProjectRoute(opened,rows,hash),undefined)
+    assert.equal(notificationProjectNotice(opened,rows,hash),undefined)
   }
   for(const next of ['#/projects','#/settings','#/projects?notice='+other,'#/project/other?notice='+opened,hash+'&x=1']){
-    assert.equal(notificationProjectRoute(opened,[item],next),undefined)
+    assert.equal(notificationProjectNotice(opened,[item],next),undefined)
+  }
+})
+
+test('only the authenticated GitHub event targets the section, including Windows PWA clicks',()=>{
+  const opened='op-'+'c'.repeat(32)
+  const item={id:opened,category:'project',kind:'info',section:'github',route:'/#/project/site-docs'}
+  const hash=protocolLaunchHash('#/protocol?uri='+encodeURIComponent('web+devstack://open/projects?notice='+opened))
+  assert.deepEqual(githubNoticeTarget(notificationProjectNotice(opened,[item],hash)),{slug:'site-docs',id:opened})
+  for(const change of [{section:undefined},{section:'browser'},{category:'service'},{kind:'success'},
+    {id:'job-'+'c'.repeat(32)},{route:'/#/projects'},{route:'/#/project/other?github'},{route:'https://example.com/'}]){
+    assert.equal(githubNoticeTarget({...item,...change}),undefined)
   }
 })
 

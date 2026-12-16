@@ -22,6 +22,8 @@ Use ordinary Git HTTPS and `gh api repos/OWNER/REPOSITORY/...` from the project.
 
 The first write in confirmation mode returns a pending response. Open the notification on Windows or the project card. Review the issue, execution window and **all** listed repositories set to ask in this project. Approval covers repository writes in that set, including publishing and merge where GitHub allows them. It is not limited to one branch. Reject or approve once in the panel. Retry the pending command only after approval. DevStack does not replay commands or hold the project registry while waiting. A new execution, different session, changed revision, closure of the gate or expiry invalidates the authorization. The maximum is one hour within the lifetime of a single run. Closing a notification grants nothing.
 
+Windows receives a generic project notification with an opaque journal ID. After login the panel uses its own history to open the corresponding project and expand **DevStack Tools → GitHub**. The notification bell and the in-app toast use the same destination. A deleted or unknown event leaves the Windows link at the project list. An old request cannot silently select a newer one. Opening a notification never approves a write.
+
 The relay supports Git Smart HTTP and [repository-scoped REST operations](../daemon/github_transport.py). Use explicit `page` and `per_page` for long lists. Generic GraphQL, arbitrary redirects and administration are outside this contract. Some high-level gh commands depend on GraphQL. Use the equivalent explicit REST resource where available. Contents, issues and pull requests are writable only with project permission. Actions, checks and statuses are read-only, including in write mode. Workflow changes require additional GitHub permission and are not part of this grant. Git transfers and responses are bounded to 32 MiB each, API request bodies to 1 MiB. An ambiguous remote write must be reconciled on GitHub before another attempt. Stop cannot undo a write already accepted by GitHub.
 
 The two private acceptance repositories returned successful Git discovery and REST reads. The dedicated App also read an Actions job log and a run archive through the approved log redirect without forwarding GitHub credentials to storage. This check used the service directly. The test account returned HTTP 403 for private branch protection and rulesets, so enforcement of those policies remains unverified. Keep both repositories private.
@@ -42,10 +44,12 @@ Replace the example owner, repository and branch with the assigned values. An in
 
 | What the client reports | What to check |
 | --- | --- |
-| `DEVSTACK AWAITING APPROVAL` | Check the pending scope for this task in Tools. The write has not been submitted. After explicit approval, repeat only that command in the same execution. |
+| `DEVSTACK AWAITING APPROVAL` | Keep this execution open while the owner decides in Tools. Ending it invalidates the request. For a push, wait briefly and check the same remote and ref with `git push --dry-run` within a bounded wait. Publish once only after the check succeeds. For API writes, wait for explicit confirmation. Stop on denial or expiry. |
 | `DevStack denied this GitHub operation` | Check the project's current scope, session, approval and operation. An unconfirmed permission check also denies access. A Git fetch can use HTTP POST with read-only authority. |
 | `GitHub refused this operation` | GitHub rejected the request. Check the installation permissions, repository rules and current remote state. |
 | Unconfirmed write, network interruption or Stop | Check the branch head or resource on GitHub before deciding on a new operation. Neither DevStack nor the relay automatically resubmits the write. |
+
+A bare HTTP 403 or Git exit code 128 does not identify a pending approval. The local service gives waiting instructions only when it explicitly reports a pending decision before sending the operation. The relay includes this guidance in its response to Git and `gh api`. Some clients may show only the status. No additional Paperclip skill or terminal permission is required.
 
 [Core #311](https://github.com/MrSSdev/DevStack/pull/311) gives each authorization check the existing Native registry wait limit. After acquiring the lock it checks the current project, grant and run again. A Native stdio worker with a recorded invocation can still be in the starting state. The collector includes pending decisions for that exact run. The panel verifies a live session before accepting a decision.
 

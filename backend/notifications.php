@@ -241,7 +241,9 @@ final class DevStackNotices
         $result = ['id'=>$row['id'],'category'=>$row['category'],'title'=>$row['title'],
             'description'=>$row['description'],'route'=>$row['route'],'kind'=>$row['kind'],
             'created'=>(int)$row['created'],'updated'=>(int)$row['updated'],'unread'=>(bool)$row['unread']];
-        if (preg_match('~^instruction:([a-f0-9]{32})$~D', $row['revision'], $match)) {
+        if ($row['revision'] === 'github-request') {
+            $result['section'] = 'github';
+        } elseif (preg_match('~^instruction:([a-f0-9]{32})$~D', $row['revision'], $match)) {
             $result['receipt'] = $match[1];
         }
         return $result;

@@ -309,6 +309,9 @@ $events = $sync->poll($a);
 $byId = array_column($events['items'],null,'id');
 check_notice(count($byId)===2 && $byId[$accepted]['receipt']===$receipt && $byId[$terminal]['receipt']===$receipt,
     'Terminal event correlates with exactly one acknowledgement');
+check_notice($byId[$accepted]['category']==='project' && $byId[$accepted]['kind']==='info' &&
+    $byId[$accepted]['route']==='/#/project/webapp' && !array_key_exists('section', $byId[$accepted]),
+    'An ordinary project info notice does not open a specific section');
 check_notice($byId[$terminal]['kind']==='success' && $byId[$terminal]['title']==='Automatyczne instrukcje wyłączone' &&
     $byId[$terminal]['description']==='Projekt testowy' && $byId[$terminal]['route']==='/#/project/webapp',
     'Verified successful project result uses the registry name and route');
@@ -363,12 +366,15 @@ check_notice($native['payload']===['id'=>$request['id'],'category'=>'project','k
 $clicked = $github->poll($a, true, $request['id']);
 check_notice(count($clicked['items'])===1 && !$clicked['items'][0]['unread'] && !$clicked['toast'] &&
     $clicked['items'][0]['route']==='/#/project/private-project' &&
+    ($clicked['items'][0]['section'] ?? null)==='github' && !array_key_exists('revision', $clicked['items'][0]) &&
     !str_contains($clicked['items'][0]['description'], $request['slug']),
-    'Opening the notice marks it read and routes to the project without a decision');
+    'Opening the notice marks it read and identifies the GitHub section without a decision');
 $github->mutate('delete', $request['id']);
 $github->observeGitHubRequests([$request, $otherRequest]);
-check_notice($github->claimPush(time()-60)===null && array_column($github->poll($a)['toast'],'id')===[$otherRequest['id']],
-    'A live panel receives only the new request');
+check_notice($github->claimPush(time()-60)===null, 'A live panel suppresses native delivery');
+$toasts = $github->poll($a)['toast'];
+check_notice(array_column($toasts,'id')===[$otherRequest['id']] && ($toasts[0]['section'] ?? null)==='github',
+    'A live panel receives only the new request with its GitHub section');
 $github->leave($a);
 $github->mutate('clear');
 $github->observeGitHubRequests([$request, $otherRequest]);
@@ -382,6 +388,7 @@ foreach (['connect','disconnect','project','approval'] as $action) {
         ['message'=>'private-message','form'=>['url'=>'private-url']], $b);
 }
 $items = $github->poll('',false)['items'];
-check_notice(count($items)===4 && !str_contains(json_encode(array_column($items, 'description')), 'private-') &&
+check_notice(count($items)===4 && array_column($items, 'section')===[] &&
+    !str_contains(json_encode(array_column($items, 'description')), 'private-') &&
     !str_contains(json_encode(array_column($items, 'title')), 'private-'), 'GitHub operations use fixed journal text');
 echo "Notification journal, durable receipts, deletion, deduplication, presence and delivery policy: OK\n";

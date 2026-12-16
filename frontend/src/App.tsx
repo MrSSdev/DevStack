@@ -20,7 +20,7 @@ import { frameworkWebroot, resolveInstallerFields, type InstallerField, type Ins
 import { resolveProjectIdentity, projectIdentityPayload, type ProjectIdentityDraft } from '@/lib/project-identity'
 import { MailInbox } from '@/components/mail-inbox'
 import { NotificationCenter, NotificationSettings, useNotificationCenter } from '@/components/notification-center'
-import { isNoticeRoute, notificationClient, notificationRouteHash, readNoticeOnClose, renewNotificationClient } from '@/lib/notification-client'
+import { githubNoticeTarget, type GitHubNotice, type Notice, isNoticeRoute, notificationClient, notificationRouteHash, readNoticeOnClose, renewNotificationClient } from '@/lib/notification-client'
 import { PageHeader } from '@/components/page-header'
 import { DeploymentFooter } from '@/components/deployment-footer'
 import { ExtensionIcon, ExtensionView, type ExtensionNav } from '@/components/extension-view'
@@ -172,8 +172,12 @@ export function App() {
   const [caInfoError,setCaInfoError]=useState(false)
   const [copyingWslCa,setCopyingWslCa]=useState(false)
 
-  function navigateNotice(route:string){
+  const [githubNotice,setGithubNotice]=useState<GitHubNotice>()
+  const handledNotice=useCallback((notice:GitHubNotice)=>setGithubNotice(current=>current===notice?undefined:current),[])
+  function navigateNotice(item:Notice){
+    const {route}=item
     if(!isNoticeRoute(route))return
+    setGithubNotice(githubNoticeTarget(item))
     const hash=route.slice(1)
     if(window.location.hash!==hash)window.location.hash=hash
     else {setView(viewFromHash());setMailRoute(hash.match(/^#\/mail\/([A-Za-z0-9]{22})$/)?.[1]??'');const slug=hash.match(/^#\/project\/([a-z][a-z0-9-]{1,39})$/)?.[1];if(slug)setSelected(slug)}
@@ -323,6 +327,7 @@ export function App() {
       setDbSecret('')
       setMailRoute(hash.match(/^#\/mail\/([A-Za-z0-9]{22})$/)?.[1]??'')
       const slug=hash.match(/^#\/project\/([a-z][a-z0-9-]{1,39})$/)?.[1]
+      setGithubNotice(current=>current?.slug===slug?current:undefined)
       if(slug)setSelected(slug)
     }
     window.addEventListener('hashchange',syncRoute)
@@ -432,7 +437,7 @@ export function App() {
     closingSession.current=true;jobPresentation.current=null;activeEngineToast.current=null;setAwaitingEngineJob('');renewNotificationClient();toast.close()
     appliedServiceSequence.current=++serviceSequence.current
     setServiceStatusUnavailable(false)
-    setNavOpen(false);setAuthenticated(false);setDbSecret('');setProjectSearch('');setRulesDraft(null);setServer({services:{},projects:[],preferences:{theme:'light'}});setSelected('');setView('dashboard')
+    setGithubNotice(undefined);setNavOpen(false);setAuthenticated(false);setDbSecret('');setProjectSearch('');setRulesDraft(null);setServer({services:{},projects:[],preferences:{theme:'light'}});setSelected('');setView('dashboard')
   }
   useEffect(()=>{
     if(!authenticated||initializing)return
@@ -657,6 +662,7 @@ export function App() {
     catch {failLocal('Przeglądarka zablokowała schowek.')}
   }
   function go(next:View){
+    setGithubNotice(undefined)
     setView(next);setNavOpen(false);setDbSecret('');if(next==='mail')setMailRoute('')
     // Keep a selected project's in-memory detail view as-is. All other
     // views have stable, shareable hash URLs used by Windows Widgets.
@@ -697,7 +703,7 @@ export function App() {
       {extensionId==='qwen'&&<QwenView csrf={csrf}/>}
       {extensionId==='github'&&<GitHubView csrf={csrf}/>}
       {extensionId&&extensionId!=='local-ai'&&extensionId!=='qwen'&&extensionId!=='github'&&<ExtensionView key={extensionId} id={extensionId} csrf={csrf} revision={lastRefreshed?.getTime()??0} copy={value=>{void copy(value)}}/>}
-      {view==='project'&&current&&<ProjectExtensionCards slot="project-details" csrf={csrf} {...projectExtensions} sharing={sharing} name={current.name}/>}
+      {view==='project'&&current&&<ProjectExtensionCards slot="project-details" githubNotice={githubNotice} handledNotice={handledNotice} csrf={csrf} {...projectExtensions} sharing={sharing} name={current.name}/>}
       {view==='project'&&current&&!hasSection(projectExtensions.extensions,'project-details','paperclip')&&
         <SharingForm sharing={sharing} csrf={csrf} name={current.name} emergency/>}
       {view==='project'&&current&&gitAllowed&&projectExtensions.resolved&&!hasSection(projectExtensions.extensions,'project-details','github')&&
