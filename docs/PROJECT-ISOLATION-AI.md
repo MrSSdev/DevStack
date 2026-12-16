@@ -3,12 +3,27 @@
 ## Current Paperclip decisions
 
 The approved workflow in [#302](https://github.com/MrSSdev/DevStack/pull/302)
-and [#303](https://github.com/MrSSdev/DevStack/pull/303) uses Core `4c4e97d`
+and [#303](https://github.com/MrSSdev/DevStack/pull/303) shipped with Core `4c4e97d`
 and Tools 0.4.0. DevStack provides the environment and enforces the maximum
 access to each registered project. Paperclip manages organizations, agents,
 roles, models, instructions, internal permissions, conversations and tasks.
 Each adapter must stay within the same project limit. Availability of a tool
 does not require a model to use it or imply that its adapter supports it.
+
+The owner accepted [account recovery](https://github.com/MrSSdev/DevStack/issues/214#issuecomment-7771402983)
+without another reset, and [the tested update and rollback paths](https://github.com/MrSSdev/DevStack/issues/219#issuecomment-7771408009).
+The latter excludes a coordinated failure and restoration of all components including Windows.
+Observe normal Codex renewal in [#217](https://github.com/MrSSdev/DevStack/issues/217)
+without forcing expiry. Paperclip owns delegation. DevStack does not select a fallback model.
+Dot awaits a separate enrollment and conversation test. Future Retry work belongs
+to the native Paperclip contract.
+
+Project configuration files can be read within an approved checkout. Isolated
+processes have no general outbound network for private APIs. Use local endpoints
+or test doubles within the session. [#234](https://github.com/MrSSdev/DevStack/issues/234)
+adds no API permissions or credential store. [GitHub via Paperclip](PAPERCLIP-GITHUB.md)
+is under assessment. Local write permission and anonymous package downloads
+confer no authenticated remote access.
 
 | Superseded proposal | Current workflow |
 | --- | --- |
