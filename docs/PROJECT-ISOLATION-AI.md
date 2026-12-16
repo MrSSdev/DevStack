@@ -21,8 +21,8 @@ to the native Paperclip contract.
 Project configuration files can be read within an approved checkout. Isolated
 processes have no general outbound network for private APIs. Use local endpoints
 or test doubles within the session. [#234](https://github.com/MrSSdev/DevStack/issues/234)
-adds no API permissions or credential store. [GitHub via Paperclip](PAPERCLIP-GITHUB.md)
-is under assessment. Local write permission and anonymous package downloads
+adds no API permissions or credential store. [GitHub as a project service](PAPERCLIP-GITHUB.md)
+is under assessment. Native Paperclip MCP remains optional. Local write permission and anonymous package downloads
 confer no authenticated remote access.
 
 | Superseded proposal | Current workflow |
