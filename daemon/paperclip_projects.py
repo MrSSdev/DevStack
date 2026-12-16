@@ -61,8 +61,11 @@ class Board:
         self.context.load_verify_locations(cafile=panels.CA)
         self.token = None
 
-    def request(self, path, body=None, *, run_id=None):
+    def request(self, path, body=None, *, run_id=None, patch_issue=False):
         deadline = time.monotonic() + 3
+        if patch_issue:
+            require(run_id is not None and body is not None and path.startswith('issues/')
+                    and pc.UUID.fullmatch(path[7:]))
         headers = {'Accept': 'application/json', 'Origin': 'https://paperclip.local'}
         if run_id is not None:
             headers['X-Paperclip-Run-Id'] = pc.uuid(run_id)
@@ -77,7 +80,8 @@ class Board:
                 sock.settimeout(pc.admission_time_left(deadline))
                 connection.sock = self.context.wrap_socket(sock, server_hostname=panels.PAPERCLIP_NAME)
             connection.sock.deadline = deadline
-            connection.request('GET' if body is None else 'POST', '/api/' + path, body, headers)
+            method = 'PATCH' if patch_issue else ('GET' if body is None else 'POST')
+            connection.request(method, '/api/' + path, body, headers)
             with connection.getresponse() as reply:
                 require(reply.headers.get_all('X-DevStack-Paperclip-Route') == [self.route.witness], 'offline')
                 require(reply.status not in (401, 403), 'denied')

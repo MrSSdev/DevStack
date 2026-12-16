@@ -27,25 +27,75 @@ class ProcessContract(unittest.TestCase):
         self.rows = api_rows()
         self.rows[0].update(commit=self.board.route.commit)
         self.rows[1]['adapterConfig'] = dict(command=q.pc.COMMAND, args=q.ProcessAPI.arguments)
-        self.rows[-1].update(status='in_progress', **TASK)
+        self.rows[2]['invocationSource'] = 'assignment'
+        self.rows[2]['contextSnapshot']['wakeReason'] = 'issue_assigned'
+        self.rows[-1].update(status='in_progress', createdByUserId='operator', **TASK)
         self.board.request.side_effect = self.rows
         self.api = q.ProcessAPI(request())
 
     def test_exact_task_and_delivery_require_fresh_assignment_and_run_bound_receipt(self):
         binding, _ = self.api.assignment(initial=True)
         self.assertEqual(binding, (ISSUE, PROJECT))
-        receipt = dict(id=COMMENT, issueId=ISSUE, authorAgentId=AGENT, createdByRunId=RUN, body='verified')
+        body = 'Qwen · DevStack\n\nverified'
+        receipt = dict(id=COMMENT, issueId=ISSUE, authorAgentId=AGENT, createdByRunId=RUN, body=body)
+        updated = dict(id=ISSUE, companyId=COMPANY, projectId=PROJECT, status='in_review',
+                       assigneeUserId='operator', assigneeAgentId=None, comment=receipt)
         self.enterContext(patch.object(q.pc, 'peer_gone', return_value=False))
-        self.board.request.side_effect = [*self.rows, receipt]
+        self.board.request.side_effect = [*self.rows, updated]
         self.assertEqual(self.api.deliver(None, binding, 'verified'), COMMENT)
-        self.board.request.assert_called_with('issues/' + ISSUE + '/comments', {'body': 'verified'}, run_id=RUN)
+        self.board.request.assert_called_with('issues/' + ISSUE,
+                dict(status='in_review', assigneeUserId='operator', assigneeAgentId=None, comment=body),
+                run_id=RUN, patch_issue=True)
         self.board.authorize.assert_not_called()
-        self.board.request.side_effect = [*self.rows, dict(receipt, createdByRunId=OTHER)]
-        with self.assertRaises(q.pc.Refused):
-            self.api.deliver(None, binding, 'verified')
+        for invalid in [dict(comment=dict(receipt, createdByRunId=OTHER)), dict(projectId=OTHER),
+                        dict(status='done'), dict(assigneeUserId='other'), dict(comment=None)]:
+            self.board.request.side_effect = [*self.rows, {**updated, **invalid}]
+            with self.assertRaises(q.pc.Refused):
+                self.api.deliver(None, binding, 'verified')
         self.board.request.side_effect = [*self.rows[:-1], dict(self.rows[-1], executionRunId=OTHER)]
         with self.assertRaises(q.pc.Refused):
             self.api.deliver(None, binding, 'verified')
+
+    def test_workflow_owns_assignment_and_ambiguous_patch_is_never_retried(self):
+        self.rows[-1]['executionPolicy'] = {'stages': [{'type': 'review'}]}
+        self.board.request.side_effect = [*self.rows, TimeoutError()]
+        with patch.object(q.pc, 'peer_gone', return_value=False), self.assertRaises(TimeoutError):
+            self.api.deliver(None, (ISSUE, PROJECT), r'expected after\n')
+        self.board.request.assert_called_with('issues/' + ISSUE, dict(status='in_review',
+                comment='Qwen · DevStack\n\n' + r'expected after\n'), run_id=RUN, patch_issue=True)
+        self.assertEqual(self.board.request.call_count, len(self.rows) + 1)
+
+    def test_repair_recovery_and_retry_cannot_replay_an_edit(self):
+        for source, context in [('automation', {}), ('timer', {}), ('assignment', {'retryOfRunId': OTHER}),
+                                ('on_demand', {'wakeReason': 'issue_disposition_repair'}),
+                                ('assignment', {'wakeReason': 'execution_changes_requested'}),
+                                ('assignment', {'recoveryActionId': OTHER})]:
+            run = dict(self.rows[2], invocationSource=source, contextSnapshot={**self.rows[2]['contextSnapshot'], **context})
+            self.board.request.side_effect = [*self.rows[:2], run, self.rows[-1]]
+            with patch.object(q, 'model_transport') as peer, self.assertRaises(q.pc.Refused):
+                q.serve_run(Mock(), request(), 'a'*32)
+            peer.assert_not_called()
+
+    def test_transport_interrupted_after_dispatch_does_not_change_task(self):
+        client = Mock()
+        with (patch.object(q, 'model_transport'), patch.object(q.ai, 'discover', return_value={'models': ['Qwen']}),
+              patch.object(q.ai, 'slots', return_value=q.IDLE), patch.object(q.ai, 'qwen_lock'),
+              patch.object(q, 'process', side_effect=q.ai.TransportError('closed')),
+              patch.object(q.ProcessAPI, 'deliver') as publish):
+            q.serve_run(client, request(), 'a'*32)
+        publish.assert_not_called()
+        self.assertEqual(json.loads(client.sendall.call_args.args[0]), {'outcome': 'interrupted'})
+
+    def test_explicit_todo_resume_and_agent_created_work_without_review_policy(self):
+        self.rows[2]['invocationSource'] = 'automation'
+        self.rows[2]['contextSnapshot'].update(source='issue.status_change', wakeReason='issue_status_changed')
+        self.rows[-1].pop('createdByUserId')
+        body = 'Qwen · DevStack\n\nverified'
+        saved = dict(id=COMMENT, issueId=ISSUE, authorAgentId=AGENT, createdByRunId=RUN, body=body)
+        self.board.request.side_effect = [*self.rows, saved]
+        with patch.object(q.pc, 'peer_gone', return_value=False):
+            self.assertEqual(self.api.deliver(None, (ISSUE, PROJECT), 'verified'), COMMENT)
+        self.board.request.assert_called_with('issues/' + ISSUE + '/comments', {'body': body}, run_id=RUN)
 
     def test_wrong_organization_unmapped_project_and_legacy_command_refused(self):
         self.policy['project_companies'] = {PROJECT: OTHER}
@@ -78,6 +128,7 @@ class ProcessContract(unittest.TestCase):
               patch.object(q, 'reserve') as reserve):
             q.serve_run(client, request(), 'a'*32)
         reserve.assert_not_called()
+        self.assertEqual(self.board.request.call_count, len(self.rows))
         self.assertEqual(json.loads(client.sendall.call_args.args[0]), {'outcome': 'unavailable'})
 
     def test_process_uses_the_same_permit_and_the_whole_service_set(self):

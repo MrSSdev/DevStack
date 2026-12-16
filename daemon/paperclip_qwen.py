@@ -35,6 +35,19 @@ class ProcessAPI(pc.PaperclipAPI):
         if deadline is not None:
             pc.admission_time_left(deadline)
         reply = self.client.request(path, payload, run_id=self.run)
+        if path == 'heartbeat-runs/' + self.run:
+            # A legacy repair or recovery has its own run ID. It carries the
+            # *old* task text, not an instruction to repeat project edits.
+            context = reply.get('contextSnapshot') or {}
+            source = reply.get('invocationSource')
+            reason = context.get('wakeReason')
+            assigned = source == 'assignment' and reason == 'issue_assigned'
+            resumed = (source == 'automation' and context.get('source') == 'issue.status_change'
+                       and reason == 'issue_status_changed')
+            if (not (assigned or resumed or source == 'on_demand')
+                    or context.get('retryOfRunId') or context.get('recoveryActionId') or context.get('legacyDispositionEpisode')
+                    or reason in ('issue_disposition_repair', 'issue_recovery_action_restored', 'execution_changes_requested')):
+                raise pc.Refused('Expected a new Paperclip assignment or explicit invocation')
         if deadline is not None:
             pc.admission_time_left(deadline)
         return reply
@@ -62,11 +75,35 @@ class ProcessAPI(pc.PaperclipAPI):
                 and caps.project_binding(project, current) == caps.project_binding(project, self.policy))
 
     def deliver(self, conn, binding, text):
-        current, _ = self.assignment()
+        current, issue = self.assignment()
         if current != binding or not self.same_project(binding[1]) or pc.peer_gone(conn):
             raise pc.Refused('Task changed before delivery')
-        saved = self.call('issues/' + binding[0] + '/comments', {'body': text})
-        if (saved.get('issueId'), saved.get('authorAgentId'), saved.get('createdByRunId'), saved.get('body')) != (
+        # A comment alone leaves an in-progress legacy task eligible for
+        # disposition repair. Never infer task success from model prose.
+        creator = issue.get('createdByUserId')
+        workflow = (issue.get('executionPolicy') or {}).get('stages')
+        # A real line break prevents Paperclip from decoding literal backslash
+        # escapes (notably code examples) in single-line answers a second time.
+        text = 'Qwen · DevStack\n\n' + text.strip()
+        if creator or workflow:
+            fields = {'status': 'in_review', 'comment': text}
+            if not workflow:
+                # Only a self-handoff to the author. Configured review
+                # participants are selected exclusively by Paperclip.
+                fields.update(assigneeAgentId=None, assigneeUserId=creator)
+            updated = self.client.request('issues/' + binding[0], fields, run_id=self.run, patch_issue=True)
+            if (updated.get('id'), updated.get('companyId'), updated.get('projectId'), updated.get('status')) != (
+                    binding[0], self.company, binding[1], 'in_review'):
+                raise pc.Refused('Task transition unconfirmed')
+            if not workflow and (updated.get('assigneeUserId') != creator or updated.get('assigneeAgentId')):
+                raise pc.Refused('Task handoff unconfirmed')
+            saved = updated.get('comment')
+        else:
+            # Agent-originated work without a review path stays with Paperclip.
+            # Never synthesize a reviewer, close the issue or wake another agent.
+            saved = self.call('issues/' + binding[0] + '/comments', {'body': text})
+        if not isinstance(saved, dict) or (
+                saved.get('issueId'), saved.get('authorAgentId'), saved.get('createdByRunId'), saved.get('body')) != (
                 binding[0], self.agent, self.run, text):
             raise pc.Refused('Unconfirmed task result')
         return pc.uuid(saved['id'])
@@ -350,6 +387,7 @@ def process(conn, api, binding, revision, transport, model):
 def serve_run(conn, request, revision):
     api = ProcessAPI(request)
     binding, _ = api.assignment(initial=True)
+    started = False
     try:
         peer = model_transport()
         models = ai.discover(peer)['models']
@@ -358,9 +396,10 @@ def serve_run(conn, request, revision):
             conn.sendall(b'{"outcome":"unavailable"}\n')
             return
         with ai.qwen_lock():
+            started = True
             text = process(conn, api, binding, revision, peer, models[0])
     except (ai.TransportError, BlockingIOError):
-        conn.sendall(b'{"outcome":"unavailable"}\n')
+        conn.sendall(sessions.encoded({'outcome': 'interrupted' if started else 'unavailable'}))
         return
     comment = api.deliver(conn, binding, text)
     conn.sendall(sessions.encoded({'outcome': 'passed', 'comment_id': comment}))
