@@ -113,7 +113,11 @@ organization by name, create the matching project or select an existing one,
 then confirm the access limit and optional services together. Paperclip
 manages agents, roles, instructions, models and tasks. Sharing starts no work.
 Tools 0.4.1 adds the [GitHub section](docs/EXTENSIONS.md#project-cards)
-on matching Core. Repository access requires a separate project decision.
+on matching Core. To use it, connect a GitHub App under **Rozszerzenia →
+GitHub** and assign repositories under **DevStack Tools → GitHub** in the
+project. Select read access or choose how to authorize writes. A local Git
+repository is optional and can also be initialized later. Connecting the
+app and enabling local Git do not publish files.
 
 Use **Rozszerzenia → Paperclip** to check local execution, stop a run or
 block local access. Use **Rozszerzenia → Qwen** to check the local server.
@@ -136,7 +140,7 @@ activation receipt require explicit confirmation. No task is replayed.
 - [Troubleshooting](docs/TROUBLESHOOTING.md)
 - [Security](SECURITY.md)
 - [Current project access and isolation decisions](docs/PROJECT-ISOLATION-AI.md#current-paperclip-decisions)
-- [Local Git, GitHub CLI and the proposed project service](docs/PAPERCLIP-GITHUB.md)
+- [Local Git, GitHub CLI and project repository access](docs/PAPERCLIP-GITHUB.md)
 - [DevStack Tools and project cards](docs/EXTENSIONS.md#project-cards)
 
 Use DevStack for trusted local development. Keep credentials, certificate keys and backups private.

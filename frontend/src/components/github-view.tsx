@@ -3,19 +3,19 @@ import { ExternalLink, GitFork, Github, RefreshCw, Unlink } from 'lucide-react'
 import { PageHeader } from '@/components/page-header'
 import { StateBadge } from '@/components/ai-panel/panel-state'
 import { Button } from '@/components/ui/button'
+import { accessLabels, GitHubRepositories } from '@/components/github-repositories'
 import { Switch } from '@/components/ui/switch'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { request, runOperation } from '@/lib/api'
 import {
-  creationCatalogue, githubStatus, manageLink, repositoryRows, submitManifest, validConnection, validProject, withdrawal,
-  type Access, type AccessDraft, type Approval, type Connection, type ProjectAccess,
+  creationCatalogue, githubStatus, manageLink, repositoryRows, repositoryUpdate, submitManifest, validConnection, validProject, withdrawal,
+  type AccessDraft, type Approval, type Connection, type ProjectAccess, type RepositoryChange,
 } from '@/lib/github'
 
 const labels = {
   disconnected: 'Niepołączono', pending: 'Oczekiwanie na połączenie',
   ready: 'Połączono', unavailable: 'Stan niepotwierdzony',
 }
-const selectStyle = 'min-h-10 w-full min-w-0 rounded-lg border bg-background px-2 text-sm text-foreground'
 
 function useGitHub<T extends Connection>(path: string, validate: (data: T) => boolean, poll = false) {
   const [snapshot, setSnapshot] = useState<{ data: T; started: number }>()
@@ -265,27 +265,6 @@ function WithdrawAccess({ slug, csrf, project, emergency }: GitHubProjectProps &
   </div>
 }
 
-function RepositoryFields({ value, onChange }: { value: Access | 'none'; onChange: (access: Access | 'none') => void }) {
-  return <>
-    <label className="grid gap-1">Dostęp
-      <select className={selectStyle} value={value === 'ask' ? 'write' : value}
-              onChange={event => onChange(event.target.value === 'write' ? 'ask' :
-                event.target.value === 'read' ? 'read' : 'none')}>
-        <option value="none">Brak dostępu</option>
-        <option value="read">Odczyt</option>
-        <option value="write">Odczyt i zapis</option>
-      </select>
-    </label>
-    {(value === 'ask' || value === 'write') && <label className="grid gap-1">Zgoda na zapis
-      <select className={selectStyle} value={value}
-              onChange={event => onChange(event.target.value === 'write' ? 'write' : 'ask')}>
-        <option value="ask">Pytaj o zgodę</option>
-        <option value="write">Zezwalaj bez potwierdzania</option>
-      </select>
-    </label>}
-  </>
-}
-
 export function useGitHubCreation(local: boolean, available: boolean) {
   const [enabled, setEnabled] = useState(false)
   const [draft, setDraft] = useState<AccessDraft>()
@@ -300,9 +279,10 @@ export function useGitHubCreation(local: boolean, available: boolean) {
   }
   useEffect(() => { if (!local) toggle(false) }, [local])
 
-  function choose(id: number, access: Access | 'none') {
-    if (!catalogue || saving) return
-    setDraft({ revision: catalogue.revision, changes: { ...catalogue.changes, [id]: access } })
+  function choose({ revision, row, access }: RepositoryChange) {
+    if (!catalogue || saving || revision !== catalogue.revision) return false
+    setDraft({ revision, changes: { ...catalogue.changes, [row.id]: access } })
+    return true
   }
   return { enabled: local && enabled, available, toggle, choose, catalogue, choice, data, failed, saving, refresh }
 }
@@ -338,11 +318,8 @@ export function GitHubChoice({ github, busy }: { github: GitHubCreation; busy: b
           </div>}
           {catalogue.stale && <p role="alert">Lista repozytoriów zmieniła się. Wybierz dostęp ponownie.</p>}
           {!catalogue.rows.length && <p>Brak repozytoriów dostępnych dla tej instalacji.</p>}
-          {catalogue.rows.map(row => <fieldset key={row.id} disabled={busy || saving}
-            className="grid min-w-0 gap-2 rounded-xl border p-3 sm:grid-cols-2">
-            <legend className="max-w-full px-1 font-medium">{row.name}</legend>
-            <RepositoryFields value={row.value} onChange={access => choose(row.id, access)} />
-          </fieldset>)}
+          <GitHubRepositories revision={catalogue.revision} creation editable ready disabled={busy || saving}
+            rows={catalogue.rows.map(({ id, name, value }) => ({ id, name, access: value, available: true }))} save={choose} />
           {!!catalogue.rows.length && !catalogue.choice && !catalogue.stale &&
             <p className="text-xs text-muted-foreground">Wybierz dostęp do co najmniej jednego repozytorium lub wyłącz przypisanie GitHub.</p>}
         </> : !failed && data?.state === 'ready' && <p role="alert">Brak potwierdzonej wersji katalogu. Odśwież listę.</p>}
@@ -357,43 +334,36 @@ export function GitHubPreview({ github }: { github: GitHubCreation }) {
   if (!github.enabled) return null
   return <div className="space-y-1 border-t pt-3 text-sm wrap-anywhere">
     <strong>GitHub</strong>
-    {github.choice ? github.catalogue?.selected.map(row => <p key={row.id}>{row.name} · {row.value === 'read' ?
-      'Odczyt' : row.value === 'ask' ? 'Odczyt i zapis za zgodą' : 'Odczyt i zapis bez potwierdzania'}</p>) :
+    {github.choice ? github.catalogue?.selected.map(row => <p key={row.id}>{row.name} · {accessLabels[row.value]}</p>) :
       <p className="text-muted-foreground">Oczekiwanie na wybór repozytoriów i dostępu</p>}
   </div>
 }
 
 export function GitHubProject({ slug, csrf, project }: GitHubProjectProps) {
   const { data, started, failed, saving, setSaving, refresh } = project
-  const [draft, setDraft] = useState<AccessDraft>()
   const ready = !failed && data?.state === 'ready'
   const editable = ready && data.editable
-  const stale = draft && data && draft.revision !== data.revision
-  const changes = draft && !stale ? draft.changes : {}
-  const rows = data ? repositoryRows(data).map(row => {
-    const change = changes[row.id]
-    // An interrupted catalogue lookup can never turn an earlier draft into a grant.
-    const value = change && (change === 'none' || editable && row.available) ? change : row.access
-    return { ...row, value }
-  }) : []
-  const changed = rows.some(row => row.value !== row.access)
+  const rows = data ? repositoryRows(data) : []
   const approval = data?.pending
-  const canApprove = editable && !changed && !!approval && approval.repositories.every(name =>
+  const canApprove = editable && !!approval && approval.repositories.every(name =>
     rows.some(row => row.name === name && row.available && row.access === 'ask'))
 
-  function choose(id: number, access: Access | 'none') {
-    if (!data || saving) return
-    setDraft({ revision: data.revision, changes: { ...changes, [id]: access } })
-  }
-
-  async function save() {
-    if (!data || saving || !changed || stale) return
-    const repositories = rows.flatMap(row => row.value === 'none' ? [] : [{ id: row.id, access: row.value }])
+  async function save(change: RepositoryChange) {
+    if (!data || saving || failed) return false
+    const update = repositoryUpdate(data, change)
+    if (!update) return false
     setSaving(true)
     try {
-      const result = await runOperation('/api/github/project', csrf,
-        { slug, revision: data.revision, repositories }, { title: 'Zapis dostępu do GitHub', description: slug })
-      if (result) setDraft(undefined)
+      const result = await runOperation<ProjectAccess>('/api/github/project', csrf, { slug, ...update }, {
+        title: 'Zapis dostępu do GitHub', description: slug,
+        onResult: saved => {
+          if (!validProject(saved) || saved.settling || saved.selected.length !== update.repositories.length ||
+              update.repositories.some(row => !saved.selected.some(item => item.id === row.id && item.access === row.access))) {
+            throw new Error('Nie potwierdzono zmiany dostępu do GitHub. Sprawdź bieżący stan.')
+          }
+        },
+      })
+      return !!result
     } finally { setSaving(false) }
   }
 
@@ -413,42 +383,19 @@ export function GitHubProject({ slug, csrf, project }: GitHubProjectProps) {
       <Refresh disabled={saving} onClick={refresh} />
     </div>
     {!ready && <a href="#/extensions/github" className="w-fit underline underline-offset-4">Ustawienia połączenia GitHub</a>}
-    {!failed && data?.settling && !changed && <WithdrawAccess slug={slug} csrf={csrf} project={project} />}
+    {!failed && data?.settling && <WithdrawAccess slug={slug} csrf={csrf} project={project} />}
     {approval && <PendingApproval key={approval.revision} approval={approval} started={started}
       canApprove={canApprove} saving={saving} decide={decide} />}
     {data && <>
       {approval && !canApprove && <p className="text-muted-foreground">
-        {changed ? 'Przed decyzją zapisz lub anuluj zmiany dostępu.' : 'Nie potwierdzono uprawnień do całego zakresu zapisu.'}
+        Nie potwierdzono uprawnień do całego zakresu zapisu.
       </p>}
-      {!editable && (data.selected.length > 0 || ready) &&
+      {!failed && !editable && (data.selected.length > 0 || ready) &&
         <p className="text-muted-foreground">{data.selected.length > 0 && 'Możesz cofnąć zapisane przydziały. '}
           Nowy dostęp wymaga potwierdzenia połączenia i gotowości projektu.</p>}
       {ready && !rows.length && <p>Brak dostępnych repozytoriów. Sprawdź <a href="#/extensions/github" className="underline">konfigurację GitHub</a>.</p>}
-      {stale && <p role="alert">Ustawienia zmieniły się podczas edycji. Sprawdź aktualne wartości przed ponownym wyborem.</p>}
-      {rows.filter(row => editable || row.access !== 'none').map(row => {
-        const { value } = row
-        const withdrawOnly = !editable || !row.available
-        return <fieldset key={row.id} disabled={saving} className="grid min-w-0 gap-2 rounded-xl border p-3 sm:grid-cols-2">
-          <legend className="max-w-full px-1 font-medium">{row.name}</legend>
-          {!row.available && ready && <p className="text-xs text-muted-foreground sm:col-span-2">Poza aktualną listą repozytoriów GitHub.</p>}
-          {withdrawOnly ? <div className="flex flex-wrap items-center justify-between gap-2 sm:col-span-2">
-            <span>{value === 'none' ? 'Do cofnięcia' : row.access === 'read' ? 'Odczyt' :
-              row.access === 'ask' ? 'Zapis za zgodą' : 'Odczyt i zapis'}</span>
-            <Button type="button" variant="outline" className="min-h-10"
-                    onClick={() => choose(row.id, value === 'none' ? row.access : 'none')}>
-              {value === 'none' ? 'Anuluj cofnięcie' : 'Cofnij dostęp'}
-            </Button>
-          </div> : <RepositoryFields value={value} onChange={access => choose(row.id, access)} />}
-        </fieldset>
-      })}
-      {changed && <div className="space-y-2">
-        <p>Zmiana zakresu może zatrzymać wykonanie korzystające z tego dostępu.
-          Nie można cofnąć operacji już wysłanych do GitHub.</p>
-        <div className="flex flex-wrap gap-2">
-          <Button type="button" className="min-h-10" disabled={saving} onClick={save}>Zapisz dostęp</Button>
-          <Button type="button" className="min-h-10" disabled={saving} variant="outline" onClick={() => setDraft(undefined)}>Anuluj</Button>
-        </div>
-      </div>}
+      <GitHubRepositories revision={data.revision} rows={rows} editable={!!editable}
+        ready={ready} failed={failed} disabled={saving} save={save} />
     </>}
   </div>
 }
