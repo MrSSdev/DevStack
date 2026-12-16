@@ -24,6 +24,15 @@ require review before use. The helper never installs software or edits
 model settings. A daemon restart drops ownership. A manually started or
 unrecognized process must be stopped in its own Windows console.
 
+The helper accepts only the reviewed `C:\AI\launcher\Uruchom-LLM.cmd`
+and `Start-LLM-Vulkan.ps1` pair. The PowerShell script reads the model,
+vision projector and MTP draft from `C:\AI\models\Qwen3.8-27B`.
+The server remains at `C:\AI\llama.cpp\llama-server.exe`. The Windows
+script owns the model paths. If startup fails after moving files, check
+the three GGUF files and compare both launcher files with the SHA-256
+values in [the Core helper](../scripts/qwen-launcher.ps1). A change to
+either script, including its encoding, can change its digest.
+
 Stop requires the same process, executable, start time, sole loopback
 listener and an idle slot. A running Process request excludes server
 control. Use exact Stop in **Paperclip** for the invocation. Closing an HTTP

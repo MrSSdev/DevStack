@@ -4,7 +4,7 @@ $launcher = 'C:\AI\launcher\Start-LLM-Vulkan.ps1'
 $entry = 'C:\AI\launcher\Uruchom-LLM.cmd'
 $expectedEntry = '60ebe5a03b49cabcab0d79ad0cfaa95ba003c8384cbe77409a1507efd7348867'
 $server = 'C:\AI\llama.cpp\llama-server.exe'
-$expected = '1044712a756fbcfdc71e0319583f01d4c537c6d7293224e551f39e680654f415'
+$expected = 'a32fd02805ba0795c52fcd4aafe15a8e6dcdee969de118145850f9cc84a826e3'
 
 function Start-DevStackQwen {
     $guard = [IO.File]::Open($launcher, 'Open', 'Read', 'Read')
