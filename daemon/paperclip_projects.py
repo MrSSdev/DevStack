@@ -22,6 +22,7 @@ from project_pilot import registered
 BOARD = Path('/etc/devstack/paperclip-board.json')
 PENDING = Path('/run/devstack/paperclip-board.pending')
 ERRORS = sessions.ERRORS + (http.client.HTTPException, TypeError, AttributeError)
+RESTART_RECHECK_SECONDS = 15
 
 
 class Failure(ValueError):
@@ -156,8 +157,11 @@ def connect(data):
     return {'state': 'confirmed'}
 
 
-def current(project=None):
+def current(project=None, *, retry_missing_policy=False):
     policy, fence = admin.pilot_policy(), admission.read()
+    if retry_missing_policy and policy is None:
+        # A missing file during startup does not prove that native access was disabled.
+        raise Failure('offline')
     require(policy and 'native_environment_id' in policy and caps.native_workspace_policy(policy), 'disabled')
     remote = next((key for key, local in policy['projects'].items() if local == project), None)
     cap, intent = caps.records(project) if project else (None, None)
@@ -264,30 +268,40 @@ def verified_remote(choice, project, name):
     return remote
 
 
-def restart_targets():
-    """Only settled, previously activated project grants. Called under registry_lock at startup."""
-    pending = {}
+def restart_targets(pending=None, rejected=None):
+    """Merge newly settled grants under registry_lock while the recovery worker is idle."""
+    if pending is None:
+        pending = {}
     try:
         policy = admin.pilot_policy()
     except ERRORS:
         # Optional integration failures must never delay local site recovery.
         return pending
-    if policy and 'native_environment_id' in policy and caps.native_workspace_policy(policy):
-        for project in policy['projects'].values():
-            try:
-                receipt = caps.restart_record(project)
-                if receipt and receipt['phase'] == 'settled':
-                    pending[project] = (receipt['digest'], 0)
-            except ERRORS:
-                # Invalid evidence for one registration does not authorize or block its peers.
-                continue
+    if not policy or 'native_environment_id' not in policy or not caps.native_workspace_policy(policy):
+        return pending
+    for project in policy['projects'].values():
+        try:
+            receipt = caps.restart_record(project)
+            if receipt and receipt['phase'] == 'settling':
+                receipt = caps.confirm_restart(project, receipt)
+        except ERRORS:
+            # Invalid evidence for one registration does not authorize or block its peers.
+            continue
+        if not receipt or receipt['phase'] != 'settled':
+            pending.pop(project, None)
+            continue
+        expected = receipt['digest']
+        if rejected is not None and rejected.get(project) == expected:
+            continue
+        if project not in pending or pending[project][0] != expected:
+            pending[project] = (expected, 0)
     return pending
 
 
 def verify_restart_target(project, expected):
     """Read the real catalogue outside controller locks. Never create or re-map a project."""
     admin.require_admin_mode()
-    policy, fence, remote, cap, _ = current(project)
+    policy, fence, remote, cap, _ = current(project, retry_missing_policy=True)
     receipt = caps.restart_record(project)
     require(receipt and receipt['phase'] == 'settled' and receipt['digest'] == expected, 'stale')
     require(remote and cap['profile'] in sessions.AGENT_PROFILES and not cap['draining'], 'stale')
@@ -299,8 +313,8 @@ def verify_restart_target(project, expected):
     return cap, fence['revision'], receipt
 
 
-def restore_one(pending):
-    """One bounded, fair startup check. No task, model or queue operations."""
+def restore_one(pending, rejected=None):
+    """One bounded, fair recovery check. No task, model or queue operations."""
     try:
         admission.require_open()
     except ERRORS:
@@ -311,7 +325,7 @@ def restore_one(pending):
             continue
         # Rotate on delays so an unavailable optional service cannot starve another project.
         del pending[project]
-        pending[project] = (expected, now + 15)
+        pending[project] = (expected, now + RESTART_RECHECK_SECONDS)
         try:
             receipt = caps.restart_record(project)
             if not receipt or receipt['phase'] != 'settled' or receipt['digest'] != expected:
@@ -319,6 +333,9 @@ def restore_one(pending):
                 continue
             result = sessions.run(['/usr/bin/python3', '-I', '-S', str(sessions.INSTALLED),
                                    'restore-paperclip-project-grant', project, expected], timeout=40)
+            if result.returncode == sessions.PAPERCLIP_CAP_STALE_EXIT and rejected is not None:
+                # Do not keep resubmitting this exact decision on every discovery pass.
+                rejected[project] = expected
             if result.returncode in (0, sessions.PAPERCLIP_CAP_STALE_EXIT):
                 del pending[project]
         except ERRORS:

@@ -32,7 +32,7 @@ confer no authenticated remote access.
 | Direct Qwen Chat or model selection on the project | [Qwen](LOCAL-AI.md) controls the existing Windows server. Assign Qwen a project task in Paperclip. Paperclip Agent Chat runs without project files. |
 | Copy organization and project UUIDs into a global form, then save each service separately | [Share in the project](PAPERCLIP-ADMIN.md#share-or-change-one-project). Choose an organization by name and a new or explicitly selected project. Core verifies the stable IDs. One confirmation covers access and services. |
 | Add queue controls to DevStack or patch Paperclip to resume the instance queue | Paperclip owns scheduling. The [local block and exact Stop](PAPERCLIP-ADMIN.md#maintenance-and-emergency-stop) control execution here. [#287](https://github.com/MrSSdev/DevStack/pull/287) closed without merging. |
-| Always require manual project reactivation after a normal restart | [#231](PAPERCLIP-ADMIN.md#after-a-wsl-restart) allows Core to issue a fresh permit for a verified, previously idle grant. Older grants without an activation receipt require confirmation. Core resumes no tasks. |
+| Always require manual project reactivation after a normal restart | [#231](PAPERCLIP-ADMIN.md#after-a-wsl-restart) allows a fresh permit for a verified grant after confirmed cleanup, including an interrupted Native or Qwen run. Older grants without an activation receipt require confirmation. Core resumes no tasks. |
 
 Historical pilots, fixture procedures and the E1/E2 acceptance records below
 retain their original scope. Their agent labels, synthetic IDs and setup steps

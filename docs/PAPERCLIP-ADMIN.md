@@ -111,8 +111,11 @@ Stop never rolls back writes already committed by an application or database.
 ### After a WSL restart
 
 Under [#231](https://github.com/MrSSdev/DevStack/issues/231), restarting WSL
-or Core can restore project access that was authorized and idle before the
-restart. Core settles the old generation first. It issues a fresh permit only after
+or Core can restore project access that was authorized before the restart.
+If a Native or Qwen run was interrupted, Core waits for confirmed cleanup
+and a matching record that the run stopped. Missing evidence keeps the
+project unavailable. Core checks again when local configuration or the
+catalogue becomes available. It issues a fresh permit only after
 [verifying the activation receipt, project and services](PAPERCLIP-PROJECT-CAP.md#restart-checks).
 Restarting Paperclip alone leaves a valid permit in place. These checks
 never resume an interrupted task, start an agent or model, or change the
@@ -152,8 +155,11 @@ preserved the binding, Developer limit and four selected services. The
 The [separately approved manual activation](https://github.com/MrSSdev/DevStack/issues/231#issuecomment-7768739294)
 on that version establishes the baseline.
 
-**Physical acceptance for #231.** The [controller fixtures](../tests/test_paperclip_restart.py)
-and [simulated card refresh](../frontend/tests/paperclip-panel-contract-browser.py)
+**Physical acceptance for #231.** The [ASUS test on Core bdc1d46](https://github.com/MrSSdev/DevStack/issues/231#issuecomment-7770699820)
+covered an idle grant, cold WSL startup and a new assignment. The
+[controller fixtures](../tests/test_paperclip_restart.py) also exercise delayed
+Native and Qwen cleanup and temporary policy loss. These fixtures
+and the [simulated card refresh](../frontend/tests/paperclip-panel-contract-browser.py)
 cover separate parts of the workflow. On the workstation, compare the old
 and new generations, target, profile and services before assigning any work.
 Verify unchanged task history, denial of the previous permit and a successful

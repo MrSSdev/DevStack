@@ -1,4 +1,4 @@
-"""Restart evidence for a previously idle native Paperclip project."""
+"""Restart evidence for idle grants and interrupted Paperclip project runs."""
 
 from contextlib import nullcontext
 from dataclasses import replace
@@ -12,9 +12,12 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
 import paperclip_admin as admin
+import paperclip_native_exec as native
+import paperclip_native_lifetime as lifetime
 import paperclip_projects as flow
 import paperclip_pc01 as pilot
 import paperclip_project_cap as caps
+import paperclip_qwen as qwen
 import project_executor_sessions as sessions
 import project_registered_executor as executor
 import project_isolation_preflight as preflight
@@ -25,6 +28,7 @@ PROJECT, SID, GENERATION, REVISION = (char * 32 for char in '1234')
 REMOTE = '10000000-0000-4000-8000-000000000001'
 BOOT = '10000000-0000-4000-8000-000000000002'
 NEXT_BOOT = '10000000-0000-4000-8000-000000000003'
+RUN = '10000000-0000-4000-8000-000000000004'
 
 
 class RestartEvidence(unittest.TestCase):
@@ -36,6 +40,9 @@ class RestartEvidence(unittest.TestCase):
                        'late_write_issue_ids': [], 'api_cert_sha256': 'd' * 64, 'api_port': 3443}
         self.enterContext(patch.object(pilot, 'load_policy', return_value=self.policy))
         self.enterContext(patch.object(sessions, 'SESSION_STATE', self.base))
+        # Journal's default path is bound at import. Reopen the temporary journal on every pass.
+        journal_type = sessions.Journal
+        self.enterContext(patch.object(sessions, 'Journal', new=lambda base=self.base, **kw: journal_type(base, **kw)))
         self.enterContext(patch.object(sessions, 'PERMITS', work / 'permits'))
         self.enterContext(patch.object(sessions, 'RUNTIME', work))
         # Exercise the actual journal, cap files, reader locks and renames as an ordinary user.
@@ -86,6 +93,173 @@ class RestartEvidence(unittest.TestCase):
         self.assertIsNone(self.journal.record_for(SID)['binding'])
         return caps.restart_record(PROJECT)
 
+    def interrupt(self, *, local=False, host='authenticated', revision=REVISION):
+        started = {**self.entry, 'state': 'starting'}
+        sessions.replace_private(self.permit, sessions.encoded(started))
+        self.session.entry = self.journal.save(SID, {**started, 'state': 'running', 'invocation': 'a' * 32})
+        marker = {'run_id': RUN, 'mode': pilot.QWEN_MODE if local else native.MODE, 'deadline': 1,
+                  'paperclip_binding': self.cap['binding'], 'cap_revision': revision}
+        if not local:
+            marker.update(native_host_fence=True, native_task_id=BOOT, native_lease_id=NEXT_BOOT,
+                          native_owner_unit='devstack-paperclip-native@fixture.service',
+                          native_owner_invocation='5' * 32)
+            self.enterContext(patch.object(lifetime, 'lifetime_owner_stopped', return_value=host == 'owner-lost'))
+            sessions.save_native_host_state(self.session.record, marker, host)
+        pilot.claim_run(RUN)
+        sessions.replace_private(self.session.record / 'paperclip-pc01.json', sessions.encoded(marker))
+        self.session.output.touch()
+        return marker
+
+    def assert_fenced(self):
+        self.assertFalse(self.permit.exists())
+        self.assertIsNone(pilot.read_settlement(RUN, SID))
+        self.assertIsNotNone(sessions.paperclip_run(self.session))
+        self.assertFalse(flow.restart_targets())
+
+    def assert_fresh_grant(self):
+        self.journal = sessions.Journal(self.base)
+        old = self.journal.record_for(SID)
+        self.assertEqual((old['state'], old['reason']), ('failed', 'controller-restarted'))
+        self.assertIsNone(sessions.paperclip_run(self.session))
+        self.assertFalse(sessions.boot_receipts())
+        self.assertEqual(pilot.read_settlement(RUN, SID), {
+            **sessions.result(old), 'run_id': RUN, 'settlement': 'confirmed', 'outcome': 'stopped'})
+        self.assertEqual(set(flow.restart_targets()), {PROJECT})
+        self.controller()
+        command = ['restore-paperclip-project-grant', PROJECT, caps.restart_record(PROJECT)['digest']]
+        with patch.object(sessions, 'dispatch') as dispatch:
+            self.assertEqual(sessions.main(command)['grant'], 'authorized')
+            dispatch.assert_not_called()
+        new = sessions.read_permit(self.permit)
+        self.assertNotEqual(new['request']['generation'], GENERATION)
+        self.assertNotEqual(new['request']['session_id'], SID)
+        self.assertEqual((new['state'], new['invocation']), ('authorized', None))
+        self.assertEqual(new['binding']['services'], self.cap['services'])
+        self.assertEqual(new['request']['profile'], self.cap['profile'])
+        with self.assertRaises(pilot.Refused):
+            pilot.claim_run(RUN)
+
+    def test_native_restart_waits_for_drain_and_durable_settlement_without_replay(self):
+        marker = self.interrupt()
+        with self.assertRaises(sessions.SessionError):
+            sessions.reconcile(restart=True)
+        self.assert_fenced()
+        sessions.record_native_host_drain(self.session.record, marker)
+        with patch.object(pilot, 'record_settlement', side_effect=OSError), self.assertRaises(sessions.SessionError):
+            sessions.reconcile()
+        self.assertEqual(pilot.settlement_entry(RUN, SID)['settlement'], 'prepared')
+        self.assert_fenced()
+        sessions.reconcile()
+        self.assert_fresh_grant()
+
+    def test_cold_restart_after_confirmed_native_drain_uses_new_generation(self):
+        self.interrupt(host='drained')
+        self.boot.return_value = NEXT_BOOT
+        self.permit.unlink()
+        sessions.reconcile(restart=True)
+        self.assert_fresh_grant()
+
+    def test_policy_temporarily_absent_while_draining_native(self):
+        marker = self.interrupt()
+        with self.assertRaises(sessions.SessionError):
+            sessions.reconcile(restart=True)
+        sessions.record_native_host_drain(self.session.record, marker)
+        with patch.object(pilot, 'load_policy', side_effect=FileNotFoundError):
+            sessions.reconcile()
+            self.assertFalse(flow.restart_targets())
+        with sessions.permit_lock():
+            self.assertFalse(flow.restart_targets())
+        self.assert_fresh_grant()
+
+    def test_policy_temporarily_absent_after_catalogue_or_during_enrollment(self):
+        receipt = self.checkpoint()
+        self.controller()
+        command = ['restore-paperclip-project-grant', PROJECT, receipt['digest']]
+
+        def lose_policy(*args):
+            pilot.load_policy.side_effect = FileNotFoundError
+            return {REMOTE: {}}
+
+        self.board.projects.side_effect = lose_policy
+        with self.assertRaises(sessions.SessionError):
+            sessions.main(command)
+        self.assertEqual(caps.restart_record(PROJECT), receipt)
+        self.assertFalse(sessions.boot_receipts())
+        self.board.projects.side_effect = None
+        pilot.load_policy.side_effect = None
+
+        def final_check(registration, binding=None):
+            if binding:
+                lose_policy()
+            return receipt['checkout']
+
+        self.stamp.side_effect = final_check
+        with self.assertRaises(sessions.SessionError):
+            sessions.main(command)
+        self.assertEqual(caps.restart_record(PROJECT), receipt)
+        self.assertFalse(sessions.boot_receipts())
+        self.stamp.side_effect = None
+        pilot.load_policy.side_effect = None
+        self.assertEqual(sessions.main(command)['grant'], 'authorized')
+
+    def test_qwen_restart_requires_confirmed_inference_drain(self):
+        self.interrupt(local=True)
+        with patch.object(qwen, 'model_transport'), patch.object(qwen, 'slot_idle', return_value=False) as idle:
+            with self.assertRaises(sessions.SessionError):
+                sessions.reconcile(restart=True)
+            self.assert_fenced()
+            idle.return_value = True
+            sessions.reconcile()
+        self.assert_fresh_grant()
+
+    def test_lost_native_owner_cannot_restore_on_absent_unit_alone(self):
+        self.interrupt(host='owner-lost')
+        for restart in (True, False):
+            with self.assertRaises(sessions.SessionError):
+                sessions.reconcile(restart=restart)
+            self.assert_fenced()
+        self.assertEqual(sessions.Journal(self.base).record_for(SID)['state'], 'recovery_required')
+
+    def test_revoke_while_waiting_for_host_drain_cancels_restart(self):
+        marker = self.interrupt()
+        with self.assertRaises(sessions.SessionError):
+            sessions.reconcile(restart=True)
+        sessions.record_native_host_drain(self.session.record, marker)
+        sessions.revoke_agent(sessions.Journal(self.base), PROJECT, pilot.AGENT)
+        sessions.reconcile()
+        self.assertEqual(pilot.read_settlement(RUN, SID)['outcome'], 'revoked')
+        self.assertIsNone(caps.restart_record(PROJECT))
+        self.assertFalse(sessions.boot_receipts())
+        self.assertFalse(flow.restart_targets())
+
+    def test_interrupted_run_with_another_cap_revision_cannot_restore(self):
+        self.interrupt(host='drained', revision='6' * 32)
+        sessions.reconcile(restart=True)
+        self.assertEqual(pilot.read_settlement(RUN, SID)['outcome'], 'stopped')
+        self.assertFalse(sessions.boot_receipts())
+        self.assertFalse(flow.restart_targets())
+
+    def test_decision_replaced_during_drain_is_not_the_previous_approval(self):
+        marker = self.interrupt()
+        with self.assertRaises(sessions.SessionError):
+            sessions.reconcile(restart=True)
+        changed = dict(self.saved, revision='7' * 32)
+        sessions.replace_private(caps.state_path(PROJECT, '.json'), sessions.encoded(changed))
+        sessions.record_native_host_drain(self.session.record, marker)
+        sessions.reconcile()
+        self.assertEqual(pilot.read_settlement(RUN, SID)['outcome'], 'stopped')
+        self.assertFalse(sessions.boot_receipts())
+        self.assertFalse(flow.restart_targets())
+
+    def test_temporary_policy_loss_at_checkpoint_does_not_discard_approval(self):
+        with patch.object(pilot, 'load_policy', side_effect=FileNotFoundError):
+            sessions.reconcile(restart=True)
+            self.assertFalse(sessions.boot_receipts())
+            self.assertFalse(flow.restart_targets())
+        sessions.reconcile()
+        self.assertEqual(set(flow.restart_targets()), {PROJECT})
+        caps.verify_restart(PROJECT, caps.restart_record(PROJECT), self.cap, sessions.Journal(self.base))
+
     def test_warm_restart_withdraws_permit_before_publishing_settled_evidence(self):
         self.assertEqual(sessions.restart_candidate(self.session), (self.cap, self.active))
         receipt = self.checkpoint()
@@ -116,6 +290,54 @@ class RestartEvidence(unittest.TestCase):
     def test_optional_policy_error_does_not_interrupt_site_recovery(self):
         with patch.object(admin, 'pilot_policy', side_effect=ValueError):
             self.assertEqual(flow.restart_targets(), {})
+
+    def test_discovery_recovers_missed_projects_without_resetting_backoff_or_stale_rejections(self):
+        receipt = self.checkpoint()
+        other = '9' * 32
+        self.policy['projects'][BOOT] = other
+        caps.save_activation(other, dict(receipt, digest='1' * 64))
+        with patch.object(admin, 'pilot_policy', return_value=None):
+            pending = flow.restart_targets()
+        self.assertEqual(pending, {})
+        rejected = {}
+        read = caps.restart_record
+
+        def partial(project):
+            if project == other:
+                raise OSError('temporary read failure')
+            return read(project)
+
+        with patch.object(caps, 'restart_record', side_effect=partial):
+            flow.restart_targets(pending, rejected)
+        self.assertEqual(pending, {PROJECT: (receipt['digest'], 0)})
+        with (patch.object(flow.admission, 'require_open'), patch.object(sessions, 'run') as invoke,
+              patch.object(flow.time, 'monotonic', return_value=100)):
+            invoke.return_value.returncode = 1
+            flow.restore_one(pending, rejected)
+            due = pending[PROJECT][1]
+            self.assertGreater(due, 100)
+            flow.restart_targets(pending, rejected)
+            self.assertEqual(pending[PROJECT][1], due)
+            self.assertIn(other, pending)
+            invoke.return_value.returncode = sessions.PAPERCLIP_CAP_STALE_EXIT
+            flow.restore_one(pending, rejected)
+            self.assertEqual(invoke.call_args.args[0][-2], other)
+            flow.restart_targets(pending, rejected)
+            self.assertNotIn(other, pending)
+            caps.save_activation(other, dict(receipt, digest='2' * 64))
+            flow.restart_targets(pending, rejected)
+            self.assertEqual(pending[other][0], '2' * 64)
+
+    def test_policy_temporarily_absent_during_controller_check_is_retryable(self):
+        receipt = self.checkpoint()
+        self.controller()
+        command = ['restore-paperclip-project-grant', PROJECT, receipt['digest']]
+        with patch.object(pilot, 'load_policy', side_effect=FileNotFoundError), self.assertRaises(sessions.SessionError):
+            sessions.main(command)
+        self.board.authorize.assert_not_called()
+        self.assertFalse(sessions.boot_receipts())
+        self.assertEqual(caps.restart_record(PROJECT), receipt)
+        self.assertEqual(sessions.main(command)['grant'], 'authorized')
 
     def test_failed_emergency_receipt_removal_still_fences_and_can_be_retried(self):
         with patch.object(caps, 'forget_activation', side_effect=OSError), self.assertRaises(sessions.SessionError):
