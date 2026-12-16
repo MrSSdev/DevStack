@@ -284,13 +284,17 @@ def checkout_stamp(registration, binding=None):
 
 
 def restart_record(project):
-    from paperclip_pc01 import SCOPE
+    from paperclip_pc01 import SCOPE, uuid
 
     record = read_record(state_path(project, '.restart'))
     if record is None:
         return None
-    if (set(record) != {'phase', 'session', 'checkout', 'digest'}
-            or record['phase'] not in ('active', 'settled')
+    fields = {'phase', 'session', 'checkout', 'digest'}
+    if record.get('phase') == 'settling':
+        uuid(record.get('run_id'))
+        fields.add('run_id')
+    if (set(record) != fields
+            or record['phase'] not in ('active', 'settling', 'settled')
             or not all(isinstance(record[k], str) and SCOPE.fullmatch(record[k])
                        for k in ('checkout', 'digest'))):
         raise ValueError('Invalid Paperclip activation receipt')
@@ -303,6 +307,49 @@ def activation_receipt(phase, entry, cap, checkout):
     # It cannot substitute for either one or be presented as a boot permit.
     return {'phase': phase, 'session': entry['request']['session_id'], 'checkout': checkout,
             'digest': sha256(sessions.encoded([phase, entry, cap, checkout])).hexdigest()}
+
+
+def checkpoint_cap(project, binding):
+    """Compare protected decisions during Stop, even before policy is mounted."""
+    from paperclip_pc01 import load_policy
+
+    current, intent = records(project)
+    try:
+        policy = load_policy()
+    except sessions.ERRORS:
+        # This snapshot cannot authorize a launch. Discovery and issuance both
+        # require a fresh live mapping, including the saved pair revision.
+        return snapshot(project, current, intent, binding)
+    return snapshot(project, current, intent, project_binding(project, policy))
+
+
+def settling_receipt(terminal, cap, checkout, run_id):
+    return {'phase': 'settling', 'session': terminal['request']['session_id'], 'checkout': checkout,
+            'run_id': run_id, 'digest': sha256(sessions.encoded(['settling', terminal, cap, checkout, run_id])).hexdigest()}
+
+
+def confirm_restart(project, receipt):
+    """Resolve an interrupted run after the normal drain and settlement under registry_lock."""
+    from paperclip_pc01 import read_settlement
+
+    sid, run_id = receipt['session'], receipt['run_id']
+    journal = sessions.Journal(sessions.SESSION_STATE, recover=False)
+    old = journal.record_for(sid)
+    if (not old or old['state'] != 'failed' or old['reason'] != 'controller-restarted'
+            or old['request']['project_id'] != project
+            or sessions.paperclip_run(sessions.DurableSession(journal.base, sid, old)) is not None):
+        return None
+    cap = read(project)
+    if (cap['draining'] or receipt != settling_receipt(old, cap, receipt['checkout'], run_id)
+            or read_settlement(run_id, sid) != {**sessions.result(old), 'run_id': run_id,
+                                               'settlement': 'confirmed', 'outcome': 'stopped'}):
+        return None
+    settled = activation_receipt('settled', old, cap, receipt['checkout'])
+    with sessions.permit_lock(blocking=False):
+        if restart_record(project) != receipt:
+            return None
+        save_activation(project, settled)
+    return settled
 
 
 def save_activation(project, receipt):
@@ -417,12 +464,14 @@ def project_binding(project, policy):
     return sha256(sessions.encoded(['paperclip-pc01', remote[0], project, revision, *identity])).hexdigest()
 
 
-def live_binding(project):
+def live_binding(project, *, require_policy=False):
     from paperclip_pc01 import load_policy
 
     try:
         policy = load_policy()
     except FileNotFoundError:
+        if require_policy:
+            raise
         return None
     return project_binding(project, policy)
 
@@ -439,14 +488,15 @@ def snapshot(project, current, intent, binding):
     return view
 
 
-def read(project):
+def read(project, *, require_policy=False):
     if project is None:
         binding = live_binding(None)
         if binding is None:
             raise ValueError('Native conversation enrollment unavailable')
         return {'profile': 'read-only', 'binding': binding, 'revision': binding[:32], 'draining': False}
     current, intent = records(project)
-    return snapshot(project, current, intent, live_binding(project))
+    binding = live_binding(project, require_policy=require_policy)
+    return snapshot(project, current, intent, binding)
 
 
 def service_allowed(cap, profile, service):
@@ -463,11 +513,12 @@ def allows(cap, profile, *, revision=None, binding, service=None):
             and service_allowed(cap, profile, service))
 
 
-def allows_running(project, profile, binding, *, service=None):
+def allows_running(project, profile, binding, *, service=None, require_policy=False):
     if project is None:
         return service is None and allows(read(None), profile, binding=binding)
     current, intent = records(project)
-    if binding is None or binding != live_binding(project) or binding != current['binding']:
+    live = live_binding(project, require_policy=require_policy)
+    if binding is None or binding != live or binding != current['binding']:
         return False
     maximum = PROFILES[current['profile']]
     if not service_allowed(current, profile, service):
