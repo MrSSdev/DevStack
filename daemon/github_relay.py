@@ -10,7 +10,7 @@ import http.client
 import json
 import re
 import threading
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from github_transport import classify
 
@@ -99,7 +99,14 @@ async def _request(reader, writer, host, header):
 def _download(location):
     _require(re.fullmatch(r'https://[!-~]{1,8192}', location) and '#' not in location and '\\' not in location)
     url = urlsplit(location)
-    _require(url.netloc in _LOG_HOSTS and url.path.startswith('/') and not url.path.startswith('//') and url.query)
+    _require(url.path.startswith('/') and not url.path.startswith('//') and url.query)
+    if url.netloc not in _LOG_HOSTS:
+        # A GitHub job log may be served directly by Actions result storage.
+        # Only the protected API response can supply this one-hop, read-only URL.
+        _require(re.fullmatch(r'productionresultssa[0-9]{1,3}\.blob\.core\.windows\.net', url.netloc))
+        signed = parse_qs(url.query, strict_parsing=True, max_num_fields=32)
+        _require(signed.get('sp') == ['r'] and signed.get('spr') == ['https'] and signed.get('sr') == ['b']
+                 and len(signed.get('sig', [])) == len(signed.get('se', [])) == 1)
     return url.netloc, url.path + '?' + url.query
 
 

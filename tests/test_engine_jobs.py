@@ -23,7 +23,8 @@ spec.loader.exec_module(d)
 
 class EngineJobTests(unittest.TestCase):
     def create_installer_project(self, *, database=False, https=True, failure=None, backend_error=None,
-                                 isolated_mariadb=False, scaffold_failure=None, share=False, git_result=None):
+                                 isolated_mariadb=False, scaffold_failure=None, share=False, git_result=None,
+                                 github=None):
         slug = "demo"
         neighbor = {"project_id": "a" * 32, "engine_status": "ready"}
         tool = {"installed": "5.33.0", "starter_kits": [{"id": "none", "label": "Blade"}],
@@ -38,6 +39,8 @@ class EngineJobTests(unittest.TestCase):
             def start_engine_phase(job, state, action, args, message, settings=None):
                 self.assertNotIn('local_git', job['request'])
                 self.assertNotIn('local_git', settings)
+                self.assertNotIn('github', job['request'])
+                self.assertNotIn('github', settings)
                 if share:
                     self.assertNotIn('paperclip', job['request'])
                     self.assertNotIn('paperclip', settings)
@@ -140,6 +143,11 @@ class EngineJobTests(unittest.TestCase):
             git = use(project_local_git, 'operate', side_effect=setup_git)
             if git_result:
                 payload['local_git'] = True
+            if github:
+                import github_projects
+                use(github_projects, 'validate_creation')
+                assignment = use(github_projects, 'assign_new', side_effect=ValueError() if github == 'stale' else None)
+                payload['github'] = dict(revision='c' * 64, repositories=[dict(id=101, access='ask')])
             if isolated_mariadb:
                 self.assertFalse(d.SECRET_FILE.exists(), "Cover a first database project with no credentials file")
                 payload['database_transport'] = 'isolated-unix'
@@ -229,6 +237,16 @@ class EngineJobTests(unittest.TestCase):
 
             project = registry[slug]
             project_id = project["project_id"]
+            if github:
+                self.assertNotIn('github', d.engine_job())
+                self.assertNotIn('github', project)
+                if git_result == 'created' and not failure:
+                    assignment.assert_called_once_with(slug, project_id, payload['github'])
+                    self.assertIn('Nie potwierdzono przypisania' if github == 'stale' else 'Przypisano repozytoria',
+                                  job['message'])
+                    self.assertEqual(project['engine_status'], 'ready')
+                else:
+                    assignment.assert_not_called()
             if share:
                 self.assertNotIn('paperclip', job)
                 self.assertNotIn('share_registration', job)
@@ -347,6 +365,14 @@ class EngineJobTests(unittest.TestCase):
         for scenario in ({'git_result': 'created'}, {'git_result': 'conflict'},
                          {'git_result': 'created', 'failure': 'startup'},
                          {'git_result': 'created', 'database': True, 'isolated_mariadb': True}):
+            with self.subTest(scenario=scenario):
+                self.create_installer_project(share=True, **scenario)
+
+    def test_github_only_after_publication_and_confirmed_git(self):
+        for scenario in (dict(git_result='created', github='ok'),
+                         dict(git_result='created', github='stale'),
+                         dict(git_result='conflict', github='ok'),
+                         dict(git_result='created', database=True, isolated_mariadb=True, github='ok')):
             with self.subTest(scenario=scenario):
                 self.create_installer_project(share=True, **scenario)
 

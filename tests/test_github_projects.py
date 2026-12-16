@@ -212,6 +212,25 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(self.stop.call_count, 3)
         self.stop.assert_called_with(targets[0])
 
+    def test_create_with_catalogue_then_verify_same_registration_and_ids(self):
+        state = store.public(self.conn)
+        self.assertNotIn('create_url', state)
+        self.assertEqual(store.public(dict(self.conn, boundary=store.digest(['Team', None])))['create_url'],
+                         'https://github.com/new')
+        choice = dict(revision=state['catalogue_revision'], repositories=[dict(id=101, access='ask')])
+        projects.validate_creation(choice)
+        with self.assertRaises(ValueError):
+            projects.assign_new('example', 'c' * 32, choice)
+        self.conn['repositories']['Team/docs'] = 999
+        with self.assertRaises(ValueError):
+            projects.assign_new('example', self.key, choice)
+        self.assertFalse(self.api()['selected'])
+        self.conn['repositories']['Team/docs'] = 202
+        projects.assign_new('example', self.key, choice)
+        self.assertEqual(self.api()['selected'], [dict(id=101, access='ask', name='Team/code')])
+        with self.assertRaises(ValueError):
+            projects.assign_new('example', self.key, choice)
+
     def test_registration_browser_binding_and_no_webhook_or_key_in_public_result(self):
         self.files.clear()
         form = store.begin({'browser': '5' * 64})['form']

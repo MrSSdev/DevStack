@@ -18,6 +18,7 @@ type CardDefinition = {
   id: string; title: string; icon: ExtensionIconName; slot: Slot; order: number; sections: Section[]
 }
 type ProjectExtension = {
+  github?: boolean
   id: string; build: string; cards: CardDefinition[]; automatic: boolean
   local_mail: boolean; mailpit: string; tools: { id: string; installed: boolean; ready: boolean }[]
   instructions: { id: string; name: string }[]; project: ProjectInstructionState

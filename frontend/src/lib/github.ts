@@ -1,5 +1,6 @@
 export type Repository = { id: number; name: string }
 export type Access = 'read' | 'write' | 'ask'
+export type AccessDraft = { revision: string; changes: Record<number, Access | 'none'> }
 export type Connection = {
   state: 'disconnected' | 'pending' | 'ready' | 'unavailable'
   configured?: boolean
@@ -7,6 +8,8 @@ export type Connection = {
   message: string
   owner?: string
   manage_url?: string
+  create_url?: string
+  catalogue_revision?: string
   repositories: Repository[]
 }
 export type Approval = {
@@ -29,6 +32,22 @@ export function validConnection(data: Connection) {
     (data.configured === undefined || data.configured === true || data.configured === false && data.state === 'disconnected') &&
     typeof data.message === 'string' && typeof data.revision === 'string' && data.revision.length > 0 &&
     (data.owner == null || typeof data.owner === 'string') && repositories(data.repositories)
+}
+
+// A repository choice is bound to the exact catalogue, not the longer-lived
+// installation revision. New or renamed repositories never inherit a choice.
+export function creationCatalogue(data: Connection | undefined, draft?: AccessDraft) {
+  const revision = data?.catalogue_revision
+  if (!data || !validConnection(data) || data.state !== 'ready' ||
+      typeof revision !== 'string' || !/^[0-9a-f]{64}$/.test(revision)) return
+  const stale = draft !== undefined && draft.revision !== revision
+  const changes = draft && !stale ? draft.changes : {}
+  const rows = data.repositories.map(repo => ({ ...repo, value: changes[repo.id] ?? 'none' }))
+  const selected = rows.filter(row => row.value !== 'none')
+  const repositories = selected.map(({ id, value }) => ({ id, access: value }))
+  const choice = repositories.length ? { revision, repositories } : undefined
+  const createUrl = data.create_url === 'https://github.com/new' ? data.create_url : undefined
+  return { revision, stale, changes, rows, selected, choice, createUrl }
 }
 
 export function validProject(data: ProjectAccess) {

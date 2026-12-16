@@ -128,11 +128,13 @@ class PanelPublishTests(unittest.TestCase):
         self.assertEqual(probe.call_count, 3)
         with patch.object(panel, 'probe', return_value=previous):
             self.assertTrue(panel.confirm_core_browser(PRIOR), 'Prior release remains eligible for rollback')
-        with (patch.object(panel, 'protected_release', return_value=PRIOR),
-              patch.object(panel, 'probe', return_value=None),
-              patch.object(panel.time, 'sleep')):
-            with self.assertRaisesRegex(ValueError, 'trusted devstack.local'):
-                panel.verify_required_browser()
+        missing_core = ([b'x-devstack-github-callback: private-v1'], required[1])
+        for response in (None, previous, missing_core):
+            with (patch.object(panel, 'protected_release', return_value=PRIOR),
+                  patch.object(panel, 'probe', return_value=response),
+                  patch.object(panel.time, 'sleep')):
+                with self.assertRaisesRegex(ValueError, 'Panel devstack.local nie został potwierdzony'):
+                    panel.verify_required_browser()
 
     def test_uncertain_core_never_probes_paperclip_or_schedules_cached_rows(self):
         with (patch.object(panel, 'protected_release', return_value=PRIOR),

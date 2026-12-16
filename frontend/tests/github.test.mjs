@@ -4,13 +4,47 @@ import { createServer } from 'vite'
 
 const server = await createServer({ server: { middlewareMode: true, ws: false } })
 after(() => server.close())
-const { validConnection, validProject, githubStatus, repositoryRows, manageLink, submitManifest, withdrawal } =
+const { creationCatalogue, validConnection, validProject, githubStatus, repositoryRows, manageLink, submitManifest, withdrawal } =
   await server.ssrLoadModule('/src/lib/github.ts')
 
 const repo = { id: 11, name: 'fixture/code' }
 const docs = { id: 12, name: 'fixture/docs' }
 const project = { state: 'ready', message: '', revision: 'v1', repositories: [repo, docs],
   selected: [{ ...repo, access: 'ask' }], editable: true }
+
+test('new projects send only the explicit selections and the catalogue revision', () => {
+  const revision = 'a'.repeat(64)
+  const connection = { ...project, catalogue_revision: revision }
+  const empty = creationCatalogue(connection)
+  assert.equal(empty.choice, undefined)
+  assert.equal(empty.createUrl, undefined)
+  assert.deepEqual(empty.rows.map(row => row.value), ['none', 'none'])
+  const draft = { revision, changes: { [repo.id]: 'ask', [docs.id]: 'read' } }
+  assert.deepEqual(creationCatalogue(connection, draft).choice, {
+    revision, repositories: [{ id: repo.id, access: 'ask' }, { id: docs.id, access: 'read' }],
+  })
+  draft.changes[repo.id] = 'none'
+  assert.deepEqual(creationCatalogue(connection, draft).choice, { revision, repositories: [{ id: docs.id, access: 'read' }] })
+  const updated = creationCatalogue({ ...connection, catalogue_revision: 'b'.repeat(64) }, draft)
+  assert.equal(updated.stale, true)
+  assert.equal(updated.choice, undefined)
+  assert.deepEqual(updated.rows.map(row => row.value), ['none', 'none'])
+})
+
+test('only a current catalogue with the exact server opt-in exposes the GitHub creation link', () => {
+  const url = 'https://github.com/new'
+  const enabled = { ...project, catalogue_revision: 'a'.repeat(64), create_url: url }
+  assert.equal(creationCatalogue(enabled).createUrl, url)
+  for (const create_url of [null, 'https://example.test/new', url + '/', url + '?name=fixture', url + '#new']) {
+    assert.equal(creationCatalogue({ ...enabled, create_url }).createUrl, undefined)
+  }
+  for (const catalogue_revision of [undefined, 'A'.repeat(64), 'f'.repeat(63), 'f'.repeat(65), 'z'.repeat(64)]) {
+    assert.equal(creationCatalogue({ ...enabled, catalogue_revision }), undefined)
+  }
+  for (const state of ['unavailable', 'pending', 'disconnected']) {
+    assert.equal(creationCatalogue({ ...enabled, state }), undefined)
+  }
+})
 
 test('disabled local configuration cannot describe a connected GitHub installation', () => {
   const disabled = { ...project, state: 'disconnected', configured: false, repositories: [], selected: [] }

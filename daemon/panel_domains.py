@@ -318,7 +318,7 @@ def confirm_core_browser(release, *, attempts=1, private_callback=False):
 def verify_required_browser():
     """Wait for the new Nginx generation. Rollback still accepts the previous Core."""
     if not confirm_core_browser(protected_release(), attempts=4, private_callback=True):
-        raise ValueError('The trusted devstack.local HTTPS browser panel is not ready.')
+        raise ValueError('Panel devstack.local nie został potwierdzony. Sprawdź HTTPS, wersję Core i obsługę powrotu z GitHub.')
 
 
 def publish(path, write, lock, *, core_attempts=1, expected_attempt=None):

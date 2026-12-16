@@ -18,10 +18,10 @@ def clock():
 
 
 def available():
+    from extension_manifest import supports_github
     try:
         with caps._tool_publication() as (_, _, info):
-            return any(section['kind'] == 'github' for card in info.get('project_cards', ())
-                       if card['slot'] == 'project-details' for section in card['sections'])
+            return supports_github(info)
     except sessions.ERRORS:
         return False
 
@@ -274,6 +274,31 @@ def settle(targets):
         except sessions.ERRORS:
             confirmed = False
     require(confirmed)
+
+
+def validate_creation(choice):
+    """Twice under the registry lock. No network or registration side effects."""
+    require(type(choice) is dict and choice.keys() == {'revision', 'repositories'} and available())
+    connection = store.read(store.CONNECTION)
+    require(choice['revision'] == store.catalogue_revision(connection)
+            and connection['boundary'] == digest(store.account()))
+    names = {key: name for name, key in connection['repositories'].items()}
+    rows = choice['repositories']
+    require(type(rows) is list and rows)
+    seen = set()
+    for row in rows:
+        require(type(row) is dict and row.keys() == {'id', 'access'} and type(row['id']) is int
+                and row['id'] not in seen and row['id'] in names and row['access'] in ('ask', 'read', 'write'))
+        seen.add(row['id'])
+
+
+def assign_new(slug, key, choice):
+    admin.require_admin_mode()
+    validate_creation(choice)
+    context = project(slug)
+    require(key == context.key and context.seal and context.policy['revision'] == '0' * 32)
+    targets = save_policy(context, dict(slug=slug, revision=context.revision, repositories=choice['repositories']))
+    require(not targets)
 
 
 def save_policy(context, data):

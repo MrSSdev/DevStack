@@ -146,6 +146,12 @@ def validate(raw, extension_id):
     return raw
 
 
+def supports_github(extension):
+    return (extension.get('state') == 'active' and all(t['installed'] for t in extension['tools'])
+            and any(section['kind'] == 'github' for card in extension.get('project_cards', ())
+                    if card['slot'] == 'project-details' for section in card['sections']))
+
+
 def validate_project_cards(raw, manifest):
     obj(raw, 'contract cards')
     require(type(raw['contract']) is int and raw['contract'] == CONTRACT)

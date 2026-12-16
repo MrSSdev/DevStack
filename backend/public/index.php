@@ -499,6 +499,16 @@ try {
                 $transport['local_git'] = true;
             }
         }
+        if (array_key_exists('github', $body)) {
+            $choice = $body['github'];
+            if (!isset($transport['local_git']) || !$choice instanceof stdClass ||
+                count((array)$choice) !== 2 ||
+                !devstack_github_valid_input('save', ['slug' => $body['slug'] ?? null] + (array)$choice) ||
+                empty($choice->repositories)) {
+                throw new InvalidArgumentException('Sprawdź wybór repozytoriów GitHub.');
+            }
+            $transport['github'] = $choice;
+        }
         if (array_key_exists('paperclip', $body)) {
             if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
                 $respond(403, ['ok' => false, 'error' => 'Udostępnianie wymaga logowania hasłem z panelu DevStack.']);

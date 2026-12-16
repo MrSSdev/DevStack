@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { GitBranch, RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
@@ -6,20 +6,23 @@ import { request, runOperation } from '@/lib/api'
 
 const loginHint = 'Do inicjalizacji Git zaloguj się hasłem w panelu DevStack.'
 
-export function LocalGitChoice({ checked, onChange, allowed, busy }: {
-  checked: boolean; onChange: (enabled: boolean) => void; allowed: boolean; busy: boolean
+export function LocalGitChoice({ checked, onChange, allowed, busy, children }: {
+  checked: boolean; onChange: (enabled: boolean) => void; allowed: boolean; busy: boolean; children?: ReactNode
 }) {
-  return <div className="flex items-center justify-between gap-3 rounded-xl border p-3">
-    <div className="space-y-1">
-      <label htmlFor="create-git" className="flex items-center gap-2 text-sm font-medium">
-        <GitBranch className="size-4" />Lokalne repozytorium Git
-      </label>
-      <p className="text-xs text-muted-foreground" id="create-git-hint">
-        {allowed ? 'Utwórz puste repozytorium po przygotowaniu projektu. Pliki pozostaną bez zmian.' : loginHint}
-      </p>
+  return <div className="min-w-0 space-y-3 rounded-xl border p-3">
+    <div className="flex items-center justify-between gap-3">
+      <div className="space-y-1">
+        <label htmlFor="create-git" className="flex items-center gap-2 text-sm font-medium">
+          <GitBranch className="size-4" />Lokalne repozytorium Git
+        </label>
+        <p className="text-xs text-muted-foreground" id="create-git-hint">
+          {allowed ? 'Utwórz puste repozytorium po przygotowaniu projektu. Pliki pozostaną bez zmian.' : loginHint}
+        </p>
+      </div>
+      <Switch id="create-git" checked={checked} disabled={busy || (!allowed && !checked)}
+              aria-describedby="create-git-hint" onCheckedChange={onChange} />
     </div>
-    <Switch id="create-git" checked={checked} disabled={busy || (!allowed && !checked)}
-            aria-describedby="create-git-hint" onCheckedChange={onChange} />
+    {checked && allowed && children}
   </div>
 }
 

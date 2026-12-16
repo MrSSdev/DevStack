@@ -2571,6 +2571,15 @@ def create(data: dict[str, Any]) -> dict[str, Any]:
         raise InputError('Nieprawidłowy wybór Git.')
     if local_git:
         require_local_git_admin()
+    if 'github' in data:
+        from github_projects import validate_creation
+        if (not local_git or engine != 'laravel' or data.get('https') is not True
+                or data.get('database') is not False and not selected_db):
+            raise InputError('GitHub wymaga lokalnego Git i izolowanego Laravel z HTTPS.')
+        try:
+            validate_creation(data['github'])
+        except (ValueError, KeyError, TypeError, RuntimeError, OSError):
+            raise InputError('Sprawdź połączenie z GitHub i wybór repozytoriów.') from None
     if 'paperclip' in data:
         from paperclip_admin import require_admin_mode
         from paperclip_projects import validate
@@ -2654,6 +2663,8 @@ def create(data: dict[str, Any]) -> dict[str, Any]:
            'slug': slug, 'request': request}
     if local_git:
         job['local_git'] = True
+        if 'github' in data:
+            job['github'] = data['github']
     if 'paperclip' in data:
         # Keep the choice in the private job, outside the scaffold input.
         job['paperclip'] = data['paperclip']
@@ -2730,6 +2741,15 @@ def finish_engine_job(job: dict[str, Any], *, success: bool, message: str,
         if success and job.pop('local_git', False):
             git = setup_new_project_git(slug)
             message += ' ' + git['message']
+            if git['state'] == 'created' and 'github' in job:
+                try:
+                    from github_projects import assign_new
+                    assign_new(slug, project['project_id'], job['github'])
+                    message += ' Przypisano repozytoria GitHub.'
+                except Exception:
+                    message += ' Nie potwierdzono przypisania GitHub. Sprawdź kartę DevStack Tools.'
+            elif 'github' in job:
+                message += ' Pominięto przypisanie GitHub.'
             if git['state'] != 'created' and 'paperclip' in job:
                 job.pop('paperclip')
                 message += ' Wstrzymano udostępnianie w Paperclip. Ponów w karcie projektu.'
@@ -2749,6 +2769,7 @@ def finish_engine_job(job: dict[str, Any], *, success: bool, message: str,
     if 'share_registration' not in job:
         job.pop('paperclip', None)
     job.pop('local_git', None)
+    job.pop('github', None)
     job.update(state='succeeded' if success else 'failed', message=message)
     if log:
         job['log'] = log

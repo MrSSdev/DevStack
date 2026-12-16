@@ -191,6 +191,20 @@ class Relay(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(second.args, ('GET', '/logs/42?sig=private-url'))
         self.assertEqual(self.retired, [101])
 
+    async def test_actions_blob_log_only_accepts_a_read_only_https_download(self):
+        blob = 'productionresultssa18.blob.core.windows.net'
+        signed = f'https://{blob}/logs/42?sig=private-url&se=expiry&spr=https&sr=b&sp=r'
+        for invalid in (signed.replace(blob, 'unrelated.blob.core.windows.net'),
+                        signed.replace('sp=r', 'sp=rw'), signed.replace('spr=https', 'spr=http'),
+                        signed + '&sig=duplicate'):
+            self.client.getresponse.return_value = reply(b'', 302, f'Location: {invalid}\r\n')
+            self.assertIn(b'502 Bad Gateway', await self.request('GET', LOGS))
+        self.client.getresponse.side_effect = [
+            reply(b'', 302, f'Location: {signed}\r\n'), reply(b'log text')]
+        self.assertTrue((await self.request('GET', LOGS)).endswith(b'log text'))
+        self.assertEqual(self.connection.call_args.args, (blob,))
+        self.assertNotIn('Authorization', self.client.request.call_args.kwargs['headers'])
+
     async def test_forbidden_redirects_and_revoked_log_access(self):
         for path, target in ((ISSUES, SIGNED), (LOGS, SIGNED.replace('https:', 'http:')),
                              (LOGS, SIGNED.replace(LOG_HOST, LOG_HOST + '.example')),

@@ -116,6 +116,11 @@ def installation(row):
                         identity=row['identity'])
 
 
+def catalogue_revision(row):
+    require(row and row.get('verified') and row.get('identity'))
+    return digest([row['revision'], row['identity'], row['boundary'], row['repositories']])
+
+
 def public(row):
     result = dict(state='disconnected', message='GitHub nie jest połączony.',
                   revision='0' * 32, repositories=[])
@@ -139,7 +144,10 @@ def public(row):
         result['manage_url'] = 'https://github.com/settings/installations/' + str(row['identity'][0])
     if row.get('verified'):
         result.update(state='ready', message='Potwierdzono dostęp do repozytoriów.',
+                      catalogue_revision=catalogue_revision(row),
                       repositories=[dict(id=value, name=key) for key, value in sorted(row['repositories'].items())])
+        if row.get('boundary') == digest([row['owner'], None]):
+            result['create_url'] = 'https://github.com/new'
     elif row.get('checked'):
         result.update(state='unavailable', message='Nie potwierdzono instalacji lub zakresu. Sprawdź dostęp na GitHub.')
     return result

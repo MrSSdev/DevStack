@@ -228,6 +228,11 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual([item['id'] for item in shown], ['devstack-tools'])
             create = manager.project_cards({'slot': 'project-create'})['extensions']
             self.assertEqual([card['slot'] for card in create[0]['cards']], ['project-create'])
+            self.assertTrue(create[0]['github'])
+            old_cards = json.loads(json.dumps(CARDS['cards']))
+            old_cards[0]['sections'] = [s for s in old_cards[0]['sections'] if s['kind'] != 'github']
+            with patch.dict(extension, project_cards=old_cards):
+                self.assertFalse(manager.project_cards({'slot': 'project-create'})['extensions'][0]['github'])
             self.assertEqual([card['slot'] for card in shown[0]['cards']], ['project-details'])
             self.assertEqual(shown[0]['project']['slug'], 'webapp')
             self.assertFalse(shown[0]['local_mail'])
