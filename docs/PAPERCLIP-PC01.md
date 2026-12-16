@@ -1,5 +1,11 @@
 # Model-free Paperclip pilot
 
+**Historical fixture only.** The single remote agent and manual UUIDs below
+belong to the isolated PC-01 experiments, including the fixed browser,
+mail and subscription pilots. For enrolled teams use [project sharing](PAPERCLIP-ADMIN.md#share-or-change-one-project).
+For the deployed Qwen Process path see [Qwen](LOCAL-AI.md). It reuses the
+controller without reactivating this pilot.
+
 Run PC-01 on an isolated synthetic Ubuntu 26.04 installation with Paperclip
 v2026.1202.0 at commit `1ffe1fecb0d2dab06987d89069fe502842f75d9b`. Use two
 disposable installer-managed Laravel registrations named

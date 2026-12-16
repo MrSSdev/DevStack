@@ -8,6 +8,11 @@ model are distinct. Only valid `/slots` observations show activity. The
 last confirmed time is local to the daemon process. The UI displays only
 model basenames. Full IDs are used internally for requests.
 
+The former direct DevStack chat is retired. For Qwen work, assign a task
+in a [shared Paperclip project](PAPERCLIP-ADMIN.md#share-or-change-one-project).
+Paperclip selects the agent. The existing project permit covers both Qwen
+and native Codex. Changing the model grants no additional access.
+
 ## ASUS launcher
 
 Keep the existing `llama_cpp` configuration, model and launcher. The ASUS
@@ -113,11 +118,13 @@ parent, name and inode before linking. Recovery verifies absence in the
 same registered checkout and refuses settlement on a leftover or changed
 parent. Inspect that single entry before recovering, preserve unknown
 files and never clean by pattern. The host controller never deletes a
-project file. Stop cannot undo a completed publication. Keep #224 open
-until the full drain has been tested on the installed path.
+project file. Stop cannot undo a completed publication.
 
-A live model-only test, a fixture API and a browser test are separate
-evidence. Production acceptance requires an actual assigned run, a verified
-comment, independent Codex review, Stop and revoke during inference and
-project work, confirmed worker and slot drain, stable files after Stop,
-and recovery after restart. See #106 and #223–226.
+The [Qwen acceptance record](https://github.com/MrSSdev/DevStack/issues/106)
+links the [adapter checks](https://github.com/MrSSdev/DevStack/issues/223),
+[interrupted creation and replacement](https://github.com/MrSSdev/DevStack/issues/224)
+and [physical Qwen execution, Stop, revoke and restart](https://github.com/MrSSdev/DevStack/issues/225).
+The latter requires confirmed worker and slot drain and stable files after
+Stop. The [independent Codex review](https://github.com/MrSSdev/DevStack/issues/226)
+used separate executions on the same shared project. A model-only call,
+protocol fixture or browser test cannot establish those outcomes.

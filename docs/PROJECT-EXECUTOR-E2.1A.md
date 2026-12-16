@@ -93,13 +93,12 @@ runtime. In particular the fixture does not use a host Git worktree or read
 a real repository's hooks, linked worktrees or configuration. The fixture
 is disposable after testing.
 
-The model and local agent remain native Windows design targets. WSL provides
-only the isolated Linux execution boundary. A Windows process can have its
+The original E2.1a design considered native Windows agents. This fixture
+only covers the isolated Linux execution boundary. A Windows process can have its
 own access to files over WSL UNC and to Windows processes and networking.
 Those permissions need separate enforcement and validation. E2.1b covers
-production registration/session control. The broker and grants, tool/CA
-integration, Playwright, Mail, native Qwen/Codex, and AI settings are later
-stages.
+production registration/session control. See the [current Paperclip decisions](PROJECT-ISOLATION-AI.md#current-paperclip-decisions)
+for the deployed Codex and Qwen paths.
 
 The first registered-project increment has its own scope and acceptance.
 See [E2.1b.1](PROJECT-EXECUTOR-E2.1B.md) for the read-only source proof.

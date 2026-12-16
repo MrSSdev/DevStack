@@ -8,6 +8,21 @@ Open **Rozszerzenia → Paperclip** for the execution connection, observed
 channel count, local block, active runs and history. Unknown capacity is
 shown as a dash. Use the individual project for access decisions.
 
+**Aktywne wykonania / kanały** showing **0 / 2** means Core confirmed
+zero active local Paperclip executions and recently observed both native
+Runner channels. The numerator counts entries in the active list, including
+any Qwen Process session. The denominator counts native channels only.
+Check the separate llama.cpp inference slot in **Qwen**. The counter says
+nothing about queued tasks, model readiness or a project's access. Native
+tasks on the same checkout wait for cleanup even with two channels.
+
+All organizations share a [fixed capacity of one or two native channels](../integrations/paperclip/README.md).
+Adding a company or an agent leaves capacity unchanged. A projectless Chat
+runs alone. Changing capacity is a maintenance operation. Drain work, close
+local admission and follow the paired Runner and Paperclip configuration
+steps in the integration guide. Check both owners and **Test provider**
+before reopening a two-channel installation.
+
 `GET /api/paperclip/admin/state` reports `blocked` with reason `disabled` when the protected policy is absent and the controller confirms an empty run inventory. Idle and uncertain observations report `unknown`. A verified observation requires the live worker's readiness, systemd invocation, boot-local permit, cgroup and deadline. The controller must also confirm that the protected grant and worker marker match the current integration and project binding and that the marker's cap revision still allows the grant profile. Legacy markers can still identify exact Stop targets.
 
 Only a confirmed inventory can contain active entries. An idle grant is absent from `active.runs`. A current entry carries the exact project, session, run and applicable Stop capability. Each eligible mapped registration shows its saved limit and opaque revision. Before publishing an effective profile, the panel rechecks the enrolled checkout binding with the controller's bounded verifier and resamples the exact worker under the final registry lock. A failed final proof leaves effective access unknown. The default cap is `none` and admission also requires a separate compatible grant. Model availability stays unknown in this view. In Paperclip, use **Environments → Test provider** for a manual environment check and the agent configuration for model readiness.
@@ -56,11 +71,14 @@ approval link goes to the browser. The board key stays in a root-only file
 (`/etc/devstack/paperclip-board.json`, mode 0600). Revoke the integration key
 in Paperclip to disconnect it. Never copy it into a project or a report.
 
-Choose an organization by name. Create the matching project or explicitly
-select an existing project from that organization. Choose **Tylko odczyt**
-or **Odczyt i zapis**, select available services and confirm once. This
-never starts a task or model. The same selection applies to every supported
-agent working in this project. Paperclip owns task assignment and model choice.
+Sharing is off by default. Choose an organization by name. **Utwórz nowy
+projekt** uses the DevStack project name. For **Powiąż istniejący projekt**,
+select the exact project from that organization. No UUID entry is needed.
+Choose **Tylko odczyt** or **Odczyt i zapis**, select available services
+with write access and confirm once. This never starts a task or model.
+Paperclip owns agent assignment, roles, instructions and model choice.
+Native Codex and [Qwen Process](LOCAL-AI.md) use the same project access.
+A QA role alone cannot reduce a shared Developer grant to Read-only.
 
 `GET /api/paperclip/admin/projects` returns the accessible directory, with
 optional `company` and local `slug`. The backend uses the witnessed private
@@ -88,8 +106,18 @@ removes the local mapping. Both can run when the remote board is offline.
 If Tools disappears, the project still offers revocation in Core. A new
 target starts with an empty service selection and requires explicit approval.
 A saved cap and a boot-local permit remain separate controller records.
-After a WSL restart, inspect the permit and explicitly confirm access as needed.
 Stop never rolls back writes already committed by an application or database.
+
+### After a WSL restart
+
+The ASUS cold start with Core `4c4e97d` preserved the project binding,
+Developer limit and four selected services. The boot-local permit was
+inactive. Check **DevStack Tools → Paperclip** on the project. If it shows
+**Brak przydziału**, check the target and saved scope under **Ustaw dostęp
+i usługi** before choosing **Zapisz i udostępnij**. This issues a fresh
+permit after validation and starts no task. If the binding changed or the
+status is unconfirmed, resolve that first. See the [startup check](https://github.com/MrSSdev/DevStack/issues/198)
+and [separate decision on automatic reactivation](https://github.com/MrSSdev/DevStack/issues/231).
 
 ## Native Laravel with isolated MariaDB
 
@@ -122,7 +150,9 @@ Include **Publiczne zależności** in the project access selection.
 This can be combined with isolated MariaDB. The existing Programmer workspace
 provides package retrieval, certificate trust and the project Vite origin.
 Package access by itself grants neither browser nor mail. An unavailable Tools release
-blocks activation and launch. Removing a service still works without Tools.
+blocks activation and launch with packages. The controller can still withdraw
+a service. In the Core fallback view use **Cofnij dostęp** to revoke the
+whole project's access. Use the Tools card to edit individual services.
 
 On a disposable project use ordinary Composer, npm and Vite commands without
 manual environment exports. Verify a fresh dependency download and built assets.
@@ -140,8 +170,9 @@ response. `503 DevStack busy` means the session reached its connection limit.
 For `400 DevStack address rejected`, check resolution of the public package
 host. Keep the existing network rules and credentials unchanged.
 
-Withdraw only package consent during a watch. Confirm that the execution ends,
-MariaDB consent remains saved and a new grant is needed to continue.
+Remove package consent during a watch and confirm the remaining selection.
+Verify that the execution ends, MariaDB consent remains saved and the
+replacement grant omits package access. Check the actual permit before use.
 A successful asset build alone does not demonstrate browser HMR.
 
 ## Browser and private mail for the native Developer
@@ -208,6 +239,9 @@ admission revision with the protected integration policy present. Accepted
 connections from a prior revision cannot reserve or release work under the new
 revision. Project caps and optional service consents remain in their own stores.
 The controller does not change the Paperclip board or the listening socket.
+Removing the local block does not resume a paused Paperclip instance queue.
+Use Paperclip's existing administration for that queue. The proposed extra
+control in [#287](https://github.com/MrSSdev/DevStack/pull/287) was declined.
 
 ### Native supervision and confirmed drain
 

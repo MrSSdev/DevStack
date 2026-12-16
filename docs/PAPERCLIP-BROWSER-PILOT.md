@@ -1,5 +1,8 @@
 # Fixed Paperclip browser pilot
 
+**Historical PC-01 fixture.** The single-service controls below belong
+to this pilot. For current projects use the [Tools card](PAPERCLIP-ADMIN.md#share-or-change-one-project).
+
 The accepted project-cap record can hold an explicit browser-only service
 selection. Existing, replaced and newly created scopes default to no
 services. A Developer cap is required for the browser. The private root

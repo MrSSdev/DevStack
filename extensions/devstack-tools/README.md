@@ -34,13 +34,19 @@ usable in a standalone Tools installation without DevStack Core.
 
 ## Tools in project details
 
-With compatible Core, open any registered web project's details and use the
-compact **DevStack Tools** card. Select an instruction name to preview it in
-place. The status icons distinguish managed, manual, selected, pending, and
-conflicting instructions. Expand **Szczegóły instrukcji** to see selection
-reasons, counts, and the last synchronization time.
+With compatible Core, open the **DevStack Tools** card in a web project.
+Select **Testy przeglądarkowe** or **Poczta testowa** for installation,
+availability, instruction previews and the last synchronization time. The
+mail section also reports Mailpit and local delivery when no instruction
+is assigned. Select the same badge to collapse it or another to switch.
 
-Use the switch to set automatic management for the current project and the
+Select **Paperclip** to [share the project](../../docs/PAPERCLIP-ADMIN.md#share-or-change-one-project)
+or change its access. New projects offer **Udostępnij w Paperclip**, off by
+default. One confirmation covers the organization, new or existing project,
+access limit and services. Core retains revocation, exact Stop and the local
+block even if Tools is removed.
+
+Use **Automatycznie** for instruction synchronization only and the
 refresh button to synchronize or retry. When an exact legacy manual link can
 be migrated, the card offers the same confirmation and safeguards as the
 global Projects tab. A queued request reports acceptance and the card updates
@@ -165,9 +171,8 @@ For dedicated DevStack Tools workflows, read
 Use the DevStack Mail reference when a Playwright test expects an email.
 ~~~
 
-Discovery provides instructions for a trusted developer session. Mailbox
-access in a managed agent sandbox still requires the future authorized
-mail broker. [Codex Agent Skills discovery](https://developers.openai.com/codex/skills)
+Discovery provides instructions for a trusted developer session. It grants
+no mail access. [Codex Agent Skills discovery](https://developers.openai.com/codex/skills)
 
 When adding another dedicated DevStack tool, add its reference to the
 skill, update the description and reference list, and include the files
@@ -335,11 +340,10 @@ This version is for trusted developers and their tests. Results can contain
 password reset and verification links. Keep them out of CI logs, traces and
 committed artifacts. The command has no log file and opens no links. It reads
 message summaries or raw MIME without changing read state or notifications.
-Recipient, time and origin filters are test selectors. Agent access requires a
-future broker that authorizes each request from a trusted project identity and
-agent session. Keep direct mailbox access outside managed agent sandboxes.
-See [Security](../../SECURITY.md) and the
-[AI integration plan](../../docs/PROJECT-ISOLATION-AI.md).
+Recipient, time and origin filters are test selectors. Keep this shared
+mailbox outside managed agent sandboxes. An authorized Paperclip session
+uses a [private inbox](../../docs/PAPERCLIP-ADMIN.md#browser-and-private-mail-for-the-native-developer).
+See [Security](../../SECURITY.md).
 
 ## Remove
 
@@ -351,7 +355,15 @@ Removes only the managed /opt/devstack-tools installation. Does not remove user 
 
 ## Security / scope
 
-This is tooling, not an AI isolation boundary. Agents running as the same Linux user can still access that user's resources. No agent has been installed or granted access to projects. A later project-access feature must enforce separate execution identities and application runtime isolation. Do not give agents sudo or access to the privileged DevStack control socket. Only the trusted developer should install/update tools from reviewed source. The root publication helper must not be added to passwordless agent sudoers. The install relies on the npm registry and upstream Playwright browser downloads over HTTPS; the exact version chain is pinned and the generated npm integrity lock is retained in the installed release.
+Installing Tools grants no project access. Core enforces the [managed
+execution boundary](../../docs/PROJECT-ISOLATION-AI.md#current-paperclip-decisions).
+Agents running as the developer can still access that user's resources.
+Do not give agents sudo or access to the privileged DevStack control socket.
+Only the trusted developer should install or update tools from reviewed
+source. The root publication helper must not be added to passwordless agent
+sudoers. The install relies on the npm registry and upstream Playwright
+browser downloads over HTTPS. The exact version chain is pinned and the
+generated npm integrity lock is retained in the installed release.
 
 ## CI
 

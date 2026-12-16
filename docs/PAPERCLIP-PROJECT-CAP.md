@@ -1,32 +1,31 @@
 # Paperclip project cap
 
-Each registered checkout in the protected Paperclip mapping has one cap.
-`none` is the default. `read-only` and `developer` bound the corresponding
-existing grants. A Developer grant above a Read-only cap is refused. The
-operator can issue a Read-only grant through the existing controller when
-read access is needed. Ordinary executor sessions keep their normal paths.
-The cap and approved managed grant bind the exact protected integration
-configuration, TLS endpoint, company, remote agent, and both project IDs.
-Replacing or editing that configuration invalidates the old cap and grant.
-The replacement starts at `none` and needs a newly approved cap and grant.
-Reserved managed agent IDs launch through an authenticated Paperclip
-reservation. The generic executor refuses those IDs.
+Each mapped registration has one saved maximum. The default is `none`.
+Use the [project card](PAPERCLIP-ADMIN.md#share-or-change-one-project)
+to approve `read-only` or `developer` and the complete service selection.
+Only Developer can include public dependencies, browser tests, private mail
+or the project's isolated MariaDB socket. One confirmation requests the
+binding, saved limit and permit. A saved limit alone never authorizes work.
 
-This change covers the installed model-free Process adapter. The cap is also
-the shared boundary for another reviewed managed adapter. That adapter must
-add its reserved controller grant identity to `MANAGED_GRANT_AGENTS`, reuse
-the protected run marker with `cap_revision` and `paperclip_binding`, and
-recheck both under the registry lock immediately before its own
-worker release. The controller's `require_project` check must recognize
-that adapter's protected project mapping before permitting a cap increase
-for a project mapped solely to it. Every adapter still authenticates its
-own Paperclip identity, run and project mapping. Native Codex remains
-disabled in production.
+[Native Codex](../integrations/paperclip/README.md#native-organization-access)
+and [Qwen Process](LOCAL-AI.md#paperclip-process-adapter) share the same
+project permit. The [binding](../daemon/paperclip_project_cap.py) includes
+the protected TLS endpoint, organization, enrolled environment, both
+project IDs and a mapping revision. Replacing the pair invalidates the old
+limit and permit. The replacement starts at `none` and requires fresh
+approval. An unrelated pair keeps its revision.
+
+The single remote `agent_id` belongs to the [legacy pilot](PAPERCLIP-PC01.md).
+The reserved controller identity `paperclip-pc01` identifies the integration.
+It does not select a team member or a model. Each execution still requires
+an authenticated Paperclip assignment and checks of `cap_revision` and
+`paperclip_binding` at release. The generic executor refuses reserved IDs.
 
 ## Controller interface
 
 The installed root controller accepts `set-paperclip-project-cap PROJECT
-EXPECTED_REVISION PROFILE`. It accepts `none`, `read-only`, or `developer`.
+EXPECTED_REVISION PROFILE` with an optional `--services` selection for
+Developer. Profiles are `none`, `read-only` and `developer`.
 It returns `state`, `project_id`, `cap` with `profile` and `revision`, and
 `drain` as `confirmed` or `not_required` on success. Revisions are opaque,
 including for an absent cap. Read the revision for the current binding before
@@ -34,9 +33,13 @@ changing it. Each actual change generates a fresh revision.
 The command uses the existing maintenance and registry locks. It performs
 no grant issuance and creates no endpoint.
 
-The #115 read path can call `paperclip_project_cap.read(project_id)` under
+The [controller read path](https://github.com/MrSSdev/DevStack/pull/143)
+(successor to [#115](https://github.com/MrSSdev/DevStack/pull/115))
+calls `paperclip_project_cap.read(project_id)` under
 the registry lock. The result has `profile`, `revision`, `binding` and
-`draining`. Only the profile and revision are exported as the panel cap.
+`draining`, with `services` when selected. The project card reads the
+saved profile and services separately from the grant status through
+`GET /api/paperclip/admin/projects`. The protected binding stays in Core.
 Use `allows(cap, grant_profile, revision=marker['cap_revision'],
 binding=marker['paperclip_binding'])` for the exact invocation and require
 that the protected grant's binding matches the marker. The caller still

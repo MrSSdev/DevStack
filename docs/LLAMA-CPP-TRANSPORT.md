@@ -1,6 +1,6 @@
 # Local llama.cpp HTTP transport
 
-`daemon/llama_cpp_transport.py` exposes three operations on an administrator-configured
+`daemon/llama_cpp_transport.py` exposes four operations on an administrator-configured
 `LocalTransport(host, port)`. Supply a numeric IPv4 loopback address or unscoped
 `::1` and an explicit TCP port. Each call connects directly to that address over
 HTTP/1.1. There is no URL, proxy, credential, custom-header or redirect option.
@@ -8,6 +8,7 @@ HTTP/1.1. There is no URL, proxy, credential, custom-header or redirect option.
 | Operation | Request |
 | --- | --- |
 | `health()` | `GET /health` |
+| `slots()` | `GET /slots` |
 | `models()` | `GET /v1/models` |
 | `chat(body)` | `POST /v1/chat/completions` with a UTF-8 JSON object supplied as bytes |
 
@@ -58,9 +59,8 @@ exclude request and peer text.
 
 Run the focused suite with
 `python3 -m unittest discover -s tests -p test_llama_cpp_transport.py -v`.
-It exercises synthetic loopback peers in the same OS. Actual Windows↔WSL reachability
-to the administrator-selected native llama.cpp endpoint, real inference and its
-cancellation still require workstation verification. Production integration must
-authenticate the caller, check project grants, bind the request to its session, and
-prove that revocation terminates the correct in-flight call and denies later use.
-This module supplies no route, grant, session or tool executor.
+It exercises synthetic loopback peers in the same OS. See [Qwen through
+Paperclip](LOCAL-AI.md#editing-and-acceptance) for the separate workstation
+evidence. The transport's `chat()` method carries inference requests for the
+adapter. Closing a stream cannot confirm slot release. This module supplies
+no panel chat, grant, session or tool executor.

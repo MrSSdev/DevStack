@@ -8,9 +8,10 @@ When a compatible release becomes active, the dashboard shows **Rozszerzenia
 refresh button updates the menu. An open extension view checks for changes
 every five seconds while visible.
 
-The installed Core also registers its [local AI view](LOCAL-AI.md) in this
-menu at `/#/extensions/local-ai`. Its controls are compiled into Core and use
-the authenticated panel API. Optional Tools publication has its own lifecycle.
+Core also registers the [Paperclip execution monitor](PAPERCLIP-ADMIN.md)
+at `/#/extensions/local-ai` (the existing bookmark) and the [Qwen server
+controls](LOCAL-AI.md) at `/#/extensions/qwen`. Both use the authenticated
+panel API and remain available independently of Tools.
 
 ## Contract 1
 
