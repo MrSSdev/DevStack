@@ -1,5 +1,7 @@
 export type Repository = { id: number; name: string }
 export type Access = 'read' | 'write' | 'ask'
+export type RepositoryRow = Repository & { access: Access | 'none'; available: boolean }
+export type RepositoryChange = { revision: string; row: RepositoryRow; access: Access | 'none' }
 export type AccessDraft = { revision: string; changes: Record<number, Access | 'none'> }
 export type Connection = {
   state: 'disconnected' | 'pending' | 'ready' | 'unavailable'
@@ -78,6 +80,36 @@ export function repositoryRows(project: ProjectAccess) {
     return { ...row, available }
   })
   return [...selected, ...Array.from(catalogue, ([id, name]) => ({ id, name, access: 'none' as const, available: true }))]
+}
+
+export function repositorySelection(rows: RepositoryRow[]) {
+  const assigned = rows.filter(row => row.access !== 'none')
+  // save_policy validates every retained identity on an expansion, but
+  // always permits withdrawal or narrowing of the existing scope.
+  const restricted = assigned.some(row => !row.available)
+  const levels = { none: 0, read: 1, ask: 2, write: 3 }
+  const canAssign = (row: RepositoryRow | undefined, access: Access) =>
+    !restricted || levels[access] <= levels[row?.access ?? 'none']
+  const names = new Set(assigned.map(row => row.name.toLowerCase()))
+  const remaining = restricted ? [] : rows.filter(row => row.available && !names.has(row.name.toLowerCase()))
+  return { assigned, remaining, restricted, canAssign }
+}
+
+// The API replaces the whole policy. Change one entry only, using the
+// revision and exact target that the user saw when opening the dialog.
+export function repositoryUpdate(project: ProjectAccess, { revision, row, access }: RepositoryChange) {
+  if (revision !== project.revision || row.access === access) return
+  const { assigned, remaining, canAssign } = repositorySelection(repositoryRows(project))
+  const current = (row.access === 'none' ? remaining : assigned).find(item =>
+    item.id === row.id && item.name === row.name && item.access === row.access)
+  if (!current || (access !== 'none' &&
+    (project.state !== 'ready' || !project.editable || !current.available || !row.available || !canAssign(current, access)))) return
+  const repositories = project.selected.flatMap(item => {
+    const level = item.id === row.id ? access : item.access
+    return level === 'none' ? [] : [{ id: item.id, access: level }]
+  })
+  if (row.access === 'none' && access !== 'none') repositories.push({ id: row.id, access })
+  return { revision, repositories }
 }
 
 // This badge describes the saved project assignment. Paperclip admission

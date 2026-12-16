@@ -1,16 +1,123 @@
 import assert from 'node:assert/strict'
 import { after, test } from 'node:test'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
 import { createServer } from 'vite'
 
 const server = await createServer({ server: { middlewareMode: true, ws: false } })
 after(() => server.close())
-const { creationCatalogue, validConnection, validProject, githubStatus, repositoryRows, manageLink, submitManifest, withdrawal } =
+const { creationCatalogue, validConnection, validProject, githubStatus, repositoryRows, repositorySelection, repositoryUpdate,
+  manageLink, submitManifest, withdrawal } =
   await server.ssrLoadModule('/src/lib/github.ts')
+const { GitHubChoice, GitHubProject } = await server.ssrLoadModule('/src/components/github-view.tsx')
+const render = (component, props) => renderToStaticMarkup(createElement(component, props))
 
 const repo = { id: 11, name: 'fixture/code' }
 const docs = { id: 12, name: 'fixture/docs' }
 const project = { state: 'ready', message: '', revision: 'v1', repositories: [repo, docs],
   selected: [{ ...repo, access: 'ask' }], editable: true }
+
+test('both project forms show compact assignment buttons and keep the catalogue inside the dialog', () => {
+  const repositories = Array.from({ length: 29 }, (_, i) => ({ id: i + 100, name: 'team/code-' + i }))
+  const data = { ...project, catalogue_revision: 'c'.repeat(64), repositories: [repo, ...repositories] }
+  const existing = render(GitHubProject, { project: { data } })
+  assert.match(existing, /fixture\/code/)
+  assert.match(existing, /aria-haspopup="dialog"/)
+  assert.match(existing, /Odczyt i zapis za zgodą/)
+  assert.match(existing, /lucide-eye/)
+  assert.match(existing, /lucide-pencil/)
+  assert.doesNotMatch(existing, /team\/code-|Zapisz dostęp|Cofnij dostęp|<select/)
+  const github = { available: true, enabled: true, data, catalogue: creationCatalogue(data) }
+  const empty = render(GitHubChoice, { github })
+  assert.match(empty, /Nie dodano jeszcze/)
+  assert.doesNotMatch(empty, /<fieldset|team\/code-|fixture\/code/)
+  for (const form of [existing, empty]) assert.match(form, /Dodaj repozytorium/)
+  github.catalogue = creationCatalogue(data, { revision: data.catalogue_revision, changes: { [repo.id]: 'read' } })
+  const draft = render(GitHubChoice, { github })
+  assert.match(draft, /fixture\/code/)
+  assert.match(draft, /lucide-eye/)
+  assert.doesNotMatch(draft, /team\/code-|Zgoda na zapis|lucide-pencil|<select/)
+})
+
+test('a dialog changes only the selected entry while sending the complete scope', () => {
+  const { assigned, remaining } = repositorySelection(repositoryRows(project))
+  assert.deepEqual(assigned.map(row => row.id), [repo.id])
+  assert.deepEqual(remaining.map(row => row.id), [docs.id])
+  assert.deepEqual(repositoryUpdate(project, { revision: 'v1', row: remaining[0], access: 'read' }), {
+    revision: 'v1', repositories: [{ id: repo.id, access: 'ask' }, { id: docs.id, access: 'read' }],
+  })
+  const both = { ...project, revision: 'v2', selected: [...project.selected, { ...docs, access: 'read' }] }
+  assert.deepEqual(repositorySelection(repositoryRows(both)).remaining, [])
+  assert.deepEqual(repositoryUpdate(both, { revision: 'v2', row: assigned[0], access: 'write' }), {
+    revision: 'v2', repositories: [{ id: repo.id, access: 'write' }, { id: docs.id, access: 'read' }],
+  })
+  assert.deepEqual(repositoryUpdate(both, { revision: 'v2', row: assigned[0], access: 'none' }), {
+    revision: 'v2', repositories: [{ id: docs.id, access: 'read' }],
+  })
+})
+
+test('saving checks the same revision, repository identity, previous permission and availability', () => {
+  const [saved, candidate] = repositoryRows(project)
+  const edit = { revision: 'v1', row: saved, access: 'write' }
+  assert.equal(repositoryUpdate(project, { ...edit, revision: 'old' }), undefined)
+  assert.equal(repositoryUpdate(project, { ...edit, access: 'ask' }), undefined)
+  assert.equal(repositoryUpdate(project, { ...edit, row: { ...saved, access: 'read' } }), undefined)
+  assert.equal(repositoryUpdate(project, { ...edit, row: { ...candidate, name: 'another/name' } }), undefined)
+  for (const data of [{ ...project, state: 'unavailable' }, { ...project, editable: false }, { ...project, repositories: [] }]) {
+    assert.equal(repositoryUpdate(data, edit), undefined)
+    assert.equal(repositoryUpdate(data, { ...edit, row: candidate }), undefined)
+    assert.deepEqual(repositoryUpdate(data, { ...edit, access: 'none' }), { revision: 'v1', repositories: [] })
+  }
+})
+
+test('one missing assignment blocks all expansion while other permissions can still be reduced or revoked', () => {
+  const extra = { id: 13, name: 'fixture/new' }
+  for (const [access, allowed] of [['read', ['none']], ['ask', ['none', 'read']], ['write', ['none', 'read', 'ask']]]) {
+    const data = { ...project, repositories: [docs, extra], selected: [...project.selected, { ...docs, access }] }
+    const rows = repositoryRows(data)
+    const { remaining, restricted, canAssign } = repositorySelection(rows)
+    assert.equal(restricted, true)
+    assert.deepEqual(remaining, [])
+    const html = render(GitHubProject, { project: { data } })
+    assert.match(html, /najpierw cofnij dostęp do repozytoriów spoza aktualnej listy/)
+    assert.doesNotMatch(html, /Dodaj repozytorium|fixture\/new/)
+    assert.equal(repositoryUpdate(data, { revision: 'v1', row: rows[2], access: 'read' }), undefined)
+    for (const level of ['none', 'read', 'ask', 'write']) {
+      if (level !== 'none') assert.equal(canAssign(rows[1], level), level === access || allowed.includes(level))
+      const update = repositoryUpdate(data, { revision: 'v1', row: rows[1], access: level })
+      if (!allowed.includes(level)) assert.equal(update, undefined)
+      else assert.deepEqual(update.repositories, [
+        { id: repo.id, access: 'ask' }, ...(level === 'none' ? [] : [{ id: docs.id, access: level }]),
+      ])
+    }
+  }
+})
+
+test('missing assignments remain revocable and a namesake cannot silently replace them', () => {
+  const data = { ...project, repositories: [{ ...docs, name: repo.name.toUpperCase() }] }
+  const html = render(GitHubProject, { project: { data } })
+  assert.match(html, /Poza aktualną listą/)
+  assert.match(html, /aria-haspopup="dialog"/)
+  assert.doesNotMatch(html, /Dodaj repozytorium|FIXTURE\/CODE|<select/)
+  const [saved, replacement] = repositoryRows(data)
+  assert.equal(repositoryUpdate(data, { revision: 'v1', row: replacement, access: 'read' }), undefined)
+  assert.deepEqual(repositoryUpdate(data, { revision: 'v1', row: saved, access: 'none' }), { revision: 'v1', repositories: [] })
+})
+
+test('failed reads require refresh but confirmed unavailable state retains withdrawal', () => {
+  const data = { ...project, state: 'unavailable', editable: false, repositories: [] }
+  const failed = render(GitHubProject, { project: { data, failed: true } })
+  assert.match(failed, /fixture\/code/)
+  assert.match(failed, /Przed zmianą lub cofnięciem dostępu odśwież/)
+  assert.match(failed, /<button[^>]*aria-haspopup="dialog"[^>]* disabled=""/)
+  assert.doesNotMatch(failed, /Dodaj repozytorium|Możesz cofnąć|<select/)
+  const unavailable = render(GitHubProject, { project: { data, failed: false } })
+  assert.match(unavailable, /Możesz cofnąć/)
+  assert.doesNotMatch(unavailable, /Przed zmianą lub cofnięciem|<button[^>]*aria-haspopup="dialog"[^>]* disabled=""/)
+  const [row] = repositoryRows(data)
+  assert.deepEqual(repositoryUpdate(data, { revision: data.revision, row, access: 'none' }),
+    { revision: 'v1', repositories: [] })
+})
 
 test('new projects send only the explicit selections and the catalogue revision', () => {
   const revision = 'a'.repeat(64)
