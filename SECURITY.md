@@ -4,9 +4,15 @@ DevStack is intended for trusted local development. Keep the dashboard on loopba
 
 ## Dashboard and services
 
-The dashboard uses authenticated sessions, CSRF/origin checks and a restricted local privileged helper. Per-project PHP-FPM pools currently run as the same configured developer account. Separate pools do **not** isolate projects from each other. Use trusted project code and keep database credentials and environment files private.
+The dashboard uses authenticated sessions, CSRF/origin checks and a restricted local privileged helper. Ordinary PHP-FPM pools share the configured developer account. Separate pools alone do **not** isolate projects from each other. Use trusted project code and keep database credentials and environment files private.
 
-[Project isolation and AI integration](docs/PROJECT-ISOLATION-AI.md) defines the planned boundary; it is not an implemented security feature. Do not grant untrusted agents project access on the assumption that DevStack currently sandboxes them.
+For [managed Paperclip access](docs/PAPERCLIP-ADMIN.md#share-or-change-one-project),
+Core requires an eligible isolated project, a verified binding and a current
+permit within the saved project limit. All supported agents share that limit.
+Even Read-only can expose checkout data, including the project `.env`. Keep
+unrelated secrets outside the checkout. The controls apply to managed sessions
+only. An IDE, a desktop agent running as the developer or an ordinary shell
+can have independent access. See the [isolation scope](docs/PROJECT-ISOLATION-AI.md#current-paperclip-decisions).
 
 Choose password authentication during installation. Passwordless mode grants administration access to local clients that can reach the dashboard. To configure it in Ubuntu:
 
@@ -106,10 +112,11 @@ does not verify the sender or make returned content trustworthy.
 
 Recipient addresses, subject lines, origins and project names are selectors
 available to the caller. They confer no authority. Keep the direct Mailpit
-API and this developer adapter outside managed agent sandboxes. Future
-access requires per-operation authorization tied to a trusted project
-registration and the agent session. See [DevStack Tools](extensions/devstack-tools/README.md)
-and the [AI integration plan](docs/PROJECT-ISOLATION-AI.md).
+API and this developer adapter outside managed agent sandboxes. The
+[private test inbox](docs/PAPERCLIP-ADMIN.md#browser-and-private-mail-for-the-native-developer)
+has a separate lifetime and mailbox for the authorized session. Local mail
+configuration and [Tools instructions](extensions/devstack-tools/README.md)
+grant no access to either inbox.
 
 ### Installed extensions and project instructions
 

@@ -1,5 +1,8 @@
 # Fixed Paperclip private inbox pilot
 
+**Historical PC-01 fixture.** The issue allowlist and local mail prerequisite
+below apply to the pilot. For current projects see [private session mail](PAPERCLIP-ADMIN.md#browser-and-private-mail-for-the-native-developer).
+
 This workload uses the installed Mailpit binary and the existing per-session
 capture command. The protected stock Process policy selects disposable tasks
 with `mail_issue_ids`. The selection defaults empty. A run requires the exact

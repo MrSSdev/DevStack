@@ -12,6 +12,8 @@ Manage development projects, web servers, databases and local HTTPS from one web
 - Nginx configuration management with syntax validation.
 - Dashboard service status and control, including persistent autostart for optional services. The visible service views read a lightweight authenticated systemd snapshot approximately every two seconds and immediately on returning focus, independently of the normal full project refresh; the extra status polling pauses when the page is hidden. The Autostart badge reflects the boot setting, independently of the running state. Click an optional service to enable or disable its systemd autostart without starting, stopping or restarting it. Nginx and PHP-FPM always start with DevStack and their autostart cannot be disabled from the dashboard.
 - Optional local [Mailpit inbox](docs/LOCAL-MAIL.md) inside DevStack, with per-project test SMTP configuration.
+- Optional [Paperclip project sharing](docs/PAPERCLIP-ADMIN.md#share-or-change-one-project) through DevStack Tools, with local session history, Stop and revocation in Core.
+- [Qwen server controls](docs/LOCAL-AI.md) for a configured Windows llama.cpp installation.
 - Two Windows 11 widgets: **Ubuntu** for WSL controls and resource readings, **DevStack** for service monitoring, restarts and project shortcuts.
 - Application updates and database backup utilities.
 
@@ -102,6 +104,20 @@ installer creates a fresh directory before DevStack configures hosting. Select S
 of the web request, and interrupted jobs retain files for review. See the
 [adapter contract](framework-installers/README.md) for the workflow and acceptance tests.
 
+## Working with Paperclip
+
+With the integration enrolled and Tools 0.4.0 installed, choose
+**Udostępnij w Paperclip** during project creation or **DevStack Tools →
+Paperclip** in an existing eligible project. Sharing starts off. Choose an
+organization by name, create the matching project or select an existing one,
+then confirm the access limit and optional services together. Paperclip
+manages agents, roles, instructions, models and tasks. Sharing starts no work.
+
+Use **Rozszerzenia → Paperclip** to check local execution, stop a run or
+block local access. Use **Rozszerzenia → Qwen** to check the local server.
+For conversations, open Agent Chat in Paperclip. For changes to a checkout,
+assign a task in the linked Paperclip project.
+
 ## Documentation
 
 - [Installation and Windows integration](docs/INSTALL-WINDOWS-WSL.md)
@@ -112,7 +128,8 @@ of the web request, and interrupted jobs retain files for review. See the
 - [Backups and recovery](docs/BACKUP-RESTORE.md)
 - [Troubleshooting](docs/TROUBLESHOOTING.md)
 - [Security](SECURITY.md)
-- [Project isolation and AI integration (planned)](docs/PROJECT-ISOLATION-AI.md)
+- [Current project access and isolation decisions](docs/PROJECT-ISOLATION-AI.md#current-paperclip-decisions)
+- [DevStack Tools and project cards](docs/EXTENSIONS.md#project-cards)
 
 Use DevStack for trusted local development. Keep credentials, certificate keys and backups private.
 

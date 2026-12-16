@@ -1,16 +1,35 @@
 # Project isolation and AI integration
 
-DevStack supports an opt-in isolated application runtime and a trusted
-developer instruction catalogue. This document also records design
-requirements for future managed agent sessions.
+## Current Paperclip decisions
+
+The approved workflow in [#302](https://github.com/MrSSdev/DevStack/pull/302)
+and [#303](https://github.com/MrSSdev/DevStack/pull/303) uses Core `4c4e97d`
+and Tools 0.4.0. DevStack provides the environment and enforces the maximum
+access to each registered project. Paperclip manages organizations, agents,
+roles, models, instructions, internal permissions, conversations and tasks.
+Each adapter must stay within the same project limit. Availability of a tool
+does not require a model to use it or imply that its adapter supports it.
+
+| Superseded proposal | Current workflow |
+| --- | --- |
+| Separate DevStack grants for each agent or model | One [project limit and permit](PAPERCLIP-PROJECT-CAP.md) for the verified binding. Native Codex and Qwen Process share it. The controller still verifies the actual caller and run. |
+| Assign models, roles and agent policies in DevStack | Configure the team in Paperclip. Tools synchronizes tool instructions. **Automatycznie** affects only those instructions. |
+| Direct Qwen Chat or model selection on the project | [Qwen](LOCAL-AI.md) controls the existing Windows server. Assign Qwen a project task in Paperclip. Paperclip Agent Chat runs without project files. |
+| Copy organization and project UUIDs into a global form, then save each service separately | [Share in the project](PAPERCLIP-ADMIN.md#share-or-change-one-project). Choose an organization by name and a new or explicitly selected project. Core verifies the stable IDs. One confirmation covers access and services. |
+| Add queue controls to DevStack or patch Paperclip to resume the instance queue | Paperclip owns scheduling. The [local block and exact Stop](PAPERCLIP-ADMIN.md#maintenance-and-emergency-stop) control execution here. [#287](https://github.com/MrSSdev/DevStack/pull/287) closed without merging. |
+
+Historical pilots, fixture procedures and the E1/E2 acceptance records below
+retain their original scope. Their agent labels, synthetic IDs and setup steps
+do not add requirements to the current workflow. Existing integration patches
+remain in place. This scope adds no Paperclip source changes.
 
 ## Existing boundary
 
 - The panel runs as `devstackweb`; the root-owned local daemon accepts
   typed operations and verifies the Unix socket peer UID. Never give an AI
   process that identity, administrative credentials, or direct daemon access.
-- Managed projects are separate directories with separate PHP-FPM sockets,
-  but their pools currently use the same configured developer identity.
+- Ordinary projects have separate directories and PHP-FPM sockets,
+  but their pools use the same configured developer identity.
   Nginx receives public-directory ACLs. Separate sockets are not separate
   file permissions; code from one project can exercise the shared identity.
 - Framework installer workers already use systemd restrictions, but their
@@ -22,20 +41,16 @@ requirements for future managed agent sessions.
 
 ## Target security contract
 
-First audit and isolate the project runtime, then integrate one local agent.
 A model providing inference, an agent making decisions and the tools executing
-actions are distinct components. Native Windows model servers and agents are
-supported design targets; do not require them to run in WSL or introduce
-compute quotas just to isolate project access. Linux-specific work may be
-delegated to an isolated execution identity or narrowly scoped broker. Its
-mechanism must not be bypassable by the native agent or its child processes.
+actions are distinct components. Qwen inference stays on Windows. Project
+work runs through the isolated Linux executor. The controller must enforce
+the boundary for the worker and its children.
 
-- Default deny. Assign an installed agent and/or permitted model to an
-  explicitly registered project. A model association selects an inference
-  provider; it grants no filesystem or command access by itself.
-- Project grants distinguish read, write, execution and optional network or
-  browser access. Multiple agents per project and distinct grants per
-  agent/project are possible. Separate project runtime identities or
+- Default deny. Selecting a model grants no filesystem or command access.
+  Bind the registered project to the verified Paperclip project before
+  granting access.
+- The project limit covers Read-only or Developer and its selected services.
+  Separate project runtime identities or
   equivalently enforced boundaries must prevent agent-modified application
   code from gaining access outside its project.
 - A grant is enforced at execution, not just displayed in the panel. Keep
@@ -251,15 +266,11 @@ number alone cannot enable it.
 
 ## Configuration management and adapters
 
-DevStack is a management plane, not a mandatory AI chat client or runtime.
-A future AI section and per-project settings will expose the same project
-assignments. Use per-tool adapters to discover installed versions, supported
-settings, configuration locations and availability, and to read and update
-supported settings using native APIs, CLI or documented files. Surface
-sandbox modes, approval policies and allowed working directories according
-to each tool's actual capabilities. Prefer automatically approving permitted
-operations inside the enforced boundary; do not interpret approval policy as
-a substitute for isolation or silently grant unrestricted access.
+Use [the Tools card](EXTENSIONS.md#project-cards) for project access.
+Core keeps the Paperclip execution monitor, local block, Stop and project
+revocation available independently of Tools. Distinguish the saved maximum,
+current permit and observed execution. A successful configuration change
+alone proves nothing about a particular invocation.
 
 Keep external application settings authoritative where appropriate. Validate
 changes, preserve unknown configuration keys and format, detect concurrent
@@ -269,12 +280,9 @@ unnecessarily. No arbitrary path editor, shell command or privileged write
 endpoint. Windows user-owned settings must be edited with a narrowly scoped,
 unprivileged mechanism, never through an elevated general-purpose helper.
 
-The planned manager state includes stable project/agent/model identifiers,
-assignments, policies and bounded audit history. SQLite may be evaluated for
-that state with an explicit schema and migration; there is no migration or
-new database in this design change. Distinguish requested, applied and
-verified policy, and display unsupported controls or external drift rather
-than claiming protection that cannot be enforced.
+The [panel contract](PAPERCLIP-PANEL-CONTRACT.md) separates local session
+history from the authoritative task and review results in Paperclip.
+An unavailable observation remains unknown.
 
 ## Local model detection
 
@@ -287,7 +295,11 @@ or the model, expose a server on the LAN, change GPU settings or weaken the
 firewall. Native adapters may use documented local status mechanisms.
 Any model connection available to an untrusted tool must be narrowly scoped.
 
-## Tool compatibility contract (required before production activation)
+## Tool compatibility contract (original E1 evaluation)
+
+The desktop application checks below cover independent applications. They
+do not describe Paperclip's [native Runner](../integrations/paperclip/README.md)
+or confer access to a registered project.
 
 Do not apply the PHP-FPM fixture policy unchanged to developer tools.
 Application execution, agent file/CLI operations, browser automation and
@@ -330,8 +342,8 @@ References: [Ubuntu regression notice](https://ubuntu.com/security/notices/USN-8
 Preserve the official applications and account sign-in. For projects in
 WSL2, the preferred official desktop Codex mode is the WSL agent
 environment (distinct from the integrated terminal setting). The GUI
-remains on Windows; the Codex agent and commands use Linux. A locally
-hosted model and its separate native Windows agent remain independent.
+remains on Windows while the Codex agent and commands use Linux. The Windows
+llama.cpp server remains independent of this desktop configuration.
 Codex selects the first bwrap on its own PATH, according to its
 [Linux sandbox documentation](https://learn.chatgpt.com/docs/sandboxing).
 If a reviewed separate backend is used, verify that the supported
@@ -403,12 +415,11 @@ Browser contexts and request interception are not sufficient network or OS
 isolation for untrusted scripts. Test actual Chromium launch, child process
 cleanup, filesystem and network denials.
 
-### Local developer mail and future agent grants
+### Local developer mail and session inboxes
 
 DevStack Mail provides a versioned `status`, `search`, `wait` and `get`
-interface for the trusted developer's common mailbox. The CLI uses an
-adapter so a future, authorized mailbox provider can return the same
-message model. The developer adapter reads shared Mailpit directly.
+interface for the trusted developer's common mailbox. The developer
+adapter reads shared Mailpit directly.
 DevStack Tools ships a project-discoverable Agent Skill describing when
 an end-to-end test should use mail and how to combine it with Playwright.
 Discovery does not grant access to the mailbox.
@@ -416,17 +427,12 @@ When mounting Playwright for a managed agent, expose the selected browser
 and Playwright tooling only. Keep the developer mail adapter, shared
 Mailpit HTTP API and mailbox storage outside the agent's boundary.
 
-Before enabling agent mail, implement and verify a broker that derives a
-stable registration ID and agent/session identity from trusted execution
-context. Require an active grant for that pair on every request and
-resolve each message ID against the same authorized scope, including
-repeat lookups and every poll in a wait. Recipient, subject, origin and
-client-supplied project selectors refine a granted search. They cannot
-grant access. Establish reliable project ownership of admitted messages
-before exposing them. Validate simultaneous agents, deletion and
-recreation of projects, cross-project ID denial, and independent revocation
-of one session while another keeps working. Cancel outstanding waits on
-revocation and keep message bodies and links out of broker diagnostics.
+The earlier proposal to broker access to the shared mailbox is superseded.
+An authorized [private inbox](PAPERCLIP-ADMIN.md#browser-and-private-mail-for-the-native-developer)
+captures mail only for its session. Recipient, subject and origin filters
+confer no access. Verify that withdrawal drains the session and its inbox
+while unrelated projects remain available. Keep message bodies and links
+out of diagnostics.
 [DevStack Tools](../extensions/devstack-tools/README.md)
 
 The current network-denied PHP fixture is not the final developer network.
@@ -439,10 +445,10 @@ names, raw connections and applicable WebSockets. Any browser server
 transport must be authenticated, local and tied to the grant/session.
 If using Playwright's browser-server protocol, test compatible client/server
 versions; do not substitute a user's existing browser debugging session.
-Provide project-specific MariaDB/Redis/mail resources only when enabled;
-do not start optional services merely to observe them. Dependency
-downloads, git remotes and wider internet access are separate explicit
-capabilities. Support actual development and E2E tests without disabling
+Expose the project's isolated MariaDB socket and private mail only with
+explicit consent. Do not start optional services merely to observe them.
+Public dependencies confer no access to private repositories, remote Git,
+Redis or external APIs. Support actual development and E2E tests without disabling
 TLS validation, changing global hosts or granting blanket network access.
 
 ### Native llama.cpp
@@ -475,9 +481,9 @@ admin endpoints, host credentials and uncontrolled egress. Reuse the
 existing D2/D2a application regression where possible, but run it within
 the new execution boundary; the old trusted-runtime PASS is not sufficient.
 
-Before enabling local AI, test actual native llama.cpp inference and
-one assigned agent doing a complete edit/build/test/browser cycle,
-including loading/unavailable state, model switch and cancellation.
+For local Qwen, the [assigned task and review criteria](LOCAL-AI.md#editing-and-acceptance)
+supersede the proposed model switch and mandatory browser use by every
+agent. Verify actual inference and confirmed cancellation separately.
 Before enabling an official app adapter, test that installed app's
 documented project configuration, permissions/approval behavior, tool
 connection and cross-project denial, including Windows-native paths
@@ -501,8 +507,7 @@ workstation where native features cannot be reproduced on CI.
    CI and the target environment. Document unsupported adapter capabilities
    and distinguish implementation evidence from workstation acceptance.
 
-Then integrate one local agent end to end; add further native application
-adapters and multi-agent delegation only after that boundary works.
+Paperclip handles delegation within the approved execution boundary.
 
 ## Descriptor-pinned project runtime sources (E1.3e)
 
@@ -590,28 +595,22 @@ The selected architecture separates three identities:
 
 - The application runtime has one dedicated, non-login OS principal per
   project registration. PHP/HTTP do not run as the developer or an AI agent.
-- An agent has a logical identity and independently revocable assignments.
+- Paperclip assigns agents and controls their internal permissions.
   Operations execute in a project- and session-scoped worker or a verified
   native sandbox. Do not equate the agent's identity with a shared Linux
   account that can access all of its assigned projects at once.
 - A model is an inference provider. Model changes do not change project
   grants; no per-model Linux user or direct filesystem access is required.
 
-Multiple agents (including orchestrator/delegate sessions) may be assigned
-to one project concurrently while the developer works normally in the IDE.
-An assignment is many-to-many, not an exclusive project owner or a global
-active-agent switch. Use separate session state, cancellation and scoped
-tool/browser credentials. Check grants on every tool operation and terminate
-or drain affected workers on revocation; other assignments and the application
-must remain available. An orchestrator cannot delegate more permissions
-than it has. Distinguish application writable data from code-edit privileges.
-Use optional Git worktrees or explicit coordination for concurrent edits;
-a shared checkout does not prevent write conflicts or guarantee transactional
-edits. Separate worktrees require their own authorized path and Git metadata
-handling; do not silently expose the developer's entire home or all worktrees.
+Multiple agents can work on one project in sequence. The native execution
+path waits for cleanup before reusing a checkout. Independent projects can
+run concurrently when channels are available. Keep session state, cancellation
+and scoped tool credentials separate. Revoking project access drains affected
+sessions for the entire project. Unrelated projects and application hosting
+must remain available. Coordinate edits with the developer to avoid conflicts.
 Preserve the normal trusted developer workflow, paths, installer and IDE.
 Do not require the developer to switch Linux users or run the native model
-in WSL. These are acceptance requirements, not implemented agent adapters.
+in WSL.
 
 The current increment binds the two existing disposable runtime fixture
 accounts to independent 128-bit registration IDs. A protected allocation
@@ -983,7 +982,7 @@ On ASUS ROG Flow Z13 with Ubuntu 26.04 on WSL2 the maintainer reported passing:
 - Deactivating and reactivating isolation.
 - Removing an isolated registration while preserving the source tree and SQLite.
 
-Open acceptance items are managed agent isolation, a full security audit,
+At this E1 checkpoint, pending items included managed agent isolation, a full security audit,
 MariaDB and Redis across the isolation boundary, live Vite HMR, and automatic
 restoration of isolated runtimes after a full WSL restart.
 
@@ -1027,8 +1026,8 @@ tool authorization are separate responsibilities.
 The installed Programmer session uses the registered grant and a private
 network namespace. Its browser imports the installation's public CA. Its
 Mail client reaches a separate Mailpit for that session when local mail is
-enabled. The trusted developer uses the existing shared mailbox. Native
-model clients and management UI remain future work.
+enabled. The trusted developer uses the existing shared mailbox. For
+Paperclip sessions see [the project controls](PAPERCLIP-ADMIN.md).
 
 ### Running a Programmer terminal
 
@@ -1051,11 +1050,11 @@ links resolve to the active Tools release. Install Tools and opt into local
 mail for browser and mail workflows.
 
 A writable native Paperclip checkout shares the Programmer's local executable
-checkout and bounded memory, task, CPU and scratch budgets. This is the offline
-profile: it uses the stock Exec Server and keeps the existing private network
-and tool policy. It does not expose package downloads, a browser or local
-services through the native grant. Read-only and the native task lifetime
-remain unchanged.
+checkout and bounded memory, task, CPU and scratch budgets. With no services
+selected, the stock Exec Server runs offline. The Developer profile can also
+include public dependencies, browser tests, private mail and the isolated
+project MariaDB socket when supported and explicitly approved. Read-only
+includes none of these services.
 
 The Programmer terminal has a fresh network namespace with loopback only. Start the
 project's HTTP development server on port 8000. For a Laravel checkout run

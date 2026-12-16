@@ -1,5 +1,9 @@
 # One stock Codex subscription turn in PC-01
 
+**Historical PC-01 fixture.** The fixed Process assignment and workspace
+UUID below belong to this pilot. Deployed Codex uses the [native Runner](../integrations/paperclip/README.md#native-organization-access)
+and [project sharing](PAPERCLIP-ADMIN.md#share-or-change-one-project).
+
 This opt-in path uses the existing Paperclip Process wrapper, verified run and
 project binding, the read-only cap and grant, the registered stdio Exec Server,
 and exact settlement and Stop/revoke. The default configuration leaves it

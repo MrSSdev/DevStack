@@ -1,11 +1,13 @@
 # Agent checkout grants (E2.2)
 
-A host administrator can authorize one logical agent to use one registered
-Laravel/SQLite checkout for a registered session. The installed root controller is the
-trusted caller boundary. A model, an agent label, a session receipt and project
-instructions have no authority to issue or change a grant. The authenticated
-[local AI panel](LOCAL-AI.md) can request this same controller's scoped
-operations for supported managed agents through the peer-checked panel socket.
+This procedure describes the generic controller for one logical executor
+identity and one registered Laravel/SQLite checkout. In the [Paperclip
+workflow](PAPERCLIP-ADMIN.md#share-or-change-one-project), `paperclip-pc01`
+is a reserved integration identity. Never repeat the commands below for
+each Paperclip agent or model. Approve access once in the project card.
+The installed root controller is the trusted caller boundary. A model, an
+agent label, a session receipt and project instructions have no authority
+to issue or change a grant.
 For a Developer grant, the
 installed CLI also supports an interactive shell or command. See
 [Running a Programmer terminal](PROJECT-ISOLATION-AI.md#running-a-programmer-terminal).
@@ -51,8 +53,9 @@ that tuple under the project operations lock. If cleanup or the replacement
 fails, fresh dispatch stays closed. Repeating issuance with an already used
 generation looks up the receipt under the registry lock before changing any
 permission. A matching replay returns its current or terminal receipt. A tuple
-conflict refuses the request. Both preserve a later grant in the same scope. A terminal receipt cannot dispatch. Other agents and projects have
-independent grants. The existing administrator-only disposable checkout and
+conflict refuses the request. Both preserve a later grant in the same scope.
+A terminal receipt cannot dispatch. Other generic controller identities and
+projects have independent grants. The administrator-only disposable checkout and
 detached marker commands keep their original workload and scope.
 
 A Developer terminal command and an AI tool batch each launch a bounded
