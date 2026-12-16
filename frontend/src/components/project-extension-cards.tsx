@@ -11,6 +11,7 @@ import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { request } from '@/lib/api'
 import { cn } from '@/lib/utils'
+import type { GitHubNotice } from '@/lib/notification-client'
 
 type Slot = 'project-details' | 'project-mail' | 'project-create'
 type Section = { id: string; label: string; kind: 'instructions' | 'mail' | 'browser' | 'paperclip' | 'github'; operations: Operation[] }
@@ -139,14 +140,19 @@ function ToolDetail({ extension, card, kind }: { extension: ProjectExtension; ca
 }
 
 type Sharing = ReturnType<typeof useSharing>
-type Placement = { sharing: Sharing; name: string; eligible?: boolean }
+type Placement = {
+  sharing: Sharing; name: string; eligible?: boolean
+  githubNotice?: GitHubNotice; handledNotice?: (notice: GitHubNotice) => void
+}
 
-function ProjectExtensionCard({ extension, card, csrf, refresh, sharing, name, eligible }: Placement & {
+function ProjectExtensionCard({ extension, card, csrf, refresh, sharing, name, eligible, githubNotice, handledNotice }: Placement & {
   extension: ProjectExtension; card: CardDefinition; csrf: string; refresh: () => void
 }) {
   const title = useId()
   const detail = useId()
   const [open, setOpen] = useState<string>()
+  const [openedRequest, setOpenedRequest] = useState<string>()
+  const githubButton = useRef<HTMLButtonElement>(null)
   const { send, pending } = useInstructionOperations(csrf, refresh)
   const instructions = card.sections.find(section => section.kind === 'instructions')
   const create = card.slot === 'project-create'
@@ -154,6 +160,17 @@ function ProjectExtensionCard({ extension, card, csrf, refresh, sharing, name, e
   const current = sections.find(item => item.id === open)
   const github = useGitHubProject(card.slot === 'project-details' && sections.some(item => item.kind === 'github')
     ? extension.project.slug : undefined, current?.kind === 'github')
+  const githubSection = card.slot === 'project-details' && extension.id === 'devstack-tools'
+    ? sections.find(item => item.kind === 'github')?.id : undefined
+  useEffect(() => {
+    if (!githubSection || !githubNotice || githubNotice.slug !== extension.project.slug) return
+    setOpen(githubSection)
+    setOpenedRequest(githubNotice.id)
+    github.refresh()
+    handledNotice?.(githubNotice)
+    githubButton.current?.focus({ preventScroll: true })
+    githubButton.current?.scrollIntoView({ block: 'center' })
+  }, [githubNotice, githubSection, extension.project?.slug, github.refresh, handledNotice])
   const view = sharing.snapshot
   const paperclip: Status = view.state !== 'ready' || view.cap?.draining ? 'problem' :
     !view.remote || view.cap?.profile === 'none' || view.gate === 'off' ? 'inactive' :
@@ -174,7 +191,8 @@ function ProjectExtensionCard({ extension, card, csrf, refresh, sharing, name, e
           status === 'inactive' ? 'Nieaktywne' : 'Wymaga sprawdzenia'
         const Icon = status === 'ready' ? Check : status === 'problem' ? TriangleAlert : CircleMinus
         return <button key={section.id} type="button" aria-expanded={open === section.id} aria-controls={detail}
-          onClick={() => setOpen(value => value === section.id ? undefined : section.id)}
+          ref={section.kind === 'github' ? githubButton : undefined}
+          onClick={() => { setOpenedRequest(undefined); setOpen(value => value === section.id ? undefined : section.id) }}
           className={cn('inline-flex min-h-8 max-w-full items-center gap-1 rounded-full px-2.5 text-xs font-medium hover:underline aria-expanded:ring-1 pointer-coarse:min-h-10',
             status === 'ready' ? 'bg-emerald-500/10 text-emerald-800 dark:text-emerald-300' :
               status === 'problem' ? 'bg-orange-500/10 text-orange-800 dark:text-orange-300' : 'bg-secondary text-muted-foreground')}>
@@ -184,7 +202,8 @@ function ProjectExtensionCard({ extension, card, csrf, refresh, sharing, name, e
       })}</div>}
     <div id={detail} hidden={!current && sections.length > 0} className="space-y-2 border-t pt-2">
       {current?.kind === 'paperclip' ? <SharingForm sharing={sharing} name={name} csrf={csrf} /> :
-        current?.kind === 'github' ? <GitHubProject slug={extension.project.slug} csrf={csrf} project={github} /> :
+        current?.kind === 'github' ? <GitHubProject slug={extension.project.slug} csrf={csrf} project={github}
+          openedRequest={openedRequest} dismissRequest={() => setOpenedRequest(undefined)} /> :
         (current || !sections.length) && <>
           {current ? <ToolDetail key={current.id} extension={extension} card={card} kind={current.kind} /> :
             (['browser', 'mail'] as const).map(kind => <ToolDetail key={kind} extension={extension} card={card} kind={kind} />)}

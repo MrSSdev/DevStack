@@ -16,6 +16,7 @@ export const notificationCategories=[
 
 export type Notice={
   id:string;category:string;title:string;description:string;route:string
+  section?:'github'
   kind:'loading'|'success'|'error'|'info';created:number;updated:number;unread:boolean
 }
 export type NoticeState={items:Notice[];toast:Notice[];push_categories:string[];windows_enabled:boolean}
@@ -36,14 +37,20 @@ export function notificationClickId(hash=window.location.hash):string|undefined{
 export function notificationRouteHash(hash=window.location.hash):string{
   return notificationClickId(hash)?hash.slice(0,hash.indexOf('?notice=')):hash
 }
+export type GitHubNotice = { slug:string; id:string }
+export function githubNoticeTarget(item:Notice):GitHubNotice|undefined{
+  if(item.section!=='github'||item.category!=='project'||item.kind!=='info'||!/^op-[a-f0-9]{32}$/.test(item.id))return
+  const slug=item.route.match(/^\/#\/project\/([a-z][a-z0-9-]{1,39})$/)?.[1]
+  if(slug)return {slug,id:item.id}
+}
 // Windows provides an opaque event ID and the generic project list. Resolve
 // the project only from authenticated history while that click is current.
-export function notificationProjectRoute(opened:string,items:Notice[],hash=window.location.hash):string|undefined{
+export function notificationProjectNotice(opened:string,items:Notice[],hash=window.location.hash):Notice|undefined{
   if(!opened.startsWith('op-')||notificationClickId(hash)!==opened||notificationRouteHash(hash)!=='#/projects')return
   const matches=items.filter(item=>item.id===opened)
   if(matches.length!==1)return
   const {category,kind,route}=matches[0]
-  if(category==='project'&&kind==='info'&&typeof route==='string'&&route.startsWith('/#/project/')&&isNoticeRoute(route))return route
+  if(category==='project'&&kind==='info'&&typeof route==='string'&&route.startsWith('/#/project/')&&isNoticeRoute(route))return matches[0]
 }
 // Edge maps registered web+devstack URIs to a percent-encoded manifest
 // fragment. Normalize before React reads the route or acknowledges a notice.

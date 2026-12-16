@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { ExternalLink, GitFork, Github, RefreshCw, Unlink } from 'lucide-react'
 import { PageHeader } from '@/components/page-header'
 import { StateBadge } from '@/components/ai-panel/panel-state'
@@ -23,7 +23,7 @@ function useGitHub<T extends Connection>(path: string, validate: (data: T) => bo
   const [posting, setPosting] = useState(false)
   const [checking, setChecking] = useState(false)
   const [version, setVersion] = useState(0)
-  const refresh = () => { setChecking(true); setVersion(value => value + 1) }
+  const refresh = useCallback(() => { setChecking(true); setVersion(value => value + 1) }, [])
   function setSaving(start: boolean) {
     setPosting(start)
     if (!start) refresh()
@@ -339,12 +339,15 @@ export function GitHubPreview({ github }: { github: GitHubCreation }) {
   </div>
 }
 
-export function GitHubProject({ slug, csrf, project }: GitHubProjectProps) {
+export function GitHubProject({ slug, csrf, project, openedRequest, dismissRequest }: GitHubProjectProps & {
+  openedRequest?: string; dismissRequest?: () => void
+}) {
   const { data, started, failed, saving, setSaving, refresh } = project
   const ready = !failed && data?.state === 'ready'
   const editable = ready && data.editable
   const rows = data ? repositoryRows(data) : []
-  const approval = data?.pending
+  const differentRequest = !!openedRequest && data?.pending?.id !== openedRequest
+  const approval = differentRequest ? undefined : data?.pending
   const canApprove = editable && !!approval && approval.repositories.every(name =>
     rows.some(row => row.name === name && row.available && row.access === 'ask'))
 
@@ -384,6 +387,10 @@ export function GitHubProject({ slug, csrf, project }: GitHubProjectProps) {
     </div>
     {!ready && <a href="#/extensions/github" className="w-fit underline underline-offset-4">Ustawienia połączenia GitHub</a>}
     {!failed && data?.settling && <WithdrawAccess slug={slug} csrf={csrf} project={project} />}
+    {differentRequest && ready && !saving && <div role="status" className="space-y-2">
+      <p>Prośba z powiadomienia nie jest już aktywna.</p>
+      {data.pending && <Button type="button" variant="outline" onClick={dismissRequest}>Pokaż aktualną prośbę</Button>}
+    </div>}
     {approval && <PendingApproval key={approval.revision} approval={approval} started={started}
       canApprove={canApprove} saving={saving} decide={decide} />}
     {data && <>
