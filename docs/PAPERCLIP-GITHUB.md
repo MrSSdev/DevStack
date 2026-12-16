@@ -44,10 +44,12 @@ Replace the example owner, repository and branch with the assigned values. An in
 
 | What the client reports | What to check |
 | --- | --- |
-| `DEVSTACK AWAITING APPROVAL` | Check the pending scope for this task in Tools. The write has not been submitted. After explicit approval, repeat only that command in the same execution. |
+| `DEVSTACK AWAITING APPROVAL` | Keep this execution open while the owner decides in Tools. Ending it invalidates the request. For a push, wait briefly and check the same remote and ref with `git push --dry-run` within a bounded wait. Publish once only after the check succeeds. For API writes, wait for explicit confirmation. Stop on denial or expiry. |
 | `DevStack denied this GitHub operation` | Check the project's current scope, session, approval and operation. An unconfirmed permission check also denies access. A Git fetch can use HTTP POST with read-only authority. |
 | `GitHub refused this operation` | GitHub rejected the request. Check the installation permissions, repository rules and current remote state. |
 | Unconfirmed write, network interruption or Stop | Check the branch head or resource on GitHub before deciding on a new operation. Neither DevStack nor the relay automatically resubmits the write. |
+
+A bare HTTP 403 or Git exit code 128 does not identify a pending approval. The local service gives waiting instructions only when it explicitly reports a pending decision before sending the operation. The relay includes this guidance in its response to Git and `gh api`. Some clients may show only the status. No additional Paperclip skill or terminal permission is required.
 
 [Core #311](https://github.com/MrSSdev/DevStack/pull/311) gives each authorization check the existing Native registry wait limit. After acquiring the lock it checks the current project, grant and run again. A Native stdio worker with a recorded invocation can still be in the starting state. The collector includes pending decisions for that exact run. The panel verifies a live session before accepting a decision.
 

@@ -145,10 +145,27 @@ class Relay(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b'403 Forbidden', pending)
         self.assertIn(b'DEVSTACK AWAITING APPROVAL', pending)
         self.assertIn(b'DevStack Tools', pending)
+        self.assertIn(b'w tej samej sesji', pending)
+        self.assertNotIn(b'git push', pending)
         for _ in range(2):
             rejected = await self.request('POST')
             self.assertIn(b'403 Forbidden', rejected)
             self.assertNotIn(b'AWAITING', rejected)
+        self.assertFalse(self.minted)
+        self.connection.assert_not_called()
+
+    async def test_git_pending_guidance_is_limited_to_the_current_execution(self):
+        self.session.authorize.side_effect = [PermissionError('DEVSTACK AWAITING APPROVAL'), PermissionError()]
+        discovery = '/team/site.git/info/refs?service=git-receive-pack'
+        pending = await self.request('GET', discovery, host=GIT)
+        self.assertIn(b'403 Forbidden', pending)
+        self.assertIn(b'Content-Type: text/plain', pending)
+        self.assertIn(b'DEVSTACK AWAITING APPROVAL', pending)
+        self.assertIn(b'w tej samej sesji', pending)
+        self.assertIn(b'git push --dry-run', pending)
+        denied = await self.request('GET', discovery, host=GIT)
+        self.assertNotIn(b'AWAITING', denied)
+        self.assertNotIn(b'--dry-run', denied)
         self.assertFalse(self.minted)
         self.connection.assert_not_called()
 

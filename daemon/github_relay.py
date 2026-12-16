@@ -200,7 +200,17 @@ def _perform(session, host, request, cancelled):
         return status, media, data
     except PermissionError as error:
         if error.args == (_AWAITING,):
-            return _failure(host, 403, _AWAITING + '. Zapis czeka na zgodę w DevStack Tools. Ponów po zatwierdzeniu.')
+            # Only the explicit pre-dispatch wait signal carries this guidance.
+            # Ending the execution would invalidate the owner's pending decision.
+            hint = (_AWAITING + '. Zapis czeka na zgodę właściciela w DevStack Tools. '
+                    'Nie kończ tego wykonania. Poczekaj w tej samej sesji na decyzję. '
+                    'Po odmowie lub wygaśnięciu zakończ bez zapisu.')
+            if host == _GIT:
+                hint += (' Po krótkiej przerwie sprawdź ten sam cel przez git push --dry-run. '
+                         'Ogranicz czas oczekiwania. Publikuj tylko po udanej próbie.')
+            else:
+                hint += ' Wyślij żądanie zapisu tylko po potwierdzeniu zgody.'
+            return _failure(host, 403, hint)
         return _failure(host)
     except Exception:
         return _failure(host, 502, 'DevStack could not confirm the GitHub operation.')

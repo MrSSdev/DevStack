@@ -151,8 +151,7 @@ function ProjectExtensionCard({ extension, card, csrf, refresh, sharing, name, e
   const title = useId()
   const detail = useId()
   const [open, setOpen] = useState<string>()
-  const [openedRequest, setOpenedRequest] = useState<string>()
-  const githubButton = useRef<HTMLButtonElement>(null)
+  const [openedRequest, setOpenedRequest] = useState<GitHubNotice>()
   const { send, pending } = useInstructionOperations(csrf, refresh)
   const instructions = card.sections.find(section => section.kind === 'instructions')
   const create = card.slot === 'project-create'
@@ -165,11 +164,9 @@ function ProjectExtensionCard({ extension, card, csrf, refresh, sharing, name, e
   useEffect(() => {
     if (!githubSection || !githubNotice || githubNotice.slug !== extension.project.slug) return
     setOpen(githubSection)
-    setOpenedRequest(githubNotice.id)
+    setOpenedRequest(githubNotice)
     github.refresh()
     handledNotice?.(githubNotice)
-    githubButton.current?.focus({ preventScroll: true })
-    githubButton.current?.scrollIntoView({ block: 'center' })
   }, [githubNotice, githubSection, extension.project?.slug, github.refresh, handledNotice])
   const view = sharing.snapshot
   const paperclip: Status = view.state !== 'ready' || view.cap?.draining ? 'problem' :
@@ -191,7 +188,6 @@ function ProjectExtensionCard({ extension, card, csrf, refresh, sharing, name, e
           status === 'inactive' ? 'Nieaktywne' : 'Wymaga sprawdzenia'
         const Icon = status === 'ready' ? Check : status === 'problem' ? TriangleAlert : CircleMinus
         return <button key={section.id} type="button" aria-expanded={open === section.id} aria-controls={detail}
-          ref={section.kind === 'github' ? githubButton : undefined}
           onClick={() => { setOpenedRequest(undefined); setOpen(value => value === section.id ? undefined : section.id) }}
           className={cn('inline-flex min-h-8 max-w-full items-center gap-1 rounded-full px-2.5 text-xs font-medium hover:underline aria-expanded:ring-1 pointer-coarse:min-h-10',
             status === 'ready' ? 'bg-emerald-500/10 text-emerald-800 dark:text-emerald-300' :

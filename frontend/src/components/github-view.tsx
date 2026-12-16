@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { GitHubNotice } from '@/lib/notification-client'
 import { ExternalLink, GitFork, Github, RefreshCw, Unlink } from 'lucide-react'
 import { PageHeader } from '@/components/page-header'
 import { StateBadge } from '@/components/ai-panel/panel-state'
@@ -340,14 +341,25 @@ export function GitHubPreview({ github }: { github: GitHubCreation }) {
 }
 
 export function GitHubProject({ slug, csrf, project, openedRequest, dismissRequest }: GitHubProjectProps & {
-  openedRequest?: string; dismissRequest?: () => void
+  openedRequest?: GitHubNotice; dismissRequest?: () => void
 }) {
   const { data, started, failed, saving, setSaving, refresh } = project
   const ready = !failed && data?.state === 'ready'
   const editable = ready && data.editable
   const rows = data ? repositoryRows(data) : []
-  const differentRequest = !!openedRequest && data?.pending?.id !== openedRequest
+  const differentRequest = !!openedRequest && data?.pending?.id !== openedRequest.id
   const approval = differentRequest ? undefined : data?.pending
+  const target = useRef<HTMLDivElement>(null)
+  const shown = useRef<GitHubNotice | undefined>(undefined)
+  // The badge can be mounted before the project response. Focus once per
+  // click, after the decision or expired-message layout is available.
+  useEffect(() => {
+    if (!openedRequest || saving || shown.current === openedRequest || !target.current) return
+    const element = target.current
+    shown.current = openedRequest
+    element.focus({ preventScroll: true })
+    element.scrollIntoView({ block: element.offsetHeight + 96 > window.innerHeight ? 'start' : 'center' })
+  }, [openedRequest, saving, ready, failed])
   const canApprove = editable && !!approval && approval.repositories.every(name =>
     rows.some(row => row.name === name && row.available && row.access === 'ask'))
 
@@ -387,12 +399,14 @@ export function GitHubProject({ slug, csrf, project, openedRequest, dismissReque
     </div>
     {!ready && <a href="#/extensions/github" className="w-fit underline underline-offset-4">Ustawienia połączenia GitHub</a>}
     {!failed && data?.settling && <WithdrawAccess slug={slug} csrf={csrf} project={project} />}
-    {differentRequest && ready && !saving && <div role="status" className="space-y-2">
-      <p>Prośba z powiadomienia nie jest już aktywna.</p>
-      {data.pending && <Button type="button" variant="outline" onClick={dismissRequest}>Pokaż aktualną prośbę</Button>}
+    {(approval || (differentRequest && !saving)) && <div ref={target} tabIndex={-1} className="scroll-mt-20 rounded-xl outline-none">
+      {differentRequest && <div role="status" className="space-y-2">
+        <p>{ready ? 'Prośba z powiadomienia nie jest już aktywna.' : 'Nie udało się potwierdzić stanu prośby. Odśwież sekcję GitHub.'}</p>
+        {ready && data.pending && <Button type="button" variant="outline" onClick={dismissRequest}>Pokaż aktualną prośbę</Button>}
+      </div>}
+      {approval && <PendingApproval key={approval.revision} approval={approval} started={started}
+        canApprove={canApprove} saving={saving} decide={decide} />}
     </div>}
-    {approval && <PendingApproval key={approval.revision} approval={approval} started={started}
-      canApprove={canApprove} saving={saving} decide={decide} />}
     {data && <>
       {approval && !canApprove && <p className="text-muted-foreground">
         Nie potwierdzono uprawnień do całego zakresu zapisu.
