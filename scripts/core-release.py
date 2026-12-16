@@ -22,7 +22,7 @@ DIGEST = re.compile(r'[a-f0-9]{64}')
 # First installation and update publish the same file inventory.
 BACKEND = ('security.php', 'mail-preview.php', 'notifications.php', 'paperclip-admin.php', 'versions.php', 'public/index.php')
 DAEMON = ('devstackd.py', 'llama_cpp_protocol.py', 'llama_cpp_transport.py', 'local_ai.py', 'ai_project_tools.py',
-          'wsl_ca.py', 'project_frameworks.py', 'extension_manifest.py',
+          'wsl_ca.py', 'project_frameworks.py', 'project_local_git.py', 'extension_manifest.py',
           'extension_instructions.py', 'extension_instruction_worker.py', 'project_isolation_preflight.py',
           'project_pilot.py', 'project_executor.py', 'project_registered_executor.py',
           'project_executor_sessions.py', 'paperclip_pc01.py', 'paperclip_admin.py', 'paperclip_projects.py', 'paperclip_qwen.py', 'paperclip_project_cap.py', 'paperclip_maintenance.py', 'paperclip_codex_fixture.py', 'paperclip_native_exec.py', 'paperclip_native_owner.py', 'paperclip_native_lifetime.py', 'paperclip_native_postdrain.py', 'project_workspace.py', 'project_browser.py',
