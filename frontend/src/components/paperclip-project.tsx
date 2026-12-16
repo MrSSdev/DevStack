@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useState } from 'react'
 import { ExternalLink, RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
@@ -6,6 +6,7 @@ import { request, runOperation } from '@/lib/api'
 import { paperclipPanelUrl, paperclipServices, paperclipSessionAccess, type PaperclipService } from '@/lib/paperclip-panel'
 
 const endpoint = '/api/paperclip/admin/projects'
+const projectRefreshMs = 20000
 const names = {
   dependencies: 'Publiczne zależności · Composer i npm',
   browser: 'Testy przeglądarkowe · Chromium i Playwright',
@@ -34,6 +35,7 @@ const loading = { state: 'loading' }
 
 export function useSharing(active: boolean, slug?: string, database = true, creating = false) {
   const [snapshot, setSnapshot] = useState<Snapshot>(loading)
+  const [grantExpired, setGrantExpired] = useState(false)
   const [refresh, setRefresh] = useState(0)
   const [draft, setDraft] = useState(empty)
   const [editing, setEditing] = useState(false)
@@ -42,7 +44,10 @@ export function useSharing(active: boolean, slug?: string, database = true, crea
   const [approval, setApproval] = useState('')
   const [error, setError] = useState('')
   const [list, setList] = useState<Snapshot>()
-  const reload = () => setRefresh(value => value + 1)
+  const reload = () => {
+    if (slug && snapshot.remote) setDraft(empty)
+    setRefresh(value => value + 1)
+  }
   const edit = (replace: boolean) => {
     const cap = snapshot.recovery ?? snapshot.cap
     setDraft(replace || !snapshot.remote ? empty : {
@@ -54,21 +59,54 @@ export function useSharing(active: boolean, slug?: string, database = true, crea
   useEffect(() => {
     setEnabled(false); setApproval(''); setError(''); setDraft(empty); setEditing(false)
   }, [slug, creating])
-  useEffect(() => {
+  useLayoutEffect(() => {
     setEditing(false); setSnapshot(loading)
-    if (!active) return
+    if (!active || (slug && document.hidden)) return
     const controller = new AbortController()
+    const deadline = window.setTimeout(() => {
+      controller.abort()
+      setSnapshot({ state: 'offline' })
+    }, 12000)
+    function cancel() {
+      window.clearTimeout(deadline)
+      controller.abort()
+    }
+    if (slug) document.addEventListener('visibilitychange', cancel)
     void request<Snapshot>('GET', endpoint + (slug ? '?slug=' + encodeURIComponent(slug) : ''), undefined, undefined, controller.signal)
-      .then(reply => { if (!controller.signal.aborted) setSnapshot(reply) })
+      .then(reply => {
+        if (controller.signal.aborted) return
+        setGrantExpired(false)
+        setSnapshot(reply)
+      })
       .catch(reason => {
         if (!controller.signal.aborted) setSnapshot({ state: /hasłem/.test(String(reason)) ? 'login' : 'offline' })
       })
-    return () => controller.abort()
+      .finally(() => window.clearTimeout(deadline))
+    return () => {
+      document.removeEventListener('visibilitychange', cancel)
+      cancel()
+    }
   }, [slug, active, refresh])
   useEffect(() => {
-    if (!slug || !active || editing || pending || approval || draft.company) return
-    const timer = setInterval(() => { if (!document.hidden) setRefresh(value => value + 1) }, 20000)
-    return () => clearInterval(timer)
+    // Editing a draft must not extend the lifetime of a positive reading.
+    if (!active || !slug || !snapshot.grant) return
+    const timer = window.setTimeout(() => setGrantExpired(true), projectRefreshMs)
+    return () => window.clearTimeout(timer)
+  }, [slug, active, snapshot])
+  useEffect(() => {
+    if (!slug || !active) return
+    // The permit can disappear or be reissued without a configuration change.
+    // Keep an open draft intact, but never keep its old grant indication.
+    function observe() {
+      setGrantExpired(true)
+      if (!document.hidden && !editing && !pending && !approval && !draft.company) setRefresh(value => value + 1)
+    }
+    document.addEventListener('visibilitychange', observe)
+    const timer = window.setInterval(observe, projectRefreshMs)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', observe)
+    }
   }, [slug, active, editing, pending, approval, draft.company])
 
   // A deleted target leaves its company selected in the initial response.
@@ -116,8 +154,9 @@ export function useSharing(active: boolean, slug?: string, database = true, crea
       }
     } finally { setPending(false) }
   }
-  return { snapshot, available, company, remote, services, allowed, choice, source, projects, draft, setDraft, enabled,
-    setEnabled, editing, setEditing, edit, pending, send, approval, error, reload }
+  const view: Snapshot = grantExpired && slug ? { ...snapshot, grant: 'unknown' } : snapshot
+  return { snapshot: view, available, company, remote, services, allowed, choice, source, projects, draft, setDraft, enabled,
+    setEnabled, editing, edit, pending, send, approval, error, reload }
 }
 type Sharing = ReturnType<typeof useSharing>
 
@@ -220,7 +259,7 @@ export function SharingForm({ sharing: s, csrf, name, create = false, eligible =
       <p className="text-xs text-muted-foreground">Odczyt obejmuje pliki projektu, także .env. Usługi wymagają zapisu. Zmiana lub cofnięcie dostępu może zatrzymać sesje tego projektu.</p>
       {!create && <div className="flex flex-wrap gap-2">
         <Button type="button" disabled={!s.choice} onClick={() => void s.send(csrf, 'share')}>Zapisz i udostępnij</Button>
-        {linked && <Button type="button" variant="ghost" onClick={() => s.setEditing(false)}>Anuluj</Button>}
+        {linked && <Button type="button" variant="ghost" onClick={s.reload}>Anuluj</Button>}
       </div>}
     </fieldset>}
     {s.error && <p role="alert" className="text-destructive">{s.error}</p>}

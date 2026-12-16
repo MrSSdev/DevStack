@@ -6,6 +6,7 @@ from itertools import combinations
 import os
 from pathlib import Path
 import secrets
+import subprocess
 from types import SimpleNamespace
 
 import project_executor_sessions as sessions
@@ -253,6 +254,98 @@ def read_record(path):
         return None
     with os.fdopen(fd, 'rb') as stream:
         return json_object(stream.read(1025))
+
+
+def checkout_stamp(registration, binding=None):
+    """Stable identity across boots, including inode reuse. Never hash project contents."""
+    from project_access import fingerprint
+    from project_registered_executor import checkout_descriptor
+
+    with checkout_descriptor(registration) as fd:
+        source = list(fingerprint(os.fstat(fd))[:5])
+        if binding is not None and (binding['source'] != [source]
+                or binding['path'] != str(registration.path)
+                or binding['developer'] != list(registration.developer)
+                or binding['pilot'] != list(registration.pilot)
+                or binding['routing'] != list(registration.routing)
+                or binding.get('database_owner') != registration.database_owner):
+            raise ValueError('Paperclip checkout changed during enrollment')
+        # st_dev can be reassigned at WSL startup. Use the filesystem identity
+        # and birth time through the pinned descriptor, not mtime or child count.
+        fs = os.fstatvfs(fd).f_fsid
+        born = subprocess.run(['/usr/bin/stat', '-L', '-c', '%w', f'/proc/self/fd/{fd}'],
+                              pass_fds=(fd,), env={'LC_ALL': 'C', 'TZ': 'UTC'}, check=True,
+                              capture_output=True, text=True, timeout=3).stdout.strip()
+        if not fs or not born or born == '-':
+            raise ValueError('Stable Paperclip checkout identity unavailable')
+        return sha256(sessions.encoded([fs, born, source[1:], str(registration.path),
+                                       registration.developer, registration.pilot, registration.routing,
+                                       registration.database_owner])).hexdigest()
+
+
+def restart_record(project):
+    from paperclip_pc01 import SCOPE
+
+    record = read_record(state_path(project, '.restart'))
+    if record is None:
+        return None
+    if (set(record) != {'phase', 'session', 'checkout', 'digest'}
+            or record['phase'] not in ('active', 'settled')
+            or not all(isinstance(record[k], str) and SCOPE.fullmatch(record[k])
+                       for k in ('checkout', 'digest'))):
+        raise ValueError('Invalid Paperclip activation receipt')
+    sessions.identifier(record['session'])
+    return record
+
+
+def activation_receipt(phase, entry, cap, checkout):
+    # The receipt is only a comparison against the protected cap and journal.
+    # It cannot substitute for either one or be presented as a boot permit.
+    return {'phase': phase, 'session': entry['request']['session_id'], 'checkout': checkout,
+            'digest': sha256(sessions.encoded([phase, entry, cap, checkout])).hexdigest()}
+
+
+def save_activation(project, receipt):
+    sessions.private_directory(state_directory())
+    sessions.replace_private(state_path(project, '.restart'), sessions.encoded(receipt))
+
+
+def forget_activation(project, *, session=None):
+    try:
+        sessions.private_directory(state_directory())
+        if session is not None:
+            receipt = restart_record(project)
+            if not receipt or receipt['session'] != session:
+                return
+        state_path(project, '.restart').unlink()
+    except FileNotFoundError:
+        return
+    sessions.sync_directory(state_directory())
+
+
+def verify_restart(project, receipt, cap, journal):
+    """Recheck the exact completed generation under the normal activation lock."""
+    from paperclip_admin import owner_settled
+    from paperclip_pc01 import AGENT
+
+    if not receipt or receipt != restart_record(project) or receipt['phase'] != 'settled' or cap['draining']:
+        raise StaleRevision('Paperclip restart evidence changed')
+    old = journal.record_for(receipt['session'])
+    if (not old or old['state'] != 'failed' or old['reason'] != 'controller-restarted'
+            or old['request']['agent_id'] != AGENT or old['request']['project_id'] != project
+            or old['request']['profile'] != cap['profile'] or old.get('paperclip_binding') != cap['binding']
+            or receipt != activation_receipt('settled', old, cap, receipt['checkout'])):
+        raise StaleRevision('Paperclip restart does not match the saved decision')
+    sessions.require_tracked_resources(journal, project_id=project)
+    if (not owner_settled() or any(
+            row['request']['project_id'] == project and (row['state'] not in sessions.TERMINAL
+                or sessions.paperclip_run(sessions.DurableSession(journal.base, sid, row)) is not None)
+            for sid, row in journal.records.items())):
+        raise ValueError('Paperclip restart requires confirmed session cleanup')
+    for path in sessions.boot_receipts():
+        permit = sessions.read_permit(path)
+        if permit and permit['request']['project_id'] == project:
+            raise ValueError('Paperclip restart found outstanding permission evidence')
 
 
 def valid_cap(cap):
@@ -508,6 +601,7 @@ def apply_cap(project, expected_revision, profile, services, current, intent, bi
                 # The committed cap already fences release. Grants enrolled
                 # since the last revoke still need confirmed withdrawal.
                 drain(project, profile, binding)
+                forget_activation(project)
                 return confirmed(project, current, 'confirmed')
             return confirmed(project, current, 'not_required')
         require_service_increases(readiness, project, current, binding, services)
@@ -529,6 +623,9 @@ def apply_cap(project, expected_revision, profile, services, current, intent, bi
         drain(project, profile, after['binding'], removed_services=removed_services)
     elif needs_drain:
         drain(project, profile, after['binding'])
+    # The durable intent already fences dispatch. No previous activation
+    # authorizes this revision, even if a later edit restores the old fields.
+    forget_activation(project)
     directory = state_directory()
     sessions.replace_private(state_path(project, '.json'), sessions.encoded(after),
                              scratch='.' + project + '.cap-tmp')

@@ -21,6 +21,41 @@ It does not select a team member or a model. Each execution still requires
 an authenticated Paperclip assignment and checks of `cap_revision` and
 `paperclip_binding` at release. The generic executor refuses reserved IDs.
 
+## Restart checks
+
+The [restart decision](PAPERCLIP-ADMIN.md#after-a-wsl-restart) applies to
+the shared project permit. Projectless Chat, generic executor grants and
+the fixed pilot are outside this path.
+
+1. A successful project activation records a protected receipt tied to the
+   journal entry, exact cap and checkout identity. Explicit confirmation
+   of an identical idle grant can record the receipt without replacing the
+   permit. A missing or invalid receipt cannot authorize restoration.
+2. At Core startup, only a previously authorized idle session with matching
+   evidence and no run or remaining worker qualifies. A same-boot restart
+   requires its original positive permission. A cold boot requires the old
+   permission to be absent. The old generation remains terminal with
+   `controller-restarted`. Only confirmed cleanup allows a settled receipt.
+3. Core checks that the enrolled operator can still see the exact
+   organization and project through the Paperclip catalogue. It never
+   creates a project or changes a mapping here. The controller rechecks
+   local admission, the current binding and cap revision, the registered
+   checkout, hosting and all selected services. Temporary unavailability
+   can defer one project's check without extending another project's scope.
+4. The controller verifies the settled receipt again under its normal
+   activation locks. An outstanding permit, an unfinished session or
+   uncertain cleanup blocks replacement. A successful check creates one
+   fresh, idle generation. Repeating the check with the old receipt cannot
+   replace it or duplicate it.
+
+Normal edits to files inside the checkout are allowed. A matching slug
+or path alone is insufficient. Core compares the directory's filesystem
+identity, inode, birth time, permissions and owners together with the
+registered path, runtime identities, route and database ownership. The
+receipt carries no authority to transfer access to another registration.
+Revocation, remapping or a different cap revision invalidates the old
+decision even if the same display names and profile later return.
+
 ## Controller interface
 
 The installed root controller accepts `set-paperclip-project-cap PROJECT

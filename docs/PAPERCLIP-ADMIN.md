@@ -110,14 +110,55 @@ Stop never rolls back writes already committed by an application or database.
 
 ### After a WSL restart
 
-The ASUS cold start with Core `4c4e97d` preserved the project binding,
-Developer limit and four selected services. The boot-local permit was
-inactive. Check **DevStack Tools → Paperclip** on the project. If it shows
-**Brak przydziału**, check the target and saved scope under **Ustaw dostęp
-i usługi** before choosing **Zapisz i udostępnij**. This issues a fresh
-permit after validation and starts no task. If the binding changed or the
-status is unconfirmed, resolve that first. See the [startup check](https://github.com/MrSSdev/DevStack/issues/198)
-and [separate decision on automatic reactivation](https://github.com/MrSSdev/DevStack/issues/231).
+Under [#231](https://github.com/MrSSdev/DevStack/issues/231), restarting WSL
+or Core can restore project access that was authorized and idle before the
+restart. Core settles the old generation first. It issues a fresh permit only after
+[verifying the activation receipt, project and services](PAPERCLIP-PROJECT-CAP.md#restart-checks).
+Restarting Paperclip alone leaves a valid permit in place. These checks
+never resume an interrupted task, start an agent or model, or change the
+Paperclip queue. Paperclip still controls dispatch.
+
+On a workstation already enrolled for Native with the socket enabled at
+boot, the operator also links it to Core once with
+`sudo systemctl add-wants devstackd.service devstack-paperclip-native.socket`.
+This brings the existing listener back after a warm Core restart. Keep
+its late ordering after Core. Skip this step on installations without
+Native. No additional listener or worker is needed.
+
+Open **DevStack Tools → Paperclip** in the project. The saved limit and
+services can remain visible throughout recovery.
+
+| Project status | What to do |
+| --- | --- |
+| **Aktywny przydział** | The current permit matches the saved selection. Use Paperclip for a fresh assignment. Check the execution monitor for running sessions. |
+| **Brak przydziału** | If a limit is saved, allow the project, selected services and Paperclip catalogue to become available. Core can check again. |
+| **Przydział niepotwierdzony** or a pending change | Refresh the card and resolve any reported conflict or incomplete cleanup before submitting work. A different checkout or mapping requires a new access decision. |
+| **Lokalna blokada** | The block remains in force. Only the operator can lift it. Pending checks may then continue. |
+
+**Older grants.** Core never infers consent from a saved limit alone.
+If the earlier version recorded no activation receipt, review the target
+and saved scope under **Ustaw dostęp i usługi**. Choose **Zapisz i udostępnij**
+once if access is still wanted. Reconfirming an identical idle grant
+records the evidence without creating a second permit.
+
+**Stop** targets one run. A confirmed Stop can leave an idle grant eligible
+for restoration. Use **Cofnij dostęp** to withdraw access for the project,
+including during recovery. The link stays in place. No later startup check
+can reissue that revoked grant.
+
+**Historical evidence.** The [ASUS cold start on Core `4c4e97d`](https://github.com/MrSSdev/DevStack/issues/198#issuecomment-7768076117)
+preserved the binding, Developer limit and four selected services. The
+[permit was inactive](https://github.com/MrSSdev/DevStack/issues/231#issuecomment-7768138946).
+The [separately approved manual activation](https://github.com/MrSSdev/DevStack/issues/231#issuecomment-7768739294)
+on that version establishes the baseline.
+
+**Physical acceptance for #231.** The [controller fixtures](../tests/test_paperclip_restart.py)
+and [simulated card refresh](../frontend/tests/paperclip-panel-contract-browser.py)
+cover separate parts of the workflow. On the workstation, compare the old
+and new generations, target, profile and services before assigning any work.
+Verify unchanged task history, denial of the previous permit and a successful
+fresh run. Check that repeated verification creates no additional permit
+and that a revoked project stays without access.
 
 ## Native Laravel with isolated MariaDB
 

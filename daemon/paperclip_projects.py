@@ -264,6 +264,68 @@ def verified_remote(choice, project, name):
     return remote
 
 
+def restart_targets():
+    """Only settled, previously activated project grants. Called under registry_lock at startup."""
+    pending = {}
+    try:
+        policy = admin.pilot_policy()
+    except ERRORS:
+        # Optional integration failures must never delay local site recovery.
+        return pending
+    if policy and 'native_environment_id' in policy and caps.native_workspace_policy(policy):
+        for project in policy['projects'].values():
+            try:
+                receipt = caps.restart_record(project)
+                if receipt and receipt['phase'] == 'settled':
+                    pending[project] = (receipt['digest'], 0)
+            except ERRORS:
+                # Invalid evidence for one registration does not authorize or block its peers.
+                continue
+    return pending
+
+
+def verify_restart_target(project, expected):
+    """Read the real catalogue outside controller locks. Never create or re-map a project."""
+    admin.require_admin_mode()
+    policy, fence, remote, cap, _ = current(project)
+    receipt = caps.restart_record(project)
+    require(receipt and receipt['phase'] == 'settled' and receipt['digest'] == expected, 'stale')
+    require(remote and cap['profile'] in sessions.AGENT_PROFILES and not cap['draining'], 'stale')
+    admission.require_open(fence['revision'])
+    company = pc.project_company(policy, remote)
+    board = Board()
+    board.authorize()
+    require(company in board.companies() and remote in board.projects(company), 'missing')
+    return cap, fence['revision'], receipt
+
+
+def restore_one(pending):
+    """One bounded, fair startup check. No task, model or queue operations."""
+    try:
+        admission.require_open()
+    except ERRORS:
+        return
+    now = time.monotonic()
+    for project, (expected, due) in tuple(pending.items()):
+        if due > now:
+            continue
+        # Rotate on delays so an unavailable optional service cannot starve another project.
+        del pending[project]
+        pending[project] = (expected, now + 15)
+        try:
+            receipt = caps.restart_record(project)
+            if not receipt or receipt['phase'] != 'settled' or receipt['digest'] != expected:
+                del pending[project]
+                continue
+            result = sessions.run(['/usr/bin/python3', '-I', '-S', str(sessions.INSTALLED),
+                                   'restore-paperclip-project-grant', project, expected], timeout=40)
+            if result.returncode in (0, sessions.PAPERCLIP_CAP_STALE_EXIT):
+                del pending[project]
+        except ERRORS:
+            pass
+        return
+
+
 def confirmed(result):
     require(result.get('state') == 'confirmed', result.get('state', 'unconfirmed'))
     return result
