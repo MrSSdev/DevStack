@@ -142,7 +142,10 @@ def files(cfg, slug, key, expected, *, remove):
         raise ValueError('Przekroczono czas obsługi katalogu. Ponów usuwanie.') from None
     except OSError:
         raise ValueError('Nie można uruchomić sprawdzania katalogu projektu.') from None
-    ensure(result.returncode == 0, 'Nie potwierdzono katalogu, jego praw lub montowań. Sprawdź projekt i ponów.')
+    # A clean systemd stop alone does not prove that the worker reached
+    # the end of the walk, or even that it checked the directory.
+    ensure(result.returncode == 0 and result.stdout == 'complete\n',
+           'Nie potwierdzono katalogu, jego praw lub montowań. Sprawdź projekt i ponów.')
 
 
 def sql(fd, statement, *, account=None):
@@ -466,6 +469,7 @@ if __name__ == '__main__':
         else:
             ensure(sys.argv[1] in ('check', 'remove'))
             files_worker(sys.argv[2], sys.argv[3], json.load(sys.stdin), remove=sys.argv[1] == 'remove')
+            print('complete', flush=True)
     except (OSError, KeyError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(str(error) if isinstance(error, ValueError) else 'Nie potwierdzono operacji.', file=sys.stderr)
         sys.exit(1)

@@ -110,7 +110,7 @@ class RemovalTests(unittest.TestCase):
         # setUp replaces the launcher to test the rest of the transaction.
         original = self.launcher
         with patch.object(api.pwd, 'getpwnam', return_value=user), \
-                patch.object(api.subprocess, 'run', return_value=Mock(returncode=0)) as run:
+                patch.object(api.subprocess, 'run', return_value=Mock(returncode=0, stdout='complete\n')) as run:
             for remove in (False, True):
                 original(cfg, 'demo', 'a' * 32, [8, 1, 1001, 'birth'], remove=remove)
                 argv, = run.call_args.args
@@ -122,6 +122,10 @@ class RemovalTests(unittest.TestCase):
                 self.assertEqual('--property=ReadWritePaths=/home/dev/projects' in argv, remove)
                 self.assertEqual(argv[-3:], ['remove' if remove else 'check', 'demo', 'a' * 32])
                 self.assertFalse({'user', 'group', 'extra_groups'} & run.call_args.kwargs.keys())
+                run.return_value.stdout = ''
+                with self.assertRaisesRegex(ValueError, 'Nie potwierdzono katalogu'):
+                    original(cfg, 'demo', 'a' * 32, [8, 1, 1001, 'birth'], remove=remove)
+                run.return_value.stdout = 'complete\n'
 
     @patch.object(api, 'datadir_identity', return_value=[8, 9])
     def test_uncertain_sql_identity_stops_before_drop(self, _datadir):

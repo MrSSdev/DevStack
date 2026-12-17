@@ -1495,7 +1495,7 @@ def create_environment(data: dict[str, Any], *, prepared_db: tuple[str, str, str
                        auto_isolate: bool = False, isolated_job: dict[str, Any] | None = None) -> dict[str, str]:
     selected_db = isolated_job is not None
     if not selected_db and 'database_transport' in data:
-        raise InputError('Izolowana MariaDB wymaga rezerwacji oficjalnego instalatora.')
+        raise InputError('MariaDB wymaga rezerwacji oficjalnego instalatora.')
     if selected_db and (not auto_isolate or prepared_db is not None or isolated_job.get('request') != data):
         raise InputError('Niespójna rezerwacja MariaDB dla projektu.')
     cfg = config()
@@ -1934,7 +1934,7 @@ def reveal(data: dict[str, Any]) -> dict[str, str]:
         item = read_control_json(SECRET_FILE, confidential=True).get(slug)
         if not isinstance(item, dict) or set(item) != {*owner, 'password'} or any(
                 item[key] != value for key, value in owner.items()):
-            raise InputError('Izolowana MariaDB nie nalezy do tej rejestracji.')
+            raise InputError('Baza MariaDB nie należy do tej rejestracji.')
     else:
         item = read_json(SECRET_FILE).get(slug)
     if not isinstance(item, dict) or not isinstance(item.get('password'), str):
