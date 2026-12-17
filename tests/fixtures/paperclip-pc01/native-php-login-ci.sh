@@ -146,12 +146,12 @@ assert slug not in support['registry']()
 support['wait_manager']()
 database = sys.argv[3] == 'mariadb'
 if database:
-    support['rpc']('create', slug=slug, domain=slug + '.test', name=slug, webroot='public',
-                   database=True, database_transport='isolated-unix', https=True, local_mail=False,
-                   engine='laravel', starter_kit='none', installer_options={})
+    accepted = support['rpc']('create', slug=slug, domain=slug + '.test', name=slug, webroot='public',
+                              database=True, database_transport='isolated-unix', https=True, local_mail=False,
+                              engine='laravel', starter_kit='none', installer_options={})
 else:
-    support['create'](slug, laravel=True, starter_kit='none', local_mail=False)
-project = support['wait_installer'](slug)
+    accepted = support['create'](slug, laravel=True, starter_kit='none', local_mail=False)
+project = support['wait_installer'](slug, expected_job_id=accepted['job_id'])
 if not database:
     assert support['pilot']('activate', slug)['project_id'] == project
 checkout = support['PROJECTS'] / slug
