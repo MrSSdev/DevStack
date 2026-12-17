@@ -46,6 +46,10 @@ class LifecycleError(RuntimeError):
     pass
 
 
+class LifecycleBusy(LifecycleError):
+    """Another operation owns the pair. No lifecycle action has started."""
+
+
 class EndpointProbeTimeout(LifecycleError):
     """A registered listener probe did not return before the client's deadline."""
 
@@ -286,7 +290,7 @@ class RuntimePair:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise LifecycleError('Project lifecycle operation already in progress') from None
+                raise LifecycleBusy('Project lifecycle operation already in progress') from None
             # Recheck the durable binding on every lifecycle operation. A
             # matching login name alone cannot authorize a reused account.
             if verify_binding(self.base, self.slot) != self.identity:

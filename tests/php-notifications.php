@@ -11,7 +11,11 @@ $apiSource=file_get_contents(__DIR__.'/../backend/public/index.php');
 $dispatch=explode('// Authenticated route dispatch (guarded by notification policy).',$apiSource,2);
 check_notice(count($dispatch)===2,'Central API dispatch exists');
 check_notice(!str_contains($dispatch[1],'devstack_json(')&&!str_contains($dispatch[1],'devstack_notice_operation('),'Authenticated routes must use the shared response boundary');
-$routes=['/api/login','/api/logout','/api/admin/change-password','/api/paperclip/admin/recover-owner'];
+$routes=['/api/login','/api/logout','/api/admin/change-password','/api/paperclip/admin/recover-owner','/api/projects/database-owner'];
+check_notice(str_contains($dispatch[0], 'devstack_project_database_owner(') &&
+    !str_contains($dispatch[1], 'devstack_project_database_owner(') &&
+    DevStackNotices::postPolicy('/api/projects/database-owner')==='local',
+    'MariaDB owner credentials are excluded from the notification pipeline');
 check_notice(str_contains($dispatch[0], 'devstack_change_panel_password(') &&
     !str_contains($dispatch[1], 'devstack_change_panel_password(') &&
     DevStackNotices::postPolicy('/api/admin/change-password')==='local',

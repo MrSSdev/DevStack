@@ -14,6 +14,21 @@ spec.loader.exec_module(d)
 
 
 class ValidationTests(unittest.TestCase):
+    def test_connection_probe_does_not_compete_with_service_recovery(self):
+        import project_pilot
+
+        payload = b'{"op":"test_project_database","data":{"slug":"demo"}}'
+        probe = unittest.mock.Mock(return_value={})
+        with patch.dict(d.OPS, test_project_database=probe), patch.object(d, 'read_json', return_value={}), \
+                patch.object(project_pilot, 'registry_lock') as lock:
+            lock.return_value.__enter__.side_effect = BlockingIOError()
+            self.assertFalse(json.loads(d.handle(payload, serialize=True))['ok'])
+            lock.assert_called_once_with(blocking=False)
+            probe.assert_not_called()
+            lock.return_value.__enter__.side_effect = None
+            self.assertTrue(json.loads(d.handle(payload, serialize=True))['ok'])
+            probe.assert_called_once_with({'slug': 'demo'})
+
     def test_project_slug(self):
         for value in ('optiti', 'my-laravel-13', 'devstack2'):
             self.assertEqual(d.check_slug(value), value)

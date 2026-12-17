@@ -456,7 +456,7 @@ class EngineJobTests(unittest.TestCase):
         root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(d, 'legacy_fpm_socket', return_value=root / 'legacy'))
         pair = self.enterContext(patch.object(pilot, 'pair_for')).return_value
-        pair.status.side_effect = [lifecycle.EndpointProbeTimeout('php'), 'running']
+        pair.status.side_effect = [lifecycle.LifecycleBusy(), lifecycle.EndpointProbeTimeout('php'), 'running']
         self.enterContext(patch.object(d, '_recorded_project_fpm_socket',
                                        return_value=[witness[0], 'c' * 32, 427, 21, 7324]))
         revoke = self.enterContext(patch.object(d, 'revoke_executor_sessions'))
@@ -465,11 +465,12 @@ class EngineJobTests(unittest.TestCase):
 
         snapshot = {}
         d.recover_registered_mariadb_sites(snapshot)
+        d.recover_registered_mariadb_sites(snapshot)
         revoke.assert_not_called()
         pair.restart.assert_not_called()
         d.recover_registered_mariadb_sites(snapshot)
         d.recover_registered_mariadb_sites(snapshot)
-        self.assertEqual(pair.status.call_count, 2)
+        self.assertEqual(pair.status.call_count, 3)
         revoke.assert_called_once_with(key, database_restart=True)
         pair.restart.assert_called_once_with()
         check.assert_called_once_with(slug, key, witness)

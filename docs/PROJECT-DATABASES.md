@@ -14,7 +14,13 @@ The Laravel installer retains its standard migrations. The form explains the Mar
 
 ## Access from Windows and WSL
 
-Keep the MariaDB listener on 127.0.0.1 port 3306. Use a standard MariaDB client, DBeaver or HeidiSQL on localhost with WSL localhost forwarding. Keep the port private. For a TCP project the dashboard exposes the project login to the authenticated owner. For an isolated project the application uses its own restricted socket login. From the Core checkout the configured developer can enable a separate loopback login for administration of this schema.
+Keep the MariaDB listener on 127.0.0.1 port 3306. Use a standard MariaDB client, DBeaver or HeidiSQL with WSL localhost forwarding. Keep the port private. For a legacy TCP project the dashboard exposes the project login to the authenticated owner. For an isolated project the application uses its own restricted socket login.
+
+1. Sign in with a DevStack administrator password. In the project's **MariaDB** card, expand **Dostęp właściciela z Windows i WSL**. Close existing SQL connections for that owner account.
+2. Confirm the DevStack administrator password and select **Włącz i ustaw nowe hasło**. Each use changes the separate owner's password. Enter the displayed schema, login and password in the client on `127.0.0.1:3306`. The password disappears after 60 seconds or when you close the section or hide the browser tab. This clears the display only.
+3. To block the login, close its SQL connections, confirm the administrator password again and choose **Wyłącz dostęp**. If the result is uncertain, close the connections and explicitly repeat the intended operation. The application login is independent.
+
+The configured developer can also use the existing CLI from the Core checkout.
 
 ```bash
 sudo bash scripts/project-db-owner.sh demo enable

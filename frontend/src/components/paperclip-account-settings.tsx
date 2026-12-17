@@ -127,7 +127,7 @@ export function PaperclipAccountSettings({ csrf, passwordRequired }: { csrf: str
         <div className="space-y-1">
           <Dialog.Title className="font-semibold">Odzyskiwanie konta Paperclip</Dialog.Title>
           <Dialog.Description className="text-sm text-muted-foreground">
-            Konto lokalnego panelu Paperclip i opcje administracyjne. Dostęp do projektów i sesje pozostają w zakładce AI.
+            Tutaj zmienisz dane logowania do Paperclip. Dostęp ustawisz w karcie Tools projektu, a sesje sprawdzisz w zakładce Paperclip.
           </Dialog.Description>
         </div>
         <section className="space-y-2" aria-label="Lokalne konto Paperclip">

@@ -1160,7 +1160,7 @@ def recover_registered_mariadb_sites(snapshot) -> None:
     verified new service invocation. Ambiguous publication stays blocked.
     """
     from project_isolation_preflight import read_control_json
-    from project_lifecycle import EndpointProbeTimeout
+    from project_lifecycle import EndpointProbeTimeout, LifecycleBusy
     from project_pilot import pair_for, registered
 
     try:
@@ -1197,7 +1197,7 @@ def recover_registered_mariadb_sites(snapshot) -> None:
             pair = pair_for(spec, project_id)
             try:
                 status = pair.status()
-            except EndpointProbeTimeout:
+            except (EndpointProbeTimeout, LifecycleBusy):
                 # Only this initial observation is safe to repeat. No permit
                 # or hosting state has changed, even if the host was suspended.
                 continue
@@ -1921,6 +1921,41 @@ def delete_project(data: dict[str, Any]) -> dict[str, str]:
             (' wraz z baza MariaDB.' if database else '.') +
             (' Katalog projektu usunięto.' if remove_files else ' Pliki projektu pozostaly na dysku.') +
             ' Windows hosts zsynchronizuje sie automatycznie.' + backup_warning + hosts_warning}
+
+
+def project_database_owner(data: dict[str, Any]) -> dict[str, str]:
+    """Serialize with the CLI and project removal. No credentials in errors."""
+    from project_isolation_preflight import read_control_json
+    from project_pilot import registry_lock
+
+    if set(data) != {'slug', 'revision', 'action'} or data['action'] not in ('enable', 'disable'):
+        raise InputError('Nieprawidłowe dane dostępu właściciela.')
+    slug = check_slug(data['slug'])
+    try:
+        with registry_lock(blocking=False):
+            project = read_control_json(STATE_FILE).get(slug)
+            # The public revision covers the private project ID, database
+            # reservation and directory identity. A reused slug is insufficient.
+            if (not isinstance(project, dict) or 'deletion' in project
+                    or 'isolated_database_owner' not in project
+                    or data['revision'] != removal.revision(project)):
+                return {'state': 'stale'}
+            if managed_services.action_pending():
+                return {'state': 'busy'}
+            _registered_isolated_database(slug, project_id=project['project_id'])
+            with _isolated_mariadb_pin() as (fd, _):
+                result = removal.owner_access(sys.modules[__name__], fd, project, data['action'])
+            if data['action'] == 'disable' and result is None:
+                return {'state': 'disabled'}
+            if data['action'] == 'enable' and result:
+                return {'state': 'enabled', 'user': result[0], 'password': result[1]}
+    except BlockingIOError:
+        return {'state': 'busy'}
+    except Exception:
+        # A lost DDL response can leave the account locked or the new password
+        # unknown. Only an explicit repeat can issue another password.
+        pass
+    return {'state': 'unconfirmed'}
 
 
 def reveal(data: dict[str, Any]) -> dict[str, str]:
@@ -3323,6 +3358,7 @@ OPS = {'github_service': github_service,
        'extension_project_cards': extension_project_cards,
        'notification_snapshot': notification_snapshot, 'show_windows_notification': show_windows_notification,
        'status': status, 'service_status': managed_service_status, 'create': create, 'reveal': reveal,
+       'project_database_owner': project_database_owner,
        'local_git_status': local_git_status, 'initialize_local_git': initialize_local_git,
        'engine_tool_status': engine_tool_status, 'engine_tool_action': engine_tool_action,
        'test_project_database': test_project_database, 'delete_project': delete_project,
@@ -3337,7 +3373,21 @@ PROJECT_WRITERS = {'create', 'delete_project', 'update_config', 'update_full_con
                    'initialize_local_git'}
 
 
-def handle(raw: bytes, *, serialize=False, owner_recovery=None, password_change=None, github_dispatch=None) -> bytes | None:
+@contextmanager
+def database_probe_lock():
+    # A probe inspects the isolated FPM pair. Do not race its nonblocking
+    # lifecycle lock against a service rebind or make the panel wait for it.
+    from project_pilot import registry_lock
+
+    try:
+        with registry_lock(blocking=False):
+            yield
+    except BlockingIOError:
+        raise InputError('Trwa inna operacja. Powtórz test połączenia za chwilę.') from None
+
+
+def handle(raw: bytes, *, serialize=False, owner_recovery=None, password_change=None,
+           database_owner_change=None, github_dispatch=None) -> bytes | None:
     try:
         if len(raw) > 65536:
             raise InputError('Zbyt dlugie zadanie.')
@@ -3351,10 +3401,14 @@ def handle(raw: bytes, *, serialize=False, owner_recovery=None, password_change=
             return owner_recovery(request['data'])
         if operation == 'change_panel_password' and password_change is not None:
             return password_change(request['data'])
+        if operation == 'project_database_owner' and database_owner_change is not None:
+            return database_owner_change(request['data'])
         if operation == 'github_service' and github_dispatch is not None:
             return github_dispatch(request['data'])
         lock = nullcontext()
-        if serialize and operation in PROJECT_WRITERS | {'service_control', 'extension_operation'}:
+        if serialize and operation == 'test_project_database':
+            lock = database_probe_lock()
+        elif serialize and operation in PROJECT_WRITERS | {'service_control', 'extension_operation'}:
             from project_pilot import registry_lock
 
             lock = registry_lock()
@@ -3444,6 +3498,9 @@ def serve_client(conn, uid, recovery_slot):
                               owner_recovery=lambda request: dispatch_credential_change(
                                   conn, recovery_slot, request, action=paperclip_admin_recover_owner,
                                   busy=OWNER_RECOVERY_UNCONFIRMED),
+                              database_owner_change=lambda request: dispatch_credential_change(
+                                  conn, recovery_slot, request, action=project_database_owner,
+                                  busy=PASSWORD_CHANGE_BUSY),
                               password_change=lambda request: dispatch_credential_change(
                                   conn, recovery_slot, request, action=change_panel_password, busy=PASSWORD_CHANGE_BUSY))
             if response is not None:

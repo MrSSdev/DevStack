@@ -60,6 +60,7 @@ final class DevStackNotices
         '/api/logout' => 'Session lifecycle; not a journal operation.',
         '/api/admin/change-password' => 'Sensitive local credential operation; never journal.',
         '/api/reveal' => 'Sensitive credential disclosure; no persistent event.',
+        '/api/projects/database-owner' => 'One-time owner credential. Never journal.',
         '/api/paperclip/admin/recover-owner' => 'Sensitive local credential operation; never journal.',
         '/api/notifications/poll' => 'Read/acknowledgement and presence; avoid recursive events.',
         '/api/notifications/leave' => 'Presence transport.',

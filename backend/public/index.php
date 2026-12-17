@@ -82,7 +82,7 @@ if ($method === 'POST') {
         devstack_json(403, ['ok' => false, 'error' => 'Nieprawidłowy token CSRF. Odśwież stronę.']);
     }
     if ($path === '/api/paperclip/admin/recover-owner' || $path === '/api/admin/change-password' ||
-        str_starts_with($path, '/api/github/')) {
+        $path === '/api/projects/database-owner' || str_starts_with($path, '/api/github/')) {
         if (($_SERVER['REQUEST_URI'] ?? '') !== $path || !devstack_is_panel_origin($origin)) {
             devstack_json(403, ['ok' => false, 'error' => 'Wymagane lokalne żądanie z panelu DevStack.']);
         }
@@ -138,6 +138,14 @@ if ($method === 'POST' && DevStackNotices::postPolicy($path)===null) {
 }
 if ($method === 'POST' && $path === '/api/admin/change-password') {
     devstack_change_panel_password($body);
+}
+if ($method === 'POST' && $path === '/api/projects/database-owner') {
+    // Keep both passwords out of the notification closure and error responses.
+    try {
+        devstack_project_database_owner($body, $origin);
+    } catch (Throwable) {
+        devstack_json(503, ['ok' => false, 'error' => 'Nie potwierdzono zmiany dostępu do bazy.']);
+    }
 }
 if ($method === 'POST' && $path === '/api/paperclip/admin/recover-owner') {
     // Separate secret-bearing path: never capture the body in the ordinary

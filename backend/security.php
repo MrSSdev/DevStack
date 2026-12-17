@@ -203,6 +203,46 @@ function devstack_github(string $action, array $data, callable $respond): never
     $respond(200, ['ok' => true, 'result' => $result]);
 }
 
+function devstack_project_database_owner(#[\SensitiveParameter] array $body, ?string $origin): never
+{
+    if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
+        devstack_json(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem administratora z panelu DevStack.']);
+    }
+    $action = $body['action'] ?? null;
+    $slug = $body['slug'] ?? null;
+    $revision = $body['revision'] ?? null;
+    $password = $body['password'] ?? null;
+    if (count($body) !== 4 || !in_array($action, ['enable', 'disable'], true) ||
+        !is_string($slug) || !preg_match('~^[a-z][a-z0-9-]{1,39}$~D', $slug) ||
+        !is_string($revision) || !preg_match('~^[0-9a-f]{64}$~D', $revision) ||
+        !is_string($password) || $password === '' || strlen($password) > 300) {
+        devstack_json(422, ['ok' => false, 'error' => 'Nieprawidłowe dane dostępu do bazy.']);
+    }
+    if (!devstack_login_limit(reserve: true)) {
+        devstack_json(429, ['ok' => false, 'error' => 'Zbyt wiele prób. Spróbuj za 15 minut.']);
+    }
+    if (!devstack_password_valid($password) || !devstack_ai_admin()) {
+        devstack_json(403, ['ok' => false, 'error' => 'Potwierdź aktualne hasło administratora DevStack.']);
+    }
+    devstack_login_limit(reset: true);
+    session_write_close();
+    $result = devstack_rpc('project_database_owner', compact('action', 'slug', 'revision'));
+    if ($action === 'enable' && ($result['state'] ?? null) === 'enabled' &&
+        is_string($result['user'] ?? null) && preg_match('~^own[a-z0-9]+$~D', $result['user']) &&
+        is_string($result['password'] ?? null) && preg_match('~^[A-Za-z0-9_-]{48}$~D', $result['password'])) {
+        devstack_json(200, ['ok' => true, 'result' => [
+            'state' => 'enabled', 'user' => $result['user'], 'password' => $result['password'],
+        ]]);
+    }
+    if ($action === 'disable' && $result === ['state' => 'disabled']) {
+        devstack_json(200, ['ok' => true, 'result' => $result]);
+    }
+    if ($result === ['state' => 'stale'] || $result === ['state' => 'busy']) {
+        devstack_json(409, ['ok' => false, 'error' => 'Projekt się zmienił lub trwa inna operacja. Odśwież panel.']);
+    }
+    devstack_json(503, ['ok' => false, 'error' => 'Nie potwierdzono zmiany dostępu do bazy.']);
+}
+
 function devstack_password_change_input(#[\SensitiveParameter] array $body): bool
 {
     $current = $body['current_password'] ?? null;

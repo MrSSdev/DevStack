@@ -339,7 +339,15 @@ class BrowserAcceptance(unittest.TestCase):
         self.assertNotIn('isolated_database_owner', project)
         self.assertNotIn('isolated_database_run_boot', project)
         self.assertNotIn('password', project)
-        check = self.post('/api/projects/test-db', {'slug':slug}).json()
+        def database_probe(target):
+            for _ in range(40):
+                result = self.post('/api/projects/test-db', {'slug':target}).json()
+                if result.get('error') != 'Trwa inna operacja. Powtórz test połączenia za chwilę.':
+                    return result
+                self.page.wait_for_timeout(250)
+            self.fail('Project registry still busy after publication')
+
+        check = database_probe(slug)
         self.assertTrue(check['ok'], 'Installed API failed the scoped Unix FPM socket read/write check')
         self.assertIn('gniazdo izolowanego PHP',check['result']['message'])
 
@@ -677,7 +685,7 @@ with pilot.registry_lock():
         self.assertEqual(created.status, 200)
         neighbor = installed(created.json()['result']['job_id'], legacy)
         self.assertTrue(neighbor['database'] and neighbor['isolated_https'] and neighbor['isolated_database'])
-        self.assertTrue(self.post('/api/projects/test-db', {'slug':legacy}).json()['ok'])
+        self.assertTrue(database_probe(legacy)['ok'])
         final_counts, retained = fixture('retained')
         self.assertTrue(retained == digest, 'Second installer changed the retained claim')
         self.assertEqual(final_counts, recovered)
@@ -728,7 +736,7 @@ with pilot.registry_lock():
         after = projects()
         self.assertNotIn(slug, after)
         self.assertIn(legacy, after)
-        self.assertTrue(self.post('/api/projects/test-db', {'slug':legacy}).json()['ok'])
+        self.assertTrue(database_probe(legacy)['ok'])
 
     def test_01_real_project_and_all_views(self):
         response = self.post('/api/projects', dict(slug='browser-fixture', name='Browser fixture', domain='browser-fixture.test', webroot='public', database='none', https=True, local_mail=True, engine='none', starter_kit='none', installer_options={}))
@@ -1869,16 +1877,18 @@ with pilot.registry_lock():
                 expect(panel.get_by_text('0 nowych',exact=True)).to_be_visible(timeout=10000)
             finally:
                 protocol_cold.close()
-            panel.get_by_role('button',name='Wyczyść wszystko',exact=True).click()
-            expect(panel.get_by_text('Brak powiadomień',exact=True)).to_be_visible()
-            self.page.reload()
-            expect(self.page.locator('main')).to_be_visible()
-            self.page.get_by_role('button',name='Powiadomienia',exact=True).click()
-            expect(panel.get_by_text('Brak powiadomień',exact=True)).to_be_visible()
-            self.assertEqual(mailpit()['total'],7)
         finally:
-            if external_delivery is not None:self.page.unroute('**/api/notifications/poll',external_delivery)
+            # Drain the only page route before reload can cancel a poll
+            # between fetch and fulfill. The context network guard stays active.
+            if external_delivery is not None:self.page.unroute_all(behavior='wait')
             if not second.is_closed():second.close()
+        panel.get_by_role('button',name='Wyczyść wszystko',exact=True).click()
+        expect(panel.get_by_text('Brak powiadomień',exact=True)).to_be_visible()
+        self.page.reload()
+        expect(self.page.locator('main')).to_be_visible()
+        self.page.get_by_role('button',name='Powiadomienia',exact=True).click()
+        expect(panel.get_by_text('Brak powiadomień',exact=True)).to_be_visible()
+        self.assertEqual(mailpit()['total'],7)
         anonymous=self.browser.new_context()
         try:
             self.assertEqual(anonymous.request.post(BASE+'/api/notifications/poll',data={'client':'a'*32}).status,403)
