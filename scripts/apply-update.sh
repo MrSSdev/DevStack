@@ -792,7 +792,7 @@ if not sys.argv[2]:
     files += ('daemon/project_local_git.py', 'daemon/windows_widgets_version.py', 'daemon/panel_domains.py', 'daemon/panel_routing.py', 'scripts/core-release.py')
     files += ('daemon/project_executor.py', 'daemon/project_registered_executor.py',
               'daemon/project_executor_sessions.py', 'daemon/paperclip_pc01.py', 'daemon/paperclip_admin.py', 'daemon/paperclip_projects.py', 'daemon/paperclip_agent_setup.py', 'daemon/paperclip_panel.py', 'daemon/llama_launchers.py', 'daemon/paperclip_qwen.py',
-              'daemon/paperclip_project_cap.py', 'daemon/paperclip_maintenance.py', 'daemon/paperclip_codex_fixture.py', 'daemon/paperclip_native_exec.py', 'daemon/paperclip_native_owner.py', 'daemon/paperclip_native_lifetime.py', 'daemon/paperclip_native_postdrain.py',
+              'daemon/paperclip_project_cap.py', 'daemon/paperclip_maintenance.py', 'daemon/paperclip_codex_fixture.py', 'daemon/paperclip_native_exec.py', 'daemon/paperclip_native_owner.py', 'daemon/paperclip_native_lifetime.py', 'daemon/paperclip_native_postdrain.py', 'daemon/paperclip_fresh_workspace.py',
               'scripts/devstack-baseline.py')
 for rel in files:
     path = root / rel

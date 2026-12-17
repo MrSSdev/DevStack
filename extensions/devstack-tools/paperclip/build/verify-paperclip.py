@@ -10,7 +10,7 @@ import sys
 SDK = 'paperclip-sdk-core-2026.1207.0-d9afd1d'
 NODE = 'paperclip-node-7fde7b8afa19'
 UPSTREAM = '89c6e38ad182962d6deb99f58580b822131316f2'
-TREE = 'd9afd1d3e0d9dbc95c83df4d2c1376ceeba59c6b'
+TREE = '0821aa54798e421ff97d5642ade28df1c0d6b42d'
 PG = 'node_modules/.pnpm/@embedded-postgres+linux-x64@18.1.0-beta.16/node_modules/@embedded-postgres/linux-x64/native'
 CODEX = 'node_modules/.pnpm/@openai+codex@0.170.0-linux-x64/node_modules/@openai/codex/vendor/x86_64-unknown-linux-musl/bin/codex'
 TSX = 'node_modules/.pnpm/tsx@4.23.15/node_modules/tsx'
@@ -30,8 +30,8 @@ PINS = {
     'server/dist/devstack-recover-owner.js': 'a35ee79ae0954c33c355b00448366774e9c3135f5050a99d412d6569870ae745',
     'native-package/recover-owner': 'e0c47b43cfca99ff2b4ad5134fa4e758148faac6a8c4d73197cd07dc49a1803c',
     'native-package/package.json': '6e85e90a5675d3032d89d0b1c41b33f7ba78c275e7c39b407b39bfd3b2818d4a',
-    'native-package/dist/manifest.js': '8650cf10fe567fa064e3afbfd40722abe24d4a2c8a6223bbdec7facb58c32a4d',
-    'native-package/dist/worker.js': '168e86668e50d03ffc4c6848967190a1afc2c6927c931f168143bdfee9cdac6c',
+    'native-package/dist/manifest.js': '360a9ecdc529069053e7c96d503f28417c37f10d783e5a4058fdec7061d9381d',
+    'native-package/dist/worker.js': '7d717fa7dec22d5b5c5eca1b736e9eb3b89bec6afe9e41f28d893f64b7a2b253',
     'native-package/dist/ui/index.js': 'c16b2166cc0d5e6faca27f95074641435ddecf5b1a70599e1ccf24e4dff114d6',
     TSX + '/dist/loader.mjs': '17e2a92c5f1f70065b01c65d5ee9ac260839d4fc0ea78fdbb4db7b1155ccd32f',
     PG + '/bin/initdb': '7cba14094c5f505f492fd243c5eda04f0dc3be05f12b7bd278f150f1e03b721f',

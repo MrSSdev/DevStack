@@ -35,7 +35,7 @@ MODULES = (
     'managed_services.py', 'project_removal.py', 'ai_project_tools.py', 'paperclip_qwen.py', 'local_ai.py', 'llama_launchers.py', 'llama_cpp_protocol.py',
     'llama_cpp_transport.py', 'panel_domains.py', 'paperclip_admin.py', 'paperclip_projects.py', 'paperclip_agent_setup.py', 'paperclip_panel.py', 'paperclip_pc01.py', 'paperclip_project_cap.py', 'paperclip_maintenance.py',
     'paperclip_codex_fixture.py', 'paperclip_native_exec.py', 'paperclip_native_owner.py',
-    'paperclip_native_lifetime.py', 'paperclip_native_postdrain.py',
+    'paperclip_native_lifetime.py', 'paperclip_native_postdrain.py', 'paperclip_fresh_workspace.py',
 )
 
 
@@ -658,7 +658,7 @@ class DurableSession(RegisteredSession):
                 native_developer = developer and not paperclip.get('native_chat')
             else:
                 runtime = f"{worker_seconds(paperclip['mode'])}s"
-            if paperclip['mode'] == CODEX_MODE or native_developer:
+            if paperclip['mode'] == CODEX_MODE or native_developer or 'native_fresh' in paperclip:
                 # The trusted launcher keeps the baseline soft limit. Only the
                 # exact Developer checkout adopts the existing write bound.
                 file_limit += ':' + str(DEVELOPER_FILE_BYTES)
@@ -1291,17 +1291,28 @@ def read_paperclip_marker(record):
     task_fields = {'native_task_id', 'native_lease_id'}
     if (not isinstance(invocation, dict)
             or set(invocation) - {'cap_revision', 'paperclip_binding', 'account_sha256',
-                                  'business_prolite_workspace_id', 'native_host_fence', 'native_chat', 'native_agent_id'} - owner_fields - task_fields
+                                  'business_prolite_workspace_id', 'native_host_fence', 'native_chat', 'native_agent_id', 'native_fresh'} - owner_fields - task_fields
                != {'run_id', 'mode', 'deadline'}
             or invocation['mode'] not in ('probe', 'late-write', *CODEX_MODES, *SERVICE_WORKLOADS, QWEN_MODE, NATIVE_EXEC)):
         raise SessionError('Invalid Paperclip invocation')
     deadline = invocation['deadline']
     owner_fields_present = owner_fields & invocation.keys()
-    if invocation['mode'] == QWEN_MODE and (set(invocation) != {
-            'run_id', 'mode', 'deadline', 'paperclip_binding', 'cap_revision'} or deadline is None):
-        raise SessionError('Invalid Qwen invocation')
+    process_chat = invocation['mode'] == QWEN_MODE and invocation.get('native_chat') is True
+    if invocation['mode'] == QWEN_MODE:
+        expected = {'run_id', 'mode', 'deadline', 'paperclip_binding', 'cap_revision'}
+        if process_chat:
+            expected.update(('native_chat', 'native_agent_id'))
+        if set(invocation) != expected or deadline is None:
+            raise SessionError('Invalid Qwen invocation')
+    if 'native_fresh' in invocation:
+        fresh = invocation['native_fresh']
+        if (invocation['mode'] != NATIVE_EXEC or 'native_chat' in invocation or 'native_agent_id' not in invocation
+                or type(fresh) is not list or len(fresh) != 2 or not isinstance(fresh[1], str)
+                or not SCOPE.fullmatch(fresh[1])):
+            raise SessionError('Invalid native Retry marker')
+        uuid(fresh[0])
     if 'native_chat' in invocation or 'native_agent_id' in invocation:
-        if not task_fields.issubset(invocation) or invocation.get('native_chat', True) is not True:
+        if not process_chat and (not task_fields.issubset(invocation) or invocation.get('native_chat', True) is not True):
             raise SessionError('Invalid native conversation binding')
         uuid(invocation.get('native_agent_id'))
     if task_fields & invocation.keys():
@@ -1696,6 +1707,10 @@ class PendingNativeStart:
                             marker['native_task_id'] = uuid(self._assignment.task_id)
                             marker['native_lease_id'] = uuid(self._assignment.lease_id)
                             marker['native_agent_id'] = uuid(self._assignment.agent_id)
+                    if self._assignment.fresh is not None:
+                        if 'native_agent_id' not in marker:
+                            raise SessionError('Retry requires a protected owner')
+                        marker['native_fresh'] = self._assignment.fresh_scope()
                     if self._assignment.project_id is None:
                         if 'native_agent_id' not in marker:
                             raise SessionError('Native conversation requires a managed owner')
@@ -2718,13 +2733,15 @@ def dispatch(journal, sid, project_id, generation, agent_id, profile, *, listene
         raise SessionError('Agent grant is no longer available')
     if paperclip is not None:
         from paperclip_project_cap import allows, read
+        from paperclip_pc01 import QWEN_MODE
 
         cap_revision = identifier(paperclip.get('cap_revision'))
         binding = paperclip.get('paperclip_binding')
         service = worker_service(session.entry, paperclip.get('mode'))
         if (agent_id not in MANAGED_GRANT_AGENTS or binding != session.entry.get('paperclip_binding')
                 or (project_id is None) != bool(paperclip.get('native_chat'))
-                or project_id is None and (native_admission is None or not paperclip.get('native_agent_id'))
+                or project_id is None and (not paperclip.get('native_agent_id') or profile != 'read-only'
+                                           or native_admission is None and paperclip.get('mode') != QWEN_MODE)
                 or service is not None and session.entry['binding'].get('services') != (
                     list(service) if isinstance(service, tuple) else [service])
                 or not allows(read(project_id), profile, revision=cap_revision, binding=binding, service=service)):
@@ -2797,6 +2814,29 @@ def launch(journal, session, nonce, resources):
             if not permitted(session):
                 raise SessionError('Agent permission was withdrawn')
             publish_permit(session.entry)
+    if invocation_marker and 'native_fresh' in invocation_marker:
+        # Preparing a potentially large tree must never hold the registry
+        # needed by Stop. The worker is already inside its tracked cgroup.
+        def prepare_retry():
+            from paperclip_fresh_workspace import fresh_checkout
+            from project_registered_executor import checkout_binding
+
+            with checkout_binding(session, entry['binding']) as (root, _, mapping):
+                fd = resources.enter_context(fresh_checkout(root, mapping, session.request(), invocation_marker))
+            with registry_lock():
+                require_current_installation()
+                current = lookup(Journal(), session.session_id)
+                if (current.entry['state'] not in ('starting', 'running')
+                        or current.entry['nonce'] != nonce or current.entry['invocation'] != invocation
+                        or current.entry['binding'] != entry['binding'] or current.request() != session.request()
+                        or current.observe() != ('active', invocation) or not permitted(current)
+                        or paperclip_run(current) != invocation_marker
+                        or paperclip_cap_stop_reason(current, invocation_marker) is not None):
+                    raise SessionError('Retry grant changed during preparation')
+                start = launch_registered_locked(current, binding=entry['binding'], hold_seconds=20,
+                                                 paperclip=invocation_marker, resources=resources, fresh_fd=fd)
+            start()
+        return prepare_retry
     try:
         return launch_registered_locked(session, binding=entry['binding'], hold_seconds=20,
                                         paperclip=invocation_marker, resources=resources)

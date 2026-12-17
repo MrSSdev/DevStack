@@ -500,12 +500,13 @@ def launch_registered(session):
         launch_registered_locked(session)
 
 
-def launch_registered_locked(session, *, binding=None, hold_seconds=6, paperclip=None, resources=None):
+def launch_registered_locked(session, *, binding=None, hold_seconds=6, paperclip=None, resources=None, fresh_fd=None):
     work = private_work_directory(session)
     if session.request()['profile'] in DIRECT_PROFILES:
         if binding is None:
             raise ValueError('Missing enrolled checkout binding')
-        return launch_checkout(session, work, binding, hold_seconds, paperclip=paperclip, resources=resources)
+        return launch_checkout(session, work, binding, hold_seconds, paperclip=paperclip, resources=resources,
+                               fresh_fd=fresh_fd)
     options = {'identity_slot': session.identity_slot, 'expected_binding': binding}
     binding, mapping, approved = verified_binding(session, **options)
     # Only the approved constant bytes and a fresh inode enter the view.
@@ -534,7 +535,7 @@ def launch_registered_locked(session, *, binding=None, hold_seconds=6, paperclip
         exec_pinned(args, pinned)
 
 
-def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, resources=None):
+def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, resources=None, fresh_fd=None):
     request = session.request()
     profile = request['profile']
     if profile not in DIRECT_PROFILES:
@@ -545,9 +546,11 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
     from paperclip_pc01 import QWEN_MODE
     mode = paperclip['mode'] if paperclip is not None else None
     managed_checkout = mode in (NATIVE_EXEC, QWEN_MODE)
+    if (fresh_fd is not None) != (mode == NATIVE_EXEC and 'native_fresh' in paperclip):
+        raise ValueError('Retry requires an independently prepared checkout')
     if request['project_id'] is None or (paperclip and paperclip.get('native_chat')):
         from paperclip_pc01 import require_worker_window
-        if (request['project_id'] is not None or mode != NATIVE_EXEC or paperclip.get('native_chat') is not True
+        if (request['project_id'] is not None or not managed_checkout or paperclip.get('native_chat') is not True
                 or resources is None or profile != 'read-only' or not paperclip.get('native_agent_id')):
             raise ValueError('Missing managed conversation binding')
         require_worker_window(paperclip)
@@ -558,6 +561,9 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
         fd = os.open(empty, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
         try:
             os.fchmod(fd, 0o755)
+            if mode == QWEN_MODE:
+                return prepare_checkout(resources, fd, mapping, paperclip, readonly=True,
+                                        tool_endpoint=session.record / 'paperclip-lease.sock')
             return prepare_checkout(resources, fd, mapping, paperclip, readonly=True)
         finally:
             os.close(fd)
@@ -580,7 +586,8 @@ def launch_checkout(session, work, binding, hold_seconds, *, paperclip=None, res
         # Use the same executable idmapped view as the regular Programmer
         # (still nosuid,nodev), only for the admitted writable native checkout.
         native_developer = managed_checkout and profile == 'developer' and not readonly
-        pinned.fds.append(mapped_view(root, work / 'workspace', mapping, readonly=readonly,
+        source = root if fresh_fd is None else fresh_fd
+        pinned.fds.append(mapped_view(source, work / 'workspace', mapping, readonly=readonly,
                                       executable=terminal or native_developer))
         if channel:
             from project_workspace import connect_terminal, terminal_descriptor, workspace_output

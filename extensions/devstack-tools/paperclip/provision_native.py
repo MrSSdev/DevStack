@@ -44,8 +44,8 @@ ENV = {'name': 'DevStack Native', 'driver': 'plugin', 'status': 'active', 'envVa
        'config': {**DRIVER, 'driverConfig': {}, 'runnerLifecycleMode': 'per_turn'}}
 PINS = {
     'package.json': '6e85e90a5675d3032d89d0b1c41b33f7ba78c275e7c39b407b39bfd3b2818d4a',
-    'dist/manifest.js': '8650cf10fe567fa064e3afbfd40722abe24d4a2c8a6223bbdec7facb58c32a4d',
-    'dist/worker.js': '168e86668e50d03ffc4c6848967190a1afc2c6927c931f168143bdfee9cdac6c',
+    'dist/manifest.js': '360a9ecdc529069053e7c96d503f28417c37f10d783e5a4058fdec7061d9381d',
+    'dist/worker.js': '7d717fa7dec22d5b5c5eca1b736e9eb3b89bec6afe9e41f28d893f64b7a2b253',
     'dist/ui/index.js': 'c16b2166cc0d5e6faca27f95074641435ddecf5b1a70599e1ccf24e4dff114d6',
 }
 RECEIPT = Path('/var/lib/devstack/paperclip-setup.json')
@@ -233,7 +233,7 @@ class Setup:
                 and manifest['entrypoints'] == {'worker': './dist/worker.js', 'ui': './dist/ui'}
                 and set(manifest['capabilities']) == {'environment.drivers.register', 'ui.action.register'}
                 and manifest['environmentDrivers'] == [{'driverKey': DRIVER['driverKey'], 'kind': 'environment_driver',
-                    'displayName': ENV['name'], 'supportsTasks': True, 'taskStartAuthorizationVersion': 1,
+                    'displayName': ENV['name'], 'supportsTasks': True, 'freshWorkspaceVersion': 1, 'taskStartAuthorizationVersion': 1,
                     'taskReadinessVersion': 1, 'configSchema': {'type': 'object', 'properties': {},
                                                            'additionalProperties': False}}],
                 'Unexpected plugin source, manifest or state')

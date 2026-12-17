@@ -465,6 +465,11 @@ class LocalAI:
                 raise ValueError('Brak potwierdzenia wolnego slotu lub tożsamości serwera.')
             operation = 'Stop-DevStackQwen %d %d' % self.windows_server
         result = self.windows_control(operation)
+        # A large Windows mapping may drain after WaitForExit's deadline.
+        # Observe once, never repeat Kill or adopt a replacement process.
+        if (not starting and result['status'] == 'unavailable'
+                and self.windows_control('Test-DevStackLlamaExit')['status'] == 'exited'):
+            result = {'status': 'stopped'}
         if result['status'] != ('started' if starting else 'stopped'):
             raise ValueError('Nie potwierdzono zmiany stanu serwera w Windows.')
         with self.discovery_lock:

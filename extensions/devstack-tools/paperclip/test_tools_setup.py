@@ -67,7 +67,7 @@ class Board:
             return [self.company] if ids else []
         if path == 'plugins':
             driver = {'driverKey': 'devstack-native', 'kind': 'environment_driver', 'displayName': 'DevStack Native',
-                      'supportsTasks': True, 'taskStartAuthorizationVersion': 1, 'taskReadinessVersion': 1,
+                      'supportsTasks': True, 'freshWorkspaceVersion': 1, 'taskStartAuthorizationVersion': 1, 'taskReadinessVersion': 1,
                       'configSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False}}
             manifest = dict(id=native.KEY, version=native.VERSION, environmentDrivers=[driver],
                             entrypoints={'worker': './dist/worker.js', 'ui': './dist/ui'},
