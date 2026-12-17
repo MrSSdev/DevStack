@@ -11,6 +11,7 @@ STATE = "/api/paperclip/admin/state"
 ACCESS = "/api/paperclip/admin/access"
 STOP = "/api/paperclip/admin/stop"
 ORGANIZATIONS = "/api/paperclip/admin/organizations"
+AGENT_SETUP = "/api/paperclip/admin/agent-setup"
 RECOVER_OWNER = "/api/paperclip/admin/recover-owner"
 PROJECT = "a" * 32
 SESSION = "b" * 32
@@ -126,6 +127,123 @@ def check_organizations(browser, origin, width, theme):
         expect(section.get_by_text("Brak lokalnych połączeń.", exact=True)).to_be_visible()
         assert len(changes) == 4 and changes[2:] == [recorded("detach", "d", "f")] * 2
         assert len(reads) == 6 and not unexpected and not errors, (reads, unexpected, errors)
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+
+def check_agent_setup(browser, origin, width, theme):
+    with browser.new_context(viewport={"width": width, "height": 610}, is_mobile=True, has_touch=True,
+                             service_workers="block") as context:
+        page = context.new_page()
+        page.set_default_timeout(7000)
+        errors, requests, held = [], [], []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        shell = app_responses()
+        shell["/api/state"]["preferences"]["theme"] = theme
+        shell[STATE] = {"integration": {"state": "unknown"}, "projects": [],
+                        "active": {"state": "confirmed", "runs": []}}
+        company, other, agent = RUNS
+        row = {"id": company, "name": "Firma", "prefix": "AAA", "source": "manual",
+               "active": True, "mapped": False, "revision": "a" * 64}
+        shell[ORGANIZATIONS] = {"state": "ready", "revision": "b" * 64, "companies": [
+            row, {**row, "id": other, "prefix": "BBB", "source": "project", "mapped": True},
+            {**row, "id": agent, "prefix": "CCC", "source": "none"},
+            {**row, "id": "40000000-0000-4000-8000-000000000004", "prefix": "DDD", "active": False}]}
+        draft = {"id": agent, "name": "Tester", "role": "qa"}
+        first = {"label": "Zespół", "mode": "shared", "target": "1" * 64, "revision": "2" * 64}
+        second = {"label": "Konto prywatne", "mode": "delegated", "target": "3" * 64, "revision": "4" * 64}
+        preview = {"state": "preview", "name": "Tester", "role": "qa", "model": "model-test",
+                   "approval": False, "bound": False, "choices": [first, second]}
+        statuses = iter(["verifying", "ready", "paused", "approval"])
+
+        def respond(route):
+            req = route.request
+            path = urlparse(req.url).path
+            if path == AGENT_SETUP and req.method == "POST":
+                body = req.post_data_json
+                requests.append((body, req.header_value("x-csrf-token")))
+                if body == {"action": "list", "company": other}:
+                    held.append(route)
+                    return
+                if body["action"] == "list":
+                    result = {"state": "drafts", "drafts": [draft]}
+                elif body["action"] == "preview":
+                    result = preview
+                elif body["action"] == "status":
+                    result = {"state": next(statuses, "unexpected")}
+                elif body["action"] == "finish" and preview["approval"]:
+                    result = {"state": "approval_missing"}
+                else:
+                    route.abort()
+                    return
+            else:
+                if (path.startswith("/api/paperclip/") and (req.method != "GET" or path not in (STATE, ORGANIZATIONS))
+                        or req.method == "POST" and not path.startswith("/api/notifications/")):
+                    errors.append((req.method, path))
+                result = shell.get(path, {})
+            route.fulfill(json={"ok": True, "result": result})
+
+        page.route("**/api/**", respond)
+        page.goto(origin.rstrip("/") + "/#/extensions/local-ai")
+        title = "Dokończ konfigurację agenta"
+        section = page.get_by_role("region", name=title)
+        dialog = page.get_by_role("dialog")
+        toggle = page.get_by_text(title, exact=True)
+        toggle.tap()
+        organizations = section.get_by_role("combobox", name="Organizacja")
+        drafts = section.get_by_role("combobox", name="Szkic agenta")
+        accounts = section.get_by_role("combobox", name="Subskrypcja OpenAI")
+        review = section.get_by_role("button", name="Sprawdź i potwierdź")
+        expect(organizations.locator("option")).to_have_count(3)
+        assert not requests
+        with page.expect_request(lambda req: urlparse(req.url).path == AGENT_SETUP):
+            organizations.select_option(other)
+        organizations.select_option(company)
+        expect(drafts).to_be_visible()
+        held[0].fulfill(json={"ok": True, "result": {"state": "drafts", "drafts": []}})
+        drafts.select_option(agent)
+        expect(review).to_be_disabled()
+        expect(accounts).to_have_value("")
+        accounts.select_option(second["target"])
+        review.tap()
+        for text in ("Firma · AAA", "Tester", "qa", "model-test", "Konto prywatne", "zamknij", "nie tworzy zadań"):
+            expect(dialog).to_contain_text(text)
+        dialog.get_by_role("button", name="Anuluj").tap()
+        expect(dialog).to_have_count(0)
+        assert [body["action"] for body, _ in requests] == ["list", "list", "preview"]
+        review.tap()
+        dialog.get_by_role("button", name="Potwierdź zatrudnienie").tap()
+        expect(section).to_contain_text("Nie udało się potwierdzić")
+        expect(section).to_contain_text("Paperclip sprawdza model")
+        expect(section).to_contain_text("Paperclip potwierdził gotowość agenta")
+        expect(section.get_by_role("link")).to_have_attribute("href", f"https://paperclip.local/AAA/agents/{agent}")
+        toggle.tap()
+        toggle.tap()
+        section.get_by_role("button", name="Sprawdź stan", exact=True).tap()
+        expect(section).to_contain_text("Agent jest wstrzymany")
+        status = {"action": "status", "company": company, "agent": agent, "target": second["target"]}
+        assert [body for body, _ in requests[2:]] == [
+            {"action": "preview", "company": company, "agent": agent},
+            {**status, "action": "finish", "revision": second["revision"]}, status, status, status]
+
+        fixed = {**first, "mode": "responsible_user"} if width == 320 else first
+        preview.update(approval=True, bound=True, choices=[fixed])
+        section.get_by_role("button", name="Wróć do szkiców").tap()
+        organizations.select_option(company)
+        drafts.select_option(agent)
+        expect(section).to_contain_text("Przypisana subskrypcja")
+        expect(accounts).to_have_count(0)
+        review.tap()
+        expect(dialog).to_contain_text("DevStack nie zatwierdzi")
+        if fixed["mode"] == "responsible_user":
+            expect(dialog).to_contain_text("domyślna użytkownika")
+            expect(dialog).to_contain_text("Przy zmianie tego ustawienia może użyć innego konta.")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        dialog.get_by_role("button", name="Wyślij do zatwierdzenia").tap()
+        expect(section).to_contain_text("Nie twórz drugiego agenta.")
+        expect(section).to_contain_text("czeka na zatwierdzenie")
+        assert requests[-2][0] == {**status, "action": "finish", "target": first["target"], "revision": first["revision"]}
+        assert requests[-1][0] == {**status, "target": first["target"]}
+        assert len(requests) == 11 and all(csrf == "panel-fixture" for _, csrf in requests) and not errors, (requests, errors)
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
 
@@ -993,6 +1111,8 @@ def main():
         for width, theme in ((320, "dark"), (390, "light")):
             check_organizations(browser, args.origin, width, theme)
             print(f"PASS Native organizations, exact confirmation, conflict and local withdrawal at {width}px ({theme})")
+            check_agent_setup(browser, args.origin, width, theme)
+            print(f"PASS agent setup, fixed subscription, lost reply and status-only checks at {width}px ({theme})")
             check_projects(browser, args.origin, width, theme)
             print(f"PASS project sharing, Tools, emergency revoke and Qwen at {width}px ({theme})")
         for width in (320, 360):

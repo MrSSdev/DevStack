@@ -5,7 +5,7 @@ import { createServer } from 'vite'
 const server = await createServer({ server: { middlewareMode: true, ws: false } })
 after(() => server.close())
 const { isPaperclipHistory, paperclipServiceState, selectedServiceChange, isPaperclipSnapshot, paperclipExecutionObserved, paperclipExecutionState,
-  nativeDirectory, nativeOrganizationAction, nativeOrganizationOutcome,
+  nativeDirectory, nativeOrganizationAction, nativeOrganizationOutcome, agentDrafts, agentSetupPreview, agentSetupState,
   confirmsCapChange, confirmedStopOutcome, paperclipMapping, confirmsMapping, nativeGrantChange, confirmsNativeGrant, paperclipOwnerRecoveryAvailable, confirmsPaperclipOwnerRecovery } =
   await server.ssrLoadModule('/src/lib/paperclip-panel.ts')
 
@@ -15,6 +15,34 @@ const browserConsentControl = (candidate, integration) => {
 }
 
 const target = { project_id: 'a'.repeat(32), session_id: 'b'.repeat(32), run_id: '40000000-0000-4000-8000-000000000001' }
+test('Agent setup validates draft identity, fixed bindings, exact subscription targets and explicit results', () => {
+  const draft = { id: target.run_id, name: 'Tester', role: 'qa' }
+  const drafts = rows => agentDrafts({ state: 'drafts', drafts: rows })
+  assert.deepEqual(drafts([draft]), [draft])
+  for (const bad of [null, [draft, draft], [{ ...draft, id: '../agents' }], [{ ...draft, role: '' }]]) {
+    assert.equal(drafts(bad), undefined)
+  }
+  const one = { label: 'Firma', mode: 'shared', target: '1'.repeat(64), revision: '2'.repeat(64) }
+  const two = { ...one, mode: 'delegated', target: '3'.repeat(64), revision: '4'.repeat(64) }
+  const personalDefault = { ...two, mode: 'responsible_user' }
+  const preview = { state: 'preview', name: draft.name, role: draft.role, model: 'model', approval: true, bound: true, choices: [one] }
+  const parse = row => agentSetupPreview({ ...preview, ...row }, draft)
+  assert.deepEqual(parse({}).choices, [one])
+  assert.deepEqual(parse({ choices: [personalDefault] }).choices, [personalDefault])
+  assert.deepEqual(parse({ bound: false, choices: [one, two] }).choices, [one, two])
+  for (const bad of [{ name: 'Inny' }, { role: 'engineer' }, { model: '' }, { approval: 1 }, { bound: null },
+    { choices: [] }, { choices: [one, two] }, { bound: false, choices: [one, one] },
+    { bound: false, choices: [one, { ...two, mode: one.mode }] },
+    { bound: false, choices: [personalDefault] }, { bound: false, choices: [one, personalDefault] },
+    { choices: [{ ...one, mode: 'router' }] }, { choices: [{ ...one, revision: '' }] }, { choices: [{ ...one, target: '?' }] }]) {
+    assert.equal(parse(bad), undefined)
+  }
+  assert.equal(agentSetupState({ state: 'ready' }), 'ready')
+  for (const bad of [{ state: 'ready', extra: true }, { state: 'toString' }, null, { state: 'added' }]) {
+    assert.equal(agentSetupState(bad), 'unconfirmed')
+  }
+})
+
 test('Native enrollment requires a consistent revisioned directory and never detaches a project or default', () => {
   const row = { id: target.run_id, name: 'Firma', prefix: 'AAA', revision: 'a'.repeat(64), source: 'none', active: true, mapped: false }
   const list = { state: 'ready', revision: 'b'.repeat(64), companies: [row] }

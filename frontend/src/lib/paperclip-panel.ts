@@ -346,3 +346,34 @@ export function nativeOrganizationOutcome(reply: unknown) {
   }
   return 'unconfirmed'
 }
+
+export type AgentDraft = { id: string; name: string; role: string }
+export type SubscriptionChoice = { label: string; mode: 'shared' | 'delegated' | 'responsible_user'; target: string; revision: string }
+export type AgentSetupPreview = { name: string; role: string; model: string; approval: boolean; bound: boolean; choices: SubscriptionChoice[] }
+
+export function agentDrafts(reply: unknown): AgentDraft[] | undefined {
+  if (record(reply) && reply.state === 'drafts' && Array.isArray(reply.drafts) &&
+      reply.drafts.every(row => record(row) && runId(row.id) && nonempty(row.name) && nonempty(row.role)) &&
+      distinct(reply.drafts.map(row => row.id))) return reply.drafts
+}
+
+export function agentSetupPreview(reply: unknown, draft: AgentDraft): AgentSetupPreview | undefined {
+  if (!record(reply) || reply.state !== 'preview') return
+  const { name, role, model, approval, bound, choices } = reply
+  if (name === draft.name && role === draft.role && nonempty(model) && typeof approval === 'boolean' &&
+      typeof bound === 'boolean' && Array.isArray(choices) && choices.length && (!bound || choices.length === 1) &&
+      choices.every(row => record(row) && nonempty(row.label) &&
+        (row.mode === 'shared' || row.mode === 'delegated' || (bound && row.mode === 'responsible_user')) &&
+        directoryRevision(row.target) && directoryRevision(row.revision)) && distinct(choices.map(row => row.target)) &&
+      distinct(choices.map(row => row.mode + ':' + row.label))) {
+    return { name, role, model, approval, bound, choices }
+  }
+}
+
+const setupStates = ['ready', 'preparing', 'verifying', 'approval', 'approval_missing', 'failed', 'paused', 'draft', 'unconfirmed',
+  'conflict', 'unsupported', 'connection', 'blocked', 'denied', 'offline', 'stale', 'busy'] as const
+export type AgentSetupState = typeof setupStates[number]
+export function agentSetupState(reply: unknown): AgentSetupState {
+  return record(reply) && Object.keys(reply).length === 1 && setupStates.some(state => state === reply.state)
+    ? reply.state as AgentSetupState : 'unconfirmed'
+}
