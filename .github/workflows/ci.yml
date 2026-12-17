@@ -55,6 +55,7 @@ jobs:
           php tests/php-paperclip-stop.php
           php tests/php-paperclip-add-qwen.php
           php tests/php-paperclip-organizations.php
+          php tests/php-paperclip-agent-setup.php
           php tests/php-versions.php
           php tests/php-mail-preview.php
           php tests/php-notifications.php

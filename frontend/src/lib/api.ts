@@ -18,6 +18,7 @@ export const localPostPaths = [
   paperclipOwnerRecoveryPath, // Sensitive fields never enter operation notices.
   '/api/paperclip/admin/add-qwen', // The dialog distinguishes approval and unconfirmed outcomes.
   '/api/paperclip/admin/organizations', // The panel checks the exact outcome and reads the new directory.
+  '/api/paperclip/admin/agent-setup', // Only explicit confirmation hires. Follow-up requests read status.
   '/api/notifications/poll',
   '/api/notifications/leave',
   '/api/notifications/ack',

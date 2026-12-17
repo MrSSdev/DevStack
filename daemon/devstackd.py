@@ -3329,6 +3329,12 @@ def paperclip_admin_add_qwen(data):
     return add_qwen(data)
 
 
+def paperclip_admin_agent_setup(data):
+    from paperclip_agent_setup import agent_setup
+
+    return agent_setup(data)
+
+
 def paperclip_admin_organizations(data):
     from paperclip_projects import organizations
 
@@ -3363,6 +3369,7 @@ OPS = {'github_service': github_service,
        'paperclip_admin_mapping': paperclip_admin_mapping,
        'paperclip_admin_projects': paperclip_admin_projects,
        'paperclip_admin_add_qwen': paperclip_admin_add_qwen,
+       'paperclip_admin_agent_setup': paperclip_admin_agent_setup,
        'paperclip_admin_organizations': paperclip_admin_organizations,
        'qwen': ai_operation('qwen'), 'ai_availability': ai_operation('availability', privileged=False), 'ai_state': ai_operation('snapshot'),
        'ai_profile': ai_operation('profile'), 'ai_stop': ai_operation('stop'),

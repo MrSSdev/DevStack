@@ -63,6 +63,7 @@ final class DevStackNotices
         '/api/projects/database-owner' => 'One-time owner credential. Never journal.',
         '/api/paperclip/admin/recover-owner' => 'Sensitive local credential operation; never journal.',
         '/api/paperclip/admin/add-qwen' => 'Show the hire or pending approval only in the requesting owner dialog.',
+        '/api/paperclip/admin/agent-setup' => 'Keep draft selection and qualification in the owner panel.',
         '/api/paperclip/admin/organizations' => 'Keep Native organization decisions in the requesting owner panel.',
         '/api/notifications/poll' => 'Read/acknowledgement and presence; avoid recursive events.',
         '/api/notifications/leave' => 'Presence transport.',

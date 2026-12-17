@@ -81,6 +81,72 @@ function devstack_paperclip_organizations(?array $change, ?string $origin, calla
     $respond(200, ['ok' => true, 'result' => devstack_paperclip_organization_result($reply, $change !== null)]);
 }
 
+function devstack_paperclip_agent_setup_result(string $action, array $result): array
+{
+    $state = $result['state'] ?? null;
+    $unknown = ['state' => 'unconfirmed'];
+    $label = static fn(mixed $v): bool => is_string($v) && trim($v) !== '' &&
+        preg_match('/\A[^\x00-\x1f\x7f]{1,255}\z/u', $v);
+    $role = static fn(mixed $v): bool => is_string($v) && preg_match('/\A[a-z_]{1,48}\z/', $v);
+    if ($action === 'list' && $state === 'drafts') {
+        $rows = $result['drafts'] ?? null;
+        if (!is_array($rows) || !array_is_list($rows) || count($rows) > 1000) return $unknown;
+        $out = [];
+        foreach ($rows as $item) {
+            if (!devstack_paperclip_company_id($item['id'] ?? null) || isset($out[$item['id']]) ||
+                !$label($item['name'] ?? null) || !$role($item['role'] ?? null)) return $unknown;
+            $out[$item['id']] = ['id' => $item['id'], 'name' => $item['name'], 'role' => $item['role']];
+        }
+        return ['state' => $state, 'drafts' => array_values($out)];
+    }
+    if ($action === 'preview' && $state === 'preview') {
+        $choices = $result['choices'] ?? null;
+        if (!$label($result['name'] ?? null) || !$role($result['role'] ?? null) ||
+            !is_string($result['model'] ?? null) || !preg_match('/\A[A-Za-z0-9._-]{1,240}\z/', $result['model']) ||
+            !is_bool($result['approval'] ?? null) || !is_bool($result['bound'] ?? null) ||
+            !is_array($choices) || !array_is_list($choices) || !$choices || count($choices) > 1000 ||
+            ($result['bound'] && count($choices) !== 1)) return $unknown;
+        $out = [];
+        foreach ($choices as $item) {
+            if (!$label($item['label'] ?? null) || !in_array($item['mode'] ?? null, ['shared', 'delegated', 'responsible_user'], true) ||
+                ($item['mode'] === 'responsible_user' && !$result['bound']) ||
+                !devstack_paperclip_organization_revision($item['target'] ?? null) || isset($out[$item['target']]) ||
+                !devstack_paperclip_organization_revision($item['revision'] ?? null)) return $unknown;
+            $out[$item['target']] = ['label' => $item['label'], 'mode' => $item['mode'],
+                'target' => $item['target'], 'revision' => $item['revision']];
+        }
+        return ['state' => $state, 'name' => $result['name'], 'role' => $result['role'], 'model' => $result['model'],
+            'approval' => $result['approval'], 'bound' => $result['bound'], 'choices' => array_values($out)];
+    }
+    $states = ['conflict', 'unsupported', 'connection', 'blocked', 'denied', 'offline', 'stale', 'busy'];
+    if ($action === 'finish' || $action === 'status') {
+        $states = [...$states, 'ready', 'preparing', 'verifying', 'approval', 'approval_missing', 'failed', 'paused', 'draft'];
+    }
+    return in_array($state, $states, true) ? ['state' => $state] : $unknown;
+}
+
+function devstack_paperclip_agent_setup(array $body, ?string $origin, callable $respond): never
+{
+    if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
+        $respond(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem i żądanie z panelu DevStack.']);
+    }
+    $action = $body['action'] ?? null;
+    $fields = match ($action) { 'list' => 2, 'preview' => 3, 'status' => 4, 'finish' => 5, default => null };
+    if (!$fields || count($body) !== $fields || !devstack_paperclip_company_id($body['company'] ?? null) ||
+        ($fields >= 3 && !devstack_paperclip_company_id($body['agent'] ?? null)) ||
+        ($fields >= 4 && !devstack_paperclip_organization_revision($body['target'] ?? null)) ||
+        ($fields === 5 && !devstack_paperclip_organization_revision($body['revision'] ?? null))) {
+        $respond(422, ['ok' => false, 'error' => 'Sprawdź organizację i wybierz aktualny szkic w Paperclip.']);
+    }
+    session_write_close();
+    try {
+        $result = devstack_rpc('paperclip_admin_agent_setup', $body);
+    } catch (Throwable) {
+        $result = [];
+    }
+    $respond(200, ['ok' => true, 'result' => devstack_paperclip_agent_setup_result($action, $result)]);
+}
+
 function devstack_paperclip_add_qwen(array $body, ?string $origin, callable $respond): never
 {
     if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {

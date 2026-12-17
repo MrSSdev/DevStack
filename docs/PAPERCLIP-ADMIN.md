@@ -31,8 +31,9 @@ Avoid creating a second organization or a duplicate CEO.
    Just agents I pick** and check the selection before signing in.
 2. Keep **Subscription**. Use **Local** only as the sign-in environment if
    prompted. Complete the device flow on the official provider page, then
-   click **Connect** in Paperclip. Check that the account is the OpenAI
-   default. Never send a device code to another person or to DevStack.
+   click **Connect** in Paperclip. For **Your default**, check the personal
+   OpenAI default. A company-shared subscription can be selected directly.
+   Never send a device code to another person or to DevStack.
 3. Keep **DevStack Native** as the execution environment. Native agent
    qualification requires an enrolled organization. Use the organization
    control below before the first project.
@@ -43,6 +44,49 @@ environment test even with a saved subscription. They request an execution
 lease without an issue or run. The Native task driver requires both.
 Keep the draft. Do not select Local for execution or change the instance
 default to work around the test.
+
+## Finish an existing agent draft
+
+1. In Paperclip save the intended name, role and Codex model. Keep the
+   existing draft and close its editors. In DevStack check that the
+   organization is connected under **Organizacje DevStack Native**.
+2. Open **Rozszerzenia → Paperclip → Dokończ konfigurację agenta**.
+   Pick the organization and your draft. Check the model, role and OpenAI
+   subscription. Paperclip handles sign-in and stores the credentials.
+   An existing binding stays fixed. **Your default** retains Paperclip's
+   dynamic selection for the responsible user. With no binding, choose
+   an available subscription and check its owner type before confirming.
+3. Use **Sprawdź i potwierdź**. Confirmation submits one hire. Paperclip
+   may install the selected connection for that agent and initialize the
+   user's first primary agent. It decides internal permissions and whether
+   a separate hiring approval is necessary. Complete that approval in
+   Paperclip. The action creates no project, project grant or task.
+4. **Sprawdź stan** reads the existing agent. Preparation, verification,
+   pending approval, failure and readiness are separate results. A ready
+   lifecycle confirms qualification. Only a real authorized run establishes
+   model execution. Use **Otwórz agenta w Paperclip** for further management.
+
+The local administrator endpoint `POST /api/paperclip/admin/agent-setup`
+uses the existing board enrollment. Only `finish` writes to Paperclip.
+The server reads the owner draft, organization policy, Native environment
+and visible connected subscriptions again before sending
+`POST /api/companies/:companyId/agent-hires` with that draft's
+`setupAgentId`. The pinned API serializes hires for that ID, but has no
+atomic revision check for concurrent edits. Leave all draft editors closed
+until the result is known. A changed preview requires a fresh confirmation.
+
+Only a saved Codex Runner configuration with scheduled heartbeat disabled
+is eligible. An inherited instance default must resolve to the enrolled
+Native environment. Explicit Local, name-only drafts, custom launch
+settings, unsupported credentials and ambiguous choices stay in Paperclip.
+No automatic approval, retry, credential copy or model fallback occurs.
+
+After an uncertain reply the panel makes up to three status reads. Check
+the same agent and approvals in Paperclip before retrying. Reopen the
+selection only for a remaining draft. Never create a replacement agent.
+If the agent is pending but its request is missing, verify the original ID
+and configuration before operator recovery. The pinned hire route can
+reconcile the missing request for that ID. DevStack does not resubmit it.
 
 ## Read and exact Stop
 
