@@ -1505,8 +1505,8 @@ def create_environment(data: dict[str, Any], *, prepared_db: tuple[str, str, str
     webroot = check_webroot(data.get('webroot'))
     local_mail = require_local_mail(data)
     database = data.get('database') is True
-    if auto_isolate and database and not selected_db:
-        raise InputError('Automatyczne izolowane HTTPS nie obsluguje MariaDB bez jawnej rezerwacji.')
+    if database and not selected_db and (auto_isolate or prepared_db is None):
+        raise InputError('MariaDB wymaga rezerwacji instalatora Laravel z izolowanym HTTPS.')
     if prepared_db is not None and (not database or prepared_db[:2] != db_identifiers(slug)):
         raise RuntimeError('Niespojna rezerwacja MariaDB.')
     https = data.get('https') is True
@@ -1537,13 +1537,13 @@ def create_environment(data: dict[str, Any], *, prepared_db: tuple[str, str, str
     if database:
         require_mariadb_available()
     generated: list[pathlib.Path] = []
-    db_info = None
+    # A previous release may have already reserved a TCP schema. Publication
+    # can consume that verified reservation, never provision an implicit one.
+    db_info = prepared_db
     pool_created = site_created = link_created = False
     try:
         public = ensure_project_paths(root, webroot, cfg['dev_user'])
         grant_public_access(root, public, cfg['dev_user'])
-        if database and not selected_db:
-            db_info = prepared_db if prepared_db is not None else create_db(slug)
         if https:
             generated = mkcert_for(slug, domain)
         if not auto_isolate:
@@ -1590,11 +1590,6 @@ def create_environment(data: dict[str, Any], *, prepared_db: tuple[str, str, str
             pool_file.unlink(missing_ok=True)
         for file in generated:
             file.unlink(missing_ok=True)
-        if db_info and prepared_db is None:
-            try:
-                drop_db(db_info[0], db_info[1])
-            except Exception:
-                print('Warning: manual database cleanup needed for ' + slug, file=sys.stderr)
         # The failed pool was never reloaded synchronously, so no FPM reload
         # is needed. In particular, do NOT kill the PHP request which must
         # deliver the real error to the UI (instead of an HTTP 502).
@@ -2700,21 +2695,22 @@ def setup_new_project_git(slug):
 def creation_database(data: dict[str, Any]) -> dict[str, Any]:
     """Resolve the public choice once, before reserving any resources.
 
-    Legacy Boolean requests still describe the previous installer contract.
-    The logical API never accepts a caller-selected transport.
+    Legacy Boolean requests obey the same isolation requirement. Only the
+    old explicit Unix selector is accepted alongside the Boolean spelling.
     """
     choice = data.get('database', False)
-    if type(choice) is bool:
-        return data
     engine = data.get('engine', 'none')
-    if ('database_transport' in data or choice not in ('none', 'sqlite', 'mariadb')
-            or (choice == 'none' and engine != 'none')
-            or (choice == 'sqlite' and engine != 'laravel')):
+    if 'database_transport' in data and (choice is not True or data['database_transport'] != 'isolated-unix'):
+        raise InputError('Nieprawidłowa konfiguracja bazy danych.')
+    if type(choice) is not bool and (choice not in ('none', 'sqlite', 'mariadb')
+                                    or (choice == 'none' and engine != 'none')
+                                    or (choice == 'sqlite' and engine != 'laravel')):
         raise InputError('Wybrana baza nie jest obsługiwana dla tego typu projektu.')
-    request = {**data, 'database': choice == 'mariadb'}
-    if choice == 'mariadb' and engine == 'laravel' and data.get('https') is True:
-        request['database_transport'] = 'isolated-unix'
-    return request
+    if choice is True or choice == 'mariadb':
+        if engine != 'laravel' or data.get('https') is not True:
+            raise InputError('MariaDB wymaga Laravel z włączonym HTTPS i izolacją PHP.')
+        return {**data, 'database': True, 'database_transport': 'isolated-unix'}
+    return data if type(choice) is bool else {**data, 'database': False}
 
 
 def create(data: dict[str, Any]) -> dict[str, Any]:
@@ -2840,12 +2836,9 @@ def create(data: dict[str, Any]) -> dict[str, Any]:
     job.update(state='preparing', message='Przygotowywanie zasobow instalatora...')
     write_json_atomic(ENGINE_JOB_FILE, job)
     try:
-        if request['database']:
-            if selected_db:
-                db_name, db_user, db_password = reserve_engine_database(job, isolated=True)
-                settings['database_transport'] = 'isolated-unix'
-            else:
-                db_name, db_user, db_password = reserve_engine_database(job)
+        if selected_db:
+            db_name, db_user, db_password = reserve_engine_database(job, isolated=True)
+            settings['database_transport'] = 'isolated-unix'
             settings.update(db_name=db_name, db_user=db_user, db_password=db_password)
         start_engine_phase(job, 'scaffolding', 'scaffold', [slug, request['starter_kit'], driver],
                            'Instalowanie ' + definition['label'] + ' (' + driver + ')...', settings)
@@ -3378,8 +3371,16 @@ def handle(raw: bytes, *, serialize=False, owner_recovery=None, password_change=
                 _instruction_manager.dirty = True
     except (InputError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
         response = {'ok': False, 'error': str(exc)[:1200]}
-    except Exception:
-        print('Unexpected DevStack helper error', file=sys.stderr)
+    except Exception as exc:
+        # Record code locations only. Arguments, exception text and local
+        # variables can contain credentials and must never reach journald.
+        trace = exc.__traceback__
+        locations = []
+        while trace:
+            code = trace.tb_frame.f_code
+            locations.append(f'{pathlib.Path(code.co_filename).name}:{trace.tb_lineno}')
+            trace = trace.tb_next
+        print('Unexpected DevStack helper error', type(exc).__name__, *locations[-5:], file=sys.stderr)
         response = {'ok': False, 'error': 'Nieoczekiwany blad pomocnika systemowego.'}
     return (json.dumps(response, ensure_ascii=True) + '\n').encode('utf-8')
 

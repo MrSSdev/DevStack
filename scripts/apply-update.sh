@@ -322,6 +322,13 @@ def receipt(base, source=None, config=None):
         _, record = baseline['read_release_record'](tree)
         require(record['source'] == 'git')
         required = release['files'](release['inventory'](tree / 'public'))
+        # The previous published inventory predates the three database helpers.
+        # Keep the protected source-tree fingerprint and exact file set checks.
+        if record['revision'] == '485b0bf9c53c415bf2eda859e2dd6f8db52f49ce':
+            require(hashlib.sha256((tree / 'scripts/core-release.py').read_bytes()).hexdigest()
+                    == 'dde93f08b814f1c0c32e398a58f8f711fda8a6de8281e5a16a31aed7d52e83fa')
+            for name in ('daemon/project_removal.py', 'scripts/project_db.py', 'scripts/cleanup-failed-db.py'):
+                del required[name]
         # The provider's UI varies by build. The source fingerprint above binds its exact bytes.
         optional = files.keys() & (baseline['CORE_702_OPTIONAL'].keys() | {'paperclip-native/dist/ui/index.js'})
         require(files.keys() == required.keys() | optional | {'core-release.json'})

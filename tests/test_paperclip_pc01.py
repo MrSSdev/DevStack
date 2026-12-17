@@ -179,6 +179,53 @@ class PaperclipAuthority(unittest.TestCase):
                     with self.assertRaises(pilot.Refused):
                         pilot.load_policy()
 
+    def test_native_without_default_enrolls_only_explicit_mapped_organizations(self):
+        empty = {k: v for k, v in POLICY.items() if k not in ('agent_id', 'config_stamp')}
+        empty.update(company_id=None, native_environment_id=OTHER, projects={},
+                     project_companies={}, project_revisions={})
+        scope = {'agentId': AGENT, 'companyId': COMPANY, 'environmentId': OTHER}
+        with tempfile.TemporaryDirectory() as work:
+            config = Path(work) / 'policy.json'
+            with (patch.object(pilot, 'CONFIG', config),
+                  patch.object(sessions, 'private_file', side_effect=lambda path, _: os.open(path, os.O_RDONLY)),
+                  patch('project_isolation_preflight.protected_parents')):
+                config.write_text(json.dumps(empty))
+                policy = pilot.load_policy()
+                self.assertFalse(pilot.company_enrolled(policy, None))
+                self.assertFalse(pilot.native_enrolled(policy, scope))
+                self.assertIsNone(caps.project_binding(LOCAL, policy))
+                with self.assertRaises(ValueError):
+                    caps.read(None)
+                with self.assertRaises(pilot.Refused):
+                    pilot.token_shape(request(), policy, team=True)
+
+                mapped = dict(empty, projects={PROJECT: LOCAL}, project_companies={PROJECT: COMPANY},
+                              project_revisions={PROJECT: [1, 2, 3, 4, 5]})
+                config.write_text(json.dumps(mapped))
+                policy = pilot.load_policy()
+                self.assertTrue(pilot.native_enrolled(policy, scope))
+                self.assertFalse(pilot.native_enrolled(policy, dict(scope, companyId=RUN)))
+                self.assertFalse(pilot.native_enrolled(policy, dict(scope, environmentId=RUN)))
+                self.assertEqual(pilot.token_shape(request(), policy, team=True), (COMPANY, AGENT, RUN))
+                binding = caps.project_binding(LOCAL, policy)
+                self.assertIsNotNone(binding)
+                self.assertEqual(caps.snapshot(LOCAL, caps.INITIAL, None, binding)['profile'], 'none')
+                chat = caps.read(None)
+                self.assertEqual(chat['profile'], 'read-only')
+                self.assertFalse(caps.allows(chat, 'developer', binding=chat['binding']))
+                self.assertFalse(caps.allows(chat, 'read-only', service='mariadb', binding=chat['binding']))
+                self.assertFalse(caps.allows(chat, 'read-only', binding=binding))
+
+                legacy = {k: v for k, v in POLICY.items() if k != 'config_stamp'}
+                for bad in (dict(legacy, company_id=None), dict(empty, native_environment_id=None),
+                            {k: v for k, v in empty.items() if k != 'project_companies'},
+                            {k: v for k, v in empty.items() if k != 'project_revisions'},
+                            dict(mapped, project_companies={}), dict(mapped, project_companies={PROJECT: None}),
+                            dict(mapped, project_companies={RUN: COMPANY}), dict(mapped, project_revisions={})):
+                    config.write_text(json.dumps(bad))
+                    with self.assertRaises(pilot.Refused):
+                        pilot.load_policy()
+
     def test_completion_policy_is_optional_and_disjoint_from_other_workloads(self):
         base = {key: value for key, value in POLICY.items() if key != 'config_stamp'}
         with tempfile.TemporaryDirectory() as work:

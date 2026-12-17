@@ -129,7 +129,16 @@ export function useSharing(active: boolean, slug?: string, database = true, crea
   const remote = projects?.find(item => item.id === draft.remote)
   const allowed = (service: PaperclipService) => snapshot.supported?.includes(service) && (service !== 'mariadb' || database)
   const services = paperclipServices.filter(service => draft.profile === 'developer' && draft.services.includes(service) && allowed(service))
-  const available = ['ready', 'missing'].includes(snapshot.state) && snapshot.gate === 'open' && snapshot.eligible === true
+  const emptyDirectory = snapshot.state === 'ready' && snapshot.companies?.length === 0 && !snapshot.remote
+  useEffect(() => {
+    if (!active || !emptyDirectory || slug) return
+    const refreshDirectory = () => {
+      if (!document.hidden) setRefresh(value => value + 1)
+    }
+    document.addEventListener('visibilitychange', refreshDirectory)
+    return () => document.removeEventListener('visibilitychange', refreshDirectory)
+  }, [active, emptyDirectory, slug])
+  const available = !emptyDirectory && ['ready', 'missing'].includes(snapshot.state) && snapshot.gate === 'open' && snapshot.eligible === true
   const choice = available && company && source?.revision === snapshot.revision && source?.state === 'ready' &&
     source.selected === draft.company && (draft.mode === 'create' || remote) && snapshot.revision ? {
       company: company.id, company_revision: company.revision, revision: snapshot.revision,
@@ -155,7 +164,7 @@ export function useSharing(active: boolean, slug?: string, database = true, crea
     } finally { setPending(false) }
   }
   const view: Snapshot = grantExpired && slug ? { ...snapshot, grant: 'unknown' } : snapshot
-  return { snapshot: view, available, company, remote, services, allowed, choice, source, projects, draft, setDraft, enabled,
+  return { snapshot: view, available, emptyDirectory, company, remote, services, allowed, choice, source, projects, draft, setDraft, enabled,
     setEnabled, editing, edit, pending, send, approval, error, reload }
 }
 type Sharing = ReturnType<typeof useSharing>
@@ -196,6 +205,11 @@ export function SharingForm({ sharing: s, csrf, name, create = false, eligible =
         <Switch aria-label="Udostępnij w Paperclip" checked={s.enabled} disabled={!s.enabled && (!s.available || !eligible)}
           onCheckedChange={value => { s.setEnabled(value); setDraft(empty) }} /></label>}
     </div>}
+    {s.emptyDirectory && !emergency && <div className="grid gap-1">
+      <p>W Paperclip nie ma jeszcze dostępnych organizacji. Utwórz organizację i odśwież listę.</p>
+      <a className="inline-flex items-center gap-1 py-1 underline" target="_blank" rel="noreferrer"
+        href={paperclipPanelUrl + 'onboarding'}><ExternalLink className="size-4" />Utwórz organizację w Paperclip</a>
+    </div>}
     {view.recovery && <p role="status">Poprzedni zapis przerwano. Sprawdź oczekujące ustawienia i zatwierdź je ponownie.</p>}
     {!emergency && warning && <p className="text-xs text-muted-foreground">{warning}</p>}
     {!emergency && ['connect', 'denied'].includes(view.state) && <div className="flex flex-wrap items-center gap-2">
@@ -216,7 +230,7 @@ export function SharingForm({ sharing: s, csrf, name, create = false, eligible =
         <Button type="button" variant="outline" disabled={s.pending} onClick={() => s.edit(true)}>Zmień powiązanie</Button>
       </>}
       <Button type="button" variant="outline" disabled={s.pending} onClick={() => setConfirm('revoke')}>Cofnij dostęp</Button>
-      {!emergency && <Button type="button" variant="ghost" disabled={s.pending} onClick={() => setConfirm('unlink')}>Usuń powiązanie</Button>}
+      <Button type="button" variant="ghost" disabled={s.pending} onClick={() => setConfirm('unlink')}>Usuń powiązanie</Button>
     </div>}
     {confirm && linked && (emergency || !s.editing) && <div className="space-y-2 rounded-md bg-secondary p-3">
       <p>Zatrzymasz sesje tego projektu i cofniesz dostęp{confirm === 'unlink' ? ' oraz usuniesz powiązanie' : ''}. Dane w obu projektach pozostaną.</p>

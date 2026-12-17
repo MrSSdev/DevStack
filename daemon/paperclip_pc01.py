@@ -156,7 +156,14 @@ def load_policy():
         from paperclip_project_cap import native_workspace_policy
         if not native_workspace_policy(policy):
             raise Refused('A native environment cannot authorize pilot workloads')
-    for value in [policy['company_id'], policy[principal], *late, *browser, *mail]:
+    # A fresh Native instance can have no organizations. Even the empty
+    # explicit map is validated together with its project revisions below.
+    if policy['company_id'] is None:
+        if principal != 'native_environment_id' or 'project_companies' not in policy:
+            raise Refused('A default-free Native policy requires explicit organizations')
+    else:
+        uuid(policy['company_id'])
+    for value in [policy[principal], *late, *browser, *mail]:
         uuid(value)
     if not set(late).isdisjoint(browser) or not set(mail).isdisjoint([*late, *browser]):
         raise Refused('Ambiguous Paperclip fixture workload')
@@ -371,8 +378,8 @@ def project_company(policy, remote):
 
 
 def company_enrolled(policy, company):
-    return company == policy['company_id'] or ('native_environment_id' in policy
-            and company in policy.get('project_companies', {}).values())
+    return company is not None and (company == policy['company_id'] or (
+        'native_environment_id' in policy and company in policy.get('project_companies', {}).values()))
 
 
 def native_enrolled(policy, scope):

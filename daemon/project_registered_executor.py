@@ -208,7 +208,7 @@ class Registration:
 
 
 def installed_core():
-    for path in (INSTALLED_CORE, INSTALLED_CORE.with_name('managed_services.py'),
+    for path in (INSTALLED_CORE, INSTALLED_CORE.with_name('managed_services.py'), INSTALLED_CORE.with_name('project_removal.py'),
                  INSTALLED_CORE.parents[1] / 'framework-installers/common.py'):
         protected_parents(path)
         protected_control(path, directory=False)

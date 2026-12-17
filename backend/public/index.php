@@ -519,6 +519,10 @@ try {
         if (!is_bool($database) && !in_array($database, ['none', 'sqlite', 'mariadb'], true)) {
             $respond(422, ['ok' => false, 'error' => 'Nieprawidłowy wybór bazy danych.']);
         }
+        if (($database === 'mariadb' || $database === true) &&
+            ($engine !== 'laravel' || ($body['https'] ?? true) !== true)) {
+            $respond(422, ['ok' => false, 'error' => 'MariaDB wymaga Laravel z włączonym HTTPS i izolacją PHP.']);
+        }
         // Old clients explicitly requested a socket. New clients only
         // select the database and let Core determine its transport.
         if (array_key_exists('database_transport', $body)) {

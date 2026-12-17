@@ -909,14 +909,14 @@ class ValidationTests(unittest.TestCase):
                 legacy.assert_not_called()
                 write.assert_not_called()
 
-    def test_isolated_mariadb_cannot_be_requested_through_project_create_yet(self):
+    def test_isolated_mariadb_requires_a_verified_reservation(self):
         data = {'slug':'db-demo', 'name':'Demo', 'domain':'db-demo.test',
                 'webroot':'public', 'database':True}
         with patch.object(d, 'config', return_value={}), \
              patch.object(d, 'create_db') as legacy, \
              patch.object(d, '_create_isolated_db') as isolated, \
              patch.object(d, 'read_json') as persisted:
-            with self.assertRaisesRegex(d.InputError, 'nie obsluguje MariaDB'):
+            with self.assertRaisesRegex(d.InputError, 'MariaDB wymaga rezerwacji'):
                 d.create_environment(data, auto_isolate=True)
             legacy.assert_not_called()
             isolated.assert_not_called()
@@ -983,7 +983,7 @@ class ValidationTests(unittest.TestCase):
             with self.assertRaises(d.InputError):
                 d.require_mariadb_available()
 
-    def test_stopped_mariadb_rejects_create_before_touching_project_files(self):
+    def test_unreserved_mariadb_rejects_create_before_touching_project_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             with patch.object(d, 'config', return_value={'projects_dir': str(folder), 'dev_user': 'ubuntu'}), \
@@ -992,7 +992,7 @@ class ValidationTests(unittest.TestCase):
                  patch.object(d, 'site_path', return_value=folder/'site.conf'), \
                  patch.object(d, 'site_link_path', return_value=folder/'enabled.conf'), \
                  patch.object(d, 'pool_path', return_value=folder/'pool.conf'), \
-                 patch.object(d, 'require_mariadb_available', side_effect=d.InputError('MariaDB unavailable')), \
+                 patch.object(d, 'require_mariadb_available') as available, \
                  patch.object(d, 'ensure_project_paths') as paths, \
                  patch.object(d, 'create_db') as database:
                 with self.assertRaisesRegex(d.InputError, 'MariaDB'):
@@ -1000,6 +1000,7 @@ class ValidationTests(unittest.TestCase):
                                           'webroot':'public','database':True,'https':False})
                 paths.assert_not_called()
                 database.assert_not_called()
+                available.assert_not_called()
                 self.assertEqual(list(folder.iterdir()), [])
 
     def test_secret_not_in_mariadb_error(self):

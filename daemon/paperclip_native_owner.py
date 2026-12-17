@@ -219,11 +219,11 @@ class RunnerStartupObservation:
 
 @contextmanager
 def enrollment_lock(scope, settings, task_id=None):
-    # Only secondary organizations can lose enrollment via a mapping edit.
+    # Every organization except an explicit default can lose enrollment via a mapping edit.
     # Publish their runtime directory under the same lock as the final unlink.
     policy = load_policy()
     dual = 'second_runner_user' in settings
-    if not dual and scope['companyId'] == policy['company_id']:
+    if not dual and policy['company_id'] is not None and scope['companyId'] == policy['company_id']:
         yield
         return
     with native_registry_lock(time.monotonic() + ENROLLMENT_WAIT_SECONDS):

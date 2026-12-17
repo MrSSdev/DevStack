@@ -24,7 +24,7 @@ spec.loader.exec_module(d)
 class EngineJobTests(unittest.TestCase):
     def create_installer_project(self, *, database=False, https=True, failure=None, backend_error=None,
                                  isolated_mariadb=False, scaffold_failure=None, share=False, git_result=None,
-                                 github=None, logical=False, local_mail=False):
+                                 github=None, logical=False, local_mail=False, explicit_transport=True):
         slug = "demo"
         neighbor = {"project_id": "a" * 32, "engine_status": "ready"}
         tool = {"installed": "5.33.0", "starter_kits": [{"id": "none", "label": "Blade"}],
@@ -159,7 +159,7 @@ class EngineJobTests(unittest.TestCase):
                 payload['github'] = dict(revision='c' * 64, repositories=[dict(id=101, access='ask')])
             if isolated_mariadb:
                 self.assertFalse(d.SECRET_FILE.exists(), "Cover a first database project with no credentials file")
-                if not logical:
+                if not logical and explicit_transport:
                     payload['database_transport'] = 'isolated-unix'
             if share:
                 import paperclip_admin
@@ -212,7 +212,7 @@ class EngineJobTests(unittest.TestCase):
                     self.assertFalse(d.ENGINE_DB_FILE.exists())
                     self.assertTrue(held.read_bytes() == original)
                     with self.assertRaisesRegex(d.InputError, 'rezerwacje'):
-                        d.create({k: v for k, v in payload.items() if k not in ('engine', 'database_transport', 'paperclip')})
+                        d.create({k: v for k, v in payload.items() if k not in ('database_transport', 'paperclip')})
                 else:
                     self.assertTrue(d.ENGINE_DB_FILE.read_bytes() == original)
                     self.assertFalse(held.exists())
@@ -376,13 +376,14 @@ class EngineJobTests(unittest.TestCase):
     def test_logical_database_selection_and_legacy_requests(self):
         for choice, engine, https, expected, isolated in (
                 ('none', 'none', True, False, False), ('sqlite', 'laravel', True, False, False),
-                ('mariadb', 'none', True, True, False), ('mariadb', 'laravel', False, True, False),
-                ('mariadb', 'laravel', True, True, True), (True, 'laravel', True, True, False)):
+                ('mariadb', 'laravel', True, True, True), (True, 'laravel', True, True, True)):
             resolved = d.creation_database(dict(database=choice, engine=engine, https=https))
             self.assertIs(resolved['database'], expected)
             self.assertEqual(resolved.get('database_transport'), 'isolated-unix' if isolated else None)
         for invalid in (dict(database='sqlite'), dict(database='none', engine='laravel'),
-                        dict(database='mariadb', database_transport='isolated-unix'),
+                        dict(database='mariadb', engine='laravel', https=True, database_transport='isolated-unix'),
+                        dict(database=True, engine='laravel', https=True, database_transport='tcp'),
+                        dict(database=False, engine='laravel', https=True, database_transport='isolated-unix'),
                         dict(database='isolated-mariadb'), dict(database=1)):
             with self.subTest(invalid=invalid), self.assertRaises(d.InputError):
                 d.creation_database(invalid)
@@ -390,8 +391,18 @@ class EngineJobTests(unittest.TestCase):
     def test_automatic_transport_and_independent_local_mail_opt_in(self):
         self.create_installer_project(logical=True, local_mail=True, share=True, git_result='created',
                                       github='ok', database=True, isolated_mariadb=True)
-        self.create_installer_project(logical=True, database=True, https=False)
+        self.create_installer_project(database=True, isolated_mariadb=True, explicit_transport=False)
         self.create_installer_project(logical=True, local_mail=True)
+
+    def test_create_refuses_nonisolated_database_before_any_project_side_effect(self):
+        with patch.object(d, 'ensure_engine_idle') as idle, patch.object(d, 'create_environment') as create, \
+             patch.object(d, 'reserve_engine_database') as reserve, patch.object(d, 'write_json_atomic') as write:
+            for value in (True, 'mariadb'):
+                for engine, https in (('none', True), ('none', False), ('laravel', False), ('other', True)):
+                    with self.subTest(value=value, engine=engine, https=https), self.assertRaisesRegex(d.InputError, 'HTTPS'):
+                        d.create(dict(database=value, engine=engine, https=https))
+            for op in (idle, create, reserve, write):
+                op.assert_not_called()
 
     def test_required_isolation_cannot_fall_back_to_shared_pool(self):
         request = dict(slug="demo", name="Demo", domain="demo.test", database="mariadb",
@@ -567,9 +578,7 @@ class EngineJobTests(unittest.TestCase):
         self.create_installer_project()
 
     def test_create_rpc_reports_unsupported_hosting_without_enrolling(self):
-        for options in ({"database": True}, {"https": False}):
-            with self.subTest(**options):
-                self.create_installer_project(**options)
+        self.create_installer_project(https=False)
 
     def test_create_rpc_keeps_ordinary_https_when_backend_is_known_unsupported(self):
         self.create_installer_project(backend_error=pilot.UnsupportedIsolationBackend("old or missing"))
@@ -701,7 +710,7 @@ class EngineJobTests(unittest.TestCase):
             with patch.object(d, "ENGINE_JOB_FILE", base / "job.json"), \
                  patch.object(d, "STATE_FILE", base / "state.json"), \
                  patch.object(d, "config", return_value={"projects_dir": str(base)}), \
-                 patch.object(d, "require_engine_auth"), \
+                 patch.object(d, "require_engine_auth"), patch.object(pilot, "require_backend"), \
                  patch.object(d, "engine_tool_status", return_value={"installed": "5.33.0", "starter_kits": [{"id":"none","label":"Blade"}]}), \
                  patch.object(d, "reserve_engine_database") as reserve:
                 with self.assertRaisesRegex(d.InputError, "nie jest juz dostepny"):
@@ -719,7 +728,9 @@ class EngineJobTests(unittest.TestCase):
             with patch.object(d, "ENGINE_JOB_FILE", base/"job.json"), \
                  patch.object(d, "ENGINE_DB_FILE", base/"reservation.json"), \
                  patch.object(d, "STATE_FILE", base/"projects.json"), \
-                 patch.object(d, "config", return_value={"projects_dir":str(base)}), \
+                 patch.object(d, "config", return_value={"projects_dir":str(base), "dev_user":"dev"}), \
+                 patch.object(pilot, "require_backend"), \
+                 patch.object(d.pwd, "getpwnam", return_value=SimpleNamespace(pw_uid=1000)), \
                  patch.object(d, "require_engine_auth"), \
                  patch.object(d, "engine_tool_status", return_value=tool), \
                  patch.object(d, "site_path", return_value=base/"site.conf"), \

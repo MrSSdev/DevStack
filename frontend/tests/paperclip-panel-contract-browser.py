@@ -679,9 +679,13 @@ def check_projects(browser, origin, width, theme):
                         state.update(remote=choice["remote"], company=choice["company"], grant="authorized",
                                      revision="b" * 64 if choice["revision"] == "a"*64 else "c" * 64,
                                      cap={"profile": choice["profile"], "services": choice["services"], "draining": False})
+                    elif data["action"] == "unlink":
+                        assert data["revision"] == "d" * 64 and state["cap"]["profile"] == "none"
+                        state.update(remote=None, company=None)
                     else:
                         assert data["action"] == "revoke" and data["revision"] == "c" * 64
-                        state.update(grant="inactive", cap={"profile": "none", "services": [], "draining": False})
+                        state.update(grant="inactive", revision="d" * 64,
+                                     cap={"profile": "none", "services": [], "draining": False})
                     result = {"state": "confirmed", "action": data["action"], "project_id": PROJECT, "drain": "confirmed"}
             route.fulfill(json={"ok": True, "result": result})
 
@@ -693,8 +697,31 @@ def check_projects(browser, origin, width, theme):
         page.get_by_label("Nazwa projektu", exact=True).fill("Nowy")
         database = page.get_by_label("Baza danych", exact=True)
         expect(database.locator('option')).to_have_text(["Bez bazy", "MariaDB"])
+        expect(database).to_have_value("none")
+        expect(database.locator('option[value="mariadb"]')).to_be_disabled()
+        expect(page.get_by_text("MariaDB wymaga Laravel z włączonym HTTPS i izolacją PHP.")).to_be_visible()
+        state["companies"] = []
+        refresh = page.get_by_role("button", name="Odśwież Paperclip")
+        refresh.tap()
+        create_org = page.get_by_role("link", name="Utwórz organizację w Paperclip")
+        expect(create_org).to_have_attribute("href", "https://paperclip.local/onboarding")
+        expect(switch).to_be_disabled()
+        state["companies"] = companies
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        expect(create_org).to_have_count(0)
+        expect(page.get_by_label("Nazwa projektu", exact=True)).to_have_value("Nowy")
+        assert not mutations
         page.get_by_label("Framework", exact=True).select_option("laravel")
         expect(database.locator('option')).to_have_text(["SQLite", "MariaDB"])
+        expect(database.locator('option[value="mariadb"]')).to_be_enabled()
+        database.select_option("mariadb")
+        https = page.get_by_role("switch", name="Włącz Auto SSL", exact=True)
+        https.tap()
+        expect(database.locator('option[value="mariadb"]')).to_be_disabled()
+        expect(database).to_have_value("mariadb")
+        expect(page.locator("#new-project-form").get_by_role("button", name="Utwórz projekt", exact=True)).to_be_disabled()
+        https.tap()
+        expect(database.locator('option[value="mariadb"]')).to_be_enabled()
         database.select_option("sqlite")
         switch.tap()
         organization = page.get_by_role("combobox", name="Organizacja")
@@ -814,10 +841,13 @@ def check_projects(browser, origin, width, theme):
         page.get_by_role("button", name="Cofnij dostęp").tap()
         page.get_by_role("button", name="Potwierdź", exact=True).tap()
         expect(page.get_by_text("Bez dostępu · Brak przydziału")).to_be_visible()
+        page.get_by_role("button", name="Usuń powiązanie").tap()
+        page.get_by_role("button", name="Potwierdź", exact=True).tap()
+        expect(page.get_by_role("button", name="Cofnij dostęp")).to_have_count(0)
         page.goto(base + "extensions/qwen")
         expect(page.get_by_text("W trakcie pracy")).to_be_visible()
         expect(page.get_by_text("Zatrzymaj Qwen", exact=True)).to_have_count(0)
-        assert len(mutations) == 4 and not errors, (mutations, errors)
+        assert len(mutations) == 5 and not errors, (mutations, errors)
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         assert page.evaluate("document.documentElement.classList.contains('dark')") == (theme == "dark")
 

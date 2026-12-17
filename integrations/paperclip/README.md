@@ -133,9 +133,46 @@ installation procedure. Reload systemd after the fragment changes and
 verify the boot graph before relying on cold startup. The Core update's
 optional listener restoration does not replace an installed copy.
 
+## Native setup before the first organization
+
+An operator can provision the protected policy using the installed
+`native_environment_id`, the existing API port and certificate pin, and
+the following fields. This is a fragment of the policy.
+
+```json
+{
+  "company_id": null,
+  "late_write_issue_ids": [],
+  "projects": {},
+  "project_companies": {},
+  "project_revisions": {}
+}
+```
+
+Only Native accepts this form. Every project must have an explicit
+organization UUID and revision under the same Paperclip project ID.
+No placeholder UUID or default organization is needed. The owner account
+and approved board connection must already be in place.
+
+1. In Paperclip, save the new organization's name. The wizard creates the
+   organization before asking for the first agent.
+2. In DevStack Tools, refresh the list, select that organization, create or
+   choose a Paperclip project and confirm the project access and services.
+   The catalogue alone grants no access. DevStack checks the organization
+   and project through the board API before recording the mapping.
+3. Return to Paperclip to configure the agent. For Codex, select the Native
+   environment explicitly and use a Paperclip-managed OpenAI subscription.
+   The instance default alone does not establish agent readiness.
+
+Only organizations with a confirmed mapping can qualify a Native agent or
+use the empty Chat workspace under this policy. Project work also requires
+an active project grant. Removing the last mapping for an organization
+requires confirmed local cleanup and ends its Native enrollment. Removing
+all mappings restores the empty maps above.
+
 ## Native organization access
 
-The protected Paperclip policy pairs `company_id` with `native_environment_id`
+Policies with a default organization pair its `company_id` with `native_environment_id`
 (the existing Paperclip environment UUID) for a team. The old `agent_id`
 enrollment remains restricted to its original pilot. The two forms are mutually
 exclusive. Drain and withdraw the old grant before enrollment changes. Reconfirm

@@ -51,10 +51,9 @@ the corresponding switches. Symfony's help does not describe interactive
 dependencies, so the Laravel adapter mirrors the reviewed upstream rules
 (v5.33.0); it never parses terminal screens or patches vendor code.
 
-- React/Svelte/Vue/Livewire: built-in Laravel authentication (default),
-  no authentication (`--no-authentication`, selects the official blank kit)
-  or WorkOS (`--workos`, requires a separate account and configuration for
-  functional sign-in), according to available switches. Blade does not add
+- React, Svelte, Vue and Livewire support built-in Laravel authentication
+  (default) or no authentication (`--no-authentication`, selects the official
+  blank kit), according to available switches. Blade does not add
   authentication scaffolding and has no authentication selector. These
   choices do not change the DevStack dashboard's login policy.
 - Livewire with built-in authentication: single-file components (default)
@@ -69,6 +68,23 @@ dependencies, so the Laravel adapter mirrors the reviewed upstream rules
   must build assets before using pages that require them. Other package
   managers are not managed by this adapter. No external repository creation,
   arbitrary community packages or development-release flags are exposed.
+
+### WorkOS availability
+
+DevStack temporarily rejects WorkOS on new projects before reserving a
+database or creating the project directory. Existing projects are unchanged.
+The [Vue](https://github.com/laravel/vue-starter-kit/blob/18a4d16eb3305fbdc25ccc9989eba9ca549a516c/composer.json)
+and [Livewire](https://github.com/laravel/livewire-starter-kit/blob/1cf9ee309f9516893bc44ed157117e30b5061c93/composer.json)
+WorkOS starters, like React and Svelte, require `laravel/workos ^0.6.0`.
+[GHSA-f4x3-g53q-m249](https://github.com/laravel/workos/security/advisories/GHSA-f4x3-g53q-m249)
+requires at least 0.7.0. Keep Composer security checks enabled.
+
+The two WorkOS CI cases verify refusal and the exact upstream dependency
+conflict using official starter manifests and Composer in dry-run mode.
+They provide no installation evidence during the block. When the requirement
+changes, recheck all four starters, clear `WORKOS_ADVISORY` in the adapter
+in a reviewed change and require real WorkOS installs in those same CI cases
+before release. Functional sign-in needs a separate WorkOS account and setup.
 
 A newly discovered frontend kit is listed automatically; advanced
 branch-specific capabilities are restricted to reviewed compatible stacks.
@@ -106,14 +122,15 @@ publishing hosting.
 | Laravel configuration | Connection selected by Core |
 |---|---|
 | MariaDB with HTTPS | Isolated PHP with `DB_HOST=localhost` and `DB_SOCKET=/run/mysqld/mysqld.sock` |
-| MariaDB with HTTPS explicitly disabled | Shared PHP service with `DB_HOST=127.0.0.1` and `DB_PORT=3306` |
+| MariaDB with HTTPS disabled | Creation blocked before reserving resources |
 
 Core checks the required isolation before provisioning and again before
 publishing. If verification fails, creation stops. Paperclip sharing and
 GitHub assignment at creation require isolated HTTPS. The legacy Boolean
-API (`database: true`) keeps its original TCP behavior unless the legacy
-caller explicitly requested `database_transport: isolated-unix`. New callers
-send the database name only. Existing projects keep their connection settings.
+API (`database: true`) follows the same isolation requirement. Older clients
+may include `database_transport: isolated-unix` with that Boolean. New callers
+send the database name only. Existing TCP projects keep their connection
+settings. Creating a plain site with a managed MariaDB database is disabled.
 
 The optional local mail setting requires running Mailpit. Laravel uses
 SMTP at `127.0.0.1:1025`. In isolated PHP this address reaches the existing

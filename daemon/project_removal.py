@@ -303,7 +303,7 @@ def check_detached(key):
 
     policy = pilot_policy()
     ensure(not policy or key not in policy['projects'].values(),
-           'Najpierw usuń powiązanie w DevStack Tools → Paperclip. Zdalny projekt pozostanie zachowany.')
+           'Najpierw usuń powiązanie z Paperclip w szczegółach projektu. Zdalny projekt pozostanie zachowany.')
     current, pending = records(key)
     ensure(not pending and current['profile'] == 'none', 'Najpierw potwierdź cofnięcie dostępu Paperclip.')
 

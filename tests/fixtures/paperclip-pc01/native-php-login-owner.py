@@ -68,6 +68,10 @@ def main():
     def remove_fixture_grant():
         controller('grant', 'none', project, pilot.AGENT)
         assert read_permit(permit_path(project, pilot.AGENT)) is None
+        with registry_lock():
+            revision = read_cap(project)['revision']
+        revoked = controller('set-paperclip-project-cap', project, revision, 'none')
+        assert revoked['cap']['profile'] == 'none' and revoked['drain'] == 'confirmed'
         POLICY.unlink()
         if scenario in ('mapped', 'mapped-next', 'cleanup-mapped'):
             SEQUENCE.unlink(missing_ok=True)

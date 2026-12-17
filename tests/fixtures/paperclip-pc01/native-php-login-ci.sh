@@ -42,9 +42,6 @@ cleanup() {
     sudo -n /usr/bin/python3 -I -S "$root/owner.py" cleanup-mapped || result=1
   fi
   for slug in "${attempted[@]}"; do
-    # Database-backed projects remain protected against ordinary deletion.
-    # This database and its checkout exist only in the disposable hosted VM.
-    if [[ $slug == "${slugs[mariadb]}" ]]; then continue; fi
     # Deliberately leave the interrupted checkout fenced in this disposable VM.
     if [[ $crash_attempted == true && $slug == "${slugs[mapped]}" ]]; then continue; fi
     python3 - "$source_root/tests/project-activation-smoke.py" "$slug" <<'PY' || result=1
@@ -52,7 +49,15 @@ import runpy
 import sys
 support = runpy.run_path(sys.argv[1])
 if sys.argv[2] in support['registry']():
-    support['delete'](sys.argv[2])
+    slug = sys.argv[2]
+    if slug == 'native-db-workspace':
+        project, = [p for p in support['rpc']('status')['projects'] if p['slug'] == slug]
+        assert project['isolated_database']
+        support['rpc']('delete_project', slug=slug, confirmation=slug, delete_database=True,
+                       deletion_revision=project['deletion_revision'])
+        assert slug not in support['registry']()
+    else:
+        support['delete'](slug)
 PY
   done
   if [[ $fixture_created == true ]]; then rm -- "$fixture" || result=1; fi

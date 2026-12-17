@@ -34,10 +34,19 @@ While the local gate is open and the confirmed run list is empty, the panel can 
 ## Start a conversation
 
 Use Agent Chat in Paperclip with the enrolled organization and environment.
-Chat works with zero or more mapped projects. The empty read-only workspace
-has no checkout, browser, mail or database. Delegate a task to the mapped
-Paperclip project to work on its files. Adding agents in Paperclip requires
-no change to the project grant.
+On a [fresh Native installation](../integrations/paperclip/README.md#native-setup-before-the-first-organization)
+with `company_id: null`, each organization needs at least one confirmed
+project mapping before it can use Chat. Save the organization in Paperclip,
+link a project in DevStack Tools, then return to Paperclip to set up the
+agent. Removing that organization's last mapping ends its Native enrollment.
+On installations with a configured default `company_id`, the default
+organization can use Chat with zero mappings. Other organizations still
+need a confirmed mapping.
+
+The empty read-only Chat workspace has no checkout, browser, mail or
+database. Delegate a task to a mapped Paperclip project with an active
+grant to work on its files. Adding agents in Paperclip requires no change
+to the project grant.
 
 When a completion notification fails before the Runner connects, check the
 latest run and the original conversation before resubmitting work. Paperclip
@@ -65,7 +74,7 @@ Install the matching Core before Tools 0.4.1. Tools 0.4.0 also supports
 Paperclip sharing. The [GitHub badge](EXTENSIONS.md#project-cards) in 0.4.1
 has separate repository assignments. Select **Udostępnij w Paperclip**
 in a new Laravel project or **Paperclip** in its DevStack Tools card.
-Choose isolated HTTPS with SQLite or the isolated MariaDB socket.
+Enable HTTPS and choose SQLite or MariaDB. Both require isolated PHP for sharing.
 The first connection requires the Paperclip owner to approve the official
 CLI challenge in Paperclip and confirm the connection in DevStack. The
 server verifies the enrolled owner with `/api/cli-auth/me`. Only the one-use
@@ -97,8 +106,11 @@ A failed share leaves the new local project available. Reopen its card,
 refresh the catalogue, review the saved state and confirm the missing step.
 An interrupted installer never replays access on boot. A mapping change
 requires a confirmed project drain. An unrelated native project retains
-its binding revision. A projectless Chat lease can block a change because
-its binding includes the entire policy. No global stop is implicit.
+its binding revision. A retained Chat session can block a mapping change
+even when the active run count is zero. Its binding includes the entire
+policy. Wait for other work to finish, then use **Zablokuj i zatrzymaj sesje**
+in **Paperclip** and wait for confirmed cleanup before retrying the change.
+This stops sessions globally and requires an explicit operator action.
 If the local block is active, only the operator can reopen it. The original
 low-level mapping and cap routes remain for controlled administration and
 the regression fixtures. They keep their existing admission rules.
@@ -189,8 +201,10 @@ Laravel reads its existing project configuration inside the executor. The
 controller passes only the pinned Unix socket and PHP module mounts. Host
 TCP projects, Read-only and Developer without consent get no database mount.
 
-1. With MariaDB running, choose Laravel, HTTPS and isolated MariaDB in the
-   normal creation form. Verify the .test site and bind the project as above.
+1. With MariaDB running, choose Laravel, enable HTTPS and select **MariaDB**
+   in the creation form. Core requires [isolated PHP and a project database
+   login](PROJECT-DATABASES.md) even before sharing. Verify the .test site
+   and bind the project as above.
 2. Select **Odczyt i zapis** and **MariaDB projektu**, then confirm once. A previous grant cannot gain
    that socket. The protected reservation and the PHP runtime's socket must
    still match at launch. No change starts MariaDB.

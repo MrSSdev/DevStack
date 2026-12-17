@@ -1,16 +1,16 @@
 # Project databases
 
-Core uses one local MariaDB service. The panel chooses the connection from the project settings.
+Core uses one local MariaDB service. All new managed MariaDB databases require Laravel, HTTPS and isolated PHP, independently of sharing with Paperclip.
 
 | Project | Choice | Connection |
 | --- | --- | --- |
-| Plain site | No managed database or MariaDB | Local TCP for MariaDB |
-| Laravel without HTTPS | SQLite or MariaDB | Local file or TCP |
+| Plain site | No managed database | None |
+| Laravel without HTTPS | SQLite | Local file |
 | Laravel with HTTPS | SQLite or MariaDB | Local file or isolated Unix socket |
 
 SQLite stays inside the Laravel directory. A project can use local test mail with either Laravel database. The shared Mailpit inbox and the private mailbox of an execution have separate authorizations.
 
-The Laravel installer retains its standard migrations and starter options. An unavailable required isolation component blocks publication. Core never silently changes an isolated request to TCP. Existing registrations and legacy Boolean installer requests retain their original semantics. Updates do not convert data or credentials. See the [installer contract](../framework-installers/laravel/README.md).
+The Laravel installer retains its standard migrations. The form explains the MariaDB requirements and disables incompatible choices. Turning off HTTPS after selecting MariaDB blocks submission until you re-enable HTTPS or choose another database. Both the HTTP API and the helper reject unsupported combinations. An unavailable required isolation component blocks publication. Older clients sending `database: true` for Laravel with HTTPS also get isolated MariaDB. Existing TCP registrations remain supported. Updates preserve their data and credentials. See the [installer contract](../framework-installers/laravel/README.md).
 
 ## Access from Windows and WSL
 

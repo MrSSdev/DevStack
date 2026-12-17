@@ -292,8 +292,10 @@ class BrowserAcceptance(unittest.TestCase):
         form = self.page.locator('#new-project-form')
         expect(form).to_be_visible()
         form.get_by_role('textbox',name='Nazwa projektu',exact=True).fill(slug)
-        form.get_by_role('combobox',name='Framework',exact=True).select_option('laravel')
         database = form.get_by_role('combobox',name='Baza danych',exact=True)
+        expect(database).to_have_value('none')
+        expect(database.locator('option[value="mariadb"]')).to_be_disabled()
+        form.get_by_role('combobox',name='Framework',exact=True).select_option('laravel')
         expect(database.locator('option')).to_have_text(['SQLite', 'MariaDB'])
         database.select_option('mariadb')
         auto_ssl = form.get_by_role('switch',name='Włącz Auto SSL',exact=True)
@@ -473,9 +475,10 @@ with pilot.registry_lock():
             assert claim['password'] != credentials[slug]['password']
             if step == 'retained':
                 other = state[legacy]
-                assert 'isolated_database_owner' not in other and other['project_id'] != claim['project_id']
+                assert other['isolated_database_owner'] not in (claim['id'], owner)
+                assert other['project_id'] not in (key, claim['project_id'])
                 assert other['engine_status'] == 'ready' and other['database'] is True
-                assert (other['db_name'], other['db_user']) == d.db_identifiers(legacy)
+                assert (other['db_name'], other['db_user']) == d._isolated_db_identifiers(legacy)
                 assert other['db_name'] != claim['name'] and other['db_user'] != claim['user']
                 assert credentials[legacy]['password'] != claim['password']
         proof = hashlib.sha256(held.read_bytes()).hexdigest()
@@ -651,24 +654,32 @@ with pilot.registry_lock():
         _, digest = fixture('fail')
         self.assertTrue(isinstance(digest, str) and len(digest) == 64)
         occupied.rmdir()
-        ordinary = dict(database=True, https=True, webroot='public', engine='laravel', starter_kit='none')
-        for engine in ('none', 'laravel'):
-            retry = dict(ordinary, engine=engine, slug=failed, name=failed, domain=failed + '.test')
+        selection = dict(database=True, https=True, webroot='public', engine='laravel', starter_kit='none')
+        for choice in ({'engine':'none', 'database':'none'}, {'database':'mariadb'}, {'database':True}):
+            retry = dict(selection, **choice, slug=failed, name=failed, domain=failed + '.test')
             refused = self.post('/api/projects', retry)
             self.assertEqual(refused.status, 422)
             self.assertTrue(refused.json().get('error') == 'Ten projekt ma zachowana rezerwacje izolowanej MariaDB.')
             self.assertFalse(os.path.lexists(occupied))
-        # Use the normal framework installer so the global reservation slot is
-        # actually exercised (engine=none would skip it).
+        for engine, https in (('none', True), ('laravel', False)):
+            for value in (True, 'mariadb'):
+                invalid = dict(selection, engine=engine, database=value, https=https,
+                               slug=legacy, name=legacy, domain=legacy + '.test')
+                refused = self.post('/api/projects', invalid)
+                self.assertEqual(refused.status, 422)
+                self.assertIn('MariaDB wymaga Laravel', refused.json()['error'])
+                self.assertFalse(os.path.lexists(root.parent / legacy))
+        # A legacy Boolean request must reserve another isolated schema,
+        # leaving the failed project's private reservation untouched.
         if 'assets' in options:
-            ordinary['installer_options'] = {'assets':'no'}
-        created = self.post('/api/projects', dict(ordinary, slug=legacy, name=legacy, domain=legacy + '.test'))
+            selection['installer_options'] = {'assets':'no'}
+        created = self.post('/api/projects', dict(selection, slug=legacy, name=legacy, domain=legacy + '.test'))
         self.assertEqual(created.status, 200)
         neighbor = installed(created.json()['result']['job_id'], legacy)
-        self.assertTrue(neighbor['database'] and not neighbor['isolated_https'] and not neighbor.get('isolated_database'))
+        self.assertTrue(neighbor['database'] and neighbor['isolated_https'] and neighbor['isolated_database'])
         self.assertTrue(self.post('/api/projects/test-db', {'slug':legacy}).json()['ok'])
         final_counts, retained = fixture('retained')
-        self.assertTrue(retained == digest, 'Legacy installer changed the retained claim')
+        self.assertTrue(retained == digest, 'Second installer changed the retained claim')
         self.assertEqual(final_counts, recovered)
         # A failed installer never owns the pre-existing directory. Its
         # verified SQL reservation can be reconciled separately, even after
@@ -711,7 +722,7 @@ with pilot.registry_lock():
         with self.page.expect_response(lambda r:r.url == BASE + '/api/projects/delete', timeout=60_000) as sent:
             remove.click()
         self.assertEqual(sent.value.request.post_data_json, payload)
-        self.assertTrue(sent.value.json()['ok'])
+        self.assertTrue(sent.value.json()['ok'], sent.value.json().get('error'))
         expect(self.page).to_have_url(BASE + '/#/projects')
         self.assertFalse(os.path.lexists(root))
         after = projects()
@@ -720,7 +731,7 @@ with pilot.registry_lock():
         self.assertTrue(self.post('/api/projects/test-db', {'slug':legacy}).json()['ok'])
 
     def test_01_real_project_and_all_views(self):
-        response = self.post('/api/projects', dict(slug='browser-fixture', name='Browser fixture', domain='browser-fixture.test', webroot='public', database='mariadb', https=True, local_mail=True, engine='none', starter_kit='none', installer_options={}))
+        response = self.post('/api/projects', dict(slug='browser-fixture', name='Browser fixture', domain='browser-fixture.test', webroot='public', database='none', https=True, local_mail=True, engine='none', starter_kit='none', installer_options={}))
         self.assertEqual(response.status, 200, response.text())
         # Simulate an existing manually provisioned project with actual Composer
         # installed-metadata format. The installed daemon reads it as this user.

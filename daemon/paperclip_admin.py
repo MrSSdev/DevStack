@@ -659,7 +659,7 @@ def mapping_view(policy, fence, caps):
         if local in bindings or mapping_eligible(record, local, slug):
             remote = bindings.get(local)
             row = {'project_id': local, 'name': slug, 'paperclip_project_id': remote}
-            if 'native_environment_id' in policy:
+            if 'native_environment_id' in policy and (remote or policy['company_id'] is not None):
                 row['paperclip_company_id'] = pc01.project_company(policy, remote) if remote else policy['company_id']
             projects.append(row)
     all_blocked, blocked = mapping_locks(policy, caps, bindings)
@@ -723,7 +723,10 @@ def mapping(data, *, scoped=False):
                 return {'state': 'stale'}
             bindings = policy['projects']
             previous = next((key for key, local in bindings.items() if local == project), None)
+            # A policy without a default can only enroll an organization
+            # through the verified board workflow. Withdrawal stays possible.
             if (explicit and 'native_environment_id' not in policy
+                    or remote is not None and policy['company_id'] is None and not scoped
                     or remote is not None and not explicit and 'project_companies' in policy):
                 return {'state': 'blocked'}
             company = data.get('paperclip_company_id', policy['company_id'])
@@ -783,7 +786,9 @@ def mapping(data, *, scoped=False):
                 removed = set(policy.get('project_companies', {}).values()) - set(companies.values())
                 if removed - {policy['company_id']} and not owner_settled():
                     return {'state': 'blocked'}
-                if any(value != policy['company_id'] for value in companies.values()):
+                # Without a default, the empty explicit map is part of the
+                # policy as well, including after unlinking its final project.
+                if policy['company_id'] is None or any(value != policy['company_id'] for value in companies.values()):
                     raw['project_companies'] = companies
                 else:
                     raw.pop('project_companies', None)

@@ -341,7 +341,7 @@ def prepare_runtime(project_id, kind):
             # branch: ordinary mounts keep their standalone launcher contract.
             import importlib.util
             core_file = INSTALLED.with_name('devstackd.py')
-            for path in (core_file, core_file.with_name('managed_services.py'),
+            for path in (core_file, core_file.with_name('managed_services.py'), core_file.with_name('project_removal.py'),
                          INSTALLED.parents[1] / 'framework-installers/common.py'):
                 protected_parents(path)
                 protected_control(path, directory=False)
