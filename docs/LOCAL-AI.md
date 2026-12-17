@@ -60,14 +60,38 @@ repositories but do not provide the registered file and test session.
 Keep the existing project isolation. Pointing a local adapter at the
 developer's checkout would bypass the controller.
 
-The Process adapter handles individual assignments using the issue title
-and description. It does not import agent instructions, follow-up comments,
-connection instructions or conversation history. For a revision, provide
-complete instructions in a new assignment. Automatic recovery and repair
-attempts cannot replay the previous file edits. A fresh assignment, explicit
-invocation or a Paperclip status change that resumes work can start a run.
-Check the original issue, worktree and run before retrying. An interrupted
-run may have already saved a change.
+### Conversation and task continuity
+
+Select the same agent in Paperclip **Chat** for conversation or assign an
+issue in a shared project for work with files. Chat uses the same empty
+read-only sandbox as Codex. The local model receives no project tools.
+Start the selected model first and wait for one idle slot. Changing the
+agent, project or service selection requires an explicit operation outside
+the model. An ordinary projectless task is refused with a DevStack notice.
+
+For each authenticated invocation, Core reads the current assignment,
+role, capabilities, managed entry instructions and thread from Paperclip
+using the signed run identity. It never follows an instructions path on
+the host. A managed bundle must expose its entry through the Paperclip API.
+Connection settings and additional linked files are outside this scope.
+
+Core reads the latest 24 comments, the wake comment and the available
+continuation summary. It gives priority to the current request and the
+agent's last reply. Other agents' feedback stays in the same issue. Deleted,
+quarantined and fast-response receipts are excluded. History stops at
+a project change, the recent activity boundary or the current Chat session
+boundary after `/new`. The current Chat generation must match the run.
+A restart rebuilds this view from Paperclip. There is no separate chat
+store, model session file or cross-task memory.
+
+The per-slot llama.cpp context limit controls the prompt budget. Core
+reserves generation space, caps input at 60 KiB, clips long text and
+removes whole older tool exchanges. The answer records successful tool
+names and counts. Recover unpublished changes by inspecting the current
+checkout and run state. An interrupted tool may already have saved a file.
+Automatic repair runs, Process task Retry and unsupported decision wakes
+cannot replay earlier edits. Send a new comment or assign the issue again
+in Paperclip. Native Retry has a [separate contract](PAPERCLIP-ADMIN.md#native-retry).
 
 The [Tools 0.5.0 first installation](../extensions/devstack-tools/README.md#local-paperclip-on-a-new-installation)
 prepares the Process socket and service override. It never installs or starts

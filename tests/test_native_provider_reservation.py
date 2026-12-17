@@ -145,6 +145,34 @@ class PendingNativeStartTests(unittest.TestCase):
                 sessions.PendingNativeStart.project_grant(replace(self.assignment, **{key: str(uuid4())}))
         self.assertFalse((self.base / ('session-' + SID) / 'paperclip-pc01.json').exists())
 
+    def test_fresh_attempt_authenticates_the_lease_and_settles_without_consuming_the_project_grant(self):
+        self.enroll_environment()
+        before = self.permit.read_bytes()
+        target, args = self.standard_allocation()
+        fresh = dict(attemptId=str(uuid4()), sourceRunId=str(uuid4()), previousWorkspaceId=str(uuid4()),
+                     recoverySnapshots=[])
+        with self.assertRaises(ValueError):
+            target.prepare(*args, False, fresh=dict(fresh, recoverySnapshots=[{}]))
+        paths = target.prepare(*args, False, fresh=fresh)
+        self.assertIn(hashlib.sha256(paths['workspaceKey'].encode()).hexdigest(), paths['configurationId'])
+        self.assertEqual(json.loads(paths['workspaceKey']),
+                         [fresh[k] for k in ('attemptId', 'sourceRunId', 'previousWorkspaceId')])
+        self.assignment = target.prepared[0]
+        with self.assertRaises(ValueError):
+            target.prepare(*args, False, fresh=dict(fresh, attemptId=str(uuid4())))
+        with patch('paperclip_native_lifetime.verify_lifetime_owner'):
+            pending = sessions.PendingNativeStart(self.assignment, self.generation, deadline=time.monotonic() + 10,
+                lease_deadline_ns=None, lifetime_owner=('devstack-paperclip-native@fixture.service', uuid4().hex))
+        with (self.staged_exec_peer(mock_stop=False) as (_, dispatched, _),
+              patch.object(sessions, 'wait_for_cleanup'),
+              pending.exec_server(self.approve, checkpoint_dispatch=Mock())):
+            marker, = dispatched
+            self.assertEqual(marker['native_fresh'], self.assignment.fresh_scope())
+            self.assertEqual(marker['native_agent_id'], self.assignment.agent_id)
+            self.assertLess(len(sessions.encoded(marker)), 1024)
+        self.assertEqual(pilot.read_settlement(self.assignment.run_id, SID)['settlement'], 'confirmed')
+        self.assertEqual(self.permit.read_bytes(), before)
+
     def test_other_enrolled_company_cannot_claim_a_sibling_or_reuse_a_grant(self):
         policy = self.enroll_environment()
         second = str(uuid4())

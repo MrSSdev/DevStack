@@ -15,6 +15,7 @@ from test_paperclip_pc01 import (COMPANY, AGENT, RUN, ISSUE, PROJECT, OTHER, COM
                                  api_rows, request)
 
 POLICY_TEAM = {key: value for key, value in POLICY.items() if key != 'agent_id'} | {'native_environment_id': OTHER}
+THREAD = dict(name='Local', title='', role='engineer', capabilities='', instructions='', summary='', comments=[])
 TASK = {'title': 'Read one file', 'description': 'Only in this checkout'}
 
 
@@ -58,6 +59,7 @@ class ProcessContract(unittest.TestCase):
         payload = ask.call_args.args[1]
         self.assertFalse(payload['tools'])
         self.assertNotIn('old session', str(payload))
+        self.assertNotIn('/new', str(payload))
         self.assertNotIn(issue['title'], str(payload))
         self.assertIn('cześć', str(payload))
         execute.assert_not_called()
@@ -205,6 +207,7 @@ class ProcessContract(unittest.TestCase):
             self.api.assignment()
         self.policy.pop('project_companies')
         self.policy['projects'] = {}
+        self.enterContext(patch('paperclip_native_owner.notify_missing_project'))
         self.board.request.side_effect = self.rows
         with self.assertRaises(q.pc.Refused):
             self.api.assignment()
@@ -253,6 +256,7 @@ class ProcessContract(unittest.TestCase):
         self.assertEqual(marker['paperclip_binding'], binding)
         self.assertEqual(marker['run_id'], RUN)
         self.assertEqual(q.sessions.worker_service(session.entry, q.pc.QWEN_MODE), tuple(services))
+        self.enterContext(patch('paperclip_native_owner.notify_missing_project'))
         permit['paperclip_binding'] = '0'*64
         with self.assertRaises(q.pc.Refused):
             q.reserve(None, self.api, (ISSUE, PROJECT), listener, 'r')
@@ -277,7 +281,7 @@ class ModelTools(unittest.TestCase):
         ask = Mock(side_effect=[('', protocol.StreamComplete('tool_calls', calls)),
                                 ('verified', protocol.StreamComplete('stop'))])
         execute = Mock(return_value=[{'tool': name, 'result': 'ok'} for name, _ in batch])
-        self.assertEqual(q.run_task(None, 'Qwen', TASK, 'developer', [], ask, execute), 'verified')
+        self.assertEqual(q.run_task(None, 'Qwen', TASK, 'developer', [], ask, execute, thread=THREAD), 'verified')
         execute.assert_called_once_with(batch)
         request = ask.call_args.args[1]
         self.assertEqual([msg['tool_call_id'] for msg in request['messages'][-3:]], ['0', '1', '2'])
@@ -286,7 +290,7 @@ class ModelTools(unittest.TestCase):
             attempt = protocol.ToolCall(0, 'test', 'project_browser', '{}')
             ask = Mock(return_value=('', protocol.StreamComplete('tool_calls', (attempt,))))
             with self.assertRaises(ValueError):
-                q.run_task(None, 'Qwen', TASK, profile, [], ask, execute)
+                q.run_task(None, 'Qwen', TASK, profile, [], ask, execute, thread=THREAD)
         execute.assert_called_once()
 
     def test_slot_occupancy_is_independent_of_http_close(self):

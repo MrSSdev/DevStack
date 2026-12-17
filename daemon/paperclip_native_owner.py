@@ -45,7 +45,7 @@ from paperclip_native_lifetime import (Watchdog, lifetime_owner_stopped, owner_i
                                        owner_unit_name, require_lifetime_owner)
 from paperclip_pc01 import (LedgerFull, LedgerUnavailable, NativeTaskAssignment, admission_time_left,
                             company_enrolled, json_object, load_policy, native_enrolled, peer_gone, uuid)
-from project_executor_sessions import (ERRORS, PendingNativeStart, encoded, native_registry_lock,
+from project_executor_sessions import (ERRORS, PendingNativeStart, SessionError, encoded, native_registry_lock,
                                        private_file, replace_private, sync_directory)
 from project_registered_executor import current_boot_id, valid_boot_id
 from project_isolation_preflight import protected_control, protected_parents
@@ -420,7 +420,12 @@ class Allocation:
         # Both poll this same channel for Stop or disconnect while waiting.
         with native_registry_lock(deadline, check=check_prepare, check_wait=check_channel) as waited:
             self.admission_phase = 'prepare_grant'
-            _, session, revision = PendingNativeStart.project_grant(row, preparing=True)
+            try:
+                _, session, revision = PendingNativeStart.project_grant(row, preparing=True)
+            except SessionError:
+                if project_id is not None:
+                    notify_missing_start(row.run_id)
+                raise
             row = replace(row, read_only=session.request()['profile'] == 'read-only')
             grant = PendingNativeStart.grant_identity(session, revision)
             skills, publication = [], None

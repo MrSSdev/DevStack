@@ -108,6 +108,9 @@ class ProcessAPI(pc.PaperclipAPI):
         if (issue.get('status') not in ('todo', 'in_progress') or issue.get('assigneeUserId') is not None
                 or remote is not None and (remote not in self.policy['projects']
                                            or pc.project_company(self.policy, remote) != self.company)):
+            if remote is not None and remote not in self.policy['projects']:
+                from paperclip_native_owner import notify_missing_project
+                notify_missing_project(self.run)
             raise pc.Refused('Inactive or unmapped Paperclip task')
         return (issue['id'], remote), issue
 
@@ -188,8 +191,8 @@ class ProcessAPI(pc.PaperclipAPI):
                 if boundary in ids and ids.index(boundary) < ids.index(self.wake):
                     raise pc.Refused('Stale conversation wake')
                 if boundary in ids:
-                    comments = comments[:ids.index(boundary) - ids.index(self.wake) + 1]
-            if comments[0].get('deletedAt') or (comments[0].get('sourceTrust') or {}).get('disposition') == 'quarantined':
+                    comments = comments[:ids.index(boundary) - ids.index(self.wake)]
+            if not comments or comments[0].get('deletedAt') or (comments[0].get('sourceTrust') or {}).get('disposition') == 'quarantined':
                 raise pc.Refused('Conversation wake unavailable')
         for row in ([wake] if self.wake else []) + comments:
             key = pc.uuid(row['id'])
@@ -197,7 +200,8 @@ class ProcessAPI(pc.PaperclipAPI):
                     or row.get('projectId', issue['projectId']) != issue['projectId']
                     or row.get('createdByRunId') == self.run):
                 raise pc.Refused('Invalid Paperclip comment scope')
-            if (row.get('deletedAt') or (row.get('sourceTrust') or {}).get('disposition') == 'quarantined'
+            if (row.get('deletedAt') or row.get('origin') == 'fast_response'
+                    or (row.get('sourceTrust') or {}).get('disposition') == 'quarantined'
                     or cutoff and datetime.fromisoformat(row['createdAt']) <= cutoff):
                 if key == self.wake:
                     raise pc.Refused('Wake comment unavailable for this project')
@@ -457,7 +461,7 @@ def initial_messages(issue, thread, budget):
     return [{'role': 'system', 'content': system}, {'role': 'user', 'content': json.dumps(data, ensure_ascii=False)}]
 
 
-def run_task(transport, model, issue, profile, services, ask, execute, *, thread=None, window=32768, actions=None):
+def run_task(transport, model, issue, profile, services, ask, execute, *, thread, window=32768, actions=None):
     chat = issue.get('conversationAgentId') is not None
     definitions = [] if chat else ai.tools.definitions(profile, services)
     allowed = {tool['function']['name'] for tool in definitions}
@@ -468,8 +472,7 @@ def run_task(transport, model, issue, profile, services, ask, execute, *, thread
     budget = (limit - len(json.dumps(definitions).encode())) * 2 // 3
     if budget < 1200:
         raise pc.Refused('Local context too small for project tools')
-    base = initial_messages(issue, thread, budget) if thread is not None else [
-        {'role': 'user', 'content': issue['title'] + '\n' + (issue.get('description') or '')}]
+    base = initial_messages(issue, thread, budget)
     turns, omitted = [], {}
     for _ in range(16):
         while True:
@@ -531,6 +534,9 @@ def reserve(conn, api, binding, listener, revision):
             sessions.PendingNativeStart.project_grant(task, preparing=True, expected_revision=cap['revision'])
         permit = sessions.read_permit(sessions.permit_path(project, pc.AGENT))
         if not permit or permit.get('paperclip_binding') != bound:
+            if project is not None:
+                from paperclip_native_owner import notify_missing_project
+                notify_missing_project(api.run)
             raise pc.Refused('No Paperclip project grant')
         req = permit['request']
         journal = sessions.Journal()
