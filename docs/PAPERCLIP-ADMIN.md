@@ -651,8 +651,12 @@ The normal executor, grant, service selection, isolation and exact Stop
 apply. Stop can interrupt copying. Incomplete copies cannot be resumed.
 The provider refuses recovery archives, unbound projects, unsupported
 nodes, links outside the tree, insufficient free space, over 65,536 tree
-entries or over 2 GiB of files. Preparation also has a time limit. Keep
-the protected copies and receipts with project backups. They are retained
+entries or over 2 GiB of files. The 15-second start window includes copy
+and service setup. A slow or large checkout can still time out within
+those size limits. A failed start can trigger Paperclip recovery attempts.
+Check the run history before acting. To stop the task as well as a single
+execution, use the task controls in Paperclip and confirm Stop in DevStack.
+Keep the protected copies and receipts with project backups. They are retained
 until reviewed manually. A fresh directory does not roll back a database,
 mail, network operations or changes already made by an earlier execution.
 Check those effects before requesting Retry. A repeated submission for the

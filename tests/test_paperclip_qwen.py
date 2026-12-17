@@ -264,6 +264,43 @@ class ProcessContract(unittest.TestCase):
 
 
 class ModelTools(unittest.TestCase):
+    def test_past_adapter_failure_is_history_and_the_current_task_is_explicit(self):
+        thread = dict(THREAD, summary='Latest run failed. Inspect the error.')
+        task = dict(title='cześć', description='cześć')
+        ask = Mock(return_value=('Cześć!', q.ai.protocol.StreamComplete('stop')))
+        execute = Mock()
+        self.assertEqual(q.run_task(None, 'local', task, 'developer', [], ask, execute,
+                                    thread=thread), 'Cześć!')
+        messages = ask.call_args.args[1]['messages']
+        self.assertIn('reply directly without tools', messages[0]['content'])
+        self.assertEqual(json.loads(messages[1]['content'])['task'], task)
+        execute.assert_not_called()
+
+    def test_read_failure_allows_only_a_tool_free_answer(self):
+        proto = q.ai.protocol
+        read = proto.ToolCall(0, 'r', 'project_read', '{"path":"absent"}')
+        write = proto.ToolCall(1, 'w', 'project_write', '{"path":"file","content":"new"}')
+        request = proto.StreamComplete('tool_calls', (read,))
+        actions = []
+        reader, worker = q.socket.socketpair()
+        with reader, worker:
+            worker.sendall(b'{"failed":41}\n')
+            execute = Mock(side_effect=lambda batch: q.tool_response(reader, lambda: True))
+            ask = Mock(side_effect=[('', request), ('Unavailable', proto.StreamComplete('stop'))])
+            self.assertEqual(q.run_task(None, 'local', TASK, 'developer', [], ask, execute,
+                                        thread=THREAD, actions=actions), 'Unavailable')
+            self.assertEqual(ask.call_args.args[1]['tools'], [])
+            self.assertEqual(actions, ['project_read (unavailable)'])
+            execute.assert_called_once()
+        for calls in [(read,), (write, read)]:
+            ask = Mock(side_effect=[('', proto.StreamComplete('tool_calls', calls)),
+                                    ('', proto.StreamComplete('tool_calls', (write,)))])
+            execute = Mock(side_effect=q.ReadFailed())
+            with self.assertRaises((ValueError, q.pc.Refused)):
+                q.run_task(None, 'local', TASK, 'developer', [], ask, execute, thread=THREAD)
+            execute.assert_called_once()
+            self.assertEqual(ask.call_count, 1 if write in calls else 2)
+
     def test_partial_tool_reply_does_not_delay_cancellation(self):
         reader, worker = q.socket.socketpair()
         with reader, worker:

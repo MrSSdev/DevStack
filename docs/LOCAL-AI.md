@@ -86,8 +86,11 @@ store, model session file or cross-task memory.
 
 The per-slot llama.cpp context limit controls the prompt budget. Core
 reserves generation space, caps input at 60 KiB, clips long text and
-removes whole older tool exchanges. The answer records successful tool
-names and counts. Recover unpublished changes by inspecting the current
+removes whole older tool exchanges. The answer records tool names and
+counts. If a batch consisting entirely of reads fails, the agent receives
+no file contents from that batch. It can give one final answer without
+tools. The footer marks those reads unavailable. A failed batch that
+includes another operation stops the run. Recover unpublished changes by inspecting the current
 checkout and run state. An interrupted tool may already have saved a file.
 Automatic repair runs, Process task Retry and unsupported decision wakes
 cannot replay earlier edits. Send a new comment or assign the issue again

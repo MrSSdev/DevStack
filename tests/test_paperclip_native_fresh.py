@@ -80,3 +80,29 @@ class RetryTests(unittest.TestCase):
                               (self.args, (self.attempt[0], self.args[4], None))]:
             with self.assertRaises(pc.Refused):
                 pc.NativeTaskAssignment(*args, fresh=attempt)
+
+    def test_persistence_failure_prevents_publication_and_recopy(self):
+        record = self.store / self.attempt[0]
+        with patch.object(fresh.ctypes, 'CDLL') as libc:
+            libc.return_value.syncfs.return_value = -1
+            with self.assertRaises(OSError):
+                self.checkout()
+            libc.return_value.syncfs.assert_called_once()
+        self.assertFalse((record / 'ready.json').exists())
+        with self.assertRaises(FileNotFoundError):
+            self.checkout(run_id=str(uuid4()))
+
+    def test_flush_complete_tree_before_receipt_once_per_attempt(self):
+        for i in range(32):
+            (self.source / str(i)).write_text(str(i))
+        target = self.store / self.attempt[0] / 'checkout'
+        def verify(fd):
+            self.assertTrue(os.path.samestat(os.fstat(fd), target.parent.stat()))
+            self.assertFalse((target.parent / 'ready.json').exists())
+            self.assertEqual(len(list(target.iterdir())), 33)
+            return 0
+        with patch.object(fresh.ctypes, 'CDLL') as libc:
+            libc.return_value.syncfs.side_effect = verify
+            self.checkout()
+            self.checkout(run_id=str(uuid4()))
+            libc.return_value.syncfs.assert_called_once()
