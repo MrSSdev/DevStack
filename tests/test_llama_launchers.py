@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -112,3 +113,37 @@ class LauncherTest(unittest.TestCase):
         for path in ('../foo.cmd', 'x&start.cmd', 'a%windir%.cmd', 'other.ps1'):
             with self.assertRaises(ValueError):
                 launch.inspect_entry(path)
+
+    def test_closed_cmd_releases_loading_without_waiting_for_start_deadline(self):
+        ai = local_ai.LocalAI(lambda: {'dev_user': 'root', 'llama_cpp': {'host': '127.0.0.1', 'port': 9931}})
+        ai.peer = ai.transport()
+        ai.started_at = time.monotonic()
+        ai.windows_server = (101, 639329675665917343)
+        ai.launcher_id = launch.change(self.add)['id']
+        with (patch.object(local_ai, 'discover', side_effect=local_ai.TransportError('connect_timeout')),
+              patch.object(windows, 'POWERSHELL') as ps, patch.object(windows, 'windows_action') as run):
+            ps.is_file.return_value = True
+            for value in (b'occupied', b'unexpected', b'exited'):
+                run.return_value = local_ai.launcher_receipt(value)
+                ai.probe(ai.peer, ai.windows_server)
+                self.assertEqual(run.call_args.args[-2], 'Test-DevStackLlamaExit')
+                state = ai.qwen({})
+                self.assertEqual(state['state'], 'offline' if value == b'exited' else 'loading')
+                self.assertEqual(state['can_start'], value == b'exited')
+                self.assertFalse(state['can_stop'])
+            self.assertIsNone(ai.windows_server)
+            self.assertIsNone(ai.launcher_id)
+            self.assertEqual(ai.started_at, 0)
+            ai.probe(ai.peer, None)
+            self.assertEqual(run.call_count, 3)
+
+    def test_previous_probe_cannot_forget_a_new_windows_process(self):
+        ai = local_ai.LocalAI(lambda: {'llama_cpp': {'host': '127.0.0.1', 'port': 9931}})
+        ai.peer = ai.transport()
+        ai.started_at = time.monotonic()
+        ai.windows_server = (102, 639329675665917350)
+        with (patch.object(local_ai, 'discover', return_value=dict(state='unknown', models=[])),
+              patch.object(ai, 'windows_control', return_value=dict(status='exited'))):
+            ai.probe(ai.peer, (101, 639329675665917343))
+            self.assertEqual(ai.windows_server, (102, 639329675665917350))
+            self.assertTrue(ai.started_at)

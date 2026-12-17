@@ -20,6 +20,16 @@ function Open-DevStackLauncher([string]$Path, [string]$Expected) {
     } catch { $guard.Dispose(); throw }
 }
 
+function Test-DevStackLlamaExit {
+    # A closed console can terminate the child before it opens the HTTP port.
+    # A negative HTTP probe alone cannot distinguish this from a slow load.
+    if ([Diagnostics.Process]::GetProcessesByName('llama-server').Count -ne 0 -or
+        [Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port -contains 9931) {
+        return 'occupied'
+    }
+    return 'exited'
+}
+
 function Start-DevStackLlama([string]$Encoded) {
     $proof = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Encoded)) | ConvertFrom-Json
     if ($proof.entry -notmatch '^[a-z0-9][a-z0-9 _.-]{0,117}\.cmd\z') { throw 'Invalid entry' }
@@ -33,10 +43,7 @@ function Start-DevStackLlama([string]$Encoded) {
             }
             $guard = Open-DevStackLauncher (Join-Path $root $proof.script) $proof.scriptSha
         }
-        if (Get-Process -Name llama-server -ErrorAction SilentlyContinue) { throw 'Already running' }
-        if ([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port -contains 9931) {
-            throw 'Port busy'
-        }
+        if ((Test-DevStackLlamaExit) -ne 'exited') { throw 'Server or port busy' }
         $owner = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList @(
             '/d', '/s', '/c', ('""{0}" <NUL"' -f $entry)
         ) -WorkingDirectory "$root\launcher" -PassThru
