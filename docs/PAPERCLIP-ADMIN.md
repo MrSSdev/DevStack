@@ -123,6 +123,18 @@ Restarting Paperclip alone leaves a valid permit in place. These checks
 never resume an interrupted task, start an agent or model, or change the
 Paperclip queue. Paperclip still controls dispatch.
 
+When MariaDB restarts, Core checks the server identity and the socket
+mounted by the project's PHP process. A verified replacement of the
+service can require a new PHP/HTTP pair and a new permit. Wait for the
+website and the project grant to recover before assigning more work.
+Core leaves a deliberately stopped database or site stopped.
+
+An idle project can also lose its current permit if the private PHP or
+HTTP listener check times out. Core withdraws that permit and uses the
+same checks before issuing a new one. An old `binding-changed` record
+cannot establish that a timeout occurred. Verify the registration and
+the saved scope before explicitly sharing such a project again.
+
 On a workstation already enrolled for Native with the socket enabled at
 boot, the operator also links it to Core once with
 `sudo systemctl add-wants devstackd.service devstack-paperclip-native.socket`.

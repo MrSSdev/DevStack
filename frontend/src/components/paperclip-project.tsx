@@ -182,7 +182,7 @@ export function SharingForm({ sharing: s, csrf, name, create = false, eligible =
   const boundProject = view.projects?.find(row => row.id === view.remote)
   const state = view.cap?.draining ? 'Zmiana oczekuje na dokończenie' : view.gate !== 'open' ? 'Lokalna blokada' :
     view.grant === 'authorized' ? 'Aktywny przydział' : view.grant === 'inactive' ? 'Brak przydziału' : 'Przydział niepotwierdzony'
-  const warning = !eligible || view.eligible === false ? 'Wymagany gotowy Laravel z izolowanym HTTPS oraz SQLite lub izolowaną MariaDB.' :
+  const warning = !eligible || view.eligible === false ? 'Wymagany jest gotowy projekt Laravel z izolowanym HTTPS.' :
     view.gate && view.gate !== 'open' ? 'Aby aktywować dostęp, zdejmij blokadę w zakładce Paperclip.' : ''
   const form = create ? s.enabled : s.editing || !linked
   if (emergency && !linked) return null

@@ -751,7 +751,7 @@ import sys
 root = pathlib.Path(sys.argv[1])
 files = ('daemon/devstackd.py', 'daemon/extension_manifest.py', 'daemon/extension_instructions.py', 'daemon/extension_instruction_worker.py', 'daemon/wsl_ca.py', 'daemon/project_frameworks.py', 'daemon/project_isolation_preflight.py', 'daemon/project_pilot.py', 'daemon/project_runtime_identity.py', 'daemon/project_idmap.py', 'daemon/project_mounts.py', 'daemon/project_access.py', 'daemon/project_data_views.py', 'daemon/project_runtime.py', 'daemon/project_http.py', 'daemon/project_lifecycle.py', 'daemon/managed_services.py', 'framework-installers/common.py', 'framework-installers/registry.py', 'framework-installers/runner.py', 'framework-installers/laravel/adapter.py', 'scripts/list-domains.py', 'scripts/watch-domains.py')
 if not sys.argv[2]:
-    files += ('daemon/github_access.py', 'daemon/github_connection.py', 'daemon/github_installation.py',
+    files += ('scripts/project_db.py', 'scripts/cleanup-failed-db.py', 'daemon/project_removal.py', 'daemon/github_access.py', 'daemon/github_connection.py', 'daemon/github_installation.py',
               'daemon/github_projects.py', 'daemon/github_transport.py', 'daemon/github_relay.py', 'daemon/github_channel.py')
     files += ('daemon/project_local_git.py', 'daemon/windows_widgets_version.py', 'daemon/panel_domains.py', 'daemon/panel_routing.py', 'scripts/core-release.py')
     files += ('daemon/project_executor.py', 'daemon/project_registered_executor.py',

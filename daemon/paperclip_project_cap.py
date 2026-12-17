@@ -378,7 +378,9 @@ def verify_restart(project, receipt, cap, journal):
     if not receipt or receipt != restart_record(project) or receipt['phase'] != 'settled' or cap['draining']:
         raise StaleRevision('Paperclip restart evidence changed')
     old = journal.record_for(receipt['session'])
-    if (not old or old['state'] != 'failed' or old['reason'] != 'controller-restarted'
+    # Only a checkpointed idle listener timeout can produce a settled
+    # readiness-lost receipt. The digest includes the exact terminal reason.
+    if (not old or old['state'] != 'failed' or old['reason'] not in ('controller-restarted', 'readiness-lost')
             or old['request']['agent_id'] != AGENT or old['request']['project_id'] != project
             or old['request']['profile'] != cap['profile'] or old.get('paperclip_binding') != cap['binding']
             or receipt != activation_receipt('settled', old, cap, receipt['checkout'])):

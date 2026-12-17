@@ -1,0 +1,38 @@
+# Project databases
+
+Core uses one local MariaDB service. The panel chooses the connection from the project settings.
+
+| Project | Choice | Connection |
+| --- | --- | --- |
+| Plain site | No managed database or MariaDB | Local TCP for MariaDB |
+| Laravel without HTTPS | SQLite or MariaDB | Local file or TCP |
+| Laravel with HTTPS | SQLite or MariaDB | Local file or isolated Unix socket |
+
+SQLite stays inside the Laravel directory. A project can use local test mail with either Laravel database. The shared Mailpit inbox and the private mailbox of an execution have separate authorizations.
+
+The Laravel installer retains its standard migrations and starter options. An unavailable required isolation component blocks publication. Core never silently changes an isolated request to TCP. Existing registrations and legacy Boolean installer requests retain their original semantics. Updates do not convert data or credentials. See the [installer contract](../framework-installers/laravel/README.md).
+
+## Access from Windows and WSL
+
+Keep the MariaDB listener on 127.0.0.1 port 3306. Use a standard MariaDB client, DBeaver or HeidiSQL on localhost with WSL localhost forwarding. Keep the port private. For a TCP project the dashboard exposes the project login to the authenticated owner. For an isolated project the application uses its own restricted socket login. From the Core checkout the configured developer can enable a separate loopback login for administration of this schema.
+
+```bash
+sudo bash scripts/project-db-owner.sh demo enable
+mariadb --protocol=tcp -h 127.0.0.1 -P 3306 -u ACCOUNT -p SCHEMA
+sudo bash scripts/project-db-owner.sh demo disable
+```
+
+Replace demo with the slug. The first command shows the account, schema and one-time password display on the local terminal. Keep the password out of the application, agent workspace and command history. Close open SQL clients before disabling or rotating access. Enabling again issues a new password. Disabling locks the account so existing views, routines and triggers retain a valid definer. Project removal drops it with the application account. An interrupted creation can be reconciled by repeating enable or disable with unchanged identity.
+
+The administrative account can manage tables, views, procedures, functions and triggers within its schema. Server settings still govern routines and scheduled events. No global SQL privileges or delegation are required. Run owner-only SQL through that client. Do not copy the password into Laravel to make a migration run. The application and agents keep their restricted privileges. Agent access requires an isolated eligible project, the developer profile and explicit MariaDB consent. Revoking the grant ends that execution without deleting the database or disabling the owner login.
+
+See [backup, rehearsal and restore](BACKUP-RESTORE.md) before any destructive operation.
+
+## Remove a project
+
+1. Stop writers and close SQL clients. If linked, unlink Paperclip in Tools and wait for confirmation. Remote projects are managed in Paperclip.
+2. Open the project removal dialog, enter the exact identifier and confirm destruction of the managed MariaDB database if applicable.
+3. By default the directory stays on disk, including SQLite and local Git. Permanent directory removal requires the password-protected panel, a separate selection and repetition of the identifier. It includes local Git history. Remote repositories remain untouched.
+4. After an interruption refresh the project and repeat the same confirmation. Core records the registration, scope, file identities and SQL progress before irreversible steps. A missing reply does not authorize removal of a replacement resource. A new registration of the same slug receives a new identity and no old grants.
+
+A pending removal is unavailable for new work. Confirm the result before reusing a name, especially after a browser timeout. Changed ownership, unexpected mounts, unknown SQL grants, incomplete reservations or unconfirmed execution cleanup require reconciliation. Do not delete control files by hand. For an unregistered failed scaffold follow [held reservation cleanup](../framework-installers/laravel/README.md).

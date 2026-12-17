@@ -76,7 +76,7 @@ if __name__ == '__main__':
 from project_executor import (DEVELOPER_FILE_BYTES, DEVELOPER_RESOURCE_PROPERTIES, EXECUTOR_FILE_BYTES,
                               EXECUTOR_PROPERTIES, close_inherited_fds, identifier)
 from project_isolation_preflight import SLUG, USER, mount_id, protected_parents, read_control_json
-from project_lifecycle import LIVE, STOPPED, SYSTEMCTL, SYSTEMD_RUN, run
+from project_lifecycle import EndpointProbeTimeout, LIVE, STOPPED, SYSTEMCTL, SYSTEMD_RUN, run
 from project_pilot import registry_lock, require_backend
 from project_registered_executor import (AGENT_PROFILES, CHECKOUT_PROFILES, CHECKOUT_RO, CHECKOUT_RW,
                                          DIRECT_PROFILES, PROFILE,
@@ -2360,7 +2360,14 @@ def refresh(journal, session):
     if entry['state'] == 'authorized':
         try:
             verified_binding(session, identity_slot='s', expected_binding=entry['binding'], live=True)
-        except ERRORS:
+        except ERRORS as exc:
+            # A suspended host can outlast the systemd-run listener probe.
+            # Fence this permit immediately. Only an idle project with its
+            # original receipt can later pass all restart checks afresh.
+            if (isinstance(exc, EndpointProbeTimeout) and pilot is None
+                    and session.request()['project_id'] and entry.get('paperclip_binding')):
+                print('Idle project endpoint probe timed out, withdrawing permit', file=sys.stderr)
+                return checkpoint_restart(journal, session, idle_probe_timeout=True)
             return stop(journal, session, 'binding-changed')
         # A bridge can disappear after marking the invocation and before enqueue.
         if pilot is not None:
@@ -2911,9 +2918,12 @@ def restart_candidate(session):
     return cap, receipt
 
 
-def checkpoint_restart(journal, session):
+def checkpoint_restart(journal, session, *, idle_probe_timeout=False):
     import paperclip_project_cap as caps
 
+    if idle_probe_timeout and session.entry['state'] != 'authorized':
+        return stop(journal, session, 'binding-changed')
+    reason = 'readiness-lost' if idle_probe_timeout else 'controller-restarted'
     try:
         candidate = restart_candidate(session)
         if candidate is not None and session.entry['state'] != 'authorized':
@@ -2931,12 +2941,12 @@ def checkpoint_restart(journal, session):
     except ERRORS:
         # A bad optional receipt must never prevent the mandatory Stop.
         candidate = None
-    ended = stop(journal, session, 'controller-restarted')
-    if candidate is not None and ended['state'] == 'failed' and ended['reason'] == 'controller-restarted':
+    ended = stop(journal, session, reason)
+    if candidate is not None and ended['state'] == 'failed' and ended['reason'] == reason:
         cap, previous = candidate
         project = session.request()['project_id']
         terminal = journal.records[session.session_id]
-        if (terminal['state'] == 'failed' and terminal['reason'] == 'controller-restarted'
+        if (terminal['state'] == 'failed' and terminal['reason'] == reason
                 and previous == caps.restart_record(project)
                 and cap == caps.checkpoint_cap(project, terminal['paperclip_binding'])):
             caps.save_activation(project, caps.activation_receipt('settled', terminal, cap, previous['checkout']))

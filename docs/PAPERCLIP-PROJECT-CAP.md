@@ -65,6 +65,26 @@ receipt carries no authority to transfer access to another registration.
 Revocation, remapping or a different cap revision invalidates the old
 decision even if the same display names and profile later return.
 
+### Hosting recovery
+
+The same checks protect an idle permit when the registered PHP or HTTP
+listener probe exceeds its `systemd-run` deadline. The controller withdraws
+the permit immediately. Only an authorized generation without a run marker
+or remaining worker can produce a settled `readiness-lost` receipt for this
+timeout. Its digest covers the old terminal record and the original
+decision. A generic timeout, an identity mismatch, a stale `active`
+receipt or an interrupted probe during execution cannot use this path.
+
+For a running site with a verified new MariaDB invocation on the same
+boot, Core uses project-scoped restart reconciliation before rebinding
+PHP. If an interrupted run is still settling, the normal reconciliation
+loop can finish its drain before the first hosting restart attempt.
+Issuance of a permit with MariaDB selected also requires the live PHP
+socket to match the verified server socket. A socket change alone in
+the same MariaDB invocation does not qualify as a service restart.
+The [controller tests](../tests/test_paperclip_restart.py) cover the
+timeout, delayed Native cleanup, changed checkout and revocation.
+
 ## Controller interface
 
 The installed root controller accepts `set-paperclip-project-cap PROJECT

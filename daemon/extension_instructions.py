@@ -226,6 +226,8 @@ def registered(core, *, identities=False):
     for slug, data in state.items():
         if not core.SLUG.fullmatch(slug) or not isinstance(data, dict) or data.get('path') != str(root / slug):
             continue
+        if 'deletion' in data:
+            continue
         identifier = data.get('project_id')
         if identifier is None and identities:
             identifier = data['project_id'] = core.new_project_id(state)

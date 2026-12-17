@@ -2,25 +2,51 @@
 
 Use a project-only package for source and project data, a database dump for database-only recovery, or a full WSL export for the entire environment. Store backups securely, preferably on a separate encrypted drive.
 
-## 1. Database backup
+## 1. Backup and restore a managed MariaDB project
 
-In Ubuntu, replace `my-project` with the project's slug:
+Use the same commands for a project on TCP or an isolated Laravel project using a Unix socket. Run these commands in Ubuntu from the trusted checkout matching the installed Core. Use the configured developer's ordinary account with `sudo`. Replace `my-project` with the project slug. MariaDB must already be running. The commands never start a second server or enable a stopped service.
+
+### Save the database
+
+Pause schema changes. For nontransactional tables pause all writers too. Allow enough space for the compressed archive, working copies of uncompressed SQL and a trial schema on this server.
 
 ```bash
 cd ~/projects/devstack-source
 sudo bash scripts/backup-project-db.sh my-project
 ```
 
-The script creates a compressed SQL dump and SHA-256 checksum under `~/devstack-backups`. Pause schema-changing operations during the backup.
+The helper checks the registration, generated identifiers, isolated reservation where applicable, database login and grant scope. It runs the standard [MariaDB dump utility](https://mariadb.com/docs/server/clients-and-utilities/backup-restore-and-import-clients/mariadb-dump) over the verified server socket with a consistent transaction, routines, events, triggers and binary data. It writes the archive and `.sha256` under `~/devstack-backups` with mode `0600` in a `0700` directory. Keep both files together on protected storage. Record the displayed **trusted SHA-256** independently of the files. A matching sidecar alone does not establish who made a dump.
 
-Verify a trusted dump by restoring it into a temporary database:
+The archive holds application data and an identity header. Keep the project's configuration and any keys needed to decrypt data separately. The backup excludes credentials, SQL grants and Paperclip access decisions.
+
+### Rehearse a trusted backup
+
+Use the exact archive path from the previous command. Optionally add a table name after the path to require a nonempty table.
 
 ```bash
 sudo bash scripts/verify-project-db-backup.sh \
   ~/devstack-backups/my-project-YYYYMMDDTHHMMSSZ-XXXXXXXX.sql.gz
 ```
 
-Use the actual filename reported by the backup command. An optional second argument names a table to check for restored rows. Run verification only on trusted dumps: SQL executes with local database administrator privileges.
+The rehearsal checks the checksum, imports a pinned copy into a new temporary schema under a temporary account restricted to that schema, and inspects objects, row counts and [table checksums](https://mariadb.com/docs/server/reference/sql-statements/table-statements/checksum-table). Only this copy substitutes the temporary principal for managed object definers. Cleanup drops the temporary account and schema. SQL from the archive is never sent as the MariaDB administrator. Use only your own trusted dumps. A compatible older archive can be rehearsed without a registration header.
+
+### Replace the contents of the same registered database
+
+**This operation replaces the project's current SQL data.** Stop writers, including application requests, queue workers, schedulers and CLI jobs. Close GUI connections. End agent executions, withdraw project access and confirm settlement. The CLI checks the target project, local sessions, SQL connections and registration under the existing operation lock. New SQL clients can still connect during replacement. Keep traffic and background writers paused until you finish verification.
+
+Use the archive and trusted checksum recorded when the backup was made. Repeat the slug to confirm replacement.
+
+```bash
+sudo bash scripts/restore-project-db.sh my-project \
+  ~/devstack-backups/my-project-YYYYMMDDTHHMMSSZ-XXXXXXXX.sql.gz \
+  --confirm my-project --sha256 "$trusted_sha256"
+```
+
+For isolated projects with views, stored routines, triggers or other extended objects, append `--owner` and enter the project's dedicated MariaDB owner password at the terminal prompt. The application and agents keep their existing permissions. Ordinary projects use their existing project account. Restore requires compatible SQL, object definers belonging to the selected account and simple object names using letters, digits, underscores, dollar signs or hyphens. Cross-schema foreign keys and events with an active scheduler require separate review. The in-place operation rejects a different registration even when the slug is reused. Older dumps without the registration header need a separately reviewed migration.
+
+Before changing the target, the helper rehearses the selected archive, saves another backup of the current data, rehearses that safety snapshot and compares it with the live database. Record the safety path and checksum. It then replaces the objects within the existing schema under the project-scoped account and compares object names, types, row counts and table checksums with the rehearsal. Verify your application's own read paths and migrations before allowing writers or granting agent access again.
+
+MariaDB DDL spans multiple commits. If import or comparison fails, the helper attempts to restore the verified safety snapshot and reports whether recovery succeeded. If the machine or database stopped or recovery was inconclusive, keep writers stopped. Check server availability, the original project registration and the saved safety snapshot. Rehearse that snapshot and retry with its own path and recorded checksum. An abrupt shutdown may leave a temporary verification schema or user. Resolve uncertain ownership with the administrator before removing anything.
 
 ## 2. Project-only backup and restore (Laravel + SQLite)
 
@@ -105,7 +131,7 @@ wsl --terminate DevStackRestoreCheck
 
 Verify files, project data and service startup before using a restored environment.
 
-For a database-only restore, verify the dump, take a fresh backup of the target database and restore to the reviewed target schema. Preserve the managed database accounts and project configuration.
+For a database-only restore, use the [project recovery procedure](#1-backup-and-restore-a-managed-mariadb-project).
 
 Full exports contain credentials, project files and CA private keys. Keep them confidential.
 

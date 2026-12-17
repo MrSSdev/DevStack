@@ -118,7 +118,6 @@ def registration(cfg, registry, slug):
         if (not isinstance(owner, str) or not PROJECT_ID.fullmatch(owner) or not spec['isolated']
                 or record.get('engine') != 'laravel' or spec['webroot'] != 'public'
                 or settings.get('https') is not True or settings.get('database') is not True
-                or settings.get('local_mail', False) is not False
                 or settings.get('overrides') or settings.get('extra_locations')):
             raise ValueError('Invalid registered isolated MariaDB hosting')
         spec['isolated_database'] = True

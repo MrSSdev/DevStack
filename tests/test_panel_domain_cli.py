@@ -29,6 +29,7 @@ class PanelDomainCliTests(unittest.TestCase):
         installers.mkdir()
         shutil.copyfile(ROOT / 'framework-installers/common.py', installers / 'common.py')
         shutil.copyfile(ROOT / 'daemon/managed_services.py', self.daemon / 'managed_services.py')
+        shutil.copyfile(ROOT / 'daemon/project_removal.py', self.daemon / 'project_removal.py')
 
         # Use the actual entry point, flags, probe/refresh dispatch and import
         # logic. Rebase only fixed filesystem paths/owner to fixture values;

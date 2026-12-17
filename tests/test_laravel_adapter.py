@@ -222,8 +222,13 @@ class LaravelAdapterTests(unittest.TestCase):
         self.assertIn("DATABASE_URL=null\n", rewritten)
         self.assertNotIn("/ignored.sock", rewritten)
         self.assertEqual(rewritten.count("DB_SOCKET="), 1)
+        mail = environment_values({**settings, "local_mail":True})
+        self.assertEqual(mail["DB_SOCKET"], values["DB_SOCKET"])
+        self.assertEqual((mail["MAIL_MAILER"], mail["MAIL_HOST"], mail["MAIL_PORT"]),
+                         ("smtp", "127.0.0.1", "1025"))
         for override in ({"db_user":"isuother"}, {"db_socket":"/tmp/alternate.sock"},
-                         {"database_transport":"tcp"}, {"local_mail":True}, {"url":"http://demo.test"}):
+                         {"database_transport":"tcp"}, {"local_mail":1}, {"url":"http://demo.test"},
+                         {"local_mail":True, "mail_host":"elsewhere.test"}):
             with self.assertRaises(AdapterError):
                 environment_values({**settings, **override})
         ordinary = environment_values({"url":"https://demo.test", "db_name":"devdemo1",

@@ -46,6 +46,10 @@ class LifecycleError(RuntimeError):
     pass
 
 
+class EndpointProbeTimeout(LifecycleError):
+    """A registered listener probe did not return before the client's deadline."""
+
+
 class StartError(LifecycleError):
     def __init__(self, component: str, rolled_back: bool):
         self.component = component
@@ -150,10 +154,15 @@ raise SystemExit(0)
         # The installed daemon is restricted by systemd. Have PID 1
         # select the fixed socket peer before applying NoNewPrivileges,
         # just as it does for the daemon's developer-identity workers.
-        result = run([SYSTEMD_RUN, '--quiet', '--wait', '--pipe', '--collect',
-                      '--uid=' + account.pw_name, '--service-type=exec',
-                      '--property=NoNewPrivileges=yes', '--property=RuntimeMaxSec=5s',
-                      *args])
+        try:
+            result = run([SYSTEMD_RUN, '--quiet', '--wait', '--pipe', '--collect',
+                          '--uid=' + account.pw_name, '--service-type=exec',
+                          '--property=NoNewPrivileges=yes', '--property=RuntimeMaxSec=5s',
+                          *args])
+        except subprocess.TimeoutExpired as exc:
+            if cleanup:
+                raise
+            raise EndpointProbeTimeout('Private endpoint probe timed out: ' + component.kind) from exc
     else:
         result = run(['/usr/bin/setpriv', '--reuid=' + str(account.pw_uid),
                       '--regid=' + str(account.pw_gid), '--init-groups',

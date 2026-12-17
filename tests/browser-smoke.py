@@ -293,11 +293,14 @@ class BrowserAcceptance(unittest.TestCase):
         expect(form).to_be_visible()
         form.get_by_role('textbox',name='Nazwa projektu',exact=True).fill(slug)
         form.get_by_role('combobox',name='Framework',exact=True).select_option('laravel')
-        form.get_by_role('combobox',name='Baza danych',exact=True).select_option('isolated-mariadb')
+        database = form.get_by_role('combobox',name='Baza danych',exact=True)
+        expect(database.locator('option')).to_have_text(['SQLite', 'MariaDB'])
+        database.select_option('mariadb')
         auto_ssl = form.get_by_role('switch',name='Włącz Auto SSL',exact=True)
         if not auto_ssl.is_checked():
             auto_ssl.click()
         expect(auto_ssl).to_be_checked()
+        form.get_by_role('checkbox', name='Lokalna poczta testowa', exact=True).check()
         submit = form.get_by_role('button',name='Utwórz projekt',exact=True)
         # Framework selection reloads the installed starter-kit choices. Wait
         # on the real form's readiness, not the duplicate header submit.
@@ -306,6 +309,8 @@ class BrowserAcceptance(unittest.TestCase):
             submit.click()
         response = sent.value
         self.assertEqual(response.status, 200)
+        self.assertEqual(response.request.post_data_json['database'], 'mariadb')
+        self.assertNotIn('database_transport', response.request.post_data_json)
         result = response.json()
         self.assertTrue(result['ok'])
         expected_job = result['result']['job_id']
@@ -326,6 +331,7 @@ class BrowserAcceptance(unittest.TestCase):
             return next(p for p in current['projects'] if p['slug'] == target)
 
         project = installed(expected_job, slug)
+        self.assertIs(project['local_mail'], True)
         self.assertEqual((project['isolated_database'], project['isolated_https'], project['engine_status']),
                          (True, True, 'ready'))
         self.assertNotIn('isolated_database_owner', project)
@@ -506,6 +512,13 @@ with pilot.registry_lock():
     $pdo->exec('INSERT INTO devstack_fpm_acceptance VALUES (73)');
     if ((int) $pdo->query('SELECT v FROM devstack_fpm_acceptance')->fetchColumn() !== 73) { abort(500); }
     $pdo->exec('DROP TEMPORARY TABLE devstack_fpm_acceptance');
+    if (request()->boolean('mail')) {
+        if (config('mail.default') !== 'smtp' || config('mail.mailers.smtp.host') !== '127.0.0.1' ||
+            (int) config('mail.mailers.smtp.port') !== 1025) { abort(500); }
+        \Illuminate\Support\Facades\Mail::raw('DevStack mail and MariaDB', static function ($message) {
+            $message->to('acceptance@example.test')->subject('__FIXTURE_ROUTE__');
+        });
+    }
     return 'ISOLATED_LARAVEL_DB=PASS';
 });
 """).replace('__FIXTURE_ROUTE__', route).encode()
@@ -515,11 +528,12 @@ with pilot.registry_lock():
             self.assertTrue(original.startswith(b'<?php') and b'?>' not in original and len(original) < (1 << 20))
             file.write(code)
             file.flush()
-            def assert_pdo_inside_fpm():
+            def assert_pdo_inside_fpm(*, mail=False):
                 # Match normal Laravel's public/index.php route, not a second
                 # PHP file. Standard local CA, host, and no redirect fallback.
                 page = subprocess.run(['/usr/bin/curl','--silent','--show-error','--fail','--max-time','15',
-                                       '--resolve',name+':443:127.0.0.1','https://' + name + '/' + route],
+                                       '--resolve',name+':443:127.0.0.1','https://' + name + '/' + route +
+                                       ('?mail=1' if mail else '')],
                                       capture_output=True, check=True, timeout=16)
                 self.assertTrue(page.stdout == b'ISOLATED_LARAVEL_DB=PASS',
                                 'Isolated Laravel FPM did not run the scoped MariaDB probe')
@@ -595,7 +609,9 @@ with pilot.registry_lock():
             self.assertRegex(before, r'^[0-9a-f]{32}$')
             self.assertRegex(core, r'^[0-9a-f]{32}$')
             try:
-                assert_pdo_inside_fpm()
+                assert_pdo_inside_fpm(mail=True)
+                self.wait_total(1)
+                self.assertEqual(mailpit()['messages'][0]['Subject'], route)
                 stop_database()
                 self.assertIn(http_status(), (b'500', b'502', b'503', b'504'),
                               'Registered FPM must not succeed while the optional endpoint is down')
@@ -654,9 +670,57 @@ with pilot.registry_lock():
         final_counts, retained = fixture('retained')
         self.assertTrue(retained == digest, 'Legacy installer changed the retained claim')
         self.assertEqual(final_counts, recovered)
+        # A failed installer never owns the pre-existing directory. Its
+        # verified SQL reservation can be reconciled separately, even after
+        # an unrelated successful scaffold has replaced the current job.
+        cleanup = ['/usr/bin/sudo', '-n', '/usr/bin/python3', '-ISB',
+                   '/opt/devstack/scripts/cleanup-failed-db.py', failed]
+        preview = subprocess.run(cleanup, capture_output=True, text=True, timeout=30, check=True)
+        release = re.search(r'--confirm ([a-f0-9]{64})\s*$', preview.stdout)
+        self.assertIsNotNone(release)
+        refused = subprocess.run([*cleanup, '--confirm', 'invalid'], capture_output=True, timeout=30)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(fixture('retained')[1], digest)
+        subprocess.run([*cleanup, '--confirm', release[1]], capture_output=True, check=True, timeout=60)
+        self.assertFalse(os.path.lexists(occupied))
+        self.assertNotEqual(subprocess.run(cleanup, capture_output=True, timeout=30).returncode, 0)
+
+        # The stopped pair and its files belong only to this random project
+        # on a disposable runner. A stale revision or missing file consent
+        # must leave both the project and directory intact.
+        def projects():
+            return {p['slug']: p for p in self.context.request.get(BASE + '/api/state').json()['result']['projects']}
+
+        revision = projects()[slug]['deletion_revision']
+        self.assertRegex(revision, '^[0-9a-f]{64}$')
+        payload = dict(slug=slug, confirmation=slug, delete_database=True, delete_files=True,
+                       confirm_files=slug, deletion_revision=revision)
+        stale = ('f' if revision[0] != 'f' else 'e') + revision[1:]
+        for invalid in (dict(payload, confirm_files=''), dict(payload, deletion_revision=stale)):
+            self.assertFalse(self.post('/api/projects/delete', invalid).json()['ok'])
+            self.assertEqual(projects()[slug]['deletion_revision'], revision)
+            self.assertTrue(routes.is_file())
+        self.goto('project/' + slug)
+        self.page.get_by_role('button', name='Usuń projekt z DevStack', exact=True).click()
+        self.page.get_by_role('checkbox', name=re.compile('Potwierdzam trwałe usunięcie bazy MariaDB')).check()
+        self.page.get_by_role('checkbox', name=re.compile('Usuń trwale cały katalog')).check()
+        self.page.get_by_label('Wpisz identyfikator projektu ' + slug, exact=True).fill(slug)
+        remove = self.page.get_by_role('button', name='Usuń projekt i pliki', exact=True)
+        expect(remove).to_be_disabled()
+        self.page.get_by_label('Aby usunąć pliki, wpisz ponownie ' + slug, exact=True).fill(slug)
+        with self.page.expect_response(lambda r:r.url == BASE + '/api/projects/delete', timeout=60_000) as sent:
+            remove.click()
+        self.assertEqual(sent.value.request.post_data_json, payload)
+        self.assertTrue(sent.value.json()['ok'])
+        expect(self.page).to_have_url(BASE + '/#/projects')
+        self.assertFalse(os.path.lexists(root))
+        after = projects()
+        self.assertNotIn(slug, after)
+        self.assertIn(legacy, after)
+        self.assertTrue(self.post('/api/projects/test-db', {'slug':legacy}).json()['ok'])
 
     def test_01_real_project_and_all_views(self):
-        response = self.post('/api/projects', dict(slug='browser-fixture', name='Browser fixture', domain='browser-fixture.test', webroot='public', database=True, https=True, local_mail=True, engine='none', starter_kit='none', installer_options={}))
+        response = self.post('/api/projects', dict(slug='browser-fixture', name='Browser fixture', domain='browser-fixture.test', webroot='public', database='mariadb', https=True, local_mail=True, engine='none', starter_kit='none', installer_options={}))
         self.assertEqual(response.status, 200, response.text())
         # Simulate an existing manually provisioned project with actual Composer
         # installed-metadata format. The installed daemon reads it as this user.
@@ -721,7 +785,7 @@ with pilot.registry_lock():
         self.page.locator('main button').filter(has_text='Browser fixture').click()
         expect(editor).to_have_value(expected_rules)
         long_slug='long-'+'a'*35
-        response=self.post('/api/projects',dict(slug=long_slug,name='A'*70,domain=long_slug+'.test',webroot='public',database=False,https=False,local_mail=False,engine='none',starter_kit='none',installer_options={}))
+        response=self.post('/api/projects',dict(slug=long_slug,name='A'*70,domain=long_slug+'.test',webroot='public',database='none',https=False,local_mail=False,engine='none',starter_kit='none',installer_options={}))
         self.assertEqual(response.status,200,response.text())
         # This second layout fixture was created outside the browser UI.
         # Its PHP-FPM pool is activated by a deferred reload. A background

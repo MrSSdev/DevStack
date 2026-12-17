@@ -232,8 +232,7 @@ def environment_values(settings: Any) -> dict[str, str]:
         raise AdapterError("Invalid application configuration.")
     isolated_db = "database_transport" in settings
     if isolated_db and (settings["database_transport"] != "isolated-unix"
-                        or not settings["url"].startswith("https://")
-                        or settings.get("local_mail", False) is not False):
+                        or not settings["url"].startswith("https://")):
         raise AdapterError("Invalid isolated database configuration.")
     local_mail = settings.get("local_mail", False)
     if not isinstance(local_mail, bool):
@@ -256,8 +255,7 @@ def environment_values(settings: Any) -> dict[str, str]:
             if not (re.fullmatch(r"iso[a-z0-9]{1,29}", settings["db_name"])
                     and settings["db_user"] == "isu" + settings["db_name"][3:]):
                 raise AdapterError("Invalid isolated database configuration.")
-            # This opt-in profile has one stock socket, not a configurable
-            # address or a TCP fallback. Override stale dotenv URL defaults.
+            # Use only the verified socket. Override stale dotenv URL defaults.
             values.update(DB_HOST="localhost", DB_SOCKET="/run/mysqld/mysqld.sock",
                           DB_URL="null", DATABASE_URL="null")
     return values

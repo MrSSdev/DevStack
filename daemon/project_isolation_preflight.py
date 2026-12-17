@@ -72,6 +72,8 @@ def project_spec(config, registry, slug):
     if config.get('projects_dir') != str(base):
         raise ValueError('Invalid configured project root')
     project = registry.get(slug)
+    if isinstance(project, dict) and 'deletion' in project:
+        raise ValueError('Usuwanie projektu jest w toku.')
     if not isinstance(project, dict) or project.get('path') != str(base / slug):
         raise ValueError('Project is not registered at its canonical path')
     domain = project.get('domain')

@@ -24,7 +24,7 @@ spec.loader.exec_module(d)
 class EngineJobTests(unittest.TestCase):
     def create_installer_project(self, *, database=False, https=True, failure=None, backend_error=None,
                                  isolated_mariadb=False, scaffold_failure=None, share=False, git_result=None,
-                                 github=None):
+                                 github=None, logical=False, local_mail=False):
         slug = "demo"
         neighbor = {"project_id": "a" * 32, "engine_status": "ready"}
         tool = {"installed": "5.33.0", "starter_kits": [{"id": "none", "label": "Blade"}],
@@ -37,6 +37,7 @@ class EngineJobTests(unittest.TestCase):
                 return stack.enter_context(patch.object(module, name, **options))
 
             def start_engine_phase(job, state, action, args, message, settings=None):
+                self.assertIs(settings.get('local_mail', False), local_mail)
                 self.assertNotIn('local_git', job['request'])
                 self.assertNotIn('local_git', settings)
                 self.assertNotIn('github', job['request'])
@@ -53,6 +54,7 @@ class EngineJobTests(unittest.TestCase):
 
             def registration(_cfg, state, slug):
                 record = state[slug]
+                self.assertIs(record["local_mail"], local_mail)
                 self.assertEqual(record["project_id"], record["isolation_id"])
                 if isolated_mariadb:
                     self.assertIn("isolated_database_owner", record)
@@ -77,6 +79,7 @@ class EngineJobTests(unittest.TestCase):
             use(d, "engine_tool_status", return_value=tool)
             use(d, "start_engine_phase", side_effect=start_engine_phase)
             use(d, "require_mariadb_available")
+            use(d, "mailpit_status", return_value="active")
             if isolated_mariadb:
                 import project_isolation_preflight as preflight
                 witness = ['a1b23456-aaaa-bbbb-cccc-a123456789ab', 'b'*32, 436, 21, 7342]
@@ -120,7 +123,8 @@ class EngineJobTests(unittest.TestCase):
             use(d.managed_services, "action_pending", return_value=False)
             use(pilot, "registry_lock", return_value=nullcontext())
             use(pilot, "registration", side_effect=registration)
-            backend_check = use(pilot, "require_backend", side_effect=backend_error)
+            backend_check = use(pilot, "require_backend", side_effect=(
+                [None, pilot.UnsupportedIsolationBackend("backend lost")] if failure == "backend lost" else backend_error))
             pair_for = use(pilot, "pair_for")
             pair = pair_for.return_value
             pair.php.endpoint = root / 'php' / 'sockets' / 'php.sock'
@@ -135,6 +139,10 @@ class EngineJobTests(unittest.TestCase):
 
             payload = {"slug": slug, "name": "Demo", "domain": "demo.test", "webroot": "public",
                        "database": database, "https": https, "engine": "laravel", "starter_kit": "none"}
+            if logical:
+                payload["database"] = driver
+            if local_mail:
+                payload["local_mail"] = True
             def setup_git(slug, *, initialize):
                 self.assertTrue(initialize)
                 self.assertEqual(d.read_json(d.STATE_FILE)[slug]['engine_status'], 'ready')
@@ -142,6 +150,7 @@ class EngineJobTests(unittest.TestCase):
             import project_local_git
             git = use(project_local_git, 'operate', side_effect=setup_git)
             if git_result:
+                use(d, 'require_local_git_admin')
                 payload['local_git'] = True
             if github:
                 import github_projects
@@ -150,7 +159,8 @@ class EngineJobTests(unittest.TestCase):
                 payload['github'] = dict(revision='c' * 64, repositories=[dict(id=101, access='ask')])
             if isolated_mariadb:
                 self.assertFalse(d.SECRET_FILE.exists(), "Cover a first database project with no credentials file")
-                payload['database_transport'] = 'isolated-unix'
+                if not logical:
+                    payload['database_transport'] = 'isolated-unix'
             if share:
                 import paperclip_admin
                 use(paperclip_admin, 'require_admin_mode')
@@ -168,6 +178,8 @@ class EngineJobTests(unittest.TestCase):
             source.parent.mkdir(parents=True)
             source.write_text("scaffolded source")
             receipt = {"scaffolded": True, "driver": driver, "webroot": "public", "installer_options": {}}
+            if local_mail:
+                receipt["local_mail"] = True
             if isolated_mariadb:
                 self.assertEqual(d.engine_database_record(job)['project_id'], job['project_id'])
                 receipt['database_transport'] = 'isolated-unix'
@@ -219,13 +231,13 @@ class EngineJobTests(unittest.TestCase):
             job = d.public_engine_job()
             site, link, pool = (root / f"{slug}.{suffix}" for suffix in ("site", "enabled", "pool"))
             backend_unsupported = isinstance(backend_error, pilot.UnsupportedIsolationBackend)
-            if isolated_mariadb:
+            if isolated_mariadb or share or github:
                 self.assertEqual(backend_check.call_count, 2)
             elif database or not https:
                 backend_check.assert_not_called()
             else:
                 backend_check.assert_called_once_with()
-            if (backend_error is not None and not backend_unsupported) or failure == "backend recheck":
+            if (backend_error is not None and not backend_unsupported) or failure in ("backend recheck", "backend lost"):
                 self.assertEqual(registry, {"neighbor": neighbor})
                 self.assertEqual(job["state"], "failed")
                 self.assertIn("Nie potwierdzono izolowanego HTTPS", job["message"])
@@ -361,6 +373,40 @@ class EngineJobTests(unittest.TestCase):
                 self.create_installer_project(database=True, isolated_mariadb=True, share=True, **scenario)
         self.create_installer_project(share=True)
 
+    def test_logical_database_selection_and_legacy_requests(self):
+        for choice, engine, https, expected, isolated in (
+                ('none', 'none', True, False, False), ('sqlite', 'laravel', True, False, False),
+                ('mariadb', 'none', True, True, False), ('mariadb', 'laravel', False, True, False),
+                ('mariadb', 'laravel', True, True, True), (True, 'laravel', True, True, False)):
+            resolved = d.creation_database(dict(database=choice, engine=engine, https=https))
+            self.assertIs(resolved['database'], expected)
+            self.assertEqual(resolved.get('database_transport'), 'isolated-unix' if isolated else None)
+        for invalid in (dict(database='sqlite'), dict(database='none', engine='laravel'),
+                        dict(database='mariadb', database_transport='isolated-unix'),
+                        dict(database='isolated-mariadb'), dict(database=1)):
+            with self.subTest(invalid=invalid), self.assertRaises(d.InputError):
+                d.creation_database(invalid)
+
+    def test_automatic_transport_and_independent_local_mail_opt_in(self):
+        self.create_installer_project(logical=True, local_mail=True, share=True, git_result='created',
+                                      github='ok', database=True, isolated_mariadb=True)
+        self.create_installer_project(logical=True, database=True, https=False)
+        self.create_installer_project(logical=True, local_mail=True)
+
+    def test_required_isolation_cannot_fall_back_to_shared_pool(self):
+        request = dict(slug="demo", name="Demo", domain="demo.test", database="mariadb",
+                       https=True, engine="laravel", starter_kit="none")
+        with patch.object(d, 'ensure_engine_idle'), patch.object(d, 'require_engine_auth'), \
+             patch.object(pilot, 'require_backend', side_effect=pilot.UnsupportedIsolationBackend()), \
+             patch.object(d, 'reserve_engine_database') as reserve, patch.object(d, 'write_json_atomic') as write, \
+             self.assertRaisesRegex(d.InputError, 'izolacji PHP'):
+            d.create(request)
+        reserve.assert_not_called()
+        write.assert_not_called()
+        self.create_installer_project(logical=True, failure="backend lost", database=True, isolated_mariadb=True)
+        self.create_installer_project(logical=True, failure="backend lost", share=True)
+        self.create_installer_project(logical=True, failure="backend lost", git_result='created', github='ok')
+
     def test_local_git_only_after_publication_and_before_paperclip(self):
         for scenario in ({'git_result': 'created'}, {'git_result': 'conflict'},
                          {'git_result': 'created', 'failure': 'startup'},
@@ -380,6 +426,42 @@ class EngineJobTests(unittest.TestCase):
         for case in ('confirmed', 'uid', 'pin', 'job', 'phase', 'identity', 'legacy-record', 'unit', 'uncertain'):
             with self.subTest(case=case):
                 self.create_installer_project(database=True, isolated_mariadb=True, scaffold_failure=case)
+
+    def test_database_probe_timeout_retries_only_before_restarting_hosting(self):
+        import project_isolation_preflight as preflight
+        import project_lifecycle as lifecycle
+
+        slug, key = 'demo', 'a' * 32
+        witness = ['a1b23456-aaaa-bbbb-cccc-a123456789ab', 'b' * 32, 436, 21, 7342]
+        state = {slug: dict(project_id=key, isolated_database_owner='e' * 32, engine_status='ready')}
+        self.enterContext(patch.object(preflight, 'read_control_json', return_value=state))
+        self.enterContext(patch.object(d, 'engine_busy', return_value=False))
+        self.enterContext(patch.object(d.managed_services, 'action_pending', return_value=False))
+        self.enterContext(patch.object(d, '_isolated_mariadb_pin', side_effect=lambda **_: nullcontext((71, witness))))
+        self.enterContext(patch.object(d, '_registered_isolated_database'))
+        self.enterContext(patch.object(pilot, 'registered', return_value=({}, key, None)))
+        self.enterContext(patch.object(d, 'project_host_configs', return_value=('', 'canonical', '')))
+        self.enterContext(patch.object(d, 'isolated_route_matches', return_value=True))
+        root = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(d, 'legacy_fpm_socket', return_value=root / 'legacy'))
+        pair = self.enterContext(patch.object(pilot, 'pair_for')).return_value
+        pair.status.side_effect = [lifecycle.EndpointProbeTimeout('php'), 'running']
+        self.enterContext(patch.object(d, '_recorded_project_fpm_socket',
+                                       return_value=[witness[0], 'c' * 32, 427, 21, 7324]))
+        revoke = self.enterContext(patch.object(d, 'revoke_executor_sessions'))
+        check = self.enterContext(patch.object(d, '_require_project_fpm_database',
+                                               side_effect=lifecycle.EndpointProbeTimeout('http')))
+
+        snapshot = {}
+        d.recover_registered_mariadb_sites(snapshot)
+        revoke.assert_not_called()
+        pair.restart.assert_not_called()
+        d.recover_registered_mariadb_sites(snapshot)
+        d.recover_registered_mariadb_sites(snapshot)
+        self.assertEqual(pair.status.call_count, 2)
+        revoke.assert_called_once_with(key, database_restart=True)
+        pair.restart.assert_called_once_with()
+        check.assert_called_once_with(slug, key, witness)
 
     def test_cold_database_pair_requires_changed_boot_and_durable_run_intent(self):
         import project_isolation_preflight as preflight
@@ -456,7 +538,7 @@ class EngineJobTests(unittest.TestCase):
             pair.start.side_effect = launch
             d.recover_registered_mariadb_sites({})
             pair.start.assert_called_once_with()
-            revoke.assert_called_once_with(key)
+            revoke.assert_called_once_with(key, database_restart=False)
             self.assertEqual(d.read_json(d.STATE_FILE)['neighbor'], {'engine_status': 'ready'})
             pair.status.return_value = 'stopped'
             d.recover_registered_mariadb_sites({})  # Core restarted in the same boot

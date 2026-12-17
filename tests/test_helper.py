@@ -734,7 +734,7 @@ class ValidationTests(unittest.TestCase):
              patch.object(d, 'engine_database_record', return_value=reservation) as lookup, \
              patch.object(d, '_isolated_mariadb_pin', return_value=nullcontext((71, reservation['socket_witness']))) as pin:
             for a_job, bound in ((no_opt_in, project), (job, 'a'*32),
-                                 ({**job, 'request':{**job['request'], 'local_mail':True}}, project)):
+                                 ({**job, 'request':{**job['request'], 'local_mail':1}}, project)):
                 with self.assertRaises(d.InputError):
                     d._stage_isolated_database_owner(a_job, bound)
             lookup.assert_not_called()
@@ -764,6 +764,11 @@ class ValidationTests(unittest.TestCase):
              patch.object(d, 'SECRET_FILE', credential_file):
             self.assertEqual(d._registered_isolated_database(slug, project_id=project),
                              {key:val for key, val in secret.items() if key != 'password'})
+            entry['local_mail'] = 1
+            with self.assertRaises(ValueError):
+                d._registered_isolated_database(slug, project_id=project)
+            entry['local_mail'] = True
+            d._registered_isolated_database(slug, project_id=project)
             entry['isolation_publish_pending'] = True
             with self.assertRaisesRegex(ValueError, 'not ready'):
                 d._registered_isolated_database(slug, project_id=project)
@@ -823,24 +828,34 @@ class ValidationTests(unittest.TestCase):
             stack.enter_context(patch.object(d.os.path,'lexists',return_value=False))
             for name,value in replacements.items(): stack.enter_context(patch.object(d,name,return_value=value))
             stack.enter_context(patch.object(d,'_isolated_mariadb_pin',pin))
-            revoke=stack.enter_context(patch.object(d,'revoke_executor_sessions'))
+            sessions = unittest.mock.Mock()
+            sessions.ERRORS = (ValueError,)
+            stack.enter_context(patch.dict('sys.modules', {'project_executor_sessions':sessions}))
             require=stack.enter_context(patch.object(d,'_require_project_fpm_database'))
             snapshot={}
             for _ in range(2): d.recover_registered_mariadb_sites(snapshot)
             pair.restart.assert_called_once_with()
             pair.start.assert_not_called()
-            revoke.assert_called_once_with(project)
+            sessions.reconcile.assert_called_once_with(project_id=project, restart=True)
             require.assert_called_once_with(slug,project,after)
+            sessions.reconcile.reset_mock()
+            pair.reset_mock()
+            # A different socket without a new service invocation does not
+            # prove a MariaDB restart and must not preserve the old decision.
+            after[1] = before[1]
+            d.recover_registered_mariadb_sites({})
+            sessions.reconcile.assert_called_once_with(project_id=project, revoke=True)
+            after[1] = '6'*32
             for status in ('stopped', 'degraded'):
                 with self.subTest(status=status):
                     pair.reset_mock()
-                    revoke.reset_mock()
+                    sessions.reconcile.reset_mock()
                     require.reset_mock()
                     pair.status.return_value = status
                     d.recover_registered_mariadb_sites({})
                     pair.start.assert_not_called()
                     pair.restart.assert_not_called()
-                    revoke.assert_not_called()
+                    sessions.reconcile.assert_not_called()
                     require.assert_not_called()
 
     def test_isolated_db_pending_fpm_will_not_mount_for_mismatched_birth_credential(self):
