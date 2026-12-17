@@ -58,7 +58,10 @@ def main():
     if status != b'fresh\n':
         if b'Paperclip already provisioned' not in status:
             raise SystemExit('Unknown preflight result.')
-        print('Tools · Verified existing Paperclip installation.')
+        # A Tools uninstall preserves Paperclip. Restore a missing Tools
+        # release through the ordinary installer, without touching its owner.
+        run('/bin/bash', HERE.parent / 'install.sh', *sys.argv[1:])
+        print('Tools · Existing Paperclip enrollment preserved.')
         return
     run('/bin/bash', HERE.parent / 'install.sh', *sys.argv[1:])
     if '--with-deps' in sys.argv:

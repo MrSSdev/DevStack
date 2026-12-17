@@ -28,8 +28,11 @@ and open https://paperclip.local as `paperclip@devstack.local`. Create the
 first organization there. In DevStack, refresh the organization list and
 select it when sharing a project. No project is shared automatically.
 
+The dependency option installs the PostgreSQL client for readiness checks.
+The private server accepts connections through its own Unix socket only.
 On an existing machine use the normal Tools update. The optional setup
-verifies a completed installation without replacing its owner. It refuses to
+checks the prior enrollment and re-runs the ordinary Tools installer without
+replacing the Paperclip owner. It refuses to
 adopt a different installation. After an interrupted first install keep the
 protected state and [review the last completed step](paperclip/README.md#interruptions-and-limits)
 before retrying. Tools rollback and uninstall leave the server and its data

@@ -140,6 +140,8 @@ def preflight():
                 and workspace.stat().st_uid == 0 and not workspace.stat().st_mode & 0o022
                 and not any(workspace.iterdir()))
     if sys.argv[1] == 'install':
+        for path in ('/usr/bin/socat', '/usr/bin/nsenter', '/usr/bin/pg_isready'):
+            require(Path(path).is_file() and os.access(path, os.X_OK))
         pilot.require_backend()
     require_missing(CONFIG, DATA, TOOLS, NATIVE, SDK, NODE, CODEX, panels.PAPERCLIP_SITE,
                     ETC / 'certs/paperclip.local.pem', ETC / 'certs/paperclip.local-key.pem',

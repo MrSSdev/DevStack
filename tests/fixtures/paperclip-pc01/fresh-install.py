@@ -77,7 +77,7 @@ def install_tools(password=None):
     steps = ('Verify staged binaries and runtime', 'Close admission and prepare private service accounts',
              'Initialize private PostgreSQL', 'Start in a private network',
              'Enroll the first local owner and close signup', 'Confirm canonical browser routing',
-             'Register and confirm the Native environment', 'Verified existing Paperclip installation.')
+             'Register and confirm the Native environment', 'Existing Paperclip enrollment preserved.')
     labels = {('Tools · ' + name).encode(): name for name in steps}
     for name in ('preflight', *steps):
         for error in ('ValueError', 'OSError', 'KeyError', 'FileNotFoundError', 'PermissionError',

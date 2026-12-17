@@ -37,12 +37,18 @@ class InstallerTest(unittest.TestCase):
                         install.main()
                 else:
                     install.main()
-                run.assert_called_once_with('checked', 'preflight', stdout=install.subprocess.PIPE)
+                self.assertEqual(run.call_args_list[0].args, ('checked', 'preflight'))
+                if result == b'unknown':
+                    self.assertEqual(run.call_count, 1)
+                else:
+                    self.assertEqual(run.call_count, 2)
+                    self.assertEqual(run.call_args_list[1].args[1].name, 'install.sh')
 
     def test_scoped_bootstrap(self):
         deploy.units()
         core = self.home / deploy.UNITS['core']
         self.assertIn('PAPERCLIP_DEVSTACK_NATIVE_SLOTS=2', core.read_text())
+        self.assertIn('pg_isready -q -t 2 -h /run/paperclip-sdk-check-db -p 17432', core.read_text())
         self.assertIn('PrivateNetwork=yes', (self.home / deploy.UNITS['db']).read_text())
         self.assertNotIn('@PG@', (self.home / deploy.UNITS['db']).read_text())
         for role in ('core', 'tls'):

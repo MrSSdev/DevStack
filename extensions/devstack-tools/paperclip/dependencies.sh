@@ -9,7 +9,7 @@ apt_install() {
 }
 sudo -- apt-get -o Acquire::Retries=3 update
 apt_install build-essential pkgconf libssl-dev rsync git curl openssl xz-utils ca-certificates \
-  mawk socat iproute2 nftables libcap2-bin util-linux
+  mawk socat iproute2 nftables libcap2-bin util-linux postgresql-client
 version="$(dpkg-query -W -f='${Version}' bubblewrap 2>/dev/null || true)"
 if [[ -z $version ]] || ! dpkg --compare-versions "$version" ge 0.13.1; then
   candidate="$(LC_ALL=C apt-cache policy bubblewrap | awk '/Candidate:/ {print $2}')"
