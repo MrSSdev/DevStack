@@ -979,7 +979,7 @@ def change_project_isolation(slug: str, *, activate: bool) -> dict[str, Any]:
     state = read_json(STATE_FILE)
     project = state[slug]
     if not activate and 'isolated_database_owner' in project:
-        raise InputError('Projekt z izolowana MariaDB nie moze przejsc do wspoldzielonej puli PHP.')
+        raise InputError('Projekt z MariaDB wymaga izolacji PHP.')
     ordinary, isolated, legacy_pool = project_host_configs(slug, project, project_id)
     if project.get('agent_grants'):
         raise InputError('Najpierw cofnij wszystkie uprawnienia agentow projektu.')
@@ -1497,7 +1497,7 @@ def create_environment(data: dict[str, Any], *, prepared_db: tuple[str, str, str
     if not selected_db and 'database_transport' in data:
         raise InputError('Izolowana MariaDB wymaga rezerwacji oficjalnego instalatora.')
     if selected_db and (not auto_isolate or prepared_db is not None or isolated_job.get('request') != data):
-        raise InputError('Niespojna rezerwacja projektu z izolowana MariaDB.')
+        raise InputError('Niespójna rezerwacja MariaDB dla projektu.')
     cfg = config()
     slug = check_slug(data.get('slug'))
     name = check_name(data.get('name'))
@@ -1512,7 +1512,7 @@ def create_environment(data: dict[str, Any], *, prepared_db: tuple[str, str, str
     https = data.get('https') is True
     state = read_json(STATE_FILE)
     if os.path.lexists(_held_database_path(slug)):
-        raise InputError('Ten projekt ma zachowana rezerwacje izolowanej MariaDB.')
+        raise InputError('Ten projekt ma zachowaną rezerwację MariaDB.')
     if selected_db:
         from project_isolation_preflight import read_control_json
         secrets_state = read_control_json(SECRET_FILE, confidential=True, missing_ok=True)
@@ -1521,7 +1521,7 @@ def create_environment(data: dict[str, Any], *, prepared_db: tuple[str, str, str
     if slug in state or any(p.get('domain') == domain for p in state.values()):
         raise InputError('Projekt lub domena juz istnieje.')
     if isinstance(secrets_state.get(slug), dict) and 'reservation_id' in secrets_state[slug]:
-        raise InputError('Ten projekt ma zachowane poswiadczenia izolowanej MariaDB.')
+        raise InputError('Ten projekt ma zachowane poświadczenia MariaDB.')
     staged_owner = staged_credential = None
     if selected_db:
         project_id = isolated_job.get('project_id')
@@ -1682,7 +1682,7 @@ def test_project_database(data: dict[str, Any]) -> dict[str, str]:
     if result.strip() != '1':
         raise RuntimeError('MariaDB nie zwrocila oczekiwanej wartosci testowej.')
     if isolated_owner is not None:
-        return {'message': 'MariaDB: gniazdo izolowanego PHP, zapis i odczyt danych dzialaja poprawnie.'}
+        return {'message': 'MariaDB działa poprawnie. Potwierdzono połączenie przez gniazdo izolowanego PHP, zapis i odczyt danych.'}
     return {'message': 'MariaDB: polaczenie TCP, zapis i odczyt danych dzialaja poprawnie.'}
 
 
@@ -2368,10 +2368,10 @@ def _stage_isolated_database_owner(job, project_id):
             or not isinstance(project_id, str) or not re.fullmatch(r'[0-9a-f]{32}', project_id)
             or job.get('project_id') != project_id
             or not isinstance(job.get('id'), str) or not re.fullmatch(r'[0-9a-f]{32}', job['id'])):
-        raise InputError('Rejestracja projektu nie dopuszcza izolowanej MariaDB.')
+        raise InputError('Rejestracja projektu nie dopuszcza MariaDB.')
     record = engine_database_record(job, confidential=True)
     if record.get('phase') != 'ready' or record.get('transport') != 'isolated-unix':
-        raise RuntimeError('Brak zakonczonej rezerwacji izolowanej MariaDB.')
+        raise RuntimeError('Brak zakończonej rezerwacji MariaDB.')
     if record.get('project_id') != project_id:
         raise RuntimeError('Rezerwacja MariaDB nalezy do innej rejestracji.')
     with _isolated_mariadb_pin(expected=record['socket_witness']):
@@ -2743,7 +2743,7 @@ def create(data: dict[str, Any]) -> dict[str, Any]:
         except (ValueError, KeyError, TypeError):
             raise InputError('Sprawdź konfigurację Paperclip.') from None
     if selected_db and not _explicit_isolated_database_request({**data, 'webroot': data.get('webroot') or 'public'}):
-        raise InputError('MariaDB w izolowanym projekcie wymaga Laravel, HTTPS i standardowej konfiguracji Nginx.')
+        raise InputError('MariaDB wymaga Laravel, HTTPS i standardowej konfiguracji Nginx.')
     ensure_engine_idle()
     if engine == 'none':
         if local_git and 'webroot' in data:
@@ -2779,7 +2779,7 @@ def create(data: dict[str, Any]) -> dict[str, Any]:
     if slug in state or any(p.get('domain') == domain for p in state.values()):
         raise InputError('Projekt lub domena juz istnieje.')
     if os.path.lexists(_held_database_path(slug)):
-        raise InputError('Ten projekt ma zachowana rezerwacje izolowanej MariaDB.')
+        raise InputError('Ten projekt ma zachowaną rezerwację MariaDB.')
     root = pathlib.Path(cfg['projects_dir']) / slug
     if root.exists() or root.is_symlink():
         raise InputError('Katalog juz istnieje. Instalator nie nadpisuje plikow.')

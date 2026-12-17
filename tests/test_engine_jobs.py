@@ -211,7 +211,7 @@ class EngineJobTests(unittest.TestCase):
                 if scaffold_failure == 'confirmed':
                     self.assertFalse(d.ENGINE_DB_FILE.exists())
                     self.assertTrue(held.read_bytes() == original)
-                    with self.assertRaisesRegex(d.InputError, 'rezerwacje'):
+                    with self.assertRaisesRegex(d.InputError, 'rezerwację MariaDB'):
                         d.create({k: v for k, v in payload.items() if k not in ('database_transport', 'paperclip')})
                 else:
                     self.assertTrue(d.ENGINE_DB_FILE.read_bytes() == original)

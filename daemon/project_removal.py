@@ -111,15 +111,37 @@ def files_worker(slug, key, expected, *, remove):
 
 def files(cfg, slug, key, expected, *, remove):
     user = pwd.getpwnam(cfg['dev_user'])
-    ensure(user.pw_uid > 0 and user.pw_gid > 0 and key and expected)
+    ensure(user.pw_uid > 0 and user.pw_gid > 0 and user.pw_dir == '/home/' + user.pw_name
+           and cfg['projects_dir'] == user.pw_dir + '/projects' and re.fullmatch('[a-f0-9]{32}', key)
+           and re.fullmatch('[a-z][a-z0-9-]{1,39}', slug) and expected)
+    # As in project_frameworks, let PID 1 apply the developer identity. The
+    # hardened daemon cannot reliably change groups in a forked child.
+    # A pending worker also excludes a concurrent retry for this registration.
+    command = [
+        '/usr/bin/systemd-run', '--quiet', '--wait', '--pipe', '--collect',
+        '--service-type=exec', '--unit=devstack-removal-' + key,
+        '--uid=' + str(user.pw_uid), '--gid=' + str(user.pw_gid),
+        '--working-directory=/', '--setenv=PATH=/usr/bin:/bin',
+        '--property=NoNewPrivileges=yes', '--property=CapabilityBoundingSet=',
+        '--property=ProtectSystem=strict', '--property=PrivateNetwork=yes',
+        '--property=PrivateDevices=yes', '--property=PrivateTmp=yes',
+        '--property=ProtectKernelTunables=yes', '--property=ProtectKernelModules=yes',
+        '--property=ProtectControlGroups=yes', '--property=RestrictSUIDSGID=yes',
+        '--property=InaccessiblePaths=-/etc/devstack -/var/lib/devstack -/var/lib/devstack-web -/run/devstack -/mnt/c',
+        '--property=PartOf=devstackd.service', '--property=TimeoutStartSec=6s',
+        '--property=TimeoutStopSec=3s', '--property=RuntimeMaxSec=75s', '--property=UMask=0077',
+    ]
+    if remove:
+        command.append('--property=ReadWritePaths=' + cfg['projects_dir'])
+    command.extend(['/usr/bin/python3', '-ISB', str(Path(__file__).resolve()),
+                    'remove' if remove else 'check', slug, key])
     try:
-        result = subprocess.run(['/usr/bin/python3', '-ISB', str(Path(__file__).resolve()),
-                                 'remove' if remove else 'check', slug, key],
-                                text=True, input=json.dumps(expected), capture_output=True,
-                                env={'LANG': 'C', 'PATH': '/usr/bin:/bin'}, cwd='/', timeout=90,
-                                user=user.pw_uid, group=user.pw_gid, extra_groups=[])
+        result = subprocess.run(command, text=True, input=json.dumps(expected), capture_output=True,
+                                env={'LANG': 'C', 'PATH': '/usr/bin:/bin'}, cwd='/', timeout=90)
     except subprocess.TimeoutExpired:
         raise ValueError('Przekroczono czas obsługi katalogu. Ponów usuwanie.') from None
+    except OSError:
+        raise ValueError('Nie można uruchomić sprawdzania katalogu projektu.') from None
     ensure(result.returncode == 0, 'Nie potwierdzono katalogu, jego praw lub montowań. Sprawdź projekt i ponów.')
 
 

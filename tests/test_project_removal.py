@@ -29,6 +29,7 @@ class RemovalTests(unittest.TestCase):
         self.project = dict(path=str(self.folder), name='Demo', project_id='a' * 32,
                             domain='demo.test', webroot='public', database=False, https=False)
         core.write_json_atomic(self.state, dict(demo=self.project))
+        self.launcher = api.files
         self.files = Mock()
         self.calls = Mock()
         self.form = dict(slug='demo', confirmation='demo', delete_database=False, delete_files=True,
@@ -102,6 +103,25 @@ class RemovalTests(unittest.TestCase):
             os.close(fd)
         self.assertFalse(list(self.folder.iterdir()))
         self.assertTrue((other / 'keep').exists())
+
+    def test_hardened_daemon_asks_pid_one_to_switch_identity_before_exec(self):
+        user = Mock(pw_name='dev', pw_dir='/home/dev', pw_uid=1001, pw_gid=1002)
+        cfg = {'dev_user': 'dev', 'projects_dir': '/home/dev/projects'}
+        # setUp replaces the launcher to test the rest of the transaction.
+        original = self.launcher
+        with patch.object(api.pwd, 'getpwnam', return_value=user), \
+                patch.object(api.subprocess, 'run', return_value=Mock(returncode=0)) as run:
+            for remove in (False, True):
+                original(cfg, 'demo', 'a' * 32, [8, 1, 1001, 'birth'], remove=remove)
+                argv, = run.call_args.args
+                self.assertEqual(argv[0], '/usr/bin/systemd-run')
+                self.assertIn('--uid=1001', argv)
+                self.assertIn('--gid=1002', argv)
+                self.assertIn('--property=NoNewPrivileges=yes', argv)
+                self.assertIn('--property=ProtectSystem=strict', argv)
+                self.assertEqual('--property=ReadWritePaths=/home/dev/projects' in argv, remove)
+                self.assertEqual(argv[-3:], ['remove' if remove else 'check', 'demo', 'a' * 32])
+                self.assertFalse({'user', 'group', 'extra_groups'} & run.call_args.kwargs.keys())
 
     @patch.object(api, 'datadir_identity', return_value=[8, 9])
     def test_uncertain_sql_identity_stops_before_drop(self, _datadir):

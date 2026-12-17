@@ -659,7 +659,7 @@ with pilot.registry_lock():
             retry = dict(selection, **choice, slug=failed, name=failed, domain=failed + '.test')
             refused = self.post('/api/projects', retry)
             self.assertEqual(refused.status, 422)
-            self.assertTrue(refused.json().get('error') == 'Ten projekt ma zachowana rezerwacje izolowanej MariaDB.')
+            self.assertTrue(refused.json().get('error') == 'Ten projekt ma zachowaną rezerwację MariaDB.')
             self.assertFalse(os.path.lexists(occupied))
         for engine, https in (('none', True), ('laravel', False)):
             for value in (True, 'mariadb'):
