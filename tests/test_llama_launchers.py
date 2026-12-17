@@ -131,6 +131,12 @@ class LauncherTest(unittest.TestCase):
                 self.assertEqual(state['state'], 'offline' if value == b'exited' else 'loading')
                 self.assertEqual(state['can_start'], value == b'exited')
                 self.assertFalse(state['can_stop'])
+                if value == b'occupied':
+                    ai.started_at -= 121
+                    stalled = ai.qwen({})
+                    self.assertEqual((stalled['state'], stalled['reason']), ('unknown', 'windows_busy'))
+                    self.assertFalse(stalled['can_start'])
+                    ai.started_at += 121
             self.assertIsNone(ai.windows_server)
             self.assertIsNone(ai.launcher_id)
             self.assertEqual(ai.started_at, 0)

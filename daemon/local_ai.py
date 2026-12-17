@@ -400,7 +400,7 @@ class LocalAI:
                     exited = True
                     result = {'state': 'offline', 'models': []}
                 elif status == 'occupied' and result['state'] == 'offline':
-                    result['state'] = 'loading' if self.started_at else 'unknown'
+                    result = {'state': 'unknown', 'models': [], 'reason': 'windows_busy'}
         finally:
             with self.discovery_lock:
                 if transport == self.peer and identity == self.windows_server:
@@ -441,7 +441,7 @@ class LocalAI:
             supported = False
         loading = self.started_at and time.monotonic() - self.started_at < 120
         if not data:
-            if loading and status.get('state') == 'offline':
+            if loading and (status.get('state') == 'offline' or status.get('reason') == 'windows_busy'):
                 status['state'] = 'loading'
             status['models'] = [launchers.model_id(name) for name in status['models']]
             status['last_ready'] = self.last_ready

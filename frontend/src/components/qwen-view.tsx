@@ -139,6 +139,8 @@ export function LlamaView({ csrf, addAgent }: { csrf: string; addAgent: (id: str
       </div>
       <p className="text-muted-foreground">Ostatnia dostępność · {status.last_ready ? new Date(status.last_ready * 1000).toLocaleString('pl-PL') : 'Brak odczytu'}</p>
       {status.reason === 'unconfigured' && <PanelMessage>Brak konfiguracji lokalnego serwera llama.cpp.</PanelMessage>}
+      {status.reason === 'windows_busy' && status.state === 'unknown' &&
+        <PanelMessage>Serwer nie odpowiada. W Windows nadal działa proces llama-server lub port 9931 jest zajęty. Sprawdź konsolę Windows.</PanelMessage>}
       {working && <PanelMessage>Trwa generowanie odpowiedzi. Zatrzymanie będzie dostępne po zwolnieniu slotu.</PanelMessage>}
       {ready && !working && <p className="text-muted-foreground">{status.can_stop ? 'Przed zmianą modelu zatrzymaj serwer.' :
         'DevStack zatrzymuje tylko własny proces po potwierdzeniu wolnego slotu. Ręcznie uruchomiony serwer zatrzymasz w Windows.'}</p>}
