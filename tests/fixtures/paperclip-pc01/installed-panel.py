@@ -40,7 +40,7 @@ class InstalledPanel:
         self.page.get_by_role('button', name='Zaloguj się', exact=True).press('Enter')
         self.integration = self.page.get_by_role('region', name='Integracja Paperclip', exact=True)
         self.access = self.page.get_by_role('region', name='Dostęp do projektu', exact=True)
-        self.sessions = self.page.get_by_role('region', name='Sesje wykonawcze', exact=True)
+        self.sessions = self.page.get_by_role('region', name='Aktywne wykonania', exact=True)
         self.dialog = self.page.get_by_role('alertdialog', name='Zatrzymać tę sesję?', exact=True)
         self.stop = self.sessions.get_by_role('button', name='Zatrzymaj sesję', exact=True)
         expect(self.integration.get_by_text('Brak aktywnych sesji', exact=True)).to_be_visible()
@@ -87,6 +87,10 @@ class InstalledPanel:
         print('Chromium ' + json.dumps(event, sort_keys=True), flush=True)
 
     def active(self, target):
+        details = self.sessions.locator('details').filter(has_text=target['run_id'])
+        expect(details).to_have_count(1)
+        if not details.evaluate('node => node.open'):
+            details.locator('summary').press('Enter')
         expect(self.sessions.get_by_text(target['run_id'], exact=True)).to_be_visible()
         expect(self.integration.get_by_text('Wykonanie potwierdzone', exact=True)).to_be_visible()
         assert self.project_row(target['project_id'])['access']['profile'] == 'developer'
@@ -144,7 +148,7 @@ class InstalledPanel:
         assert {key: reply['result'][key] for key in keys} == {**target, 'settlement': 'confirmed', 'outcome': 'stopped'}
         self.verify_mutation(start, response, STOP, target)
         expect(self.dialog).to_have_count(0)
-        expect(self.sessions.get_by_role('heading', name='Sesje wykonawcze', exact=True)).to_be_focused()
+        expect(self.sessions.get_by_role('heading', name='Aktywne wykonania', exact=True)).to_be_focused()
         expect(self.sessions.get_by_text(target['run_id'], exact=True)).to_have_count(0)
         self.check_history(target)
         assert len(self.mutations) == start + 1
@@ -154,14 +158,18 @@ class InstalledPanel:
     def check_history(self, target):
         before = len(self.mutations), len(self.maintenance_posts)
         self.no_active_paperclip_sessions()
-        self.sessions.get_by_role('button', name='Historia', exact=True).press('Enter')
-        row = self.sessions.get_by_role('listitem').filter(has_text=target['run_id'])
-        expect(row).to_contain_text(target['session_id'])
-        expect(row).to_contain_text('Sesja projektowa')
+        nav = self.integration.get_by_role('navigation', name='Sekcje rozszerzenia')
+        nav.get_by_role('button', name='Historia', exact=True).press('Enter')
+        history = self.integration.get_by_role('region', name='Historia', exact=True)
+        row = history.get_by_role('listitem').filter(has_text=target['run_id'])
+        row.locator('details summary').press('Enter')
+        expect(row.get_by_text(target['session_id'], exact=True)).to_be_visible()
+        expect(row.get_by_text(target['run_id'], exact=True)).to_be_visible()
+        expect(row).to_contain_text(self.project_row(target['project_id'])['name'])
         expect(row).to_contain_text('Zakończono lokalne wykonanie')
         expect(row).to_contain_text('Sprzątanie potwierdzone')
         expect(self.stop).to_have_count(0)
-        self.sessions.get_by_role('button', name='Aktywne', exact=True).press('Enter')
+        nav.get_by_role('button', name='Przegląd', exact=True).press('Enter')
         self.no_active_paperclip_sessions()
         assert (len(self.mutations), len(self.maintenance_posts)) == before
 
@@ -278,7 +286,7 @@ class InstalledPanel:
         assert result['state'] == 'confirmed' and result['mode'] == ('open' if enable else 'off')
         assert result['revision'] != target['previous_revision']
         label = 'Brak lokalnej blokady' if enable else 'Wstrzymane, zatrzymanie potwierdzone'
-        expect(self.integration.get_by_text(label, exact=True)).to_be_visible()
+        expect(self.sessions.get_by_text(label, exact=True)).to_be_visible()
         assert self.page.evaluate('document.documentElement.scrollWidth') <= width
         self.record({'case': 'keyboard-paperclip-maintenance', 'width': width, 'target': target,
                      'receipt': result, 'csrf_verified': True, 'origin_verified': True})

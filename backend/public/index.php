@@ -82,7 +82,7 @@ if ($method === 'POST') {
         devstack_json(403, ['ok' => false, 'error' => 'Nieprawidłowy token CSRF. Odśwież stronę.']);
     }
     if ($path === '/api/paperclip/admin/recover-owner' || $path === '/api/paperclip/admin/organizations' ||
-        $path === '/api/paperclip/admin/agent-setup' || $path === '/api/admin/change-password' ||
+        $path === '/api/paperclip/admin/panel' || $path === '/api/paperclip/admin/agent-setup' || $path === '/api/admin/change-password' ||
         $path === '/api/projects/database-owner' || str_starts_with($path, '/api/github/')) {
         if (($_SERVER['REQUEST_URI'] ?? '') !== $path || !devstack_is_panel_origin($origin)) {
             devstack_json(403, ['ok' => false, 'error' => 'Wymagane lokalne żądanie z panelu DevStack.']);
@@ -155,6 +155,14 @@ if ($method === 'POST' && $path === '/api/paperclip/admin/recover-owner') {
         devstack_paperclip_recover_owner($body, $origin, 'devstack_json');
     } catch (Throwable) {
         devstack_json(503, ['ok' => false, 'error' => 'Nie potwierdzono odzyskania konta Paperclip.']);
+    }
+}
+if ($method === 'POST' && $path === '/api/paperclip/admin/panel') {
+    // An API key must never be captured by the notification closure.
+    try {
+        devstack_paperclip_panel($body, $origin, 'devstack_json');
+    } catch (Throwable) {
+        devstack_json(503, ['ok' => false, 'error' => 'Nie potwierdzono operacji Paperclip.']);
     }
 }
 $body ??= [];

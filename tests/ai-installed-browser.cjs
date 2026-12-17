@@ -15,11 +15,12 @@ const fixtureHeader = 'x-devstack-ai-fixture';
 
 async function assertPanelHasNoControls(page) {
   const access = page.getByRole('region', { name: 'Dostęp do projektu', exact: true });
-  const sessions = page.getByRole('region', { name: 'Sesje wykonawcze', exact: true });
+  const sessions = page.getByRole('region', { name: 'Aktywne wykonania', exact: true });
   assert.equal(await access.count(), 0);
-  assert.equal(await sessions.getByRole('button').count(), 2);
-  assert.equal(await sessions.getByRole('button', { name: 'Historia', exact: true }).count(), 1);
-  assert.equal(await sessions.getByRole('button', { name: 'Aktywne', exact: true }).count(), 1);
+  assert.equal(await sessions.getByRole('button').count(), 0);
+  const tabs = page.getByRole('navigation', { name: 'Sekcje rozszerzenia', exact: true });
+  assert.equal(await tabs.getByRole('button', { name: 'Historia', exact: true }).count(), 1);
+  assert.equal(await tabs.getByRole('button', { name: 'Przegląd', exact: true, pressed: true }).count(), 1);
   assert.equal(await page.getByRole('region', { name: 'Dostawcy i modele', exact: true }).count(), 0);
   assert.equal(await page.getByLabel('Agent', { exact: true }).count(), 0);
   assert.equal(await page.getByRole('heading', { name: 'Zadanie dla modelu' }).count(), 0);
@@ -39,6 +40,9 @@ async function exercise(browser, mobile) {
     page.on('request', request => {
       if (request.headers()[fixtureHeader] === '1') return;
       const pathname = new URL(request.url()).pathname;
+      if (pathname === '/api/paperclip/admin/organizations' && request.method() === 'GET') return;
+      if (pathname === '/api/paperclip/admin/panel' && request.method() === 'POST' &&
+          request.postData() === JSON.stringify({ action: 'overview' })) return;
       if (pathname.startsWith('/api/ai/') ||
           (pathname.startsWith('/api/paperclip/admin/') && (pathname !== paperclipState || request.method() !== 'GET'))) {
         unexpected.push([request.method(), pathname]);
@@ -71,7 +75,7 @@ async function exercise(browser, mobile) {
     }
     async function checkPanel() {
       const integration = page.getByRole('region', { name: 'Integracja Paperclip', exact: true });
-      const sessions = page.getByRole('region', { name: 'Sesje wykonawcze', exact: true });
+      const sessions = page.getByRole('region', { name: 'Aktywne wykonania', exact: true });
       await integration.getByText(passwordless ?
         'Stan połączenia i blokady niedostępny.' : 'Brak aktywnych sesji', { exact: true }).waitFor();
       if (!passwordless) {

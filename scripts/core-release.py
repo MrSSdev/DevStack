@@ -27,7 +27,7 @@ DAEMON = ('devstackd.py', 'project_removal.py', 'llama_cpp_protocol.py', 'llama_
           'wsl_ca.py', 'project_frameworks.py', 'project_local_git.py', 'extension_manifest.py',
           'extension_instructions.py', 'extension_instruction_worker.py', 'project_isolation_preflight.py',
           'project_pilot.py', 'project_executor.py', 'project_registered_executor.py',
-          'project_executor_sessions.py', 'paperclip_pc01.py', 'paperclip_admin.py', 'paperclip_projects.py', 'paperclip_agent_setup.py', 'paperclip_qwen.py', 'paperclip_project_cap.py', 'paperclip_maintenance.py', 'paperclip_codex_fixture.py', 'paperclip_native_exec.py', 'paperclip_native_owner.py', 'paperclip_native_lifetime.py', 'paperclip_native_postdrain.py', 'project_workspace.py', 'project_browser.py',
+          'project_executor_sessions.py', 'paperclip_pc01.py', 'paperclip_admin.py', 'paperclip_projects.py', 'paperclip_agent_setup.py', 'paperclip_panel.py', 'paperclip_qwen.py', 'paperclip_project_cap.py', 'paperclip_maintenance.py', 'paperclip_codex_fixture.py', 'paperclip_native_exec.py', 'paperclip_native_owner.py', 'paperclip_native_lifetime.py', 'paperclip_native_postdrain.py', 'project_workspace.py', 'project_browser.py',
           'programmer_browser.cjs', 'programmer_browser_client.cjs', 'project_runtime_identity.py', 'project_idmap.py',
           'project_mounts.py', 'project_access.py', 'project_data_views.py', 'project_runtime.py',
           'project_http.py', 'project_lifecycle.py', 'managed_services.py', 'service-catalog.json',

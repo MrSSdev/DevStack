@@ -143,7 +143,7 @@ export function PaperclipAccountSettings({ csrf, passwordRequired }: { csrf: str
         <section className="space-y-1 border-t pt-3" aria-label="Organizacja Paperclip">
           <h3 className="text-sm font-semibold">Organizacja Paperclip</h3>
           <p className="text-sm text-muted-foreground">
-            Organizacje wybierasz w Paperclip. DevStack nie zmienia tu organizacji; powiązania projektów są osobną operacją.
+            Organizacje i agentów znajdziesz w Rozszerzeniach w zakładce Paperclip. Powiązania projektów zmieniasz w DevStack Tools.
           </p>
         </section>
         <section className="space-y-2 border-t pt-3" aria-label="Opcje administratora">

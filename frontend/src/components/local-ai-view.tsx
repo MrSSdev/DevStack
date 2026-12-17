@@ -1,17 +1,24 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { AlertDialog } from '@base-ui/react/alert-dialog'
 import { Button } from '@/components/ui/button'
-import { ExternalLink } from 'lucide-react'
-import { PageHeader } from './page-header'
-import { PaperclipOrganizations } from './paperclip-organizations'
-import { PaperclipAgentSetup } from './paperclip-agent-setup'
+import { ExtensionHeader } from './extension-header'
+import { HistoryCard } from './ai-panel/agent-sessions'
+import { IntegrationStatus, IntegrationSettings, OrganizationSelector, PaperclipOrganizations } from './paperclip-organizations'
+import { Connections } from './paperclip-connections'
+import { Agents } from './paperclip-agents'
+import { usePaperclipAdmin, message, outcomes } from '@/lib/paperclip-admin'
 import { AgentSessions, type AiSession, type PanelList, type PanelRead } from './ai-panel'
 import { PanelMessage, ReadNotice, StateBadge, type UnavailableRead } from './ai-panel/panel-state'
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { request, runOperation } from '@/lib/api'
-import { NativeSelect, NativeSelectOption } from './ui/native-select'
-import { companyDirectory, type PaperclipCompany, type PaperclipDirectory, paperclipSessionAccess, paperclipAdmission, paperclipExecutionState, paperclipPanelUrl, confirmsAdmission, confirmedStopOutcome, isPaperclipSnapshot, paperclipRoutes, samePaperclipRun,
+import { paperclipSessionAccess, paperclipAdmission, paperclipExecutionState, confirmsAdmission, confirmedStopOutcome, isPaperclipSnapshot, paperclipRoutes, samePaperclipRun,
   type AdmissionChange, type PaperclipSnapshot, type RunTarget } from '@/lib/paperclip-panel'
+
+const sections = [
+  { id: 'overview', label: 'Przegląd' }, { id: 'companies', label: 'Organizacje' },
+  { id: 'connections', label: 'Połączenia AI' }, { id: 'agents', label: 'Agenci' },
+  { id: 'history', label: 'Historia' }, { id: 'settings', label: 'Ustawienia' },
+] as const
+type SectionId = typeof sections[number]['id']
 
 const admissionLabels = { open: 'Brak lokalnej blokady', draining: 'Wstrzymane, zatrzymanie niepotwierdzone',
   off: 'Wstrzymane, zatrzymanie potwierdzone' }
@@ -20,53 +27,10 @@ const readTimeoutMs = 10000
 const snapshotMaxAgeMs = 5000
 type Observation = UnavailableRead | { state: 'ready'; value: PaperclipSnapshot; expiresAt: number }
 
-function ModelConnections() {
-  const [companies, setCompanies] = useState<PaperclipCompany[] | string>()
-  const [selected, setSelected] = useState('')
-  useEffect(() => {
-    const controller = new AbortController()
-    void request<PaperclipDirectory>('GET', '/api/paperclip/admin/projects', undefined, undefined,
-      AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]))
-      .then(reply => { if (!controller.signal.aborted) setCompanies(companyDirectory(reply)) })
-      .catch(() => { if (!controller.signal.aborted) setCompanies('Nie potwierdzono listy organizacji Paperclip.') })
-    return () => controller.abort()
-  }, [])
-  const company = Array.isArray(companies) && companies.find(row => row.id === selected)
-  const apps = company && paperclipPanelUrl + encodeURIComponent(company.prefix) + '/apps/'
-  return <div className="max-w-prose space-y-2 pb-2 text-muted-foreground">
-    <p>Połączenia z dostawcami dodajesz w Paperclip. Jeśli kreator CEO nie obsługuje logowania,
-      opuść go i zachowaj szkic agenta.</p>
-    {Array.isArray(companies) ? <label className="grid min-w-0 gap-1">
-      Organizacja Paperclip
-      <NativeSelect className="text-foreground" value={selected} onChange={event => setSelected(event.target.value)}>
-        <NativeSelectOption value="">Wybierz organizację</NativeSelectOption>
-        {companies.map(row => <NativeSelectOption key={row.id} value={row.id}>{row.name} · {row.prefix}</NativeSelectOption>)}
-      </NativeSelect>
-    </label> : <p role="status">{companies ?? 'Pobieranie organizacji…'}</p>}
-    {apps && <div className="flex flex-wrap gap-x-4 text-foreground">
-      <a className="inline-flex min-h-11 items-center gap-2 underline" href={apps + 'category/ai'}
-        target="_blank" rel="noopener noreferrer">
-        <ExternalLink className="size-4 shrink-0" />Dostawcy modeli w Paperclip
-      </a>
-      <a className="inline-flex min-h-11 items-center gap-2 underline" href={apps + 'connect?source=openai&identity=user'}
-        target="_blank" rel="noopener noreferrer">
-        <ExternalLink className="size-4 shrink-0" />Połącz osobistą subskrypcję OpenAI
-      </a>
-    </div>}
-    <p>Sprawdź organizację w otwartej karcie. Nie każdy dostawca z katalogu obsługuje pracę w DevStack Native.</p>
-    <p>Przy subskrypcji OpenAI opcja <strong>Just me</strong> dotyczy użytkownika.
-      Domyślnie połączenia mogą używać wszyscy agenci tej organizacji.
-      Aby to ograniczyć, przed logowaniem wybierz <strong>Change → Just agents I pick</strong>.</p>
-    <p>Wybierz <strong>Subscription</strong>, zaloguj się i kliknij <strong>Connect</strong>.
-      Jeśli pojawi się wybór środowiska logowania, użyj <strong>Local</strong>.</p>
-    <p>Połączenie konta nie uruchamia agenta. Do pracy z Codexem wybierz <strong>DevStack Native</strong>.
-      Jeśli test środowiska nie powiedzie się, zachowaj szkic. Nie przełączaj wykonawcy na Local.</p>
-  </div>
-}
-
 export function LocalAiView({ csrf }: { csrf: string }) {
-  const title = useId()
-  const [showHelp, setShowHelp] = useState(false)
+  const [section, setSection] = useState<SectionId>('overview')
+  const admin = usePaperclipAdmin(csrf)
+  const { company, scope } = admin
   const [observation, setObservation] = useState<Observation>({ state: 'loading' })
   const [changing, setChanging] = useState(false)
   const [stopping, setStopping] = useState<RunTarget[]>([])
@@ -186,6 +150,8 @@ export function LocalAiView({ csrf }: { csrf: string }) {
   const idleOpen = execution === 'idle' && admission?.mode === 'open' && integration?.state === 'unknown' &&
     integration.reason !== 'disabled'
   const recentChannel = idleOpen && integration.channel === 'recent'
+  const nativeRunning = execution === 'running' && state.state === 'ready' && state.value.active.state === 'confirmed' &&
+    state.value.active.runs.some(run => run.state === 'running' && run.executor === 'native_runner')
   const admissionChange = admission?.change
   const currentSelection = admissionSelection && admissionChange?.action === admissionSelection.action &&
     admissionChange.previous_revision === admissionSelection.previous_revision ? admissionSelection : null
@@ -215,7 +181,9 @@ export function LocalAiView({ csrf }: { csrf: string }) {
     { state: 'unknown' } : { state: 'ready', value: state.value.active.runs.map(run => ({
       id: run.session_id,
       run: { project_id: run.project_id, session_id: run.session_id, run_id: run.run_id },
-      agentName: run.project_id === null ? 'Paperclip Chat' : 'Paperclip',
+      agentName: scope?.agents.find(a => a.id === scope.runs.find(r => r.id === run.run_id)?.agent)?.name ??
+        (run.project_id === null ? 'Paperclip Chat' : 'Paperclip'),
+      started: scope?.runs.find(r => r.id === run.run_id)?.started,
       profileName: paperclipSessionAccess(run.profile),
       executorName: run.executor === 'native_runner' ? 'Paperclip Runner' : 'Niepotwierdzony',
       projectName: run.project_id === null ? 'Bez dostępu do projektów' :
@@ -225,38 +193,63 @@ export function LocalAiView({ csrf }: { csrf: string }) {
         ? 'pending' : run.can_stop && !changing ? 'available' : 'unavailable' },
     })) }
 
+  // Local polling remains authoritative for Stop. Refresh the optional
+  // Board labels once when a new set of active runs is observed.
+  const activeIds = sessions.state === 'ready' ? sessions.value.map(s => s.run?.run_id).sort().join(',') : undefined
+  const lastActiveIds = useRef<string>(undefined)
+  useEffect(() => {
+    if (activeIds === undefined) return
+    if (lastActiveIds.current !== undefined && lastActiveIds.current !== activeIds && scope) admin.refreshScope()
+    lastActiveIds.current = activeIds
+  }, [activeIds, scope, admin.refreshScope])
+
   const channels = integration?.channels
   const capacity = channels === 1 || channels === 2 ? channels : undefined
   const count = sessions.state === 'ready' ? sessions.value.length : undefined
   return <div role="region" aria-label="Integracja Paperclip" className="min-w-0 space-y-3">
-    <PageHeader title="Paperclip" actions={<a className="inline-flex min-h-10 items-center gap-2 rounded-md border bg-card px-3 text-sm font-medium hover:bg-secondary"
-      href={paperclipPanelUrl} target="_blank" rel="noopener noreferrer"><ExternalLink className="size-4" />Otwórz Paperclip</a>} />
-    <PaperclipOrganizations csrf={csrf} />
-    <PaperclipAgentSetup csrf={csrf} />
-    <details className="text-sm" onToggle={event => setShowHelp(event.currentTarget.open)}>
-      <summary className="min-h-10 cursor-pointer py-2 font-medium">Połączenia z modelami w Paperclip</summary>
-      {showHelp && <ModelConnections />}
-    </details>
-    <div className="grid gap-3 sm:grid-cols-2">
-      <Card><CardContent className="space-y-2" role="status" aria-label="Połączenie wykonawcze Paperclip">
-        <p className="text-sm font-medium">Połączenie wykonawcze</p>
-        <StateBadge ready={execution === 'running' || recentChannel}>
-          {execution === 'running' ? 'Potwierdzone dla aktywnej sesji' : recentChannel ? 'Kanał ostatnio potwierdzony' :
+    <ExtensionHeader<SectionId> title="Paperclip" sections={sections} selected={section} onSelect={setSection} />
+    {section !== 'overview' && count !== undefined && count > 0 &&
+      <Button variant="outline" size="sm" className="h-auto min-h-10 max-w-full whitespace-normal"
+        onClick={() => setSection('overview')}>Aktywne wykonania · {count} · Przejdź do Stop</Button>}
+    {section !== 'overview' && <OrganizationSelector admin={admin} />}
+    {section !== 'overview' && admin.error && <PanelMessage error>{message(admin.error)}</PanelMessage>}
+    {admin.notice && <PanelMessage error={!outcomes.includes(admin.notice)}>{message(admin.notice)}</PanelMessage>}
+    {section === 'companies' && <PaperclipOrganizations admin={admin} showAgents={() => setSection('agents')} />}
+    {(section === 'connections' || section === 'agents') && (company ? (scope ? <div key={company.id} className="min-w-0 space-y-3">
+      {admin.scopeError && <PanelMessage error>{message(admin.scopeError)}</PanelMessage>}
+      {(admin.scopeError || admin.error) && <PanelMessage>Ostatni odczyt może być nieaktualny. Odśwież dane przed zapisem.</PanelMessage>}
+      {section === 'connections' ? <Connections admin={admin} company={company} scope={scope} /> :
+        <Agents admin={admin} company={company} scope={scope} />}
+    </div> : <PanelMessage error={!company.owned || !!admin.scopeError}>{!company.owned ? message('denied') :
+      admin.scopeError ? <>{message(admin.scopeError)} <Button size="sm" variant="outline"
+        onClick={admin.refreshScope}>Odśwież dane</Button></> : 'Pobieranie połączeń i agentów…'}</PanelMessage>) :
+      <PanelMessage>{!admin.overview ? 'Oczekiwanie na katalog Paperclip…' : admin.overview.authorization !== 'authorized'
+        ? message(admin.overview.authorization) : 'Dodaj lub wybierz organizację w karcie Organizacje.'}</PanelMessage>)}
+    {section === 'history' && <HistoryCard scope={scope} projects={state.state === 'ready' ? state.value.projects : []} />}
+    {section === 'settings' && <IntegrationSettings admin={admin} />}
+    {section === 'overview' && <>
+    <IntegrationStatus admin={admin}>
+      <div role="status" className="min-w-0" aria-label="Połączenie wykonawcze Paperclip">
+        <p className="mb-1 text-xs text-muted-foreground">DevStack Native</p>
+        <StateBadge ready={nativeRunning || recentChannel}>
+          {nativeRunning ? 'Potwierdzone dla aktywnej sesji' : recentChannel ? 'Kanał ostatnio potwierdzony' :
             integration?.state === 'blocked' ? 'Zablokowane' : 'Brak potwierdzenia połączenia'}
         </StateBadge>
-      </CardContent></Card>
-      <Card><CardContent className="space-y-2" role="status" aria-label="Stan wykonania Paperclip">
-        <p className="text-sm font-medium">Aktywne wykonania / kanały</p>
+      </div>
+      <div role="status" aria-label="Stan wykonania Paperclip">
+        <p className="mb-1 text-xs text-muted-foreground">Aktywne wykonania / kanały</p>
         <p className="flex flex-wrap items-center gap-2"><strong>{count ?? '—'} / {capacity ?? '—'}</strong>
           <span className="text-xs text-muted-foreground">{executionLabels[execution]}</span>
           {!capacity && <span className="text-xs text-muted-foreground">Liczba kanałów niepotwierdzona</span>}
         </p>
-      </CardContent></Card>
-    </div>
-    <section aria-labelledby={title} className="min-w-0">
-    <Card>
-      <CardHeader><CardTitle id={title} aria-level={2}>Dostęp lokalny</CardTitle></CardHeader>
-      <CardContent className="space-y-3">
+      </div>
+      <div><p className="mb-1 text-xs text-muted-foreground">Blokada lokalna</p>
+        <StateBadge>{admission ? admissionLabels[admission.mode] : 'Stan blokady niedostępny'}</StateBadge>
+      </div>
+    </IntegrationStatus>
+    <AgentSessions sessions={sessions} onRequestStop={session => { if (session.run) void stopRun(session.run) }}
+      capacity={capacity}>
+      <div className="space-y-2 border-t pt-3">
         {state.state === 'ready' ? <>
           <div role="status" aria-label="Blokada lokalna (DevStack)" className="flex flex-wrap items-center gap-2 text-sm">
             <span>Blokada lokalna (DevStack)</span><StateBadge ready={admission?.mode === 'off'}>
@@ -294,9 +287,8 @@ export function LocalAiView({ csrf }: { csrf: string }) {
           </AlertDialog.Portal>
         </AlertDialog.Root>
         {error && <PanelMessage error>{error}</PanelMessage>}
-      </CardContent>
-    </Card>
-    </section>
-    <AgentSessions sessions={sessions} onRequestStop={session => { if (session.run) void stopRun(session.run) }} />
+      </div>
+    </AgentSessions>
+    </>}
   </div>
 }

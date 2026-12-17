@@ -154,16 +154,16 @@ organization UUID and revision under the same Paperclip project ID.
 No placeholder UUID or default organization is needed. The owner account
 and approved board connection must already be in place.
 
-1. In Paperclip, save the new organization's name. The wizard creates the
-   organization before asking for the first agent.
+1. In DevStack open **Rozszerzenia → Paperclip → Organizacje**. Select
+   an existing organization or create one with **Dodaj organizację**.
 2. Before the first project, optionally [connect the organization](../../docs/PAPERCLIP-ADMIN.md#connect-an-organization-before-the-first-project)
    in the Paperclip tab. For project work, select the organization in DevStack Tools, create or
    choose a Paperclip project and confirm the project access and services.
    The catalogue alone grants no access. DevStack checks the organization
    and project through the board API before recording the mapping.
-3. For Codex, [connect a personal subscription in Paperclip](../../docs/PAPERCLIP-ADMIN.md#openai-subscription-for-the-first-agent).
+3. For Codex, [connect a personal or shared subscription](../../docs/PAPERCLIP-ADMIN.md#openai-subscription-for-the-first-agent).
    The onboarding wizard cannot sign in through the Native driver. Keep
-   Native for execution. Even with a saved subscription, the pinned agent
+   Native for execution and use **Agenci → Dodaj agenta**. The pinned agent
    setup test can fail before hire because it requests a task lease without
    a run. Keep the existing draft. Sign-in alone does not establish readiness.
 

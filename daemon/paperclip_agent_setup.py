@@ -55,6 +55,13 @@ def _payload(board, row, environment):
     if selected is None:
         selected = board.request('instance/settings')['defaultEnvironmentId']
     adapter, runtime = row['adapterConfig'], row['runtimeConfig']
+    # setupId creation seeds these four role skills for CEO. Paperclip
+    # applies them again on hire. Never forward arbitrary skill selections.
+    if 'paperclipSkillSync' in adapter:
+        require(row['role'] == 'ceo' and adapter['paperclipSkillSync'] == {'desiredSkills': [
+            'paperclipai/paperclip/paperclip-board', 'paperclipai/paperclip/paperclip-converting-plans-to-tasks',
+            'paperclipai/paperclip/paperclip-create-agent', 'paperclipai/paperclip/para-memory-files']}, 'unsupported')
+        adapter = {k: v for k, v in adapter.items() if k != 'paperclipSkillSync'}
     require(row['adapterType'] == 'paperclip_runner' and selected == environment
             and adapter.get('provider') == 'codex' and set(adapter) <= _CODEX
             and re.fullmatch('[A-Za-z0-9._-]{1,240}', adapter.get('model') or '')
@@ -69,9 +76,9 @@ def _payload(board, row, environment):
     # No onboardingFirstAgent, role inference, approval override or source issue.
     # Paperclip alone carries interaction permissions from the locked setup.
     permissions = {k: v for k, v in row['permissions'].items() if k != 'interactions'}
-    return {'setupAgentId': row['id'], 'permissions': permissions, 'defaultEnvironmentId': selected, **{k: row[k] for k in (
+    return {'setupAgentId': row['id'], 'adapterConfig': adapter, 'permissions': permissions, 'defaultEnvironmentId': selected, **{k: row[k] for k in (
         'name', 'role', 'title', 'icon', 'appearance', 'reportsTo', 'capabilities',
-        'adapterType', 'adapterConfig', 'runtimeConfig', 'budgetMonthlyCents')}}
+        'adapterType', 'runtimeConfig', 'budgetMonthlyCents')}}
 
 
 def _target(row, binding, default=None):
@@ -84,15 +91,28 @@ def _target(row, binding, default=None):
                    row['budgetMonthlyCents'], row['permissions'], default])
 
 
+def active_account(item, owner):
+    return (item['status'] == 'connected' and not item.get('routing') and not item.get('unavailableReason')
+            and (item['ownership'] == 'shared' or
+                 (item['ownership'] == 'personal' and item.get('ownerUserId') == owner)))
+
+
+def selectable(item, owner):
+    return item['provider'] == 'openai' and item['method'] == 'subscription' and active_account(item, owner)
+
+
+def explicit_binding(item):
+    return dict(mode='shared' if item['ownership'] == 'shared' else 'delegated',
+                provider=item['provider'], method=item['method'],
+                connectionId=pc.uuid(item['id']), grantId=pc.uuid(item['grantId']))
+
+
 def _accounts(board, owner, row):
     view = board.request('companies/' + row['companyId'] + '/ai-connections?agentId=' + row['id'])
     require(view['currentUserId'] == owner, 'denied')
     for item in view['connections']:
         require(item['companyId'] == row['companyId'], 'denied')
-        if (item['provider'] == 'openai' and item['method'] == 'subscription'
-                and item['status'] == 'connected' and not item.get('routing') and not item.get('unavailableReason')
-                and (item['ownership'] == 'shared' or
-                     (item['ownership'] == 'personal' and item.get('ownerUserId') == owner))):
+        if selectable(item, owner):
             yield item
 
 
@@ -115,9 +135,7 @@ def _choices(board, owner, org, env, row, stamp):
                 continue
             binding = saved
         else:
-            binding = dict(mode='shared' if item['ownership'] == 'shared' else 'delegated',
-                           provider='openai', method='subscription',
-                           connectionId=pc.uuid(item['id']), grantId=pc.uuid(item['grantId']))
+            binding = explicit_binding(item)
         if saved is not None and saved != binding:
             continue
         mode = binding['mode']
@@ -141,7 +159,7 @@ def _status(board, owner, row, target):
     default = _default(_accounts(board, owner, row)) if binding['mode'] == 'responsible_user' else None
     require(_target(row, binding, default) == target, 'conflict')
     state, status = row['lifecycleState'], row['status']
-    if row.get('lifecycleError') or state in ('rejected', 'terminated') or status == 'error':
+    if row.get('lifecycleError') or state in ('rejected', 'terminated'):
         return 'failed'
     if state == status == 'pending_approval':
         approvals = board.request('companies/' + row['companyId'] + '/approvals?status=pending')
@@ -151,16 +169,23 @@ def _status(board, owner, row, target):
     if state == 'paused' and status == 'paused':
         return 'paused'
     if not row['lifecycleHolds']:
-        if state == 'ready' and status in ('idle', 'active', 'running'):
+        if state == 'ready' and status in ('idle', 'active', 'running', 'error'):
             return 'ready'
         if state in ('preparing', 'verifying') and status == 'paused':
             return state
     return 'unconfirmed'
 
 
+def add_instructions(body, value):
+    require(isinstance(value, str) and len(value) <= 3000 and '\0' not in value, 'stale')
+    if value.strip():
+        body['instructionsBundle'] = dict(entryFile='AGENTS.md', files={'AGENTS.md': value.strip()})
+
+
 def _run(data):
     action = data.get('action')
-    require(action in _FIELDS and set(data) == _FIELDS[action] | {'action'}, 'stale')
+    extra = {'instructions'} if action == 'finish' and 'instructions' in data else set()
+    require(action in _FIELDS and set(data) == _FIELDS[action] | {'action'} | extra, 'stale')
     company = pc.uuid(data['company'])
     for k in ('target', 'revision'):
         if k in data:
@@ -170,6 +195,10 @@ def _run(data):
             and pc.company_enrolled(policy, company), 'blocked')
     board = Board()
     owner = board.authorize(owner_of=company)['owner']
+    if action == 'finish':
+        from paperclip_panel import contract
+        _, groups, _ = contract(board, refresh=True)
+        require({'companies', 'agents', 'connections'} <= set(groups), 'unsupported')
     root = 'companies/' + company
     org, env = _context(board, company, policy)
     if action == 'list':
@@ -195,6 +224,13 @@ def _run(data):
     target = data['target']
     require(target in choices and choices[target][0]['revision'] == data['revision'], 'stale')
     body['runtimeConfig'] = dict(row['runtimeConfig'], aiConnection=choices[target][1])
+    add_instructions(body, data.get('instructions', ''))
+    return submit_hire(board, owner, row, policy, fence, body, target)
+
+
+def submit_hire(board, owner, row, policy, fence, body, target):
+    key, company = row['id'], row['companyId']
+    root = 'companies/' + company
     # The hire route has a setup-ID lock but no If-Match for concurrent draft edits.
     require(row == _agent(board, company, owner, key) and admin.pilot_policy() == policy, 'stale')
     admission.require_open(fence['revision'])

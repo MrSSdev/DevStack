@@ -63,7 +63,61 @@ foreach (['ready', 'approval', 'approval_missing', 'conflict', 'verifying', 'fai
     check_setup($status, 200, $reply);
 }
 $reply = ['state' => 'ready'];
+check_setup($finish + ['instructions' => 'demo'], 200, $reply);
+check_setup($finish + ['instructions' => str_repeat('a', 3001)], 422);
+check_setup($preview + ['instructions' => 'demo'], 422);
 check_setup($list, 200, $unknown);
 $reply = null;
 check_setup($finish, 200, $unknown);
 echo "Paperclip agent setup contract OK\n";
+
+function check_panel(array $input, int $status, ?array $expected = null,
+                     ?string $origin = 'https://devstack.local'): void {
+    $GLOBALS['calls'] = [];
+    try {
+        devstack_paperclip_panel($input, $origin, static function(int $code, array $body): never {
+            throw new SetupReply($code, $body);
+        });
+    } catch (SetupReply $out) {
+        $calls = $expected === null ? [] : [['paperclip_admin_panel', $input]];
+        if ($GLOBALS['calls'] !== $calls || $out->status !== $status ||
+            ($expected === null ? ($out->payload['ok'] ?? null) !== false :
+                $out->payload !== ['ok' => true, 'result' => $expected]) ||
+            str_contains(json_encode($out->payload), 'private')) {
+            throw new RuntimeException('Unexpected panel reply');
+        }
+    }
+}
+$key = ['action' => 'key-create', 'company' => $company, 'companyRevision' => str_repeat('a',64),
+        'name' => 'Fixture', 'slug' => 'example', 'scope' => 'user', 'apiKey' => 'private', 'allAgents' => false];
+$administrator = false;
+check_panel($key, 403);
+$administrator = true;
+check_panel($key, 403, null, 'https://paperclip.local');
+check_panel($key + ['path' => 'other'], 422);
+check_panel(['action' => 'request'], 422);
+check_panel(['allAgents' => 1] + $key, 422);
+check_panel(['apiKey' => []] + $key, 422);
+check_panel(['company' => $id . '/other'] + $key, 422);
+check_panel(['action' => 'scope', 'company' => $company], 200, $unknown);
+$_GET = ['other' => 1];
+check_panel($key, 422);
+$_GET = [];
+$reply = ['state' => 'confirmed', 'apiKey' => 'private', 'company' => $id];
+check_panel($key, 200, ['state' => 'confirmed']);
+$reply = ['state' => 'scope', 'company' => $company];
+check_panel($key, 200, $unknown);
+check_panel(['action' => 'scope', 'company' => $id], 200, $unknown);
+$reply = null;
+check_panel($key, 200, $unknown);
+$draftInput = ['action'=>'agent-draft', 'company'=>$company, 'companyRevision'=>str_repeat('e',64),
+               'agent'=>$id, 'name'=>'Demo', 'role'=>'qa', 'manager'=>null, 'budget'=>0, 'title'=>'',
+               'adapter'=>'claude_local', 'model'=>'demo', 'connection'=>null];
+$reply = ['state'=>'saved'];
+check_panel($draftInput, 200, $reply);
+check_panel($draftInput + ['runner'=>'legacy'], 422);
+check_panel($draftInput + ['adapterConfig'=>[]], 422);
+$reply = ['state'=>'models', 'adapter'=>'claude_local', 'company'=>$company, 'models'=>['demo']];
+check_panel(['action'=>'models', 'company'=>$company, 'adapter'=>'claude_local'], 200, $reply);
+check_panel(['action'=>'models', 'company'=>$id, 'adapter'=>'claude_local'], 200, $unknown);
+echo "Paperclip panel contract OK\n";

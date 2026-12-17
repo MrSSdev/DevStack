@@ -11,6 +11,7 @@ STATE = "/api/paperclip/admin/state"
 ACCESS = "/api/paperclip/admin/access"
 STOP = "/api/paperclip/admin/stop"
 ORGANIZATIONS = "/api/paperclip/admin/organizations"
+PANEL = "/api/paperclip/admin/panel"
 AGENT_SETUP = "/api/paperclip/admin/agent-setup"
 RECOVER_OWNER = "/api/paperclip/admin/recover-owner"
 PROJECT = "a" * 32
@@ -30,6 +31,23 @@ def app_responses():
         "/api/extensions": [{"id": "local-ai", "menu": {"label": "Paperclip", "icon": "paperclip", "order": 90}}],
         "/api/notifications/poll": {"items": [], "unread": 0, "categories": [], "push_categories": []},
     }
+
+
+def admin_read(request, companies=(), agents=()):
+    body = request.post_data_json
+    assert request.method == 'POST' and request.header_value("x-csrf-token") == 'panel-fixture'
+    if body == {"action": "overview"}:
+        return dict(state="overview", authorization="authorized", version="a" * 40,
+                    groups=["companies", "connections", "agents"], companies=[
+                        dict(c, status="active", owned=True, projects=0, agents=len(agents), approval=False)
+                        for c in companies])
+    assert body == {"action": "scope", "company": body["company"]}
+    return dict(state="scope", company=body["company"], agents=agents, roles=["qa"], adapters=[],
+                connections=[], providers=[], native=True, issues=[], models=[], efforts=[], runs=[])
+
+
+def tab(page, label):
+    return page.get_by_role("navigation", name="Sekcje rozszerzenia").get_by_role("button", name=label, exact=True)
 
 
 def check_organizations(browser, origin, width, theme):
@@ -53,7 +71,9 @@ def check_organizations(browser, origin, width, theme):
         def respond(route):
             request = route.request
             url = urlparse(request.url)
-            if url.path == ORGANIZATIONS and not url.query and request.method == "GET":
+            if url.path == PANEL:
+                result = admin_read(request, [] if directory.get("localOnly") else directory["companies"])
+            elif url.path == ORGANIZATIONS and not url.query and request.method == "GET":
                 reads.append(request.url)
                 result = directory
             elif url.path == ORGANIZATIONS and not url.query and request.method == "POST":
@@ -68,24 +88,20 @@ def check_organizations(browser, origin, width, theme):
 
         page.route("**/api/**", respond)
         page.goto(origin.rstrip("/") + "/#/extensions/local-ai")
-        title = "Organizacje DevStack Native"
-        toggle = page.get_by_text(title, exact=True)
-        section = page.get_by_role("region", name=title, exact=True)
-        dialog = page.get_by_role("dialog")
-        attach = section.get_by_role("button", name="Podłącz Firma · BBB", exact=True)
+        tab(page, "Organizacje").click()
+        section = page.get_by_role("region", name="Organizacje", exact=True)
+        dialog = page.get_by_role("alertdialog")
         refresh = section.get_by_role("button", name="Odśwież organizacje")
-        expect(toggle).to_be_visible()
-        assert not reads
-        toggle.tap()
-        expect(attach).to_be_visible()
-        expect(section.get_by_text("Przez projekt", exact=True)).to_be_visible()
-        expect(section.get_by_text("Domyślna", exact=True)).to_be_visible()
-        expect(section.get_by_role("button")).to_have_count(2)
-        attach.tap()
+
+        def attach():
+            section.get_by_role("button", name="Operacje · Firma · BBB").tap()
+            page.get_by_role("menuitem", name="Podłącz do Native").tap()
+
+        expect(section).to_contain_text("Przez projekt")
+        expect(section).to_contain_text("Domyślna")
+        attach()
         expect(dialog).to_contain_text("Firma · BBB")
-        expect(dialog).to_contain_text("nie daje dostępu do plików projektu")
-        expect(dialog).to_contain_text("nie aktywuje agenta")
-        expect(dialog).to_contain_text("nie zmienia kreatora Paperclip")
+        expect(dialog).to_contain_text("bez dostępu do plików")
         dialog.get_by_role("button", name="Anuluj").tap()
         expect(dialog).to_have_count(0)
         assert len(reads) == 1 and not changes
@@ -94,37 +110,39 @@ def check_organizations(browser, origin, width, theme):
             return ({"action": action, "company": RUNS[1], "company_revision": company_revision * 64,
                      "revision": revision * 64}, "panel-fixture")
 
-        attach.tap()
+        attach()
         row["revision"], directory["revision"] = "d" * 64, "e" * 64
         dialog.get_by_role("button", name="Potwierdź podłączenie").tap()
-        expect(section.get_by_role("alert")).to_contain_text("zmieniły się")
-        expect(attach).to_be_visible()
+        expect(page.get_by_role("alert")).to_contain_text("zmieniły się")
         assert changes == [recorded("attach", "b", "c")]
-        attach.tap()
+        attach()
         outcome = "confirmed"
         row["source"] = "manual"
         dialog.get_by_role("button", name="Potwierdź podłączenie").tap()
-        expect(section.get_by_text("Podłączono Firma · BBB.", exact=True)).to_be_visible()
-        expect(section.get_by_role("button", name="Odłącz Firma · BBB")).to_be_visible()
+        expect(section).to_contain_text("Podłączona ręcznie")
         assert changes[-1] == recorded("attach", "d", "e")
 
         # Revocation remains possible if only the local record can be read.
         row.update(active=False, prefix="ID-1234abcd", name="Organizacja niedostępna")
         directory.update(localOnly=True, companies=[row], revision="f" * 64)
         refresh.tap()
-        expect(section).to_contain_text("Widoczne są tylko lokalne połączenia.")
-        detach = section.get_by_role("button", name="Odłącz Organizacja niedostępna · ID-1234abcd")
-        detach.tap()
+        expect(section).to_contain_text("Nie potwierdzono katalogu Paperclip.")
+        def detach():
+            section.get_by_role("button", name="Operacje · Organizacja niedostępna · ID-1234abcd").tap()
+            page.get_by_role("menuitem", name="Odłącz od Native").tap()
+
+        detach()
         expect(dialog).to_contain_text("ID-1234abcd")
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         outcome = "busy"
         dialog.get_by_role("button", name="Potwierdź odłączenie").tap()
-        expect(section.get_by_role("alert")).to_contain_text("Sprawdź sesje")
-        detach.tap()
+        expect(page.get_by_role("alert")).to_contain_text("Operacja w toku")
+        detach()
         directory["companies"] = []
         outcome = "confirmed"
         dialog.get_by_role("button", name="Potwierdź odłączenie").tap()
-        expect(section.get_by_text("Brak lokalnych połączeń.", exact=True)).to_be_visible()
+        expect(dialog).to_have_count(0)
+        expect(section.get_by_role("listitem")).to_have_count(0)
         assert len(changes) == 4 and changes[2:] == [recorded("detach", "d", "f")] * 2
         assert len(reads) == 6 and not unexpected and not errors, (reads, unexpected, errors)
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
@@ -158,15 +176,16 @@ def check_agent_setup(browser, origin, width, theme):
         def respond(route):
             req = route.request
             path = urlparse(req.url).path
-            if path == AGENT_SETUP and req.method == "POST":
-                body = req.post_data_json
-                requests.append((body, req.header_value("x-csrf-token")))
-                if body == {"action": "list", "company": other}:
+            if path == PANEL:
+                if req.post_data_json == {"action": "scope", "company": other}:
                     held.append(route)
                     return
-                if body["action"] == "list":
-                    result = {"state": "drafts", "drafts": [draft]}
-                elif body["action"] == "preview":
+                result = admin_read(req, shell[ORGANIZATIONS]["companies"], [dict(draft, draft=True, owner=True,
+                    lifecycle='paused', status='paused', adapter='paperclip_runner', provider='codex', revision='c'*64)])
+            elif path == AGENT_SETUP and req.method == "POST":
+                body = req.post_data_json
+                requests.append((body, req.header_value("x-csrf-token")))
+                if body["action"] == "preview":
                     result = preview
                 elif body["action"] == "status":
                     result = {"state": next(statuses, "unexpected")}
@@ -184,56 +203,50 @@ def check_agent_setup(browser, origin, width, theme):
 
         page.route("**/api/**", respond)
         page.goto(origin.rstrip("/") + "/#/extensions/local-ai")
-        title = "Dokończ konfigurację agenta"
-        section = page.get_by_role("region", name=title)
-        dialog = page.get_by_role("dialog")
-        toggle = page.get_by_text(title, exact=True)
-        toggle.tap()
-        organizations = section.get_by_role("combobox", name="Organizacja")
-        drafts = section.get_by_role("combobox", name="Szkic agenta")
-        accounts = section.get_by_role("combobox", name="Subskrypcja OpenAI")
-        review = section.get_by_role("button", name="Sprawdź i potwierdź")
-        expect(organizations.locator("option")).to_have_count(3)
+        tab(page, "Agenci").click()
+        section = dialog = page.get_by_role("dialog")
+        organizations = page.get_by_role("combobox", name="Aktywna organizacja")
+        accounts = dialog.get_by_role("combobox", name="Subskrypcja OpenAI")
+        review = dialog.get_by_role("button", name="Potwierdź zatrudnienie")
+        expect(organizations.locator("option")).to_have_count(4)
         assert not requests
-        with page.expect_request(lambda req: urlparse(req.url).path == AGENT_SETUP):
+        with page.expect_request(lambda r: urlparse(r.url).path == PANEL and r.post_data_json.get("company") == other):
             organizations.select_option(other)
         organizations.select_option(company)
-        expect(drafts).to_be_visible()
-        held[0].fulfill(json={"ok": True, "result": {"state": "drafts", "drafts": []}})
-        drafts.select_option(agent)
-        expect(review).to_be_disabled()
+        def open_draft():
+            page.get_by_role("button", name="Operacje · Tester").tap()
+            page.get_by_role("menuitem", name="Dokończ konfigurację").tap()
+        open_draft()
+        held[0].fulfill(json={"ok": True, "result": admin_read(held[0].request)})
         expect(accounts).to_have_value("")
+        expect(review).to_have_count(0)
         accounts.select_option(second["target"])
-        review.tap()
-        for text in ("Firma · AAA", "Tester", "qa", "model-test", "Konto prywatne", "zamknij", "nie tworzy zadań"):
+        for text in ("Firma", "Tester", "qa", "model-test", "Konto prywatne", "Zamknij", "nie tworzy zadań"):
             expect(dialog).to_contain_text(text)
         dialog.get_by_role("button", name="Anuluj").tap()
         expect(dialog).to_have_count(0)
-        assert [body["action"] for body, _ in requests] == ["list", "list", "preview"]
+        assert [body["action"] for body, _ in requests] == ["preview"]
+        open_draft()
+        accounts.select_option(second["target"])
         review.tap()
-        dialog.get_by_role("button", name="Potwierdź zatrudnienie").tap()
         expect(section).to_contain_text("Nie udało się potwierdzić")
         expect(section).to_contain_text("Paperclip sprawdza model")
         expect(section).to_contain_text("Paperclip potwierdził gotowość agenta")
         expect(section.get_by_role("link")).to_have_attribute("href", f"https://paperclip.local/AAA/agents/{agent}")
-        toggle.tap()
-        toggle.tap()
         section.get_by_role("button", name="Sprawdź stan", exact=True).tap()
         expect(section).to_contain_text("Agent jest wstrzymany")
         status = {"action": "status", "company": company, "agent": agent, "target": second["target"]}
-        assert [body for body, _ in requests[2:]] == [
+        assert [body for body, _ in requests[1:]] == [
             {"action": "preview", "company": company, "agent": agent},
             {**status, "action": "finish", "revision": second["revision"]}, status, status, status]
 
         fixed = {**first, "mode": "responsible_user"} if width == 320 else first
         preview.update(approval=True, bound=True, choices=[fixed])
-        section.get_by_role("button", name="Wróć do szkiców").tap()
-        organizations.select_option(company)
-        drafts.select_option(agent)
+        section.get_by_role("button", name="Zamknij").tap()
+        open_draft()
         expect(section).to_contain_text("Przypisana subskrypcja")
         expect(accounts).to_have_count(0)
-        review.tap()
-        expect(dialog).to_contain_text("DevStack nie zatwierdzi")
+        expect(dialog).to_contain_text("wymaga zatwierdzenia")
         if fixed["mode"] == "responsible_user":
             expect(dialog).to_contain_text("domyślna użytkownika")
             expect(dialog).to_contain_text("Przy zmianie tego ustawienia może użyć innego konta.")
@@ -243,7 +256,7 @@ def check_agent_setup(browser, origin, width, theme):
         expect(section).to_contain_text("czeka na zatwierdzenie")
         assert requests[-2][0] == {**status, "action": "finish", "target": first["target"], "revision": first["revision"]}
         assert requests[-1][0] == {**status, "target": first["target"]}
-        assert len(requests) == 11 and all(csrf == "panel-fixture" for _, csrf in requests) and not errors, (requests, errors)
+        assert len(requests) == 9 and all(csrf == "panel-fixture" for _, csrf in requests) and not errors, (requests, errors)
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
 
@@ -260,7 +273,6 @@ def check_panel(browser, origin, width):
                     "executors": {"model_free": "unknown", "qwen": "unknown", "codex": "unknown"}}
         shell = app_responses()
         stops, grant_changes, unexpected, errors = [], [], [], []
-        directory_reads = []
         read_mode = "missing"
         page.on("pageerror", lambda error: errors.append(str(error)))
 
@@ -297,11 +309,10 @@ def check_panel(browser, origin, width):
                 project["access"] = {"state": "confirmed", "profile": "none"}
                 snapshot["active"]["runs"] = []
                 result = {"state": "confirmed", "project_id": PROJECT, "cap": project["cap"], "drain": "confirmed"}
-            elif (request.method, path) == ("GET", "/api/paperclip/admin/projects"):
-                directory_reads.append(request.url)
-                result = {"state": "ready", "companies": [
-                    {"id": RUNS[i], "name": "Firma", "prefix": prefix, "revision": "c" * 64}
-                    for i, prefix in enumerate(("AAA", "BBB"))]}
+            elif path == PANEL:
+                result = admin_read(request)
+            elif path == ORGANIZATIONS:
+                result = dict(state="ready", revision="a"*64, companies=[])
             elif path.startswith(("/api/ai/", "/api/paperclip/")):
                 unexpected.append((request.method, path))
                 route.fulfill(status=404, json={"ok": False})
@@ -314,7 +325,7 @@ def check_panel(browser, origin, width):
         page.goto(origin.rstrip("/") + "/#/extensions/local-ai")
         integration = page.get_by_role("region", name="Integracja Paperclip", exact=True)
         access = page.get_by_role("region", name="Dostęp do projektu", exact=True)
-        sessions = page.get_by_role("region", name="Sesje wykonawcze", exact=True)
+        sessions = page.get_by_role("region", name="Aktywne wykonania", exact=True)
         dialog = page.get_by_role("alertdialog", name="Zatrzymać tę sesję?", exact=True)
         stop = sessions.get_by_role("button", name="Zatrzymaj sesję", exact=True)
         confirm_stop = dialog.get_by_role("button", name="Potwierdź zatrzymanie", exact=True)
@@ -335,19 +346,19 @@ def check_panel(browser, origin, width):
         read_mode = "snapshot"
         expect(integration.get_by_text("Brak aktywnych sesji", exact=True)).to_be_visible()
         expect(integration.get_by_text("Zablokowane", exact=True)).to_be_visible()
-        expect(integration.get_by_text("Wstrzymane, zatrzymanie potwierdzone", exact=True)).to_be_visible()
+        expect(sessions.get_by_text("Wstrzymane, zatrzymanie potwierdzone", exact=True)).to_be_visible()
         expect(sessions.get_by_text("Brak aktywnych sesji.", exact=True)).to_be_visible()
         expect(stop).to_have_count(0)
 
         # A fresh install has an open local gate but no enrolled integration.
         snapshot["admission"]["mode"] = "open"
-        expect(integration.get_by_text("Brak lokalnej blokady", exact=True)).to_be_visible()
+        expect(sessions.get_by_text("Brak lokalnej blokady", exact=True)).to_be_visible()
         expect(integration.get_by_text("Zablokowane", exact=True)).to_be_visible()
         snapshot["integration"] = {"state": "unknown"}
         snapshot["active"] = {"state": "unknown"}
         project["cap"] = {"profile": "developer", "revision": "stored-rw"}
         project["access"] = {"state": "unknown"}
-        expect(integration.get_by_text("Brak lokalnej blokady", exact=True)).to_be_visible()
+        expect(sessions.get_by_text("Brak lokalnej blokady", exact=True)).to_be_visible()
         expect(integration.get_by_text("Niepotwierdzone", exact=True)).to_be_visible()
         expect(sessions.get_by_text("Stan nieznany", exact=True)).to_be_visible()
         expect(sessions.get_by_text("Brak aktywnych sesji.", exact=True)).to_have_count(0)
@@ -359,33 +370,7 @@ def check_panel(browser, origin, width):
         snapshot["integration"]["channel"] = "recent"
         expect(connection).to_contain_text("Kanał ostatnio potwierdzony")
         expect(integration.get_by_role("status", name="Gotowość modeli")).to_have_count(0)
-        help_toggle = integration.get_by_text("Połączenia z modelami w Paperclip", exact=True)
-        personal = integration.get_by_role("link", name="Połącz osobistą subskrypcję OpenAI")
-        catalog = integration.get_by_role("link", name="Dostawcy modeli w Paperclip")
-        expect(personal).not_to_be_visible()
-        assert not directory_reads
-        help_toggle.click()
-        selection = integration.get_by_role("combobox", name="Organizacja Paperclip")
-        expect(selection).to_have_value("")
-        expect(personal).to_have_count(0)
-        expect(catalog).to_have_count(0)
-        selection.select_option(label="Firma · BBB")
-        expect(catalog).to_have_attribute("href", "https://paperclip.local/BBB/apps/category/ai")
-        expect(catalog).to_have_attribute("target", "_blank")
-        expect(catalog).to_have_attribute("rel", "noopener noreferrer")
-        expect(personal).to_have_attribute("href", "https://paperclip.local/BBB/apps/connect?source=openai&identity=user")
-        expect(personal).to_have_attribute("target", "_blank")
-        expect(integration.get_by_text("Change → Just agents I pick", exact=True)).to_be_visible()
-        assert len(directory_reads) == 1
-        expect(personal).to_have_attribute("rel", "noopener noreferrer")
-        selection.select_option(label="Firma · AAA")
-        expect(catalog).to_have_attribute("href", "https://paperclip.local/AAA/apps/category/ai")
-        expect(personal).to_have_attribute("href", "https://paperclip.local/AAA/apps/connect?source=openai&identity=user")
-        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-        selection.select_option(value="")
-        expect(catalog).to_have_count(0)
-        expect(personal).to_have_count(0)
-        help_toggle.click()
+        # Provider sign-in and organization context are covered by paperclip-admin-browser.py.
         expect(integration.get_by_text("Brak aktywnych sesji", exact=True)).to_be_visible()
         expect(stop).to_have_count(0)
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
@@ -395,15 +380,19 @@ def check_panel(browser, origin, width):
         expect(sessions.get_by_text("Brak aktywnych sesji.", exact=True)).to_be_visible()
         expect(integration.get_by_text("Wykonanie potwierdzone", exact=True)).to_have_count(0)
 
+        # A verified Process session alone does not establish a Native channel.
+        snapshot["active"]["runs"] = [active_run(RUNS[0], can_stop=False)]
+        expect(integration.get_by_text("Wykonanie potwierdzone", exact=True)).to_be_visible()
+        expect(connection).to_contain_text("Brak potwierdzenia połączenia")
         snapshot["admission"]["mode"] = "draining"
         snapshot["active"]["runs"] = [{**active_run(RUNS[0], can_stop=False), "profile": "read-only",
                                        "executor": "native_runner"}]
         project["cap"] = None
         expect(integration.get_by_text("Wykonanie potwierdzone", exact=True)).to_be_visible()
         expect(connection).to_contain_text("Potwierdzone dla aktywnej sesji")
-        expect(integration.get_by_text("Wstrzymane, zatrzymanie niepotwierdzone", exact=True)).to_be_visible()
+        expect(sessions.get_by_text("Wstrzymane, zatrzymanie niepotwierdzone", exact=True)).to_be_visible()
 
-        expect(sessions.get_by_text(RUNS[0], exact=True)).to_be_visible()
+        expect(sessions.get_by_text(RUNS[0], exact=True)).to_have_count(1)
         expect(sessions.get_by_text("Profil sesji: Tylko odczyt", exact=True)).to_be_visible()
         expect(sessions.get_by_text("Wykonawca: Paperclip Runner", exact=True)).to_be_visible()
         expect(stop).to_have_count(0)
@@ -425,7 +414,7 @@ def check_panel(browser, origin, width):
         expect(dialog.get_by_text(RUNS[0], exact=True)).to_be_visible()
         snapshot["active"]["runs"] = [active_run(RUNS[1], can_stop=True)]
         expect(dialog).to_have_count(0)
-        expect(sessions.get_by_text(RUNS[1], exact=True)).to_be_visible()
+        expect(sessions.get_by_text(RUNS[1], exact=True)).to_have_count(1)
         expect(sessions.get_by_text("Profil sesji: Nieznany", exact=True)).to_be_visible()
         expect(sessions.get_by_text("Wykonawca: Niepotwierdzony", exact=True)).to_be_visible()
         assert not stops
@@ -433,22 +422,22 @@ def check_panel(browser, origin, width):
         expect(dialog.get_by_text(SESSION, exact=True)).to_be_visible()
         expect(dialog.get_by_text(RUNS[1], exact=True)).to_be_visible()
         confirm_stop.press("Enter")
-        expect(sessions.get_by_text(RUNS[2], exact=True)).to_be_visible()
+        expect(sessions.get_by_text(RUNS[2], exact=True)).to_have_count(1)
         expect(sessions.get_by_text(RUNS[1], exact=True)).to_have_count(0)
-        expect(sessions.get_by_role("heading", name="Sesje wykonawcze", exact=True)).to_be_focused()
+        expect(sessions.get_by_role("heading", name="Aktywne wykonania", exact=True)).to_be_focused()
         assert stops == [({"project_id": PROJECT, "session_id": SESSION, "run_id": RUNS[1]}, "panel-fixture")]
 
         stop.press("Enter")
         expect(dialog.get_by_text(RUNS[2], exact=True)).to_be_visible()
         confirm_stop.press("Enter")
         expect(integration.get_by_role("alert")).to_contain_text(f"Nie potwierdzono zatrzymania uruchomienia {RUNS[2]}")
-        expect(sessions.get_by_text(RUNS[2], exact=True)).to_be_visible()
+        expect(sessions.get_by_text(RUNS[2], exact=True)).to_have_count(1)
         assert stops[-1] == ({"project_id": PROJECT, "session_id": SESSION, "run_id": RUNS[2]}, "panel-fixture")
 
         stop.press("Enter")
         confirm_stop.press("Enter")
         expect(integration.get_by_role("alert")).to_contain_text(f"Nie potwierdzono zatrzymania uruchomienia {RUNS[2]}")
-        expect(sessions.get_by_text(RUNS[2], exact=True)).to_be_visible()
+        expect(sessions.get_by_text(RUNS[2], exact=True)).to_have_count(1)
         assert len(stops) == 3 and stops[2] == stops[1]
 
         expect(page.get_by_role("button", name=re.compile("awaryjn|wyślij do modelu", re.I))).to_have_count(0)
@@ -489,7 +478,7 @@ def check_history_retry(browser, origin):
 
         page.route("**/api/**", respond)
         page.goto(origin.rstrip("/") + "/#/extensions/local-ai")
-        page.get_by_role("button", name="Historia", exact=True).press("Enter")
+        tab(page, "Historia").press("Enter")
         refresh = page.get_by_role("button", name="Odśwież historię")
         empty = page.get_by_text("Brak zakończonych sesji.", exact=True)
         unknown = page.get_by_text("Nie można potwierdzić historii sesji.", exact=True)
@@ -507,6 +496,7 @@ def check_history_retry(browser, origin):
             expect(empty).to_have_count(0)
             assert reads == failures
 
+        expect(page.get_by_role("button", name="Aktywne wykonania · 1 · Przejdź do Stop")).to_be_visible()
         # Leave history during the retry delay. A 503 on Stop must never replay it.
         reads.clear()
         statuses.append(503)
@@ -514,11 +504,15 @@ def check_history_retry(browser, origin):
         with page.expect_event("requestfinished", predicate=lambda request: request.url.endswith(STATE + "?view=history")):
             refresh.press("Enter")
         page.clock.run_for(50)
-        page.get_by_role("button", name="Aktywne", exact=True).press("Enter")
+        page.get_by_role("button", name="Aktywne wykonania · 1 · Przejdź do Stop").press("Enter")
+        expect(tab(page, "Przegląd")).to_have_attribute("aria-pressed", "true")
         page.get_by_role("button", name="Zatrzymaj sesję", exact=True).press("Enter")
         page.get_by_role("button", name="Potwierdź zatrzymanie", exact=True).press("Enter")
         integration = page.get_by_role("region", name="Integracja Paperclip", exact=True)
-        expect(integration.get_by_role("alert")).to_contain_text(f"Nie potwierdzono zatrzymania uruchomienia {RUNS[0]}")
+        # Even an invalid Board reply must leave exact Stop usable.
+        expect(integration.get_by_role("region", name="Status integracji").get_by_role("alert")).to_be_visible()
+        active = integration.get_by_role("region", name="Aktywne wykonania")
+        expect(active.get_by_role("alert")).to_contain_text(f"Nie potwierdzono zatrzymania uruchomienia {RUNS[0]}")
         page.clock.fast_forward(12000)
         assert reads == [503]
         assert stops == [{"project_id": PROJECT, "session_id": SESSION, "run_id": RUNS[0]}]
@@ -591,6 +585,8 @@ def check_stalled_refresh(browser, origin):
                     page.evaluate("message => console.debug(message)", intercept_marker)
                     return
                 result = snapshot
+            elif path == PANEL:
+                result = admin_read(request)
             elif path.startswith("/api/paperclip/admin/") and request.method == "POST":
                 mutations.append(request)
                 result = {}
@@ -659,7 +655,7 @@ def check_stalled_refresh(browser, origin):
         snapshot["active"]["runs"] = [active_run(RUNS[2], can_stop=True)]
         with page.expect_response(lambda response: urlparse(response.url).path == STATE and response.ok):
             visibility(False)
-        expect(page.get_by_text(RUNS[2], exact=True)).to_be_visible()
+        expect(page.get_by_text(RUNS[2], exact=True)).to_have_count(1)
         expect(page.get_by_text(RUNS[0], exact=True)).to_have_count(0)
         expect(dialog).to_have_count(0)
         assert len(reads) == count + 1 and not mutations
@@ -709,6 +705,9 @@ def check_settings(browser, origin):
         def respond(route):
             request = route.request
             path = urlparse(request.url).path
+            if path == PANEL:
+                route.fulfill(json={"ok": True, "result": admin_read(request)})
+                return
             if request.method == "POST" and path.startswith("/api/paperclip/"):
                 forbidden_posts.append(path)
                 route.fulfill(status=403, json={"ok": False})
@@ -725,12 +724,12 @@ def check_settings(browser, origin):
         page.goto(origin.rstrip("/") + "/#/extensions/local-ai")
         integration = page.get_by_role("region", name="Integracja Paperclip", exact=True)
         expect(integration).to_be_visible()
-        expect(integration.get_by_role("button", name="Ustawienia", exact=True)).to_have_count(0)
+        expect(tab(page, "Ustawienia")).to_have_attribute("aria-pressed", "false")
         recovery = "Odzyskiwanie konta Paperclip"
         opener = page.get_by_role("button", name=recovery, exact=True)
         expect(opener).to_have_count(0)
         expect(page.get_by_role("region", name="Dostęp do projektu", exact=True)).to_have_count(0)
-        expect(page.get_by_role("region", name="Sesje wykonawcze", exact=True)).to_be_visible()
+        expect(page.get_by_role("region", name="Aktywne wykonania", exact=True)).to_be_visible()
         page.goto(origin.rstrip("/") + "/#/settings/access")
         expect(page.get_by_role("button", name="Dostęp", exact=True)).to_have_attribute("aria-pressed", "true")
         unavailable = "Odzyskiwanie konta Paperclip jest niedostępne w tej instalacji."

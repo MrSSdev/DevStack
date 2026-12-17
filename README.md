@@ -113,13 +113,21 @@ of the web request, and interrupted jobs retain files for review. See the
 On a new Ubuntu 26.04 WSL2 host, install password-protected Core and use the
 [fresh Tools installation](extensions/devstack-tools/README.md#local-paperclip-on-a-new-installation)
 to prepare Paperclip, its local owner, DevStack Native and two execution
-channels. Create the first organization at https://paperclip.local in Windows.
-Ordinary Tools updates leave the server and its users in place.
+channels. Ordinary Tools updates leave the server and its users in place.
 
-If Paperclip's setup test cannot obtain a Native lease, keep the agent draft.
-Connect the OpenAI subscription in Paperclip and use
-[Dokończ konfigurację agenta](docs/PAPERCLIP-ADMIN.md#finish-an-existing-agent-draft)
-under **Rozszerzenia → Paperclip**. No project is required.
+Open [Rozszerzenia → Paperclip](docs/PAPERCLIP-ADMIN.md) in DevStack.
+The header works like Tools. **Przegląd** shows local runs and Stop.
+**Organizacje**, **Połączenia AI**, **Agenci**, **Historia** and
+**Ustawienia** keep the same selected organization.
+Connect the owner account, create or select an organization, then confirm
+Native enrollment separately. Authorize a personal or shared subscription
+in the official Paperclip flow. Use **Agenci → Dodaj agenta** for a new
+Codex agent or the existing Qwen Process profile. For a saved Codex draft,
+choose [Dokończ konfigurację](docs/PAPERCLIP-ADMIN.md#finish-an-existing-agent-draft)
+from that agent's menu. No project is required. Check approval, qualification
+and task outcomes separately. For Claude, select Anthropic subscription
+or API key and save a [held Paperclip draft](docs/PAPERCLIP-ADMIN.md#other-paperclip-adapters).
+Native execution support currently covers the Codex subscription profile.
 
 With the integration enrolled and Tools 0.4.0 or newer installed, choose
 **Udostępnij w Paperclip** during project creation or **DevStack Tools →
