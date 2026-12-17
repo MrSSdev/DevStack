@@ -1,13 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { ExternalLink, UserRoundPlus } from 'lucide-react'
 import { request } from '@/lib/api'
-import { isPaperclipProjectId, paperclipPanelUrl } from '@/lib/paperclip-panel'
+import { companyDirectory, paperclipPanelUrl, type PaperclipCompany as Company, type PaperclipDirectory as Directory } from '@/lib/paperclip-panel'
 import { Button } from './ui/button'
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog'
 import { NativeSelect, NativeSelectOption } from './ui/native-select'
 
-type Company = { id: string; name: string; prefix: string; revision: string }
-type Directory = { state: string; companies?: Company[] }
 const outcomes = {
   added: 'Dodano agenta Qwen. Sprawdź jego gotowość i ustawienia w Paperclip.',
   approval: 'Wniosek o dodanie Qwen czeka na zatwierdzenie w Paperclip.',
@@ -19,18 +17,6 @@ const outcomes = {
   unconfirmed: 'Nie potwierdzono dodania Qwen. Przed ponowieniem sprawdź agentów i oczekujące zgody w Paperclip.',
 }
 type Outcome = keyof typeof outcomes
-
-function directory(reply: Directory): Company[] | string {
-  if (reply.state === 'connect') return 'Połącz konto właściciela Paperclip w ustawieniach udostępniania projektu.'
-  if (reply.state === 'denied') return 'Brak uprawnień do odczytu organizacji Paperclip.'
-  const rows = reply.companies
-  if (reply.state !== 'ready' || !Array.isArray(rows) || !rows.every(row =>
-    isPaperclipProjectId(row?.id) && typeof row.name === 'string' && row.name.trim() &&
-    typeof row.prefix === 'string' && /^[a-zA-Z0-9_-]{1,48}$/.test(row.prefix) &&
-    typeof row.revision === 'string' && /^[a-f0-9]{64}$/.test(row.revision)
-  ) || new Set(rows.map(row => row.id)).size !== rows.length) return 'Nie potwierdzono listy organizacji Paperclip.'
-  return rows.length ? rows : 'Brak dostępnych organizacji. Utwórz organizację w Paperclip.'
-}
 
 export function QwenPaperclip({ csrf }: { csrf: string }) {
   const trigger = useRef<HTMLButtonElement>(null)
@@ -51,7 +37,7 @@ export function QwenPaperclip({ csrf }: { csrf: string }) {
     const controller = new AbortController()
     void request<Directory>('GET', '/api/paperclip/admin/projects', undefined, undefined,
       AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]))
-      .then(reply => { if (!controller.signal.aborted) setCompanies(directory(reply)) })
+      .then(reply => { if (!controller.signal.aborted) setCompanies(companyDirectory(reply)) })
       .catch(error => {
         if (!controller.signal.aborted) setCompanies(error?.status === 403
           ? 'Wymagane logowanie hasłem administratora.' : 'Nie udało się odczytać listy organizacji Paperclip.')

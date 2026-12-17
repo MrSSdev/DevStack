@@ -8,6 +8,41 @@ DevStack to change the Paperclip password. Keep the two panel passwords separate
 
 The loopback DevStack panel uses its existing password-bound administrator session for these operations. Stop also requires the exact panel origin and a valid session CSRF token. The private worker socket and Process authentication remain independent of the panel.
 
+## OpenAI subscription for the first agent
+
+Open **Rozszerzenia → Paperclip → Połączenia z modelami w Paperclip**.
+Select the organization by name and prefix. **Dostawcy modeli w Paperclip**
+links to that organization's provider catalog. A listing does not establish
+support for running the model on DevStack Native. Both shortcuts open the
+Paperclip interface. Neither authorizes a connection nor changes an agent.
+
+The pinned onboarding wizard inherits the instance execution environment.
+DevStack Native does not host browser sign-in. If the CEO step says
+“This environment does not support browser sign-in”, the organization
+and a draft agent may already exist. Leave the wizard before signing in.
+Avoid creating a second organization or a duplicate CEO.
+
+1. Select the intended organization in Paperclip. Open **Plugins → OpenAI →
+   Connect** and choose **Change → Just me**, or use the personal subscription
+   link **Połącz osobistą subskrypcję OpenAI** in DevStack.
+   Verify the organization in the new tab.
+   **Just me** refers to the human user. The default allows all agents of
+   that organization to use the connection. To limit this, use **Change →
+   Just agents I pick** and check the selection before signing in.
+2. Keep **Subscription**. Use **Local** only as the sign-in environment if
+   prompted. Complete the device flow on the official provider page, then
+   click **Connect** in Paperclip. Check that the account is the OpenAI
+   default. Never send a device code to another person or to DevStack.
+3. Keep **DevStack Native** as the execution environment. Native agent
+   qualification requires a confirmed project mapping for the organization.
+   Connecting an account does not qualify an agent.
+
+The pinned CEO wizard and **Agents → Finish setup** can both fail the
+environment test even with a saved subscription. They request an execution
+lease without an issue or run. The Native task driver requires both.
+Keep the draft. Do not select Local for execution or change the instance
+default to work around the test.
+
 ## Read and exact Stop
 
 Open **Rozszerzenia → Paperclip** for the execution connection, observed

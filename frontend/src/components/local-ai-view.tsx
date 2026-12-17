@@ -7,7 +7,8 @@ import { AgentSessions, type AiSession, type PanelList, type PanelRead } from '.
 import { PanelMessage, ReadNotice, StateBadge, type UnavailableRead } from './ai-panel/panel-state'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { request, runOperation } from '@/lib/api'
-import { paperclipSessionAccess, paperclipAdmission, paperclipExecutionState, paperclipPanelUrl, confirmsAdmission, confirmedStopOutcome, isPaperclipSnapshot, paperclipRoutes, samePaperclipRun,
+import { NativeSelect, NativeSelectOption } from './ui/native-select'
+import { companyDirectory, type PaperclipCompany, type PaperclipDirectory, paperclipSessionAccess, paperclipAdmission, paperclipExecutionState, paperclipPanelUrl, confirmsAdmission, confirmedStopOutcome, isPaperclipSnapshot, paperclipRoutes, samePaperclipRun,
   type AdmissionChange, type PaperclipSnapshot, type RunTarget } from '@/lib/paperclip-panel'
 
 const admissionLabels = { open: 'Brak lokalnej blokady', draining: 'Wstrzymane, zatrzymanie niepotwierdzone',
@@ -17,8 +18,53 @@ const readTimeoutMs = 10000
 const snapshotMaxAgeMs = 5000
 type Observation = UnavailableRead | { state: 'ready'; value: PaperclipSnapshot; expiresAt: number }
 
+function ModelConnections() {
+  const [companies, setCompanies] = useState<PaperclipCompany[] | string>()
+  const [selected, setSelected] = useState('')
+  useEffect(() => {
+    const controller = new AbortController()
+    void request<PaperclipDirectory>('GET', '/api/paperclip/admin/projects', undefined, undefined,
+      AbortSignal.any([controller.signal, AbortSignal.timeout(12000)]))
+      .then(reply => { if (!controller.signal.aborted) setCompanies(companyDirectory(reply)) })
+      .catch(() => { if (!controller.signal.aborted) setCompanies('Nie potwierdzono listy organizacji Paperclip.') })
+    return () => controller.abort()
+  }, [])
+  const company = Array.isArray(companies) && companies.find(row => row.id === selected)
+  const apps = company && paperclipPanelUrl + encodeURIComponent(company.prefix) + '/apps/'
+  return <div className="max-w-prose space-y-2 pb-2 text-muted-foreground">
+    <p>Połączenia z dostawcami dodajesz w Paperclip. Jeśli kreator CEO nie obsługuje logowania,
+      opuść go i zachowaj szkic agenta.</p>
+    {Array.isArray(companies) ? <label className="grid min-w-0 gap-1">
+      Organizacja Paperclip
+      <NativeSelect className="text-foreground" value={selected} onChange={event => setSelected(event.target.value)}>
+        <NativeSelectOption value="">Wybierz organizację</NativeSelectOption>
+        {companies.map(row => <NativeSelectOption key={row.id} value={row.id}>{row.name} · {row.prefix}</NativeSelectOption>)}
+      </NativeSelect>
+    </label> : <p role="status">{companies ?? 'Pobieranie organizacji…'}</p>}
+    {apps && <div className="flex flex-wrap gap-x-4 text-foreground">
+      <a className="inline-flex min-h-11 items-center gap-2 underline" href={apps + 'category/ai'}
+        target="_blank" rel="noopener noreferrer">
+        <ExternalLink className="size-4 shrink-0" />Dostawcy modeli w Paperclip
+      </a>
+      <a className="inline-flex min-h-11 items-center gap-2 underline" href={apps + 'connect?source=openai&identity=user'}
+        target="_blank" rel="noopener noreferrer">
+        <ExternalLink className="size-4 shrink-0" />Połącz osobistą subskrypcję OpenAI
+      </a>
+    </div>}
+    <p>Sprawdź organizację w otwartej karcie. Nie każdy dostawca z katalogu obsługuje pracę w DevStack Native.</p>
+    <p>Przy subskrypcji OpenAI opcja <strong>Just me</strong> dotyczy użytkownika.
+      Domyślnie połączenia mogą używać wszyscy agenci tej organizacji.
+      Aby to ograniczyć, przed logowaniem wybierz <strong>Change → Just agents I pick</strong>.</p>
+    <p>Wybierz <strong>Subscription</strong>, zaloguj się i kliknij <strong>Connect</strong>.
+      Jeśli pojawi się wybór środowiska logowania, użyj <strong>Local</strong>.</p>
+    <p>Połączenie konta nie uruchamia agenta. Do pracy z Codexem wybierz <strong>DevStack Native</strong>.
+      Jeśli test środowiska nie powiedzie się, zachowaj szkic. Nie przełączaj wykonawcy na Local.</p>
+  </div>
+}
+
 export function LocalAiView({ csrf }: { csrf: string }) {
   const title = useId()
+  const [showHelp, setShowHelp] = useState(false)
   const [observation, setObservation] = useState<Observation>({ state: 'loading' })
   const [changing, setChanging] = useState(false)
   const [stopping, setStopping] = useState<RunTarget[]>([])
@@ -183,6 +229,10 @@ export function LocalAiView({ csrf }: { csrf: string }) {
   return <div role="region" aria-label="Integracja Paperclip" className="min-w-0 space-y-3">
     <PageHeader title="Paperclip" actions={<a className="inline-flex min-h-10 items-center gap-2 rounded-md border bg-card px-3 text-sm font-medium hover:bg-secondary"
       href={paperclipPanelUrl} target="_blank" rel="noopener noreferrer"><ExternalLink className="size-4" />Otwórz Paperclip</a>} />
+    <details className="text-sm" onToggle={event => setShowHelp(event.currentTarget.open)}>
+      <summary className="min-h-10 cursor-pointer py-2 font-medium">Połączenia z modelami w Paperclip</summary>
+      {showHelp && <ModelConnections />}
+    </details>
     <div className="grid gap-3 sm:grid-cols-2">
       <Card><CardContent className="space-y-2" role="status" aria-label="Połączenie wykonawcze Paperclip">
         <p className="text-sm font-medium">Połączenie wykonawcze</p>

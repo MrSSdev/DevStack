@@ -285,3 +285,17 @@ export function confirmedStopOutcome(value: unknown, target: RunTarget) {
       !Object.hasOwn(outcomeLabels, value.outcome)) return undefined
   return { stopped: value.outcome === 'stopped', label: outcomeLabels[value.outcome as keyof typeof outcomeLabels] }
 }
+
+export type PaperclipCompany = { id: string; name: string; prefix: string; revision: string }
+export type PaperclipDirectory = { state: string; companies?: PaperclipCompany[] }
+export function companyDirectory(reply: PaperclipDirectory): PaperclipCompany[] | string {
+  if (reply.state === 'connect') return 'Połącz konto właściciela Paperclip w ustawieniach udostępniania projektu.'
+  if (reply.state === 'denied') return 'Brak uprawnień do odczytu organizacji Paperclip.'
+  const rows = reply.companies
+  if (reply.state !== 'ready' || !Array.isArray(rows) || !rows.every(row =>
+    isPaperclipProjectId(row?.id) && typeof row.name === 'string' && row.name.trim() &&
+    typeof row.prefix === 'string' && /^[a-zA-Z0-9_-]{1,48}$/.test(row.prefix) &&
+    typeof row.revision === 'string' && /^[a-f0-9]{64}$/.test(row.revision)
+  ) || new Set(rows.map(row => row.id)).size !== rows.length) return 'Nie potwierdzono listy organizacji Paperclip.'
+  return rows.length ? rows : 'Brak dostępnych organizacji. Utwórz organizację w Paperclip.'
+}

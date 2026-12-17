@@ -160,9 +160,11 @@ and approved board connection must already be in place.
    choose a Paperclip project and confirm the project access and services.
    The catalogue alone grants no access. DevStack checks the organization
    and project through the board API before recording the mapping.
-3. Return to Paperclip to configure the agent. For Codex, select the Native
-   environment explicitly and use a Paperclip-managed OpenAI subscription.
-   The instance default alone does not establish agent readiness.
+3. For Codex, [connect a personal subscription in Paperclip](../../docs/PAPERCLIP-ADMIN.md#openai-subscription-for-the-first-agent).
+   The onboarding wizard cannot sign in through the Native driver. Keep
+   Native for execution. Even with a saved subscription, the pinned agent
+   setup test can fail before hire because it requests a task lease without
+   a run. Keep the existing draft. Sign-in alone does not establish readiness.
 
 Only organizations with a confirmed mapping can qualify a Native agent or
 use the empty Chat workspace under this policy. Project work also requires
