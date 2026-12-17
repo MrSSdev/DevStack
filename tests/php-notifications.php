@@ -397,4 +397,35 @@ $items = $github->poll('',false)['items'];
 check_notice(count($items)===4 && array_column($items, 'section')===[] &&
     !str_contains(json_encode(array_column($items, 'description')), 'private-') &&
     !str_contains(json_encode(array_column($items, 'title')), 'private-'), 'GitHub operations use fixed journal text');
+
+$starts = new DevStackNotices(':memory:');
+$refusal = ['id'=>'op-'.str_repeat('a',32), 'stamp'=>time()];
+$otherRefusal = ['id'=>'op-'.str_repeat('b',32)] + $refusal;
+$starts->observeNativeStartRefusals(['invalid'=>$refusal]);
+$starts->observeNativeStartRefusals(array_fill(0, 33, $refusal));
+$starts->observeNativeStartRefusals([
+    null, ['id'=>'job-'.str_repeat('c',32)] + $refusal, ['id'=>strtoupper($refusal['id'])] + $refusal,
+    ['stamp'=>time()-3601] + $refusal, ['stamp'=>time()+60] + $refusal, ['stamp'=>(string)time()] + $refusal,
+    ['source'=>'private-run'] + $refusal, ['id'=>$refusal['id']],
+]);
+check_notice(!$starts->poll('',false)['items'], 'Refusals must be recent, bounded and contain only an opaque ID and timestamp');
+$starts->observeNativeStartRefusals([$refusal,$refusal]);
+$starts->observeNativeStartRefusals([]);
+$native = $starts->claimPush(time()-60);
+check_notice($native['payload']===['id'=>$refusal['id'],'category'=>'project','kind'=>'error'] &&
+    $starts->claimPush(time()-60)===null, 'A refused start sends one generic project notice without task data');
+$clicked = $starts->poll($a,true,$refusal['id']);
+check_notice(count($clicked['items'])===1 && !$clicked['items'][0]['unread'] && !$clicked['toast'] &&
+    $clicked['items'][0]['title']==='Paperclip · start bez projektu' &&
+    $clicked['items'][0]['description']==='Agent nie wystartował. Jeśli to zadanie, wybierz udostępniony projekt i ponów próbę. Chat nie wymaga projektu.' &&
+    $clicked['items'][0]['route']==='/#/extensions/local-ai' && ($clicked['items'][0]['section'] ?? null)==='paperclip' &&
+    !array_key_exists('revision', $clicked['items'][0]),
+    'Opening the notice shows only the fixed Paperclip guidance');
+$starts->mutate('delete',$refusal['id']);
+$starts->observeNativeStartRefusals([$refusal,$otherRefusal]);
+check_notice($starts->claimPush(time()-60)===null && array_column($starts->poll($a)['toast'],'id')===[$otherRefusal['id']],
+    'The open panel receives only the new refusal and suppresses Windows delivery');
+$starts->mutate('clear');
+$starts->observeNativeStartRefusals([$refusal,$otherRefusal]);
+check_notice(!$starts->poll($a)['items'], 'Cleared refusal receipts cannot be replayed');
 echo "Notification journal, durable receipts, deletion, deduplication, presence and delivery policy: OK\n";

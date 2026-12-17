@@ -89,6 +89,19 @@ test('Windows project clicks resolve only the matching authenticated approval no
   }
 })
 
+test('Windows only opens the Paperclip panel for a matching authenticated start refusal',()=>{
+  const opened='op-'+'f'.repeat(32),hash='#/projects?notice='+opened
+  const item={id:opened,section:'paperclip',category:'project',kind:'error',route:'/#/extensions/local-ai'}
+  assert.equal(notificationProjectNotice(opened,[item],hash),item)
+  assert.equal(githubNoticeTarget(item),undefined)
+  for(const change of [{kind:'info'},{section:undefined},{category:'service'},{route:'/#/extensions/github'},
+    {route:'https://example.invalid'},{id:'op-'+'e'.repeat(32)}]){
+    assert.equal(notificationProjectNotice(opened,[{...item,...change}],hash),undefined)
+  }
+  assert.equal(notificationProjectNotice(opened,[item,item],hash),undefined)
+  assert.equal(notificationProjectNotice(opened,[item],'#/settings?notice='+opened),undefined)
+})
+
 test('only the authenticated GitHub event targets the section, including Windows PWA clicks',()=>{
   const opened='op-'+'c'.repeat(32)
   const item={id:opened,category:'project',kind:'info',section:'github',route:'/#/project/site-docs'}

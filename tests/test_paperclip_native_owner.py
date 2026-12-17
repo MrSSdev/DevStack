@@ -864,7 +864,7 @@ with socket.socket() as listener:
             allocation.root.mkdir()
             allocation.stopped = threading.Event()
             allocation.drained = threading.Event()
-            allocation.managed = allocation.reservation = allocation.process = None
+            allocation.prepared = allocation.managed = allocation.reservation = allocation.process = None
             allocation.exit_code = None
             allocation.completed = False
             allocation.startup = None
