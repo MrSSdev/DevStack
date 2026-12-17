@@ -8,10 +8,12 @@ type Envelope<T> = { notification_id?:string; ok: boolean; result?: T; error?: s
 // authenticated POSTs must use runOperation, never a naked request.
 const paperclipOwnerRecoveryPath = '/api/paperclip/admin/recover-owner'
 const adminPasswordChangePath = '/api/admin/change-password'
+const databaseOwnerPath = '/api/projects/database-owner'
 export const localPostPaths = [
   '/api/login',
   '/api/logout',
   adminPasswordChangePath,
+  databaseOwnerPath,
   '/api/reveal',
   paperclipOwnerRecoveryPath, // Sensitive fields never enter operation notices.
   '/api/notifications/poll',
@@ -67,6 +69,10 @@ export function submitAdminPasswordChange(csrf: string, current_password: string
   return submitCredentialChange(adminPasswordChangePath, csrf, { current_password, new_password, confirmation })
 }
 
+export function submitDatabaseOwner(csrf: string, slug: string, revision: string, action: 'enable' | 'disable', password: string): Promise<Response> {
+  return submitCredentialChange(databaseOwnerPath, csrf, { slug, revision, action, password })
+}
+
 function submitCredentialChange(path: string, csrf: string, fields: Record<string, string>): Promise<Response> {
   return fetch(path, {
     method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
@@ -77,7 +83,7 @@ function submitCredentialChange(path: string, csrf: string, fields: Record<strin
 
 // Reads and intentionally transient/session/notification operations only.
 export async function request<T>(method:'GET'|'POST',path:string,csrf?:string,data?:unknown,signal?:AbortSignal):Promise<T>{
-  if(path===paperclipOwnerRecoveryPath||path===adminPasswordChangePath)throw new Error('Wymagana jest chroniona operacja zmiany danych logowania.')
+  if(path===paperclipOwnerRecoveryPath||path===adminPasswordChangePath||path===databaseOwnerPath)throw new Error('Wymagana jest chroniona operacja zmiany danych logowania.')
   if(method==='POST'&&!localPosts.has(path))throw new Error('Operacja wymaga wspólnego mechanizmu powiadomień.')
   return send<T>(method,path,csrf,data,undefined,signal)
 }

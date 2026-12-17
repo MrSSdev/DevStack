@@ -113,6 +113,22 @@ test('Paperclip owner credentials use only the fixed non-notifying transport',as
   assert.equal(receipt.status,200)
   assert.deepEqual(events,[['fetch',path,'POST']])
 })
+test('database owner credentials are sent once, without events, redirects or a generic request',async()=>{
+  const path='/api/projects/database-owner'
+  const revision='e'.repeat(64)
+  const {api,events}=fixture({ok:true,result:{state:'disabled'}},200,(uri,options)=>{
+    assert.equal(uri,path)
+    assert.equal(options.cache,'no-store')
+    assert.equal(options.credentials,'same-origin')
+    assert.equal(options.redirect,'error')
+    assert.equal(options.headers['X-CSRF-Token'],'fixture-csrf')
+    assert.deepEqual(JSON.parse(options.body),{slug:'demo',revision,action:'disable',password:'fixture'})
+  })
+  await assert.rejects(api.request('POST',path,'fixture-csrf',{}))
+  const receipt=await api.submitDatabaseOwner('fixture-csrf','demo',revision,'disable','fixture')
+  assert.equal(receipt.status,200)
+  assert.deepEqual(events,[['fetch',path,'POST']])
+})
 function sources(url){
   return readdirSync(url,{withFileTypes:true}).flatMap(entry=>{
     const child=new URL(entry.name+(entry.isDirectory()?'/':''),url)

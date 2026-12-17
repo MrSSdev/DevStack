@@ -80,6 +80,40 @@ class PaperclipMappingTest(unittest.TestCase):
         self.assertEqual('confirmed', self.change(None)['state'])
         self.assertIsNone(project_caps.project_binding(PROJECT, self.policy))
 
+    def test_first_and_last_native_mapping_without_a_default_organization(self):
+        self.policy['native_environment_id'] = self.policy.pop('agent_id')
+        self.policy.update(company_id=None, late_write_issue_ids=[], project_companies={}, project_revisions={})
+        self.permits.return_value = None
+        self.caps.read.return_value = {'revision': REVISION}
+        view = panel.mapping_view(self.policy, self.fence, self.caps)
+        self.assertNotIn('paperclip_company_id', view['projects'][0])
+        request = {'project_id': PROJECT, 'paperclip_project_id': RUN,
+                   'previous_revision': view['revision']}
+        self.assertEqual(panel.mapping(request, scoped=True)['state'], 'blocked')
+        request['paperclip_company_id'] = SUCCESSOR
+        self.assertEqual(panel.mapping(request)['state'], 'blocked')
+        self.saved.assert_not_called()
+        self.fence['mode'] = 'open'
+        request['previous_revision'] = panel.mapping_revision(self.policy, self.fence)
+        self.assertEqual(panel.mapping(request, scoped=True)['cap_revision'], REVISION)
+        self.assertIsNone(self.policy['company_id'])
+        self.assertEqual(self.policy['project_companies'], {RUN: SUCCESSOR})
+        self.assertTrue(panel.pc01.company_enrolled(self.policy, SUCCESSOR))
+        self.assertIsNotNone(project_caps.project_binding(None, self.policy))
+        self.assertEqual(panel.mapping(request, scoped=True)['state'], 'stale')
+        unlink = {'project_id': PROJECT, 'paperclip_project_id': None,
+                  'previous_revision': panel.mapping_revision(self.policy, self.fence)}
+        with patch.object(panel, 'owner_settled', return_value=False) as idle:
+            self.assertEqual(panel.mapping(unlink, scoped=True)['state'], 'blocked')
+            self.assertEqual(self.policy['projects'], {RUN: PROJECT})
+            idle.return_value = True
+            self.assertEqual(panel.mapping(unlink, scoped=True)['state'], 'confirmed')
+        for field in ('projects', 'project_companies', 'project_revisions'):
+            self.assertEqual(self.policy[field], {})
+        self.assertIsNone(self.policy['company_id'])
+        self.assertFalse(panel.pc01.company_enrolled(self.policy, SUCCESSOR))
+        self.assertIsNone(project_caps.project_binding(None, self.policy))
+
     def test_scoped_board_change_keeps_busy_sibling_and_fences_chat_and_target(self):
         self.policy['native_environment_id'] = self.policy.pop('agent_id')
         self.policy.update(late_write_issue_ids=[], projects={SUCCESSOR: SIBLING})

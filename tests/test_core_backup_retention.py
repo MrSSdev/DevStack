@@ -100,6 +100,21 @@ trap 'echo rollback; exit 19' ERR INT TERM
             self.assertIn('notified', proc.stdout)
         return proc
 
+    def test_pre_database_inventory_is_only_valid_for_pinned_predecessor(self):
+        base = self.snapshot(1)
+        tree = base / 'installed'
+        for name in ('daemon/project_removal.py', 'scripts/project_db.py', 'scripts/cleanup-failed-db.py'):
+            (tree / name).unlink()
+        self.commit(base, result='warning')
+        record = tree / 'core-release.json'
+        record.write_text(json.dumps({**json.loads(record.read_text()),
+                                      'revision': '485b0bf9c53c415bf2eda859e2dd6f8db52f49ce'}))
+        self.commit(base, result='warning')
+        self.rotation = self.rotation.replace('dde93f08b814f1c0c32e398a58f8f711fda8a6de8281e5a16a31aed7d52e83fa',
+                                              hashlib.sha256((tree / 'scripts/core-release.py').read_bytes()).hexdigest())
+        self.commit(base)
+        self.assertTrue(self.marker.is_file())
+
     def test_only_previous_receipted_success_rotates(self):
         foreign, sealed, failed, old, middle, last = map(self.snapshot, range(6))
         (sealed / 'baseline-42d4817.sha256').write_text('preserve')

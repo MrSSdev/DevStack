@@ -236,6 +236,15 @@ jobs:
         run: |
           sudo /usr/bin/python3 -I -S -B - <<'PY'
           import json, pathlib, re, subprocess
+          # A delete can fail after a successful installer job. Report only
+          # fixed Python source locations, never arguments or exception text.
+          log = subprocess.check_output(['/usr/bin/journalctl', '-b', '-u', 'devstackd.service',
+                                         '-o', 'cat', '--no-pager', '-n', '100'], timeout=5)
+          for line in log.decode('utf-8', 'replace').splitlines():
+              if re.fullmatch(r'Unexpected DevStack helper error [A-Za-z]+(?: [a-zA-Z0-9_]+\.py:[0-9]+){1,5}', line):
+                  print(line, flush=True)
+              if re.fullmatch(r"Isolated MariaDB project recovery deferred for 'browser-db-[0-9a-f]{8}': [A-Za-z]+", line):
+                  print('MariaDB recovery deferred:', line.rsplit(' ', 1)[-1], flush=True)
           def fixture_state(name):
               with (pathlib.Path('/var/lib/devstack') / name).open('rb') as handle:
                   data = handle.read((1 << 20) + 1)
@@ -245,7 +254,7 @@ jobs:
           try:
               job = fixture_state('engine-job.json')
               slug = job.get('slug', '')
-              if job.get('state') != 'failed' or not re.fullmatch(r'browser-db-[0-9a-f]{8}', slug):
+              if job.get('state') not in ('failed', 'succeeded') or not re.fullmatch(r'browser-db-[0-9a-f]{8}', slug):
                   raise ValueError
               project = fixture_state('projects.json').get(slug, {})
               target = project.get('project_id', '')

@@ -118,7 +118,6 @@ def registration(cfg, registry, slug):
         if (not isinstance(owner, str) or not PROJECT_ID.fullmatch(owner) or not spec['isolated']
                 or record.get('engine') != 'laravel' or spec['webroot'] != 'public'
                 or settings.get('https') is not True or settings.get('database') is not True
-                or settings.get('local_mail', False) is not False
                 or settings.get('overrides') or settings.get('extra_locations')):
             raise ValueError('Invalid registered isolated MariaDB hosting')
         spec['isolated_database'] = True
@@ -342,7 +341,7 @@ def prepare_runtime(project_id, kind):
             # branch: ordinary mounts keep their standalone launcher contract.
             import importlib.util
             core_file = INSTALLED.with_name('devstackd.py')
-            for path in (core_file, core_file.with_name('managed_services.py'),
+            for path in (core_file, core_file.with_name('managed_services.py'), core_file.with_name('project_removal.py'),
                          INSTALLED.parents[1] / 'framework-installers/common.py'):
                 protected_parents(path)
                 protected_control(path, directory=False)

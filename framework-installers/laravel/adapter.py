@@ -11,6 +11,9 @@ import tempfile
 from typing import Any, TextIO
 
 PACKAGE = "laravel/installer"
+# The official dev-workos branches currently require ^0.6.0. The first
+# patched release is 0.7.0. Remove this guard only after upstream review.
+WORKOS_ADVISORY = "GHSA-f4x3-g53q-m249"
 SLUG = re.compile(r"[a-z][a-z0-9-]{1,39}\Z")
 VERSION = re.compile(r"v?[0-9]+\.[0-9]+\.[0-9]+\Z")
 DB_IDENT = re.compile(r"[a-z0-9_]{1,64}\Z")
@@ -134,7 +137,7 @@ def discover_capabilities(raw: str) -> tuple[dict[str, dict[str, Any]], list[dic
     auth_choices = [("laravel", "Wbudowane Laravel")]
     if available("no-authentication"):
         auth_choices.append(("none", "Bez logowania"))
-    if available("workos"):
+    if available("workos") and not WORKOS_ADVISORY:
         auth_choices.append(("workos", "WorkOS (wymaga konta)"))
     if authenticated and len(auth_choices) > 1:
         field("auth-provider", "Logowanie w aplikacji", "laravel",
@@ -173,6 +176,10 @@ def scaffold_argv(installer: str, slug: str, kit: str, driver: str = "sqlite",
         raise AdapterError("Starter kit is unavailable in the installed Laravel version.", "starter_kit_unavailable")
     if driver not in ("sqlite", "mariadb"):
         raise AdapterError("Unsupported Laravel database driver.")
+    if WORKOS_ADVISORY and isinstance(selected, dict) and selected.get("auth-provider") == "workos":
+        # Reject direct worker calls and stale capabilities before running
+        # the installer, even when the CLI still advertises --workos.
+        raise AdapterError(f"WorkOS starter blocked by {WORKOS_ADVISORY}.", "workos_blocked")
     try:
         options = resolve_installer_options(kit, fields or [], {} if selected is None else selected)
     except ValueError:
@@ -232,8 +239,7 @@ def environment_values(settings: Any) -> dict[str, str]:
         raise AdapterError("Invalid application configuration.")
     isolated_db = "database_transport" in settings
     if isolated_db and (settings["database_transport"] != "isolated-unix"
-                        or not settings["url"].startswith("https://")
-                        or settings.get("local_mail", False) is not False):
+                        or not settings["url"].startswith("https://")):
         raise AdapterError("Invalid isolated database configuration.")
     local_mail = settings.get("local_mail", False)
     if not isinstance(local_mail, bool):
@@ -256,8 +262,7 @@ def environment_values(settings: Any) -> dict[str, str]:
             if not (re.fullmatch(r"iso[a-z0-9]{1,29}", settings["db_name"])
                     and settings["db_user"] == "isu" + settings["db_name"][3:]):
                 raise AdapterError("Invalid isolated database configuration.")
-            # This opt-in profile has one stock socket, not a configurable
-            # address or a TCP fallback. Override stale dotenv URL defaults.
+            # Use only the verified socket. Override stale dotenv URL defaults.
             values.update(DB_HOST="localhost", DB_SOCKET="/run/mysqld/mysqld.sock",
                           DB_URL="null", DATABASE_URL="null")
     return values

@@ -67,6 +67,8 @@ Readings refresh while the panel is open. Start Ubuntu explicitly when you want 
 
 Create a project in the dashboard. The folder identifier follows the project name as you type, and the local .test domain follows the identifier. Either field can be edited independently and restored to automatic generation. Choose the document root, HTTPS and optional database. Open the generated URL in your browser. Use the project settings to manage its server configuration. Operation feedback is shown in shared shadcn/Base UI toast notifications, visible across views and while scrolling. Installer progress cannot be dismissed and has no timeout; its existing toast becomes a six-second success notice only after the server confirms completion. Installer failures stay until dismissed so their log details remain available. Other short success and error notices expire automatically and pause on hover/focus. Confirmations and service-state indicators remain in their original controls. Save your work before stopping Ubuntu or restarting services.
 
+See [project databases and removal](docs/PROJECT-DATABASES.md) for automatic transport selection, Windows and WSL owner access, SQL objects and retry after interrupted deletion.
+
 ## Installable app and notifications
 
 Install the DevStack PWA from **https://devstack.local** in Windows Edge. It uses the same authenticated panel, with its own Start/taskbar icon and window. [Install the PWA from the new address](docs/NOTIFICATIONS.md#install) after a hostname migration.
@@ -98,9 +100,11 @@ Open **E-mail** in DevStack to read, preview isolated styled HTML (including bou
 
 ## Framework installers
 
-When creating a project, select no framework or Laravel, then choose a frontend technology from the currently installed official installer's reported capabilities. Choose the conditional official installer options (built-in authentication, no authentication or WorkOS where supported, Livewire component style, teams, testing, Boost and npm build where applicable). The public directory is set automatically by the chosen framework. In Settings, manage the official installer (requires
-Composer, PHP, Node.js 20.19+ on 20.x or 22.12+, and npm 11+ for Laravel). Installers require panel authentication or a separate, explicit administrator opt-in for passwordless local use (see [Security](SECURITY.md)). The
-installer creates a fresh directory before DevStack configures hosting. Select SQLite or MariaDB; the official installer runs its normal initial migrations on that database, and DevStack stores the generated MariaDB connection in the private .env. DevStack never runs extra migrations. Existing source directories are never overwritten. Long operations continue independently
+Create a plain site without a managed database or choose Laravel and an available frontend technology. The official installer supports conditional options for built-in authentication or no authentication, Livewire components, teams, testing, Boost and npm. [WorkOS is temporarily unavailable](framework-installers/laravel/README.md#workos-availability) while the official starters require a package affected by GHSA-f4x3-g53q-m249. Existing projects are unchanged.
+
+The framework determines the public directory. Manage the official installer in Settings. Laravel requires Composer, PHP, Node.js 20.19+ on 20.x or 22.12+, and npm 11+. Installers require panel authentication or a separate, explicit administrator opt-in for passwordless local use (see [Security](SECURITY.md)).
+
+For Laravel choose SQLite or MariaDB. [New MariaDB projects](docs/PROJECT-DATABASES.md) require HTTPS and isolated PHP. Existing TCP projects retain their connection settings. The official installer creates a fresh directory and runs its normal initial migrations on the selected database. DevStack stores the generated MariaDB connection in the private `.env` and configures hosting. DevStack never runs extra migrations. Existing source directories are never overwritten. Long operations continue independently
 of the web request, and interrupted jobs retain files for review. See the
 [adapter contract](framework-installers/README.md) for the workflow and acceptance tests.
 

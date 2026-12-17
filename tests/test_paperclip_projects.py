@@ -62,6 +62,9 @@ class ProjectFlow(unittest.TestCase):
         self.assertTrue(scoped)
         self.calls.append('map')
         self.policy['projects'] = {REMOTE: LOCAL} if data['paperclip_project_id'] else {}
+        if self.policy['company_id'] is None:
+            self.policy['project_companies'] = {key: data['paperclip_company_id'] for key in self.policy['projects']}
+            self.policy['project_revisions'] = {key: self.policy['config_stamp'] for key in self.policy['projects']}
         return {'state': 'confirmed', 'cap_revision': flow.current(LOCAL)[3]['revision'] if self.policy['projects'] else None}
 
     def access(self, data, *, bundle=False):
@@ -77,6 +80,24 @@ class ProjectFlow(unittest.TestCase):
         self.saved = dict(profile=data['profile'], services=data.get('services', []), revision='f' * 32,
                           binding=flow.caps.project_binding(LOCAL, self.policy))
         return {'state': 'confirmed', 'cap': self.saved, 'drain': 'confirmed'}
+
+    def test_first_organization_appears_in_catalogue_but_needs_confirmed_share(self):
+        self.policy.update(company_id=None, project_companies={}, project_revisions={})
+        self.http.side_effect = lambda path: []
+        empty = flow.dispatch({})
+        self.assertEqual((empty['state'], empty['companies']), ('ready', []))
+        self.choice['revision'] = empty['revision']
+        self.assertEqual(flow.dispatch(self.data, newly_registered=True)['state'], 'stale')
+        self.http.side_effect = self.request
+        ready = flow.dispatch({})
+        self.assertEqual(ready['companies'][0]['id'], COMPANY)
+        self.assertFalse(flow.pc.company_enrolled(self.policy, COMPANY))
+        self.assertFalse(self.calls or self.created)
+        self.choice['revision'] = ready['revision']
+        self.assertEqual(flow.dispatch(self.data, newly_registered=True)['state'], 'confirmed')
+        self.assertEqual(self.calls, ['map', 'developer', 'activate'])
+        self.assertIsNone(self.policy['company_id'])
+        self.assertEqual(self.policy['project_companies'], {REMOTE: COMPANY})
 
     def test_create_receipt_retry_and_whole_set_then_revoke_and_unlink(self):
         self.map.side_effect = TimeoutError

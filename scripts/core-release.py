@@ -21,7 +21,7 @@ DIGEST = re.compile(r'[a-f0-9]{64}')
 
 # First installation and update publish the same file inventory.
 BACKEND = ('security.php', 'mail-preview.php', 'notifications.php', 'paperclip-admin.php', 'versions.php', 'public/index.php')
-DAEMON = ('devstackd.py', 'llama_cpp_protocol.py', 'llama_cpp_transport.py', 'local_ai.py', 'ai_project_tools.py',
+DAEMON = ('devstackd.py', 'project_removal.py', 'llama_cpp_protocol.py', 'llama_cpp_transport.py', 'local_ai.py', 'ai_project_tools.py',
           'github_access.py', 'github_connection.py', 'github_installation.py',
           'github_projects.py', 'github_transport.py', 'github_relay.py', 'github_channel.py',
           'wsl_ca.py', 'project_frameworks.py', 'project_local_git.py', 'extension_manifest.py',
@@ -32,7 +32,7 @@ DAEMON = ('devstackd.py', 'llama_cpp_protocol.py', 'llama_cpp_transport.py', 'lo
           'project_mounts.py', 'project_access.py', 'project_data_views.py', 'project_runtime.py',
           'project_http.py', 'project_lifecycle.py', 'managed_services.py', 'service-catalog.json',
           'windows_widgets_version.py', 'panel_domains.py', 'panel_routing.py')
-SCRIPTS = ('notifications-worker.php', 'devstack-notifications.service', 'devstack-notifications.timer',
+SCRIPTS = ('project_db.py', 'cleanup-failed-db.py', 'notifications-worker.php', 'devstack-notifications.service', 'devstack-notifications.timer',
            'devstackd.service', 'devstack-paperclip.socket', 'devstack-paperclip-instance.service',
            'devstack-paperclip-native.socket', 'devstack-paperclip-native-instance.service', 'devstack-paperclip-native-nginx.conf',
            'paperclip-qwen-socket.conf', 'paperclip-qwen-service.conf',

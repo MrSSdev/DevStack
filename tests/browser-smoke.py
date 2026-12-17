@@ -292,12 +292,17 @@ class BrowserAcceptance(unittest.TestCase):
         form = self.page.locator('#new-project-form')
         expect(form).to_be_visible()
         form.get_by_role('textbox',name='Nazwa projektu',exact=True).fill(slug)
+        database = form.get_by_role('combobox',name='Baza danych',exact=True)
+        expect(database).to_have_value('none')
+        expect(database.locator('option[value="mariadb"]')).to_be_disabled()
         form.get_by_role('combobox',name='Framework',exact=True).select_option('laravel')
-        form.get_by_role('combobox',name='Baza danych',exact=True).select_option('isolated-mariadb')
+        expect(database.locator('option')).to_have_text(['SQLite', 'MariaDB'])
+        database.select_option('mariadb')
         auto_ssl = form.get_by_role('switch',name='Włącz Auto SSL',exact=True)
         if not auto_ssl.is_checked():
             auto_ssl.click()
         expect(auto_ssl).to_be_checked()
+        form.get_by_role('checkbox', name='Lokalna poczta testowa', exact=True).check()
         submit = form.get_by_role('button',name='Utwórz projekt',exact=True)
         # Framework selection reloads the installed starter-kit choices. Wait
         # on the real form's readiness, not the duplicate header submit.
@@ -306,6 +311,8 @@ class BrowserAcceptance(unittest.TestCase):
             submit.click()
         response = sent.value
         self.assertEqual(response.status, 200)
+        self.assertEqual(response.request.post_data_json['database'], 'mariadb')
+        self.assertNotIn('database_transport', response.request.post_data_json)
         result = response.json()
         self.assertTrue(result['ok'])
         expected_job = result['result']['job_id']
@@ -326,12 +333,21 @@ class BrowserAcceptance(unittest.TestCase):
             return next(p for p in current['projects'] if p['slug'] == target)
 
         project = installed(expected_job, slug)
+        self.assertIs(project['local_mail'], True)
         self.assertEqual((project['isolated_database'], project['isolated_https'], project['engine_status']),
                          (True, True, 'ready'))
         self.assertNotIn('isolated_database_owner', project)
         self.assertNotIn('isolated_database_run_boot', project)
         self.assertNotIn('password', project)
-        check = self.post('/api/projects/test-db', {'slug':slug}).json()
+        def database_probe(target):
+            for _ in range(40):
+                result = self.post('/api/projects/test-db', {'slug':target}).json()
+                if result.get('error') != 'Trwa inna operacja. Powtórz test połączenia za chwilę.':
+                    return result
+                self.page.wait_for_timeout(250)
+            self.fail('Project registry still busy after publication')
+
+        check = database_probe(slug)
         self.assertTrue(check['ok'], 'Installed API failed the scoped Unix FPM socket read/write check')
         self.assertIn('gniazdo izolowanego PHP',check['result']['message'])
 
@@ -467,9 +483,10 @@ with pilot.registry_lock():
             assert claim['password'] != credentials[slug]['password']
             if step == 'retained':
                 other = state[legacy]
-                assert 'isolated_database_owner' not in other and other['project_id'] != claim['project_id']
+                assert other['isolated_database_owner'] not in (claim['id'], owner)
+                assert other['project_id'] not in (key, claim['project_id'])
                 assert other['engine_status'] == 'ready' and other['database'] is True
-                assert (other['db_name'], other['db_user']) == d.db_identifiers(legacy)
+                assert (other['db_name'], other['db_user']) == d._isolated_db_identifiers(legacy)
                 assert other['db_name'] != claim['name'] and other['db_user'] != claim['user']
                 assert credentials[legacy]['password'] != claim['password']
         proof = hashlib.sha256(held.read_bytes()).hexdigest()
@@ -506,6 +523,13 @@ with pilot.registry_lock():
     $pdo->exec('INSERT INTO devstack_fpm_acceptance VALUES (73)');
     if ((int) $pdo->query('SELECT v FROM devstack_fpm_acceptance')->fetchColumn() !== 73) { abort(500); }
     $pdo->exec('DROP TEMPORARY TABLE devstack_fpm_acceptance');
+    if (request()->boolean('mail')) {
+        if (config('mail.default') !== 'smtp' || config('mail.mailers.smtp.host') !== '127.0.0.1' ||
+            (int) config('mail.mailers.smtp.port') !== 1025) { abort(500); }
+        \Illuminate\Support\Facades\Mail::raw('DevStack mail and MariaDB', static function ($message) {
+            $message->to('acceptance@example.test')->subject('__FIXTURE_ROUTE__');
+        });
+    }
     return 'ISOLATED_LARAVEL_DB=PASS';
 });
 """).replace('__FIXTURE_ROUTE__', route).encode()
@@ -515,11 +539,12 @@ with pilot.registry_lock():
             self.assertTrue(original.startswith(b'<?php') and b'?>' not in original and len(original) < (1 << 20))
             file.write(code)
             file.flush()
-            def assert_pdo_inside_fpm():
+            def assert_pdo_inside_fpm(*, mail=False):
                 # Match normal Laravel's public/index.php route, not a second
                 # PHP file. Standard local CA, host, and no redirect fallback.
                 page = subprocess.run(['/usr/bin/curl','--silent','--show-error','--fail','--max-time','15',
-                                       '--resolve',name+':443:127.0.0.1','https://' + name + '/' + route],
+                                       '--resolve',name+':443:127.0.0.1','https://' + name + '/' + route +
+                                       ('?mail=1' if mail else '')],
                                       capture_output=True, check=True, timeout=16)
                 self.assertTrue(page.stdout == b'ISOLATED_LARAVEL_DB=PASS',
                                 'Isolated Laravel FPM did not run the scoped MariaDB probe')
@@ -595,7 +620,9 @@ with pilot.registry_lock():
             self.assertRegex(before, r'^[0-9a-f]{32}$')
             self.assertRegex(core, r'^[0-9a-f]{32}$')
             try:
-                assert_pdo_inside_fpm()
+                assert_pdo_inside_fpm(mail=True)
+                self.wait_total(1)
+                self.assertEqual(mailpit()['messages'][0]['Subject'], route)
                 stop_database()
                 self.assertIn(http_status(), (b'500', b'502', b'503', b'504'),
                               'Registered FPM must not succeed while the optional endpoint is down')
@@ -635,28 +662,84 @@ with pilot.registry_lock():
         _, digest = fixture('fail')
         self.assertTrue(isinstance(digest, str) and len(digest) == 64)
         occupied.rmdir()
-        ordinary = dict(database=True, https=True, webroot='public', engine='laravel', starter_kit='none')
-        for engine in ('none', 'laravel'):
-            retry = dict(ordinary, engine=engine, slug=failed, name=failed, domain=failed + '.test')
+        selection = dict(database=True, https=True, webroot='public', engine='laravel', starter_kit='none')
+        for choice in ({'engine':'none', 'database':'none'}, {'database':'mariadb'}, {'database':True}):
+            retry = dict(selection, **choice, slug=failed, name=failed, domain=failed + '.test')
             refused = self.post('/api/projects', retry)
             self.assertEqual(refused.status, 422)
-            self.assertTrue(refused.json().get('error') == 'Ten projekt ma zachowana rezerwacje izolowanej MariaDB.')
+            self.assertTrue(refused.json().get('error') == 'Ten projekt ma zachowaną rezerwację MariaDB.')
             self.assertFalse(os.path.lexists(occupied))
-        # Use the normal framework installer so the global reservation slot is
-        # actually exercised (engine=none would skip it).
+        for engine, https in (('none', True), ('laravel', False)):
+            for value in (True, 'mariadb'):
+                invalid = dict(selection, engine=engine, database=value, https=https,
+                               slug=legacy, name=legacy, domain=legacy + '.test')
+                refused = self.post('/api/projects', invalid)
+                self.assertEqual(refused.status, 422)
+                self.assertIn('MariaDB wymaga Laravel', refused.json()['error'])
+                self.assertFalse(os.path.lexists(root.parent / legacy))
+        # A legacy Boolean request must reserve another isolated schema,
+        # leaving the failed project's private reservation untouched.
         if 'assets' in options:
-            ordinary['installer_options'] = {'assets':'no'}
-        created = self.post('/api/projects', dict(ordinary, slug=legacy, name=legacy, domain=legacy + '.test'))
+            selection['installer_options'] = {'assets':'no'}
+        created = self.post('/api/projects', dict(selection, slug=legacy, name=legacy, domain=legacy + '.test'))
         self.assertEqual(created.status, 200)
         neighbor = installed(created.json()['result']['job_id'], legacy)
-        self.assertTrue(neighbor['database'] and not neighbor['isolated_https'] and not neighbor.get('isolated_database'))
-        self.assertTrue(self.post('/api/projects/test-db', {'slug':legacy}).json()['ok'])
+        self.assertTrue(neighbor['database'] and neighbor['isolated_https'] and neighbor['isolated_database'])
+        self.assertTrue(database_probe(legacy)['ok'])
         final_counts, retained = fixture('retained')
-        self.assertTrue(retained == digest, 'Legacy installer changed the retained claim')
+        self.assertTrue(retained == digest, 'Second installer changed the retained claim')
         self.assertEqual(final_counts, recovered)
+        # A failed installer never owns the pre-existing directory. Its
+        # verified SQL reservation can be reconciled separately, even after
+        # an unrelated successful scaffold has replaced the current job.
+        cleanup = ['/usr/bin/sudo', '-n', '/usr/bin/python3', '-ISB',
+                   '/opt/devstack/scripts/cleanup-failed-db.py', failed]
+        preview = subprocess.run(cleanup, capture_output=True, text=True, timeout=30, check=True)
+        release = re.search(r'--confirm ([a-f0-9]{64})\s*$', preview.stdout)
+        self.assertIsNotNone(release)
+        refused = subprocess.run([*cleanup, '--confirm', 'invalid'], capture_output=True, timeout=30)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertEqual(fixture('retained')[1], digest)
+        subprocess.run([*cleanup, '--confirm', release[1]], capture_output=True, check=True, timeout=60)
+        self.assertFalse(os.path.lexists(occupied))
+        self.assertNotEqual(subprocess.run(cleanup, capture_output=True, timeout=30).returncode, 0)
+
+        # The stopped pair and its files belong only to this random project
+        # on a disposable runner. A stale revision or missing file consent
+        # must leave both the project and directory intact.
+        def projects():
+            return {p['slug']: p for p in self.context.request.get(BASE + '/api/state').json()['result']['projects']}
+
+        revision = projects()[slug]['deletion_revision']
+        self.assertRegex(revision, '^[0-9a-f]{64}$')
+        payload = dict(slug=slug, confirmation=slug, delete_database=True, delete_files=True,
+                       confirm_files=slug, deletion_revision=revision)
+        stale = ('f' if revision[0] != 'f' else 'e') + revision[1:]
+        for invalid in (dict(payload, confirm_files=''), dict(payload, deletion_revision=stale)):
+            self.assertFalse(self.post('/api/projects/delete', invalid).json()['ok'])
+            self.assertEqual(projects()[slug]['deletion_revision'], revision)
+            self.assertTrue(routes.is_file())
+        self.goto('project/' + slug)
+        self.page.get_by_role('button', name='Usuń projekt z DevStack', exact=True).click()
+        self.page.get_by_role('checkbox', name=re.compile('Potwierdzam trwałe usunięcie bazy MariaDB')).check()
+        self.page.get_by_role('checkbox', name=re.compile('Usuń trwale cały katalog')).check()
+        self.page.get_by_label('Wpisz identyfikator projektu ' + slug, exact=True).fill(slug)
+        remove = self.page.get_by_role('button', name='Usuń projekt i pliki', exact=True)
+        expect(remove).to_be_disabled()
+        self.page.get_by_label('Aby usunąć pliki, wpisz ponownie ' + slug, exact=True).fill(slug)
+        with self.page.expect_response(lambda r:r.url == BASE + '/api/projects/delete', timeout=60_000) as sent:
+            remove.click()
+        self.assertEqual(sent.value.request.post_data_json, payload)
+        self.assertTrue(sent.value.json()['ok'], sent.value.json().get('error'))
+        expect(self.page).to_have_url(BASE + '/#/projects')
+        self.assertFalse(os.path.lexists(root))
+        after = projects()
+        self.assertNotIn(slug, after)
+        self.assertIn(legacy, after)
+        self.assertTrue(database_probe(legacy)['ok'])
 
     def test_01_real_project_and_all_views(self):
-        response = self.post('/api/projects', dict(slug='browser-fixture', name='Browser fixture', domain='browser-fixture.test', webroot='public', database=True, https=True, local_mail=True, engine='none', starter_kit='none', installer_options={}))
+        response = self.post('/api/projects', dict(slug='browser-fixture', name='Browser fixture', domain='browser-fixture.test', webroot='public', database='none', https=True, local_mail=True, engine='none', starter_kit='none', installer_options={}))
         self.assertEqual(response.status, 200, response.text())
         # Simulate an existing manually provisioned project with actual Composer
         # installed-metadata format. The installed daemon reads it as this user.
@@ -721,7 +804,7 @@ with pilot.registry_lock():
         self.page.locator('main button').filter(has_text='Browser fixture').click()
         expect(editor).to_have_value(expected_rules)
         long_slug='long-'+'a'*35
-        response=self.post('/api/projects',dict(slug=long_slug,name='A'*70,domain=long_slug+'.test',webroot='public',database=False,https=False,local_mail=False,engine='none',starter_kit='none',installer_options={}))
+        response=self.post('/api/projects',dict(slug=long_slug,name='A'*70,domain=long_slug+'.test',webroot='public',database='none',https=False,local_mail=False,engine='none',starter_kit='none',installer_options={}))
         self.assertEqual(response.status,200,response.text())
         # This second layout fixture was created outside the browser UI.
         # Its PHP-FPM pool is activated by a deferred reload. A background
@@ -1794,16 +1877,18 @@ with pilot.registry_lock():
                 expect(panel.get_by_text('0 nowych',exact=True)).to_be_visible(timeout=10000)
             finally:
                 protocol_cold.close()
-            panel.get_by_role('button',name='Wyczyść wszystko',exact=True).click()
-            expect(panel.get_by_text('Brak powiadomień',exact=True)).to_be_visible()
-            self.page.reload()
-            expect(self.page.locator('main')).to_be_visible()
-            self.page.get_by_role('button',name='Powiadomienia',exact=True).click()
-            expect(panel.get_by_text('Brak powiadomień',exact=True)).to_be_visible()
-            self.assertEqual(mailpit()['total'],7)
         finally:
-            if external_delivery is not None:self.page.unroute('**/api/notifications/poll',external_delivery)
+            # Drain the only page route before reload can cancel a poll
+            # between fetch and fulfill. The context network guard stays active.
+            if external_delivery is not None:self.page.unroute_all(behavior='wait')
             if not second.is_closed():second.close()
+        panel.get_by_role('button',name='Wyczyść wszystko',exact=True).click()
+        expect(panel.get_by_text('Brak powiadomień',exact=True)).to_be_visible()
+        self.page.reload()
+        expect(self.page.locator('main')).to_be_visible()
+        self.page.get_by_role('button',name='Powiadomienia',exact=True).click()
+        expect(panel.get_by_text('Brak powiadomień',exact=True)).to_be_visible()
+        self.assertEqual(mailpit()['total'],7)
         anonymous=self.browser.new_context()
         try:
             self.assertEqual(anonymous.request.post(BASE+'/api/notifications/poll',data={'client':'a'*32}).status,403)

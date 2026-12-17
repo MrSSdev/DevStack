@@ -332,7 +332,22 @@ def upgrade():
     original_version = installed_core(previous_sha)
     for unit in OPTIONAL:
         ctl('is-active','--quiet',unit)
-    rpc('create',project_payload(DB_SLUG,True))
+    # Rehearse an upgrade with a pre-existing TCP registration. Only this
+    # disposable fixture supplies a prepared schema. Public creation must
+    # reject it even with a running MariaDB service.
+    payload = project_payload(DB_SLUG, True)
+    assert 'MariaDB' in rpc('create', payload, expect_ok=False)
+    run('/usr/bin/python3', '-ISB', '-', json.dumps(payload), input=r"""
+import json, sys
+sys.path.insert(0, '/opt/devstack/daemon')
+import devstackd as core
+from project_pilot import registry_lock
+payload = json.loads(sys.argv[1])
+assert payload['slug'] == 'core-mariadb-fixture'
+with registry_lock():
+    assert payload['slug'] not in core.read_json(core.STATE_FILE)
+    core.create_environment(payload, prepared_db=core.create_db(payload['slug']))
+""")
     original_sqlite_id = registration_id(SLUG)
     original_db_id = registration_id(DB_SLUG)
     assert original_db_id != original_sqlite_id

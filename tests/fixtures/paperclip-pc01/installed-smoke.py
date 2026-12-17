@@ -2618,6 +2618,29 @@ def main(work, node):
             admin('systemctl', 'reload', 'nginx')
             admin('rm', '-f', TLS_DIR / 'proxy.pem', TLS_DIR / 'proxy-key.pem')
             admin('rmdir', TLS_DIR)
+        # These are disposable, fixed PC-01 policies provisioned by this
+        # fixture. Prove the deletion interlock before retiring the policy.
+        if admin('test', '-f', POLICY, check=False).returncode == 0:
+            pairs = json.loads(admin('cat', POLICY).stdout)['projects']
+            assert set(pairs.values()) <= set(local.values())
+            for slug, project in local.items():
+                if project not in pairs.values():
+                    continue
+                refusal = SUPPORT['rpc']('delete_project', success=False, slug=slug,
+                                         confirmation=slug, delete_database=False)
+                assert 'usuń powiązanie' in refusal and SUPPORT['registry']()[slug]['project_id'] == project
+                script = """
+import json, sys
+sys.path.insert(0, '/opt/devstack/daemon')
+from paperclip_project_cap import read
+from project_executor_sessions import registry_lock
+with registry_lock():
+    print(read(sys.argv[1])['revision'])
+"""
+                revision = admin('/usr/bin/python3', '-I', '-S', '-B', '-c', script, project).stdout.strip()
+                receipt = SUPPORT['session_command']('set-paperclip-project-cap', project, revision, 'none')
+                assert receipt['cap']['profile'] == 'none' and receipt['drain'] == 'confirmed'
+            admin('rm', '--', POLICY)
         for slug in reversed(created):
             if slug in SUPPORT['registry']():
                 SUPPORT['delete'](slug)
@@ -2631,7 +2654,7 @@ def main(work, node):
                 assert shutil.rmtree.avoids_symlink_attacks
                 shutil.rmtree(path)
             assert not os.path.lexists(path)
-        admin('rm', '-f', POLICY, POLICY.with_suffix('.ci-next'), '/etc/devstack/paperclip-pc01-probe.py')
+        admin('rm', '-f', POLICY.with_suffix('.ci-next'), '/etc/devstack/paperclip-pc01-probe.py')
         if panel_auth_changed:
             admin('/usr/bin/php', '/opt/devstack/scripts/configure-auth.php', '--no-password', '--i-understand-local-risk')
             admin('rm', '-f', '/etc/devstack/auth.hash')

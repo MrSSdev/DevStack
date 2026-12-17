@@ -45,6 +45,39 @@ class LaravelAdapterTests(unittest.TestCase):
             with self.assertRaises(AdapterError):
                 discover_starter_kits(invalid)
 
+    @patch("laravel.adapter.WORKOS_ADVISORY", "GHSA-f4x3-g53q-m249")
+    def test_workos_block_precedes_installer_and_keeps_other_choices(self):
+        from common import resolve_installer_options
+        with patch("laravel.adapter.WORKOS_ADVISORY", None):
+            stale = discover_capabilities(help_fixture())
+        kits, fields = discover_capabilities(help_fixture())
+        selected = {"auth-provider": "workos"}
+        for kit in ("vue", "livewire", "react", "svelte"):
+            with self.subTest(kit=kit):
+                with self.assertRaises(ValueError):
+                    resolve_installer_options(kit, fields, selected)
+                for provider in ("laravel", "none"):
+                    cmd = scaffold_argv("laravel", "demo", kit, choices=kits, fields=fields,
+                                        selected={"auth-provider": provider})
+                    self.assertNotIn("--workos", cmd)
+                    self.assertEqual("--no-authentication" in cmd, provider == "none")
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp)
+            (home / "projects").mkdir()
+            adapter = LaravelAdapter(home, io.StringIO())
+            with patch.object(adapter, "installer", return_value=pathlib.Path("/fake/laravel")), \
+                 patch.object(adapter, "capabilities", return_value=stale), \
+                 patch.object(adapter, "command") as command:
+                for driver, settings in (("sqlite", {}), ("mariadb", dict(db_name="isoabc", db_user="isuabc",
+                        db_password="x" * 48, database_transport="isolated-unix"))):
+                    with self.assertRaisesRegex(AdapterError, "GHSA-f4x3-g53q-m249") as refused:
+                        adapter.scaffold("demo", "vue", driver, {**settings, "url": "https://demo.test",
+                                                                 "installer_options": selected})
+                    self.assertEqual(refused.exception.code, "workos_blocked")
+                command.assert_not_called()
+                self.assertFalse((home / "projects" / "demo").exists())
+
+    @patch("laravel.adapter.WORKOS_ADVISORY", None)
     def test_conditional_options_match_official_prompts(self):
         from common import resolve_installer_options
         kits, fields = discover_capabilities(help_fixture())
@@ -222,8 +255,13 @@ class LaravelAdapterTests(unittest.TestCase):
         self.assertIn("DATABASE_URL=null\n", rewritten)
         self.assertNotIn("/ignored.sock", rewritten)
         self.assertEqual(rewritten.count("DB_SOCKET="), 1)
+        mail = environment_values({**settings, "local_mail":True})
+        self.assertEqual(mail["DB_SOCKET"], values["DB_SOCKET"])
+        self.assertEqual((mail["MAIL_MAILER"], mail["MAIL_HOST"], mail["MAIL_PORT"]),
+                         ("smtp", "127.0.0.1", "1025"))
         for override in ({"db_user":"isuother"}, {"db_socket":"/tmp/alternate.sock"},
-                         {"database_transport":"tcp"}, {"local_mail":True}, {"url":"http://demo.test"}):
+                         {"database_transport":"tcp"}, {"local_mail":1}, {"url":"http://demo.test"},
+                         {"local_mail":True, "mail_host":"elsewhere.test"}):
             with self.assertRaises(AdapterError):
                 environment_values({**settings, **override})
         ordinary = environment_values({"url":"https://demo.test", "db_name":"devdemo1",

@@ -14,6 +14,21 @@ spec.loader.exec_module(d)
 
 
 class ValidationTests(unittest.TestCase):
+    def test_connection_probe_does_not_compete_with_service_recovery(self):
+        import project_pilot
+
+        payload = b'{"op":"test_project_database","data":{"slug":"demo"}}'
+        probe = unittest.mock.Mock(return_value={})
+        with patch.dict(d.OPS, test_project_database=probe), patch.object(d, 'read_json', return_value={}), \
+                patch.object(project_pilot, 'registry_lock') as lock:
+            lock.return_value.__enter__.side_effect = BlockingIOError()
+            self.assertFalse(json.loads(d.handle(payload, serialize=True))['ok'])
+            lock.assert_called_once_with(blocking=False)
+            probe.assert_not_called()
+            lock.return_value.__enter__.side_effect = None
+            self.assertTrue(json.loads(d.handle(payload, serialize=True))['ok'])
+            probe.assert_called_once_with({'slug': 'demo'})
+
     def test_project_slug(self):
         for value in ('optiti', 'my-laravel-13', 'devstack2'):
             self.assertEqual(d.check_slug(value), value)
@@ -734,7 +749,7 @@ class ValidationTests(unittest.TestCase):
              patch.object(d, 'engine_database_record', return_value=reservation) as lookup, \
              patch.object(d, '_isolated_mariadb_pin', return_value=nullcontext((71, reservation['socket_witness']))) as pin:
             for a_job, bound in ((no_opt_in, project), (job, 'a'*32),
-                                 ({**job, 'request':{**job['request'], 'local_mail':True}}, project)):
+                                 ({**job, 'request':{**job['request'], 'local_mail':1}}, project)):
                 with self.assertRaises(d.InputError):
                     d._stage_isolated_database_owner(a_job, bound)
             lookup.assert_not_called()
@@ -764,6 +779,11 @@ class ValidationTests(unittest.TestCase):
              patch.object(d, 'SECRET_FILE', credential_file):
             self.assertEqual(d._registered_isolated_database(slug, project_id=project),
                              {key:val for key, val in secret.items() if key != 'password'})
+            entry['local_mail'] = 1
+            with self.assertRaises(ValueError):
+                d._registered_isolated_database(slug, project_id=project)
+            entry['local_mail'] = True
+            d._registered_isolated_database(slug, project_id=project)
             entry['isolation_publish_pending'] = True
             with self.assertRaisesRegex(ValueError, 'not ready'):
                 d._registered_isolated_database(slug, project_id=project)
@@ -823,24 +843,34 @@ class ValidationTests(unittest.TestCase):
             stack.enter_context(patch.object(d.os.path,'lexists',return_value=False))
             for name,value in replacements.items(): stack.enter_context(patch.object(d,name,return_value=value))
             stack.enter_context(patch.object(d,'_isolated_mariadb_pin',pin))
-            revoke=stack.enter_context(patch.object(d,'revoke_executor_sessions'))
+            sessions = unittest.mock.Mock()
+            sessions.ERRORS = (ValueError,)
+            stack.enter_context(patch.dict('sys.modules', {'project_executor_sessions':sessions}))
             require=stack.enter_context(patch.object(d,'_require_project_fpm_database'))
             snapshot={}
             for _ in range(2): d.recover_registered_mariadb_sites(snapshot)
             pair.restart.assert_called_once_with()
             pair.start.assert_not_called()
-            revoke.assert_called_once_with(project)
+            sessions.reconcile.assert_called_once_with(project_id=project, restart=True)
             require.assert_called_once_with(slug,project,after)
+            sessions.reconcile.reset_mock()
+            pair.reset_mock()
+            # A different socket without a new service invocation does not
+            # prove a MariaDB restart and must not preserve the old decision.
+            after[1] = before[1]
+            d.recover_registered_mariadb_sites({})
+            sessions.reconcile.assert_called_once_with(project_id=project, revoke=True)
+            after[1] = '6'*32
             for status in ('stopped', 'degraded'):
                 with self.subTest(status=status):
                     pair.reset_mock()
-                    revoke.reset_mock()
+                    sessions.reconcile.reset_mock()
                     require.reset_mock()
                     pair.status.return_value = status
                     d.recover_registered_mariadb_sites({})
                     pair.start.assert_not_called()
                     pair.restart.assert_not_called()
-                    revoke.assert_not_called()
+                    sessions.reconcile.assert_not_called()
                     require.assert_not_called()
 
     def test_isolated_db_pending_fpm_will_not_mount_for_mismatched_birth_credential(self):
@@ -894,14 +924,14 @@ class ValidationTests(unittest.TestCase):
                 legacy.assert_not_called()
                 write.assert_not_called()
 
-    def test_isolated_mariadb_cannot_be_requested_through_project_create_yet(self):
+    def test_isolated_mariadb_requires_a_verified_reservation(self):
         data = {'slug':'db-demo', 'name':'Demo', 'domain':'db-demo.test',
                 'webroot':'public', 'database':True}
         with patch.object(d, 'config', return_value={}), \
              patch.object(d, 'create_db') as legacy, \
              patch.object(d, '_create_isolated_db') as isolated, \
              patch.object(d, 'read_json') as persisted:
-            with self.assertRaisesRegex(d.InputError, 'nie obsluguje MariaDB'):
+            with self.assertRaisesRegex(d.InputError, 'MariaDB wymaga rezerwacji'):
                 d.create_environment(data, auto_isolate=True)
             legacy.assert_not_called()
             isolated.assert_not_called()
@@ -968,7 +998,7 @@ class ValidationTests(unittest.TestCase):
             with self.assertRaises(d.InputError):
                 d.require_mariadb_available()
 
-    def test_stopped_mariadb_rejects_create_before_touching_project_files(self):
+    def test_unreserved_mariadb_rejects_create_before_touching_project_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             with patch.object(d, 'config', return_value={'projects_dir': str(folder), 'dev_user': 'ubuntu'}), \
@@ -977,7 +1007,7 @@ class ValidationTests(unittest.TestCase):
                  patch.object(d, 'site_path', return_value=folder/'site.conf'), \
                  patch.object(d, 'site_link_path', return_value=folder/'enabled.conf'), \
                  patch.object(d, 'pool_path', return_value=folder/'pool.conf'), \
-                 patch.object(d, 'require_mariadb_available', side_effect=d.InputError('MariaDB unavailable')), \
+                 patch.object(d, 'require_mariadb_available') as available, \
                  patch.object(d, 'ensure_project_paths') as paths, \
                  patch.object(d, 'create_db') as database:
                 with self.assertRaisesRegex(d.InputError, 'MariaDB'):
@@ -985,6 +1015,7 @@ class ValidationTests(unittest.TestCase):
                                           'webroot':'public','database':True,'https':False})
                 paths.assert_not_called()
                 database.assert_not_called()
+                available.assert_not_called()
                 self.assertEqual(list(folder.iterdir()), [])
 
     def test_secret_not_in_mariadb_error(self):

@@ -97,6 +97,18 @@ class RegisteredPilotTests(unittest.TestCase):
                 if enabled:
                     self.assertEqual(runtime.smtp_socket, runtime.sockets.parent / 'smtp/smtp.sock')
 
+    def test_smtp_opt_in_for_isolated_laravel_mariadb(self):
+        registration = dict(engine='laravel', database=True, isolation_id=self.key,
+                            isolated_database_owner='b' * 32)
+        with patch.object(pilot, 'journal'):
+            for mail in (False, True):
+                spec, key, _ = self.spec(**registration, local_mail=mail)
+                self.assertTrue(spec['isolated_database'])
+                runtime = pilot.plan_for(spec, key).runtime
+                self.assertEqual(runtime.smtp_socket, runtime.sockets.parent / 'smtp/smtp.sock' if mail else None)
+            with self.assertRaises(ValueError):
+                self.spec(**registration, local_mail=1)
+
     def test_registered_units_use_exact_registration(self):
         user = account_name('p', self.key)
         component = Component('php', user, Path('/unused/php.sock'), self.key)

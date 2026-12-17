@@ -51,10 +51,9 @@ the corresponding switches. Symfony's help does not describe interactive
 dependencies, so the Laravel adapter mirrors the reviewed upstream rules
 (v5.33.0); it never parses terminal screens or patches vendor code.
 
-- React/Svelte/Vue/Livewire: built-in Laravel authentication (default),
-  no authentication (`--no-authentication`, selects the official blank kit)
-  or WorkOS (`--workos`, requires a separate account and configuration for
-  functional sign-in), according to available switches. Blade does not add
+- React, Svelte, Vue and Livewire support built-in Laravel authentication
+  (default) or no authentication (`--no-authentication`, selects the official
+  blank kit), according to available switches. Blade does not add
   authentication scaffolding and has no authentication selector. These
   choices do not change the DevStack dashboard's login policy.
 - Livewire with built-in authentication: single-file components (default)
@@ -70,6 +69,23 @@ dependencies, so the Laravel adapter mirrors the reviewed upstream rules
   managers are not managed by this adapter. No external repository creation,
   arbitrary community packages or development-release flags are exposed.
 
+### WorkOS availability
+
+DevStack temporarily rejects WorkOS on new projects before reserving a
+database or creating the project directory. Existing projects are unchanged.
+The [Vue](https://github.com/laravel/vue-starter-kit/blob/18a4d16eb3305fbdc25ccc9989eba9ca549a516c/composer.json)
+and [Livewire](https://github.com/laravel/livewire-starter-kit/blob/1cf9ee309f9516893bc44ed157117e30b5061c93/composer.json)
+WorkOS starters, like React and Svelte, require `laravel/workos ^0.6.0`.
+[GHSA-f4x3-g53q-m249](https://github.com/laravel/workos/security/advisories/GHSA-f4x3-g53q-m249)
+requires at least 0.7.0. Keep Composer security checks enabled.
+
+The two WorkOS CI cases verify refusal and the exact upstream dependency
+conflict using official starter manifests and Composer in dry-run mode.
+They provide no installation evidence during the block. When the requirement
+changes, recheck all four starters, clear `WORKOS_ADVISORY` in the adapter
+in a reviewed change and require real WorkOS installs in those same CI cases
+before release. Functional sign-in needs a separate WorkOS account and setup.
+
 A newly discovered frontend kit is listed automatically; advanced
 branch-specific capabilities are restricted to reviewed compatible stacks.
 New interactive dependencies may require an adapter update. The original
@@ -84,34 +100,43 @@ does not let users override the framework's public directory.
 
 ## Standard migrations
 
-
 The Laravel Installer v5.33.0 does not provide a no-migrations option. Its
 normal initial migrations and Composer hooks are therefore retained, on the
 database selected in the panel. DevStack does not run artisan migrate or
 seed commands separately. A read-only migration-status check verifies the
 installer result.
 
-## Database choice
+## Database choice and local mail
 
-- SQLite: no MariaDB database/account is provisioned. Laravel creates and
-  migrates its default local SQLite file.
-- MariaDB: DevStack generates an isolated database and user first. The
-  worker receives the credentials through private stdin and supplies the
-  DB_* process environment to the official installer and its child
-  processes, including early Composer hooks. The installer performs its
-  normal migrations on that database. The adapter persists the same
-  connection and APP_URL in the private .env before publishing hosting.
+The form offers SQLite and MariaDB for Laravel. The installer runs initial
+migrations, so only projects without a framework installer can select
+`none`. For `sqlite`, Laravel creates and migrates its default local file.
 
-Example (placeholders only):
+For `mariadb`, DevStack reserves a schema and a dedicated account on the
+local MariaDB server. The worker receives credentials through private
+stdin and supplies the `DB_*` process environment to the official installer
+and its child processes, including early Composer hooks. The adapter
+persists the same connection and `APP_URL` in the private `.env` before
+publishing hosting.
 
-```dotenv
-DB_CONNECTION=mariadb
-DB_HOST=127.0.0.1
-DB_PORT=3306
-DB_DATABASE=your_database
-DB_USERNAME=your_user
-DB_PASSWORD=your_password
-```
+| Laravel configuration | Connection selected by Core |
+|---|---|
+| MariaDB with HTTPS | Isolated PHP with `DB_HOST=localhost` and `DB_SOCKET=/run/mysqld/mysqld.sock` |
+| MariaDB with HTTPS disabled | Creation blocked before reserving resources |
+
+Core checks the required isolation before provisioning and again before
+publishing. If verification fails, creation stops. Paperclip sharing and
+GitHub assignment at creation require isolated HTTPS. The legacy Boolean
+API (`database: true`) follows the same isolation requirement. Older clients
+may include `database_transport: isolated-unix` with that Boolean. New callers
+send the database name only. Existing TCP projects keep their connection
+settings. Creating a plain site with a managed MariaDB database is disabled.
+
+The optional local mail setting requires running Mailpit. Laravel uses
+SMTP at `127.0.0.1:1025`. In isolated PHP this address reaches the existing
+relay to the shared local inbox while the database uses the mounted socket.
+The separate Paperclip session mailbox still requires its own project service
+permission.
 
 Real values are generated per project and written only to .env and protected
 DevStack credential storage, never .env.example. The original installer
@@ -121,15 +146,36 @@ configuration belong to the developer.
 
 ## Failure and maintenance
 
-Existing source directories are never overwritten; do not use --force.
-On failure retain partial files. A successfully created but unregistered
-database reservation can be rolled back once the worker is confirmed stopped.
-An interrupted or otherwise uncertain reservation is kept in the root-only
-`/var/lib/devstack/engine-db-reservation.json` and requires administrator
-reconciliation before another MariaDB installation. Do not print the file
-or automatically drop a database based only on its name. Registered
-projects keep their own database/account. Updating the installer does not
-update existing projects.
+Existing source directories are never overwritten. Do not use `--force`.
+On failure DevStack keeps partial files. An unregistered TCP reservation
+can be rolled back once the worker is confirmed stopped. For an isolated
+scaffold failure, Core can move the ready reservation to a protected
+per-project file after confirming that the worker has exited. This
+preserves the original ownership proof and frees the global installer slot.
+
+For a failed **unregistered** project, preview the held reservation using
+the configured developer's WSL account. Replace `demo` with its exact slug.
+
+```bash
+sudo /usr/bin/python3 -ISB /opt/devstack/scripts/cleanup-failed-db.py demo
+```
+
+By default this operation leaves source files on disk. For permanent
+file removal, include `--delete-files demo` in the preview. Only directories
+created within the verified installation window qualify. Check the scope,
+then repeat the command with the printed `--confirm` hash. On interruption
+repeat the same command with the same scope. The initial operation requires
+the original MariaDB socket. Once the protected reservation records the
+confirmed scope, a retry after a normal restart can use a new socket after
+checking the server data directory and the remaining SQL identities.
+
+Use the normal deletion flow for registered projects. If ownership, the
+required connection proof, or worker termination cannot be verified, keep
+the protected records for administrator reconciliation. An uncertain
+global reservation in `/var/lib/devstack/engine-db-reservation.json` blocks
+another database installation. Never print these files or drop resources
+based only on their names. Updating the installer leaves existing projects
+unchanged.
 
 Upstream: [Laravel Installer](https://github.com/laravel/installer),
 [official installation documentation](https://laravel.com/docs/13.x/installation).

@@ -82,7 +82,7 @@ if ($method === 'POST') {
         devstack_json(403, ['ok' => false, 'error' => 'Nieprawidłowy token CSRF. Odśwież stronę.']);
     }
     if ($path === '/api/paperclip/admin/recover-owner' || $path === '/api/admin/change-password' ||
-        str_starts_with($path, '/api/github/')) {
+        $path === '/api/projects/database-owner' || str_starts_with($path, '/api/github/')) {
         if (($_SERVER['REQUEST_URI'] ?? '') !== $path || !devstack_is_panel_origin($origin)) {
             devstack_json(403, ['ok' => false, 'error' => 'Wymagane lokalne żądanie z panelu DevStack.']);
         }
@@ -138,6 +138,14 @@ if ($method === 'POST' && DevStackNotices::postPolicy($path)===null) {
 }
 if ($method === 'POST' && $path === '/api/admin/change-password') {
     devstack_change_panel_password($body);
+}
+if ($method === 'POST' && $path === '/api/projects/database-owner') {
+    // Keep both passwords out of the notification closure and error responses.
+    try {
+        devstack_project_database_owner($body, $origin);
+    } catch (Throwable) {
+        devstack_json(503, ['ok' => false, 'error' => 'Nie potwierdzono zmiany dostępu do bazy.']);
+    }
 }
 if ($method === 'POST' && $path === '/api/paperclip/admin/recover-owner') {
     // Separate secret-bearing path: never capture the body in the ordinary
@@ -515,11 +523,20 @@ try {
             }
             $transport['paperclip'] = $body['paperclip'];
         }
+        $database = array_key_exists('database', $body) ? $body['database'] : false;
+        if (!is_bool($database) && !in_array($database, ['none', 'sqlite', 'mariadb'], true)) {
+            $respond(422, ['ok' => false, 'error' => 'Nieprawidłowy wybór bazy danych.']);
+        }
+        if (($database === 'mariadb' || $database === true) &&
+            ($engine !== 'laravel' || ($body['https'] ?? true) !== true)) {
+            $respond(422, ['ok' => false, 'error' => 'MariaDB wymaga Laravel z włączonym HTTPS i izolacją PHP.']);
+        }
+        // Old clients explicitly requested a socket. New clients only
+        // select the database and let Core determine its transport.
         if (array_key_exists('database_transport', $body)) {
             if ($body['database_transport'] !== 'isolated-unix' || $engine !== 'laravel' ||
-                ($body['database'] ?? false) !== true || ($body['https'] ?? false) !== true ||
-                ($body['local_mail'] ?? false) !== false) {
-                $respond(422, ['ok' => false, 'error' => 'Izolowana MariaDB wymaga Laravel, HTTPS i wyłączonej lokalnej poczty.']);
+                $database !== true || ($body['https'] ?? false) !== true) {
+                $respond(422, ['ok' => false, 'error' => 'Nieprawidłowa konfiguracja bazy danych.']);
             }
             $transport['database_transport'] = 'isolated-unix';
         }
@@ -529,7 +546,7 @@ try {
             'name' => $body['name'] ?? null,
             'domain' => $body['domain'] ?? null,
             'webroot' => $body['webroot'] ?? null,
-            'database' => $body['database'] ?? false,
+            'database' => $database,
             'https' => $body['https'] ?? true,
             'local_mail' => $body['local_mail'] ?? false,
             'engine' => $engine,
@@ -545,17 +562,22 @@ try {
         $respond(200, ['ok' => true, 'result' => devstack_rpc('test_project_database', ['slug' => $body['slug']])]);
     }
     if ($method === 'POST' && $path === '/api/projects/delete') {
-        if (count($body) !== 3 ||
+        $deleteFiles = ($body['delete_files'] ?? false) === true;
+        $withRevision = array_key_exists('deletion_revision', $body);
+        if (array_diff(array_keys($body), ['slug', 'confirmation', 'delete_database', 'deletion_revision', 'delete_files', 'confirm_files']) ||
             !is_string($body['slug'] ?? null) ||
             !is_string($body['confirmation'] ?? null) ||
-            !is_bool($body['delete_database'] ?? null)) {
+            !is_bool($body['delete_database'] ?? null) ||
+            ($withRevision && (!is_string($body['deletion_revision']) || !preg_match('~^[0-9a-f]{64}$~D', $body['deletion_revision']))) ||
+            (array_key_exists('delete_files', $body) && !is_bool($body['delete_files'])) ||
+            ($deleteFiles && (!$withRevision || ($body['confirm_files'] ?? null) !== $body['slug'])) ||
+            (!$deleteFiles && array_key_exists('confirm_files', $body))) {
             $respond(422, ['ok' => false, 'error' => 'Nieprawidłowe dane usuwania projektu.']);
         }
-        $respond(200, ['ok' => true, 'result' => devstack_rpc('delete_project', [
-            'slug' => $body['slug'],
-            'confirmation' => $body['confirmation'],
-            'delete_database' => $body['delete_database'],
-        ])]);
+        if ($deleteFiles && (!devstack_ai_admin() || !devstack_is_panel_origin($origin))) {
+            $respond(403, ['ok' => false, 'error' => 'Usunięcie plików wymaga logowania hasłem z panelu DevStack.']);
+        }
+        $respond(200, ['ok' => true, 'result' => devstack_rpc('delete_project', $body)]);
     }
     if ($method === 'POST' && $path === '/api/reveal') {
         $pw = $body['password'] ?? null;

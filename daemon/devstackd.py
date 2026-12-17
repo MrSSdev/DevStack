@@ -57,6 +57,9 @@ resolve_installer_options = _installer_common.resolve_installer_options
 _services_spec = importlib.util.spec_from_file_location('devstack_managed_services', pathlib.Path(__file__).resolve().with_name('managed_services.py'))
 managed_services = importlib.util.module_from_spec(_services_spec)
 _services_spec.loader.exec_module(managed_services)
+_removal_spec = importlib.util.spec_from_file_location('devstack_project_removal', pathlib.Path(__file__).resolve().with_name('project_removal.py'))
+removal = importlib.util.module_from_spec(_removal_spec)
+_removal_spec.loader.exec_module(removal)
 ENGINE_RESULTS = queue.SimpleQueue()
 ENGINE_ACTIVE = {'preparing', 'scaffolding', 'configuring', 'migrating', 'checking', 'installing', 'updating'}
 ENGINE_VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+\Z')
@@ -416,6 +419,10 @@ def public_projects() -> list[dict[str, Any]]:
         if not SLUG.fullmatch(slug) or not isinstance(p, dict):
             continue
         item = dict(p)
+        item['deletion_revision'] = removal.revision(p)
+        if 'deletion' in item:
+            item['deletion_pending'] = True
+            item['deletion_files'] = item.pop('deletion')['files']
         # Internal registration identity is not yet a public API or a grant.
         item.pop('project_id', None)
         item.pop('isolation_publish_pending', None)
@@ -863,7 +870,7 @@ def legacy_fpm_socket(slug: str) -> pathlib.Path:
     return pathlib.Path('/run/php') / f'devstack-{slug}.sock'
 
 
-def retire_project_pool(slug: str) -> None:
+def seal_project_pool(slug: str) -> None:
     endpoint = legacy_fpm_socket(slug)
     try:
         info = endpoint.lstat()
@@ -875,6 +882,35 @@ def retire_project_pool(slug: str) -> None:
         # Existing connections can drain. Retired Nginx workers must not
         # open new connections to the old pool while FPM reloads.
         endpoint.chmod(0)
+
+
+def drain_ordinary_project(slug: str) -> None:
+    # The panel may be a request on the same FPM master, so a synchronous
+    # reload here can deadlock. The ordinary pool is ondemand (10s idle).
+    # Seal the socket and wait only for children of this exact pool.
+    seal_project_pool(slug)
+    group = pathlib.Path('/sys/fs/cgroup/system.slice/php8.5-fpm.service/cgroup.procs')
+    title = f'php-fpm: pool devstack-{slug}'.encode()
+    deadline = time.monotonic() + 14
+    while group.exists():
+        for pid in group.read_text().split():
+            try:
+                cmd = (pathlib.Path('/proc') / pid / 'cmdline').read_bytes().rstrip(b'\0')
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            if cmd == title:
+                break
+        else:
+            return
+        if time.monotonic() >= deadline:
+            raise InputError('Pula PHP projektu nadal obsługuje żądania. Ponów po ich zakończeniu.')
+        time.sleep(0.15)
+    removal.ensure(not os.path.lexists(legacy_fpm_socket(slug)))
+
+
+def retire_project_pool(slug: str) -> None:
+    endpoint = legacy_fpm_socket(slug)
+    seal_project_pool(slug)
     run(['/usr/bin/systemctl', 'reload', 'php8.5-fpm'])
     deadline = time.monotonic() + 30
     while os.path.lexists(endpoint):
@@ -918,12 +954,15 @@ def reload_isolated_route(slug: str) -> None:
         retire_project_pool(slug)
 
 
-def revoke_executor_sessions(project_id=None) -> None:
+def revoke_executor_sessions(project_id=None, *, database_restart=False) -> None:
     # Caller holds the existing registry lock through the hosting transaction.
     from project_executor_sessions import ERRORS, reconcile
 
     try:
-        reconcile(project_id=project_id, revoke=True)
+        if database_restart:
+            reconcile(project_id=project_id, restart=True)
+        else:
+            reconcile(project_id=project_id, revoke=True)
     except ERRORS as exc:
         raise InputError('Nie potwierdzono zakonczenia sesji wykonawczych. ' + str(exc)) from None
 
@@ -940,7 +979,7 @@ def change_project_isolation(slug: str, *, activate: bool) -> dict[str, Any]:
     state = read_json(STATE_FILE)
     project = state[slug]
     if not activate and 'isolated_database_owner' in project:
-        raise InputError('Projekt z izolowana MariaDB nie moze przejsc do wspoldzielonej puli PHP.')
+        raise InputError('Projekt z MariaDB wymaga izolacji PHP.')
     ordinary, isolated, legacy_pool = project_host_configs(slug, project, project_id)
     if project.get('agent_grants'):
         raise InputError('Najpierw cofnij wszystkie uprawnienia agentow projektu.')
@@ -1029,7 +1068,7 @@ def recover_isolated_projects() -> None:
 
     state = read_json(STATE_FILE)
     for slug, project in state.items():
-        if (not isinstance(project, dict) or 'isolation_id' not in project
+        if (not isinstance(project, dict) or 'deletion' in project or 'isolation_id' not in project
                 or 'isolated_database_owner' in project):
             # The normal bootstrap never waits for optional MariaDB. Its
             # published projects recover later from the existing check loop.
@@ -1121,12 +1160,13 @@ def recover_registered_mariadb_sites(snapshot) -> None:
     verified new service invocation. Ambiguous publication stays blocked.
     """
     from project_isolation_preflight import read_control_json
+    from project_lifecycle import EndpointProbeTimeout, LifecycleBusy
     from project_pilot import pair_for, registered
 
     try:
         state = read_control_json(STATE_FILE)
         eligible = [(slug, project) for slug, project in state.items()
-                    if isinstance(project, dict) and isinstance(project.get('isolated_database_owner'), str)
+                    if isinstance(project, dict) and 'deletion' not in project and isinstance(project.get('isolated_database_owner'), str)
                     and re.fullmatch(r'[0-9a-f]{32}', project['isolated_database_owner'])
                     and project.get('engine_status') == 'ready' and 'isolation_publish_pending' not in project
                     and project.get('isolated_database_run_boot', '') is not None]
@@ -1155,11 +1195,22 @@ def recover_registered_mariadb_sites(snapshot) -> None:
                     or os.path.lexists(legacy_fpm_socket(slug))):
                 raise ValueError('Unverified isolated MariaDB hosting route')
             pair = pair_for(spec, project_id)
-            status = pair.status()
+            try:
+                status = pair.status()
+            except (EndpointProbeTimeout, LifecycleBusy):
+                # Only this initial observation is safe to repeat. No permit
+                # or hosting state has changed, even if the host was suspended.
+                continue
             snapshot['attempted'].add(mark)
+            database_restart = False
             if status == 'running':
-                if _recorded_project_fpm_socket(project_id, pair) == witness:
+                previous = _recorded_project_fpm_socket(project_id, pair)
+                if previous == witness:
                     continue
+                # Only a proven replacement of the MariaDB unit on this boot
+                # can checkpoint an existing grant before retiring the pair.
+                # Re-enrollment separately verifies the new FPM socket.
+                database_restart = previous[0] == witness[0] and previous[1] != witness[1]
             else:
                 # A missing unit on the same boot may be a deliberate stop.
                 previous = project.get('isolated_database_run_boot')
@@ -1167,7 +1218,20 @@ def recover_registered_mariadb_sites(snapshot) -> None:
                         or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', previous)
                         or spec.get('isolated_database') is not True or not _absent_database_pair(pair)):
                     continue
-            revoke_executor_sessions(project_id)
+            try:
+                revoke_executor_sessions(project_id, database_restart=database_restart)
+            except InputError:
+                # The Native owner or Qwen can finish draining only after
+                # this registry lock is released. No hosting action has run.
+                # Let the normal reconciliation pass confirm that drain before
+                # rechecking this site. Never repeat an attempted PHP restart.
+                if database_restart:
+                    from paperclip_project_cap import restart_record
+                    receipt = restart_record(project_id)
+                    if receipt and receipt['phase'] == 'settling':
+                        snapshot['attempted'].discard(mark)
+                        continue
+                raise
             with _isolated_mariadb_pin(expected=witness):
                 if status == 'running':
                     pair.restart()
@@ -1390,11 +1454,7 @@ def create_db(slug: str, *, password: str | None = None) -> tuple[str, str, str]
 
 
 def _create_isolated_db(slug: str, socket_fd: int, *, password: str | None = None) -> tuple[str, str, str]:
-    """Internal provisioning primitive, not selected by any runtime caller.
-
-    Project creation must not select this until its protected reservation
-    and runtime authorization can prove ownership of the same transport.
-    """
+    """Provision the installer's protected reservation over its verified socket."""
     name, user = _isolated_db_identifiers(slug)
     password = password if password is not None else secrets.token_urlsafe(36)
     statements = _db_birth_statements(name, user, 'localhost',
@@ -1435,9 +1495,9 @@ def create_environment(data: dict[str, Any], *, prepared_db: tuple[str, str, str
                        auto_isolate: bool = False, isolated_job: dict[str, Any] | None = None) -> dict[str, str]:
     selected_db = isolated_job is not None
     if not selected_db and 'database_transport' in data:
-        raise InputError('Izolowana MariaDB wymaga rezerwacji oficjalnego instalatora.')
+        raise InputError('MariaDB wymaga rezerwacji oficjalnego instalatora.')
     if selected_db and (not auto_isolate or prepared_db is not None or isolated_job.get('request') != data):
-        raise InputError('Niespojna rezerwacja projektu z izolowana MariaDB.')
+        raise InputError('Niespójna rezerwacja MariaDB dla projektu.')
     cfg = config()
     slug = check_slug(data.get('slug'))
     name = check_name(data.get('name'))
@@ -1445,14 +1505,14 @@ def create_environment(data: dict[str, Any], *, prepared_db: tuple[str, str, str
     webroot = check_webroot(data.get('webroot'))
     local_mail = require_local_mail(data)
     database = data.get('database') is True
-    if auto_isolate and database and not selected_db:
-        raise InputError('Automatyczne izolowane HTTPS nie obsluguje MariaDB bez jawnej rezerwacji.')
+    if database and not selected_db and (auto_isolate or prepared_db is None):
+        raise InputError('MariaDB wymaga rezerwacji instalatora Laravel z izolowanym HTTPS.')
     if prepared_db is not None and (not database or prepared_db[:2] != db_identifiers(slug)):
         raise RuntimeError('Niespojna rezerwacja MariaDB.')
     https = data.get('https') is True
     state = read_json(STATE_FILE)
     if os.path.lexists(_held_database_path(slug)):
-        raise InputError('Ten projekt ma zachowana rezerwacje izolowanej MariaDB.')
+        raise InputError('Ten projekt ma zachowaną rezerwację MariaDB.')
     if selected_db:
         from project_isolation_preflight import read_control_json
         secrets_state = read_control_json(SECRET_FILE, confidential=True, missing_ok=True)
@@ -1461,7 +1521,7 @@ def create_environment(data: dict[str, Any], *, prepared_db: tuple[str, str, str
     if slug in state or any(p.get('domain') == domain for p in state.values()):
         raise InputError('Projekt lub domena juz istnieje.')
     if isinstance(secrets_state.get(slug), dict) and 'reservation_id' in secrets_state[slug]:
-        raise InputError('Ten projekt ma zachowane poswiadczenia izolowanej MariaDB.')
+        raise InputError('Ten projekt ma zachowane poświadczenia MariaDB.')
     staged_owner = staged_credential = None
     if selected_db:
         project_id = isolated_job.get('project_id')
@@ -1477,13 +1537,13 @@ def create_environment(data: dict[str, Any], *, prepared_db: tuple[str, str, str
     if database:
         require_mariadb_available()
     generated: list[pathlib.Path] = []
-    db_info = None
+    # A previous release may have already reserved a TCP schema. Publication
+    # can consume that verified reservation, never provision an implicit one.
+    db_info = prepared_db
     pool_created = site_created = link_created = False
     try:
         public = ensure_project_paths(root, webroot, cfg['dev_user'])
         grant_public_access(root, public, cfg['dev_user'])
-        if database and not selected_db:
-            db_info = prepared_db if prepared_db is not None else create_db(slug)
         if https:
             generated = mkcert_for(slug, domain)
         if not auto_isolate:
@@ -1530,11 +1590,6 @@ def create_environment(data: dict[str, Any], *, prepared_db: tuple[str, str, str
             pool_file.unlink(missing_ok=True)
         for file in generated:
             file.unlink(missing_ok=True)
-        if db_info and prepared_db is None:
-            try:
-                drop_db(db_info[0], db_info[1])
-            except Exception:
-                print('Warning: manual database cleanup needed for ' + slug, file=sys.stderr)
         # The failed pool was never reloaded synchronously, so no FPM reload
         # is needed. In particular, do NOT kill the PHP request which must
         # deliver the real error to the UI (instead of an HTTP 502).
@@ -1627,18 +1682,169 @@ def test_project_database(data: dict[str, Any]) -> dict[str, str]:
     if result.strip() != '1':
         raise RuntimeError('MariaDB nie zwrocila oczekiwanej wartosci testowej.')
     if isolated_owner is not None:
-        return {'message': 'MariaDB: gniazdo izolowanego PHP, zapis i odczyt danych dzialaja poprawnie.'}
+        return {'message': 'MariaDB działa poprawnie. Potwierdzono połączenie przez gniazdo izolowanego PHP, zapis i odczyt danych.'}
     return {'message': 'MariaDB: polaczenie TCP, zapis i odczyt danych dzialaja poprawnie.'}
 
 
-def delete_project(data: dict[str, Any]) -> dict[str, str]:
-    """Remove only managed hosting resources; NEVER delete the source tree.
+def removal_paths(slug, project):
+    paths = {'site': site_path(slug), 'enabled': site_link_path(slug)}
+    if 'isolation_id' in project:
+        paths['private'] = isolated_site_path(project['project_id'])
+    else:
+        paths['pool'] = pool_path(slug)
+    if project['https']:
+        paths.update(cert=CERT_DIR / (slug + '.pem'), key=CERT_DIR / (slug + '-key.pem'))
+    return paths
 
-    A MariaDB project requires explicit acknowledgement of permanent database
-    removal. Staged Nginx/PHP configs are restored if a pre-commit step fails.
-    """
+
+def begin_removal(state, slug, cfg, revision, remove_files):
+    project = state[slug]
+    key = project.get('project_id')
+    paths = removal_paths(slug, project)
+    pending = project.get('isolation_publish_pending') is True
+    pair = None
+    if 'isolation_id' in project:
+        from project_pilot import registered, pair_for
+        spec, actual, _ = registered(slug, for_hosting=True)
+        removal.ensure(actual == key and not project.get('agent_grants'))
+        _, isolated, _ = project_host_configs(slug, project, key)
+        if pending:
+            pending_isolated_target(slug, project, key, isolated)
+        else:
+            removal.ensure(isolated_route_matches(slug, key, isolated))
+        pair = pair_for(spec, key)
+    else:
+        removal.ensure(managed_site_link(slug))
+    for label, path in paths.items():
+        if label == 'enabled' or label == 'site' and 'isolation_id' in project:
+            continue
+        removal.ensure(path.is_file() and not path.is_symlink())
+    journal = dict(files=remove_files, revision=revision, record=removal.digest(project),
+                   resources={k: removal.resource_stamp(p) for k, p in paths.items()}, phase='hosting')
+    if remove_files:
+        folder = removal.identity(pathlib.Path(project['path']))
+        removal.ensure(removal.digest([project, folder]) == revision)
+        removal.files(cfg, slug, key, folder, remove=False)
+        journal['folder'] = folder
+    if project['database']:
+        from project_isolation_preflight import read_control_json
+        if 'isolated_database_owner' in project:
+            _registered_isolated_database(slug, project_id=key, allow_publication_pending=True)
+        else:
+            removal.ensure((project['db_name'], project['db_user']) == db_identifiers(slug))
+        secret = read_control_json(SECRET_FILE, confidential=True).get(slug)
+        removal.ensure(isinstance(secret, dict) and 'password' in secret)
+        if 'isolated_database_owner' not in project:
+            removal.ensure(set(secret) == {'password'})
+        for path in (_held_database_path(slug), ENGINE_DB_FILE):
+            claim = read_control_json(path, confidential=True, missing_ok=True)
+            if claim and claim.get('slug') == slug:
+                removal.ensure(claim.get('phase') == 'ready' and claim.get('id') == secret.get('reservation_id')
+                               and claim.get('project_id') == key and claim.get('password') == secret['password']
+                               and claim.get('name') == project['db_name'] and claim.get('user') == project['db_user']
+                               and 'reservation' not in journal)
+                journal['reservation'] = {'held': path != ENGINE_DB_FILE, 'digest': removal.digest(claim)}
+        require_mariadb_available()
+        with _isolated_mariadb_pin() as (fd, _):
+            journal['sql'] = removal.database_proof(fd, STATE_FILE.parent, project, secret)
+    if key:
+        revoke_executor_sessions(key)
+    project['deletion'] = journal
+    write_json_atomic(STATE_FILE, state)
+    return pair
+
+
+def finish_removal(state, slug, cfg, pair):
+    project = state[slug]
+    journal = project['deletion']
+    key = project.get('project_id')
+    paths = removal_paths(slug, project)
+    stamps = journal['resources']
+
+    def checkpoint():
+        write_json_atomic(STATE_FILE, state)
+
+    if journal['phase'] == 'hosting':
+        if 'isolation_id' in project:
+            from project_pilot import RegisteredPair
+            (pair or RegisteredPair(key)).stop()
+        link = paths['enabled']
+        removal.remove_checked(link, stamps['enabled'])
+        if stamps['enabled']:
+            try:
+                run(['/usr/sbin/nginx', '-t'])
+                run(['/usr/bin/systemctl', 'reload', 'nginx'])
+            except Exception:
+                # The initial ordinary route can still be restored without any SQL or file loss.
+                if 'isolation_id' not in project and not os.path.lexists(link):
+                    link.symlink_to(paths['site'])
+                    sync_parent(link)
+                    del project['deletion']
+                    checkpoint()
+                raise
+        journal['phase'] = 'detached'
+        checkpoint()
+    if journal['phase'] == 'detached':
+        removal.ensure(not os.path.lexists(paths['enabled']))
+        for label, path in paths.items():
+            if label != 'enabled':
+                removal.remove_checked(path, stamps[label])
+        if 'pool' in paths:
+            if journal['files'] or project['database']:
+                drain_ordinary_project(slug)
+        journal['phase'] = 'database'
+        checkpoint()
+    if journal['phase'] == 'database':
+        if project['database']:
+            from project_isolation_preflight import read_control_json
+            secrets_state = read_control_json(SECRET_FILE, confidential=True)
+            proof = journal['sql']
+            if slug in secrets_state:
+                removal.ensure(removal.digest(secrets_state[slug]) == proof['credential'])
+            else:
+                removal.ensure(proof['phase'] == 'removed')
+            with _isolated_mariadb_pin() as (fd, _):
+                removal.erase_sql(fd, project['db_name'], proof, checkpoint)
+            if 'isolated_database_owner' in project:
+                path, owner = removal.owner_record(STATE_FILE.parent, key, project['db_name'])
+                if owner:
+                    removal.ensure([owner['user'], '127.0.0.1', owner['stamp']] in proof['accounts'])
+                    path.unlink()
+                    sync_parent(path)
+            if 'reservation' in journal:
+                receipt = journal['reservation']
+                path = _held_database_path(slug) if receipt['held'] else ENGINE_DB_FILE
+                if os.path.lexists(path):
+                    removal.ensure(removal.digest(read_control_json(path, confidential=True)) == receipt['digest'])
+                    path.unlink()
+                    sync_parent(path)
+            if slug in secrets_state:
+                del secrets_state[slug]
+                write_json_atomic(SECRET_FILE, secrets_state)
+        journal['phase'] = 'files'
+        checkpoint()
+    if journal['phase'] == 'files':
+        if journal['files']:
+            removal.files(cfg, slug, key, journal['folder'], remove=True)
+        journal['phase'] = 'retire'
+        checkpoint()
+    removal.ensure(journal['phase'] == 'retire')
+    if key:
+        if (STATE_FILE.parent / 'executor-sessions').exists() or (STATE_FILE.parent / 'github-service').exists():
+            removal.retire_bindings(key)
+        if os.path.lexists(STATE_FILE.parent / ('pilot-' + key)):
+            removal.retire_pilot(key)
+    if 'pool' in paths:
+        defer_php_fpm_reload()
+    del state[slug]
+    checkpoint()
+
+
+def delete_project(data: dict[str, Any]) -> dict[str, str]:
+    """Resume a registry-bound deletion. Never replay a completed destructive step."""
     ensure_engine_idle()
-    if set(data) != {'slug', 'confirmation', 'delete_database'}:
+    required = {'slug', 'confirmation', 'delete_database'}
+    if not required <= set(data) or set(data) - required - {'delete_files', 'confirm_files', 'deletion_revision'}:
         raise InputError('Nieprawidlowe dane usuwania projektu.')
     slug = check_slug(data.get('slug'))
     if data.get('confirmation') != slug:
@@ -1652,8 +1858,23 @@ def delete_project(data: dict[str, Any]) -> dict[str, str]:
     project = state.get(slug)
     if not isinstance(project, dict):
         raise InputError('Nie ma takiego projektu.')
-    if 'isolated_database_owner' in project:
-        raise InputError('Usuwanie izolowanej MariaDB wymaga jeszcze chronionego rozliczenia zasobow.')
+    remove_files = data.get('delete_files', False)
+    key = project.get('project_id')
+    if key is not None:
+        removal.ensure(isinstance(key, str) and re.fullmatch('[a-f0-9]{32}', key)
+                       and sum(p.get('project_id') == key for p in state.values()) == 1)
+    if type(remove_files) is not bool or ('confirm_files' in data) != remove_files:
+        raise InputError('Nieprawidłowa decyzja o usunięciu katalogu.')
+    if remove_files:
+        from paperclip_admin import require_admin_mode
+        require_admin_mode()
+        if not key or data['confirm_files'] != slug:
+            raise InputError('Potwierdź trwałe usunięcie katalogu.')
+    isolated_db = 'isolated_database_owner' in project
+    revision = removal.revision(project)
+    if ('deletion_revision' in data or isolated_db or remove_files or 'deletion' in project) and (
+            data.get('deletion_revision') != revision):
+        raise InputError('Projekt zmienił się. Odśwież jego szczegóły i ponów potwierdzenie.')
     expected_root = pathlib.Path(cfg['projects_dir']) / slug
     if project.get('path') != str(expected_root):
         raise InputError('Sciezka projektu w stanie DevStack jest nieprawidlowa.')
@@ -1665,119 +1886,24 @@ def delete_project(data: dict[str, Any]) -> dict[str, str]:
             raise InputError('Aby usunac ten projekt, zaznacz potwierdzenie trwalego usuniecia jego bazy MariaDB.')
         raise InputError('Ten projekt nie ma bazy MariaDB.')
 
-    site_file = site_path(slug)
-    site_link = site_link_path(slug)
-    pool_file = pool_path(slug)
-    isolated_pair = None
-    pending = project.get('isolation_publish_pending') is True
-    if 'isolation_id' in project:
-        from project_pilot import pair_for, registered
-
-        if project.get('agent_grants'):
-            raise InputError('Najpierw cofnij wszystkie uprawnienia agentow projektu.')
-        spec, project_id, _ = registered(slug, for_hosting=True)
-        _, isolated, _ = project_host_configs(slug, project, project_id)
-        if pending:
-            pending_isolated_target(slug, project, project_id, isolated)
-        elif not isolated_route_matches(slug, project_id, isolated):
-            raise InputError('Niespojna konfiguracja izolowanego projektu. Niczego nie usunieto.')
-        isolated_pair = pair_for(spec, project_id)
-    elif (not site_file.is_file() or site_file.is_symlink()
-          or not pool_file.is_file() or pool_file.is_symlink() or not managed_site_link(slug)):
-        raise InputError('Niepelna lub zmieniona konfiguracja projektu. Niczego nie usunieto.')
-
-    cert_files = []
-    if project.get('https') is True:
-        cert_files = [CERT_DIR / (slug + '.pem'), CERT_DIR / (slug + '-key.pem')]
-        if any(not path.is_file() or path.is_symlink() for path in cert_files):
-            raise InputError('Brakuje zarzadzanego certyfikatu projektu. Niczego nie usunieto.')
-
-    secrets_state = read_json(SECRET_FILE)
-    if database:
-        expected_name, expected_user = db_identifiers(slug)
-        if (project.get('db_name') != expected_name
-                or project.get('db_user') != expected_user
-                or slug not in secrets_state):
-            raise InputError('Niespojne dane MariaDB. Niczego nie usunieto.')
-        require_mariadb_available()
-
-    if project.get('project_id'):
-        revoke_executor_sessions(project['project_id'])
-    # An unpublished link cannot require reloading Nginx. A stopped
-    # registration's private backend cannot serve a previously loaded vhost.
-    reload_nginx = not pending or os.path.lexists(site_link)
-    with tempfile.TemporaryDirectory(prefix='.delete-' + slug + '-', dir=STATE_FILE.parent) as work:
-        staged = pathlib.Path(work)
-        saved_site = staged / 'nginx.conf'
-        saved_pool = staged / 'fpm.conf'
-        link_removed = False
-        restore_runtime = False
-        db_dropped = False
-        original_state = dict(state)
-        original_secrets = dict(secrets_state)
-        try:
-            if isolated_pair is not None:
-                restore_runtime = not pending and isolated_pair.status() != 'stopped'
-                isolated_pair.stop()
-            if reload_nginx:
-                site_link.unlink()
-                link_removed = True
-            if os.path.lexists(site_file):
-                site_file.rename(saved_site)
-            if isolated_pair is None:
-                pool_file.rename(saved_pool)
-            else:
-                sync_parent(site_file)
-                sync_parent(site_link)
-            if reload_nginx:
-                run(['/usr/sbin/nginx', '-t'])
-                run(['/usr/bin/systemctl', 'reload', 'nginx'])
-
-            # A delayed reload avoids interrupting this live API request.
-            if isolated_pair is None:
-                defer_php_fpm_reload()
-            del state[slug]
-            secrets_state.pop(slug, None)
-            # Complete metadata writes before irreversible SQL removal.
-            write_json_atomic(SECRET_FILE, secrets_state)
-            write_json_atomic(STATE_FILE, state)
-
-            if database:
-                drop_db(expected_name, expected_user)
-                db_dropped = True
-        except Exception:
-            # Roll back the hosting configuration without touching user files.
-            if os.path.lexists(saved_site):
-                saved_site.rename(site_file)
-            if saved_pool.is_file():
-                saved_pool.rename(pool_file)
-            if link_removed and not site_link.exists() and not site_link.is_symlink():
-                site_link.symlink_to(site_file)
-            if STATE_FILE.exists() and read_json(STATE_FILE) != original_state:
-                write_json_atomic(STATE_FILE, original_state)
-            if SECRET_FILE.exists() and read_json(SECRET_FILE) != original_secrets:
-                write_json_atomic(SECRET_FILE, original_secrets)
-            try:
-                if reload_nginx:
-                    run(['/usr/sbin/nginx', '-t'])
-                    run(['/usr/bin/systemctl', 'reload', 'nginx'])
-                if restore_runtime:
-                    isolated_pair.start()
-            except Exception:
-                print('Critical: DevStack deletion rollback needs manual Nginx recovery', file=sys.stderr)
-            if db_dropped:
-                print('Critical: MariaDB was removed before metadata rollback; restore a database backup.', file=sys.stderr)
+    if key:
+        if (STATE_FILE.parent / 'executor-sessions').exists() or pathlib.Path('/etc/devstack/paperclip-pc01.json').is_file():
+            removal.check_detached(key)
+    pair = None
+    if 'deletion' not in project:
+        pair = begin_removal(state, slug, cfg, revision, remove_files)
+    elif key:
+        revoke_executor_sessions(key)
+    journal = project['deletion']
+    removal.ensure(journal['files'] == remove_files and journal['record'] == removal.digest(
+        {k: v for k, v in project.items() if k != 'deletion'}), 'Zakres usuwania zmienił się.')
+    try:
+        finish_removal(state, slug, cfg, pair)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        if 'deletion' not in project:
             raise
-
-    # Remove generated TLS files only AFTER the project is committed as gone.
-    # On filesystem errors, leave orphaned certs rather than endangering user code.
-    if isolated_pair is not None:
-        discard_isolated_site(project_id)
-    for certificate in cert_files:
-        try:
-            certificate.unlink()
-        except OSError:
-            print('Warning: leftover generated project certificate ' + slug, file=sys.stderr)
+        detail = str(exc) if isinstance(exc, (ValueError, InputError)) else 'Sprawdź stan usług i zasobów.'
+        raise InputError('Usuwanie nie zostało zakończone. ' + detail + ' Odśwież i ponów usuwanie.') from None
 
     # The editor's previous-version snapshot belongs to this project.
     # Do not remove it before the deletion commits (including SQL removal).
@@ -1793,7 +1919,43 @@ def delete_project(data: dict[str, Any]) -> dict[str, str]:
     hosts_warning = request_windows_hosts_sync()
     return {'message': 'Projekt usuniety z Nginx, PHP-FPM i DevStack' +
             (' wraz z baza MariaDB.' if database else '.') +
-            ' Pliki projektu pozostaly na dysku. Windows hosts zsynchronizuje sie automatycznie.' + backup_warning + hosts_warning}
+            (' Katalog projektu usunięto.' if remove_files else ' Pliki projektu pozostaly na dysku.') +
+            ' Windows hosts zsynchronizuje sie automatycznie.' + backup_warning + hosts_warning}
+
+
+def project_database_owner(data: dict[str, Any]) -> dict[str, str]:
+    """Serialize with the CLI and project removal. No credentials in errors."""
+    from project_isolation_preflight import read_control_json
+    from project_pilot import registry_lock
+
+    if set(data) != {'slug', 'revision', 'action'} or data['action'] not in ('enable', 'disable'):
+        raise InputError('Nieprawidłowe dane dostępu właściciela.')
+    slug = check_slug(data['slug'])
+    try:
+        with registry_lock(blocking=False):
+            project = read_control_json(STATE_FILE).get(slug)
+            # The public revision covers the private project ID, database
+            # reservation and directory identity. A reused slug is insufficient.
+            if (not isinstance(project, dict) or 'deletion' in project
+                    or 'isolated_database_owner' not in project
+                    or data['revision'] != removal.revision(project)):
+                return {'state': 'stale'}
+            if managed_services.action_pending():
+                return {'state': 'busy'}
+            _registered_isolated_database(slug, project_id=project['project_id'])
+            with _isolated_mariadb_pin() as (fd, _):
+                result = removal.owner_access(sys.modules[__name__], fd, project, data['action'])
+            if data['action'] == 'disable' and result is None:
+                return {'state': 'disabled'}
+            if data['action'] == 'enable' and result:
+                return {'state': 'enabled', 'user': result[0], 'password': result[1]}
+    except BlockingIOError:
+        return {'state': 'busy'}
+    except Exception:
+        # A lost DDL response can leave the account locked or the new password
+        # unknown. Only an explicit repeat can issue another password.
+        pass
+    return {'state': 'unconfirmed'}
 
 
 def reveal(data: dict[str, Any]) -> dict[str, str]:
@@ -1807,7 +1969,7 @@ def reveal(data: dict[str, Any]) -> dict[str, str]:
         item = read_control_json(SECRET_FILE, confidential=True).get(slug)
         if not isinstance(item, dict) or set(item) != {*owner, 'password'} or any(
                 item[key] != value for key, value in owner.items()):
-            raise InputError('Izolowana MariaDB nie nalezy do tej rejestracji.')
+            raise InputError('Baza MariaDB nie należy do tej rejestracji.')
     else:
         item = read_json(SECRET_FILE).get(slug)
     if not isinstance(item, dict) or not isinstance(item.get('password'), str):
@@ -1831,6 +1993,8 @@ def update_config(data: dict[str, Any]) -> dict[str, str]:
     if slug not in state:
         raise InputError('Nie ma takiego projektu.')
     p = state[slug]
+    if 'deletion' in p:
+        raise InputError('Usuwanie projektu jest w toku.')
     if 'isolation_id' in p:
         raise InputError('Konfiguracje izolowanego HTTPS moze zmienic administrator po dezaktywacji.')
     if validated is None:
@@ -2125,8 +2289,8 @@ def reserve_engine_database(job: dict[str, Any], *, isolated=False) -> tuple[str
     record = {'id': job['id'], 'slug': slug, 'name': name, 'user': user,
               'password': password, 'phase': 'preparing'}
     if isolated:
-        # Explicit internal staged route only; ordinary engine create does not
-        # choose it until isolated hosting and native grant own the same proof.
+        # Pin the service before writing the private reservation. Publication
+        # and the first hosting runtime must confirm this exact socket.
         with _isolated_mariadb_pin() as (fd, witness):
             record.update(transport='isolated-unix', socket_witness=witness)
             if 'project_id' in job:
@@ -2215,11 +2379,11 @@ def engine_database_record(job: dict[str, Any], *, confidential=False) -> dict[s
 
 
 def _explicit_isolated_database_request(request):
-    """Fixed internal option; neither a boolean database field nor a slug grants it."""
+    """The normalized installer request must carry the exact transport."""
     return (type(request) is dict and request.get('database_transport') == 'isolated-unix'
             and request.get('engine') == 'laravel' and request.get('webroot') == 'public'
             and request.get('database') is True and request.get('https') is True
-            and request.get('local_mail', False) is False
+            and type(request.get('local_mail', False)) is bool
             and not request.get('overrides') and not request.get('extra_locations'))
 
 
@@ -2239,10 +2403,10 @@ def _stage_isolated_database_owner(job, project_id):
             or not isinstance(project_id, str) or not re.fullmatch(r'[0-9a-f]{32}', project_id)
             or job.get('project_id') != project_id
             or not isinstance(job.get('id'), str) or not re.fullmatch(r'[0-9a-f]{32}', job['id'])):
-        raise InputError('Rejestracja projektu nie dopuszcza izolowanej MariaDB.')
+        raise InputError('Rejestracja projektu nie dopuszcza MariaDB.')
     record = engine_database_record(job, confidential=True)
     if record.get('phase') != 'ready' or record.get('transport') != 'isolated-unix':
-        raise RuntimeError('Brak zakonczonej rezerwacji izolowanej MariaDB.')
+        raise RuntimeError('Brak zakończonej rezerwacji MariaDB.')
     if record.get('project_id') != project_id:
         raise RuntimeError('Rezerwacja MariaDB nalezy do innej rejestracji.')
     with _isolated_mariadb_pin(expected=record['socket_witness']):
@@ -2271,7 +2435,7 @@ def _registered_isolated_database(slug, *, project_id, allow_publication_pending
     if (not isinstance(entry, dict) or entry.get('project_id') != project_id
             or entry.get('isolation_id') != project_id or entry.get('database') is not True
             or entry.get('engine') != 'laravel' or entry.get('webroot') != 'public' or entry.get('https') is not True
-            or entry.get('local_mail', False) is not False or entry.get('overrides') or entry.get('extra_locations')):
+            or type(entry.get('local_mail', False)) is not bool or entry.get('overrides') or entry.get('extra_locations')):
         raise ValueError('Project does not own an isolated MariaDB registration')
     phase = entry.get('isolation_publish_pending') is True
     if (phase and not allow_publication_pending) or (not phase and entry.get('engine_status') != 'ready'):
@@ -2563,7 +2727,29 @@ def setup_new_project_git(slug):
         return {'state': 'unknown', 'message': 'Nie potwierdzono inicjalizacji Git. Sprawdź szczegóły projektu.'}
 
 
+def creation_database(data: dict[str, Any]) -> dict[str, Any]:
+    """Resolve the public choice once, before reserving any resources.
+
+    Legacy Boolean requests obey the same isolation requirement. Only the
+    old explicit Unix selector is accepted alongside the Boolean spelling.
+    """
+    choice = data.get('database', False)
+    engine = data.get('engine', 'none')
+    if 'database_transport' in data and (choice is not True or data['database_transport'] != 'isolated-unix'):
+        raise InputError('Nieprawidłowa konfiguracja bazy danych.')
+    if type(choice) is not bool and (choice not in ('none', 'sqlite', 'mariadb')
+                                    or (choice == 'none' and engine != 'none')
+                                    or (choice == 'sqlite' and engine != 'laravel')):
+        raise InputError('Wybrana baza nie jest obsługiwana dla tego typu projektu.')
+    if choice is True or choice == 'mariadb':
+        if engine != 'laravel' or data.get('https') is not True:
+            raise InputError('MariaDB wymaga Laravel z włączonym HTTPS i izolacją PHP.')
+        return {**data, 'database': True, 'database_transport': 'isolated-unix'}
+    return data if type(choice) is bool else {**data, 'database': False}
+
+
 def create(data: dict[str, Any]) -> dict[str, Any]:
+    data = creation_database(data)
     selected_db = 'database_transport' in data
     engine = data.get('engine', 'none')
     local_git = data.get('local_git', False)
@@ -2592,7 +2778,7 @@ def create(data: dict[str, Any]) -> dict[str, Any]:
         except (ValueError, KeyError, TypeError):
             raise InputError('Sprawdź konfigurację Paperclip.') from None
     if selected_db and not _explicit_isolated_database_request({**data, 'webroot': data.get('webroot') or 'public'}):
-        raise InputError('Izolowana MariaDB wymaga Laravel, HTTPS oraz braku dodatkowej uslugi.')
+        raise InputError('MariaDB wymaga Laravel, HTTPS i standardowej konfiguracji Nginx.')
     ensure_engine_idle()
     if engine == 'none':
         if local_git and 'webroot' in data:
@@ -2611,13 +2797,14 @@ def create(data: dict[str, Any]) -> dict[str, Any]:
     domain = check_domain(data.get('domain'))
     kit = data.get('starter_kit')
     webroot = check_webroot(definition['webroot'])
-    if selected_db:
-        # A requested Unix-only project never falls back to the shared pool.
+    if selected_db or 'paperclip' in data or 'github' in data:
+        # Check before scaffolding and again before publication. A shared
+        # project must never silently use the ordinary PHP pool.
         from project_pilot import require_backend
         try:
             require_backend()
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-            raise InputError('Nie mozna potwierdzic gotowosci izolowanego PHP dla MariaDB.') from None
+            raise InputError('Nie potwierdzono izolacji PHP wymaganej dla tej konfiguracji projektu.') from None
     if data.get('webroot') not in (None, webroot) or not isinstance(kit, str) or not SLUG.fullmatch(kit):
         raise InputError('Katalog publiczny wynika z frameworka; nieprawidlowy katalog lub wariant instalacji.')
     if not isinstance(data.get('database'), bool) or not isinstance(data.get('https'), bool):
@@ -2627,7 +2814,7 @@ def create(data: dict[str, Any]) -> dict[str, Any]:
     if slug in state or any(p.get('domain') == domain for p in state.values()):
         raise InputError('Projekt lub domena juz istnieje.')
     if os.path.lexists(_held_database_path(slug)):
-        raise InputError('Ten projekt ma zachowana rezerwacje izolowanej MariaDB.')
+        raise InputError('Ten projekt ma zachowaną rezerwację MariaDB.')
     root = pathlib.Path(cfg['projects_dir']) / slug
     if root.exists() or root.is_symlink():
         raise InputError('Katalog juz istnieje. Instalator nie nadpisuje plikow.')
@@ -2684,12 +2871,9 @@ def create(data: dict[str, Any]) -> dict[str, Any]:
     job.update(state='preparing', message='Przygotowywanie zasobow instalatora...')
     write_json_atomic(ENGINE_JOB_FILE, job)
     try:
-        if request['database']:
-            if selected_db:
-                db_name, db_user, db_password = reserve_engine_database(job, isolated=True)
-                settings['database_transport'] = 'isolated-unix'
-            else:
-                db_name, db_user, db_password = reserve_engine_database(job)
+        if selected_db:
+            db_name, db_user, db_password = reserve_engine_database(job, isolated=True)
+            settings['database_transport'] = 'isolated-unix'
             settings.update(db_name=db_name, db_user=db_user, db_password=db_password)
         start_engine_phase(job, 'scaffolding', 'scaffold', [slug, request['starter_kit'], driver],
                            'Instalowanie ' + definition['label'] + ' (' + driver + ')...', settings)
@@ -2826,7 +3010,7 @@ def poll_engine_results() -> None:
                         try:
                             require_backend()
                         except UnsupportedIsolationBackend:
-                            if selected_db:
+                            if selected_db or 'paperclip' in job or 'github' in job:
                                 raise
                             # The only backend fallback is decided before any
                             # project hosting is created. Launch checks again.
@@ -2849,8 +3033,7 @@ def poll_engine_results() -> None:
                     message += (' Projekt dziala przez zwykle HTTPS. Izolacja wymaga zainstalowanego '
                                 'pakietu Bubblewrap 0.13.1 lub nowszego.')
                 else:
-                    message += (' Projekt bez izolowanego HTTPS. Izolacja wymaga Laravel, SQLite, HTTPS, '
-                                'katalogu public i standardowej konfiguracji Nginx.')
+                    message += ' Projekt bez izolowanego HTTPS.'
                 if request['installer_options'].get('assets') == 'no':
                     message += ' Zgodnie z wyborem pominieto budowanie zasobow; zbuduj je przed otwarciem aplikacji.'
                 finish_engine_job(job, success=True, message=message)
@@ -3175,6 +3358,7 @@ OPS = {'github_service': github_service,
        'extension_project_cards': extension_project_cards,
        'notification_snapshot': notification_snapshot, 'show_windows_notification': show_windows_notification,
        'status': status, 'service_status': managed_service_status, 'create': create, 'reveal': reveal,
+       'project_database_owner': project_database_owner,
        'local_git_status': local_git_status, 'initialize_local_git': initialize_local_git,
        'engine_tool_status': engine_tool_status, 'engine_tool_action': engine_tool_action,
        'test_project_database': test_project_database, 'delete_project': delete_project,
@@ -3189,7 +3373,21 @@ PROJECT_WRITERS = {'create', 'delete_project', 'update_config', 'update_full_con
                    'initialize_local_git'}
 
 
-def handle(raw: bytes, *, serialize=False, owner_recovery=None, password_change=None, github_dispatch=None) -> bytes | None:
+@contextmanager
+def database_probe_lock():
+    # A probe inspects the isolated FPM pair. Do not race its nonblocking
+    # lifecycle lock against a service rebind or make the panel wait for it.
+    from project_pilot import registry_lock
+
+    try:
+        with registry_lock(blocking=False):
+            yield
+    except BlockingIOError:
+        raise InputError('Trwa inna operacja. Powtórz test połączenia za chwilę.') from None
+
+
+def handle(raw: bytes, *, serialize=False, owner_recovery=None, password_change=None,
+           database_owner_change=None, github_dispatch=None) -> bytes | None:
     try:
         if len(raw) > 65536:
             raise InputError('Zbyt dlugie zadanie.')
@@ -3203,14 +3401,23 @@ def handle(raw: bytes, *, serialize=False, owner_recovery=None, password_change=
             return owner_recovery(request['data'])
         if operation == 'change_panel_password' and password_change is not None:
             return password_change(request['data'])
+        if operation == 'project_database_owner' and database_owner_change is not None:
+            return database_owner_change(request['data'])
         if operation == 'github_service' and github_dispatch is not None:
             return github_dispatch(request['data'])
         lock = nullcontext()
-        if serialize and operation in PROJECT_WRITERS | {'service_control', 'extension_operation'}:
+        if serialize and operation == 'test_project_database':
+            lock = database_probe_lock()
+        elif serialize and operation in PROJECT_WRITERS | {'service_control', 'extension_operation'}:
             from project_pilot import registry_lock
 
             lock = registry_lock()
         with lock:
+            if operation in {'update_config', 'update_full_config', 'initialize_local_git',
+                             'test_project_database', 'reveal'}:
+                target = read_json(STATE_FILE).get(check_slug(request['data'].get('slug')), {})
+                if 'deletion' in target:
+                    raise InputError('Projekt jest w trakcie usuwania.')
             if operation in PROJECT_WRITERS and managed_services.action_pending():
                 raise InputError('Poczekaj na zakonczenie operacji uslugi.')
             response = {'ok': True, 'result': OPS[operation](request['data'])}
@@ -3218,8 +3425,16 @@ def handle(raw: bytes, *, serialize=False, owner_recovery=None, password_change=
                 _instruction_manager.dirty = True
     except (InputError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
         response = {'ok': False, 'error': str(exc)[:1200]}
-    except Exception:
-        print('Unexpected DevStack helper error', file=sys.stderr)
+    except Exception as exc:
+        # Record code locations only. Arguments, exception text and local
+        # variables can contain credentials and must never reach journald.
+        trace = exc.__traceback__
+        locations = []
+        while trace:
+            code = trace.tb_frame.f_code
+            locations.append(f'{pathlib.Path(code.co_filename).name}:{trace.tb_lineno}')
+            trace = trace.tb_next
+        print('Unexpected DevStack helper error', type(exc).__name__, *locations[-5:], file=sys.stderr)
         response = {'ok': False, 'error': 'Nieoczekiwany blad pomocnika systemowego.'}
     return (json.dumps(response, ensure_ascii=True) + '\n').encode('utf-8')
 
@@ -3283,6 +3498,9 @@ def serve_client(conn, uid, recovery_slot):
                               owner_recovery=lambda request: dispatch_credential_change(
                                   conn, recovery_slot, request, action=paperclip_admin_recover_owner,
                                   busy=OWNER_RECOVERY_UNCONFIRMED),
+                              database_owner_change=lambda request: dispatch_credential_change(
+                                  conn, recovery_slot, request, action=project_database_owner,
+                                  busy=PASSWORD_CHANGE_BUSY),
                               password_change=lambda request: dispatch_credential_change(
                                   conn, recovery_slot, request, action=change_panel_password, busy=PASSWORD_CHANGE_BUSY))
             if response is not None:

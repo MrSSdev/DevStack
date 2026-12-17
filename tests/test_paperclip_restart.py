@@ -5,6 +5,7 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -19,6 +20,7 @@ import paperclip_pc01 as pilot
 import paperclip_project_cap as caps
 import paperclip_qwen as qwen
 import project_executor_sessions as sessions
+import project_lifecycle as lifecycle
 import project_registered_executor as executor
 import project_isolation_preflight as preflight
 from project_access import fingerprint
@@ -269,6 +271,140 @@ class RestartEvidence(unittest.TestCase):
         with self.assertRaises(caps.StaleRevision):
             caps.verify_restart(PROJECT, self.active, self.cap, self.journal)
         self.assertEqual(sessions.boot_receipts(), [])
+
+    def idle_probe_timeout(self):
+        # A registered PHP socket check uses a bounded systemd-run client.
+        # Simulate the client expiring before its transient probe starts.
+        php = lifecycle.Component('php', 'fixture', self.base / 'php.sock', PROJECT)
+        def verify(*args, **kwargs):
+            with patch.object(lifecycle.pwd, 'getpwnam') as user, \
+                    patch.object(lifecycle, 'run', side_effect=subprocess.TimeoutExpired('systemd-run', 10)):
+                user.return_value.pw_name = 'www-data'
+                lifecycle.socket_probe(php)
+        with patch.object(sessions, 'verified_binding', side_effect=verify):
+            ended = sessions.refresh(self.journal, self.session)
+        self.assertNotIn(self.permit, sessions.boot_receipts())
+        self.assertEqual(ended['state'], 'failed')
+        return ended
+
+    def test_idle_socket_probe_timeout_requires_new_verified_generation(self):
+        ended = self.idle_probe_timeout()
+        self.assertEqual(ended['reason'], 'readiness-lost')
+        receipt = caps.restart_record(PROJECT)
+        self.assertEqual(receipt['phase'], 'settled')
+        self.assertEqual(flow.restart_targets(), {PROJECT: (receipt['digest'], 0)})
+        self.controller()
+        command = ['restore-paperclip-project-grant', PROJECT, receipt['digest']]
+        self.database.side_effect = ValueError('socket is unavailable')
+        with self.assertRaises(sessions.SessionError):
+            sessions.main(command)
+        self.assertFalse(sessions.boot_receipts())
+        self.database.side_effect = None
+        with patch.object(sessions, 'dispatch') as dispatch:
+            self.assertEqual(sessions.main(command)['grant'], 'authorized')
+            dispatch.assert_not_called()
+        new = sessions.read_permit(self.permit)
+        self.assertNotEqual(new['request']['generation'], GENERATION)
+        self.assertEqual(new['binding']['services'], self.cap['services'])
+        self.assertEqual(new['request']['profile'], self.cap['profile'])
+
+    def test_idle_socket_probe_timeout_cannot_restore_changed_checkout(self):
+        self.idle_probe_timeout()
+        receipt = caps.restart_record(PROJECT)
+        self.controller()
+        self.stamp.return_value = '0' * 64
+        with self.assertRaises(sessions.SessionError):
+            sessions.main(['restore-paperclip-project-grant', PROJECT, receipt['digest']])
+        self.assertFalse(sessions.boot_receipts())
+        self.assertIsNone(caps.restart_record(PROJECT))
+
+    def test_idle_socket_probe_timeout_cannot_restore_revoked_permission(self):
+        self.idle_probe_timeout()
+        self.assertTrue(flow.restart_targets())
+        sessions.revoke_agent(self.journal, PROJECT, pilot.AGENT)
+        self.assertFalse(flow.restart_targets())
+        self.assertFalse(sessions.boot_receipts())
+
+    def test_idle_binding_change_is_never_reclassified_as_probe_timeout(self):
+        with patch.object(sessions, 'verified_binding', side_effect=ValueError('Registered checkout binding changed')):
+            self.assertEqual(sessions.refresh(self.journal, self.session)['reason'], 'binding-changed')
+        self.assertFalse(flow.restart_targets())
+        self.assertFalse(sessions.boot_receipts())
+
+    def test_idle_unrelated_timeout_is_not_a_listener_timeout(self):
+        error = subprocess.TimeoutExpired('unrelated check', 10)
+        with patch.object(sessions, 'verified_binding', side_effect=error):
+            self.assertEqual(sessions.refresh(self.journal, self.session)['reason'], 'binding-changed')
+        self.assertFalse(flow.restart_targets())
+        self.assertFalse(sessions.boot_receipts())
+
+    def test_active_probe_timeout_cannot_use_idle_recovery(self):
+        self.interrupt()
+        with patch.object(pilot, 'worker_expired', return_value=False), \
+                patch.object(sessions, 'paperclip_cap_stop_reason', return_value=None), \
+                patch.object(self.session, 'observe', return_value=('active', 'a' * 32)), \
+                patch.object(sessions, 'verified_binding', side_effect=lifecycle.EndpointProbeTimeout), \
+                patch.object(sessions, 'stop') as stop, patch.object(sessions, 'checkpoint_restart') as checkpoint:
+            sessions.refresh(self.journal, self.session)
+        stop.assert_called_once_with(self.journal, self.session, 'binding-changed')
+        checkpoint.assert_not_called()
+        self.assertFalse(flow.restart_targets())
+
+    def test_database_restart_fences_session_before_new_socket_is_available(self):
+        import devstackd as core
+
+        core.revoke_executor_sessions(PROJECT, database_restart=True)
+        self.assertFalse(sessions.boot_receipts())
+        self.assertEqual(caps.read(PROJECT), self.cap)
+        receipt = caps.restart_record(PROJECT)
+        self.assertEqual(receipt['phase'], 'settled')
+        self.journal = sessions.Journal(self.base)
+        self.controller()
+        command = ['restore-paperclip-project-grant', PROJECT, receipt['digest']]
+        self.database.side_effect = ValueError('stale FPM socket')
+        with self.assertRaises(sessions.SessionError):
+            sessions.main(command)
+        self.assertFalse(sessions.boot_receipts())
+        self.database.side_effect = None
+        self.assertEqual(sessions.main(command)['grant'], 'authorized')
+        new = sessions.read_permit(self.permit)
+        self.assertNotEqual(new['request']['generation'], GENERATION)
+        self.assertEqual(new['binding']['services'], self.cap['services'])
+
+    def test_database_rebind_waits_for_active_native_drain_without_replaying_work(self):
+        import devstackd as core
+        import project_pilot as hosting
+
+        marker = self.interrupt()
+        state = {'demo': {'project_id': PROJECT, 'isolated_database_owner': PROJECT,
+                          'isolated_database_run_boot': BOOT, 'engine_status': 'ready'}}
+        witness = [BOOT, '6' * 32, 15, 20, 25]
+        self.enterContext(patch.object(preflight, 'read_control_json', return_value=state))
+        self.enterContext(patch.object(hosting, 'registered', return_value=({}, PROJECT, None)))
+        pair = self.enterContext(patch.object(hosting, 'pair_for')).return_value
+        pair.status.return_value = 'running'
+        self.enterContext(patch.object(core.managed_services, 'action_pending', return_value=False))
+        self.enterContext(patch.object(core, '_isolated_mariadb_pin',
+                                       side_effect=lambda **kw: nullcontext((71, witness))))
+        for name, result in {
+            'engine_busy': False, '_registered_isolated_database': {}, 'isolated_route_matches': True,
+            'project_host_configs': ('ordinary', 'canonical', 'legacy'),
+            'legacy_fpm_socket': self.base / 'legacy', '_require_project_fpm_database': None,
+            '_recorded_project_fpm_socket': [BOOT, '7' * 32, 13, 20, 23],
+        }.items():
+            self.enterContext(patch.object(core, name, return_value=result))
+
+        snapshot = {}
+        core.recover_registered_mariadb_sites(snapshot)
+        pair.restart.assert_not_called()
+        self.assert_fenced()
+        sessions.record_native_host_drain(self.session.record, marker)
+        sessions.reconcile()
+        self.assertEqual(set(flow.restart_targets()), {PROJECT})
+        core.recover_registered_mariadb_sites(snapshot)
+        core.recover_registered_mariadb_sites(snapshot)
+        pair.restart.assert_called_once_with()
+        self.assert_fresh_grant()
 
     def test_cold_restart_requires_absence_of_old_permit(self):
         self.boot.return_value = NEXT_BOOT

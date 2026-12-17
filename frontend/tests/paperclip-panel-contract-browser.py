@@ -621,9 +621,12 @@ def check_projects(browser, origin, width, theme):
     shell["/api/extensions"].append({"id": "qwen", "menu": {"label": "Qwen", "icon": "cpu", "order": 91}})
     local = {"slug": "demo", "name": "Demo", "path": "/projects/demo", "webroot": "public", "engine": "laravel",
              "domain": "demo.test", "https": True, "local_mail": False, "database": False, "engine_status": "ready"}
-    shell["/api/state"].update(projects=[local], preferences={"theme": theme}, engine_access_allowed=True,
+    shell["/api/services/status"] = {"mailpit": "active", "services": {}, "managed_services": [],
+                                      "service_action_pending": False}
+    shell["/api/state"].update(projects=[local], preferences={"theme": theme}, engine_access_allowed=True, mailpit="active",
         engines={"laravel": {"label": "Laravel", "default_option": "none", "option_label": "Starter",
-            "webroot": "public", "database_options": [{"id": "sqlite", "label": "SQLite"}]}})
+            "webroot": "public", "database_options": [{"id": "sqlite", "label": "SQLite"},
+                                                      {"id": "mariadb", "label": "MariaDB"}]}})
     shell["/api/engines/laravel"] = {"installed": "1.0", "starter_kits": [{"id": "none", "label": "Blade"}],
                                    "installer_options": []}
     shell["/api/qwen"] = {"state": "ready", "models": ["Model testowy"], "slots": {"busy": 1, "total": 1}}
@@ -676,9 +679,13 @@ def check_projects(browser, origin, width, theme):
                         state.update(remote=choice["remote"], company=choice["company"], grant="authorized",
                                      revision="b" * 64 if choice["revision"] == "a"*64 else "c" * 64,
                                      cap={"profile": choice["profile"], "services": choice["services"], "draining": False})
+                    elif data["action"] == "unlink":
+                        assert data["revision"] == "d" * 64 and state["cap"]["profile"] == "none"
+                        state.update(remote=None, company=None)
                     else:
                         assert data["action"] == "revoke" and data["revision"] == "c" * 64
-                        state.update(grant="inactive", cap={"profile": "none", "services": [], "draining": False})
+                        state.update(grant="inactive", revision="d" * 64,
+                                     cap={"profile": "none", "services": [], "draining": False})
                     result = {"state": "confirmed", "action": data["action"], "project_id": PROJECT, "drain": "confirmed"}
             route.fulfill(json={"ok": True, "result": result})
 
@@ -688,20 +695,52 @@ def check_projects(browser, origin, width, theme):
         switch = page.get_by_role("switch", name="Udostępnij w Paperclip")
         expect(switch).not_to_be_checked()
         page.get_by_label("Nazwa projektu", exact=True).fill("Nowy")
+        database = page.get_by_label("Baza danych", exact=True)
+        expect(database.locator('option')).to_have_text(["Bez bazy", "MariaDB"])
+        expect(database).to_have_value("none")
+        expect(database.locator('option[value="mariadb"]')).to_be_disabled()
+        expect(page.get_by_text("MariaDB wymaga Laravel z włączonym HTTPS i izolacją PHP.")).to_be_visible()
+        state["companies"] = []
+        refresh = page.get_by_role("button", name="Odśwież Paperclip")
+        refresh.tap()
+        create_org = page.get_by_role("link", name="Utwórz organizację w Paperclip")
+        expect(create_org).to_have_attribute("href", "https://paperclip.local/onboarding")
+        expect(switch).to_be_disabled()
+        state["companies"] = companies
+        page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+        expect(create_org).to_have_count(0)
+        expect(page.get_by_label("Nazwa projektu", exact=True)).to_have_value("Nowy")
+        assert not mutations
         page.get_by_label("Framework", exact=True).select_option("laravel")
-        page.get_by_label("Baza danych", exact=True).select_option("sqlite")
+        expect(database.locator('option')).to_have_text(["SQLite", "MariaDB"])
+        expect(database.locator('option[value="mariadb"]')).to_be_enabled()
+        database.select_option("mariadb")
+        https = page.get_by_role("switch", name="Włącz Auto SSL", exact=True)
+        https.tap()
+        expect(database.locator('option[value="mariadb"]')).to_be_disabled()
+        expect(database).to_have_value("mariadb")
+        expect(page.locator("#new-project-form").get_by_role("button", name="Utwórz projekt", exact=True)).to_be_disabled()
+        https.tap()
+        expect(database.locator('option[value="mariadb"]')).to_be_enabled()
+        database.select_option("sqlite")
         switch.tap()
         organization = page.get_by_role("combobox", name="Organizacja")
         organization.select_option(RUNS[0])
         expect(page.get_by_role("combobox", name="Projekt Paperclip", exact=True)).to_have_value("create")
         expect(page.get_by_text("Firma 0 · Nowy")).to_be_visible()
+        page.get_by_label("Maksymalny dostęp").select_option("developer")
         expect(page.get_by_label("MariaDB projektu", exact=False)).to_be_disabled()
+        database.select_option("mariadb")
+        page.get_by_label("Lokalna poczta testowa", exact=True).check()
+        page.get_by_label("MariaDB projektu", exact=False).check()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         page.locator("#new-project-form").get_by_role("button", name="Utwórz projekt", exact=True).tap()
         page.wait_for_timeout(250)
         assert mutations[0][0] == "/api/projects"
+        assert mutations[0][1]["database"] == "mariadb" and "database_transport" not in mutations[0][1]
+        assert mutations[0][1]["local_mail"] is True
         assert mutations[0][1]["paperclip"] == {"company": RUNS[0], "company_revision": "0"*64, "revision": "a"*64,
-            "remote": None, "remote_revision": None, "profile": "read-only", "services": []}
+            "remote": None, "remote_revision": None, "profile": "developer", "services": ["mariadb"]}
 
         page.goto(base + "project/demo")
         tools = page.get_by_role("region", name="DevStack Tools")
@@ -802,10 +841,13 @@ def check_projects(browser, origin, width, theme):
         page.get_by_role("button", name="Cofnij dostęp").tap()
         page.get_by_role("button", name="Potwierdź", exact=True).tap()
         expect(page.get_by_text("Bez dostępu · Brak przydziału")).to_be_visible()
+        page.get_by_role("button", name="Usuń powiązanie").tap()
+        page.get_by_role("button", name="Potwierdź", exact=True).tap()
+        expect(page.get_by_role("button", name="Cofnij dostęp")).to_have_count(0)
         page.goto(base + "extensions/qwen")
         expect(page.get_by_text("W trakcie pracy")).to_be_visible()
         expect(page.get_by_text("Zatrzymaj Qwen", exact=True)).to_have_count(0)
-        assert len(mutations) == 4 and not errors, (mutations, errors)
+        assert len(mutations) == 5 and not errors, (mutations, errors)
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         assert page.evaluate("document.documentElement.classList.contains('dark')") == (theme == "dark")
 

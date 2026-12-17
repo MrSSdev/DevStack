@@ -11,6 +11,7 @@ on:
       - 'windows/widgets/services/**'
       - 'tests/noble-fixture-apt.sh'
       - 'tests/optional-services-systemd-smoke.py'
+      - 'tests/mariadb-backup-smoke.py'
       - '.github/workflows/optional-services.yml'
   push:
     branches: [main, main-dot]
@@ -77,6 +78,8 @@ jobs:
         run: |
           sudo bash tests/noble-fixture-apt.sh apt-get install -y mariadb-server redis-server
           sudo systemctl enable --now mariadb redis-server
+          sudo python3 -ISB tests/mariadb-backup-smoke.py --disposable-schemas
+          sudo python3 -ISB tests/mariadb-removal-smoke.py --disposable-schemas
           composer global require laravel/installer:^5.33 --no-interaction --no-progress
           git config --global user.name 'DevStack CI'
           git config --global user.email 'ci@example.invalid'

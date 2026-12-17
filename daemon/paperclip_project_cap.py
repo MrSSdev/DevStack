@@ -378,7 +378,9 @@ def verify_restart(project, receipt, cap, journal):
     if not receipt or receipt != restart_record(project) or receipt['phase'] != 'settled' or cap['draining']:
         raise StaleRevision('Paperclip restart evidence changed')
     old = journal.record_for(receipt['session'])
-    if (not old or old['state'] != 'failed' or old['reason'] != 'controller-restarted'
+    # Only a checkpointed idle listener timeout can produce a settled
+    # readiness-lost receipt. The digest includes the exact terminal reason.
+    if (not old or old['state'] != 'failed' or old['reason'] not in ('controller-restarted', 'readiness-lost')
             or old['request']['agent_id'] != AGENT or old['request']['project_id'] != project
             or old['request']['profile'] != cap['profile'] or old.get('paperclip_binding') != cap['binding']
             or receipt != activation_receipt('settled', old, cap, receipt['checkout'])):
@@ -445,7 +447,8 @@ def project_binding(project, policy):
     if project is None:
         # Only an enrolled native organization can use the empty Chat sandbox.
         # No project UUID, tool selection or project permit participates.
-        if 'native_environment_id' not in policy or not native_workspace_policy(policy):
+        if ('native_environment_id' not in policy or not native_workspace_policy(policy)
+                or (policy['company_id'] is None and not policy.get('project_companies'))):
             return None
         return sha256(sessions.encoded(['paperclip-chat', policy['company_id'], policy['native_environment_id'],
                                         policy['api_cert_sha256'], policy['api_port'], policy['config_stamp']])).hexdigest()
