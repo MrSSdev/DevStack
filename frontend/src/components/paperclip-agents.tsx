@@ -29,7 +29,10 @@ function account(scope: Scope, a: Agent) {
   return a.mode === 'responsible_user' ? 'Domyślne użytkownika' : scope.connections.find(c => c.id === a.connection)?.name
 }
 
-export function Agents({ admin, company, scope }: { admin: Admin; company: Company; scope: Scope }) {
+export function Agents({ admin, company, scope, launcher, clearLauncher, localName, rememberName }: {
+  admin: Admin; company: Company; scope: Scope; launcher?: string; clearLauncher: () => void
+  localName?: string; rememberName: (value: string) => void
+}) {
   const [query, search] = useState('')
   const [create, setCreate] = useState(false)
   const [selection, select] = useState<{ row: Agent; mode: Mode }>()
@@ -51,14 +54,15 @@ export function Agents({ admin, company, scope }: { admin: Admin; company: Compa
     <ul className="divide-y">{rows.slice(start, start + 10).map(a => {
       const open = (mode: Mode) => () => select({ row: a, mode })
       const managed = enabled && a.owner
-      const held = a.draft && scope.draftAdapters?.includes(a.adapter)
-      const supported = managed && compatible && (a.codex || a.adapter === 'Qwen Process')
+      const harness = a.harness ?? a.adapter
+      const held = a.draft && scope.draftAdapters?.includes(harness)
+      const supported = managed && compatible && (a.codex || ['Qwen Process', 'llama.cpp Process'].includes(a.adapter))
       const editable = managed && a.codex && !a.draft && ['ready', 'paused'].includes(a.lifecycle)
       const last = scope.runs.find(r => r.agent === a.id)
       return <li key={a.id} className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-1 py-2 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_auto]">
         <div className="min-w-0"><p className="line-clamp-2 font-medium" title={a.name}>{a.name}</p>
           <p className="text-xs text-muted-foreground">{a.role.toUpperCase()} · {a.environment || (held ? 'Bez przypisanego środowiska' : 'Środowisko domyślne')}</p></div>
-        <div className="col-start-1 min-w-0 lg:col-auto"><p>{a.provider === 'codex' ? 'OpenAI · Codex' : a.provider ?? (held ? adapterName(a.adapter) : a.adapter)}{a.model && a.adapter !== 'Qwen Process' && ' · ' + a.model}</p>
+        <div className="col-start-1 min-w-0 lg:col-auto"><p>{a.provider === 'codex' ? 'OpenAI · Codex' : held ? adapterName(harness) : a.provider ?? a.adapter}{a.model && a.adapter !== 'Qwen Process' && ' · ' + a.model}</p>
           <p className="text-xs text-muted-foreground">{methodName(a.method)} {account(scope, a)}</p></div>
         <div className="col-start-1 min-w-0 space-y-1 lg:col-auto">
           <StateBadge ready={!a.failed && a.lifecycle === 'ready'}>{qualification(a)}</StateBadge>
@@ -87,7 +91,9 @@ export function Agents({ admin, company, scope }: { admin: Admin; company: Compa
       <span>{start + 1}–{Math.min(start + 10, rows.length)} z {rows.length}</span>
       <Button variant="outline" disabled={start + 10 >= rows.length} onClick={() => setPage(start / 10 + 1)}>Następna</Button>
     </div>}
-    {create && <AgentForm admin={admin} company={company} scope={scope} close={() => setCreate(false)} />}
+    {(create || launcher) && <AgentForm admin={admin} company={company} scope={scope} launcher={launcher}
+      localName={launcher ? localName : undefined} rememberName={rememberName}
+      close={() => { setCreate(false); clearLauncher() }} />}
     {row && selection.mode === 'setup' && <PaperclipAgentSetup csrf={admin.csrf} company={company} agent={row} close={close} refresh={admin.refresh} />}
     {row && (selection.mode === 'runtime' || selection.mode === 'edit') &&
       <AgentForm admin={admin} company={company} scope={scope} agent={row} runtime={selection.mode === 'runtime'} close={close} />}
@@ -97,7 +103,7 @@ export function Agents({ admin, company, scope }: { admin: Admin; company: Compa
       <p>{row.adapter} · {row.model} · {row.environment || 'Domyślne'}</p>
       <p>Połączenie · {account(scope, row) || '—'} · {methodName(row.method)}</p>
       <p>Kwalifikacja · {qualification(row)} · Stan pracy · {status[row.status] ?? row.status}</p>
-      {row.draft && scope.draftAdapters?.includes(row.adapter) && <PanelMessage>Szkic czeka na konfigurację w Paperclip. Sprawdź środowisko, połączenie i budżet przed dopuszczeniem pracy.</PanelMessage>}
+      {row.draft && scope.draftAdapters?.includes(row.harness ?? row.adapter) && <PanelMessage>Szkic czeka na konfigurację w Paperclip. Sprawdź środowisko, połączenie i budżet przed dopuszczeniem pracy.</PanelMessage>}
       {row.status === 'error' && <PanelMessage>Błąd ostatniego wykonania nie rozstrzyga o kwalifikacji. Historia zadania jest dostępna w Paperclip.</PanelMessage>}
       <DialogClose render={<Button variant="outline" />}>Zamknij</DialogClose>
     </Editor>}

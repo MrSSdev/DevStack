@@ -1,29 +1,57 @@
-# Runs as the developer via WSL Interop. No paths or arguments from the panel.
+# Fixed developer-only WSL action. The daemon selects a registered file and
+# pins both scripts. No uploaded script, caller path or command is evaluated.
 $ErrorActionPreference = 'Stop'
-$launcher = 'C:\AI\launcher\Start-LLM-Vulkan.ps1'
-$entry = 'C:\AI\launcher\Uruchom-LLM.cmd'
-$expectedEntry = '60ebe5a03b49cabcab0d79ad0cfaa95ba003c8384cbe77409a1507efd7348867'
+$root = 'C:\AI'
 $server = 'C:\AI\llama.cpp\llama-server.exe'
-$expected = 'a32fd02805ba0795c52fcd4aafe15a8e6dcdee969de118145850f9cc84a826e3'
 
-function Start-DevStackQwen {
-    $guard = [IO.File]::Open($launcher, 'Open', 'Read', 'Read')
+function Open-DevStackLauncher([string]$Path, [string]$Expected) {
+    if ($Expected -notmatch '^[a-f0-9]{64}$') { throw 'Invalid digest' }
+    foreach ($item in @($root, (Split-Path -Parent $Path), $Path)) {
+        if ((Get-Item -LiteralPath $item -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Unexpected link'
+        }
+    }
+    $guard = [IO.File]::Open($Path, 'Open', 'Read', 'Read')
     try {
-        $entryGuard = [IO.File]::Open($entry, 'Open', 'Read', 'Read')
-        if ((Get-FileHash -InputStream $entryGuard -Algorithm SHA256).Hash -ne $expectedEntry) { throw 'Entry changed' }
-        if ((Get-FileHash -InputStream $guard -Algorithm SHA256).Hash -ne $expected) { throw 'Launcher changed' }
+        if ($guard.Length -gt 65536 -or (Get-FileHash -InputStream $guard -Algorithm SHA256).Hash -ne $Expected) {
+            throw 'Launcher changed'
+        }
+        return $guard
+    } catch { $guard.Dispose(); throw }
+}
+
+function Start-DevStackLlama([string]$Encoded) {
+    $proof = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Encoded)) | ConvertFrom-Json
+    if ($proof.entry -notmatch '^[a-z0-9][a-z0-9 _.-]{0,117}\.cmd\z') { throw 'Invalid entry' }
+    $entry = Join-Path "$root\launcher" $proof.entry
+    $guard = $null
+    $entryGuard = Open-DevStackLauncher $entry $proof.sha
+    try {
+        if ($proof.script) {
+            if ($proof.script -notmatch '^(configs|launcher)\\[a-z0-9][a-z0-9 _.-]{0,117}\.ps1\z') {
+                throw 'Invalid script'
+            }
+            $guard = Open-DevStackLauncher (Join-Path $root $proof.script) $proof.scriptSha
+        }
         if (Get-Process -Name llama-server -ErrorAction SilentlyContinue) { throw 'Already running' }
-        if (Get-NetTCPConnection -State Listen -LocalPort 9931 -ErrorAction SilentlyContinue) { throw 'Port busy' }
+        if ([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port -contains 9931) {
+            throw 'Port busy'
+        }
         $owner = Start-Process -FilePath "$env:SystemRoot\System32\cmd.exe" -ArgumentList @(
-            '/d', '/c', "$entry <NUL"
-        ) -WorkingDirectory 'C:\AI\launcher' -PassThru
+            '/d', '/s', '/c', ('""{0}" <NUL"' -f $entry)
+        ) -WorkingDirectory "$root\launcher" -PassThru
         for ($i = 0; $i -lt 20; $i++) {
             if ($owner.HasExited) { throw 'Launcher exited' }
-            $shell = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($owner.Id) AND Name='powershell.exe'")
-            $child = @()
-            if ($shell.Count -eq 1 -and $shell[0].ExecutablePath -eq "$PSHOME\powershell.exe") {
-                $child = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$($shell[0].ProcessId) AND Name='llama-server.exe'")
+            $parent = $owner.Id
+            if ($guard) {
+                $shell = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$parent AND Name='powershell.exe'")
+                if ($shell.Count -ne 1 -or $shell[0].ExecutablePath -ne "$PSHOME\powershell.exe") {
+                    Start-Sleep -Milliseconds 150
+                    continue
+                }
+                $parent = $shell[0].ProcessId
             }
+            $child = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$parent AND Name='llama-server.exe'")
             if ($child.Count -eq 1 -and $child[0].ExecutablePath -eq $server) {
                 $process = Get-Process -Id $child[0].ProcessId
                 if ($process.Path -ne $server -or $process.StartTime -lt $owner.StartTime) { throw 'Unknown server' }
@@ -32,7 +60,7 @@ function Start-DevStackQwen {
             Start-Sleep -Milliseconds 150
         }
         throw 'No server receipt'
-    } finally { if ($entryGuard) { $entryGuard.Dispose() }; $guard.Dispose() }
+    } finally { if ($entryGuard) { $entryGuard.Dispose() }; if ($guard) { $guard.Dispose() } }
 }
 
 function Stop-DevStackQwen([int]$ServerId, [long]$Started) {

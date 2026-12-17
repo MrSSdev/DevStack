@@ -27,9 +27,10 @@ const readTimeoutMs = 10000
 const snapshotMaxAgeMs = 5000
 type Observation = UnavailableRead | { state: 'ready'; value: PaperclipSnapshot; expiresAt: number }
 
-export function LocalAiView({ csrf }: { csrf: string }) {
-  const [section, setSection] = useState<SectionId>('overview')
+export function LocalAiView({ csrf, launcher, clearLauncher }: { csrf: string; launcher?: string; clearLauncher: () => void }) {
+  const [section, setSection] = useState<SectionId>(launcher ? 'agents' : 'overview')
   const admin = usePaperclipAdmin(csrf)
+  const [localName, rememberName] = useState<string>()
   const { company, scope } = admin
   const [observation, setObservation] = useState<Observation>({ state: 'loading' })
   const [changing, setChanging] = useState(false)
@@ -207,7 +208,7 @@ export function LocalAiView({ csrf }: { csrf: string }) {
   const capacity = channels === 1 || channels === 2 ? channels : undefined
   const count = sessions.state === 'ready' ? sessions.value.length : undefined
   return <div role="region" aria-label="Integracja Paperclip" className="min-w-0 space-y-3">
-    <ExtensionHeader<SectionId> title="Paperclip" sections={sections} selected={section} onSelect={setSection} />
+    <ExtensionHeader<SectionId> title="Paperclip" sections={sections} selected={section} onSelect={next => { clearLauncher(); setSection(next) }} />
     {section !== 'overview' && count !== undefined && count > 0 &&
       <Button variant="outline" size="sm" className="h-auto min-h-10 max-w-full whitespace-normal"
         onClick={() => setSection('overview')}>Aktywne wykonania · {count} · Przejdź do Stop</Button>}
@@ -219,7 +220,8 @@ export function LocalAiView({ csrf }: { csrf: string }) {
       {admin.scopeError && <PanelMessage error>{message(admin.scopeError)}</PanelMessage>}
       {(admin.scopeError || admin.error) && <PanelMessage>Ostatni odczyt może być nieaktualny. Odśwież dane przed zapisem.</PanelMessage>}
       {section === 'connections' ? <Connections admin={admin} company={company} scope={scope} /> :
-        <Agents admin={admin} company={company} scope={scope} />}
+        <Agents admin={admin} company={company} scope={scope} launcher={launcher} clearLauncher={clearLauncher}
+          localName={localName} rememberName={rememberName} />}
     </div> : <PanelMessage error={!company.owned || !!admin.scopeError}>{!company.owned ? message('denied') :
       admin.scopeError ? <>{message(admin.scopeError)} <Button size="sm" variant="outline"
         onClick={admin.refreshScope}>Odśwież dane</Button></> : 'Pobieranie połączeń i agentów…'}</PanelMessage>) :

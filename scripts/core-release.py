@@ -21,7 +21,7 @@ DIGEST = re.compile(r'[a-f0-9]{64}')
 
 # First installation and update publish the same file inventory.
 BACKEND = ('security.php', 'mail-preview.php', 'notifications.php', 'paperclip-admin.php', 'versions.php', 'public/index.php')
-DAEMON = ('devstackd.py', 'project_removal.py', 'llama_cpp_protocol.py', 'llama_cpp_transport.py', 'local_ai.py', 'ai_project_tools.py',
+DAEMON = ('devstackd.py', 'project_removal.py', 'llama_cpp_protocol.py', 'llama_cpp_transport.py', 'local_ai.py', 'llama_launchers.py', 'ai_project_tools.py',
           'github_access.py', 'github_connection.py', 'github_installation.py',
           'github_projects.py', 'github_transport.py', 'github_relay.py', 'github_channel.py',
           'wsl_ca.py', 'project_frameworks.py', 'project_local_git.py', 'extension_manifest.py',

@@ -867,7 +867,7 @@ def check_projects(browser, origin, width, theme):
     cards = json.loads((Path(__file__).resolve().parents[2] /
                         "extensions/devstack-tools/project-cards.json").read_text())["cards"]
     shell = app_responses()
-    shell["/api/extensions"].append({"id": "qwen", "menu": {"label": "Qwen", "icon": "cpu", "order": 91}})
+    shell["/api/extensions"].append({"id": "qwen", "menu": {"label": "llama.cpp", "icon": "cpu", "order": 95}})
     local = {"slug": "demo", "name": "Demo", "path": "/projects/demo", "webroot": "public", "engine": "laravel",
              "domain": "demo.test", "https": True, "local_mail": False, "database": False, "engine_status": "ready"}
     shell["/api/services/status"] = {"mailpit": "active", "services": {}, "managed_services": [],
@@ -1095,7 +1095,7 @@ def check_projects(browser, origin, width, theme):
         expect(page.get_by_role("button", name="Cofnij dostęp")).to_have_count(0)
         page.goto(base + "extensions/qwen")
         expect(page.get_by_text("W trakcie pracy")).to_be_visible()
-        expect(page.get_by_text("Zatrzymaj Qwen", exact=True)).to_have_count(0)
+        expect(page.get_by_text("Zatrzymaj serwer", exact=True)).to_have_count(0)
         assert len(mutations) == 5 and not errors, (mutations, errors)
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         assert page.evaluate("document.documentElement.classList.contains('dark')") == (theme == "dark")
@@ -1113,7 +1113,7 @@ def main():
             check_agent_setup(browser, args.origin, width, theme)
             print(f"PASS agent setup, fixed subscription, lost reply and status-only checks at {width}px ({theme})")
             check_projects(browser, args.origin, width, theme)
-            print(f"PASS project sharing, Tools, emergency revoke and Qwen at {width}px ({theme})")
+            print(f"PASS project sharing, Tools, emergency revoke and llama.cpp at {width}px ({theme})")
         for width in (320, 360):
             check_panel(browser, args.origin, width)
             print(f"PASS Paperclip panel contract at {width}px, including replacement and exact Stop")

@@ -2,7 +2,7 @@
 
 Requires an isolated Paperclip on 127.0.0.1:19347 with local_trusted, no
 provider credentials, no scheduler and its own database. Creates synthetic
-companies and two pending approvals. Never approves, runs or connects.
+companies and three pending approvals. Never approves, runs or connects.
 """
 import http.client
 import json
@@ -12,6 +12,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
 import paperclip_panel as panel
+import paperclip_projects as projects
 
 
 class Isolated:
@@ -77,7 +78,19 @@ def main():
                                                   'name', 'role', 'title', 'reportsTo', 'budgetMonthlyCents'))
     assert len(call(root + '/agents')) == 2 and not call(root + '/projects')
     assert not call(root + '/heartbeat-runs?limit=100&summary=true')
-    print('PASS two distinct drafts and pending hires. No approvals issued, projects or runs.')
+    print('PASS two distinct drafts and pending hires. No approvals granted, projects or runs.')
+
+    model_key = panel.llama_launchers.model_key('fixture-model')
+    expected = projects.process_config(model_key)
+    pending = call(root + '/agent-hires', dict(name='Local model', role='general', adapterType='process',
+        runner='legacy', defaultEnvironmentId=env['id'], adapterConfig=expected,
+        runtimeConfig=dict(heartbeat=dict(enabled=False, wakeOnDemand=True))))
+    process = pending['agent']
+    assert process['status'] == 'pending_approval'
+    assert projects._qwen_agent(process, org['id'], env['id'], expected) == process['id']
+    assert projects.process_binding(process['adapterConfig']) == model_key
+    assert not call(root + '/heartbeat-runs?limit=100&summary=true')
+    print('PASS Local Process retained the model binding pending approval. No execution.')
 
     # Agent creation independent of Native enrollment, across companies.
     other = call('companies', dict(name='DevStack adapters ' + uuid.uuid4().hex[:8]))
@@ -91,10 +104,33 @@ def main():
         result = panel.create_held_draft(board, other['id'], 'local-board', roles, values)
         assert result == {'state': 'saved'}
     assert len(call(other_root + '/agents')) == len(profiles)
-    assert len(call(root + '/agents')) == 2 and not call(other_root + '/projects')
+    assert len(call(root + '/agents')) == 3 and not call(other_root + '/projects')
     assert not call(other_root + '/heartbeat-runs?limit=100&summary=true')
     assert not call(other_root + '/approvals?status=pending')
     print('PASS held Paperclip setups without hires:', ', '.join(profiles))
+
+    class RunnerOnly(Isolated):
+        def request(self, path, *args, **kwargs):
+            reply = super().request(path, *args, **kwargs)
+            # Reproduce the managed inventory. All writes and reads use the real API.
+            if path == 'adapters?companyId=' + other['id']:
+                for item in reply:
+                    if item['type'] in panel.RUNNER_DRAFTS:
+                        item['supportedRunners'] = ['paperclip']
+            return reply
+
+    for adapter, expected in panel.RUNNER_DRAFTS.items():
+        models = panel.draft_models(board, other['id'], adapter)
+        if not models:
+            assert adapter != 'claude_local'
+            continue
+        values = dict(agent=str(uuid.uuid4()), name='Runner ' + adapter, title='', role='general',
+                      manager=None, budget=0, adapter=adapter, model=models[0], connection=None)
+        assert panel.create_held_draft(RunnerOnly(), other['id'], 'local-board', roles, values) == {'state':'saved'}
+        stored = panel.setup._agent(board, other['id'], 'local-board', values['agent'])
+        assert stored['adapterType'] == 'paperclip_runner' and stored['defaultEnvironmentId'] is None
+        assert all(stored['adapterConfig'][key] == value for key, value in dict(expected, model=models[0]).items())
+        print('PASS held Runner setup', adapter)
 
     # Test the upstream *shape* of a held binding. These random references do
     # not name a real account or grant. No hire or credential validation.
@@ -104,7 +140,8 @@ def main():
     for index in range(2):
         key = str(uuid.uuid4())
         call(other_root + '/agents', dict(setupId=key, name=f'Claude contract {index}', role='qa',
-             runner='legacy', adapterType='claude_local', adapterConfig=dict(model=model),
+             runner='paperclip' if index else 'legacy', adapterType='paperclip_runner' if index else 'claude_local',
+             adapterConfig=dict(model=model, **(panel.RUNNER_DRAFTS['claude_local'] if index else {})),
              defaultEnvironmentId=None, runtimeConfig=dict(aiConnection=binding,
              heartbeat=dict(enabled=False, wakeOnDemand=False))))
         stored = panel.setup._agent(board, other['id'], 'local-board', key)

@@ -1384,8 +1384,8 @@ with pilot.registry_lock():
         expect(panel.get_by_text('Powiązanie projektu Paperclip')).to_have_count(0)
         expect(panel.get_by_role('button', name='Historia', exact=True)).to_be_visible()
         self.goto('extensions/qwen')
-        expect(self.page.get_by_role('heading', name='Qwen', exact=True)).to_be_visible()
-        expect(self.page.get_by_text('Model lokalny', exact=True)).to_be_visible()
+        expect(self.page.get_by_role('heading', name='llama.cpp', exact=True)).to_be_visible()
+        expect(self.page.get_by_text('Modele lokalne', exact=True)).to_be_visible()
         expect(self.page.get_by_role('textbox')).to_have_count(0)
 
     def test_05b_password_change_invalidates_two_browser_contexts(self):

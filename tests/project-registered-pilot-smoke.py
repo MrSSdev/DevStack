@@ -14,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 from unittest.mock import patch
 
 if (os.geteuid() != 0 or not sys.flags.isolated
@@ -199,8 +200,22 @@ def main():
     opt_mode = stat.S_IMODE(Path('/opt').stat().st_mode)
     Path('/opt').chmod(opt_mode & ~0o022)  # hosted runner setup only
     try:
-        run('/usr/sbin/useradd', '--create-home', '--user-group', '--shell', '/bin/bash', USER)
+        # Match the unprivileged principal in project-runtime-systemd-smoke.
+        # This mount test needs a real private home without copying /etc/skel.
+        begin = time.monotonic()
+        try:
+            run('/usr/sbin/useradd', '--system', '--user-group', '--no-create-home',
+                '--home-dir', str(HOME), '--shell', '/bin/bash', USER)
+        except subprocess.TimeoutExpired as exc:
+            print('useradd exceeded its budget', (exc.stderr or b'')[-1000:], flush=True)
+            raise
+        finally:
+            print(f'Fixture account creation: {time.monotonic() - begin:.2f}s', flush=True)
         developer = pwd.getpwnam(USER)
+        assert developer.pw_uid > 0 and developer.pw_gid > 0 and developer.pw_dir == str(HOME)
+        assert set(os.getgrouplist(USER, developer.pw_gid)) == {developer.pw_gid}
+        HOME.mkdir(mode=0o700)
+        os.chown(HOME, developer.pw_uid, developer.pw_gid)
         # Match the actual installer, rather than inheriting the runner's
         # umask or a default ACL on /opt for newly staged control directories.
         for directory in (INSTALLED.parent.parent, INSTALLED.parent):

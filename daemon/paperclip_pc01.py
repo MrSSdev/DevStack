@@ -1199,12 +1199,14 @@ def serve(conn, expected_uid, *, qwen=False):
         conn.sendall(json.dumps(receipt, ensure_ascii=True).encode('ascii') + b'\n')
 
 
-def wrapper(environ, *, qwen=False):
+def wrapper(environ, *, qwen=False, model_key=None):
     request = {field: environ.get(variable) for field, variable in (
         ('company_id', 'PAPERCLIP_COMPANY_ID'), ('agent_id', 'PAPERCLIP_AGENT_ID'),
         ('run_id', 'PAPERCLIP_RUN_ID'), ('token', 'PAPERCLIP_API_KEY'))}
     if not all(isinstance(value, str) and 0 < len(value) <= 4096 for value in request.values()):
         raise Refused('Missing Paperclip Process environment')
+    if model_key is not None:
+        request['model_key'] = model_key
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(930 if qwen else WRAPPER_SECONDS)
         conn.connect(SOCKET)
@@ -1217,9 +1219,9 @@ def wrapper(environ, *, qwen=False):
     if qwen:
         if outcome == 'passed':
             uuid(result.get('comment_id'))
-            print('DevStack Qwen · wynik przekazano do zadania', flush=True)
+            print('DevStack llama.cpp · wynik przekazano do zadania', flush=True)
             return 0
-        print('DevStack Qwen · ' + ('model niedostępny lub zajęty' if outcome == 'unavailable'
+        print('DevStack llama.cpp · ' + ('model niedostępny lub zajęty' if outcome == 'unavailable'
                                   else 'wykonanie przerwane lub niepotwierdzone'), file=sys.stderr, flush=True)
         return 1
     if outcome not in OUTCOMES:
@@ -1246,14 +1248,16 @@ def main():
                 else:
                     serve(conn, pwd.getpwnam(ACCOUNT).pw_uid)
             return 0
+        if len(sys.argv) == 3 and sys.argv[1] == 'qwen' and SCOPE.fullmatch(sys.argv[2]) and os.geteuid() != 0:
+            return wrapper(os.environ, qwen=True, model_key=sys.argv[2])
         if sys.argv[1:] == ['qwen'] and os.geteuid() != 0:
             return wrapper(os.environ, qwen=True)
         if not sys.argv[1:] and os.geteuid() != 0:
             return wrapper(os.environ)
     except Exception:
         pass
-    if sys.argv[1:] in (['qwen'], ['serve-qwen']):
-        print('DevStack Qwen · nie potwierdzono sesji lub dostępu do modelu', file=sys.stderr, flush=True)
+    if sys.argv[1:2] in (['qwen'], ['serve-qwen']):
+        print('DevStack llama.cpp · nie potwierdzono sesji lub dostępu do modelu', file=sys.stderr, flush=True)
         return 1
     # Neither Paperclip nor the service journal should receive endpoint
     # details, tokens, project file contents, or response/exception bodies.

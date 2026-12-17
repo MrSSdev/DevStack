@@ -3225,8 +3225,8 @@ def extension_navigation(data):
     installed = instruction_manager().navigation(data)
     return [*installed, {'id': 'local-ai', 'menu': {'label': 'Paperclip', 'icon': 'paperclip', 'order': 90},
                          'view': 'local-ai', 'title': 'Paperclip'},
-            {'id': 'qwen', 'menu': {'label': 'Qwen', 'icon': 'cpu', 'order': 95},
-             'view': 'qwen', 'title': 'Qwen'}]
+            {'id': 'qwen', 'menu': {'label': 'llama.cpp', 'icon': 'cpu', 'order': 95},
+             'view': 'qwen', 'title': 'llama.cpp'}]
 
 
 def extension_detail(data):

@@ -116,7 +116,9 @@ async function exercise(browser, mobile) {
       assert.equal(paperclip.result, undefined);
       for (const [endpoint, data] of [
         ['/api/paperclip/admin/projects', { action: 'connect' }],
-        ['/api/qwen', { action: 'start' }],
+        ['/api/qwen', { action: 'start', id: randomBytes(32).toString('hex') }],
+        ['/api/qwen', { action: 'add', name: 'Test', model: 'test', revision: randomBytes(32).toString('hex') }],
+        ['/api/qwen', { action: 'remove', id: randomBytes(32).toString('hex') }],
         ['/api/paperclip/admin/access', { project_id: project, profile: 'developer',
           previous_revision: randomBytes(16).toString('hex') }],
         ['/api/paperclip/admin/stop', { project_id: project, session_id: randomBytes(16).toString('hex'),

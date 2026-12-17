@@ -215,13 +215,26 @@ def _qwen_channel():
         return False
 
 
-def _qwen_agent(agent, company, local):
+def process_config(key):
+    require(isinstance(key, str) and pc.SCOPE.fullmatch(key), 'unsupported')
+    return dict(QWEN_CONFIG, args=[*QWEN_CONFIG['args'], key])
+
+
+def process_binding(config):
+    args = config.get('args', [])
+    if isinstance(args, list) and args[:-1] == QWEN_CONFIG['args'] and isinstance(args[-1], str):
+        if pc.SCOPE.fullmatch(args[-1]) and config == process_config(args[-1]):
+            return args[-1]
+    return None
+
+
+def _qwen_agent(agent, company, local, expected=QWEN_CONFIG):
     key = pc.uuid(agent['id'])
     require(agent['companyId'] == company, 'unconfirmed')
     config, runtime = agent['adapterConfig'], agent['runtimeConfig']
     heartbeat = runtime.get('heartbeat', {})
     require(agent['adapterType'] == 'process' and agent['defaultEnvironmentId'] == local
-            and all(config.get(k) == v for k, v in QWEN_CONFIG.items())
+            and all(config.get(k) == v for k, v in expected.items())
             and not any(config.get(k) for k in ('cwd', 'env', 'shell'))
             and not runtime.get('aiConnection') and heartbeat.get('enabled') is False
             and heartbeat.get('wakeOnDemand') is True and 'setup' not in agent.get('lifecycleHolds', []),
@@ -237,22 +250,24 @@ def _qwen_approval(approval, company, agent_id):
     return 'approval'
 
 
-def _qwen_existing(board, root, company, local):
+def _qwen_existing(board, root, company, local, expected=QWEN_CONFIG, target='Qwen'):
     agents = board.request(root + '/agents')
     require(isinstance(agents, list), 'unconfirmed')
+    def normalized(value):
+        return re.sub('[^a-z0-9]+', '-', value.lower()).strip('-')
+
     match = None
     for row in agents:
         require(row['companyId'] == company, 'unconfirmed')
         # Paperclip normalizes names for URLs and silently suffixes collisions.
         # Also recognize a renamed Process agent by its fixed wrapper.
-        name = re.sub('[^a-z0-9]+', '-', row['name'].lower()).strip('-')
-        if name == 'qwen' or (row['adapterType'] == 'process'
-                              and row['adapterConfig'].get('args') == QWEN_CONFIG['args']):
+        if normalized(row['name']) == normalized(target) or (row['adapterType'] == 'process'
+                                                            and row['adapterConfig'].get('args') == expected['args']):
             require(match is None, 'conflict')
             match = row
     if match is None:
         return None
-    key = _qwen_agent(match, company, local)
+    key = _qwen_agent(match, company, local, expected)
     if match['status'] == 'pending_approval':
         approvals = board.request(root + '/approvals?status=pending')
         linked = [a for a in approvals if a['type'] == 'hire_agent' and a['payload'].get('agentId') == key]
@@ -262,7 +277,12 @@ def _qwen_existing(board, root, company, local):
     return 'existing'
 
 
-def _hire_qwen(company, revision):
+def _hire_qwen(company, revision, *, profile=None):
+    config, target, scope = QWEN_CONFIG, 'Qwen', company
+    if profile:
+        import llama_launchers
+        key = llama_launchers.model_key(profile['model'])
+        config, target, scope = process_config(key), profile['name'], [company, key]
     board = Board()
     board.authorize(owner_of=company)
     root = 'companies/' + company
@@ -275,9 +295,9 @@ def _hire_qwen(company, revision):
     # The Board API has no idempotency key for direct hires. Keep only a
     # zero-byte, company-scoped witness across lost replies and daemon restarts.
     # No timers or startup jobs retry a hire. A later click can only observe it.
-    pending = REGISTRY.with_name('paperclip-qwen-' + digest(company) + '.pending')
+    pending = REGISTRY.with_name('paperclip-qwen-' + digest(scope) + '.pending')
     protected_parents(pending)
-    prior = _qwen_existing(board, root, company, local)
+    prior = _qwen_existing(board, root, company, local, config, target)
     if prior:
         pending.unlink(missing_ok=True)
         return prior
@@ -290,8 +310,8 @@ def _hire_qwen(company, revision):
     sessions.sync_directory(pending.parent)
     try:
         result = board.request(root + '/agent-hires', {
-            'name': 'Qwen', 'role': 'general', 'adapterType': 'process', 'runner': 'legacy',
-            'defaultEnvironmentId': local, 'adapterConfig': QWEN_CONFIG,
+            'name': target, 'role': 'general', 'adapterType': 'process', 'runner': 'legacy',
+            'defaultEnvironmentId': local, 'adapterConfig': config,
             'runtimeConfig': {'heartbeat': {'enabled': False, 'wakeOnDemand': True}},
         })
     except Failure as exc:
@@ -302,8 +322,8 @@ def _hire_qwen(company, revision):
     except ERRORS:
         return 'unconfirmed'
     agent, approval = result['agent'], result['approval']
-    key = _qwen_agent(agent, company, local)
-    require(agent['name'] == 'Qwen' and agent['role'] == 'general', 'conflict')
+    key = _qwen_agent(agent, company, local, config)
+    require(agent['name'] == target and agent['role'] == 'general', 'conflict')
     if agent['status'] == 'pending_approval':
         outcome = _qwen_approval(approval, company, key)
     else:
@@ -317,7 +337,7 @@ def _hire_qwen(company, revision):
     return outcome
 
 
-def add_qwen(data):
+def add_qwen(data, *, profile=None):
     """Only this owner action can request a hire. Project access is independent."""
     if (not isinstance(data, dict) or set(data) != {'company', 'company_revision'}
             or not isinstance(data['company_revision'], str) or not pc.SCOPE.fullmatch(data['company_revision'])):
@@ -333,7 +353,7 @@ def add_qwen(data):
     if not QWEN_HIRE_LOCK.acquire(blocking=False):
         return {'state': 'unconfirmed'}
     try:
-        return {'state': _hire_qwen(company, data['company_revision'])}
+        return {'state': _hire_qwen(company, data['company_revision'], profile=profile)}
     except Failure as exc:
         state = {'denied': 'unsupported', 'connect': 'offline', 'not-sent': 'offline'}.get(exc.state, exc.state)
         return {'state': state if state in ('offline', 'stale', 'unsupported', 'conflict') else 'unconfirmed'}

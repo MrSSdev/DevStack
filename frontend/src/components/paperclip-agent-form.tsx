@@ -13,8 +13,9 @@ import { PaperclipAgentSetup } from './paperclip-agent-setup'
 import { AddConnection } from './paperclip-connections'
 
 const steps = ['Podstawowe informacje', 'Dostawca i model', 'Środowisko wykonawcze', 'Instrukcje i ustawienia', 'Podsumowanie']
-type Props = { admin: Admin; company: Company; scope: Scope; agent?: Agent; runtime?: boolean; close: () => void }
-export function AgentForm({ admin, company: initialCompany, scope, agent, runtime, close }: Props) {
+type Props = { admin: Admin; company: Company; scope: Scope; launcher?: string; agent?: Agent; runtime?: boolean; close: () => void
+  localName?: string; rememberName?: (value: string) => void }
+export function AgentForm({ admin, company: initialCompany, scope, launcher, localName, rememberName, agent, runtime, close }: Props) {
   const [company] = useState(initialCompany)
   const [step, setStep] = useState(runtime ? 1 : 0)
   const [id] = useState(() => agent?.id ?? crypto.randomUUID())
@@ -22,7 +23,8 @@ export function AgentForm({ admin, company: initialCompany, scope, agent, runtim
   const [role, setRole] = useState(agent?.role ?? (scope.agents.length ? 'general' : 'ceo'))
   const [title, setTitle] = useState(agent?.title ?? '')
   const [manager, setManager] = useState(agent?.manager ?? '')
-  const [adapter, setAdapter] = useState('codex')
+  const [adapter, setAdapter] = useState(launcher ? 'llama-' + launcher : 'codex')
+  const [processName, renameProcess] = useState(localName ?? scope.localModels?.find(m => m.id === launcher)?.name ?? '')
   const [model, setModel] = useState(agent?.model ?? '')
   const [effort, setEffort] = useState('')
   const [budget, setBudget] = useState(String(agent?.budget ?? 0))
@@ -33,7 +35,9 @@ export function AgentForm({ admin, company: initialCompany, scope, agent, runtim
   const [recovery, setRecovery] = useState('')
   const saved = scope.agents.find(a => a.id === id && a.owner)
   const dynamic = runtime && agent?.mode === 'responsible_user'
-  const qwen = adapter === 'qwen'
+  const local = scope.localModels?.find(m => 'llama-' + m.id === adapter)
+  const bound = adapter.startsWith('llama-')
+  const qwen = adapter === 'qwen' || bound
   const held = !qwen && adapter !== 'codex'
   const inventory = useDraftModels(admin.csrf, company.id, held ? adapter : undefined)
   const models = held ? inventory.models : scope.models
@@ -49,11 +53,14 @@ export function AgentForm({ admin, company: initialCompany, scope, agent, runtim
   const [connection, setConnection] = useState(() => dynamic ? 'default' : eligible.find(c => c.id === agent?.connection)?.revision ?? '')
   const selected = eligible.find(c => c.revision === connection)
   const parent = scope.agents.find(a => a.id === manager)
-  const allowed = held ? scope.draftAdapters?.includes(adapter) : qwen ? scope.adapters.includes('process') :
+  const allowed = held ? scope.draftAdapters?.includes(adapter) : qwen ? scope.adapters.includes('process') && (!bound || !!local) :
     scope.native && scope.adapters.includes('paperclip_runner')
   const profiles = <>
     <option value="codex">OpenAI · Codex Runner · Native</option>
-    {scope.adapters.includes('process') && <option value="qwen">Qwen · Process</option>}
+    {scope.adapters.includes('process') && (scope.localModels?.length ? <optgroup label="llama.cpp · Process">
+      {scope.localModels.map(m => <option key={m.id} value={'llama-' + m.id}>{m.name} · Process</option>)}
+    </optgroup> : scope.localModels ? <option disabled>Dodaj launcher w llama.cpp</option> : <option value="qwen">Qwen · Process</option>)}
+    {bound && (!local || !scope.adapters.includes('process')) && <option disabled value={adapter}>Model niedostępny</option>}
     {!!scope.draftAdapters?.length && <optgroup label="Szkic w Paperclip · bez uruchamiania">
       {scope.draftAdapters.map(a => <option key={a} value={a}>{adapterName(a)} · szkic ({a})</option>)}
     </optgroup>}
@@ -62,6 +69,7 @@ export function AgentForm({ admin, company: initialCompany, scope, agent, runtim
   </>
   function changeAdapter(next: string) {
     setAdapter(next)
+    renameProcess(scope.localModels?.find(m => 'llama-' + m.id === next)?.name ?? '')
     setMethod('')
     setConnection('')
     setModel('')
@@ -70,19 +78,21 @@ export function AgentForm({ admin, company: initialCompany, scope, agent, runtim
   }
   const editing = !!agent && !runtime
   const confirm = agent ? true : step === 4
-  const basic = qwen || !!name.trim() && scope.roles.includes(role) && (!manager || !!parent) &&
+  const basic = qwen ? !bound || (!!local && !!processName.trim() && allowed) : !!name.trim() && scope.roles.includes(role) && (!manager || !!parent) &&
     (held || /^\d+$/.test(budget) && Number(budget) <= 2147483647)
   const keepDefault = dynamic && connection === 'default'
-  const configured = held ? !!models && (models.length ? models.includes(model) : !model) && (!connection || !!selected) :
+  const runnerDraft = scope.runnerDrafts?.includes(adapter)
+  const configured = held ? !!models && (models.length ? models.includes(model) : !runnerDraft && !model) && (!connection || !!selected) :
     qwen || ((!!selected || !!keepDefault) && scope.models.includes(model))
-  const stale = admin.error || admin.scopeError || (initialCompany.revision !== company.revision ? 'stale' : '')
+  const stale = admin.error || admin.scopeError || (initialCompany.revision !== company.revision ||
+    !admin.overview?.groups.includes('agents') || initialCompany.status !== 'active' ? 'stale' : '')
   const valid = editing ? basic : (runtime ? configured && allowed : basic && (step < 1 || configured) && (step < 2 || allowed))
-  const agentName = qwen ? 'Qwen' : name.trim()
+  const agentName = bound ? processName.trim() : qwen ? 'Qwen' : name.trim()
   const summary = [
     ['Organizacja', company.name], ['Agent', agentName], ['Rola', qwen ? 'general' : role],
     ...(!qwen && title && !runtime ? [['Stanowisko', title]] : []),
     ...(!qwen && parent && !runtime ? [['Przełożony', parent.name]] : []),
-    ['Adapter', held ? adapterName(adapter) : qwen ? 'Qwen Process' : 'OpenAI · Codex'], ['Model', qwen ? 'Qwen' : model || 'Do wyboru'],
+    ['Adapter', held ? adapterName(adapter) : bound ? 'llama.cpp · Process' : qwen ? 'Qwen Process' : 'OpenAI · Codex'], ['Model', local ? local.model : qwen ? 'Qwen' : model || 'Do wyboru'],
     ['Połączenie', qwen ? 'Lokalne' : selected ? methodName(selected.method) + ' · ' + labelOf(selected) : 'Do wyboru w Paperclip'],
     ['Środowisko', held ? 'Nieprzypisane · szkic' : qwen ? 'Local · Process' : 'DevStack Native'],
     ...(!runtime ? [['Heartbeat', 'Bez harmonogramu'], ['Budżet miesięczny', held ? 'Do ustawienia w Paperclip' : qwen || budget === '0' ? 'Bez limitu' : budget + ' centów']] : []),
@@ -94,6 +104,7 @@ export function AgentForm({ admin, company: initialCompany, scope, agent, runtim
     const body = agent ? (runtime ? { action: 'runtime', agent: id, revision: agent.revision, connection: keepDefault ? null : connection, model } :
       { action: 'agent-edit', ...base, revision: agent.revision }) :
       held ? { action: 'agent-draft', ...base, adapter, connection: connection || null, model } :
+      bound ? { action: 'llama', launcher: local!.id, name: agentName } :
       qwen ? { action: 'qwen' } : { action: 'agent-create', ...base, connection, model, effort, instructions }
     const result = await admin.submit(body, company)
     if (!agent && !held && !qwen && ['draft', 'unconfirmed'].includes(result.state)) {
@@ -127,7 +138,19 @@ export function AgentForm({ admin, company: initialCompany, scope, agent, runtim
       {step === 0 && !agent && <label className="grid min-w-0 gap-1">Profil agenta
         <NativeSelect value={adapter} onChange={e => changeAdapter(e.target.value)}>{profiles}</NativeSelect>
       </label>}
-      {step === 0 && qwen && <PanelMessage>Stały profil Qwen · rola general · bez przełożonego.</PanelMessage>}
+      {step === 0 && bound && <>
+        {launcher && <label className="grid gap-1">Organizacja Paperclip
+          <NativeSelect value={company.id} onChange={event => { rememberName?.(processName); admin.select(event.target.value) }}>
+            {admin.overview?.companies.filter(c => c.owned && c.status === 'active').map(c =>
+              <option key={c.id} value={c.id}>{c.name} · {c.prefix}</option>)}
+          </NativeSelect>
+        </label>}
+        {local && allowed ? <>
+          <label className="grid gap-1">Nazwa agenta<Input value={processName} maxLength={80} onChange={e => renameProcess(e.target.value)} /></label>
+          <PanelMessage>llama.cpp · {local.model} · Process · rola general</PanelMessage>
+        </> : <PanelMessage error>Brak launchera lub obsługi Process. Sprawdź listę modeli w llama.cpp.</PanelMessage>}
+      </>}
+      {step === 0 && qwen && !bound && <PanelMessage>Stały profil Qwen · rola general · bez przełożonego.</PanelMessage>}
       {step === 0 && !qwen && <>
         <label className="grid gap-1">Nazwa agenta<Input maxLength={160} value={name} onChange={e => setName(e.target.value)} /></label>
         <div className="grid min-w-0 gap-3 sm:grid-cols-2">
@@ -148,7 +171,8 @@ export function AgentForm({ admin, company: initialCompany, scope, agent, runtim
         {!runtime && <label className="grid min-w-0 gap-1">Adapter
           <NativeSelect value={adapter} onChange={e => changeAdapter(e.target.value)}>{profiles}</NativeSelect>
         </label>}
-        {qwen ? <PanelMessage>Ta ścieżka używa stałego profilu Qwen, roli general i nazwy Qwen. Dane Codex z pierwszego kroku pozostaną bez zmian po powrocie.</PanelMessage> : <>
+        {local ? <PanelMessage>Model lokalny · {local.model}. Agent sprawdzi ten identyfikator przed pracą. Logowanie do dostawcy nie jest potrzebne.</PanelMessage> :
+          qwen ? <PanelMessage>Ta ścieżka używa stałego profilu Qwen, roli general i nazwy Qwen. Dane Codex z pierwszego kroku pozostaną bez zmian po powrocie.</PanelMessage> : <>
           {!held && <>
           <label className="grid min-w-0 gap-1">Subskrypcja OpenAI
             <NativeSelect value={keepDefault ? 'default' : selected?.revision ?? ''} onChange={e => setConnection(e.target.value)}>
@@ -176,7 +200,8 @@ export function AgentForm({ admin, company: initialCompany, scope, agent, runtim
             {!models && (inventory.failed ? <><PanelMessage error>Nie udało się pobrać modeli.</PanelMessage>
               <Button variant="outline" onClick={inventory.refresh}>Pobierz ponownie</Button></> :
               <PanelMessage>Pobieranie modeli…</PanelMessage>)}
-            {models?.length === 0 && <PanelMessage>Paperclip nie zwrócił modeli. Możesz zapisać szkic bez modelu.</PanelMessage>}
+            {models?.length === 0 && <PanelMessage error={runnerDraft}>Paperclip nie zwrócił modeli. {runnerDraft ?
+              'Runner wymaga wybrania modelu. Odśwież katalog przed zapisem.' : 'Możesz zapisać szkic bez modelu.'}</PanelMessage>}
             {!!methods.length && <label className="grid min-w-0 gap-1">Metoda autoryzacji
               <NativeSelect value={authMethod} onChange={e => { setMethod(e.target.value); setConnection('') }}>
                 {methods.map(value => <option key={value} value={value}>{methodName(value)}</option>)}
@@ -208,9 +233,9 @@ export function AgentForm({ admin, company: initialCompany, scope, agent, runtim
         <p>Ten adapter nie ma potwierdzonej obsługi w DevStack Native. Szkic pozostanie wstrzymany bez przypisanego środowiska. Wybór wykonawcy i kwalifikacja wymagają osobnej konfiguracji w Paperclip.</p>
       </>}
       {step === 2 && !held && <>
-        <p className="font-medium">{qwen ? 'Local · Qwen Process' : 'DevStack Native · Paperclip Runner'}</p>
+        <p className="font-medium">{local ? 'Local · llama.cpp Process' : qwen ? 'Local · Qwen Process' : 'DevStack Native · Paperclip Runner'}</p>
         <div><StateBadge ready={allowed}>{!allowed ? 'Brak zgodnego środowiska' : qwen ? 'Oddzielna ścieżka Process' : 'Organizacja podłączona · Codex zgodny'}</StateBadge></div>
-        <PanelMessage>{qwen ? 'DevStack sprawdzi lokalny kanał Process. Ta operacja nie uruchamia serwera Qwen.' :
+        <PanelMessage>{qwen ? 'DevStack sprawdzi lokalny kanał Process. Ta operacja nie uruchamia serwera llama.cpp.' :
           allowed ? 'Logowanie może odbywać się w Local. Kwalifikacja i praca pozostają w Native.' :
             'Sprawdź podłączenie organizacji do Native. DevStack nie przełączy wykonawcy na Local.'}</PanelMessage>
       </>}
@@ -225,7 +250,7 @@ export function AgentForm({ admin, company: initialCompany, scope, agent, runtim
           <Input type="number" min={0} step={1} value={budget} onChange={e => setBudget(e.target.value)} /></label>
         {!editing && <p className="mt-2 text-muted-foreground">Heartbeat bez harmonogramu. Wybudzanie na żądanie. Uprawnieniami i interakcjami zarządza Paperclip.</p>}
       </details>}
-      {step === 3 && qwen && <PanelMessage>Qwen Process używa stałej konfiguracji bez harmonogramu i konta dostawcy.</PanelMessage>}
+      {step === 3 && qwen && <PanelMessage>Process działa na żądanie, bez harmonogramu i konta dostawcy. Przed przydzieleniem zadania uruchom model w zakładce llama.cpp.</PanelMessage>}
       {step === 4 && <>
         <dl className="grid min-w-0 gap-1 text-xs sm:text-sm">{summary.map(([key, value]) => <div key={key} className="grid min-w-0 grid-cols-[minmax(0,40%)_minmax(0,1fr)] gap-2">
           <dt className="text-muted-foreground">{key}</dt><dd className="font-medium">{value}</dd></div>)}</dl>

@@ -1,37 +1,36 @@
-# Qwen and the existing llama.cpp service
+# Local models in llama.cpp
 
-Open **Rozszerzenia → Qwen** with a password-authenticated administrator
-session. The page has no prompt or assignment controls. Reading it never
-starts a server. It reads health and model IDs over the existing loopback
-transport. A loading response, unreachable peer, invalid reply and ready
-model are distinct. Only valid `/slots` observations show activity. The
-last confirmed time is local to the daemon process. The UI displays only
-model basenames. Full IDs are used internally for requests.
-
-The former direct DevStack chat is retired. For Qwen work, assign a task
-in a [shared Paperclip project](PAPERCLIP-ADMIN.md#share-or-change-one-project).
-Paperclip selects the agent. The existing project permit covers both Qwen
-and native Codex. Changing the model grants no additional access.
+Use **Rozszerzenia → llama.cpp** in a password-authenticated administrator
+session. The existing bookmark and API still use `qwen`. Opening the page
+only reads the server and launcher inventory. Status is based on health,
+model IDs and valid slot observations from the configured loopback server.
+The last confirmed availability time is local to the daemon process.
 
 ## ASUS launcher
 
-Keep the existing `llama_cpp` configuration, model and launcher. The ASUS
-listener is `127.0.0.1:9931` with one slot. The Windows helper uses WSL
-Interop as the configured developer for this fixed action. It checks both
-launcher digests before starting, follows the launcher's child processes
-and records the server PID and start time in memory. Different launchers
-require review before use. The helper never installs software or edits
-model settings. A daemon restart drops ownership. A manually started or
-unrecognized process must be stopped in its own Windows console.
-
-The helper accepts only the reviewed `C:\AI\launcher\Uruchom-LLM.cmd`
-and `Start-LLM-Vulkan.ps1` pair. The PowerShell script reads the model,
-vision projector and MTP draft from `C:\AI\models\Qwen3.8-27B`.
-The server remains at `C:\AI\llama.cpp\llama-server.exe`. The Windows
-script owns the model paths. If startup fails after moving files, check
-the three GGUF files and compare both launcher files with the SHA-256
-values in [the Core helper](../scripts/qwen-launcher.ps1). A change to
-either script, including its encoding, can change its digest.
+1. Place a trusted Windows launcher in `C:\AI\launcher`. Keep your model,
+   GGUF files and settings on Windows. The launcher must run
+   `C:\AI\llama.cpp\llama-server.exe` on `127.0.0.1:9931` with one slot.
+   Use a direct CMD invocation or Windows PowerShell with a literal
+   `-File "%~dp0Start.ps1"` or `-File "%~dp0..\configs\Example.ps1"`.
+   Keep the child in the foreground. Detached launchers and pwsh are
+   unsupported. Review everything the scripts call before starting.
+2. Drag the CMD onto the page or use **Dodaj launcher** to select a
+   detected file. The browser matches the name and SHA-256 locally.
+   It sends no contents, arbitrary path or command. Source files are
+   limited to 64 KiB each. Discovery suggests a literal model ID, alias
+   or GGUF filename without executing the script. Check or correct the
+   display name and exact llama.cpp model ID, then choose **Dodaj do listy**.
+3. **Uruchom** starts the selected launcher as the configured Windows
+   developer through WSL. Only one server can run. Check its reported
+   model before assigning work. If startup cannot be confirmed, check
+   the Windows console before trying again. A restart of the daemon
+   drops process ownership. Stop an unrecognized server in Windows.
+4. **Usuń wpis** forgets the registration. It leaves files, active
+   processes, agents and project access unchanged. A change to the CMD
+   or referenced PS1 invalidates the saved revision. Review the files,
+   remove the old entry and add it again. The private catalogue of up
+   to 32 entries survives Core updates. It is never seeded by Core.
 
 Stop requires the same process, executable, start time, sole loopback
 listener and an idle slot. A running Process request excludes server
@@ -72,25 +71,24 @@ prepares the Process socket and service override. It never installs or starts
 the Windows model. An existing installation that already has the confirmed
 Qwen socket needs no change.
 
-### Add Qwen to an organization
+### Add a local model to an organization
 
-Create the organization in Paperclip first. Sign in to DevStack with the
-administrator password, open **Rozszerzenia → Qwen → Dodaj Qwen w Paperclip**,
-choose the organization by name and prefix, then use **Potwierdź dodanie**.
-The enrolled Paperclip administrator must be an active owner of that
-organization. Check **Otwórz Paperclip** for preparation status or a pending
-approval. The pinned wizard marks Process unavailable and the import path
-does not preserve its explicit Local selection. This single action calls
-Paperclip's official agent hire endpoint with Local and the fixed wrapper
-below. It leaves the instance default, projects and existing agents intact.
-Paperclip applies its own internal permissions. Scheduled heartbeat is off.
-Adding the agent does not start llama.cpp, assign a task or grant access.
+Select **Dodaj do Paperclip** beside the model. The Paperclip agent
+form opens with the Process profile and name filled in. Select an active
+organization that you own, edit the name if needed and review Local,
+the model ID and the general role. Only the final confirmation requests
+a hire. Check for pending approval or preparation in Paperclip. This
+action starts no server or task and grants no project access.
 
-Manage the agent and initiate work in Paperclip. Start the model separately
-in DevStack when needed. If a request is interrupted, check agents and
-approvals before retrying. An existing matching agent is recognized without
-changing it. See [unconfirmed hires](PAPERCLIP-ADMIN.md#unconfirmed-qwen-hires)
-if no result appears.
+The existing single project permit covers Native and Process. DevStack
+uses the fixed wrapper below with an extra SHA-256 of the model ID.
+Before admission it checks that the current agent has that binding and
+that llama.cpp reports exactly one matching model. For a full Windows
+GGUF path, use the filename. A different model must be started separately.
+Existing Qwen agents keep their original family check and argument list.
+The panel recognizes an existing Process profile for the same model in
+the same company. See [unconfirmed hires](PAPERCLIP-ADMIN.md#unconfirmed-qwen-hires)
+before retrying an interrupted operation.
 
 ### Legacy installation and Process configuration
 

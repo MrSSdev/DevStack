@@ -14,7 +14,9 @@ export type Account = {
 export type Provider = {
   draftAdapters?: string[]; slug: string; name: string; key: string; method: string; provider: string; scopes: string[]; direct: boolean
 }
+export type LocalModel = { id: string; name: string; model: string }
 export type Agent = {
+  harness?: string | null
   id: string; revision: string; name: string; role: string; title: string | null; manager: string | null; budget: number
   status: string; lifecycle: string; failed: boolean; owner: boolean; draft: boolean; codex: boolean
   adapter: string; provider?: string; model?: string; method?: string; mode?: string; connection?: string; environment?: string
@@ -22,7 +24,7 @@ export type Agent = {
 export type RunInfo = { id: string; agent: string; started?: string; status: string; workspaceError: boolean }
 export type Scope = {
   state: 'scope'; company: string; providers: Provider[]; connections: Account[]; agents: Agent[]; roles: string[]
-  draftAdapters?: string[]; adapters: string[]; models: string[]; efforts: string[]; native: boolean; issues: string[]; runs: RunInfo[]
+  localModels?: LocalModel[]; runnerDrafts?: string[]; draftAdapters?: string[]; adapters: string[]; models: string[]; efforts: string[]; native: boolean; issues: string[]; runs: RunInfo[]
 }
 type Overview = {
   state: 'overview'; version: string | null; authorization: string; groups: string[]; companies: Company[]
@@ -33,8 +35,8 @@ type Command = { action: string; [key: string]: unknown }
 export const messages: Record<string, string> = {
   ready: 'Paperclip potwierdził kwalifikację agenta.',
   confirmed: 'Potwierdzono zmianę w Paperclip.',
-  added: 'Dodano Qwen. Sprawdź kwalifikację na liście agentów.',
-  existing: 'Qwen jest już w tej organizacji.',
+  added: 'Dodano agenta Process. Sprawdź kwalifikację na liście agentów.',
+  existing: 'Agent Process dla tego modelu jest już w tej organizacji.',
   approval: 'Zatrudnienie czeka na zatwierdzenie.',
   approval_missing: 'Brakuje wniosku o zatrudnienie. Sprawdź zatwierdzenia w Paperclip. Nie twórz drugiego agenta.',
   preparing: 'Paperclip przygotowuje wykonawcę.',
@@ -89,15 +91,16 @@ function isOverview(reply: Result): reply is Overview {
 }
 function isScope(reply: Result): reply is Scope {
   const view = reply as Scope
-  return view.state === 'scope' && adaptersValid(view.draftAdapters) && typeof view.native === 'boolean' &&
-    [view.issues, view.roles, view.models, view.efforts, view.adapters].every(strings) &&
+  return view.state === 'scope' && (view.localModels === undefined || (Array.isArray(view.localModels) &&
+    view.localModels.every(m => m && stamp(m.id) && text(m.name) && text(m.model)))) && adaptersValid(view.draftAdapters) && typeof view.native === 'boolean' &&
+    adaptersValid(view.runnerDrafts) && [view.issues, view.roles, view.models, view.efforts, view.adapters].every(strings) &&
     Array.isArray(view.connections) && view.connections.every(a => a && isPaperclipProjectId(a.id) &&
       stamp(a.revision) && adaptersValid(a.draftAdapters) && [a.name, a.provider, a.slug, a.scope, a.method, a.status].every(text)) &&
     Array.isArray(view.providers) && view.providers.every(p => p && strings(p.scopes) && adaptersValid(p.draftAdapters) &&
       [p.slug, p.key, p.name, p.provider, p.method].every(text)) &&
     Array.isArray(view.agents) && view.agents.every(a => a && isPaperclipProjectId(a.id) &&
       stamp(a.revision) && [a.name, a.role, a.status, a.lifecycle, a.adapter].every(text) &&
-      [a.provider, a.title, a.environment, a.model, a.method, a.mode].every(optional)) &&
+      [a.provider, a.title, a.environment, a.model, a.method, a.mode, a.harness].every(optional)) &&
     Array.isArray(view.runs) && view.runs.every(r => r && isPaperclipProjectId(r.id) &&
       isPaperclipProjectId(r.agent) && optional(r.started) && text(r.status))
 }

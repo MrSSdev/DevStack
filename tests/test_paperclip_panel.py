@@ -56,7 +56,7 @@ class Board:
             return dict(currentUserId='owner', connections=deepcopy(self.accounts), canManageConnections=True)
         if path.startswith('adapters?companyId='):
             return [dict(type=k, loaded=True, disabled=False, source='builtin',
-                         supportedRunners=['paperclip', 'legacy']) for k in ('claude_local', 'paperclip_runner', 'codex_local')]
+                         supportedRunners=getattr(self, 'runners', ['paperclip', 'legacy'])) for k in ('claude_local', 'paperclip_runner', 'codex_local')]
         if path == ROOT + '/adapters/claude_local/models':
             return [dict(id='claude-test')]
         return deepcopy({
@@ -193,6 +193,41 @@ class Panel(unittest.TestCase):
             self.assertEqual(row['runtimeConfig']['aiConnection'], dict(provider='anthropic', method='subscription',
                 connectionId=ACCOUNT, grantId=GRANT, mode='shared'))
         self.assertEqual(self.board.posts, [(ROOT+'/agents', 'POST')]*2)
+
+    def test_runner_only_claude_is_a_held_setup_without_native_or_legacy_fallback(self):
+        self.board.runners = ['paperclip']
+        self.board.accounts[0].update(provider='anthropic')
+        data = dict(self.org, action='agent-draft', agent=CEO, role='qa', name='Test', model='claude-test',
+                    connection=panel.account_ref(self.board.accounts[0]), manager=None, budget=0, title='', adapter='claude_local')
+        with patch.object(panel, 'draft_models', return_value=[]):
+            self.assertEqual(panel.panel(dict(data, model=''))['state'], 'unsupported')
+            self.assertFalse(self.board.posts)
+        self.assertEqual(panel.panel(data), {'state':'saved'})
+        row = self.board.rows[CEO]
+        self.assertEqual((row['runner'], row['adapterType']), ('paperclip', 'paperclip_runner'))
+        self.assertEqual(row['adapterConfig'], dict(provider='acpx', acpxAgent='claude', model='claude-test'))
+        self.assertIsNone(row['defaultEnvironmentId'])
+        self.assertEqual(row['runtimeConfig']['aiConnection']['method'], 'subscription')
+        self.assertTrue(panel.setup._draft(row))
+        self.assertEqual(panel.agent_summary(row, 'owner', {}, NATIVE)['harness'], 'claude_local')
+        self.assertEqual(self.board.posts, [(ROOT+'/agents', 'POST')])
+        self.board.runners = []
+        self.assertEqual(panel.panel(dict(data, agent=QA, name='Anna'))['state'], 'unsupported')
+        self.assertEqual(len(self.board.posts), 1)
+
+    def test_llama_prefill_only_uses_enrolled_model(self):
+        request = dict(self.org, action='llama', launcher='e'*64, name='Test')
+        with (patch.object(panel.llama_launchers, 'resolve', return_value=dict(model='model-x')) as resolve,
+              patch.object(panel, 'add_qwen', return_value={'state':'added'}) as hire):
+            self.assertNotEqual(panel.panel(dict(request, command='my-tool'))['state'], 'added')
+            hire.assert_not_called()
+            self.assertEqual(panel.panel(request)['state'], 'added')
+            resolve.assert_called_once_with('e'*64)
+            hire.assert_called_once_with(dict(company=ORG, company_revision=self.org['companyRevision']),
+                                         profile=dict(name='Test', model='model-x'))
+            resolve.side_effect = ValueError()
+            self.assertEqual(panel.panel(request)['state'], 'stale')
+            hire.assert_called_once()
 
     def test_unusual_name_does_not_break_scope(self):
         panel.panel(self.input)

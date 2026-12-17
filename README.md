@@ -143,7 +143,9 @@ repository is optional and can also be initialized later. Connecting the
 app and enabling local Git do not publish files.
 
 Use **Rozszerzenia → Paperclip** to check local execution, stop a run or
-block local access. Use **Rozszerzenia → Qwen** to check the local server.
+block local access. Use **Rozszerzenia → llama.cpp** to [add or remove a
+launcher](docs/LOCAL-AI.md#asus-launcher), start one local model or open
+a prefilled **Dodaj do Paperclip** form.
 For conversations, open Agent Chat in Paperclip. For changes to a checkout,
 assign a task in the linked Paperclip project.
 
