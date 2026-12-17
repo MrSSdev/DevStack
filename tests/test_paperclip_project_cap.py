@@ -581,6 +581,48 @@ class ProjectCap(unittest.TestCase):
         self.assertFalse(caps.allows(caps.read(PROJECT), 'developer', binding=BINDING))
         self.assertEqual(caps.set_cap(PROJECT, initial, 'developer'), receipt)
 
+    def test_explicit_native_company_can_chat_but_cannot_claim_project_access(self):
+        path = self.base.parent / 'policy.json'
+        empty = dict(api_port=3443, api_cert_sha256='f' * 64, native_environment_id=RUN, company_id=None,
+                     late_write_issue_ids=[], projects={}, project_companies={}, project_revisions={})
+        scope = dict(companyId=ISSUE, agentId=REMOTE, environmentId=RUN)
+        task = pilot.NativeTaskAssignment(ISSUE, RUN, REMOTE, 'task', RUN, ISSUE, REMOTE, REMOTE)
+        with (patch.object(pilot, 'CONFIG', path), patch.object(preflight, 'protected_parents'),
+              patch.object(pilot, 'load_policy', side_effect=LOAD_POLICY)):
+            path.write_bytes(sessions.encoded(dict(empty, native_companies=[ISSUE])))
+            policy = pilot.load_policy()
+            self.assertTrue(pilot.native_enrolled(policy, scope))
+            self.assertFalse(pilot.native_enrolled(policy, dict(scope, environmentId=REMOTE)))
+            self.assertFalse(pilot.native_enrolled(policy, dict(scope, companyId=REMOTE)))
+            self.assertIsNone(caps.project_binding(PROJECT, policy))
+            chat = caps.read(None)
+            self.assertEqual(caps.native_services(chat), [])
+            self.assertTrue(caps.allows(chat, 'read-only', binding=chat['binding']))
+            self.assertFalse(caps.allows(chat, 'developer', binding=chat['binding']))
+            with self.assertRaisesRegex(sessions.SessionError, 'outside'):
+                sessions.PendingNativeStart.project_grant(task, preparing=True)
+
+            mapped = dict(empty, projects={REMOTE: PROJECT}, project_companies={REMOTE: REMOTE},
+                          project_revisions={REMOTE: [1, 2, 3, 4, 5]})
+            path.write_bytes(sessions.encoded(mapped))
+            self.configure()
+            original = caps.read(PROJECT)
+            path.write_bytes(sessions.encoded(dict(mapped, native_companies=[REMOTE, ISSUE])))
+            self.assertEqual(caps.read(PROJECT), original)
+            self.assertFalse(caps.allows(chat, 'read-only', binding=original['binding']))
+            for preparing in (True, False):
+                with self.assertRaisesRegex(sessions.SessionError, 'outside'):
+                    sessions.PendingNativeStart.project_grant(task, preparing=preparing)
+            path.write_bytes(sessions.encoded(mapped))
+            self.assertFalse(pilot.native_enrolled(pilot.load_policy(), scope))
+            self.assertEqual(caps.read(PROJECT), original)
+            path.write_bytes(sessions.encoded(dict(empty, native_companies=[REMOTE])))
+            self.assertTrue(pilot.native_enrolled(pilot.load_policy(), dict(scope, companyId=REMOTE)))
+            self.assertIsNone(caps.project_binding(PROJECT, pilot.load_policy()))
+            path.write_bytes(sessions.encoded(empty))
+            with self.assertRaisesRegex(ValueError, 'conversation enrollment unavailable'):
+                caps.read(None)
+
     def test_persistent_native_pair_revision_requires_exact_policy_and_instance(self):
         path = self.base.parent / 'policy.json'
         payload = {key: value for key, value in POLICY.items() if key != 'config_stamp'}

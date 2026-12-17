@@ -24,6 +24,8 @@ check_notice(str_contains($dispatch[0], 'devstack_paperclip_recover_owner(') &&
     !str_contains($dispatch[1], 'devstack_paperclip_recover_owner(') &&
     DevStackNotices::postPolicy('/api/paperclip/admin/recover-owner')==='local',
     'Owner recovery explicitly avoids the generic notification pipeline');
+check_notice(DevStackNotices::postPolicy('/api/paperclip/admin/organizations') === 'local',
+    'Native organization choices and outcomes remain private to the owner panel');
 foreach (explode("\n",$dispatch[1]) as $line) {
     if (!str_starts_with($line,"    if (\$method === 'POST' && ")) continue;
     if (str_contains($line,'$engineRoute')) {

@@ -34,7 +34,8 @@ Avoid creating a second organization or a duplicate CEO.
    click **Connect** in Paperclip. Check that the account is the OpenAI
    default. Never send a device code to another person or to DevStack.
 3. Keep **DevStack Native** as the execution environment. Native agent
-   qualification requires a confirmed project mapping for the organization.
+   qualification requires an enrolled organization. Use the organization
+   control below before the first project.
    Connecting an account does not qualify an agent.
 
 The pinned CEO wizard and **Agents → Finish setup** can both fail the
@@ -72,17 +73,35 @@ While the local gate is open and the confirmed run list is empty, the panel can 
 
 `POST /api/paperclip/admin/stop` accepts only `project_id`, `session_id`, and `run_id`. The installed controller checks the exact target again before settling. A confirmed response carries the original tuple and the protected receipt's actual outcome. The response may also contain the panel's standard `notification_id`. An exact historical receipt can confirm an earlier outcome while a successor on the same session is active. HTTP `409` reports a stale tuple and `503` reports unavailable or unconfirmed settlement. A confirmed Stop preserves any existing grant that the controller kept authorized.
 
+## Connect an organization before the first project
+
+Save the organization in Paperclip. Open **Rozszerzenia → Paperclip →
+Organizacje DevStack Native** in DevStack. Match the name and prefix, click
+**Podłącz** and confirm. Refresh the list after an uncertain result. Test
+the provider in Paperclip. Enrollment allows Native qualification and Chat
+in the empty workspace. It does not sign in, activate an agent, change the
+CEO wizard, create a task or grant access to any project.
+
+**Odłącz** withdraws manual enrollment and preserves the organization and
+its agents in Paperclip. First unlink any mapped projects in their project
+cards. A manual selection persists after the last project is unlinked.
+An organization enrolled through projects alone loses access after the
+last unlink. The installation default, if configured, is fixed.
+
+Core checks the owner's access and the active Native environment before
+attaching. Changes require idle execution and a settled Runner. An idle
+Chat permit is retired after verifying settlement. Active work blocks
+the change. A local block prevents new attachments. If the Board cannot
+be reached, only locally known entries can be shown and a manual
+enrollment can still be removed. Verify the intended entry before removal.
+
 ## Start a conversation
 
 Use Agent Chat in Paperclip with the enrolled organization and environment.
 On a [fresh Native installation](../integrations/paperclip/README.md#native-setup-before-the-first-organization)
-with `company_id: null`, each organization needs at least one confirmed
-project mapping before it can use Chat. Save the organization in Paperclip,
-link a project in DevStack Tools, then return to Paperclip to set up the
-agent. Removing that organization's last mapping ends its Native enrollment.
-On installations with a configured default `company_id`, the default
-organization can use Chat with zero mappings. Other organizations still
-need a confirmed mapping.
+with `company_id: null`, connect the organization manually or link a
+project in DevStack Tools. On installations with a default `company_id`,
+the default organization can use Chat with zero mappings.
 
 The empty read-only Chat workspace has no checkout, browser, mail or
 database. Delegate a task to a mapped Paperclip project with an active

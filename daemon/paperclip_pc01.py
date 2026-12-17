@@ -132,7 +132,7 @@ def load_policy():
         if source != stamp(os.fstat(stream.fileno())):
             raise Refused('Paperclip policy changed while being read')
     principal = 'native_environment_id' if 'native_environment_id' in policy else 'agent_id'
-    if (set(policy) - {'browser_issue_ids', 'mail_issue_ids', 'codex_issue_id',
+    if (set(policy) - {'browser_issue_ids', 'mail_issue_ids', 'codex_issue_id', 'native_companies',
                        'complete_read_only_issue_id', 'codex_subscription', 'project_revisions', 'project_companies'} != {
             'api_port', 'api_cert_sha256', 'company_id', principal, 'projects', 'late_write_issue_ids'}
             or type(policy['api_port']) is not int or not 1024 <= policy['api_port'] <= 65535
@@ -163,6 +163,12 @@ def load_policy():
             raise Refused('A default-free Native policy requires explicit organizations')
     else:
         uuid(policy['company_id'])
+    if 'native_companies' in policy:
+        enrolled = policy['native_companies']
+        if (principal != 'native_environment_id' or not isinstance(enrolled, list)
+                or not 1 <= len(enrolled) <= 1000 or policy['company_id'] in enrolled
+                or enrolled != sorted({uuid(company) for company in enrolled})):
+            raise Refused('Invalid Native organization enrollment')
     for value in [policy[principal], *late, *browser, *mail]:
         uuid(value)
     if not set(late).isdisjoint(browser) or not set(mail).isdisjoint([*late, *browser]):
@@ -378,8 +384,13 @@ def project_company(policy, remote):
 
 
 def company_enrolled(policy, company):
-    return company is not None and (company == policy['company_id'] or (
-        'native_environment_id' in policy and company in policy.get('project_companies', {}).values()))
+    # Project access still requires the exact project_company and project grant.
+    if company is None:
+        return False
+    if company == policy['company_id']:
+        return True
+    return 'native_environment_id' in policy and (
+        company in policy.get('native_companies', ()) or company in policy.get('project_companies', {}).values())
 
 
 def native_enrolled(policy, scope):

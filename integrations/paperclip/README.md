@@ -156,7 +156,8 @@ and approved board connection must already be in place.
 
 1. In Paperclip, save the new organization's name. The wizard creates the
    organization before asking for the first agent.
-2. In DevStack Tools, refresh the list, select that organization, create or
+2. Before the first project, optionally [connect the organization](../../docs/PAPERCLIP-ADMIN.md#connect-an-organization-before-the-first-project)
+   in the Paperclip tab. For project work, select the organization in DevStack Tools, create or
    choose a Paperclip project and confirm the project access and services.
    The catalogue alone grants no access. DevStack checks the organization
    and project through the board API before recording the mapping.
@@ -166,11 +167,14 @@ and approved board connection must already be in place.
    setup test can fail before hire because it requests a task lease without
    a run. Keep the existing draft. Sign-in alone does not establish readiness.
 
-Only organizations with a confirmed mapping can qualify a Native agent or
-use the empty Chat workspace under this policy. Project work also requires
-an active project grant. Removing the last mapping for an organization
-requires confirmed local cleanup and ends its Native enrollment. Removing
-all mappings restores the empty maps above.
+Under this policy, manual enrollment or a confirmed mapping allows Native
+qualification and empty-workspace Chat. Project work requires an exact
+mapping and an active project grant. Removing the last mapping requires
+confirmed local cleanup. Manual enrollment survives project removal.
+Core stores manual choices in the optional sorted `native_companies` UUID
+list in the same protected policy. The 4096-byte policy limit still applies.
+Before downgrading to a Core that predates this field, remove manual
+enrollments through the panel. Older validators reject the extra field.
 
 ## Native organization access
 

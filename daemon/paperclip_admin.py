@@ -693,6 +693,40 @@ def owner_settled():
     return True
 
 
+def save_native_policy(policy, fence, raw, journal=None):
+    """Under both locks, preserve project grants and verify the replacement."""
+    payload = sessions.encoded(raw)
+    if len(payload) > 4096:
+        return 'blocked'
+    if pilot_policy() != policy or admission.read() != fence:
+        return 'stale'
+    # The caller checked inventory. A finished conversation can leave an
+    # idle reusable permit bound to the entire old policy stamp. Retire only
+    # that idle session. Never change the admission fence or a project permit.
+    if journal is not None:
+        path = sessions.permit_path(None, pc01.AGENT)
+        permit = sessions.read_permit(path)
+        if permit is not None:
+            if not owner_settled():
+                return 'blocked'
+            session = sessions.lookup(journal, permit['request']['session_id'])
+            if (session.request()['project_id'] is not None or session.entry['state'] != 'authorized'
+                    or not sessions.permitted(session) or sessions.paperclip_run(session) is not None):
+                return 'blocked'
+            if sessions.stop(journal, session, 'revoked')['state'] != 'finished':
+                return 'unconfirmed'
+            if sessions.read_permit(path) is not None:
+                return 'unconfirmed'
+            if pilot_policy() != policy or admission.read() != fence:
+                return 'stale'
+    sessions.replace_private(pc01.CONFIG, payload)
+    saved = pc01.load_policy()
+    if saved['config_stamp'] == policy['config_stamp'] or {
+            key: value for key, value in saved.items() if key != 'config_stamp'} != raw:
+        return 'unconfirmed'
+    return 'confirmed'
+
+
 def mapping(data, *, scoped=False):
     require_admin_mode()
     explicit = 'paperclip_company_id' in data
@@ -746,15 +780,15 @@ def mapping(data, *, scoped=False):
             caps = cap_controller()
             if caps is None:
                 return {'state': 'blocked'}
-            running = admission.inventory(sessions.Journal(recover=False))
+            journal = sessions.Journal(recover=False)
+            running = admission.inventory(journal)
             if scoped:
                 # Projectless Chat still depends on the whole policy stamp.
-                # Never disturb its permit, nor a project being settled.
+                # Only a proven idle Chat permit can be retired at commit.
                 current, pending = caps.records(project)
                 if (not caps.native_workspace_policy(policy) or pending or current['profile'] != 'none'
                         or any(run['project_id'] in (None, project) for run in running)
-                        or any(sessions.read_permit(sessions.permit_path(local, pc01.AGENT)) is not None
-                               for local in (None, project))):
+                        or sessions.read_permit(sessions.permit_path(project, pc01.AGENT)) is not None):
                     return {'state': 'blocked'}
             else:
                 all_blocked, blocked = mapping_locks(policy, caps, {*bindings.values(), project})
@@ -792,18 +826,9 @@ def mapping(data, *, scoped=False):
                     raw['project_companies'] = companies
                 else:
                     raw.pop('project_companies', None)
-            payload = sessions.encoded(raw)
-            if len(payload) > 4096:
-                return {'state': 'blocked'}
-            # This is the existing root-owned policy. No other state or grant
-            # is created, and no policy/tenant/account value is returned.
-            if pilot_policy() != policy or admission.read() != fence:
-                return {'state': 'stale'}
-            sessions.replace_private(pc01.CONFIG, payload)
-            saved = pc01.load_policy()
-            if saved['config_stamp'] == policy['config_stamp'] or {
-                    key: value for key, value in saved.items() if key != 'config_stamp'} != raw:
-                return {'state': 'unconfirmed'}
+            outcome = save_native_policy(policy, fence, raw, journal if scoped else None)
+            if outcome != 'confirmed':
+                return {'state': outcome}
             if scoped and remote:
                 receipt['cap_revision'] = caps.read(project)['revision']
             return receipt
