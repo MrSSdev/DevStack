@@ -1,5 +1,6 @@
 """Private, attempt-scoped Native checkouts for Paperclip freshWorkspaceVersion 1."""
 from contextlib import contextmanager
+import ctypes
 import json
 import os
 import resource
@@ -20,6 +21,22 @@ def require_space(store, size=0):
     stats = os.statvfs(store)
     if stats.f_bavail * stats.f_frsize < 128 * 1024**2 + 2 * size or stats.f_favail < 1024:
         raise ValueError('Insufficient free space for Retry')
+
+
+@contextmanager
+def persist_checkout(target):
+    # Thousands of individual fsyncs can exceed Paperclip's start gate.
+    # Flush data and directory metadata together on the destination mount.
+    # The protected receipt is published separately, only after success.
+    # Open before the first write so the kernel's writeback error cursor
+    # covers the complete copy, including data flushed in the background.
+    fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        yield
+        if ctypes.CDLL(None, use_errno=True).syncfs(fd) != 0:
+            raise OSError(ctypes.get_errno(), 'Retry checkout sync failed')
+    finally:
+        os.close(fd)
 
 
 def copy_checkout(root, target, mapping):
@@ -69,7 +86,6 @@ def copy_checkout(root, target, mapping):
                     raise ValueError('Retry file changed during copy')
                 os.fchown(out.fileno(), *mapping.developer)
                 os.fchmod(out.fileno(), mode)
-                os.fsync(out.fileno())
         else:
             raise ValueError('Unsupported Retry node')
     if any(expected != count for expected, count in links.values()):
@@ -77,7 +93,6 @@ def copy_checkout(root, target, mapping):
     for directory, mode in reversed(directories):
         os.chown(directory, *mapping.developer, follow_symlinks=False)
         directory.chmod(mode)
-        sync_directory(directory)
 
 
 def checkout_at(store, root, mapping, request, marker):
@@ -109,7 +124,8 @@ def checkout_at(store, root, mapping, request, marker):
         private_directory(record)
         sync_directory(store.parent)
         sync_directory(store)
-        copy_checkout(root, target, mapping)
+        with persist_checkout(target):
+            copy_checkout(root, target, mapping)
         saved = dict(scope=scope, firstRun=marker['run_id'])
         replace_private(receipt, encoded(saved))
     return os.open(target, DIR_FLAGS)
