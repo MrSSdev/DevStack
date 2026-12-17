@@ -29,7 +29,7 @@ final class DevStackNotices
         '/api/github/disconnect' => ['settings', '/#/extensions/github', 'Rozłączono GitHub w DevStack', 'Rozłączanie GitHub', false, 'none', false],
         '/api/github/project' => ['project', '/#/projects', 'Zapisano dostęp do GitHub', 'Zmiana dostępu do GitHub', false, 'project', false],
         '/api/github/approval' => ['project', '/#/projects', 'Zapisano decyzję o zapisie w GitHub', 'Decyzja o zapisie w GitHub', false, 'project', false],
-        '/api/qwen' => ['project', '/#/extensions/qwen', 'Obsłużono żądanie Qwen', 'Serwer Qwen', false, 'none', false],
+        '/api/qwen' => ['project', '/#/extensions/qwen', 'Obsłużono żądanie llama.cpp', 'Serwer llama.cpp', false, 'none', false],
         '/api/paperclip/admin/projects' => ['project', '/#/projects', 'Paperclip · obsłużono żądanie', 'Zmiana ustawień Paperclip', false, 'none', false],
         '/api/paperclip/admin/maintenance' => ['project', '/#/extensions/local-ai', 'Potwierdzono zmianę blokady Paperclip', 'Zmiana blokady Paperclip', false, 'none', false],
         '/api/paperclip/admin/mapping' => ['project', '/#/extensions/local-ai', 'Potwierdzono powiązanie projektu Paperclip', 'Zmiana powiązania projektu Paperclip', false, 'none', false],

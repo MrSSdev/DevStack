@@ -5,10 +5,11 @@ import threading
 import time
 from contextlib import nullcontext
 
+import llama_launchers
 import paperclip_agent_setup as setup
 from paperclip_projects import (Board, ERRORS, Failure, admin, admission, caps, digest,
                                 directory, pc, require, sessions, add_qwen, QWEN_CONFIG,
-                                _qwen_agent, _qwen_channel, company_change)
+                                _qwen_agent, _qwen_channel, company_change, process_binding)
 
 UPSTREAM = '89c6e38ad182962d6deb99f58580b822131316f2'
 ORG = '/companies/{companyId}'
@@ -183,9 +184,30 @@ DRAFT_ADAPTERS = {
 }
 
 
+# Pinned shared/agent-runner.ts profiles. A held setup has no environment
+# selection. A catalog advertising only Runner cannot accept a legacy profile.
+RUNNER_DRAFTS = {
+    'claude_local': dict(provider='acpx', acpxAgent='claude'),
+    'grok_local': dict(provider='acpx', acpxAgent='grok'),
+    'pi_local': dict(provider='acpx', acpxAgent='pi'),
+    'opencode_local': dict(provider='opencode'),
+}
+
+
 def draft_inventory(inventory):
-    return [a['type'] for a in inventory if a['type'] in DRAFT_ADAPTERS and a['source'] == 'builtin'
-            and a['loaded'] and not a['disabled'] and 'legacy' in a.get('supportedRunners', [])]
+    active = {a['type']: a for a in inventory if a['source'] == 'builtin' and a['loaded'] and not a['disabled']}
+    runner = active.get('paperclip_runner')
+    choices = {}
+    for key, row in active.items():
+        modes = row.get('supportedRunners')
+        if key not in DRAFT_ADAPTERS or not isinstance(modes, list):
+            continue
+        if 'legacy' in modes:
+            choices[key] = 'legacy'
+        elif ('paperclip' in modes and key in RUNNER_DRAFTS and runner
+              and ('supportedAdapters' not in runner or key in runner['supportedAdapters'])):
+            choices[key] = 'paperclip'
+    return choices
 
 
 def draft_bindings(item):
@@ -195,10 +217,11 @@ def draft_bindings(item):
             if item['method'] in methods.get(item['provider'], ())]
 
 
-def draft_models(board, company, adapter):
+def draft_models(board, company, adapter, inventory=None):
     # No caller-supplied path, query, credential, environment or refresh flag.
-    require(adapter in DRAFT_ADAPTERS and adapter in draft_inventory(
-        board.request('adapters?companyId=' + company)), 'unsupported')
+    if inventory is None:
+        inventory = draft_inventory(board.request('adapters?companyId=' + company))
+    require(adapter in DRAFT_ADAPTERS and adapter in inventory, 'unsupported')
     rows = board.request('companies/' + company + '/adapters/' + adapter + '/models')
     models = list(dict.fromkeys(r['id'] for r in rows if re.fullmatch('[a-zA-Z0-9._:/+-]{1,240}', r['id'])))
     require(models or not rows, 'unsupported')
@@ -230,8 +253,10 @@ def create_held_draft(board, company, user, roles, data):
     base = basics(data, agents, roles)
     require(not any(a['id'] == key for a in agents), 'conflict')
     unique_name(agents, base['name'])
-    models = draft_models(board, company, adapter)
-    require(model in models or (not models and model == ''), 'unsupported')
+    inventory = draft_inventory(board.request('adapters?companyId=' + company))
+    models = draft_models(board, company, adapter, inventory)
+    mode = inventory[adapter]
+    require(model in models or (mode == 'legacy' and not models and model == ''), 'unsupported')
     config = dict(model=model) if model else {}
     if adapter == 'codex_local':
         # The upstream Local adapter otherwise defaults to bypassing its sandbox.
@@ -240,7 +265,10 @@ def create_held_draft(board, company, user, roles, data):
     binding = draft_connection(board, company, user, data)
     if binding:
         runtime['aiConnection'] = binding
-    request = dict(**base, setupId=key, runner='legacy', adapterType=adapter, adapterConfig=config,
+    if mode == 'paperclip':
+        config.update(RUNNER_DRAFTS[adapter])
+        adapter = 'paperclip_runner'
+    request = dict(**base, setupId=key, runner=mode, adapterType=adapter, adapterConfig=config,
                    defaultEnvironmentId=None, runtimeConfig=runtime)
     created = board.request('companies/' + company + '/agents', request)
     require(created['id'] == key and created['companyId'] == company and setup._draft(created), 'unconfirmed')
@@ -399,13 +427,20 @@ def is_codex(row, native):
                 and row['adapterConfig'].get('lifecycleMode', 'per_turn') == 'per_turn')
 
 
-def agent_summary(row, user, envs, native):
+def agent_summary(row, user, envs, native, local_models=()):
     config = row['adapterConfig']
     binding = row['runtimeConfig'].get('aiConnection') or {}
     env = envs.get(row.get('defaultEnvironmentId'))
     state = row['lifecycleState']
     draft = setup._draft(row)
-    qwen = row['adapterType'] == 'process' and config == QWEN_CONFIG and env and env['driver'] == 'local'
+    held = None
+    if draft and row['adapterType'] == 'paperclip_runner' and row['defaultEnvironmentId'] is None:
+        held = next((name for name, profile in RUNNER_DRAFTS.items()
+                     if all(config.get(k) == v for k, v in profile.items())), None)
+    local = row['adapterType'] == 'process' and env and env['driver'] == 'local'
+    qwen = local and config == QWEN_CONFIG
+    bound = process_binding(config) if local else None
+    local_model = next((r['model'] for r in local_models if llama_launchers.model_key(r['model']) == bound), None)
     def display(value):
         return value if setup._text(value) else None
 
@@ -413,8 +448,8 @@ def agent_summary(row, user, envs, native):
     readable = bool(setup._text(name))
     return dict(id=row['id'], revision=revision(row), name=name if readable else 'Nietypowa nazwa · ' + row['id'][:8],
                 role=row['role'], title=row['title'], manager=row['reportsTo'], budget=row['budgetMonthlyCents'],
-                adapter='Qwen Process' if qwen else row['adapterType'], provider=display(config.get('provider')),
-                model='Qwen' if qwen else display(config.get('model')), method=display(binding.get('method')),
+                adapter='Qwen Process' if qwen else 'llama.cpp Process' if bound else row['adapterType'], harness=held, provider=display(config.get('provider')),
+                model='Qwen' if qwen else local_model if bound else display(config.get('model')), method=display(binding.get('method')),
                 mode=display(binding.get('mode')),
                 connection=binding.get('connectionId'), environment=env['name'] if env else None,
                 codex=is_codex(row, native), status=row['status'], lifecycle=state,
@@ -443,9 +478,21 @@ def scope(board, company, user, groups, roles):
         if not (env.get('status') == 'active' and env.get('driver') == 'plugin'
                 and env.get('config') == setup._NATIVE and env.get('envVars') == {}):
             native = None
-    out['agents'] = [agent_summary(a, user, envs, native) for a in roster(board, company)]
+    # The dashboard can remove a launcher without changing a Paperclip agent.
+    # Only the model identity is sent to Paperclip, never a Windows path.
+    local_models = []
     try:
-        out['draftAdapters'] = draft_inventory(board.request('adapters?companyId=' + company))
+        if llama_launchers.CATALOG.exists():
+            local_models = llama_launchers.inventory()['launchers']
+    except (OSError, ValueError):
+        pass
+    out['localModels'] = [dict(id=item['id'], model=item['model'], name=item['name'])
+                          for item in local_models if item['valid']]
+    out['agents'] = [agent_summary(a, user, envs, native, local_models) for a in roster(board, company)]
+    try:
+        drafts = draft_inventory(board.request('adapters?companyId=' + company))
+        out['draftAdapters'] = list(drafts)
+        out['runnerDrafts'] = [key for key, mode in drafts.items() if mode == 'paperclip']
         out.update(catalogue(board, company, native))
     except ERRORS:
         out['issues'].append('models')
@@ -620,8 +667,9 @@ def agent_action(board, company, user, roles, data):
             require(fence['mode'] == 'open', 'blocked')
             local = [e['id'] for e in board.request('companies/' + company + '/environments')
                      if e['status'] == 'active' and e['driver'] == 'local']
-            require(len(local) == 1 and row['adapterConfig'] == QWEN_CONFIG, 'unsupported')
-            _qwen_agent(row, company, local[0])
+            config = row['adapterConfig']
+            require(len(local) == 1 and (config == QWEN_CONFIG or process_binding(config)), 'unsupported')
+            _qwen_agent(row, company, local[0], config)
         else:
             policy, fence, _, env = environment(board, company)
             require(is_codex(row, env['id']) and not setup._draft(row), 'unsupported')
@@ -694,7 +742,7 @@ COMMANDS = {
     'company-edit': _BASE + ' name description', 'archive': _BASE,
     'key-create': _BASE + ' slug name scope allAgents apiKey',
     'connection-edit': _BASE + ' connection name', 'connection-remove': _BASE + ' connection',
-    'qwen': _BASE, 'agent-create': _BASE + ' ' + _PERSON + ' connection model effort instructions',
+    'llama': _BASE + ' launcher name', 'qwen': _BASE, 'agent-create': _BASE + ' ' + _PERSON + ' connection model effort instructions',
     'agent-edit': _BASE + ' ' + _PERSON + ' revision', 'runtime': _AGENT + ' connection model',
     **{action: _AGENT for action in ('pause', 'resume', 'retry', 'approve', 'agent-delete')},
 }
@@ -729,6 +777,13 @@ def execute(data, action):
     if action == 'agent-draft':
         require(data['connection'] is None or 'connections' in groups, 'incompatible')
         return create_held_draft(board, company, user, roles, data)
+    if action == 'llama':
+        try:
+            profile = llama_launchers.resolve(data['launcher'])
+            profile['name'] = llama_launchers.display_name(data['name'])
+        except (OSError, ValueError):
+            return dict(state='stale')
+        return add_qwen(dict(company=company, company_revision=data['companyRevision']), profile=profile)
     if action == 'qwen':
         return add_qwen(dict(company=company, company_revision=data['companyRevision']))
     if action in ('agent-create', 'runtime', 'approve', 'resume', 'retry'):

@@ -26,7 +26,7 @@ import { DeploymentFooter } from '@/components/deployment-footer'
 import { ExtensionIcon, ExtensionView, type ExtensionNav } from '@/components/extension-view'
 import { LocalAiView } from '@/components/local-ai-view'
 import { LocalGitChoice, LocalGitStatus } from '@/components/local-git'
-import { QwenView } from '@/components/qwen-view'
+import { LlamaView } from '@/components/qwen-view'
 import { EmergencyGitHubAccess, GitHubChoice, GitHubPreview, GitHubView, useGitHubCreation } from '@/components/github-view'
 import { AdminPasswordSettings } from '@/components/admin-password-settings'
 import { DatabaseOwnerAccess } from '@/components/database-owner-access'
@@ -221,7 +221,9 @@ export function App() {
   // Display persisted rules immediately; an edit belongs to one project only.
   // Do not clear or rehydrate the editor in a post-render effect.
   const rules=rulesDraft&&rulesDraft.slug===current?.slug?rulesDraft.value:nginxRules(current)
+  const [launcher, setLauncher] = useState<string>()
   const extensionId=view.startsWith('extensions/')?view.slice('extensions/'.length):null
+  useEffect(() => { if (!authenticated || extensionId !== 'local-ai') setLauncher(undefined) }, [extensionId, authenticated])
   const extensionMenus=[...(server.extensions??[]).filter(item=>item.id!=='github'),
     {id:'github',menu:{label:'GitHub',icon:'github',order:96}} as const,
   ].sort((a,b)=>a.menu.order-b.menu.order||a.id.localeCompare(b.id))
@@ -691,8 +693,8 @@ export function App() {
       {view!=='mail'&&!extensionId&&<><PageHeader title={title[view as BuiltinView]} actions={<>{view==='projects'&&<Button size="sm" onClick={()=>go('new')}><Plus/>Nowy projekt</Button>}{view==='new'&&<div className="flex flex-wrap gap-2"><Button size="sm" variant="outline" onClick={()=>go('projects')}><ArrowLeft/>Projekty</Button><Button size="sm" type="submit" form="new-project-form" disabled={invalidDatabase||invalidGit||invalidSharing||busy||engineBusy||(draft.local_mail&&(serviceStatusUnavailable||server.mailpit!=='active'))||(!!draftEngine&&(!engineAllowed||!kitReady))}><Plus/>{busy||engineBusy?'Tworzenie…':'Utwórz projekt'}</Button></div>}{view==='project'&&current&&<div className="flex flex-wrap gap-2"><Button size="sm" variant="outline" onClick={()=>go('projects')}><ArrowLeft/>Projekty</Button>{!current.deletion_pending&&<><Button size="sm" variant="outline" onClick={()=>{void copy(`${current.https?'https':'http'}://${current.domain}`)}}><Copy/>URL</Button><Button size="sm" onClick={()=>window.open(`${current.https?'https':'http'}://${current.domain}`,'_blank','noopener,noreferrer')}><ExternalLink/>Otwórz stronę</Button></>}</div>}{view==='settings'&&<nav aria-label="Kategorie ustawień" className="flex min-w-0 flex-wrap items-center gap-1">
           {settingsTabs.map(tab=><Button key={tab.id} size="sm" variant={settingsTab===tab.id?'default':'ghost'} aria-pressed={settingsTab===tab.id} onClick={()=>selectSettingsTab(tab.id)}>{tab.label}</Button>)}
         </nav>}</>}/></>}
-      {extensionId==='local-ai'&&<LocalAiView csrf={csrf}/>}
-      {extensionId==='qwen'&&<QwenView csrf={csrf}/>}
+      {extensionId==='local-ai'&&<LocalAiView csrf={csrf} launcher={launcher} clearLauncher={() => setLauncher(undefined)}/>}
+      {extensionId==='qwen'&&<LlamaView csrf={csrf} addAgent={id => { setLauncher(id); go('extensions/local-ai') }}/>}
       {extensionId==='github'&&<GitHubView csrf={csrf}/>}
       {extensionId&&extensionId!=='local-ai'&&extensionId!=='qwen'&&extensionId!=='github'&&<ExtensionView key={extensionId} id={extensionId} csrf={csrf} revision={lastRefreshed?.getTime()??0} copy={value=>{void copy(value)}}/>}
       {view==='project'&&current&&!current.deletion_pending&&<ProjectExtensionCards slot="project-details" githubNotice={githubNotice} handledNotice={handledNotice} csrf={csrf} {...projectExtensions} sharing={sharing} name={current.name}/>}

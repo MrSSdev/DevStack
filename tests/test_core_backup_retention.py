@@ -104,7 +104,7 @@ trap 'echo rollback; exit 19' ERR INT TERM
         base = self.snapshot(1)
         tree = base / 'installed'
         for name in ('daemon/project_removal.py', 'scripts/project_db.py', 'scripts/cleanup-failed-db.py',
-                     'daemon/paperclip_agent_setup.py', 'daemon/paperclip_panel.py'):
+                     'daemon/paperclip_agent_setup.py', 'daemon/paperclip_panel.py', 'daemon/llama_launchers.py'):
             (tree / name).unlink()
         self.commit(base, result='warning')
         record = tree / 'core-release.json'
@@ -122,6 +122,7 @@ trap 'echo rollback; exit 19' ERR INT TERM
         helper = tree / 'daemon/paperclip_agent_setup.py'
         helper.unlink()
         (tree / 'daemon/paperclip_panel.py').unlink()
+        (tree / 'daemon/llama_launchers.py').unlink()
         record = tree / 'core-release.json'
         info = json.loads(record.read_text())
         # Current releases may never omit the helper.
@@ -142,12 +143,27 @@ trap 'echo rollback; exit 19' ERR INT TERM
         base = self.snapshot(1)
         tree = base / 'installed'
         (tree / 'daemon/paperclip_panel.py').unlink()
+        (tree / 'daemon/llama_launchers.py').unlink()
         self.commit(base, result='warning')
         record = tree / 'core-release.json'
         record.write_text(json.dumps({**json.loads(record.read_text()),
                                       'revision': '76011e9cef7987958d51ba66ad2e72803a4e20ef'}))
         self.commit(base, result='warning')
         self.rotation = self.rotation.replace('62e7bf11b1a41335e032d470ca8822f07a1f87a76f2f5998aa29ec35e385a755',
+                                              hashlib.sha256((tree / 'scripts/core-release.py').read_bytes()).hexdigest())
+        self.commit(base)
+        self.assertTrue(self.marker.is_file())
+
+    def test_pre_launcher_release_requires_the_exact_panel_inventory(self):
+        base = self.snapshot(1)
+        tree = base / 'installed'
+        (tree / 'daemon/llama_launchers.py').unlink()
+        self.commit(base, result='warning')
+        record = tree / 'core-release.json'
+        record.write_text(json.dumps({**json.loads(record.read_text()),
+                                      'revision': '1977473c1fd6bd9eab1b5001f98fa12bdad6295a'}))
+        self.commit(base, result='warning')
+        self.rotation = self.rotation.replace('d9a445f819e8230c5b6181853b65b3716de09bf2bef3c763ce49932c698bb29c',
                                               hashlib.sha256((tree / 'scripts/core-release.py').read_bytes()).hexdigest())
         self.commit(base)
         self.assertTrue(self.marker.is_file())

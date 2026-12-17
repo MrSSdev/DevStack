@@ -261,8 +261,16 @@ try {
         if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
             $respond(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem i żądanie z panelu DevStack.']);
         }
-        if (count($body) !== 1 || !in_array($body['action'] ?? null, ['start', 'stop'], true)) {
-            $respond(422, ['ok' => false, 'error' => 'Nieprawidłowa operacja Qwen.']);
+        $valid = match ($body['action'] ?? null) {
+            'stop' => count($body) === 1,
+            'start', 'remove' => count($body) === 2 && devstack_paperclip_organization_revision($body['id'] ?? null),
+            'add' => count($body) === 4 && devstack_paperclip_organization_revision($body['revision'] ?? null)
+                && is_string($body['name'] ?? null) && mb_strlen($body['name']) <= 80
+                && is_string($body['model'] ?? null) && strlen($body['model']) <= 160,
+            default => false,
+        };
+        if (!$valid) {
+            $respond(422, ['ok' => false, 'error' => 'Nieprawidłowa operacja llama.cpp.']);
         }
         session_write_close();
         $respond(200, ['ok' => true, 'result' => devstack_rpc('qwen', $body)]);

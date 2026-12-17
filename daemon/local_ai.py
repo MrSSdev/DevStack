@@ -16,6 +16,7 @@ import time
 
 import ai_project_tools as tools
 import llama_cpp_protocol as protocol
+import llama_launchers as launchers
 from llama_cpp_transport import LocalTransport, TransportError
 from project_browser import available as browser_available
 import project_executor_sessions as sessions
@@ -339,6 +340,7 @@ class LocalAI:
         self.discovery_lock = threading.Lock()
         self.last_ready = None
         self.windows_server = None
+        self.launcher_id = None
         self.started_at = 0
         self.peer = None
         self.discovery = {'state': 'unknown', 'models': []}
@@ -398,12 +400,17 @@ class LocalAI:
             with qwen_lock():
                 return self.server_control(data)
         except BlockingIOError:
-            raise ValueError('Trwa wykonanie Qwen lub zmiana stanu serwera.') from None
+            raise ValueError('Trwa wykonanie Process lub zmiana stanu serwera.') from None
 
     def server_control(self, data):
         import windows_widgets_version as windows
-        if data and (set(data) != {'action'} or data['action'] not in ('start', 'stop')):
-            raise ValueError('Nieprawidłowa operacja Qwen.')
+        if data:
+            if not admin_enabled():
+                raise ValueError('Wymagane logowanie administratora.')
+            if data.get('action') in ('add', 'remove'):
+                return launchers.change(data)
+            if not (data == {'action': 'stop'} or set(data) == {'action', 'id'} and data['action'] == 'start'):
+                raise ValueError('Nieprawidłowa operacja llama.cpp.')
         status = self.availability()
         script = windows.SCRIPT.with_name('qwen-launcher.ps1')
         try:
@@ -415,10 +422,15 @@ class LocalAI:
         if not data:
             if loading and status.get('state') == 'offline':
                 status['state'] = 'loading'
-            status['models'] = [name.replace(chr(92), '/').rsplit('/', 1)[-1] for name in status['models']]
+            status['models'] = [launchers.model_id(name) for name in status['models']]
             status['last_ready'] = self.last_ready
             status['can_start'] = bool(supported and status['state'] == 'offline' and not loading)
             status['can_stop'] = bool(supported and self.windows_server and status.get('slots') == {'busy': 0, 'total': 1})
+            status['launcher_id'] = self.launcher_id if loading or status['state'] != 'offline' else None
+            try:
+                status.update(launchers.inventory())
+            except (OSError, ValueError):
+                status.update(catalog_error=True, launchers=[], candidates=[])
             return status
         if not supported or not admin_enabled():
             raise ValueError('Niedostępny launcher Windows.')
@@ -427,7 +439,7 @@ class LocalAI:
         if starting:
             if loading or status['state'] != 'offline':
                 raise ValueError('Nie potwierdzono wyłączenia modelu.')
-            operation = 'Start-DevStackQwen'
+            operation = launchers.start_operation(data['id'])
         else:
             if not self.windows_server or slots(peer) != {'busy': 0, 'total': 1}:
                 raise ValueError('Brak potwierdzenia wolnego slotu lub tożsamości serwera.')
@@ -438,6 +450,7 @@ class LocalAI:
             raise ValueError('Nie potwierdzono zmiany stanu serwera w Windows.')
         with self.discovery_lock:
             self.windows_server = result.get('identity')
+            self.launcher_id = data.get('id')
             self.started_at = time.monotonic() if starting else 0
             self.discovery = {'state': 'checking', 'models': []}
             self.expires = 0

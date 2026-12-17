@@ -23,6 +23,14 @@ class ProcessAPI(pc.PaperclipAPI):
     arguments = [*pc.ARGS, 'qwen']
 
     def __init__(self, request):
+        request = dict(request)
+        self.model_key = None
+        if 'model_key' in request:
+            self.model_key = request.pop('model_key')
+            if not isinstance(self.model_key, str) or not pc.SCOPE.fullmatch(self.model_key):
+                raise pc.Refused('Invalid model binding')
+            # active_issue compares this entire vector against agents/me on each check.
+            self.arguments = [*self.arguments, self.model_key]
         self.policy = pc.load_policy()
         self.company, self.agent, self.run = pc.token_shape(request, self.policy, team=True)
         self.client = Board()
@@ -84,7 +92,7 @@ class ProcessAPI(pc.PaperclipAPI):
         workflow = (issue.get('executionPolicy') or {}).get('stages')
         # A real line break prevents Paperclip from decoding literal backslash
         # escapes (notably code examples) in single-line answers a second time.
-        text = 'Qwen · DevStack\n\n' + text.strip()
+        text = ('llama.cpp' if self.model_key else 'Qwen') + ' · DevStack\n\n' + text.strip()
         if creator or workflow:
             fields = {'status': 'in_review', 'comment': text}
             if not workflow:
@@ -389,13 +397,16 @@ def serve_run(conn, request, revision):
     binding, _ = api.assignment(initial=True)
     started = False
     try:
-        peer = model_transport()
-        models = ai.discover(peer)['models']
-        if (len(models) != 1 or 'qwen' not in models[0].replace(chr(92), '/').rsplit('/', 1)[-1].lower()
-                or ai.slots(peer) != IDLE):
-            conn.sendall(b'{"outcome":"unavailable"}\n')
-            return
         with ai.qwen_lock():
+            peer = model_transport()
+            models = ai.discover(peer)['models']
+            # Legacy Qwen agents retain their original family check. New agents
+            # must match the specific selected ID before any project reservation.
+            matches = len(models) == 1 and (ai.launchers.model_key(models[0]) == api.model_key if api.model_key
+                                           else 'qwen' in models[0].replace(chr(92), '/').rsplit('/', 1)[-1].lower())
+            if not matches or ai.slots(peer) != IDLE:
+                conn.sendall(b'{"outcome":"unavailable"}\n')
+                return
             started = True
             text = process(conn, api, binding, revision, peer, models[0])
     except (ai.TransportError, BlockingIOError):

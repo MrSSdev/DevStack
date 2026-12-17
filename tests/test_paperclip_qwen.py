@@ -76,6 +76,26 @@ class ProcessContract(unittest.TestCase):
                 q.serve_run(Mock(), request(), 'a'*32)
             peer.assert_not_called()
 
+    def test_other_local_model_is_rejected_before_project_reservation(self):
+        key = q.ai.launchers.model_key('model-x')
+        context = dict(request(), model_key=key)
+        with self.assertRaises(q.pc.Refused):
+            q.ProcessAPI(context).assignment(initial=True)
+        self.rows[1]['adapterConfig']['args'] = [*q.ProcessAPI.arguments, key]
+        with (patch.object(q, 'model_transport'),
+              patch.object(q.ai, 'discover', return_value={'models': ['Qwen']}) as discover,
+              patch.object(q.ai, 'slots', return_value=q.IDLE), patch.object(q.ai, 'qwen_lock'),
+              patch.object(q, 'process', side_effect=q.ai.TransportError('closed')) as work):
+            client = Mock()
+            self.board.request.side_effect = self.rows
+            q.serve_run(client, context, 'a'*32)
+            work.assert_not_called()
+            self.assertEqual(json.loads(client.sendall.call_args.args[0]), {'outcome': 'unavailable'})
+            self.board.request.side_effect = self.rows
+            discover.return_value = {'models': ['model-x']}
+            q.serve_run(client, context, 'a'*32)
+            work.assert_called_once()
+
     def test_transport_interrupted_after_dispatch_does_not_change_task(self):
         client = Mock()
         with (patch.object(q, 'model_transport'), patch.object(q.ai, 'discover', return_value={'models': ['Qwen']}),

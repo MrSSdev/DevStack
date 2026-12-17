@@ -53,7 +53,7 @@ class QwenHire(unittest.TestCase):
     def request(self, path, body=None):
         if body is not None:
             self.assertEqual(path, ROOT + '/agent-hires')
-            self.assertEqual(body, HIRE)
+            self.assertEqual(body, getattr(self, "expected", HIRE))
             self.posts.append(path)
             self.agents.append(self.agent)
             if self.lost:
@@ -66,6 +66,19 @@ class QwenHire(unittest.TestCase):
             ROOT + '/agents': self.agents,
             ROOT + '/approvals?status=pending': [self.approval] if self.approval else [],
         }[path]
+
+    def test_registered_model_process_is_distinct_and_idempotent(self):
+        from llama_launchers import model_key
+        self.agents.append(deepcopy(self.agent))
+        config = flow.process_config(model_key('local-test'))
+        profile = dict(name='Example', model='local-test')
+        self.agent.update(name='Example', adapterConfig=config, id=OTHER)
+        self.expected = dict(HIRE, name='Example', adapterConfig=config)
+        self.assertEqual(flow.add_qwen(self.choice, profile=profile)['state'], 'added')
+        self.assertEqual(flow.add_qwen(self.choice, profile=profile)['state'], 'existing')
+        self.assertEqual(self.posts, [ROOT + '/agent-hires'])
+        self.assertEqual(flow.process_binding(config), model_key('local-test'))
+        self.assertIsNone(flow.process_binding(dict(config, shell=True)))
 
     def pending(self):
         self.agent['status'] = 'pending_approval'

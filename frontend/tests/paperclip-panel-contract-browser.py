@@ -1095,7 +1095,7 @@ def check_projects(browser, origin, width, theme):
         expect(page.get_by_role("button", name="Cofnij dostęp")).to_have_count(0)
         page.goto(base + "extensions/qwen")
         expect(page.get_by_text("W trakcie pracy")).to_be_visible()
-        expect(page.get_by_text("Zatrzymaj Qwen", exact=True)).to_have_count(0)
+        expect(page.get_by_text("Zatrzymaj serwer", exact=True)).to_have_count(0)
         assert len(mutations) == 5 and not errors, (mutations, errors)
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         assert page.evaluate("document.documentElement.classList.contains('dark')") == (theme == "dark")

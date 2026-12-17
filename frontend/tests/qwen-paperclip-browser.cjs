@@ -1,128 +1,126 @@
-// From frontend/ with Playwright available on NODE_PATH and Chromium installed:
-// node tests/qwen-paperclip-browser.cjs
-// Build in memory and intercept everything, including assets. No running DevStack is needed.
+// Run from frontend with Playwright on NODE_PATH. All requests stay in the fixture.
 const assert = require('node:assert/strict')
+const { createHash } = require('node:crypto')
 const { chromium } = require('playwright')
-
 const origin = 'https://devstack.local'
-const catalog = '/api/paperclip/admin/projects'
-const hire = '/api/paperclip/admin/add-qwen'
-const title = 'Dodaj Qwen w Paperclip'
-const first = { id: '40000000-0000-4000-8000-000000000001', name: 'Firma', prefix: 'AAA', revision: 'a'.repeat(64) }
-const second = { id: '40000000-0000-4000-8000-000000000002', name: 'Firma', prefix: 'BBB', revision: 'b'.repeat(64) }
+const panel = '/api/paperclip/admin/panel'
+const org = { id: '40000000-0000-4000-8000-000000000001', name: 'Firma', prefix: 'AAA', revision: 'a'.repeat(64),
+  status: 'active', owned: true, agents: 0, projects: 0, approval: false }
+const second = { ...org, id: '40000000-0000-4000-8000-000000000002', name: 'Studio', prefix: 'BBB', revision: 'b'.repeat(64) }
+const entry = 'Uruchom-Qwen4-35B-Original-Q5-Vulkan.cmd'
+const model = 'qwen4-35b-a3b-original-q5'
+const data = 'synthetic data for drag and drop'
+const candidate = { entry, name: model, model, script: 'configs\\Qwen4-35B-Original-Q5-Vulkan.ps1', revision: 'c'.repeat(64),
+  sha: createHash('sha256').update(data).digest('hex') }
+const row = { entry, id: 'd'.repeat(64), model, name: 'Qwen4-35B-A3B', valid: true }
 
 async function check(browser, assets, width, theme) {
-  const context = await browser.newContext({
-    viewport: { width, height: 640 }, colorScheme: theme, isMobile: true, hasTouch: true, serviceWorkers: 'block',
-  })
+  const context = await browser.newContext({ viewport: { width, height: width < 400 ? 720 : 900 },
+    colorScheme: theme, hasTouch: true, serviceWorkers: 'block' })
   const page = await context.newPage()
-  page.setDefaultTimeout(5000)
-  const errors = [], sent = [], unexpected = []
-  page.on('pageerror', error => errors.push(error.message))
+  page.setDefaultTimeout(10000)
+  const errors = [], sent = []
+  page.on('pageerror', e => errors.push(e.message))
+  const status = { state: 'offline', can_start: true, candidates: [candidate], launchers: [] }
   const fixture = {
     '/api/session': { authenticated: true, csrf: 'panel-fixture', password_required: true },
     '/api/state': { services: {}, projects: [], preferences: { theme } },
-    '/api/extensions': [{ id: 'qwen', menu: { label: 'Qwen', icon: 'cpu', order: 91 } }],
+    '/api/extensions': [{ id: 'qwen', menu: { label: 'llama.cpp', icon: 'cpu', order: 91 } },
+      { id: 'local-ai', menu: { label: 'Paperclip', icon: 'paperclip', order: 90 } }],
     '/api/notifications/poll': { items: [], unread: 0, categories: [], push_categories: [] },
-    '/api/qwen': { state: 'offline', can_start: true },
-    [catalog]: { state: 'ready', companies: [first] },
+    '/api/qwen': status,
   }
-  let reads = 0, response, hold
   await context.route('**/*', async route => {
     const req = route.request()
     const url = new URL(req.url())
     const path = url.pathname
-    if (url.origin !== origin) {
-      unexpected.push(url.origin)
-      return route.abort()
+    if (url.origin !== origin) { errors.push(url.origin); return route.abort() }
+    if (req.method() === 'POST' && !path.startsWith('/api/notifications/')) {
+      const body = req.postDataJSON()
+      if (req.headers()['x-csrf-token'] !== 'panel-fixture') errors.push('csrf')
+      const reply = result => route.fulfill({ json: { ok: true, result } })
+      if (path === panel && body.action === 'overview') return reply({ state: 'overview', version: 'test',
+        authorization: 'authorized', groups: ['companies', 'agents', 'connections'], companies: [org, second] })
+      if (path === panel && body.action === 'scope') return reply({ state: 'scope', company: body.company, roles: ['general'],
+        agents: [], providers: [], connections: [], localModels: [row], native: false, models: [], efforts: [],
+        issues: [], runs: [], adapters: ['process'] })
+      sent.push({ path, body })
+      if (path === '/api/qwen') {
+        if (body.action === 'add') status.launchers = [row]
+        if (body.action === 'remove') status.launchers = []
+        if (body.action === 'start') Object.assign(status, { state: 'ready', can_start: false, can_stop: true,
+          models: [model], slots: { total: 1, busy: 0 } })
+        if (body.action === 'stop') Object.assign(status, { state: 'offline', can_start: true, can_stop: false })
+        return reply({ state: 'confirmed' })
+      }
+      return reply({ state: 'added' })
     }
-    if (req.method() === 'POST' && path === hire) {
-      sent.push({ body: req.postDataJSON(), csrf: req.headers()['x-csrf-token'] })
-      if (hold) await hold
-      return response ? route.fulfill(response) : route.abort()
-    }
-    if (path === catalog && req.method() === 'GET' && !url.search) reads++
-    else if (path.startsWith('/api/paperclip/') ||
-      (req.method() !== 'GET' && !path.startsWith('/api/notifications/'))) unexpected.push(req.method() + ' ' + path)
     if (path.startsWith('/api/')) return route.fulfill({ json: { ok: true, result: fixture[path] || {} } })
     const file = assets.get(path === '/' ? 'index.html' : path.slice(1))
     if (!file) return route.fulfill({ status: 404 })
     const contentType = path.endsWith('.js') ? 'text/javascript' : path.endsWith('.css') ? 'text/css' : 'text/html'
     return route.fulfill({ contentType, body: Buffer.from(file.type === 'chunk' ? file.code : file.source) })
   })
+  const button = name => page.getByRole('button', { name, exact: true })
+  const shot = async name => {
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    if (process.env.PANEL_SHOTS) await page.screenshot({path: process.env.PANEL_SHOTS + '/' + width + '-' + theme + '-' + name + '.png'})
+  }
   await page.goto(origin + '/#/extensions/qwen')
-  const open = page.getByRole('button', { name: title, exact: true })
-  const dialog = page.getByRole('dialog', { name: title, exact: true })
-  const button = name => dialog.getByRole('button', { name, exact: true })
-  const select = dialog.getByRole('combobox', { name: 'Organizacja', exact: true })
-  const confirm = button('Potwierdź dodanie')
-  const close = async name => {
-    await button(name).tap()
-    await dialog.waitFor({ state: 'hidden' })
-  }
-  await page.getByText('Wyłączony lub niedostępny', { exact: true }).waitFor()
-  assert.equal(reads, 0)
-  await open.tap()
-  assert.equal(await select.inputValue(), '')
-  assert.ok(await confirm.isDisabled())
-  await select.selectOption({ label: 'Firma · AAA' })
-  await close('Anuluj')
-  for (const companies of [[], [first, first], [{ ...first, revision: '' }]]) {
-    fixture[catalog].companies = companies
-    await open.tap()
-    await dialog.getByRole('alert').waitFor()
-    assert.equal(await confirm.count(), 0)
-    await close('Zamknij')
-  }
-  assert.equal(sent.length, 0)
-  fixture[catalog].companies = [first, second]
-  for (const [state, expected] of Object.entries({
-    added: 'Dodano agenta', approval: 'czeka na zatwierdzenie', existing: 'jest już w tej organizacji',
-    offline: 'Brak połączenia', stale: 'Dane organizacji', unsupported: 'jest niedostępne',
-    conflict: 'Konflikt konfiguracji', unconfirmed: 'Nie potwierdzono', network: 'Nie potwierdzono',
-    malformed: 'Nie potwierdzono', denied: 'Nie potwierdzono',
-  })) {
-    const before = sent.length
-    response = state === 'network' ? null : state === 'denied' ? { status: 403, json: { ok: false, error: 'RAW' } }
-      : { json: { ok: true, result: state === 'malformed' ? { state: 'added', extra: 'RAW' } : { state } } }
-    await open.tap()
-    assert.equal(await select.inputValue(), '')
-    assert.ok(await confirm.isDisabled())
-    await select.selectOption({ label: 'Firma · BBB' })
-    assert.ok(await confirm.isEnabled())
-    assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth))
-    assert.equal(sent.length, before)
-    let release
-    if (state === 'added') hold = new Promise(resolve => { release = resolve })
-    await confirm.tap()
-    if (hold) {
-      assert.ok(await button('Dodawanie…').isDisabled())
-      await page.keyboard.press('Escape')
-      assert.ok(await dialog.isVisible())
-      release()
-      hold = undefined
-    }
-    await dialog.getByText(expected).waitFor()
-    assert.doesNotMatch(await dialog.innerText(), /RAW|40000000-/)
-    assert.equal(await confirm.count(), 0)
-    const link = dialog.getByRole('link', { name: 'Otwórz Paperclip' })
-    const target = state === 'approval' ? 'BBB/approvals/pending' : state === 'stale' ? '' : 'BBB/agents/all'
-    assert.equal(await link.getAttribute('href'), 'https://paperclip.local/' + target)
-    if (state === 'stale') {
-      fixture[catalog].companies = [first]
-      await button('Odśwież listę').tap()
-      assert.equal(await select.inputValue(), '')
-      assert.ok(await confirm.isDisabled())
-      assert.equal(await select.getByText('Firma · BBB').count(), 0)
-      await close('Anuluj')
-      fixture[catalog].companies = [first, second]
-    } else await close('Zamknij')
-    assert.deepEqual(sent.slice(before), [{
-      body: { company: second.id, company_revision: second.revision }, csrf: 'panel-fixture',
-    }])
-  }
+  await page.getByText('Dodaj pierwszy launcher', { exact: false }).waitFor()
+  const drop = button('Przeciągnij .cmd lub wybierz plik')
+  const transfer = await page.evaluateHandle(({ entry, data }) => {
+    const value = new DataTransfer()
+    value.items.add(new File([data], entry))
+    return value
+  }, { entry, data })
+  await drop.dispatchEvent('drop', { dataTransfer: transfer })
+  const input = page.getByLabel('Nazwa modelu')
+  await input.waitFor()
+  assert.equal(await input.inputValue(), model)
+  await input.fill(row.name)
+  await shot('dodaj-launcher')
+  assert.deepEqual(sent, [])
+  await button('Dodaj do listy').tap()
+  await button('Dodaj do Paperclip').waitFor()
+  assert.deepEqual(sent.pop(), { path: '/api/qwen', body: { action: 'add', revision: candidate.revision, name: row.name, model } })
+  await shot('llama')
+  await button('Uruchom').tap()
+  await button('Zatrzymaj serwer').waitFor()
+  assert.deepEqual(sent.pop(), { path: '/api/qwen', body: { action: 'start', id: row.id } })
+  await button('Zatrzymaj serwer').tap()
+  await button('Zatrzymaj').tap()
+  await button('Zatrzymaj serwer').waitFor({ state: 'hidden' })
+  assert.deepEqual(sent.pop(), { path: '/api/qwen', body: { action: 'stop' } })
+  await button('Dodaj do Paperclip').tap()
+  const name = page.getByLabel('Nazwa agenta')
+  await name.waitFor()
+  assert.ok(page.url().endsWith('#/extensions/local-ai'))
+  assert.equal(await name.inputValue(), row.name)
+  await shot('agent-lokalny')
+  await name.fill('Mój agent')
+  await page.getByLabel('Organizacja Paperclip').selectOption(second.id)
+  await page.getByRole('dialog').getByText(/Studio · Krok/).waitFor()
+  assert.equal(await name.inputValue(), 'Mój agent')
+  for (let i=0; i<4; i++) await button('Dalej').tap()
+  await page.getByRole('dialog').getByText(model, { exact: true }).waitFor()
+  assert.deepEqual(sent, [])
+  await button('Utwórz agenta').tap()
+  await name.waitFor({ state: 'hidden' })
+  assert.deepEqual(sent.pop(), { path: panel, body: { action: 'llama', launcher: row.id, name: 'Mój agent',
+    company: second.id, companyRevision: second.revision } })
+  await page.goto(origin + '/#/extensions/qwen')
+  await button('Usuń ' + row.name).tap()
+  await button('Anuluj').tap()
+  assert.deepEqual(sent, [])
+  await button('Usuń ' + row.name).tap()
+  await button('Usuń wpis').tap()
+  await page.getByText('Dodaj pierwszy launcher', { exact: false }).waitFor()
+  assert.deepEqual(sent, [{ path: '/api/qwen', body: { action: 'remove', id: row.id } }])
+  await button('Dodaj launcher').tap()
+  await page.getByLabel('Launcher na komputerze').selectOption(candidate.revision)
+  assert.equal(await input.inputValue(), model)
   assert.deepEqual(errors, [])
-  assert.deepEqual(unexpected, [])
   await context.close()
 }
 
@@ -130,11 +128,12 @@ async function main() {
   const { build } = await import('vite')
   const bundle = await build({ build: { write: false } })
   const assets = new Map(bundle.output.map(file => [file.fileName, file]))
-  const browser = await chromium.launch({ channel: 'chromium', headless: true })
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM, headless: true })
   try {
-    await check(browser, assets, 320, 'dark')
-    await check(browser, assets, 390, 'light')
-    console.log('Qwen in Paperclip dialog OK')
+    for (const width of [320,390,1024,1440]) for (const theme of ['dark','light']) {
+      await check(browser, assets, width, theme)
+      console.log('PASS llama.cpp and Process', width, theme)
+    }
   } finally { await browser.close() }
 }
 main().catch(error => { console.error(error); process.exitCode = 1 })

@@ -69,8 +69,9 @@ remain in Paperclip. No fallback to paid inference or Local execution occurs.
    connection in the nested dialog. Resume the form after sign-in.
 3. Verify **DevStack Native**. A usable target needs the enrolled plugin,
    open local gate, matching configuration and scoped Codex Runner support.
-   Qwen uses the existing fixed **Process** profile, Local environment and
-   separate channel checks. Adding it does not start the Qwen server.
+   Local models use the existing **Process** channel and Local environment.
+   Register a [launcher](LOCAL-AI.md#asus-launcher) and choose **Dodaj do
+   Paperclip** to prefill the form. Confirming a hire starts no model.
 4. Optionally enter Codex instructions and a monthly budget in cents. The
    pinned setup uses on-demand wakeups with the timer disabled. It exposes
    no Runner reasoning-level choices for this profile. Paperclip applies
@@ -105,9 +106,12 @@ In **Agenci → Dodaj agenta** select a profile from the active adapter
 inventory. The panel supports held setups for Claude, Gemini, Grok, Kimi,
 Cursor, OpenCode, Pi and Codex Local when available. Model lists come
 from the chosen adapter. Paperclip may use its own discovery tool during
-this read. An empty catalogue permits a held draft with no model. A failed
-read needs a refresh. Command, gateway and custom adapter configurations
-stay in Paperclip. Qwen uses its own Process flow.
+this read. A legacy setup can omit the model if discovery reports none.
+For an adapter available only through Paperclip Runner, the panel requires
+an explicit model and an active compatible Runner. Claude, Grok and Pi use
+their ACPX profiles. OpenCode uses its own provider. A failed read needs
+a refresh. Command, gateway and custom adapter configurations
+stay in Paperclip. Local llama.cpp models use the Process flow.
 
 For **Claude**, select **Subskrypcja** and an accessible personal or
 shared Anthropic connection. **Dodaj połączenie** opens the same official
@@ -218,7 +222,7 @@ shown as a dash. Use the individual project for access decisions.
 zero active local Paperclip executions and recently observed both native
 Runner channels. The numerator counts entries in the active list, including
 any Qwen Process session. The denominator counts native channels only.
-Check the separate llama.cpp inference slot in **Qwen**. The counter says
+Check the separate llama.cpp inference slot in **llama.cpp**. The counter says
 nothing about queued tasks, model readiness or a project's access. Native
 tasks on the same checkout wait for cleanup even with two channels.
 
@@ -613,7 +617,7 @@ A fresh authorized assignment is required for new work.
 
 ## Unconfirmed Qwen hires
 
-Only the local administrator can submit the [Qwen action](LOCAL-AI.md#add-qwen-to-an-organization).
+Only the local administrator can submit the [Process action](LOCAL-AI.md#add-a-local-model-to-an-organization).
 Core rechecks the company revision, owner membership, active Local environment
 and Process listener before calling `POST /api/companies/{companyId}/agent-hires`.
 An accepted hire can still be preparing. Any required approval stays in
@@ -632,5 +636,6 @@ with submissions stopped, an administrator must verify the exact company
 and the final disposition in Paperclip's activity, approvals and agent
 catalogue. Only after confirming that no hire remains or can still complete
 may they archive that one marker outside the registry, matching its name
-to `paperclip_projects.digest(company_id)`. Preserve the evidence. A new
+to `paperclip_projects.digest([company_id, model_key])` for a registered model
+or `paperclip_projects.digest(company_id)` for legacy Qwen. Preserve the evidence. A new
 hire requires another explicit confirmation in DevStack.

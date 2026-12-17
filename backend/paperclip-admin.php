@@ -446,7 +446,7 @@ function devstack_paperclip_panel(#[SensitiveParameter] array $body, ?string $or
     $fields = match ($action) {
         'overview' => '', 'scope' => 'company', 'models' => 'company adapter', 'company-create' => 'name description',
         'agent-draft' => "$org $person adapter connection model",
-        'company-edit' => "$org name description", 'archive', 'qwen' => $org,
+        'company-edit' => "$org name description", 'archive', 'qwen' => $org, 'llama' => "$org launcher name",
         'key-create' => "$org slug name scope allAgents apiKey",
         'connection-edit' => "$org connection name", 'connection-remove' => "$org connection",
         'agent-create' => "$org $person connection model effort instructions",
@@ -463,7 +463,7 @@ function devstack_paperclip_panel(#[SensitiveParameter] array $body, ?string $or
             'company', 'agent' => devstack_paperclip_company_id($value),
             'manager' => $value === null || devstack_paperclip_company_id($value),
             'connection' => (in_array($action, ['runtime', 'agent-draft'], true) && $value === null) || devstack_paperclip_organization_revision($value),
-            'revision', 'companyRevision' => devstack_paperclip_organization_revision($value),
+            'revision', 'companyRevision', 'launcher' => devstack_paperclip_organization_revision($value),
             'budget' => is_int($value) && $value >= 0 && $value <= 2147483647,
             'allAgents' => is_bool($value),
             'apiKey' => is_string($value) && preg_match('/\A[!-~]{1,8192}\z/', $value),
@@ -494,7 +494,7 @@ function devstack_paperclip_panel(#[SensitiveParameter] array $body, ?string $or
     }
     if ($action === 'scope' && $state === 'scope' && ($result['company'] ?? null) === $body['company']) {
         $keys = ['state', 'company', 'roles', 'connections', 'providers', 'agents', 'native', 'models', 'adapters',
-                 'draftAdapters', 'efforts', 'issues', 'runs'];
+                 'draftAdapters', 'efforts', 'issues', 'runs', 'localModels'];
         $respond(200, ['ok' => true, 'result' => array_intersect_key($result, array_flip($keys))]);
     }
     $states = ['invalid', 'offline', 'connect', 'denied', 'incompatible', 'unsupported', 'blocked',
