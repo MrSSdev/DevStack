@@ -43,6 +43,7 @@ def check_panel(browser, origin, width):
                     "executors": {"model_free": "unknown", "qwen": "unknown", "codex": "unknown"}}
         shell = app_responses()
         stops, grant_changes, unexpected, errors = [], [], [], []
+        directory_reads = []
         read_mode = "missing"
         page.on("pageerror", lambda error: errors.append(str(error)))
 
@@ -79,6 +80,11 @@ def check_panel(browser, origin, width):
                 project["access"] = {"state": "confirmed", "profile": "none"}
                 snapshot["active"]["runs"] = []
                 result = {"state": "confirmed", "project_id": PROJECT, "cap": project["cap"], "drain": "confirmed"}
+            elif (request.method, path) == ("GET", "/api/paperclip/admin/projects"):
+                directory_reads.append(request.url)
+                result = {"state": "ready", "companies": [
+                    {"id": RUNS[i], "name": "Firma", "prefix": prefix, "revision": "c" * 64}
+                    for i, prefix in enumerate(("AAA", "BBB"))]}
             elif path.startswith(("/api/ai/", "/api/paperclip/")):
                 unexpected.append((request.method, path))
                 route.fulfill(status=404, json={"ok": False})
@@ -136,6 +142,33 @@ def check_panel(browser, origin, width):
         snapshot["integration"]["channel"] = "recent"
         expect(connection).to_contain_text("Kanał ostatnio potwierdzony")
         expect(integration.get_by_role("status", name="Gotowość modeli")).to_have_count(0)
+        help_toggle = integration.get_by_text("Połączenia z modelami w Paperclip", exact=True)
+        personal = integration.get_by_role("link", name="Połącz osobistą subskrypcję OpenAI")
+        catalog = integration.get_by_role("link", name="Dostawcy modeli w Paperclip")
+        expect(personal).not_to_be_visible()
+        assert not directory_reads
+        help_toggle.click()
+        selection = integration.get_by_role("combobox", name="Organizacja Paperclip")
+        expect(selection).to_have_value("")
+        expect(personal).to_have_count(0)
+        expect(catalog).to_have_count(0)
+        selection.select_option(label="Firma · BBB")
+        expect(catalog).to_have_attribute("href", "https://paperclip.local/BBB/apps/category/ai")
+        expect(catalog).to_have_attribute("target", "_blank")
+        expect(catalog).to_have_attribute("rel", "noopener noreferrer")
+        expect(personal).to_have_attribute("href", "https://paperclip.local/BBB/apps/connect?source=openai&identity=user")
+        expect(personal).to_have_attribute("target", "_blank")
+        expect(integration.get_by_text("Change → Just agents I pick", exact=True)).to_be_visible()
+        assert len(directory_reads) == 1
+        expect(personal).to_have_attribute("rel", "noopener noreferrer")
+        selection.select_option(label="Firma · AAA")
+        expect(catalog).to_have_attribute("href", "https://paperclip.local/AAA/apps/category/ai")
+        expect(personal).to_have_attribute("href", "https://paperclip.local/AAA/apps/connect?source=openai&identity=user")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        selection.select_option(value="")
+        expect(catalog).to_have_count(0)
+        expect(personal).to_have_count(0)
+        help_toggle.click()
         expect(integration.get_by_text("Brak aktywnych sesji", exact=True)).to_be_visible()
         expect(stop).to_have_count(0)
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
