@@ -1,8 +1,16 @@
 name: Bubblewrap LTS backport experiment
 
 on:
+  workflow_call:
+    inputs:
+      verification_only:
+        type: boolean
+        default: false
+      component:
+        type: string
+        default: both
   pull_request:
-    branches: [main, main-dot]
+    branches: [main-dot]
     paths:
       - 'tests/bubblewrap-backport-ci.sh'
       - 'tests/verify-ci-revision.sh'
@@ -70,7 +78,7 @@ on:
         type: boolean
         default: false
   push:
-    branches: [main, main-dot]
+    branches: [main-dot]
 
 permissions:
   contents: read
@@ -85,7 +93,7 @@ env:
 
 jobs:
   backport:
-    if: github.repository == 'MrSSdev/DevStack' || github.event_name == 'workflow_dispatch'
+    if: inputs.component != 'programmer' && (github.repository == 'MrSSdev/DevStack' || github.event_name == 'workflow_dispatch')
     name: Authenticated source rebuild on Ubuntu 26.04 amd64
     runs-on: ubuntu-26.04
     timeout-minutes: 45
@@ -142,7 +150,7 @@ jobs:
 
   programmer:
     if: >-
-      github.repository == 'MrSSdev/DevStack' &&
+      inputs.component != 'backport' && github.repository == 'MrSSdev/DevStack' &&
       ((github.event_name == 'pull_request' && (github.base_ref == 'main' || github.base_ref == 'main-dot')) ||
        ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
         (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/main-dot')))

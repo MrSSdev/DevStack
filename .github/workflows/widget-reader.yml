@@ -4,7 +4,7 @@ on:
   push:
     branches: [test/windows-local-notifications]
   pull_request:
-    branches: ['**', '!main-dot']
+    branches: ['**', '!main', '!main-dot']
     paths:
       - 'windows/widgets/services/**'
       - 'windows/widgets/scripts/Test-DevStackReaderSystemd.py'

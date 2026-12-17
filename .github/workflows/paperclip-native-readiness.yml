@@ -1,25 +1,7 @@
 name: Paperclip native Runner readiness
 
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - '.github/workflows/paperclip-native-readiness.yml'
-      - 'integrations/paperclip/**'
-      - 'daemon/paperclip_native_*.py'
-      - 'daemon/project_executor_sessions.py'
-      - 'tests/test_paperclip_native_*.py'
-      - 'tests/fixtures/paperclip-pc01/owner-recovery-entrypoint.py'
-      - 'tests/test_native_provider_reservation.py'
-      - 'tests/fixtures/paperclip-pc01/projectless-owner-fixture.py'
-      - 'tests/fixtures/paperclip-pc01/executor-ci-dependencies.sh'
-      - 'tests/fixtures/paperclip-pc01/standard-ro-app.py'
-      - 'tests/fixtures/paperclip-pc01/standard_ro.rs'
-      - 'tests/fixtures/paperclip-pc01/native-php-login*'
-      - 'tests/fixtures/paperclip-pc01/native-watchdog-ci.py'
-      - 'tests/fixtures/paperclip-pc01/mariadb-socket-boundary.py'
-      - 'tests/fixtures/paperclip-pc01/paperclip-browser-domain*'
-      - 'tests/fixtures/paperclip-pc01/maintenance-startup*'
+  workflow_call:
 
 permissions:
   contents: read

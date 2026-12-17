@@ -2,9 +2,9 @@ name: Windows local notification launcher (branch verification)
 
 on:
   push:
-    branches: [main, main-dot]
+    branches: [main-dot]
   pull_request:
-    branches: [main, main-dot]
+    branches: [main-dot]
     paths:
       - 'windows/*notification*'
       - 'windows/windows-layout*.ps1'

@@ -1,0 +1,132 @@
+name: DevStack checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: Full release SHA on main
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  scope:
+    name: Select change and release tests
+    uses: ./.github/workflows/select-tests.yml
+    with:
+      expected_sha: ${{ inputs.expected_sha || '' }}
+
+  ci:
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.suites), 'ci')
+    uses: ./.github/workflows/ci.yml
+
+  tools:
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.suites), 'tools')
+    uses: ./.github/workflows/devstack-tools.yml
+
+  browser:
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.suites), 'browser') || contains(fromJSON(needs.scope.outputs.suites), 'browser-tools')
+    uses: ./.github/workflows/browser.yml
+    with:
+      tools_only: ${{ contains(fromJSON(needs.scope.outputs.suites), 'browser-tools') && !contains(fromJSON(needs.scope.outputs.suites), 'browser') }}
+
+  laravel:
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.suites), 'laravel')
+    uses: ./.github/workflows/laravel-installer.yml
+
+  mailpit:
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.suites), 'mailpit')
+    uses: ./.github/workflows/mailpit.yml
+
+  services:
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.suites), 'services')
+    uses: ./.github/workflows/optional-services.yml
+
+  core:
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.suites), 'core')
+    uses: ./.github/workflows/final-cloud-acceptance.yml
+
+  programmer:
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.suites), 'programmer')
+    uses: ./.github/workflows/bubblewrap-backport.yml
+    with:
+      component: ${{ github.event_name == 'workflow_dispatch' && 'both' || 'programmer' }}
+      verification_only: true
+
+  isolation:
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.suites), 'isolation')
+    uses: ./.github/workflows/project-isolation.yml
+
+  runtime:
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.suites), 'runtime')
+    uses: ./.github/workflows/project-runtime.yml
+
+  reader:
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.suites), 'reader')
+    uses: ./.github/workflows/widget-reader.yml
+
+  widgets:
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.suites), 'widgets')
+    uses: ./.github/workflows/widgets.yml
+    with:
+      validate_first_install: true
+
+  telemetry:
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.suites), 'widgets')
+    uses: ./.github/workflows/widgets-installer.yml
+
+  source:
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.suites), 'source')
+    uses: ./.github/workflows/widgets-source.yml
+    with:
+      verification_only: true
+
+  layout:
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.suites), 'layout')
+    uses: ./.github/workflows/windows-component-layout.yml
+
+  notifications:
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.suites), 'notifications')
+    uses: ./.github/workflows/windows-local-notifications.yml
+    with:
+      verification_only: true
+
+  fresh:
+    needs: scope
+    if: github.event_name == 'pull_request' && contains(fromJSON(needs.scope.outputs.suites), 'fresh')
+    uses: ./.github/workflows/paperclip-fresh.yml
+
+  native:
+    needs: scope
+    if: github.event_name == 'pull_request' && contains(fromJSON(needs.scope.outputs.suites), 'native')
+    uses: ./.github/workflows/paperclip-native-readiness.yml
+
+  pc01:
+    needs: scope
+    if: github.event_name == 'pull_request' && contains(fromJSON(needs.scope.outputs.suites), 'pc01')
+    uses: ./.github/workflows/paperclip-pc01-installed.yml

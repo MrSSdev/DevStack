@@ -3,29 +3,12 @@ name: DevStack browser and real mailbox
 on:
   push:
     branches: [test/windows-local-notifications]
-  pull_request:
-    branches: [main]
-    paths:
-      - 'frontend/**'
-      - 'backend/**'
-      - 'daemon/**'
-      - 'scripts/install.sh'
-      - 'scripts/core-release.py'
-      - 'scripts/read-windows-widgets.ps1'
-      - 'scripts/apply-update.sh'
-      - 'scripts/update.sh'
-      - 'scripts/devstack-notifications.service'
-      - 'scripts/devstack-notifications.timer'
-      - 'scripts/notifications-worker.php'
-      - 'scripts/install-mailpit.sh'
-      - 'tests/noble-fixture-apt.sh'
-      - 'tests/browser-smoke.py'
-      - 'tests/extensions-browser-smoke.py'
-      - 'extensions/devstack-tools/**'
-      - 'tests/windows-notification-systemd-smoke.py'
-      - '.github/workflows/browser.yml'
   workflow_dispatch:
   workflow_call:
+    inputs:
+      tools_only:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -66,7 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [tools, projects, mail, pwa, notifications, platform, isolated-mariadb]
+        group: ${{ fromJSON(inputs.tools_only && '["tools"]' || '["tools","projects","mail","pwa","notifications","platform","isolated-mariadb"]') }}
     steps:
       - uses: actions/checkout@v4
         with:

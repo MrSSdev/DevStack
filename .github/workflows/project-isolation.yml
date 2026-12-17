@@ -1,13 +1,14 @@
 name: DevStack project isolation probe
 
 on:
+  workflow_call:
   pull_request:
-    branches: [main, main-dot]
+    branches: [main-dot]
     paths:
       - 'tests/project-sandbox-probe.sh'
       - '.github/workflows/project-isolation.yml'
   push:
-    branches: [main, main-dot]
+    branches: [main-dot]
   workflow_dispatch:
 
 permissions:

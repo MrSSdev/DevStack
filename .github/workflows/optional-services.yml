@@ -1,8 +1,9 @@
 name: DevStack optional project services
 
 on:
+  workflow_call:
   pull_request:
-    branches: [main, main-dot]
+    branches: [main-dot]
     paths:
       - 'daemon/**'
       - 'backend/**'
@@ -14,7 +15,7 @@ on:
       - 'tests/mariadb-backup-smoke.py'
       - '.github/workflows/optional-services.yml'
   push:
-    branches: [main, main-dot]
+    branches: [main-dot]
   workflow_dispatch:
 
 permissions:

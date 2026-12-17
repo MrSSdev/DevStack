@@ -2,7 +2,7 @@ name: Official Laravel Installer smoke test (branch verification)
 
 on:
   push:
-    branches: [main, main-dot]
+    branches: [main-dot]
   pull_request:
     branches: [main-dot]
     paths:

@@ -103,7 +103,8 @@ trap 'echo rollback; exit 19' ERR INT TERM
     def test_pre_database_inventory_is_only_valid_for_pinned_predecessor(self):
         base = self.snapshot(1)
         tree = base / 'installed'
-        for name in ('daemon/project_removal.py', 'scripts/project_db.py', 'scripts/cleanup-failed-db.py'):
+        for name in ('daemon/project_removal.py', 'scripts/project_db.py', 'scripts/cleanup-failed-db.py',
+                     'daemon/paperclip_agent_setup.py'):
             (tree / name).unlink()
         self.commit(base, result='warning')
         record = tree / 'core-release.json'
@@ -112,6 +113,27 @@ trap 'echo rollback; exit 19' ERR INT TERM
         self.commit(base, result='warning')
         self.rotation = self.rotation.replace('dde93f08b814f1c0c32e398a58f8f711fda8a6de8281e5a16a31aed7d52e83fa',
                                               hashlib.sha256((tree / 'scripts/core-release.py').read_bytes()).hexdigest())
+        self.commit(base)
+        self.assertTrue(self.marker.is_file())
+
+    def test_pre_agent_setup_inventory_requires_exact_release_and_payload(self):
+        base = self.snapshot(1)
+        tree = base / 'installed'
+        helper = tree / 'daemon/paperclip_agent_setup.py'
+        helper.unlink()
+        record = tree / 'core-release.json'
+        info = json.loads(record.read_text())
+        # Current releases may never omit the helper.
+        record.write_text(json.dumps({**info, 'revision': '917b550af8d9e8237d383bb9cfeab919d1648711'}))
+        self.commit(base, result='warning')
+        record.write_text(json.dumps({**info, 'revision': 'fb2f4539399b6d1fcbe3601ac019976f8a9615de'}))
+        self.commit(base, result='warning')
+        self.rotation = self.rotation.replace('73f2eccaf8e289bd79faaa2982401474b887ae6d9e900aa88c998bda22d3f389',
+                                              hashlib.sha256((tree / 'scripts/core-release.py').read_bytes()).hexdigest())
+        helper.write_text('unexpected')
+        self.commit(base, result='warning')
+        helper.unlink()
+        self.assertFalse(self.marker.exists())
         self.commit(base)
         self.assertTrue(self.marker.is_file())
 

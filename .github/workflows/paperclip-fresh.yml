@@ -1,32 +1,7 @@
 name: Fresh Core, Tools and local Paperclip
 
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - '.github/workflows/paperclip-fresh.yml'
-      - 'tests/fixtures/paperclip-pc01/fresh-install.py'
-      - 'tests/fixtures/paperclip-pc01/executor-ci-dependencies.sh'
-      - 'tests/bubblewrap_backport_*.py'
-      - 'tests/verify-ci-revision.sh'
-      - 'extensions/devstack-tools/**'
-      - 'integrations/paperclip/**'
-      - 'scripts/*paperclip*'
-      - 'scripts/install.sh'
-      - 'scripts/install-browser-local.sh'
-      - 'scripts/build-frontend.sh'
-      - 'scripts/configure-auth.php'
-      - 'scripts/set-password.php'
-      - 'scripts/core-release.py'
-      - 'daemon/paperclip_*.py'
-      - 'daemon/devstackd.py'
-      - 'daemon/panel_domains.py'
-      - 'daemon/panel_routing.py'
-      - 'daemon/project_pilot.py'
-      - 'daemon/project_executor_sessions.py'
-      - 'backend/paperclip-admin.php'
-      - 'backend/security.php'
-      - 'backend/public/index.php'
+  workflow_call:
   workflow_dispatch:
 
 permissions:

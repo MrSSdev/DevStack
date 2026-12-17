@@ -1,8 +1,9 @@
 name: Final installed Core acceptance
 
 on:
+  workflow_call:
   pull_request:
-    branches: [main, main-dot]
+    branches: [main-dot]
     paths:
       - '.github/workflows/final-cloud-acceptance.yml'
       - 'tests/final-cloud-*'
@@ -11,9 +12,8 @@ on:
       - 'scripts/update.sh'
       - 'scripts/apply-update.sh'
       - 'scripts/core-release.py'
-  # Every integrated SHA requires both installed scenarios.
   push:
-    branches: [main, main-dot]
+    branches: [main-dot]
 
 permissions:
   contents: read
@@ -46,7 +46,7 @@ jobs:
       - name: Verify the immutable event checkout
         shell: bash
         env:
-          REVISION_MODE: ${{ github.event_name == 'pull_request' && 'candidate' || 'integrated' }}
+          REVISION_MODE: ${{ github.event_name == 'pull_request' && 'candidate' || github.event_name == 'workflow_dispatch' && 'manual' || 'integrated' }}
         run: |
           git merge-base --is-ancestor "$CORE_PREVIOUS" "$CORE_TARGET"
           mkdir "$RUNNER_TEMP/core-evidence"
