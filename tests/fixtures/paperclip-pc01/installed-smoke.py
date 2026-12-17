@@ -958,15 +958,14 @@ with registry_lock():
         groups = [Path('/sys/fs/cgroup/system.slice') / unit for unit in (worker_unit, browser_unit)]
         assert all('populated 1' in (group / 'cgroup.events').read_text().splitlines() for group in groups)
         assert not self.paperclip.receipts(issue, run, self.agent)
-        self.paperclip.cancel(run)
-        until(lambda: all(not group.exists() for group in groups), 'independent worker and companion drain', 12)
+        observed = self.cancel_and_wait(run, groups)
         assert self.paperclip.settled(issue, run)['status'] == 'cancelled'
-        assert self.status()['state'] == 'authorized'
         self.settlement(sid, run, 'authorized', 'stopped')
         verify_drain(sid, f'/system.slice/{worker_unit}')
         assert not self.paperclip.receipts(issue, run, self.agent)
         self.record(name, issue=issue, run=run, session=sid, chromium_opened=True, paperclip_cancelled=True,
-                    worker_drained=True, companion_drained=True, devstack_outcome='stopped', observed_browser=True)
+                    worker_drained=True, companion_drained=True, devstack_outcome='stopped', observed_browser=True,
+                    **observed)
 
     def browser_workload(self):
         (self.root / 'public/paperclip-browser.html').write_text(
@@ -1567,8 +1566,8 @@ with registry_lock():
             write_config(temporary, json.dumps(policy))
             admin('mv', '-T', temporary, POLICY)
 
-    def cancel(self):
-        issue, run, cgroup = self.arm('cancel')
+    def cancel_and_wait(self, run, groups):
+        assert groups
         requested = time.monotonic()
         self.paperclip.cancel(run)
         observed = {}
@@ -1597,7 +1596,7 @@ else:
         def independently_settled():
             nonlocal receipt
             now = time.monotonic()
-            if 'worker_drained_ms' not in observed and not Path('/sys/fs/cgroup' + cgroup).exists():
+            if 'worker_drained_ms' not in observed and all(not group.exists() for group in groups):
                 observed['worker_drained_ms'] = round((now - requested) * 1000)
             if 'paperclip_cancelled_ms' not in observed:
                 row = self.paperclip.request('heartbeat-runs/' + run)
@@ -1622,6 +1621,11 @@ else:
         status = self.status()
         scope = ('session_id', 'project_id', 'agent_id', 'profile', 'generation', 'state')
         assert tuple(status[key] for key in scope) == tuple(receipt[key] for key in scope)
+        return observed
+
+    def cancel(self):
+        issue, run, cgroup = self.arm('cancel')
+        observed = self.cancel_and_wait(run, [Path('/sys/fs/cgroup' + cgroup)])
         self.release()
         assert not (self.root / CONTROL_FILES[2]).exists()
         verify_drain(self.session, cgroup)
