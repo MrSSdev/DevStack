@@ -52,6 +52,7 @@ jobs:
           php tests/php-security.php
           php tests/php-paperclip-owner-recovery.php
           php tests/php-paperclip-stop.php
+          php tests/php-paperclip-add-qwen.php
           php tests/php-versions.php
           php tests/php-mail-preview.php
           php tests/php-notifications.php

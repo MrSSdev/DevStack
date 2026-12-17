@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Play, RefreshCw, Square } from 'lucide-react'
 import { PageHeader } from './page-header'
+import { QwenPaperclip } from './qwen-paperclip'
 import { Button } from './ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from './ui/card'
 import { StateBadge } from './ai-panel/panel-state'
@@ -52,8 +53,11 @@ export function QwenView({ csrf }: { csrf: string }) {
     } finally { setPending(false) }
   }
   return <div className="space-y-3">
-    <PageHeader title="Qwen" actions={<Button type="button" size="sm" variant="outline" disabled={pending}
-      onClick={() => setRevision(n => n + 1)}><RefreshCw />Odśwież</Button>} />
+    <PageHeader title="Qwen" actions={<>
+      <QwenPaperclip csrf={csrf} />
+      <Button type="button" size="sm" variant="outline" disabled={pending}
+        onClick={() => setRevision(n => n + 1)}><RefreshCw />Odśwież</Button>
+    </>} />
     <Card>
       <CardHeader><CardTitle>Model lokalny</CardTitle></CardHeader>
       <CardContent className="space-y-3 text-sm">

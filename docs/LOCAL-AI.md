@@ -72,6 +72,28 @@ prepares the Process socket and service override. It never installs or starts
 the Windows model. An existing installation that already has the confirmed
 Qwen socket needs no change.
 
+### Add Qwen to an organization
+
+Create the organization in Paperclip first. Sign in to DevStack with the
+administrator password, open **Rozszerzenia → Qwen → Dodaj Qwen w Paperclip**,
+choose the organization by name and prefix, then use **Potwierdź dodanie**.
+The enrolled Paperclip administrator must be an active owner of that
+organization. Check **Otwórz Paperclip** for preparation status or a pending
+approval. The pinned wizard marks Process unavailable and the import path
+does not preserve its explicit Local selection. This single action calls
+Paperclip's official agent hire endpoint with Local and the fixed wrapper
+below. It leaves the instance default, projects and existing agents intact.
+Paperclip applies its own internal permissions. Scheduled heartbeat is off.
+Adding the agent does not start llama.cpp, assign a task or grant access.
+
+Manage the agent and initiate work in Paperclip. Start the model separately
+in DevStack when needed. If a request is interrupted, check agents and
+approvals before retrying. An existing matching agent is recognized without
+changing it. See [unconfirmed hires](PAPERCLIP-ADMIN.md#unconfirmed-qwen-hires)
+if no result appears.
+
+### Legacy installation and Process configuration
+
 When migrating a legacy pilot, an administrator must first verify that the
 previous disposable Process pilot is offline, its socket is unused and
 Paperclip runs as the dedicated `paperclip-sdk-check` service user. During

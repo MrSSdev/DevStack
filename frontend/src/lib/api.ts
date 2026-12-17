@@ -16,6 +16,7 @@ export const localPostPaths = [
   databaseOwnerPath,
   '/api/reveal',
   paperclipOwnerRecoveryPath, // Sensitive fields never enter operation notices.
+  '/api/paperclip/admin/add-qwen', // The dialog distinguishes approval and unconfirmed outcomes.
   '/api/notifications/poll',
   '/api/notifications/leave',
   '/api/notifications/ack',
