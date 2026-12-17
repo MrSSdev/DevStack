@@ -211,3 +211,55 @@ panel keeps framework operations disabled until a local administrator opts in
 using the command in [Security](../SECURITY.md). Existing authenticated
 installations do not need this step. The policy is stored under /etc/devstack,
 not in the versioned source or the browser, so subsequent updates retain it.
+
+### Native provider for Beta 1
+
+Use this procedure only on an enrolled two-channel installation using
+the pinned local Native package. New installations include the updated
+driver. Keep a verified backup of Core, project files and databases,
+Paperclip data and the protected provider directory. Record mapped
+projects and their exact profiles and services. Drain work and close
+Paperclip admission before updating. Confirm no active sessions. Release
+idle permits through the session controller for the update, preserving
+the recorded access settings. Do not remove mappings or re-enroll agents.
+
+Update Core at the verified SHA above. Wait for the updater to finish.
+Keep DevStack admission closed and allow the separate Paperclip idle
+maintenance window to end. TLS, Paperclip, its database, devstackd and the
+Native socket must be running. For an existing pre-beta provider,
+verify the Beta 1 Native artifact against the release checksums, extract
+it into an empty directory and run the following there. The Python helper
+must match the reviewed release. Stage only those three files.
+
+```bash
+sudo install -d -o root -g root -m 0700 /opt/devstack-paperclip-upgrade
+sudo install -o root -g root -m 0600 upgrade_provider.py worker.js manifest.js /opt/devstack-paperclip-upgrade/
+cd /opt
+sudo /usr/bin/python3 -ISB /opt/devstack-paperclip-upgrade/upgrade_provider.py check
+sudo /usr/bin/python3 -ISB /opt/devstack-paperclip-upgrade/upgrade_provider.py install
+sudo /usr/bin/python3 -ISB /opt/devstack-paperclip-upgrade/upgrade_provider.py check
+```
+
+Install only when the first check reports the previous provider without
+a fresh workspace version. Expect version 1 and two idle channels after
+installation. The helper verifies the existing local registration, saves
+the previous pair under `/var/backups/devstack/paperclip-provider-before-beta1`
+and requests one local plugin upgrade. Paperclip's stored manifest and
+worker health are required. The server bundle, identities, Runner and
+connection settings stay in place. Reopen admission and verify the
+original access settings and restored grants before starting a task.
+
+If activation is unconfirmed keep admission closed. Check for an operation
+still in progress. Once idle, restore the pinned pair **before** rolling
+back Core. Never uninstall the provider, erase Paperclip data or repeat
+an uncertain write. The restore action also handles an activation error.
+
+```bash
+sudo /usr/bin/python3 -ISB /opt/devstack-paperclip-upgrade/upgrade_provider.py restore
+sudo /usr/bin/python3 -ISB /opt/devstack-paperclip-upgrade/upgrade_provider.py check
+```
+
+Expect the previous provider without a fresh workspace version and both
+channels. Preserve fresh attempts and their receipts. Use the reviewed
+[Core recovery process](BACKUP-RESTORE.md) for the corresponding previous
+release. Check the original project and account state before reopening.

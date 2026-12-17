@@ -1868,10 +1868,10 @@ index 00000000..cdd725e8
 +}
 diff --git a/packages/plugins/sandbox-providers/devstack-native/src/lifecycle.ts b/packages/plugins/sandbox-providers/devstack-native/src/lifecycle.ts
 new file mode 100644
-index 00000000..98c484e7
+index 00000000..eeceda21
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/devstack-native/src/lifecycle.ts
-@@ -0,0 +1,458 @@
+@@ -0,0 +1,473 @@
 +import { createHash } from "node:crypto";
 +import { definePlugin } from "@paperclipai/plugin-sdk";
 +import type {
@@ -1936,7 +1936,14 @@ index 00000000..98c484e7
 +  return identity.leaseId;
 +}
 +
++type Fresh = NonNullable<PluginEnvironmentTaskParams["fresh"]>;
++
++export function workspaceKey(fresh?: Fresh) {
++  return fresh ? JSON.stringify([fresh.attemptId, fresh.sourceRunId, fresh.previousWorkspaceId]) : undefined;
++}
++
 +interface Preparation {
++  workspaceKey?: string;
 +  projectId: string | null;
 +  identity: Identity;
 +  accountIdentity: string;
@@ -1959,7 +1966,7 @@ index 00000000..98c484e7
 +  readonly prepared: Readonly<Preparation> | null;
 +  /** Attest the registered project's current grant before returning. */
 +  prepare(projectId: string | null, requirements: PluginEnvironmentRunnerLaunchRequirements,
-+    accountIdentity: string): Promise<PluginEnvironmentPreparedLaunch>;
++    accountIdentity: string, fresh?: Fresh): Promise<PluginEnvironmentPreparedLaunch>;
 +  /** Check the same grant again and retain the exact reservation before calling
 +   * authorize. Consume the result once at the protected launch gate. */
 +  submit(input: { gate: Start; identity: Identity; ticket: string; launch: NonNullable<Submit["launch"]>;
@@ -2019,9 +2026,16 @@ index 00000000..98c484e7
 +
 +function projectSelected(params: PluginEnvironmentTaskParams, projectIds: string[]) {
 +  if (!projectIds.length && !params.projectIds.length && !params.fresh && !params.workspace) return null;
++  const fresh = params.fresh;
++  if (fresh && (params.workspace || !UUID.test(fresh.attemptId) || !UUID.test(fresh.sourceRunId)
++      || (fresh.previousWorkspaceId !== null && !UUID.test(fresh.previousWorkspaceId))
++      || fresh.previousWorkspaceId === fresh.attemptId || fresh.sourceRunId === params.runId
++      || !Array.isArray(fresh.recoverySnapshots) || fresh.recoverySnapshots.length !== 0)) {
++    throw new Error("DevStack fresh checkout requires a distinct attempt without recovery archives");
++  }
 +  const projectId = projectIds[0];
 +  if (projectIds.length !== 1 || !projectId || !UUID.test(projectId)
-+      || params.projectIds.length !== 1 || params.projectIds[0] !== projectId || params.fresh) {
++      || params.projectIds.length !== 1 || params.projectIds[0] !== projectId) {
 +    throw new Error("DevStack requires one registered project");
 +  }
 +  return projectId;
@@ -2236,7 +2250,7 @@ index 00000000..98c484e7
 +      switch (operation.kind) {
 +        case "describe":
 +          return { kind: "description", taskId, runner: installed.runner,
-+            launchPreparationVersion: 1, projectAuthCheckVersion: 1 };
++            freshWorkspaceVersion: 1, launchPreparationVersion: 1, projectAuthCheckVersion: 1 };
 +        case "prepare": {
 +          const projectId = projectSelected(params, operation.projectIds);
 +          if (operation.requirements.provider !== "codex"
@@ -2248,7 +2262,7 @@ index 00000000..98c484e7
 +          if (!managedIdentity(operation.accountIdentity)) {
 +            throw new Error("DevStack requires a selected managed Codex subscription");
 +          }
-+          const launch = await task.prepare(projectId, operation.requirements, operation.accountIdentity);
++          const launch = await task.prepare(projectId, operation.requirements, operation.accountIdentity, params.fresh);
 +          return { kind: "prepared", taskId, launch, projectAuthChecked: true };
 +        }
 +        case "submit": {
@@ -2265,7 +2279,8 @@ index 00000000..98c484e7
 +          const projectId = projectSelected(params, operation.projectIds);
 +          const identity = { runnerInstanceId: runner.runnerId, environmentLeaseId: runner.leaseId, runId: runner.runId,
 +            normalizedSessionId: runner.sessionId, turnId: runner.turnId, itemId: runner.itemId };
-+          if (!prepared || prepared.projectId !== projectId || !sameIdentity(prepared.identity, identity)
++          if (!prepared || prepared.workspaceKey !== workspaceKey(params.fresh)
++              || prepared.projectId !== projectId || !sameIdentity(prepared.identity, identity)
 +              || prepared.launch.configurationId !== operation.preparedLaunchId
 +              || operation.configuredEnvironment !== undefined
 +              || launch.runnerDigest !== installed.runner.digest || launch.runnerVersion !== installed.runner.version
@@ -2332,10 +2347,10 @@ index 00000000..98c484e7
 +}
 diff --git a/packages/plugins/sandbox-providers/devstack-native/src/manifest.ts b/packages/plugins/sandbox-providers/devstack-native/src/manifest.ts
 new file mode 100644
-index 00000000..6d9f132d
+index 00000000..f230ec0e
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/devstack-native/src/manifest.ts
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,36 @@
 +import type { PaperclipPluginManifestV1 } from "@paperclipai/plugin-sdk";
 +
 +export const DRIVER_KEY = "devstack-native";
@@ -2364,6 +2379,7 @@ index 00000000..6d9f132d
 +    kind: "environment_driver",
 +    displayName: "DevStack Native",
 +    supportsTasks: true,
++    freshWorkspaceVersion: 1,
 +    taskStartAuthorizationVersion: 1,
 +    taskReadinessVersion: 1,
 +    configSchema: { type: "object", properties: {}, additionalProperties: false },
@@ -2373,16 +2389,16 @@ index 00000000..6d9f132d
 +export default manifest;
 diff --git a/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts b/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts
 new file mode 100644
-index 00000000..1129a3a9
+index 00000000..877a14b5
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/devstack-native/src/owner-channel.ts
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,292 @@
 +import { Socket } from "node:net";
 +import type { PluginEnvironmentPreparedLaunch, PluginEnvironmentRunnerLaunchRequirements, PluginRunnerQualification,
 +  PluginRunnerQualificationResult } from "@paperclipai/plugin-sdk";
 +import { createRunnerProviderLaunch, parseNativeRuntimeContext, runnerLaunchRequirementsDigest,
 +  type RunnerProviderLaunchRequirements } from "@paperclipai/paperclip-runner";
-+import { validTaskExpiry, type ProtectedRunnerOwner, type ProtectedRunnerTask } from "./lifecycle.js";
++import { workspaceKey, validTaskExpiry, type ProtectedRunnerOwner, type ProtectedRunnerTask } from "./lifecycle.js";
 +
 +const FRAME_BYTES = 256 * 1024;
 +const TIMEOUT_MS = 13_000;
@@ -2392,7 +2408,7 @@ index 00000000..1129a3a9
 +type Scope = ProtectedRunnerTask["scope"];
 +type Artifact = ProtectedRunnerOwner["runner"];
 +type PreparedPaths = { configurationId: string; home: string; codexHome: string; state: string; cwd: string; command: string;
-+  toolSkills?: string[] };
++  toolSkills?: string[]; workspaceKey?: string };
 +
 +function unavailable() {
 +  return new Error("DevStack protected Runner handoff is unavailable");
@@ -2600,7 +2616,8 @@ index 00000000..1129a3a9
 +    return this.owner.request<Result>(op, { ...params, taskId: this.id }, TIMEOUT_MS, this.socket);
 +  }
 +
-+  async prepare(projectId: string | null, requirements: PluginEnvironmentRunnerLaunchRequirements, accountIdentity: string): Promise<PluginEnvironmentPreparedLaunch> {
++  async prepare(projectId: string | null, requirements: PluginEnvironmentRunnerLaunchRequirements, accountIdentity: string,
++    fresh?: Parameters<ProtectedRunnerTask["prepare"]>[3]): Promise<PluginEnvironmentPreparedLaunch> {
 +    if (requirements.provider !== "codex" || Object.keys(requirements.settings).some(key =>
 +      key !== "disableCodexWebSearch" && key !== "disableCodexProjectInstructions")) throw unavailable();
 +    const nativeRequirements: RunnerProviderLaunchRequirements = { ...requirements, provider: "codex",
@@ -2609,7 +2626,9 @@ index 00000000..1129a3a9
 +      runtimeContext: requirements.runtimeContext ? parseNativeRuntimeContext(requirements.runtimeContext) : null,
 +    };
 +    const paths = await this.#call<PreparedPaths>("prepare", { projectId, identity: requirements.identity,
-+      accountIdentity, readOnly: requirements.readOnly });
++      accountIdentity, readOnly: requirements.readOnly, ...(fresh ? { fresh } : {}) });
++    // Old owners must never mount the primary directory for a fresh attempt.
++    if (paths.workspaceKey !== workspaceKey(fresh)) throw unavailable();
 +    const provider = createRunnerProviderLaunch(nativeRequirements, {
 +      options: { homeMode: "preconfigured", externallySandboxed: true, runnerFilesystemRoot: paths.home,
 +        environment: { HOME: paths.home, CODEX_HOME: paths.codexHome, PAPERCLIP_RUNNER_HOME_MODE: "preconfigured" },
@@ -2633,9 +2652,13 @@ index 00000000..1129a3a9
 +        "Mail: read /opt/devstack-tools/skills/devstack-mail/SKILL.md. Use only this session's private Mailpit.");
 +      provider.instructions += "\n\n" + hints.join("\n");
 +    }
++    if (fresh) {
++      if (typeof provider.instructions !== "string") throw unavailable();
++      provider.instructions += "\n\nThis retry uses a separate copy of the registered checkout. Inspect current state before changing it. Do not replay completed work. Hosting and external services are not snapshots. Report changes for review.";
++    }
 +    const launch = { configurationId: paths.configurationId,
 +      requirementsDigest: runnerLaunchRequirementsDigest(nativeRequirements), provider };
-+    this.prepared = { projectId, identity: requirements.identity, accountIdentity, readOnly: requirements.readOnly, launch };
++    this.prepared = { projectId, workspaceKey: paths.workspaceKey, identity: requirements.identity, accountIdentity, readOnly: requirements.readOnly, launch };
 +    return launch;
 +  }
 +
@@ -2734,10 +2757,10 @@ index 00000000..4038a9dd
 +runWorker(createDevStackNativePlugin(owner, secondary, () => dual), import.meta.url);
 diff --git a/packages/plugins/sandbox-providers/devstack-native/test/lifecycle.test.mjs b/packages/plugins/sandbox-providers/devstack-native/test/lifecycle.test.mjs
 new file mode 100644
-index 00000000..747d5af9
+index 00000000..315c3266
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/devstack-native/test/lifecycle.test.mjs
-@@ -0,0 +1,357 @@
+@@ -0,0 +1,375 @@
 +import assert from "node:assert/strict";
 +import { createHash, randomUUID } from "node:crypto";
 +import { mkdtemp, rm } from "node:fs/promises";
@@ -2754,7 +2777,7 @@ index 00000000..747d5af9
 +  tokens: { id_token: "fixture-id", access_token: marker, refresh_token: "fixture-refresh", account_id: "fixture-seat" },
 +}) });
 +
-+async function installedFixture(t, { authorize = async () => true, readOnly = false, chat = false, probeOnly = false } = {}) {
++async function installedFixture(t, { authorize = async () => true, readOnly = false, chat = false, probeOnly = false, fresh } = {}) {
 +  const tmp = await mkdtemp(join(tmpdir(), "devstack-sdk-owner-"));
 +  t.after(() => rm(tmp, { recursive: true, force: true }));
 +  const module = join(tmp, "worker.mjs");
@@ -2792,12 +2815,13 @@ index 00000000..747d5af9
 +  let completedPostDrainCopyback = false;
 +  const task = {
 +    id: taskId, scope, expiresAt: Date.now() + 15_000, prepared: null,
-+    async prepare(project, requirements, accountIdentity) {
++    async prepare(project, requirements, accountIdentity, received) {
++      assert.deepEqual(received, fresh);
 +      assert.equal(project, projectId);
 +      assert.equal(requirements.model, "synthetic-model");
 +      assert.equal(accountIdentity, "fixture-account");
 +      const launch = { configurationId, requirementsDigest: `sha256:${"c".repeat(64)}`, provider: {} };
-+      this.prepared = { projectId, identity: requirements.identity, accountIdentity, readOnly: requirements.readOnly, launch };
++      this.prepared = { projectId, workspaceKey: received && JSON.stringify([received.attemptId, received.sourceRunId, received.previousWorkspaceId]), identity: requirements.identity, accountIdentity, readOnly: requirements.readOnly, launch };
 +      return launch;
 +    },
 +    async submit(input, approve) {
@@ -2900,7 +2924,7 @@ index 00000000..747d5af9
 +  }
 +  const ready = await call("initialize", { manifest, config: {}, instanceInfo: { instanceId: "synthetic", hostVersion: "1.0.0" }, apiVersion: 1 });
 +  assert.ok(ready.result, JSON.stringify(ready.error));
-+  const base = { ...scope, driverKey: "devstack-native", config: {} };
++  const base = { ...scope, fresh, driverKey: "devstack-native", config: {} };
 +  if (probeOnly) return { calls, scope, disconnect: () => { ownerReady = false; },
 +    probe: patch => call("environmentProbe", { driverKey: base.driverKey, companyId: scope.companyId,
 +      environmentId: scope.environmentId, config: {}, ...patch }) };
@@ -3095,6 +3119,23 @@ index 00000000..747d5af9
 +  assert.equal(f.calls.launches, 0);
 +  assert.equal(f.calls.authorize, 0);
 +});
++
++
++test("fresh task binds the exact attempt through submit, rejects replay and preserves Stop", { timeout: 15000 }, async t => {
++  const fresh = { attemptId: randomUUID(), sourceRunId: randomUUID(), previousWorkspaceId: randomUUID(), recoverySnapshots: [] };
++  const f = await installedFixture(t, { fresh });
++  assert.equal((await f.result({ kind: "describe" })).freshWorkspaceVersion, 1);
++  for (const other of [undefined, { ...fresh, attemptId: randomUUID() }, { ...fresh, sourceRunId: randomUUID() },
++    { ...fresh, previousWorkspaceId: null }, { ...fresh, recoverySnapshots: [{}] }]) {
++    assert.ok((await f.invoke(f.submit, { fresh: other })).error);
++  }
++  assert.equal(f.calls.authorize, 0);
++  assert.equal((await f.result(f.submit)).kind, "accepted");
++  assert.ok((await f.invoke(f.submit)).error);
++  await f.result({ kind: "stop" });
++  assert.equal((await f.result({ kind: "status" })).executionStopped, true);
++  assert.deepEqual(f.calls, { authorize: 1, launches: 1, stops: 1, completes: 0 });
++});
 diff --git a/packages/plugins/sandbox-providers/devstack-native/test/project-id.test.mjs b/packages/plugins/sandbox-providers/devstack-native/test/project-id.test.mjs
 new file mode 100644
 index 00000000..c1970499
@@ -3161,10 +3202,10 @@ index 00000000..c1970499
 +});
 diff --git a/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs b/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs
 new file mode 100644
-index 00000000..ad24e863
+index 00000000..d4464ec0
 --- /dev/null
 +++ b/packages/plugins/sandbox-providers/devstack-native/test/worker.test.mjs
-@@ -0,0 +1,506 @@
+@@ -0,0 +1,512 @@
 +import assert from "node:assert/strict";
 +import { createRunnerProviderLaunch } from "@paperclipai/paperclip-runner";
 +import { spawn } from "node:child_process";
@@ -3257,7 +3298,11 @@ index 00000000..ad24e863
 +test("Agent Chat prepares no checkout, project skills or model-mode override", { timeout: 10000 },
 +  t => checkProtectedWorker(t, false, true));
 +
-+async function checkProtectedWorker(t, readOnly, chat = false) {
++test("fresh attempt reaches the installed protected owner without switching environment", { timeout: 10000 },
++  t => checkProtectedWorker(t, false, false, { attemptId: randomUUID(), sourceRunId: randomUUID(),
++    previousWorkspaceId: randomUUID(), recoverySnapshots: [] }));
++
++async function checkProtectedWorker(t, readOnly, chat = false, fresh) {
 +  const { fork } = await import("node:child_process");
 +  const { mkdtemp, rm } = await import("node:fs/promises");
 +  const { createConnection, createServer } = await import("node:net");
@@ -3317,7 +3362,8 @@ index 00000000..ad24e863
 +  const projectIds = chat ? [] : [projectId];
 +  const identity = { runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(),
 +    runId: scope.runId, normalizedSessionId: randomUUID(), turnId: randomUUID(), itemId: randomUUID() };
-+  const paths = { configurationId: args.creationOperationId + (readOnly || chat ? ":protected-read-only" : ":protected"),
++  const paths = { workspaceKey: fresh && JSON.stringify([fresh.attemptId, fresh.sourceRunId, fresh.previousWorkspaceId]),
++    configurationId: args.creationOperationId + (readOnly || chat ? ":protected-read-only" : ":protected"),
 +    toolSkills: readOnly || chat ? [] : ["devstack-playwright", "devstack-mail"], home, codexHome: join(home, "codex"),
 +    state: join(home, "runner"), cwd: "/workspace", command: "/opt/devstack-pc01-codex/codex" };
 +  const admission = { lifecycleOperationId: randomUUID(), companyId: scope.companyId,
@@ -3340,7 +3386,7 @@ index 00000000..ad24e863
 +    }
 +    if (request.op === "prepare") {
 +      assert.deepEqual(request.params, { taskId: args.creationOperationId, projectId, identity,
-+        accountIdentity: "fixture-selection", readOnly });
++        accountIdentity: "fixture-selection", readOnly, ...(fresh ? { fresh } : {}) });
 +      protectedPeer.write(JSON.stringify({ id: request.id, result: paths }) + "\n");
 +      return;
 +    }
@@ -3381,7 +3427,7 @@ index 00000000..ad24e863
 +  const requirements = { schema: "paperclip.runner.launch-requirements.v1", identity, provider: "codex",
 +    model: "fixture", instructions: "Original Paperclip role", runtimeContext: null, settings: {}, approvalPolicy: "never",
 +    readOnly, preparedConversation: false, includeCollaborationModeInstructions: false };
-+  const prepared = await call("environmentTask", { ...scope, driverKey: args.driverKey, config: {},
++  const prepared = await call("environmentTask", { ...scope, fresh, driverKey: args.driverKey, config: {},
 +    taskId: args.creationOperationId, lease: { providerLeaseId: args.creationOperationId }, projectIds,
 +    operation: { kind: "prepare", projectIds, accountIdentity: "fixture-selection", requirements } });
 +  assert.equal(prepared.result?.kind, "prepared", prepared.error?.message);
@@ -3391,6 +3437,7 @@ index 00000000..ad24e863
 +    operation: { kind: "credentials", accountIdentity: "fixture-selection" } });
 +  assert.equal(empty.result?.credential, null, empty.error?.message);
 +  const { provider } = prepared.result.launch;
++  if (fresh) assert.match(provider.instructions, /separate copy/);
 +  if (readOnly || chat) assert.equal(provider.instructions, requirements.instructions);
 +  else {
 +    assert.ok(provider.instructions.startsWith(requirements.instructions + "\n\n## DevStack"));

@@ -45,7 +45,7 @@ from paperclip_native_lifetime import (Watchdog, lifetime_owner_stopped, owner_i
                                        owner_unit_name, require_lifetime_owner)
 from paperclip_pc01 import (LedgerFull, LedgerUnavailable, NativeTaskAssignment, admission_time_left,
                             company_enrolled, json_object, load_policy, native_enrolled, peer_gone, uuid)
-from project_executor_sessions import (ERRORS, PendingNativeStart, encoded, native_registry_lock,
+from project_executor_sessions import (ERRORS, PendingNativeStart, SessionError, encoded, native_registry_lock,
                                        private_file, replace_private, sync_directory)
 from project_registered_executor import current_boot_id, valid_boot_id
 from project_isolation_preflight import protected_control, protected_parents
@@ -199,18 +199,26 @@ def notice_path(runtime):
 
 def start_refusal_notices():
     rows = []
-    for runtime in (PRIMARY, SECONDARY):
+    for path in (notice_path(PRIMARY), notice_path(SECONDARY), NOTICE_ROOT / 'process-project.json'):
         try:
-            rows.extend(start_refusals(notice_path(runtime)))
+            rows.extend(start_refusals(path))
         except ERRORS:
             continue
-    return rows
+    return sorted(rows, key=lambda row: row['stamp'], reverse=True)[:32]
+
+
+def notify_missing_project(run_id):
+    # Distinct writer from the Native slots, same private notification format.
+    _notify_refusal(NOTICE_ROOT / 'process-project.json', run_id)
 
 
 def notify_missing_start(run_id):
+    _notify_refusal(notice_path(RUNTIME), run_id)
+
+
+def _notify_refusal(path, run_id):
     # Each slot has a single writer. No issue, company, account or run IDs
     # cross the notification boundary. A failed notice cannot block Stop.
-    path = notice_path(RUNTIME)
     try:
         rows = sorted(start_refusals(path), key=lambda row: row['stamp'])
         recent = {row['id']: row['stamp'] for row in rows[-15:]}
@@ -374,7 +382,7 @@ class Allocation:
 
     _instruction_release = None
 
-    def prepare(self, project_id, identity, account_identity, read_only, *, check_channel=None):
+    def prepare(self, project_id, identity, account_identity, read_only, *, check_channel=None, fresh=None):
         self.admission_phase = 'prepare_state'
         if self.stopped.is_set() or self.reservation is not None:
             raise ValueError('Protected preparation is unavailable')
@@ -385,9 +393,15 @@ class Allocation:
                 or any(not isinstance(v, str) or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,159}', v) is None
                        for v in identity.values())):
             raise ValueError('Prepared Runner identity changed')
+        workspace = None
+        if fresh is not None:
+            if (type(fresh) is not dict or set(fresh) != {'attemptId', 'sourceRunId', 'previousWorkspaceId',
+                                                         'recoverySnapshots'} or fresh['recoverySnapshots'] != []):
+                raise ValueError('Unsupported native recovery input')
+            workspace = (fresh['attemptId'], fresh['sourceRunId'], fresh['previousWorkspaceId'])
         row = NativeTaskAssignment(self.scope['companyId'], self.scope['environmentId'], identity['environmentLeaseId'],
                                    self.id, self.scope['runId'], self.scope['issueId'], self.scope['agentId'], project_id,
-                                   read_only=read_only)
+                                   read_only=read_only, fresh=workspace)
         now = time.monotonic()
         deadline = now + OWNER_PREPARE_SECONDS
         if self.lease_deadline_ns is not None:
@@ -406,7 +420,12 @@ class Allocation:
         # Both poll this same channel for Stop or disconnect while waiting.
         with native_registry_lock(deadline, check=check_prepare, check_wait=check_channel) as waited:
             self.admission_phase = 'prepare_grant'
-            _, session, revision = PendingNativeStart.project_grant(row, preparing=True)
+            try:
+                _, session, revision = PendingNativeStart.project_grant(row, preparing=True)
+            except SessionError:
+                if project_id is not None:
+                    notify_missing_start(row.run_id)
+                raise
             row = replace(row, read_only=session.request()['profile'] == 'read-only')
             grant = PendingNativeStart.grant_identity(session, revision)
             skills, publication = [], None
@@ -416,7 +435,9 @@ class Allocation:
         if (not isinstance(account_identity, str) or not account_identity.strip()
                 or len(account_identity) > 1024 or '\x00' in account_identity):
             raise ValueError('Invalid managed account binding')
-        config_id = self.id + (':protected-read-only' if row.read_only else ':protected')
+        workspace_key = json.dumps(workspace, separators=(',', ':')) if workspace else None
+        suffix = ':' + hashlib.sha256(workspace_key.encode()).hexdigest() if workspace_key else ''
+        config_id = self.id + suffix + (':protected-read-only' if row.read_only else ':protected')
         attempt = (row, identity.copy(), account_identity, config_id, grant, read_only)
         self.admission_phase = 'prepare_checkpoint'
         if self.prepared is not None and (self.prepared != attempt or self._instruction_release != publication):
@@ -427,7 +448,8 @@ class Allocation:
         admission_time_left(deadline)
         self._instruction_release = publication
         self.prepared = attempt
-        return {'configurationId': config_id, 'home': str(self.host.home), 'codexHome': str(self.host.codex_home),
+        return {**({'workspaceKey': workspace_key} if workspace_key else {}),
+                'configurationId': config_id, 'home': str(self.host.home), 'codexHome': str(self.host.codex_home),
                 'state': str(self.host.state), 'cwd': '/workspace', 'command': CODEX, 'toolSkills': skills}
 
     def request_start(self, request, *, check_channel=None):
@@ -1495,7 +1517,7 @@ def serve(conn, settings, *, watchdog=None, frames=None):
                         admission_allocation = allocation
                         allocation.admission_phase = 'prepare_parameters'
                         value = allocation.prepare(params['projectId'], params['identity'], params.get('accountIdentity'),
-                                                   params['readOnly'], check_channel=check_channel)
+                                                   params['readOnly'], check_channel=check_channel, fresh=params.get('fresh'))
                         allocation.record_prelaunch()
                     elif operation == 'request_start':
                         admission_allocation = allocation

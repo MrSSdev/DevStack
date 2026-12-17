@@ -49,13 +49,13 @@ check_file() {
 # fall back to a build in the caller's home or on the installed host paths.
 bwrap --unshare-all --die-with-parent --ro-bind /usr /usr --symlink usr/lib /lib \
     --symlink usr/lib64 /lib64 -- /usr/bin/true
-check_file 59dcb9a5d9c213f4a58b206c6507c536b51b185f527f645e34bab7c9ea8f9b13 "$integration/prepare-native-source.sh"
+check_file 5e52bb41c98fc4f58a3f1a0f931abcd17ea5636693ed712d5bfd2d3512cf2ba9 "$integration/prepare-native-source.sh"
 env -i HOME="$HOME" PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0 \
     /bin/bash "$integration/prepare-native-source.sh" "$work/source" \
     --canonical-browser --owner-recovery --maintenance-startup
 verify_source() {
     [[ $(git -C source rev-parse HEAD) == 89c6e38ad182962d6deb99f58580b822131316f2 ]]
-    [[ $(git -C source write-tree) == d9afd1d3e0d9dbc95c83df4d2c1376ceeba59c6b ]]
+    [[ $(git -C source write-tree) == 0821aa54798e421ff97d5642ade28df1c0d6b42d ]]
     git -C source diff --quiet --
     check_file d44e2238d0db22352b3fc884c409a47cd769b83ecec2ac5288ac1bc9ddea5eb3 source/pnpm-lock.yaml
     check_file bec215166a14be6186ef60bcee63bda15596de6512323d2cb5f303d9202a4dad source/packages/paperclip-runner/runner/Cargo.lock

@@ -332,6 +332,7 @@ def receipt(base, source=None, config=None):
             del required['daemon/paperclip_agent_setup.py']
             del required['daemon/paperclip_panel.py']
             del required['daemon/llama_launchers.py']
+            del required['daemon/paperclip_fresh_workspace.py']
         elif record['revision'] in {
             '5fd4a0035dfb2ea766bce55d51d9a416e7a8849e',
             '9b0953535d5a2051b37b89a74fcc89c58884ef50',
@@ -344,6 +345,7 @@ def receipt(base, source=None, config=None):
             del required['daemon/paperclip_agent_setup.py']
             del required['daemon/paperclip_panel.py']
             del required['daemon/llama_launchers.py']
+            del required['daemon/paperclip_fresh_workspace.py']
         elif record['revision'] in {
             '917b550af8d9e8237d383bb9cfeab919d1648711',
             '0e346785b888603233e81da13ab63b89fda75a02',
@@ -354,10 +356,20 @@ def receipt(base, source=None, config=None):
                     == '62e7bf11b1a41335e032d470ca8822f07a1f87a76f2f5998aa29ec35e385a755')
             del required['daemon/paperclip_panel.py']
             del required['daemon/llama_launchers.py']
+            del required['daemon/paperclip_fresh_workspace.py']
         elif record['revision'] == '1977473c1fd6bd9eab1b5001f98fa12bdad6295a':
             require(hashlib.sha256((tree / 'scripts/core-release.py').read_bytes()).hexdigest()
                     == 'd9a445f819e8230c5b6181853b65b3716de09bf2bef3c763ce49932c698bb29c')
             del required['daemon/llama_launchers.py']
+            del required['daemon/paperclip_fresh_workspace.py']
+        elif record['revision'] in {
+            'b395054c46f1056ab519727bba99bc6b5d5d262a',
+            'e04fd13bc86729b64f1778d9033216cfb7824edb',
+            'a5b610d06291c6e864f29e015370b8335a2467bd',
+        }:
+            require(hashlib.sha256((tree / 'scripts/core-release.py').read_bytes()).hexdigest()
+                    == '0309af3457ff5c5c89314639a38209cf9411d0e4ed81872cbc1303c64a2eb0ae')
+            del required['daemon/paperclip_fresh_workspace.py']
         # The provider's UI varies by build. The source fingerprint above binds its exact bytes.
         optional = files.keys() & (baseline['CORE_702_OPTIONAL'].keys() | {'paperclip-native/dist/ui/index.js'})
         require(files.keys() == required.keys() | optional | {'core-release.json'})
@@ -792,7 +804,7 @@ if not sys.argv[2]:
     files += ('daemon/project_local_git.py', 'daemon/windows_widgets_version.py', 'daemon/panel_domains.py', 'daemon/panel_routing.py', 'scripts/core-release.py')
     files += ('daemon/project_executor.py', 'daemon/project_registered_executor.py',
               'daemon/project_executor_sessions.py', 'daemon/paperclip_pc01.py', 'daemon/paperclip_admin.py', 'daemon/paperclip_projects.py', 'daemon/paperclip_agent_setup.py', 'daemon/paperclip_panel.py', 'daemon/llama_launchers.py', 'daemon/paperclip_qwen.py',
-              'daemon/paperclip_project_cap.py', 'daemon/paperclip_maintenance.py', 'daemon/paperclip_codex_fixture.py', 'daemon/paperclip_native_exec.py', 'daemon/paperclip_native_owner.py', 'daemon/paperclip_native_lifetime.py', 'daemon/paperclip_native_postdrain.py',
+              'daemon/paperclip_project_cap.py', 'daemon/paperclip_maintenance.py', 'daemon/paperclip_codex_fixture.py', 'daemon/paperclip_native_exec.py', 'daemon/paperclip_native_owner.py', 'daemon/paperclip_native_lifetime.py', 'daemon/paperclip_native_postdrain.py', 'daemon/paperclip_fresh_workspace.py',
               'scripts/devstack-baseline.py')
 for rel in files:
     path = root / rel

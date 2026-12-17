@@ -9,7 +9,7 @@ import llama_launchers
 import paperclip_agent_setup as setup
 from paperclip_projects import (Board, ERRORS, Failure, admin, admission, caps, digest,
                                 directory, pc, require, sessions, add_qwen, QWEN_CONFIG,
-                                _qwen_agent, _qwen_channel, company_change, process_binding)
+                                _qwen_agent, _qwen_channel, company_change, process_binding, process_command)
 
 UPSTREAM = '89c6e38ad182962d6deb99f58580b822131316f2'
 ORG = '/companies/{companyId}'
@@ -438,7 +438,7 @@ def agent_summary(row, user, envs, native, local_models=()):
         held = next((name for name, profile in RUNNER_DRAFTS.items()
                      if all(config.get(k) == v for k, v in profile.items())), None)
     local = row['adapterType'] == 'process' and env and env['driver'] == 'local'
-    qwen = local and config == QWEN_CONFIG
+    qwen = local and process_command(config) == QWEN_CONFIG
     bound = process_binding(config) if local else None
     local_model = next((r['model'] for r in local_models if llama_launchers.model_key(r['model']) == bound), None)
     def display(value):
@@ -668,7 +668,7 @@ def agent_action(board, company, user, roles, data):
             local = [e['id'] for e in board.request('companies/' + company + '/environments')
                      if e['status'] == 'active' and e['driver'] == 'local']
             config = row['adapterConfig']
-            require(len(local) == 1 and (config == QWEN_CONFIG or process_binding(config)), 'unsupported')
+            require(len(local) == 1 and (process_command(config) == QWEN_CONFIG or process_binding(config)), 'unsupported')
             _qwen_agent(row, company, local[0], config)
         else:
             policy, fence, _, env = environment(board, company)

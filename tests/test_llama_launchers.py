@@ -93,6 +93,26 @@ class LauncherTest(unittest.TestCase):
                 model.qwen(dict(action='start', id=key))
             self.assertEqual(model.windows_server, (12, 123))
 
+    def test_ambiguous_stop_only_observes_exit_and_never_repeats_kill(self):
+        for result in ('exited', 'occupied'):
+            model = local_ai.LocalAI(lambda: {'llama_cpp': {'host': '127.0.0.1', 'port': 9931}})
+            model.windows_server = (12, 123)
+            with (patch.object(local_ai, 'admin_enabled', return_value=True),
+                  patch.object(windows, 'POWERSHELL') as ps,
+                  patch.object(model, 'availability', return_value=dict(state='ready', models=[])),
+                  patch.object(local_ai, 'slots', return_value={'busy': 0, 'total': 1}),
+                  patch.object(model, 'windows_control', side_effect=[dict(status='unavailable'),
+                                                                     dict(status=result)]) as run):
+                ps.is_file.return_value = True
+                if result == 'exited':
+                    self.assertEqual(model.qwen(dict(action='stop')), dict(state='stopped'))
+                else:
+                    with self.assertRaises(ValueError):
+                        model.qwen(dict(action='stop'))
+                    self.assertEqual(model.windows_server, (12, 123))
+                self.assertEqual([x.args[0] for x in run.call_args_list],
+                                 ['Stop-DevStackQwen 12 123', 'Test-DevStackLlamaExit'])
+
     def test_discovery_only_reads_supported_local_files(self):
         self.assertNotEqual(launch.model_key('org-a/test'), launch.model_key('org-b/test'))
         self.assertNotEqual(launch.model_key('org/test.gguf'), launch.model_key('test.gguf'))

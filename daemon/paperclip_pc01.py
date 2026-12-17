@@ -311,15 +311,19 @@ class PaperclipAPI:
         if (not isinstance(snapshot, dict) or snapshot.get('issueId') != issue_id
                 or snapshot.get('taskId', issue_id) != issue_id):
             raise Refused('Inconsistent Paperclip run task')
-        project_id = uuid(snapshot.get('projectId'))
         issue = self.call('issues/' + issue_id + '?view=core', deadline=deadline)
-        if ((issue.get('id'), issue.get('companyId'), issue.get('projectId'),
-             issue.get('assigneeAgentId'), issue.get('executionRunId'))
-                != (issue_id, self.company, project_id, self.agent, self.run)
+        if ((issue.get('id'), issue.get('companyId'), issue.get('assigneeAgentId'), issue.get('executionRunId'))
+                != (issue_id, self.company, self.agent, self.run)
                 or issue.get('checkoutRunId') not in (None, self.run)
-                or issue.get('conversationAgentId') is not None):
+                or 'projectId' not in issue or issue['projectId'] != snapshot.get('projectId')):
             raise Refused('Paperclip issue no longer belongs to the active run')
+        self.validate_scope(snapshot, issue)
         return issue
+
+    def validate_scope(self, snapshot, issue):
+        uuid(snapshot.get('projectId'))
+        if issue.get('conversationAgentId') is not None or snapshot.get('conversationMode'):
+            raise Refused('Expected a project task')
 
     def report(self, binding, receipt, disconnected):
         # A subscription-mode receipt is returned by run_probe only after exact
@@ -415,6 +419,7 @@ class NativeTaskAssignment:
     agent_id: str
     project_id: str | None
     read_only: bool = False
+    fresh: tuple[str, str, str | None] | None = None
 
     def __post_init__(self):
         for value in (self.company_id, self.environment_id, self.lease_id, self.run_id,
@@ -426,6 +431,19 @@ class NativeTaskAssignment:
             raise Refused('Missing native Runner task identity')
         if type(self.read_only) is not bool:
             raise Refused('Invalid native Runner checkout mode')
+        if self.fresh is not None:
+            attempt, source, previous = self.fresh
+            if previous is not None:
+                uuid(previous)
+            if self.project_id is None or uuid(source) == self.run_id or uuid(attempt) in (source, previous):
+                raise Refused('Invalid native Retry scope')
+
+    def fresh_scope(self):
+        if self.fresh is None:
+            return None
+        # The protected marker carries no path or provider-controlled text.
+        binding = [self.company_id, self.environment_id, self.project_id, self.issue_id, self.agent_id, *self.fresh]
+        return [self.fresh[0], hashlib.sha256(json.dumps(binding).encode()).hexdigest()]
 
     @property
     def profile(self):

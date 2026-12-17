@@ -94,11 +94,8 @@ A standalone runner probe cannot replace that procedure. Pause can cancel
 active work. Resume may admit queued work. Deletion requires a paused or
 terminated owned agent, no lifecycle error and a separate confirmation.
 
-[Issue #276](https://github.com/MrSSdev/DevStack/issues/276) remains open.
-Automatic task Retry can report `workspace_validation_failed` because Native
-does not declare the fresh workspace contract. Do not change execution
-environments to work around it. Task management, including **Hide this
-task**, stays in Paperclip.
+For a failed task see [Native Retry](#native-retry). **Hide this task**
+only changes visibility in Paperclip.
 
 ## Other Paperclip adapters
 
@@ -242,14 +239,6 @@ work started and the task is blocked, select **New Task**, choose the
 shared project and then assign the agent. **Chat** can use its existing
 empty workspace without a project. Hiding a task neither stops it nor
 deletes its history.
-
-Paperclip can request a fresh workspace during recovery or **Retry**.
-The pinned provider cannot supply one ([#276](https://github.com/MrSSdev/DevStack/issues/276)).
-In the acceptance run, Paperclip tried recovery once, returned
-`workspace_validation_failed` and retained the blocked task.
-The agent showed `error` for the failed attempt. Its lifecycle remained
-`ready` and it was eligible for new work. Check live runs and leases
-separately before assuming that resources are free.
 
 In the pinned SDK a refused submission can repeatedly request status before
 the Native owner receives any start request. After at least one second of
@@ -639,3 +628,32 @@ may they archive that one marker outside the registry, matching its name
 to `paperclip_projects.digest([company_id, model_key])` for a registered model
 or `paperclip_projects.digest(company_id)` for legacy Qwen. Preserve the evidence. A new
 hire requires another explicit confirmation in DevStack.
+
+
+### Native Retry
+
+Paperclip owns the retry decision, attempt ID, prior run, workspace and
+project authorization. The Beta 1 provider declares `freshWorkspaceVersion`
+1 in the registered manifest and driver description. Existing installations
+need the [provider upgrade](UPGRADING.md#native-provider-for-beta-1).
+
+Check the failed run and any prior writes, then use **Retry** once. A
+fresh attempt uses a new private copy of the current registered checkout,
+including uncommitted changes. A Git repository is optional. The previous
+checkout is retained. The copy is under the protected
+`/var/lib/devstack/paperclip-fresh/<attempt-id>/checkout` directory. Only
+the authenticated workspace owner with the same project binding can use
+it for continuation. It is never merged into the primary checkout
+automatically. Review and reconcile changes separately. A later fresh
+attempt seeds from the registered project again.
+
+The normal executor, grant, service selection, isolation and exact Stop
+apply. Stop can interrupt copying. Incomplete copies cannot be resumed.
+The provider refuses recovery archives, unbound projects, unsupported
+nodes, links outside the tree, insufficient free space, over 65,536 tree
+entries or over 2 GiB of files. Preparation also has a time limit. Keep
+the protected copies and receipts with project backups. They are retained
+until reviewed manually. A fresh directory does not roll back a database,
+mail, network operations or changes already made by an earlier execution.
+Check those effects before requesting Retry. A repeated submission for the
+same run cannot start a second worker.

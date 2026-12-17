@@ -15,6 +15,7 @@ from test_paperclip_pc01 import (COMPANY, AGENT, RUN, ISSUE, PROJECT, OTHER, COM
                                  api_rows, request)
 
 POLICY_TEAM = {key: value for key, value in POLICY.items() if key != 'agent_id'} | {'native_environment_id': OTHER}
+THREAD = dict(name='Local', title='', role='engineer', capabilities='', instructions='', summary='', comments=[])
 TASK = {'title': 'Read one file', 'description': 'Only in this checkout'}
 
 
@@ -32,6 +33,89 @@ class ProcessContract(unittest.TestCase):
         self.rows[-1].update(status='in_progress', createdByUserId='operator', **TASK)
         self.board.request.side_effect = self.rows
         self.api = q.ProcessAPI(request())
+
+    def conversation(self):
+        self.rows[2]['invocationSource'] = 'on_demand'
+        snapshot = self.rows[2]['contextSnapshot']
+        snapshot.pop('projectId')
+        snapshot.update(conversationMode=True, conversationSessionGeneration=1,
+                        source='issue.comment', wakeReason='issue_commented', wakeCommentId=COMMENT)
+        self.rows[-1].update(projectId=None, conversationAgentId=AGENT, conversationUserId='operator',
+                             conversationSessionGeneration=1, conversationState='active',
+                             conversationBoundaryCommentId=OTHER)
+        self.rows[1].update(role='engineer', name='Local')
+        return self.api.assignment()[1]
+
+    def test_empty_chat_scoped_to_generation_no_tools_or_project_handoff(self):
+        issue = self.conversation()
+        wake = dict(id=COMMENT, issueId=ISSUE, companyId=COMPANY, authorUserId='operator', body='cześć')
+        comments = [wake, dict(wake, id=OTHER, body='/new'), dict(wake, id=PROJECT, body='old session')]
+        self.board.request.side_effect = [dict(issue=issue, wakeComment=wake,
+                                               continuationSummary=dict(body='old session')), comments, []]
+        thread = self.api.thread(issue)
+        ask = Mock(return_value=('Hej!', q.ai.protocol.StreamComplete('stop')))
+        execute = Mock()
+        q.run_task(None, 'Qwen', issue, 'read-only', [], ask, execute, thread=thread)
+        payload = ask.call_args.args[1]
+        self.assertFalse(payload['tools'])
+        self.assertNotIn('old session', str(payload))
+        self.assertNotIn('/new', str(payload))
+        self.assertNotIn(issue['title'], str(payload))
+        self.assertIn('cześć', str(payload))
+        execute.assert_not_called()
+        receipt = dict(id=PROJECT, issueId=ISSUE, authorAgentId=AGENT, createdByRunId=RUN,
+                       body='Qwen · DevStack\n\nHej!')
+        self.board.request.side_effect = [*self.rows, receipt]
+        with patch.object(q.pc,'peer_gone',return_value=False), patch.object(self.api,'same_project',return_value=True):
+            self.assertEqual(self.api.deliver(None, (ISSUE, None), 'Hej!'), PROJECT)
+        self.board.request.assert_called_with('issues/' + ISSUE + '/comments', {'body': receipt['body']}, run_id=RUN)
+        self.rows[-1]['conversationSessionGeneration'] += 1
+        self.board.request.side_effect = self.rows
+        with self.assertRaises(q.pc.Refused):
+            self.api.assignment()
+
+    def test_projectless_task_is_blocked_with_notification_before_slot(self):
+        self.rows[2]['contextSnapshot'].pop('projectId')
+        self.rows[-1]['projectId'] = None
+        self.board.request.side_effect = [*self.rows, dict(self.rows[-1], status='blocked')]
+        with (patch('paperclip_native_owner.notify_missing_project') as notify,
+              patch.object(q, 'model_transport') as peer, self.assertRaises(q.pc.Refused)):
+            q.serve_run(Mock(), request(), 'a'*32)
+        notify.assert_called_once_with(RUN)
+        fields = self.board.request.call_args.args[1]
+        self.assertEqual(fields['status'], 'blocked')
+        self.assertEqual(fields['unblockDescriptor']['owner'], {'agentId': AGENT})
+        peer.assert_not_called()
+
+    def test_thread_filters_history_and_respects_project_cutoff(self):
+        self.rows[1].update(role='engineer', name='Local')
+        self.rows[1]['adapterConfig'].update(instructionsBundleMode='managed')
+        self.rows[2].update(invocationSource='automation')
+        self.rows[2]['contextSnapshot'].update(source='issue.comment', wakeReason='issue_commented', commentId=COMMENT)
+        issue = self.api.assignment()[1]
+        wake = dict(id=COMMENT, issueId=ISSUE, companyId=COMPANY, authorAgentId=OTHER, body='review',
+                    createdAt='2026-01-03T00:00:00Z')
+        rows = [wake, dict(wake, id=AGENT, authorAgentId=AGENT, body='answer'),
+                dict(wake, id=RUN, deletedAt='deleted', body='removed'),
+                dict(wake, id=PROJECT, sourceTrust=dict(disposition='quarantined'), body='unsafe'),
+                dict(wake, id=COMPANY, createdAt='2026-01-01T00:00:00Z', body='prior project')]
+        event = dict(entityId=ISSUE, entityType='issue', action='issue.updated', companyId=COMPANY,
+                     details=dict(changes=dict(projectId=PROJECT)), createdAt='2026-01-02T00:00:00Z')
+        self.board.request.side_effect = [dict(issue=issue, wakeComment=wake, continuationSummary=dict(body='old')),
+            rows, [event], dict(companyId=COMPANY, agentId=AGENT, mode='managed', entryFile='AGENTS.md'),
+            dict(path='AGENTS.md', isEntryFile=True, content='role')]
+        thread = self.api.thread(issue)
+        self.assertEqual(thread['comments'], [(True, 'agent '+OTHER, 'review'), (False, 'self', 'answer')])
+        self.assertEqual(thread['instructions'], 'role')
+        self.assertEqual(thread['summary'], '')
+        thread['comments'].extend([(False, 'user/system', 'ą'*20000)]*22)
+        prompt = q.initial_messages(issue, thread, 5000)
+        self.assertLessEqual(len(prompt[-1]['content'].encode()), 5000)
+        self.assertIn('answer', prompt[-1]['content'])
+        self.assertEqual(json.loads(prompt[-1]['content'])['wake']['body'], 'review')
+        self.board.request.side_effect = [dict(issue=issue, wakeComment=wake), [dict(wake, issueId=OTHER)], []]
+        with self.assertRaises(q.pc.Refused):
+            self.api.thread(issue)
 
     def test_exact_task_and_delivery_require_fresh_assignment_and_run_bound_receipt(self):
         binding, _ = self.api.assignment(initial=True)
@@ -66,7 +150,7 @@ class ProcessContract(unittest.TestCase):
         self.assertEqual(self.board.request.call_count, len(self.rows) + 1)
 
     def test_repair_recovery_and_retry_cannot_replay_an_edit(self):
-        for source, context in [('automation', {}), ('timer', {}), ('assignment', {'retryOfRunId': OTHER}),
+        for source, context in [('automation', {}), ('timer', {}), ('on_demand', {'wakeReason': 'task_retry'}), ('assignment', {'retryOfRunId': OTHER}),
                                 ('on_demand', {'wakeReason': 'issue_disposition_repair'}),
                                 ('assignment', {'wakeReason': 'execution_changes_requested'}),
                                 ('assignment', {'recoveryActionId': OTHER})]:
@@ -123,6 +207,7 @@ class ProcessContract(unittest.TestCase):
             self.api.assignment()
         self.policy.pop('project_companies')
         self.policy['projects'] = {}
+        self.enterContext(patch('paperclip_native_owner.notify_missing_project'))
         self.board.request.side_effect = self.rows
         with self.assertRaises(q.pc.Refused):
             self.api.assignment()
@@ -171,6 +256,7 @@ class ProcessContract(unittest.TestCase):
         self.assertEqual(marker['paperclip_binding'], binding)
         self.assertEqual(marker['run_id'], RUN)
         self.assertEqual(q.sessions.worker_service(session.entry, q.pc.QWEN_MODE), tuple(services))
+        self.enterContext(patch('paperclip_native_owner.notify_missing_project'))
         permit['paperclip_binding'] = '0'*64
         with self.assertRaises(q.pc.Refused):
             q.reserve(None, self.api, (ISSUE, PROJECT), listener, 'r')
@@ -195,7 +281,7 @@ class ModelTools(unittest.TestCase):
         ask = Mock(side_effect=[('', protocol.StreamComplete('tool_calls', calls)),
                                 ('verified', protocol.StreamComplete('stop'))])
         execute = Mock(return_value=[{'tool': name, 'result': 'ok'} for name, _ in batch])
-        self.assertEqual(q.run_task(None, 'Qwen', TASK, 'developer', [], ask, execute), 'verified')
+        self.assertEqual(q.run_task(None, 'Qwen', TASK, 'developer', [], ask, execute, thread=THREAD), 'verified')
         execute.assert_called_once_with(batch)
         request = ask.call_args.args[1]
         self.assertEqual([msg['tool_call_id'] for msg in request['messages'][-3:]], ['0', '1', '2'])
@@ -204,7 +290,7 @@ class ModelTools(unittest.TestCase):
             attempt = protocol.ToolCall(0, 'test', 'project_browser', '{}')
             ask = Mock(return_value=('', protocol.StreamComplete('tool_calls', (attempt,))))
             with self.assertRaises(ValueError):
-                q.run_task(None, 'Qwen', TASK, profile, [], ask, execute)
+                q.run_task(None, 'Qwen', TASK, profile, [], ask, execute, thread=THREAD)
         execute.assert_called_once()
 
     def test_slot_occupancy_is_independent_of_http_close(self):

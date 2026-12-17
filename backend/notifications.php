@@ -485,8 +485,8 @@ final class DevStackNotices
                 $stamp = $refusal['stamp'] ?? null;
                 if (!is_string($id) || !preg_match('~^op-[a-f0-9]{32}$~D', $id) ||
                     !is_int($stamp) || $stamp < $now-3600 || $stamp > $now) continue;
-                $this->insertResult($id, $stamp, 'project', 'Paperclip · start bez projektu',
-                    'Agent nie wystartował. Jeśli to zadanie, wybierz udostępniony projekt i ponów próbę. Chat nie wymaga projektu.',
+                $this->insertResult($id, $stamp, 'project', 'Paperclip · sprawdź przydział projektu',
+                    'Zatrzymano start zadania. Nie wybrano projektu lub brakuje aktywnego przydziału. Sprawdź dostęp w DevStack. Chat działa bez projektu.',
                     '/#/extensions/local-ai', 'error', 'native-start-refusal');
             }
             $this->pruneResults($now);

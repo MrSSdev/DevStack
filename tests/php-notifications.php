@@ -420,8 +420,8 @@ check_notice($native['payload']===['id'=>$refusal['id'],'category'=>'project','k
     $starts->claimPush(time()-60)===null, 'A refused start sends one generic project notice without task data');
 $clicked = $starts->poll($a,true,$refusal['id']);
 check_notice(count($clicked['items'])===1 && !$clicked['items'][0]['unread'] && !$clicked['toast'] &&
-    $clicked['items'][0]['title']==='Paperclip · start bez projektu' &&
-    $clicked['items'][0]['description']==='Agent nie wystartował. Jeśli to zadanie, wybierz udostępniony projekt i ponów próbę. Chat nie wymaga projektu.' &&
+    $clicked['items'][0]['title']==='Paperclip · sprawdź przydział projektu' &&
+    $clicked['items'][0]['description']==='Zatrzymano start zadania. Nie wybrano projektu lub brakuje aktywnego przydziału. Sprawdź dostęp w DevStack. Chat działa bez projektu.' &&
     $clicked['items'][0]['route']==='/#/extensions/local-ai' && ($clicked['items'][0]['section'] ?? null)==='paperclip' &&
     !array_key_exists('revision', $clicked['items'][0]),
     'Opening the notice shows only the fixed Paperclip guidance');

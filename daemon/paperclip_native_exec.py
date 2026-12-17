@@ -629,7 +629,7 @@ def prepare_checkout(resources, view_fd, mapping, marker, *, readonly, mariadb_f
             command = sandbox_argv(view, None, source, filter_fd, {
                 'profile': 'read' if readonly else 'write-cli',
                 'argv': ['/usr/bin/python3', '-I', '-S', '/run/devstack-proof.py', 'paperclip',
-                         'read-only' if readonly else 'developer'],
+                         'conversation' if marker.get('native_chat') else 'read-only' if readonly else 'developer'],
             }, extra_mounts=mounts, developer_tmp=not readonly)
         else:
             command = checkout_command(view, filter_fd, readonly=readonly, mariadb_fd=mariadb_fd)

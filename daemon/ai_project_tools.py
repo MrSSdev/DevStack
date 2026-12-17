@@ -251,6 +251,16 @@ def read_worker():
 def paperclip_worker(profile):
     # This is the existing private worker lease. The checkout receives only
     # validated tool requests. No model connection, API credential or shell.
+    if profile == 'conversation':
+        if (os.getuid() == 0 or Path.cwd() != Path('/workspace') or os.listdir('.')
+                or not os.statvfs('.').f_flag & os.ST_RDONLY):
+            raise ValueError('Expected empty conversation')
+        with socket.socket(fileno=os.dup(0)) as channel:
+            print('ready', os.getuid(), os.getgid(), flush=True)
+            channel.sendall(b'+')
+            if channel.recv(1):
+                raise ValueError('Unexpected conversation request')
+        return
     if (os.getuid() == 0 or profile not in ('read-only', 'developer') or Path.cwd() != Path('/workspace')
             or bool(os.statvfs('.').f_flag & os.ST_RDONLY) != (profile == 'read-only')):
         raise ValueError('Unexpected checkout')

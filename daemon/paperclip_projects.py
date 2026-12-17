@@ -220,7 +220,17 @@ def process_config(key):
     return dict(QWEN_CONFIG, args=[*QWEN_CONFIG['args'], key])
 
 
+def process_command(config):
+    # Managed instructions are provided through the Paperclip API. Paths
+    # never participate in the command, arguments, or access policy.
+    if config.get('instructionsBundleMode') != 'managed':
+        return config
+    metadata = {'instructionsBundleMode', 'instructionsFilePath', 'instructionsRootPath', 'instructionsEntryFile'}
+    return {key: value for key, value in config.items() if key not in metadata}
+
+
 def process_binding(config):
+    config = process_command(config)
     args = config.get('args', [])
     if isinstance(args, list) and args[:-1] == QWEN_CONFIG['args'] and isinstance(args[-1], str):
         if pc.SCOPE.fullmatch(args[-1]) and config == process_config(args[-1]):
