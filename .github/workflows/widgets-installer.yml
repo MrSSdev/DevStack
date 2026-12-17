@@ -11,6 +11,7 @@ on:
       - 'windows/widgets/telemetry/**'
       - '.github/workflows/widgets-installer.yml'
   pull_request:
+    branches-ignore: [main]
     paths:
       - 'windows/widgets/scripts/Install-WslTelemetry.ps1'
       - 'windows/widgets/scripts/Widget-Layout.ps1'

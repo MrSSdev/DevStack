@@ -2,9 +2,9 @@ name: Windows Widgets and first-install validation (branch verification)
 
 on:
   push:
-    branches: [main, main-dot]
+    branches: [main-dot]
   pull_request:
-    branches: [main, main-dot]
+    branches: [main-dot]
     paths:
       - 'frontend/**'
       - 'windows/widgets/**'

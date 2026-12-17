@@ -2,9 +2,9 @@ name: Windows widget source verification (branch verification)
 
 on:
   push:
-    branches: [main, main-dot]
+    branches: [main-dot]
   pull_request:
-    branches: [main, main-dot]
+    branches: [main-dot]
     paths:
       - 'windows/widgets/**'
       - '.github/workflows/widgets-source.yml'

@@ -2,9 +2,9 @@ name: Windows component layout (branch verification)
 
 on:
   push:
-    branches: [main, main-dot]
+    branches: [main-dot]
   pull_request:
-    branches: [main, main-dot]
+    branches: [main-dot]
     paths:
       - 'windows/windows-layout.ps1'
       - 'windows/initialize-windows-layout.ps1'

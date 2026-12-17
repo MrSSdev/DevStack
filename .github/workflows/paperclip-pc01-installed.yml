@@ -1,8 +1,9 @@
 name: Installed DevStack and Paperclip PC-01
 
 on:
+  workflow_call:
   pull_request:
-    branches: [main, main-dot]
+    branches: [main-dot]
     paths:
       - '.github/workflows/paperclip-pc01-installed.yml'
       - 'tests/fixtures/paperclip-pc01/**'

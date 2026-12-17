@@ -3,12 +3,6 @@ name: Official Laravel Installer smoke test
 on:
   push:
     branches: [test/windows-local-notifications]
-  pull_request:
-    branches: [main]
-    paths:
-      - 'framework-installers/**'
-      - 'daemon/devstackd.py'
-      - '.github/workflows/laravel-installer.yml'
   workflow_dispatch:
   workflow_call:
 
