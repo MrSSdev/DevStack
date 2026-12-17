@@ -74,12 +74,12 @@ export function LlamaView({ csrf, addAgent }: { csrf: string; addAgent: (id: str
   const fresh = draft && candidates.some(c => c.revision === draft.revision)
   function close() {
     reading.current++
-    setEditor(false); setDraft(undefined); setError(''); confirm(undefined)
+    setEditor(false); setDrag(false); setDraft(undefined); setError(''); confirm(undefined)
   }
   async function pick(files: FileList | null) {
     if (pending) return
     const ticket = ++reading.current
-    setEditor(true); setDraft(undefined); setError('')
+    setDraft(undefined); setError('')
     const item = files?.length === 1 && files[0]
     if (!item || !/\.cmd$/i.test(item.name) || item.size > 65536) {
       setError('Wybierz jeden plik .cmd do 64 KB.')
@@ -120,14 +120,7 @@ export function LlamaView({ csrf, addAgent }: { csrf: string; addAgent: (id: str
       }
     } finally { lock.current = false; setPending(false) }
   }
-  const dropZone = <button type="button" className={'flex min-h-20 w-full flex-wrap items-center justify-center gap-2 rounded-lg border border-dashed px-3 py-4 text-sm transition-colors hover:bg-muted ' +
-    (drag ? 'border-primary bg-muted' : 'text-muted-foreground')} disabled={pending}
-    onDragOver={e => { e.preventDefault(); setDrag(true) }} onDragLeave={() => setDrag(false)} onDrop={drop}
-    onClick={() => file.current?.click()}><Upload className="size-4" />Przeciągnij .cmd lub wybierz plik</button>
-  return <div className="min-w-0 space-y-3" onDragOver={e => e.preventDefault()} onDrop={drop}>
-    <input ref={file} hidden type="file" accept=".cmd" onChange={event => {
-      void pick(event.target.files); event.target.value = ''
-    }} />
+  return <div className="min-w-0 space-y-3" onDragOver={e => e.preventDefault()} onDrop={e => e.preventDefault()}>
     <PageHeader title="llama.cpp" actions={<Button type="button" variant="outline" size="sm" disabled={pending}
       onClick={() => refresh(n => n + 1)}><RefreshCw />Odśwież</Button>} />
     <Section title="Serwer lokalny" action={status.can_stop && !working && <Button variant="outline" size="sm"
@@ -172,10 +165,15 @@ export function LlamaView({ csrf, addAgent }: { csrf: string; addAgent: (id: str
           </div>
         </li>
       })}</ul> : status.launchers && !status.catalog_error && <p>Dodaj pierwszy launcher z folderu <code>{folder}</code>.</p>}
-      {!editor && !status.catalog_error && dropZone}
     </Section>
     {editor && <Editor title="Dodaj launcher" context={folder} close={close} busy={pending}>
-      {dropZone}
+      <input ref={file} hidden type="file" accept=".cmd" onChange={event => {
+        void pick(event.target.files); event.target.value = ''
+      }} />
+      <button type="button" className={'flex min-h-20 w-full flex-wrap items-center justify-center gap-2 rounded-lg border border-dashed px-3 py-4 text-sm transition-colors hover:bg-muted ' +
+        (drag ? 'border-primary bg-muted' : 'text-muted-foreground')} disabled={pending}
+        onDragOver={e => { e.preventDefault(); setDrag(true) }} onDragLeave={() => setDrag(false)} onDrop={drop}
+        onClick={() => file.current?.click()}><Upload className="size-4" />Przeciągnij .cmd lub wybierz plik</button>
       <label className="grid gap-1">Launcher na komputerze
         <NativeSelect value={draft?.revision ?? ''} disabled={pending} onChange={e => {
           reading.current++; setDraft(candidates.find(c => c.revision === e.target.value)); setError('')

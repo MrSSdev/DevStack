@@ -15,8 +15,8 @@ The last confirmed availability time is local to the daemon process.
    `-File "%~dp0Start.ps1"` or `-File "%~dp0..\configs\Example.ps1"`.
    Keep the child in the foreground. Detached launchers and pwsh are
    unsupported. Review everything the scripts call before starting.
-2. Drag the CMD onto the page or use **Dodaj launcher** to select a
-   detected file. The browser matches the name and SHA-256 locally.
+2. Open **Dodaj launcher**. Drag the CMD into the dialog, choose a file
+   or select a detected launcher. The browser matches the name and SHA-256 locally.
    It sends no contents, arbitrary path or command. Source files are
    limited to 64 KiB each. Discovery suggests a literal model ID, alias
    or GGUF filename without executing the script. Check or correct the
