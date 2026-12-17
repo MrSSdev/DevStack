@@ -67,6 +67,8 @@ JOURNAL_SOCKET = '/run/systemd/journal/socket'
 ENROLLMENT_WAIT_SECONDS = 0.25
 OWNER_PREPARE_SECONDS = 13  # OwnerChannel request window, not job runtime.
 PRP_AUTHENTICATION_SECONDS = 30  # Initial, before reconnect semantics can apply.
+PRESTART_POLL_GRACE = 1.0  # Repeated reconciliation polls, never a turn or preparation deadline.
+NOTICE_ROOT = Path('/run/devstack')
 
 
 def expected_core(conn, settings):
@@ -178,6 +180,47 @@ def journal_event(record):
         pass
 
 
+def start_refusals(path):
+    """Bounded notification history only. Never read it for admission or cleanup."""
+    protected_parents(path)
+    try:
+        with os.fdopen(private_file(path, 4096), 'rb') as stream:
+            data = json_object(stream.read(4096))
+    except FileNotFoundError:
+        return []
+    now = int(time.time())
+    return [{'id': key, 'stamp': stamp} for key, stamp in data.items()
+            if re.fullmatch(r'op-[0-9a-f]{32}', key) and type(stamp) is int and now - 3600 <= stamp <= now][:16]
+
+
+def notice_path(runtime):
+    return NOTICE_ROOT / ('native-start-secondary.json' if runtime == SECONDARY else 'native-start-primary.json')
+
+
+def start_refusal_notices():
+    rows = []
+    for runtime in (PRIMARY, SECONDARY):
+        try:
+            rows.extend(start_refusals(notice_path(runtime)))
+        except ERRORS:
+            continue
+    return rows
+
+
+def notify_missing_start(run_id):
+    # Each slot has a single writer. No issue, company, account or run IDs
+    # cross the notification boundary. A failed notice cannot block Stop.
+    path = notice_path(RUNTIME)
+    try:
+        rows = sorted(start_refusals(path), key=lambda row: row['stamp'])
+        recent = {row['id']: row['stamp'] for row in rows[-15:]}
+        key = 'op-' + hashlib.sha256(('native-start:' + run_id).encode()).hexdigest()[:32]
+        recent[key] = int(time.time())
+        replace_private(path, encoded(recent))
+    except ERRORS:
+        journal_event({'event': 'devstack.native-start-notice-unavailable'})
+
+
 class RunnerStartupObservation:
     """Best-effort systemd journal record, independent of task settlement."""
 
@@ -277,6 +320,8 @@ class Allocation:
         self.id = creation
         self.settings = settings
         self.prepared = None
+        self.start_requested = False
+        self.first_prestart_poll = None
         self.reservation = None
         self.generation = None
         self.managed = None
@@ -386,6 +431,7 @@ class Allocation:
                 'state': str(self.host.state), 'cwd': '/workspace', 'command': CODEX, 'toolSkills': skills}
 
     def request_start(self, request, *, check_channel=None):
+        self.start_requested = True
         self.admission_phase = 'start_state'
         if self.stopped.is_set() or self.reservation is not None or self.prepared is None:
             raise ValueError('Protected start is unavailable')
@@ -576,6 +622,34 @@ class Allocation:
         self.worker = threading.Thread(target=execute, daemon=True)
         self.worker.start()
         return None
+
+    def reconcile_prestart(self):
+        # On the pinned SDK a normal Chat submits its authorized request_start
+        # before polling. A rejected submit can instead poll forever without
+        # crossing that boundary. Never infer a refusal from projectId alone.
+        if (self.prepared is None or self.prepared[0].project_id is not None
+                or self.start_requested or self.stopped.is_set() or self.drained.is_set()
+                or self.generation is not None or self.reservation is not None
+                or self.managed is not None or self.worker is not None or self.process is not None
+                or self._dispatch_checkpoint_attempted or getattr(self, 'launch_spec', None) is not None):
+            return
+        now = time.monotonic()
+        if self.first_prestart_poll is None:
+            self.first_prestart_poll = now
+            return
+        if now - self.first_prestart_poll < PRESTART_POLL_GRACE:
+            return
+        proof = self.check_prelaunch()
+        if (proof['phase'] != 'never-staged' or proof['acceptedGeneration'] is not None
+                or proof['prepared'] != self.prepared_binding()
+                or require_lifetime_owner() != self._lifetime_owner):
+            raise ValueError('Native preparation stop is unconfirmed')
+        # Frames are serialized on this exact owner. Fence a late request
+        # before attesting either stop. Normal Complete / retire still owns
+        # credential handoff and removal of the protected directory.
+        self.stop()
+        journal_event({'event': 'devstack.native-start-refused', 'reason': 'projectless_start_not_received'})
+        notify_missing_start(self.scope['runId'])
 
     def observe(self):
         if self.drained.is_set():
@@ -1431,6 +1505,7 @@ def serve(conn, settings, *, watchdog=None, frames=None):
                     elif operation == 'decide_start':
                         value = allocation.decide_start(params['generation'], params['allowed'])
                     elif operation == 'status':
+                        allocation.reconcile_prestart()
                         value = allocation.observe()
                     elif operation == 'connection':
                         value = allocation.connection()

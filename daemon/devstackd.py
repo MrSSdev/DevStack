@@ -3100,8 +3100,13 @@ def notification_snapshot(_: dict[str, Any]) -> dict[str, Any]:
         requests = notifications()
     except Exception:
         requests = None
+    try:
+        from paperclip_native_owner import start_refusal_notices
+        refusals = start_refusal_notices()
+    except Exception:
+        refusals = None
     return {'engine_job': public_engine_job(), 'services': managed_services.public_rows(), 'github_requests': requests,
-            'service_results': completions, 'instruction_results': instructions}
+            'service_results': completions, 'instruction_results': instructions, 'native_start_refusals': refusals}
 
 
 def show_windows_notification(data: dict[str, Any]) -> dict[str, Any]:

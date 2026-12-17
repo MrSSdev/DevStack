@@ -1227,6 +1227,11 @@ class InstalledAssignmentWitness(unittest.TestCase):
 
 class InstalledCancellationWitness(unittest.TestCase):
     def test_status_and_release_wait_for_confirmed_receipt_and_passive_marker_removal(self):
+        for companion in (False, True):
+            with self.subTest(companion=companion):
+                self.check_cancellation(companion)
+
+    def check_cancellation(self, companion):
         fixture = runpy.run_path(str(ROOT / 'tests/fixtures/paperclip-pc01/installed-smoke.py'))
         cancel = fixture['Cases'].cancel
         cgroup = '/fixture-cancel-group'
@@ -1242,6 +1247,10 @@ class InstalledCancellationWitness(unittest.TestCase):
             case = SimpleNamespace(arm=Mock(return_value=(ISSUE, RUN, cgroup)), session=SID, agent=AGENT,
                                    local={fixture['A']: LOCAL}, root=Path(work), release=Mock(), record=Mock(),
                                    status=Mock(), settlement=Mock(), paperclip=Mock())
+            case.cancel_and_wait = fixture['Cases'].cancel_and_wait.__get__(case)
+            browser = Path(work) / 'companion'
+            if companion:
+                browser.mkdir()
             case.paperclip.request.return_value = {'status': 'cancelled'}
             case.paperclip.receipts.return_value = []
             ledger = Mock(side_effect=[SimpleNamespace(returncode=0, stdout=data)
@@ -1269,6 +1278,11 @@ class InstalledCancellationWitness(unittest.TestCase):
                     case.release.assert_not_called()
                     self.assertFalse(observe())
                 self.assertEqual(ledger.call_count, 3)
+                if companion:
+                    case.status.assert_not_called()
+                    self.assertEqual(probes.call_count, 0)
+                    browser.rmdir()
+                    self.assertFalse(observe())
                 self.assertEqual(probes.call_count, 1)
                 case.status.assert_not_called()
                 case.release.assert_not_called()
@@ -1277,15 +1291,22 @@ class InstalledCancellationWitness(unittest.TestCase):
 
             with patch.dict(cancel.__globals__, {'until': poll, 'admin': admin, 'verify_drain': Mock(),
                                                 'CONTROLLER_STATE': state}):
-                cancel(case)
+                if companion:
+                    observed = case.cancel_and_wait(RUN, [Path(work) / 'worker', browser])
+                    self.assertIn('controller_settled_ms', observed)
+                else:
+                    cancel(case)
             case.paperclip.cancel.assert_called_once_with(RUN)
             self.assertEqual(ledger.call_count, 3)
             ledger.assert_called_with('cat', fixture['LEDGER'] / RUN, check=False)
             self.assertEqual(probes.call_count, 2)
             case.status.assert_called_once_with()
             case.settlement.assert_not_called()
-            case.release.assert_called_once_with()
-            self.assertIn('controller_settled_ms', case.record.call_args.kwargs)
+            if companion:
+                case.release.assert_not_called()
+            else:
+                case.release.assert_called_once_with()
+                self.assertIn('controller_settled_ms', case.record.call_args.kwargs)
 
 
 class PaperclipWorkerLease(unittest.TestCase):

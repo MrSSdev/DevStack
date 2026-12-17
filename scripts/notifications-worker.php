@@ -23,6 +23,13 @@ try {
     // Keep other notification sources independent of GitHub.
 }
 try {
+    if (is_array($snapshot['native_start_refusals'] ?? null)) {
+        $store->observeNativeStartRefusals($snapshot['native_start_refusals']);
+    }
+} catch (Throwable) {
+    // Paperclip availability must not affect mail collection or local delivery.
+}
+try {
     $messages=[];
     for ($start=0;$start<200;$start+=40) {
         $page=devstack_mailpit_request('list',['start'=>(string)$start]);

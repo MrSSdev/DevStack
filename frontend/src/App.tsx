@@ -20,7 +20,7 @@ import { frameworkWebroot, resolveInstallerFields, type InstallerField, type Ins
 import { resolveProjectIdentity, projectIdentityPayload, type ProjectIdentityDraft } from '@/lib/project-identity'
 import { MailInbox } from '@/components/mail-inbox'
 import { NotificationCenter, NotificationSettings, useNotificationCenter } from '@/components/notification-center'
-import { githubNoticeTarget, type GitHubNotice, type Notice, isNoticeRoute, notificationClient, notificationRouteHash, readNoticeOnClose, renewNotificationClient } from '@/lib/notification-client'
+import { githubNoticeTarget, type GitHubNotice, type Notice, isNoticeRoute, isPaperclipStartNotice, notificationClient, notificationRouteHash, readNoticeOnClose, renewNotificationClient } from '@/lib/notification-client'
 import { PageHeader } from '@/components/page-header'
 import { DeploymentFooter } from '@/components/deployment-footer'
 import { ExtensionIcon, ExtensionView, type ExtensionNav } from '@/components/extension-view'
@@ -176,6 +176,7 @@ export function App() {
     const {route}=item
     if(!isNoticeRoute(route))return
     setGithubNotice(githubNoticeTarget(item))
+    if(isPaperclipStartNotice(item))toast.add({id:'paperclip-start-help',title:item.title,description:item.description,type:'error',timeout:12000})
     const hash=route.slice(1)
     if(window.location.hash!==hash)window.location.hash=hash
     else {setView(viewFromHash());setMailRoute(hash.match(/^#\/mail\/([A-Za-z0-9]{22})$/)?.[1]??'');const slug=hash.match(/^#\/project\/([a-z][a-z0-9-]{1,39})$/)?.[1];if(slug)setSelected(slug)}

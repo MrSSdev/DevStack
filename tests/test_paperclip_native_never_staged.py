@@ -1,8 +1,10 @@
 """Model-free scope/receipt checks for the protected no-stage recovery."""
 from contextlib import ExitStack
 import hashlib
+import json
 import os
 from pathlib import Path
+import socket
 import tempfile
 import threading
 import time
@@ -20,6 +22,8 @@ class NativeNeverStagedTests(unittest.TestCase):
         self.addCleanup(stack.close)
         self.runtime = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         stack.enter_context(patch.object(owner, 'RUNTIME', self.runtime))
+        stack.enter_context(patch.object(owner, 'NOTICE_ROOT', Path(stack.enter_context(tempfile.TemporaryDirectory()))))
+        self.journal = stack.enter_context(patch.object(owner, 'journal_event'))
         stack.enter_context(patch.object(owner, 'protected_parents'))
         stack.enter_context(patch.object(owner.postdrain, 'protected_parents'))
         # Model protected ownership under both installer and developer tests;
@@ -201,6 +205,137 @@ class NativeNeverStagedTests(unittest.TestCase):
         target._prelaunch = {**self.proof, 'pid': os.getpid(), 'acceptedGeneration': target.generation}
         owner.replace_private(self.checkpoint, owner.encoded(target._prelaunch))
         return target
+
+    def prepared_without_start(self):
+        target = self.accepted()
+        target.drained = threading.Event()
+        target.generation = target.reservation = target.managed = target.launch_spec = None
+        target.startup = target.process = target.exit_code = target.first_prestart_poll = None
+        target.start_requested = target._dispatch_checkpoint_attempted = target.completed = False
+        target.prepared = (SimpleNamespace(project_id=None), *target.prepared[1:], 'config', object(), True)
+        target._prelaunch['acceptedGeneration'] = None
+        owner.replace_private(self.checkpoint, owner.encoded(target._prelaunch))
+        return target
+
+    def test_denied_submit_polls_settle_only_this_prepared_task_and_fence_late_start(self):
+        target = self.prepared_without_start()
+        with patch.object(owner.time, 'monotonic', side_effect=[100, 100, 100.5, 101]):
+            for _ in range(3):
+                target.reconcile_prestart()
+                self.assertEqual(target.observe(), {'phase': 'preparing'})
+            target.reconcile_prestart()
+        observed = target.observe()
+        self.assertEqual(observed, dict(phase='cancelled', executionStopped=True, preparationStopped=True,
+                                        taskId=self.task, runId=self.scope['runId']))
+        target.reconcile_prestart()
+        self.assertEqual(target.observe(), observed)
+        self.journal.assert_called_once_with({'event': 'devstack.native-start-refused',
+                                              'reason': 'projectless_start_not_received'})
+        with self.assertRaisesRegex(ValueError, 'start is unavailable'):
+            target.request_start({})
+        self.assertIsNone(target.credentials('synthetic-account'))
+        self.assertTrue(self.checkpoint.exists())
+        target.complete()
+        target.retire()
+        target.cleanup()
+        self.assertFalse(owner.native_resources_present())
+        self.assertFalse(self.root.exists())
+        notice, = owner.start_refusal_notices()
+        self.assertEqual(set(notice), {'id', 'stamp'})
+        self.assertRegex(notice['id'], '^op-[0-9a-f]{32}$')
+        self.assertNotIn(self.scope['runId'], repr(notice))
+
+    def test_project_and_chat_start_are_not_timed_out_by_preparation_or_observation(self):
+        target = self.prepared_without_start()
+        target.prepared[0].project_id = str(uuid4())
+        target.reconcile_prestart()
+        self.assertIsNone(target.first_prestart_poll)
+        target.prepared[0].project_id = None
+        target.reconcile_prestart()
+        target.first_prestart_poll -= 3600
+        self.assertEqual(target.observe(), {'phase': 'preparing'})
+        # Even an invalid attempt crosses the request boundary. It must not
+        # be treated as an absent submit by later polls.
+        with self.assertRaises(KeyError):
+            target.request_start({})
+        self.assertTrue(target.start_requested)
+        target.reconcile_prestart()
+        self.assertFalse(target.stopped.is_set())
+        self.assertEqual(owner.start_refusal_notices(), [])
+
+    def test_owner_rpc_preserves_task_identity_through_stop_complete_and_retirement(self):
+        target = self.prepared_without_start()
+        target.expiry = None
+        server, peer = socket.socketpair()
+        peer.settimeout(3)
+        with server, peer, peer.makefile('rb') as replies, patch.object(owner, 'expected_core'), \
+                patch.object(owner, 'Allocation', return_value=target):
+            thread = threading.Thread(target=owner.serve, args=(server, {'version': 'fixture', 'digest': 'fixture'}))
+            thread.start()
+            try:
+                def call(op, **params):
+                    if op != 'acquire':
+                        params.setdefault('taskId', self.task)
+                    peer.sendall(owner.encoded(dict(id=1, op=op, params=params)))
+                    return json.loads(replies.readline())
+
+                self.assertEqual(call('acquire', scope=self.scope, creationId=self.task,
+                                      expiresAt=None)['result']['taskId'], self.task)
+                self.assertIn('error', call('status', taskId=str(uuid4())))
+                self.assertIsNone(target.first_prestart_poll)
+                self.assertEqual(call('status')['result']['phase'], 'preparing')
+                target.first_prestart_poll -= 2
+                stopped = call('status')['result']
+                self.assertTrue(stopped['preparationStopped'] and stopped['executionStopped'])
+                self.assertIn('error', call('request_start'))
+                self.assertIsNone(call('stop')['result'])
+                self.assertIsNone(call('credentials', accountIdentity='synthetic-account')['result'])
+                self.assertIsNone(call('complete')['result'])
+                self.assertIsNone(call('retire')['result'])
+                self.assertEqual(call('status')['result'], stopped)
+            finally:
+                peer.shutdown(socket.SHUT_WR)
+                thread.join(3)
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(owner.native_resources_present())
+
+    def test_unconfirmed_start_or_residue_cannot_create_a_stop_receipt(self):
+        target = self.prepared_without_start()
+        target.first_prestart_poll = time.monotonic() - 3
+        for field in ('generation', 'reservation', 'managed', 'worker', 'process',
+                      '_dispatch_checkpoint_attempted', 'launch_spec'):
+            with self.subTest(field=field), patch.object(target, field, True):
+                target.reconcile_prestart()
+                self.assertFalse(target.stopped.is_set())
+        with patch.object(owner, 'require_lifetime_owner', return_value=('other', 'owner')):
+            with self.assertRaises(ValueError):
+                target.reconcile_prestart()
+        for change in ({'acceptedGeneration': str(uuid4())}, {'prepared': None}):
+            with self.subTest(change=change), patch.object(target, '_prelaunch', dict(target._prelaunch, **change)):
+                owner.replace_private(self.checkpoint, owner.encoded(target._prelaunch))
+                with self.assertRaises(ValueError):
+                    target.reconcile_prestart()
+        owner.replace_private(self.checkpoint, owner.encoded(target._prelaunch))
+        (self.root / 'private/runner/unknown').touch()
+        with self.assertRaisesRegex(ValueError, 'residue'):
+            target.reconcile_prestart()
+        self.assertFalse(target.stopped.is_set())
+        self.assertFalse(target.drained.is_set())
+        self.assertEqual(owner.start_refusal_notices(), [])
+
+    def test_notice_failure_does_not_block_stop_or_the_other_slot(self):
+        target = self.prepared_without_start()
+        target.first_prestart_poll = time.monotonic() - 3
+        owner.notice_path(owner.RUNTIME).write_bytes(b'invalid')
+        target.reconcile_prestart()
+        self.assertTrue(target.observe()['executionStopped'])
+        self.assertEqual(owner.start_refusal_notices(), [])
+        with patch.object(owner, 'RUNTIME', owner.SECONDARY):
+            for _ in range(18):
+                owner.notify_missing_start(str(uuid4()))
+        self.assertEqual(len(owner.start_refusal_notices()), 16)
+        with patch.object(owner.time, 'time', return_value=time.time() + 3601):
+            self.assertEqual(owner.start_refusal_notices(), [])
 
     def test_launch_thread_only_after_durable_withdrawal(self):
         target = self.accepted()

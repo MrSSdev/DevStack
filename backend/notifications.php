@@ -247,6 +247,8 @@ final class DevStackNotices
             'created'=>(int)$row['created'],'updated'=>(int)$row['updated'],'unread'=>(bool)$row['unread']];
         if ($row['revision'] === 'github-request') {
             $result['section'] = 'github';
+        } elseif ($row['revision'] === 'native-start-refusal') {
+            $result['section'] = 'paperclip';
         } elseif (preg_match('~^instruction:([a-f0-9]{32})$~D', $row['revision'], $match)) {
             $result['receipt'] = $match[1];
         }
@@ -469,6 +471,28 @@ final class DevStackNotices
         });
     }
 
+    // A refused start is a terminal observation. Keep only the opaque receipt
+    // and fixed guidance, even when the source task later changes or disappears.
+    public function observeNativeStartRefusals(array $refusals): void
+    {
+        if (!$refusals || count($refusals)>32 || !array_is_list($refusals)) return;
+        $this->atomic(function () use ($refusals) {
+            $now = time();
+            foreach ($refusals as $refusal) {
+                if (!is_array($refusal) || count($refusal)!==2) continue;
+                $id = $refusal['id'] ?? null;
+                $stamp = $refusal['stamp'] ?? null;
+                if (!is_string($id) || !preg_match('~^op-[a-f0-9]{32}$~D', $id) ||
+                    !is_int($stamp) || $stamp < $now-3600 || $stamp > $now) continue;
+                $this->insertResult($id, $stamp, 'project', 'Paperclip · start bez projektu',
+                    'Agent nie wystartował. Jeśli to zadanie, wybierz udostępniony projekt i ponów próbę. Chat nie wymaga projektu.',
+                    '/#/extensions/local-ai', 'error', 'native-start-refusal');
+            }
+            $this->pruneResults($now);
+            $this->prune();
+        });
+    }
+
     public function observeInstructionResults(array $results): void
     {
         $this->atomic(function () use ($results) {
@@ -683,12 +707,12 @@ final class DevStackNotices
             // panel or without opt-in. Never clear categories or history.
             $this->unsubscribe();
             if ($windowsEnabledSince===null || $this->anyPresent()) return null;
-            // Automatic mail and approval requests have no operation toast to
+            // Mail, approval requests and start refusals have no operation toast to
             // acknowledge. Once no client is present, dispatch in the same
             // collector cycle instead of waiting for the next timer tick.
             // Keep the existing grace period for all other events.
             foreach ($this->execute("SELECT * FROM notices WHERE delivery='pending' AND kind!='loading' AND push=1
-                AND updated>=? AND (((category='mail' OR revision='github-request') AND direct=0) OR updated<=?) ORDER BY updated,id LIMIT 200",
+                AND updated>=? AND (((category='mail' OR revision IN ('github-request','native-start-refusal')) AND direct=0) OR updated<=?) ORDER BY updated,id LIMIT 200",
                 [$windowsEnabledSince,time()-2])->fetchAll() as $row) {
                 if (!in_array($row['category'],$this->categories(),true)) continue;
                 // Claim once before the network call. Unknown delivery is not

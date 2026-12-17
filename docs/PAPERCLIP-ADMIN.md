@@ -109,6 +109,31 @@ local admission and follow the paired Runner and Paperclip configuration
 steps in the integration guide. Check both owners and **Test provider**
 before reopening a two-channel installation.
 
+### A task started without a project
+
+Select a shared project in Paperclip **before** assigning an ordinary task.
+Changing the task later cannot authorize the already prepared attempt. After
+the previous attempt finishes, check the project and use Paperclip's **Retry**
+if the work is still needed. **Chat** can use its existing empty workspace
+without a project. Hiding a task neither stops it nor deletes its history.
+
+In the pinned SDK a refused submission can repeatedly request status before
+the Native owner receives any start request. After at least one second of
+repeated polling for a projectless preparation, the same owner validates its
+protected, unchanged, empty prelaunch record and exact lease. Only if no
+start request, generation, reservation, staging or worker exists can it
+stop the preparation and confirm both stop flags. Paperclip still owns
+settlement and the queue. A late start on that allocation is refused.
+There is no timer on an active task. A missing proof keeps recovery blocked.
+
+The status protocol carries no custom error text. DevStack sends guidance
+through its existing notifications. Clicking the Windows event opens the
+Paperclip tab after authentication. Only an opaque ID and timestamp are
+collected, separately for both channels. A failed notification cannot block
+cleanup. The same symptom can follow a failed Chat submission, so the advice
+is conditional. On a Paperclip upgrade verify the order of preparation,
+start authorization and status calls for both Chat and a refused task.
+
 `GET /api/paperclip/admin/state` reports `blocked` with reason `disabled` when the protected policy is absent and the controller confirms an empty run inventory. Idle and uncertain observations report `unknown`. A verified observation requires the live worker's readiness, systemd invocation, boot-local permit, cgroup and deadline. The controller must also confirm that the protected grant and worker marker match the current integration and project binding and that the marker's cap revision still allows the grant profile. Legacy markers can still identify exact Stop targets.
 
 Only a confirmed inventory can contain active entries. An idle grant is absent from `active.runs`. A current entry carries the exact project, session, run and applicable Stop capability. Each eligible mapped registration shows its saved limit and opaque revision. Before publishing an effective profile, the panel rechecks the enrolled checkout binding with the controller's bounded verifier and resamples the exact worker under the final registry lock. A failed final proof leaves effective access unknown. The default cap is `none` and admission also requires a separate compatible grant. Model availability stays unknown in this view. In Paperclip, use **Environments → Test provider** for a manual environment check and the agent configuration for model readiness.
