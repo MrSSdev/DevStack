@@ -154,8 +154,8 @@ def verify_browser_stopped(unit, pid, endpoint):
 
 assert os.environ.get('RUNNER_ENVIRONMENT') == 'github-hosted' and os.getuid() != 0
 assert not project.exists() and not (projects / neighbor).exists()
-support['create'](neighbor, laravel=True, starter_kit='none', local_mail=True)
-neighbor_id = support['wait_installer'](neighbor)
+accepted = support['create'](neighbor, laravel=True, starter_kit='none', local_mail=True)
+neighbor_id = support['wait_installer'](neighbor, expected_job_id=accepted['job_id'])
 assert support['pilot']('activate', neighbor)['project_id'] == neighbor_id
 other = None
 neighbor_task = None
@@ -173,8 +173,8 @@ try:
     with smtplib.SMTP('127.0.0.1', 1025, timeout=5) as mail:
         mail.send_message(message)
     assert 'outside-mailbox@example.test' in json.dumps(support['mailpit']()).lower()
-    support['create'](slug, laravel=True, starter_kit='none', local_mail=True)
-    project_id = support['wait_installer'](slug)
+    accepted = support['create'](slug, laravel=True, starter_kit='none', local_mail=True)
+    project_id = support['wait_installer'](slug, expected_job_id=accepted['job_id'])
     assert support['pilot']('activate', slug)['project_id'] == project_id
     origin = 'https://devstack.local'
     dashboard = build_opener(ProxyHandler({}), HTTPCookieProcessor(CookieJar()),

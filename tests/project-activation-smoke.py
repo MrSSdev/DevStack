@@ -766,8 +766,8 @@ def check_registered_checkouts():
         for slug in slugs:
             root = PROJECTS / slug
             assert not root.exists()
-            create(slug, laravel=True, starter_kit='none', local_mail=False)
-            ids[slug] = wait_installer(slug)
+            accepted = create(slug, laravel=True, starter_kit='none', local_mail=False)
+            ids[slug] = wait_installer(slug, expected_job_id=accepted['job_id'])
             assert pilot('activate', slug)['project_id'] == ids[slug]
             generation = generations[slug] = secrets.token_hex(16)
             (root / marker).write_text(ids[slug] + '\n')
@@ -841,21 +841,53 @@ def check_registered_checkouts():
         host.unlink()
 
 
-def wait_installer(slug, *, expected_job_id=None, report_failure=None):
+def scaffold_log_category(tail):
+    tail = tail.lower()
+    if b'[plugin laravel:fonts]' in tail and b'connecttimeouterror' in tail:
+        return 'frontend-fonts-network-timeout'
+    if re.search(rb'npm (?:err!|error) code (?:etimedout|econnreset|eai_again)\b', tail):
+        return 'npm-network-error'
+    if b'composer' in tail and re.search(rb'curl error (?:6|7|28|56) while downloading\b', tail):
+        return 'composer-network-error'
+    if b'error during build' in tail:
+        return 'frontend-build-error'
+    return 'unclassified'
+
+
+def report_scaffold_failure(phase, log):
+    category = 'log-unavailable'
+    if isinstance(log, str) and re.fullmatch(r'laravel-[A-Za-z0-9_-]{1,64}\.log', log):
+        try:
+            # Read only our disposable developer's validated log, never as root.
+            path = Path.home() / '.cache/devstack/engines' / log
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, 'rb') as stream:
+                info = os.fstat(stream.fileno())
+                if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                        and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600):
+                    limit = 64 * 1024
+                    stream.seek(max(0, info.st_size - limit))
+                    category = scaffold_log_category(stream.read(limit))
+        except OSError:
+            pass
+    # Native PHP captures stdout as the registered project ID.
+    print(f'Laravel installer diagnostic: phase={phase} category={category}', file=sys.stderr, flush=True)
+
+
+def wait_installer(slug, *, expected_job_id):
     def scaffolded():
         candidate = registry().get(slug)
         if candidate and candidate.get('engine_status') == 'ready':
             return candidate['project_id']
         job = json.loads(run('sudo', 'cat', '/var/lib/devstack/engine-job.json').stdout)
         if job['state'] == 'failed':
-            if (report_failure is not None
-                    and isinstance(expected_job_id, str)
+            if (isinstance(expected_job_id, str)
                     and re.fullmatch(r'[0-9a-f]{32}', expected_job_id)
                     and job.get('id') == expected_job_id and job.get('slug') == slug
                     and job.get('action') == 'create' and job.get('engine') == 'laravel'):
                 phase = 'after-project-publish' if candidate else 'before-project-publish'
                 try:
-                    report_failure(phase, job.get('log'))
+                    report_scaffold_failure(phase, job.get('log'))
                 except OSError:
                     pass  # Diagnostics must not replace the original failure.
             raise AssertionError(job['message'])
@@ -1148,8 +1180,8 @@ def check_executor_sessions(baseline_id, session_source, old_services, earlier_s
     session_ids = set()
     try:
         for slug, markers in generations.items():
-            create(slug, laravel=True, starter_kit='none', local_mail=False)
-            key = keys[slug] = wait_installer(slug)
+            accepted = create(slug, laravel=True, starter_kit='none', local_mail=False)
+            key = keys[slug] = wait_installer(slug, expected_job_id=accepted['job_id'])
             assert pilot('activate', slug)['project_id'] == key
             for gen in markers:
                 marker = PROJECTS / slug / ('devstack-executor-proof-' + gen)
@@ -1626,20 +1658,10 @@ def main(session_source, old_services):
     assert json.loads(wait_http(slug=SIBLING)) == {'uid': os.getuid(), 'smtp': True}
 
     print('Installing the official Livewire starter through the DevStack daemon', flush=True)
-    create(SLUG, laravel=True)
-    def scaffolded():
-        result = registry().get(SLUG)
-        if result and result.get('engine_status') == 'ready':
-            return result
-        job = json.loads(run('sudo', 'cat', '/var/lib/devstack/engine-job.json').stdout)
-        if job['state'] == 'failed':
-            log = job.get('log')
-            if log:
-                print((Path.home() / '.cache/devstack/engines' / log).read_text()[-7000:])
-            raise AssertionError(job['message'])
-        return None
-    original = until(scaffolded, timeout=650)
-    key = original['project_id']
+    accepted = create(SLUG, laravel=True)
+    key = wait_installer(SLUG, expected_job_id=accepted['job_id'])
+    original = registry()[SLUG]
+    assert original['project_id'] == key and original['engine_status'] == 'ready'
     legacy_pool = Path(f'/etc/php/8.5/fpm/pool.d/devstack-{SLUG}.conf')
     legacy_socket = Path(f'/run/php/devstack-{SLUG}.sock')
     available = Path(f'/etc/nginx/sites-available/devstack-{SLUG}.conf')
