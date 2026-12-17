@@ -268,7 +268,7 @@ def exercise(browser):
     for tool in ('Playwright Test', 'Playwright CLI', 'DevStack Mail'):
         expect(page.get_by_role('heading', name=re.compile(tool))).to_be_visible()
     first_build = detail()['build']
-    assert detail()['version'] == '0.4.1'
+    assert detail()['version'] == '0.5.0'
     assert all(tool['installed'] and tool['ready'] for tool in detail()['tools'])
     results = Path('browser-results')
     results.mkdir(exist_ok=True)

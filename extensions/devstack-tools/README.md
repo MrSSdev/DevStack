@@ -1,6 +1,42 @@
 # DevStack Tools
 
-Optional, independently managed tools for local development. Version 0.4.1 provides Playwright Test and its built-in CLI (1.65.1), DevStack Mail (1.0.0), and separate discoverable instructions for Playwright and Mail. The core installer/updater does not install this extension.
+Optional, independently managed tools for local development. Version 0.5.0 provides Playwright Test and its built-in CLI (1.65.1), DevStack Mail (1.0.0), and separate discoverable instructions for Playwright and Mail. The core installer/updater does not install this extension.
+
+## Local Paperclip on a new installation
+
+On Ubuntu 26.04 x86-64 with systemd (including WSL2), install
+[Core](../../README.md#quick-start) with password authentication first.
+Before creating projects, run the following command as the configured
+developer from the same approved checkout on the Linux filesystem.
+Use Node.js 22+ for Tools. Allow space for the [private build](paperclip/build/README.md),
+its working tree in the developer home and a second copy of the runtime in
+`/opt`. The command needs network access and sudo for OS packages and activation.
+
+```bash
+bash extensions/devstack-tools/install.sh --with-deps --with-paperclip
+```
+
+Choose and confirm the Paperclip owner's initial password at the hidden
+prompt. Keep the panels closed until the installer has confirmed both
+channels. The installer provisions a local PostgreSQL database, the pinned
+Paperclip server, its private routes, DevStack Native and the existing
+executor sockets. Signup closes before browser access. No AI account,
+agent, project or organization is required to complete installation.
+
+Complete the [Windows integration](../../docs/INSTALL-WINDOWS-WSL.md#3-windows-integration)
+and open https://paperclip.local as `paperclip@devstack.local`. Create the
+first organization there. In DevStack, refresh the organization list and
+select it when sharing a project. No project is shared automatically.
+
+The dependency option installs the PostgreSQL client for readiness checks.
+The private server accepts connections through its own Unix socket only.
+On an existing machine use the normal Tools update. The optional setup
+checks the prior enrollment and re-runs the ordinary Tools installer without
+replacing the Paperclip owner. It refuses to
+adopt a different installation. After an interrupted first install keep the
+protected state and [review the last completed step](paperclip/README.md#interruptions-and-limits)
+before retrying. Tools rollback and uninstall leave the server and its data
+in place. The independent Core controls remain available.
 
 ## Panel and project instructions
 

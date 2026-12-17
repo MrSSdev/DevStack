@@ -4,6 +4,13 @@ Update the web application and Windows widgets separately. Save work and prepare
 
 ## DevStack application
 
+For an existing Paperclip installation keep the server, PostgreSQL state,
+owner and organization settings in place. After updating Core, use
+`bash extensions/devstack-tools/update.sh` for the matching Tools release.
+The [optional server installer](../extensions/devstack-tools/README.md#local-paperclip-on-a-new-installation)
+is for the first installation. Ordinary Tools upgrades, rollback and
+uninstall leave the server and its credentials intact.
+
 In Ubuntu as your ordinary developer account:
 
 ```bash

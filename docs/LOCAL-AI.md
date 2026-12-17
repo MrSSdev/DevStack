@@ -67,7 +67,12 @@ invocation or a Paperclip status change that resumes work can start a run.
 Check the original issue, worktree and run before retrying. An interrupted
 run may have already saved a change.
 
-On the ASUS installation, an administrator must first verify that the
+The [Tools 0.5.0 first installation](../extensions/devstack-tools/README.md#local-paperclip-on-a-new-installation)
+prepares the Process socket and service override. It never installs or starts
+the Windows model. An existing installation that already has the confirmed
+Qwen socket needs no change.
+
+When migrating a legacy pilot, an administrator must first verify that the
 previous disposable Process pilot is offline, its socket is unused and
 Paperclip runs as the dedicated `paperclip-sdk-check` service user. During
 the approved installation window use the shipped
@@ -80,7 +85,10 @@ disabled. Rollback requires draining any Qwen invocation and restoring
 the previous unit files and their state. The Core update itself does not
 activate this optional socket or change system groups.
 
-In Paperclip use the **Process** adapter on the isolated service with the
+The pinned Paperclip release requires the **Process** adapter with the
+agent's explicit **Local** environment. Keep DevStack Native as the
+instance default. Importing an agent that inherits Native does not select
+Local. The Process command runs as the dedicated Paperclip service with the
 fixed command `/usr/bin/python3` and the following argument array.
 
 ```json

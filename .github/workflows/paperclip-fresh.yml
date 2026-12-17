@@ -1,0 +1,104 @@
+name: Fresh Core, Tools and local Paperclip
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/paperclip-fresh.yml'
+      - 'tests/fixtures/paperclip-pc01/fresh-install.py'
+      - 'tests/fixtures/paperclip-pc01/executor-ci-dependencies.sh'
+      - 'tests/bubblewrap_backport_*.py'
+      - 'tests/verify-ci-revision.sh'
+      - 'extensions/devstack-tools/**'
+      - 'integrations/paperclip/**'
+      - 'scripts/*paperclip*'
+      - 'scripts/install.sh'
+      - 'scripts/install-browser-local.sh'
+      - 'scripts/build-frontend.sh'
+      - 'scripts/configure-auth.php'
+      - 'scripts/set-password.php'
+      - 'scripts/core-release.py'
+      - 'daemon/paperclip_*.py'
+      - 'daemon/devstackd.py'
+      - 'daemon/panel_domains.py'
+      - 'daemon/panel_routing.py'
+      - 'daemon/project_pilot.py'
+      - 'daemon/project_executor_sessions.py'
+      - 'backend/paperclip-admin.php'
+      - 'backend/security.php'
+      - 'backend/public/index.php'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: paperclip-fresh-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fresh:
+    if: >-
+      github.repository == 'MrSSdev/DevStack' &&
+      ((github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    name: Fresh install and repeat without replacing the owner
+    runs-on: ubuntu-26.04
+    timeout-minutes: 120
+    env:
+      EVENT_REF: refs/heads/${{ github.base_ref }}
+      EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+      EVENT_TOPIC: ${{ github.event.pull_request.head.sha }}
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Confirm the disposable host and revision
+        run: |
+          set -Eeuo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(ps -p 1 -o comm=)" = systemd
+          test "$(dpkg --print-architecture)" = amd64
+          source /etc/os-release
+          test "$ID:$VERSION_ID" = ubuntu:26.04
+          if [[ $GITHUB_EVENT_NAME == pull_request ]]; then
+            bash tests/verify-ci-revision.sh candidate
+          else
+            bash tests/verify-ci-revision.sh manual
+          fi
+          for path in /opt/devstack /etc/devstack /opt/devstack-tools /etc/paperclip-sdk-check /var/lib/paperclip-sdk-check; do
+            test ! -e "$path" && test ! -L "$path" || exit 1
+          done
+          test "$(stat -c %u /opt)" = 0
+          test ! -L /opt
+          sudo -n chmod go-w /opt
+          mkdir -p "$HOME/projects"
+      - name: Test build inventory and setup checks
+        run: |
+          python3 -ISB -m unittest discover -s extensions/devstack-tools/paperclip -p 'test_*.py'
+          python3 -ISB extensions/devstack-tools/paperclip/build/test-build.py
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.21.0'
+      - name: Build this checkout's dashboard
+        run: bash scripts/build-frontend.sh
+      - name: Install password-protected Core and Tools with local Paperclip twice
+        run: /usr/bin/python3 -I -S -B tests/fixtures/paperclip-pc01/fresh-install.py
+      - name: Confirm the installed Bubblewrap permissions and namespace support
+        run: |
+          set -Eeuo pipefail
+          test "$(stat -c '%a %u %g' /usr/bin/bwrap)" = '755 0 0'
+          test -z "$(getcap /usr/bin/bwrap)"
+          read -r name version < <(/usr/bin/bwrap --version)
+          test "$name" = bubblewrap
+          dpkg --compare-versions "$version" ge 0.13.1
+          /usr/bin/bwrap --unshare-all --die-with-parent --ro-bind /usr /usr \
+            --symlink usr/lib /lib --symlink usr/lib64 /lib64 -- /usr/bin/true
+      - name: Service metadata on failure
+        if: failure()
+        run: |
+          systemctl show -p Id -p ActiveState -p SubState -p Result -p ExecMainStatus \
+            devstackd.service nginx.service php8.5-fpm.service devstack-paperclip-native.socket \
+            paperclip-sdk-check-{db,core,tls,bridge}.service
