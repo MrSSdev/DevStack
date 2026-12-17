@@ -1,0 +1,26 @@
+[Unit]
+Description=Private Paperclip SDK bridge
+BindsTo=paperclip-sdk-check-core.service
+After=paperclip-sdk-check-core.service
+PartOf=paperclip-sdk-check-core.service
+
+[Service]
+Type=exec
+User=paperclip-sdk-check
+Group=paperclip-sdk-check
+UMask=0077
+RuntimeDirectory=paperclip-sdk-check-proxy
+RuntimeDirectoryMode=0710
+ExecStart=/usr/bin/socat UNIX-LISTEN:/run/paperclip-sdk-check-proxy/http.sock,fork,mode=0660 TCP4:127.0.0.1:17443
+SuccessExitStatus=143
+ProtectHome=yes
+ProtectSystem=strict
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_UNIX AF_INET
+NoNewPrivileges=yes
+InaccessiblePaths=/var/lib/paperclip-sdk-check /etc/paperclip-sdk-check
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

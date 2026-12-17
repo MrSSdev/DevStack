@@ -110,7 +110,13 @@ of the web request, and interrupted jobs retain files for review. See the
 
 ## Working with Paperclip
 
-With the integration enrolled and Tools 0.4.0 or 0.4.1 installed, choose
+On a new Ubuntu 26.04 WSL2 host, install password-protected Core and use the
+[fresh Tools installation](extensions/devstack-tools/README.md#local-paperclip-on-a-new-installation)
+to prepare Paperclip, its local owner, DevStack Native and two execution
+channels. Create the first organization at https://paperclip.local in Windows.
+Ordinary Tools updates leave the server and its users in place.
+
+With the integration enrolled and Tools 0.4.0 or newer installed, choose
 **Udostępnij w Paperclip** during project creation or **DevStack Tools →
 Paperclip** in an existing eligible project. Sharing starts off. Choose an
 organization by name, create the matching project or select an existing one,

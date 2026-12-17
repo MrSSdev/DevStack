@@ -1,5 +1,11 @@
 # Paperclip administrator API
 
+Tools 0.5.0 provides a [first installation on a fresh Core](../extensions/devstack-tools/README.md#local-paperclip-on-a-new-installation).
+Sign in at https://paperclip.local with the local owner and create an
+organization there. An empty organization catalogue is expected before this
+step. Use the existing owner recovery action under **Ustawienia → Dostęp** in
+DevStack to change the Paperclip password. Keep the two panel passwords separate.
+
 The loopback DevStack panel uses its existing password-bound administrator session for these operations. Stop also requires the exact panel origin and a valid session CSRF token. The private worker socket and Process authentication remain independent of the panel.
 
 ## Read and exact Stop

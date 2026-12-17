@@ -7,17 +7,27 @@ src="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 base=/opt/devstack-tools
 deps=false
 force=false
+paperclip=false
 for arg in "$@"; do
   case "$arg" in
     --with-deps) deps=true ;;
+    --with-paperclip) paperclip=true ;;
     --force) force=true ;;
     -h|--help)
-      echo 'Usage: bash install.sh [--with-deps] [--force]'
+      echo 'Usage: bash install.sh [--with-deps] [--with-paperclip] [--force]'
       echo 'Also updates the installed extension; --with-deps allows Playwright to install OS libraries.'
+      echo 'On fresh password-protected Core, --with-paperclip provisions a private server and two channels.'
+      echo 'Combine with --with-deps to install system and build dependencies.'
       exit 0 ;;
     *) echo "Unknown option: $arg" >&2; exit 2 ;;
   esac
 done
+if $paperclip; then
+  args=()
+  if $deps; then args+=(--with-deps); fi
+  if $force; then args+=(--force); fi
+  exec /usr/bin/python3 -ISB "$src/paperclip/install.py" "${args[@]}"
+fi
 for tool in node npm sudo python3 flock sha256sum; do
   command -v "$tool" >/dev/null || { echo "Missing tool: $tool" >&2; exit 1; }
 done

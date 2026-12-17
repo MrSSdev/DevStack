@@ -1,5 +1,9 @@
 # DevStack extensions
 
+Tools 0.5.0 adds [optional first-time Paperclip setup](../extensions/devstack-tools/README.md#local-paperclip-on-a-new-installation)
+to the installer. It runs only on explicit request from the release checkout.
+The installed cards and manifest run no setup or service commands.
+
 Core discovers approved extensions in local, administrator-managed release
 directories. DevStack Tools is the first implementation. Install it in
 Ubuntu with the terminal commands in the [Tools guide](../extensions/devstack-tools/README.md).
