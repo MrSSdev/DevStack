@@ -101,7 +101,10 @@ export function LlamaView({ csrf, addAgent }: { csrf: string; addAgent: (id: str
       if (result !== undefined) {
         close()
         setStatus(previous => ({ ...previous, state: 'checking', can_start: false, can_stop: false }))
-      } else confirm(undefined)
+      } else {
+        if (action === 'start') setError('Nie potwierdzono startu. Sprawdź konsolę Windows przed kolejną próbą.')
+        confirm(undefined)
+      }
     } finally { lock.current = false; setPending(false) }
   }
   const dropZone = <button type="button" className={'flex min-h-20 w-full flex-wrap items-center justify-center gap-2 rounded-lg border border-dashed px-3 py-4 text-sm transition-colors hover:bg-muted ' +
@@ -169,7 +172,7 @@ export function LlamaView({ csrf, addAgent }: { csrf: string; addAgent: (id: str
       <p className="text-xs text-muted-foreground wrap-anywhere">Launcher z {folder} powinien uruchamiać C:\AI\llama.cpp\llama-server.exe na 127.0.0.1:9931 bezpośrednio lub przez Windows PowerShell.</p>
       {!candidates.length && <PanelMessage>Brak nowych zgodnych launcherów. Sprawdź pliki w {folder}.</PanelMessage>}
       {draft && <>
-        <p className="text-xs text-muted-foreground wrap-anywhere"><FileTerminal className="mr-1 inline size-4" />{folder}\\{draft.entry}
+        <p className="text-xs text-muted-foreground wrap-anywhere"><FileTerminal className="mr-1 inline size-4" />{folder + '\\' + draft.entry}
           {draft.script && <><br />{'C:\\AI\\' + draft.script}</>}</p>
         <label className="grid gap-1">Nazwa modelu<Input maxLength={80} disabled={pending} value={draft.name}
           onChange={e => setDraft({ ...draft, name: e.target.value })} /></label>

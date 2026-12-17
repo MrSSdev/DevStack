@@ -58,7 +58,8 @@ async function check(browser, assets, width, theme) {
     if (path.startsWith('/api/')) return route.fulfill({ json: { ok: true, result: fixture[path] || {} } })
     const file = assets.get(path === '/' ? 'index.html' : path.slice(1))
     if (!file) return route.fulfill({ status: 404 })
-    const contentType = path.endsWith('.js') ? 'text/javascript' : path.endsWith('.css') ? 'text/css' : 'text/html'
+    const contentType = path.endsWith('.js') ? 'text/javascript' : path.endsWith('.css') ? 'text/css' :
+      path.endsWith('.svg') ? 'image/svg+xml' : 'text/html'
     return route.fulfill({ contentType, body: Buffer.from(file.type === 'chunk' ? file.code : file.source) })
   })
   const button = name => page.getByRole('button', { name, exact: true })
@@ -77,6 +78,7 @@ async function check(browser, assets, width, theme) {
   await drop.dispatchEvent('drop', { dataTransfer: transfer })
   const input = page.getByLabel('Nazwa modelu')
   await input.waitFor()
+  await page.getByText('C:\\AI\\launcher\\' + entry, { exact: false }).waitFor()
   assert.equal(await input.inputValue(), model)
   await input.fill(row.name)
   await shot('dodaj-launcher')

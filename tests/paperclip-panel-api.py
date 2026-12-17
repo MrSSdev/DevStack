@@ -78,7 +78,7 @@ def main():
                                                   'name', 'role', 'title', 'reportsTo', 'budgetMonthlyCents'))
     assert len(call(root + '/agents')) == 2 and not call(root + '/projects')
     assert not call(root + '/heartbeat-runs?limit=100&summary=true')
-    print('PASS two distinct drafts and pending hires. No approvals issued, projects or runs.')
+    print('PASS two distinct drafts and pending hires. No approvals granted, projects or runs.')
 
     model_key = panel.llama_launchers.model_key('fixture-model')
     expected = projects.process_config(model_key)

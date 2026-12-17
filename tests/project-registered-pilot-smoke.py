@@ -200,12 +200,12 @@ def main():
     opt_mode = stat.S_IMODE(Path('/opt').stat().st_mode)
     Path('/opt').chmod(opt_mode & ~0o022)  # hosted runner setup only
     try:
-        # This fixture needs a real unprivileged user, group and empty home.
-        # Avoid image-dependent /etc/skel copies, mail spool and sparse log initialization.
+        # Match the unprivileged principal in project-runtime-systemd-smoke.
+        # This mount test needs a real private home without copying /etc/skel.
         begin = time.monotonic()
         try:
-            run('/usr/sbin/useradd', '--no-create-home', '--no-log-init', '-K', 'CREATE_MAIL_SPOOL=no',
-                '--user-group', '--home-dir', str(HOME), '--shell', '/bin/bash', USER)
+            run('/usr/sbin/useradd', '--system', '--user-group', '--no-create-home',
+                '--home-dir', str(HOME), '--shell', '/bin/bash', USER)
         except subprocess.TimeoutExpired as exc:
             print('useradd exceeded its budget', (exc.stderr or b'')[-1000:], flush=True)
             raise
@@ -213,6 +213,7 @@ def main():
             print(f'Fixture account creation: {time.monotonic() - begin:.2f}s', flush=True)
         developer = pwd.getpwnam(USER)
         assert developer.pw_uid > 0 and developer.pw_gid > 0 and developer.pw_dir == str(HOME)
+        assert set(os.getgrouplist(USER, developer.pw_gid)) == {developer.pw_gid}
         HOME.mkdir(mode=0o700)
         os.chown(HOME, developer.pw_uid, developer.pw_gid)
         # Match the actual installer, rather than inheriting the runner's
