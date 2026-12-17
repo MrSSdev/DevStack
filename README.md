@@ -116,6 +116,11 @@ to prepare Paperclip, its local owner, DevStack Native and two execution
 channels. Create the first organization at https://paperclip.local in Windows.
 Ordinary Tools updates leave the server and its users in place.
 
+If Paperclip's setup test cannot obtain a Native lease, keep the agent draft.
+Connect the OpenAI subscription in Paperclip and use
+[Dokończ konfigurację agenta](docs/PAPERCLIP-ADMIN.md#finish-an-existing-agent-draft)
+under **Rozszerzenia → Paperclip**. No project is required.
+
 With the integration enrolled and Tools 0.4.0 or newer installed, choose
 **Udostępnij w Paperclip** during project creation or **DevStack Tools →
 Paperclip** in an existing eligible project. Sharing starts off. Choose an

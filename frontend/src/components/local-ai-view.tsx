@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button'
 import { ExternalLink } from 'lucide-react'
 import { PageHeader } from './page-header'
 import { PaperclipOrganizations } from './paperclip-organizations'
+import { PaperclipAgentSetup } from './paperclip-agent-setup'
 import { AgentSessions, type AiSession, type PanelList, type PanelRead } from './ai-panel'
 import { PanelMessage, ReadNotice, StateBadge, type UnavailableRead } from './ai-panel/panel-state'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -231,6 +232,7 @@ export function LocalAiView({ csrf }: { csrf: string }) {
     <PageHeader title="Paperclip" actions={<a className="inline-flex min-h-10 items-center gap-2 rounded-md border bg-card px-3 text-sm font-medium hover:bg-secondary"
       href={paperclipPanelUrl} target="_blank" rel="noopener noreferrer"><ExternalLink className="size-4" />Otwórz Paperclip</a>} />
     <PaperclipOrganizations csrf={csrf} />
+    <PaperclipAgentSetup csrf={csrf} />
     <details className="text-sm" onToggle={event => setShowHelp(event.currentTarget.open)}>
       <summary className="min-h-10 cursor-pointer py-2 font-medium">Połączenia z modelami w Paperclip</summary>
       {showHelp && <ModelConnections />}
