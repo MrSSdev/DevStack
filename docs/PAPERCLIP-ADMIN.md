@@ -113,9 +113,19 @@ before reopening a two-channel installation.
 
 Select a shared project in Paperclip **before** assigning an ordinary task.
 Changing the task later cannot authorize the already prepared attempt. After
-the previous attempt finishes, check the project and use Paperclip's **Retry**
-if the work is still needed. **Chat** can use its existing empty workspace
-without a project. Hiding a task neither stops it nor deletes its history.
+the attempt ends, check the task history for any recovery attempt. If no
+work started and the task is blocked, select **New Task**, choose the
+shared project and then assign the agent. **Chat** can use its existing
+empty workspace without a project. Hiding a task neither stops it nor
+deletes its history.
+
+Paperclip can request a fresh workspace during recovery or **Retry**.
+The pinned provider cannot supply one ([#276](https://github.com/MrSSdev/DevStack/issues/276)).
+In the acceptance run, Paperclip tried recovery once, returned
+`workspace_validation_failed` and retained the blocked task.
+The agent showed `error` for the failed attempt. Its lifecycle remained
+`ready` and it was eligible for new work. Check live runs and leases
+separately before assuming that resources are free.
 
 In the pinned SDK a refused submission can repeatedly request status before
 the Native owner receives any start request. After at least one second of
@@ -125,6 +135,9 @@ start request, generation, reservation, staging or worker exists can it
 stop the preparation and confirm both stop flags. Paperclip still owns
 settlement and the queue. A late start on that allocation is refused.
 There is no timer on an active task. A missing proof keeps recovery blocked.
+The connected owner may retain the empty preparation until a subsequent
+acquisition or **Test provider** retires it. A successful provider check
+requires the owner to confirm that the allocation can be cleaned.
 
 The status protocol carries no custom error text. DevStack sends guidance
 through its existing notifications. Clicking the Windows event opens the
