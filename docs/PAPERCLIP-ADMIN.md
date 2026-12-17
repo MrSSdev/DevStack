@@ -354,3 +354,27 @@ A later Paperclip status change does not retire the protected task.
 After a Core watchdog restart, restore the optional socket using the existing
 native socket start procedure if it was previously enabled and remains down.
 A fresh authorized assignment is required for new work.
+
+## Unconfirmed Qwen hires
+
+Only the local administrator can submit the [Qwen action](LOCAL-AI.md#add-qwen-to-an-organization).
+Core rechecks the company revision, owner membership, active Local environment
+and Process listener before calling `POST /api/companies/{companyId}/agent-hires`.
+An accepted hire can still be preparing. Any required approval stays in
+Paperclip. The dialog never changes the organization or activates a grant.
+
+The pinned API has no idempotency key for a hire. On an uncertain reply,
+Core keeps a zero-byte `paperclip-qwen-<digest>.pending` in
+`/var/lib/devstack`. Another explicit attempt first checks the company's
+agents and any related pending approval. A match resolves that marker
+without another hire. There is no background retry. Avoid simultaneous
+manual hires in Paperclip.
+
+If the agent never appears or an approval was rejected after a lost reply,
+keep the marker while the result is uncertain. During a maintenance window
+with submissions stopped, an administrator must verify the exact company
+and the final disposition in Paperclip's activity, approvals and agent
+catalogue. Only after confirming that no hire remains or can still complete
+may they archive that one marker outside the registry, matching its name
+to `paperclip_projects.digest(company_id)`. Preserve the evidence. A new
+hire requires another explicit confirmation in DevStack.

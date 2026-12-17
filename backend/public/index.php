@@ -183,6 +183,9 @@ try {
     if ($method === 'POST' && $path === '/api/github/approval') {
         devstack_github('approval', $body, $respond);
     }
+    if ($method === 'POST' && $path === '/api/paperclip/admin/add-qwen') {
+        devstack_paperclip_add_qwen($body, $origin, $respond);
+    }
     if ($method === 'GET' && $path === '/api/paperclip/admin/projects') {
         if (!devstack_ai_admin()) $respond(403, ['ok' => false, 'error' => 'Zaloguj się hasłem administratora.']);
         session_write_close();

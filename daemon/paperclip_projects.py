@@ -1,10 +1,13 @@
-"""One owner-approved Paperclip board connection and project-scoped changes."""
+"""One owner-approved Paperclip board connection, projects and explicit Qwen hire."""
+import grp
 import http.client
 import json
 import os
 import re
 import socket
 import ssl
+import stat
+import threading
 import time
 from contextlib import closing
 from hashlib import sha256
@@ -23,6 +26,8 @@ BOARD = Path('/etc/devstack/paperclip-board.json')
 PENDING = Path('/run/devstack/paperclip-board.pending')
 ERRORS = sessions.ERRORS + (http.client.HTTPException, TypeError, AttributeError)
 RESTART_RECHECK_SECONDS = 15
+QWEN_HIRE_LOCK = threading.Lock()
+QWEN_CONFIG = {'command': pc.COMMAND, 'args': [*pc.ARGS, 'qwen'], 'timeoutSec': 960, 'graceSec': 10}
 
 
 class Failure(ValueError):
@@ -77,22 +82,31 @@ class Board:
             body = json.dumps(body).encode()
         with closing(http.client.HTTPSConnection(panels.PAPERCLIP_NAME, panels.HTTPS_PORT,
                                                  context=self.context, timeout=3)) as connection:
-            with socket.create_connection(('127.0.0.1', panels.HTTPS_PORT), timeout=3) as sock:
-                sock.settimeout(pc.admission_time_left(deadline))
-                connection.sock = self.context.wrap_socket(sock, server_hostname=panels.PAPERCLIP_NAME)
+            try:
+                with socket.create_connection(('127.0.0.1', panels.HTTPS_PORT), timeout=3) as sock:
+                    sock.settimeout(pc.admission_time_left(deadline))
+                    connection.sock = self.context.wrap_socket(sock, server_hostname=panels.PAPERCLIP_NAME)
+            except (OSError, pc.Refused):
+                if path.endswith('/agent-hires'):
+                    # A TLS connection failure precedes any HTTP request.
+                    raise Failure('not-sent') from None
+                raise
             connection.sock.deadline = deadline
             method = 'PATCH' if patch_issue else ('GET' if body is None else 'POST')
             connection.request(method, '/api/' + path, body, headers)
             with connection.getresponse() as reply:
                 require(reply.headers.get_all('X-DevStack-Paperclip-Route') == [self.route.witness], 'offline')
                 require(reply.status not in (401, 403), 'denied')
+                if path.endswith('/agent-hires'):
+                    require(reply.status not in (400, 422), 'unsupported')
+                    require(reply.status != 409, 'conflict')
                 require(reply.status not in (404, 409, 410), 'stale')
                 require(reply.status in (200, 201) and reply.headers.get_content_type() == 'application/json', 'api')
                 raw = reply.read(pc.MAX_API_BODY + 1)
                 require(len(raw) <= pc.MAX_API_BODY, 'api')
                 return json.loads(raw, object_pairs_hook=unique)
 
-    def authorize(self, path=BOARD):
+    def authorize(self, path=BOARD, *, owner_of=None):
         try:
             auth = private(path)
         except FileNotFoundError:
@@ -100,11 +114,19 @@ class Board:
         owner = private(admin.RECOVERY_ENROLLMENT)['owner_user_id']
         require(auth['owner'] == owner and re.fullmatch(r'[!-~]{16,2048}', auth['token']), 'denied')
         self.token = auth['token']
-        require(self.request('cli-auth/me')['userId'] == owner, 'denied')
+        me = self.request('cli-auth/me')
+        require(me['userId'] == owner, 'denied')
+        if owner_of is not None:
+            require(me['isInstanceAdmin'] is True and owner_of in me['companyIds'] and any(
+                row['companyId'] == owner_of and row['membershipRole'] == 'owner' and row['status'] == 'active'
+                for row in me['memberships']), 'denied')
         return auth
 
-    def companies(self):
+    def companies(self, *, active_only=False):
         rows = self.request('companies?scope=accessible')
+        if active_only:
+            require(isinstance(rows, list), 'api')
+            rows = [row for row in rows if row['status'] == 'active']
         return directory(rows, company=True)
 
     def projects(self, company):
@@ -155,6 +177,148 @@ def connect(data):
     sessions.replace_private(BOARD, sessions.encoded(auth))
     PENDING.unlink()
     return {'state': 'confirmed'}
+
+
+def _qwen_channel():
+    # Inspect the optional Process socket without connecting to it or starting a model.
+    try:
+        policy = admin.pilot_policy()
+        info = os.stat(pc.SOCKET, follow_symlinks=False)
+        return (policy and 'native_environment_id' in policy and caps.native_workspace_policy(policy)
+                and stat.S_ISSOCK(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o660 and info.st_uid == 0
+                and info.st_gid == grp.getgrnam('paperclip-sdk-check').gr_gid)
+    except ERRORS:
+        return False
+
+
+def _qwen_agent(agent, company, local):
+    key = pc.uuid(agent['id'])
+    require(agent['companyId'] == company, 'unconfirmed')
+    config, runtime = agent['adapterConfig'], agent['runtimeConfig']
+    heartbeat = runtime.get('heartbeat', {})
+    require(agent['adapterType'] == 'process' and agent['defaultEnvironmentId'] == local
+            and all(config.get(k) == v for k, v in QWEN_CONFIG.items())
+            and not any(config.get(k) for k in ('cwd', 'env', 'shell'))
+            and not runtime.get('aiConnection') and heartbeat.get('enabled') is False
+            and heartbeat.get('wakeOnDemand') is True and 'setup' not in agent.get('lifecycleHolds', []),
+            'conflict')
+    return key
+
+
+def _qwen_approval(approval, company, agent_id):
+    require(approval['companyId'] == company and approval['type'] == 'hire_agent'
+            and approval['status'] == 'pending' and approval['payload']['agentId'] == agent_id,
+            'unconfirmed')
+    pc.uuid(approval['id'])
+    return 'approval'
+
+
+def _qwen_existing(board, root, company, local):
+    agents = board.request(root + '/agents')
+    require(isinstance(agents, list), 'unconfirmed')
+    match = None
+    for row in agents:
+        require(row['companyId'] == company, 'unconfirmed')
+        # Paperclip normalizes names for URLs and silently suffixes collisions.
+        # Also recognize a renamed Process agent by its fixed wrapper.
+        name = re.sub('[^a-z0-9]+', '-', row['name'].lower()).strip('-')
+        if name == 'qwen' or (row['adapterType'] == 'process'
+                              and row['adapterConfig'].get('args') == QWEN_CONFIG['args']):
+            require(match is None, 'conflict')
+            match = row
+    if match is None:
+        return None
+    key = _qwen_agent(match, company, local)
+    if match['status'] == 'pending_approval':
+        approvals = board.request(root + '/approvals?status=pending')
+        linked = [a for a in approvals if a['type'] == 'hire_agent' and a['payload'].get('agentId') == key]
+        require(len(linked) == 1, 'unconfirmed')
+        return _qwen_approval(linked[0], company, key)
+    require(match['status'] in ('active', 'paused', 'idle', 'running', 'error'), 'conflict')
+    return 'existing'
+
+
+def _hire_qwen(company, revision):
+    board = Board()
+    board.authorize(owner_of=company)
+    root = 'companies/' + company
+    require(board.companies(active_only=True).get(company, {}).get('revision') == revision, 'stale')
+    environments = board.request(root + '/environments')
+    active = [pc.uuid(row['id']) for row in environments
+              if row['driver'] == 'local' and row['status'] == 'active']
+    require(len(active) == 1, 'unsupported')
+    local = active[0]
+    # The Board API has no idempotency key for direct hires. Keep only a
+    # zero-byte, company-scoped witness across lost replies and daemon restarts.
+    # No timers or startup jobs retry a hire. A later click can only observe it.
+    pending = REGISTRY.with_name('paperclip-qwen-' + digest(company) + '.pending')
+    protected_parents(pending)
+    prior = _qwen_existing(board, root, company, local)
+    if prior:
+        pending.unlink(missing_ok=True)
+        return prior
+    require(_qwen_channel(), 'unsupported')
+    try:
+        fd = os.open(pending, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    except FileExistsError:
+        return 'unconfirmed'
+    os.close(fd)
+    sessions.sync_directory(pending.parent)
+    try:
+        result = board.request(root + '/agent-hires', {
+            'name': 'Qwen', 'role': 'general', 'adapterType': 'process', 'runner': 'legacy',
+            'defaultEnvironmentId': local, 'adapterConfig': QWEN_CONFIG,
+            'runtimeConfig': {'heartbeat': {'enabled': False, 'wakeOnDemand': True}},
+        })
+    except Failure as exc:
+        if exc.state in ('not-sent', 'denied', 'stale', 'unsupported', 'conflict'):
+            pending.unlink()
+            raise
+        return 'unconfirmed'
+    except ERRORS:
+        return 'unconfirmed'
+    agent, approval = result['agent'], result['approval']
+    key = _qwen_agent(agent, company, local)
+    require(agent['name'] == 'Qwen' and agent['role'] == 'general', 'conflict')
+    if agent['status'] == 'pending_approval':
+        outcome = _qwen_approval(approval, company, key)
+    else:
+        # Paperclip persists the hire before it prepares the environment.
+        # This confirms creation only. Readiness is still owned by Paperclip.
+        preparing = (agent['status'] == 'paused' and agent.get('lifecycleState') == 'preparing'
+                     and agent.get('lifecycleHolds') == [])
+        require((agent['status'] == 'idle' or preparing) and approval is None, 'unconfirmed')
+        outcome = 'added'
+    pending.unlink()
+    return outcome
+
+
+def add_qwen(data):
+    """Only this owner action can request a hire. Project access is independent."""
+    if (not isinstance(data, dict) or set(data) != {'company', 'company_revision'}
+            or not isinstance(data['company_revision'], str) or not pc.SCOPE.fullmatch(data['company_revision'])):
+        return {'state': 'stale'}
+    try:
+        company = pc.uuid(data['company'])
+    except pc.Refused:
+        return {'state': 'stale'}
+    try:
+        admin.require_admin_mode()
+    except ERRORS:
+        return {'state': 'unsupported'}
+    if not QWEN_HIRE_LOCK.acquire(blocking=False):
+        return {'state': 'unconfirmed'}
+    try:
+        return {'state': _hire_qwen(company, data['company_revision'])}
+    except Failure as exc:
+        state = {'denied': 'unsupported', 'connect': 'offline', 'not-sent': 'offline'}.get(exc.state, exc.state)
+        return {'state': state if state in ('offline', 'stale', 'unsupported', 'conflict') else 'unconfirmed'}
+    except (OSError, http.client.HTTPException):
+        return {'state': 'offline'}
+    except ERRORS:
+        return {'state': 'unconfirmed'}
+    finally:
+        QWEN_HIRE_LOCK.release()
 
 
 def current(project=None, *, retry_missing_policy=False):

@@ -1,6 +1,31 @@
 <?php
 declare(strict_types=1);
 
+function devstack_paperclip_add_qwen(array $body, ?string $origin, callable $respond): never
+{
+    if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
+        $respond(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem i żądanie z panelu DevStack.']);
+    }
+    if (count($body) !== 2 || !is_string($body['company'] ?? null) ||
+        !preg_match('/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/D', $body['company']) ||
+        !is_string($body['company_revision'] ?? null) ||
+        !preg_match('/^[a-f0-9]{64}$/D', $body['company_revision'])) {
+        $respond(422, ['ok' => false, 'error' => 'Wybierz organizację z aktualnej listy.']);
+    }
+    session_write_close();
+    try {
+        $result = devstack_rpc('paperclip_admin_add_qwen', $body);
+        $state = $result['state'] ?? null;
+    } catch (Throwable) {
+        // A lost response can follow a completed hire. Never resubmit here.
+        $state = null;
+    }
+    $known = ['added', 'approval', 'existing', 'offline', 'stale', 'unsupported', 'conflict'];
+    $respond(200, ['ok' => true, 'result' => [
+        'state' => in_array($state, $known, true) ? $state : 'unconfirmed',
+    ]]);
+}
+
 /**
  * Authenticated local owner recovery. Secrets never go into the notification
  * pipeline, URL, subprocess arguments, errors, or a persisted reset token.
