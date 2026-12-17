@@ -1,97 +1,217 @@
 # Paperclip administrator API
 
-Tools 0.5.0 provides a [first installation on a fresh Core](../extensions/devstack-tools/README.md#local-paperclip-on-a-new-installation).
-Sign in at https://paperclip.local with the local owner and create an
-organization there. An empty organization catalogue is expected before this
-step. Use the existing owner recovery action under **Ustawienia → Dostęp** in
-DevStack to change the Paperclip password. Keep the two panel passwords separate.
+Install [DevStack Tools on a fresh Core](../extensions/devstack-tools/README.md#local-paperclip-on-a-new-installation)
+and open **Rozszerzenia → Paperclip** on the password-protected panel.
+Paperclip owns organizations, accounts, agents, approvals and tasks.
+DevStack owns local execution, grants and isolation. Changing the selected
+organization only changes what you see. The shared Tools header switches
+between six tabs. The organization selector keeps its selection across
+tabs in this view. **Przegląd** covers every local session. When work is
+active, **Przejdź do Stop** returns to that tab without stopping anything.
 
-The loopback DevStack panel uses its existing password-bound administrator session for these operations. Stop also requires the exact panel origin and a valid session CSRF token. The private worker socket and Process authentication remain independent of the panel.
+| Tab | Owner workflow |
+| --- | --- |
+| Przegląd | **Status integracji** shows Board access, revision, API compatibility, Native and channels. **Aktywne wykonania** lists sessions with individual Stop and local blocking controls. **Otwórz Paperclip** opens the Board. |
+| Organizacje | Create, select or edit a company. The menu controls Native enrollment and archiving. The project count covers local mappings. |
+| Połączenia AI | Review provider, method, scope, status and visible agent references. Add a connection, renew authorization, rename or remove it. |
+| Agenci | Search the roster, manage a saved draft, add an agent, review the lifecycle and inspect work status. |
+| Historia | Inspect recent local receipts. Filter by project, outcome, selected organization or agent. |
+| Ustawienia | Reauthorize the Board or open owner recovery in **Ustawienia → Dostęp**. Expand diagnostics for contract checks and the link to organization settings. |
+
+## Connect the owner and create an organization
+
+1. Sign in at [Paperclip](https://paperclip.local/) with the enrolled owner.
+   Keep the two panel passwords separate. In DevStack choose **Połącz
+   Paperclip**, approve the one-time Board challenge in the new tab and
+   select **Sprawdź połączenie**. Repeat via **Połącz ponownie** if needed.
+2. Select **Dodaj organizację**, enter a name and optional description,
+   then confirm. DevStack reads the new record and selects it. No project,
+   agent, grant or connection is created. For an existing organization,
+   check its prefix and active owner membership before making changes.
+3. Select **Podłącz do Native** and confirm the separate enrollment.
+   See [enrollment and offline withdrawal](#connect-an-organization-before-the-first-project).
+   Archive requires a detached organization. A shared lock excludes concurrent
+   Native enrollment and project mapping during archive. It can pause agents and cancel
+   work. Check active work first. Permanent organization deletion stays
+   outside this panel.
 
 ## OpenAI subscription for the first agent
 
-Open **Rozszerzenia → Paperclip → Połączenia z modelami w Paperclip**.
-Select the organization by name and prefix. **Dostawcy modeli w Paperclip**
-links to that organization's provider catalog. A listing does not establish
-support for running the model on DevStack Native. Both shortcuts open the
-Paperclip interface. Neither authorizes a connection nor changes an agent.
+Choose **Połączenia AI → Dodaj połączenie**. The provider catalogue and
+methods come from Paperclip. For OpenAI choose **Subskrypcja**, verify
+**Organizacja** or **Osobiste** and open **Autoryzuj w Paperclip**.
+Check the company, account owner and audience on that page. **Just me**
+identifies the user. To restrict installations choose **Just agents I pick**.
+Select **Local** for sign-in if prompted. Finish authorization with the
+provider, then click **Connect** in Paperclip. Never share a device code.
+DevStack refreshes on return. **Sprawdź stan** is a read-only refresh.
 
-The pinned onboarding wizard inherits the instance execution environment.
-DevStack Native does not host browser sign-in. If the CEO step says
-“This environment does not support browser sign-in”, the organization
-and a draft agent may already exist. Leave the wizard before signing in.
-Avoid creating a second organization or a duplicate CEO.
+For a standard API key, supply the name and key in the masked field. Review
+the explicit all-agents option. Paperclip validates the credential and
+stores it. Other provider-specific sign-in or routing flows open Paperclip.
+Reauthorization also uses the official page. Renaming and removal require
+management access. Review visible assignments and dynamic defaults before
+removal. DevStack checks active runs, Paperclip revokes the connection.
+The provider's stored content is not explicitly purged by this action.
 
-1. Select the intended organization in Paperclip. Open **Plugins → OpenAI →
-   Connect** and choose **Change → Just me**, or use the personal subscription
-   link **Połącz osobistą subskrypcję OpenAI** in DevStack.
-   Verify the organization in the new tab.
-   **Just me** refers to the human user. The default allows all agents of
-   that organization to use the connection. To limit this, use **Change →
-   Just agents I pick** and check the selection before signing in.
-2. Keep **Subscription**. Use **Local** only as the sign-in environment if
-   prompted. Complete the device flow on the official provider page, then
-   click **Connect** in Paperclip. For **Your default**, check the personal
-   OpenAI default. A company-shared subscription can be selected directly.
-   Never send a device code to another person or to DevStack.
-3. Keep **DevStack Native** as the execution environment. Native agent
-   qualification requires an enrolled organization. Use the organization
-   control below before the first project.
-   Connecting an account does not qualify an agent.
+The pinned Native driver accepts **managed OpenAI subscriptions for Codex**.
+API keys, custom routing, connection pools and other harnesses cannot be
+selected for Native in this panel. Provider defaults and audience changes
+remain in Paperclip. No fallback to paid inference or Local execution occurs.
 
-The pinned CEO wizard and **Agents → Finish setup** can both fail the
-environment test even with a saved subscription. They request an execution
-lease without an issue or run. The Native task driver requires both.
-Keep the draft. Do not select Local for execution or change the instance
-default to work around the test.
+## Create and manage agents
+
+1. In **Agenci → Dodaj agenta**, check the organization and profile. Enter
+   a name, role, optional title and manager. Roles come from the pinned
+   request schema. Managers come from that company's roster.
+2. For Codex select an active subscription and search the live Runner model
+   catalogue. Reuse an eligible shared account for each agent. Add a missing
+   connection in the nested dialog. Resume the form after sign-in.
+3. Verify **DevStack Native**. A usable target needs the enrolled plugin,
+   open local gate, matching configuration and scoped Codex Runner support.
+   Qwen uses the existing fixed **Process** profile, Local environment and
+   separate channel checks. Adding it does not start the Qwen server.
+4. Optionally enter Codex instructions and a monthly budget in cents. The
+   pinned setup uses on-demand wakeups with the timer disabled. It exposes
+   no Runner reasoning-level choices for this profile. Paperclip applies
+   role skills, permissions and interaction defaults. There is no custom
+   command, isolation override or project assignment in this form.
+5. Review the summary and confirm once. The agent may become the first
+   primary agent. If approval is required, review **Zatwierdź zatrudnienie**
+   separately. Only an unambiguous owner-requested pending hire is eligible.
+   Paperclip controls preparation and verification. A ready lifecycle says
+   the agent qualified. A failed last run can coexist with readiness.
+
+Use the menu on an owner's Codex agent to edit basic fields or change the
+model and connection with a checked runtime update. The basic edit checks
+the configuration revision. A model change can preserve **Your default**.
+Approval checks the pending request against the reviewed configuration. Paperclip can recheck
+readiness. Use **Ponów kwalifikację** only for a failed preparation or
+verification. This sends an ordinary lifecycle retry. Forced requalification
+requires operator drain, revision checks and the verified Runner digest.
+A standalone runner probe cannot replace that procedure. Pause can cancel
+active work. Resume may admit queued work. Deletion requires a paused or
+terminated owned agent, no lifecycle error and a separate confirmation.
+
+[Issue #276](https://github.com/MrSSdev/DevStack/issues/276) remains open.
+Automatic task Retry can report `workspace_validation_failed` because Native
+does not declare the fresh workspace contract. Do not change execution
+environments to work around it. Task management, including **Hide this
+task**, stays in Paperclip.
+
+## Other Paperclip adapters
+
+In **Agenci → Dodaj agenta** select a profile from the active adapter
+inventory. The panel supports held setups for Claude, Gemini, Grok, Kimi,
+Cursor, OpenCode, Pi and Codex Local when available. Model lists come
+from the chosen adapter. Paperclip may use its own discovery tool during
+this read. An empty catalogue permits a held draft with no model. A failed
+read needs a refresh. Command, gateway and custom adapter configurations
+stay in Paperclip. Qwen uses its own Process flow.
+
+For **Claude**, select **Subskrypcja** and an accessible personal or
+shared Anthropic connection. **Dodaj połączenie** opens the same official
+Paperclip authorization flow as Codex, with Anthropic as the provider.
+Select **API Key** to use an eligible key explicitly. Switching adapters
+clears the previous model and connection. Switching methods clears the
+account. Check scope and audience for each agent. Duplicate names with
+the same scope and method require renaming.
+
+**Zapisz szkic** creates a real paused setup in Paperclip. It has no
+assigned environment, interval or wake-on-demand. It can hold a connection
+reference without installing credentials. The account will be checked by
+Paperclip at hire. Review the saved agent via **Otwórz szkic w Paperclip**.
+Check isolation, connection, title, instructions and budget before admitting
+work. The pinned external wizard sends zero budget at hire. Verify the
+limit again after hiring. This path does not call hire, qualify the
+adapter or run it on the local host. The current Native credential
+contract accepts only the managed Codex subscription profile.
 
 ## Finish an existing agent draft
 
-1. In Paperclip save the intended name, role and Codex model. Keep the
-   existing draft and close its editors. In DevStack check that the
-   organization is connected under **Organizacje DevStack Native**.
-2. Open **Rozszerzenia → Paperclip → Dokończ konfigurację agenta**.
-   Pick the organization and your draft. Check the model, role and OpenAI
-   subscription. Paperclip handles sign-in and stores the credentials.
-   An existing binding stays fixed. **Your default** retains Paperclip's
-   dynamic selection for the responsible user. With no binding, choose
-   an available subscription and check its owner type before confirming.
-3. Use **Sprawdź i potwierdź**. Confirmation submits one hire. Paperclip
-   may install the selected connection for that agent and initialize the
-   user's first primary agent. It decides internal permissions and whether
-   a separate hiring approval is necessary. Complete that approval in
-   Paperclip. The action creates no project, project grant or task.
-4. **Sprawdź stan** reads the existing agent. Preparation, verification,
-   pending approval, failure and readiness are separate results. A ready
-   lifecycle confirms qualification. Only a real authorized run establishes
-   model execution. Use **Otwórz agenta w Paperclip** for further management.
+Close other draft editors first. Select the organization and open
+**Agenci → … → Dokończ konfigurację** on the saved draft. Verify role,
+model and subscription before confirming. The existing binding takes
+precedence. **Your default** retains the responsible user's dynamic
+selection. Without a binding choose an available subscription. A saved
+Codex Runner configuration with the timer disabled and a matching explicit
+or inherited Native environment is required. A name-only draft, custom
+launch settings and ambiguous connections require attention in Paperclip.
 
-The local administrator endpoint `POST /api/paperclip/admin/agent-setup`
-uses the existing board enrollment. Only `finish` writes to Paperclip.
-The server reads the owner draft, organization policy, Native environment
-and visible connected subscriptions again before sending
-`POST /api/companies/:companyId/agent-hires` with that draft's
-`setupAgentId`. The pinned API serializes hires for that ID, but has no
-atomic revision check for concurrent edits. Leave all draft editors closed
-until the result is known. A changed preview requires a fresh confirmation.
+New Codex creation first submits a paused owner draft with a generated
+`setupId`, reads it back and calls the same hire routine as this menu with
+`setupAgentId`. There is no wizard `test-environment` request. The server
+serializes hires for that ID but provides no atomic draft revision condition.
+The final read reduces the risk from concurrent edits. A changed preview
+requires another review.
 
-Only a saved Codex Runner configuration with scheduled heartbeat disabled
-is eligible. An inherited instance default must resolve to the enrolled
-Native environment. Explicit Local, name-only drafts, custom launch
-settings, unsupported credentials and ambiguous choices stay in Paperclip.
-No automatic approval, retry, credential copy or model fallback occurs.
+After a timeout, lost response, panel closure or restart, refresh the
+original organization. The panel rereads state up to three times after
+uncertain operations. It never replays creation, hire or removal. Look for
+the original agent and any pending approval before considering a new write.
+For a remaining Codex draft, use its menu. When **Sprawdź zapis agenta**
+shows the saved draft, use **Dokończ konfigurację** directly to retain
+the instructions in memory. Copy them before **Wróć do listy** if needed.
+Custom instructions are sent with the hire and may be absent from an
+interrupted draft. Verify them in Paperclip.
+If an approval is missing, verify the original ID and configuration before
+operator recovery. See [uncertain Qwen hires](#unconfirmed-qwen-hires).
 
-After an uncertain reply the panel makes up to three status reads. Check
-the same agent and approvals in Paperclip before retrying. Reopen the
-selection only for a remaining draft. Never create a replacement agent.
-If the agent is pending but its request is missing, verify the original ID
-and configuration before operator recovery. The pinned hire route can
-reconcile the missing request for that ID. DevStack does not resubmit it.
+## API and update checks
+
+The password-bound DevStack session, exact panel origin, JSON and CSRF are
+required for `POST /api/paperclip/admin/panel`. The finite command list
+is enforced by PHP and the daemon. Board credentials stay in the protected
+client. Secret input is excluded from the notice journal. There is no
+persistent local copy of the organization or agent catalogue. Existing
+`/admin/projects`, `/admin/organizations` and `/admin/agent-setup` retain the
+challenge, local enrollment and draft workflows under `/api/paperclip`.
+
+| Purpose | Paperclip paths under `/api` |
+| --- | --- |
+| Version and owner | GET health, openapi.json, cli-auth/me and instance/settings. POST cli-auth/challenges. |
+| Companies | GET companies?scope=accessible, companies/stats and companies/:companyId. POST companies, PATCH companies/:companyId, POST companies/:companyId/archive. |
+| Connections | GET companies/:companyId/tools/gallery, ai-connections and ai-connections/:connectionId/active-runs within the same company. POST company ai-connections for keys. PATCH or DELETE tool-connections/:connectionId. Paperclip owns apps/connect and its local login attempts, checks and completion. |
+| Configuration | GET adapters scoped to the company and environment, adapters/paperclip_runner/config-schema, company environments and adapters/:type/models. The Native Runner query uses provider=codex. |
+| Roster | GET and POST companies/:companyId/agents. POST companies/:companyId/agent-hires. GET agents/:id/configuration. GET, PATCH or DELETE agents/:id. |
+| Lifecycle | GET company approvals?status=pending. POST approvals/:id/approve, agents/:id/pause, resume or lifecycle/retry. No task Retry or qualify-runner call. |
+| Work | GET companies/:companyId/heartbeat-runs?limit=100&summary=true. Local history retains its existing bound. Company and agent filters and elapsed times require an exact run match in those 100 results. |
+
+Before upgrading, keep the previous verified packages, back up data and
+compare the [contract map](PAPERCLIP-ADMIN-PLAN.md) against the candidate
+source. Save the candidate's public OpenAPI JSON and check from the Core
+source directory with the following command.
+
+```sh
+PYTHONPATH=daemon python3 -B -c 'import json,sys,paperclip_panel as p
+groups, roles = p.inspect_contract(json.load(open(sys.argv[1])))
+print(groups, roles)
+sys.exit(set(groups) != set(p.ROUTES))' /path/to/openapi.json
+```
+
+Check route permissions, response redaction, lifecycle transitions, the
+adapter inventory and provider gallery independently. Recompute signatures
+only after reviewing those changes. Read checks cache the matching route and
+commit for at most 60 seconds. Panel writes recheck the contract. A mismatch
+blocks the affected commands. Local Stop, block and withdrawal remain separate.
+Oversized catalogue projections are refused at the existing control socket
+limit. Verify the pinned Core inventory and rollback before any rollout.
+
+Run `python3 -B tests/paperclip-panel-api.py --disposable` only against a
+dedicated isolated local_trusted Paperclip at 127.0.0.1 port 19347 with its
+own database, disabled scheduler and no credentials. It writes synthetic
+drafts and pending hires. It also checks held setups in a second company
+and stores random, nonfunctional subscription references in two Claude
+drafts. The browser scripts `paperclip-admin-browser.py`
+and `paperclip-panel-contract-browser.py` in `frontend/tests` use Playwright
+and intercepted replies. Repeat the shared-account scenario on an authorized
+Native installation before declaring acceptance.
 
 ## Read and exact Stop
 
-Open **Rozszerzenia → Paperclip** for the execution connection, observed
-channel count, local block, active runs and history. Unknown capacity is
+Open **Rozszerzenia → Paperclip → Przegląd** for the execution connection,
+observed channel count, local block and active runs. Select **Historia**
+for previous receipts. Process activity alone does not confirm Native. Unknown capacity is
 shown as a dash. Use the individual project for access decisions.
 
 **Aktywne wykonania / kanały** showing **0 / 2** means Core confirmed
@@ -158,13 +278,13 @@ While the local gate is open and the confirmed run list is empty, the panel can 
 ## Connect an organization before the first project
 
 Save the organization in Paperclip. Open **Rozszerzenia → Paperclip →
-Organizacje DevStack Native** in DevStack. Match the name and prefix, click
-**Podłącz** and confirm. Refresh the list after an uncertain result. Test
+Organizacje** in DevStack. Match the name and prefix, click
+**Podłącz do Native** and confirm. Refresh the list after an uncertain result. Test
 the provider in Paperclip. Enrollment allows Native qualification and Chat
 in the empty workspace. It does not sign in, activate an agent, change the
 CEO wizard, create a task or grant access to any project.
 
-**Odłącz** withdraws manual enrollment and preserves the organization and
+**Odłącz od Native** withdraws manual enrollment and preserves the organization and
 its agents in Paperclip. First unlink any mapped projects in their project
 cards. A manual selection persists after the last project is unlinked.
 An organization enrolled through projects alone loses access after the

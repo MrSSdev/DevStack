@@ -132,7 +132,10 @@ function devstack_paperclip_agent_setup(array $body, ?string $origin, callable $
     }
     $action = $body['action'] ?? null;
     $fields = match ($action) { 'list' => 2, 'preview' => 3, 'status' => 4, 'finish' => 5, default => null };
-    if (!$fields || count($body) !== $fields || !devstack_paperclip_company_id($body['company'] ?? null) ||
+    $extra = $action === 'finish' && array_key_exists('instructions', $body);
+    if (!$fields || count($body) !== $fields + (int)$extra ||
+        ($extra && (!is_string($body['instructions']) || mb_strlen($body['instructions']) > 3000)) ||
+        !devstack_paperclip_company_id($body['company'] ?? null) ||
         ($fields >= 3 && !devstack_paperclip_company_id($body['agent'] ?? null)) ||
         ($fields >= 4 && !devstack_paperclip_organization_revision($body['target'] ?? null)) ||
         ($fields === 5 && !devstack_paperclip_organization_revision($body['revision'] ?? null))) {
@@ -430,4 +433,80 @@ function devstack_paperclip_mapping(array $body, ?string $origin, callable $resp
         $respond(409, ['ok' => false, 'error' => $error]);
     }
     $respond(503, ['ok' => false, 'error' => 'Nie potwierdzono zmiany powiązania projektu Paperclip.'], true);
+}
+
+function devstack_paperclip_panel(#[SensitiveParameter] array $body, ?string $origin, callable $respond): never
+{
+    if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
+        $respond(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem w panelu DevStack.']);
+    }
+    $action = $body['action'] ?? null;
+    $org = 'company companyRevision';
+    $person = 'agent name role title manager budget';
+    $fields = match ($action) {
+        'overview' => '', 'scope' => 'company', 'models' => 'company adapter', 'company-create' => 'name description',
+        'agent-draft' => "$org $person adapter connection model",
+        'company-edit' => "$org name description", 'archive', 'qwen' => $org,
+        'key-create' => "$org slug name scope allAgents apiKey",
+        'connection-edit' => "$org connection name", 'connection-remove' => "$org connection",
+        'agent-create' => "$org $person connection model effort instructions",
+        'agent-edit' => "$org $person revision",
+        'runtime' => "$org agent revision connection model",
+        'pause', 'resume', 'retry', 'approve', 'agent-delete' => "$org agent revision",
+        default => null,
+    };
+    $valid = $fields !== null && !$_GET && ($_SERVER['QUERY_STRING'] ?? '') === '';
+    $expected = $fields ? explode(' ', $fields) : [];
+    foreach ($expected as $field) {
+        $value = $body[$field] ?? null;
+        $valid = $valid && array_key_exists($field, $body) && match ($field) {
+            'company', 'agent' => devstack_paperclip_company_id($value),
+            'manager' => $value === null || devstack_paperclip_company_id($value),
+            'connection' => (in_array($action, ['runtime', 'agent-draft'], true) && $value === null) || devstack_paperclip_organization_revision($value),
+            'revision', 'companyRevision' => devstack_paperclip_organization_revision($value),
+            'budget' => is_int($value) && $value >= 0 && $value <= 2147483647,
+            'allAgents' => is_bool($value),
+            'apiKey' => is_string($value) && preg_match('/\A[!-~]{1,8192}\z/', $value),
+            default => is_string($value),
+        };
+    }
+    if (!$valid || count($body) !== count($expected) + 1) {
+        $respond(422, ['ok' => false, 'error' => 'Sprawdź dane formularza Paperclip.']);
+    }
+    session_write_close();
+    try {
+        $result = devstack_rpc('paperclip_admin_panel', $body);
+    } catch (Throwable) {
+        $result = [];
+    }
+    // Read projections come from the trusted helper. No mutation can return
+    // request data, a Board response, an exception or an arbitrary message.
+    $state = $result['state'] ?? null;
+    if ($action === 'models' && $state === 'models' && ($result['company'] ?? null) === $body['company']
+        && ($result['adapter'] ?? null) === $body['adapter'] && is_array($result['models'] ?? null)
+        && array_is_list($result['models']) && count(array_filter($result['models'], 'is_string')) === count($result['models'])) {
+        $respond(200, ['ok' => true, 'result' => ['state'=>'models', 'adapter'=>$body['adapter'],
+                 'company'=>$body['company'], 'models'=>$result['models']]]);
+    }
+    if ($action === 'overview' && $state === 'overview') {
+        $keys = ['state', 'version', 'groups', 'companies', 'authorization'];
+        $respond(200, ['ok' => true, 'result' => array_intersect_key($result, array_flip($keys))]);
+    }
+    if ($action === 'scope' && $state === 'scope' && ($result['company'] ?? null) === $body['company']) {
+        $keys = ['state', 'company', 'roles', 'connections', 'providers', 'agents', 'native', 'models', 'adapters',
+                 'draftAdapters', 'efforts', 'issues', 'runs'];
+        $respond(200, ['ok' => true, 'result' => array_intersect_key($result, array_flip($keys))]);
+    }
+    $states = ['invalid', 'offline', 'connect', 'denied', 'incompatible', 'unsupported', 'blocked',
+               'mapped', 'busy', 'stale', 'connection', 'ambiguous', 'conflict', 'unconfirmed'];
+    if (!in_array($action, ['overview', 'scope', 'models'], true)) {
+        if ($action === 'agent-draft') $states[] = 'saved';
+        $states = [...$states, 'confirmed', 'added', 'existing', 'ready', 'approval', 'approval_missing',
+                   'paused', 'pausing', 'resuming', 'failed', 'preparing', 'verifying', 'draft'];
+    }
+    $reply = ['state' => in_array($state, $states, true) ? $state : 'unconfirmed'];
+    if ($action === 'company-create' && $state === 'confirmed' && devstack_paperclip_company_id($result['company'] ?? null)) {
+        $reply['company'] = $result['company'];
+    }
+    $respond(200, ['ok' => true, 'result' => $reply]);
 }

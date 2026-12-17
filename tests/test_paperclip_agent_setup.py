@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
 import paperclip_agent_setup as setup
+import paperclip_panel as panel
 
 COMPANY, AGENT, ENV, CONNECTION, GRANT, OTHER = [
     '42000000-0000-4000-8000-00000000000' + n for n in '123456']
@@ -52,6 +53,7 @@ class Setup(unittest.TestCase):
         fake(setup.admission, 'OWNER_RECOVERY_WITNESS', new=Path('/nonexistent/owner-recovery'))
         fake(setup.sessions, 'update_read_lock', return_value=nullcontext())
         fake(setup.Board, '__init__', return_value=None)
+        self.contract = fake(panel, 'contract', return_value=(panel.UPSTREAM, list(panel.ROUTES), ['qa']))
         self.board = fake(setup.Board, 'authorize', return_value={'owner': 'owner'})
         self.http = fake(setup.Board, 'request', side_effect=self.request)
 
@@ -86,6 +88,21 @@ class Setup(unittest.TestCase):
 
     def status(self, selection):
         return setup.agent_setup(dict(SCOPE, action='status', target=selection['target']))['state']
+
+    def test_instructions_recovered_from_interrupted_wizard(self):
+        choice = self.selection()
+        self.assertEqual(setup.agent_setup(dict(choice, instructions='x'*3001))['state'], 'stale')
+        self.assertFalse(self.posts)
+        self.assertEqual(setup.agent_setup(dict(choice, instructions=' Check first. '))['state'], 'preparing')
+        self.assertEqual(self.posts[0]['instructionsBundle'],
+                         dict(entryFile='AGENTS.md', files={'AGENTS.md': 'Check first.'}))
+
+    def test_contract_mismatch_stops_hire_but_keeps_status(self):
+        choice = self.selection()
+        self.contract.return_value = (None, [], [])
+        self.assertEqual(setup.agent_setup(choice)['state'], 'unsupported')
+        self.assertFalse(self.posts)
+        self.assertEqual(self.status(choice), 'draft')
 
     def test_owner_drafts_only_and_no_writes_from_reads(self):
         query = {'action': 'list', 'company': COMPANY}

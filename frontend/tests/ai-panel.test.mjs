@@ -8,6 +8,7 @@ const server = await createServer({ server: { middlewareMode: true, ws: false } 
 after(() => server.close())
 const { AiPanel, AgentSessions, ProjectAccess, ProviderModelStatus } =
   await server.ssrLoadModule('/src/components/ai-panel/index.tsx')
+const { HistoryCard } = await server.ssrLoadModule('/src/components/ai-panel/agent-sessions.tsx')
 const ready = value => ({ state: 'ready', value })
 const render = (component, props) => renderToStaticMarkup(createElement(component, props))
 
@@ -29,12 +30,14 @@ test('renders labeled sections and distinguishes unavailable reads from confirme
     projectAccess: createElement(ProjectAccess, { ...projectAccess, projects: { state: 'loading' } }),
     agentSessions: { sessions: ready([]) },
   })
-  for (const label of ['Panel AI', 'Dostawcy i modele', 'Dostęp do projektu', 'Sesje wykonawcze']) {
+  for (const label of ['Panel AI', 'Dostawcy i modele', 'Dostęp do projektu', 'Aktywne wykonania']) {
     assert.match(panel, new RegExp(label))
   }
   assert.match(panel, /role="status"[^>]*>Poza siecią/)
   assert.match(panel, /role="status"[^>]*>Odczytywanie…/)
   assert.match(panel, /Brak aktywnych sesji/)
+  assert.doesNotMatch(panel, /Odśwież historię/)
+  assert.match(render(HistoryCard, {}), /aria-label="Historia".*Odśwież historię/)
   assert.doesNotMatch(panel, /Brak dostawców|Brak projektów|Zatrzymaj sesję/)
   assert.match(render(ProviderModelStatus, { providers: ready([]) }), /Brak dostawców/)
   assert.match(render(ProjectAccess, { ...projectAccess, projects: ready([]) }), /Brak projektów/)

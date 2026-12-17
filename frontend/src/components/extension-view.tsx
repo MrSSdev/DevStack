@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { BookOpen, Copy, ExternalLink, Github, Paperclip, Cpu, Package, RefreshCw, Wrench } from 'lucide-react'
+import { ExtensionHeader } from './extension-header'
 import { PageHeader } from '@/components/page-header'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -242,12 +243,7 @@ export function ExtensionView({ id, csrf, revision, copy }: { id: string; csrf: 
     </CardContent></Card>
   </>
   return <>
-    <PageHeader title={active.view.title} actions={
-      <nav aria-label="Sekcje rozszerzenia" className="flex flex-wrap gap-1">
-        {active.view.sections.map(item => <Button key={item.id} size="sm" aria-pressed={section.id === item.id}
-          variant={section.id === item.id ? 'default' : 'ghost'} onClick={() => setSelected(item.id)}>{item.label}</Button>)}
-      </nav>
-    } />
+    <ExtensionHeader title={active.view.title} sections={active.view.sections} selected={section.id} onSelect={setSelected} />
     <section className="space-y-3" aria-label={section.label}>
       {section.kind === 'overview' && <Overview extension={active} copy={copy} />}
       {section.kind === 'instructions' && <Instructions extension={active} url={url} />}

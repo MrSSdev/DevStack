@@ -1,10 +1,13 @@
-import { useId, useLayoutEffect, useRef, useState } from 'react'
+import { type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { AlertDialog } from '@base-ui/react/alert-dialog'
 import { Square } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { PanelMessage, ReadNotice, StateBadge, type PanelList } from './panel-state'
 import { paperclipSessionAccess, isPaperclipHistory, paperclipRoutes, settlementLabels, type PaperclipHistory, type RunTarget } from '@/lib/paperclip-panel'
+import type { Scope } from '@/lib/paperclip-admin'
+import type { PaperclipProject } from '@/lib/paperclip-panel'
+import { NativeSelect } from '@/components/ui/native-select'
 import { request } from '@/lib/api'
 
 const sessionLabels = {
@@ -29,6 +32,7 @@ type StopState =
 export type AiSession = {
   id: string
   run?: RunTarget
+  started?: string
   agentName: string
   projectName: string
   profileName?: string
@@ -37,8 +41,12 @@ export type AiSession = {
   stop: StopState
 }
 
+type HistoryProps = { scope?: Scope; projects?: PaperclipProject[] }
+
 export type AgentSessionsProps = {
   sessions: PanelList<AiSession>
+  children?: ReactNode
+  capacity?: number
   onRequestStop?: (session: AiSession) => void
 }
 
@@ -58,6 +66,13 @@ function SessionRow({ session, onSelect }: {
   const heading = useRef<HTMLHeadingElement>(null)
   const descriptionId = useId()
   const stop = session.stop
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    if (!session.started) return
+    const id = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(id)
+  }, [session.started])
+  const duration = session.started && Math.floor((now - Date.parse(session.started)) / 1000)
   return <li className="space-y-2 py-3 first:pt-0 last:pb-0">
     <div className="flex flex-wrap items-start justify-between gap-x-3 gap-y-2">
       <div className="min-w-0 flex-1 basis-36">
@@ -65,9 +80,11 @@ function SessionRow({ session, onSelect }: {
         <p className="wrap-anywhere text-sm text-muted-foreground">{session.projectName}</p>
         {session.profileName && <p className="wrap-anywhere text-sm">Profil sesji: {session.profileName}</p>}
         {session.executorName && <p className="wrap-anywhere text-sm">Wykonawca: {session.executorName}</p>}
+        {typeof duration === 'number' && duration >= 0 && <p className="text-xs text-muted-foreground">Czas pracy · {Math.floor(duration / 60)} min {duration % 60} s</p>}
+        <details><summary className="cursor-pointer py-1 text-xs">Identyfikatory</summary>
         <p className="wrap-anywhere font-mono text-xs text-muted-foreground">{session.id}</p>
         {session.run && <p className="wrap-anywhere font-mono text-xs text-muted-foreground">
-          {session.run.run_id}</p>}
+          {session.run.run_id}</p>}</details>
       </div>
       <div role="status" className="max-w-full"><StateBadge ready={session.state === 'running'}>{sessionLabels[session.state]}</StateBadge></div>
     </div>
@@ -86,7 +103,13 @@ function SessionRow({ session, onSelect }: {
   </li>
 }
 
-function SessionHistory() {
+function SessionHistory({ scope, projects = [] }: HistoryProps) {
+  const [project, setProject] = useState('')
+  const [agent, setAgent] = useState('')
+  const [status, setStatus] = useState('')
+  const [current, setCurrent] = useState(false)
+  const lookup = (id: string) => scope?.runs.find(r => r.id === id)?.agent
+  useEffect(() => { setAgent(''); setCurrent(false) }, [scope?.company])
   const [history, setHistory] = useState<PaperclipHistory | 'loading' | 'unknown'>('loading')
   const [revision, setRevision] = useState(0)
   useLayoutEffect(() => {
@@ -121,6 +144,9 @@ function SessionHistory() {
     }
   }, [revision])
 
+  const rows = typeof history === 'string' ? [] : history.sessions.filter(r =>
+    (!status || r.outcome === status) && (!project || (r.project_id ?? 'chat') === project) &&
+    (!current || lookup(r.run_id)) && (!agent || lookup(r.run_id) === agent))
   return <div className="space-y-2">
     <p className="text-sm text-muted-foreground">Ostatnie 20 zapisów DevStack i sesje wymagające odzyskania.
       Wynik zadania sprawdzisz w Paperclip po identyfikatorze uruchomienia.</p>
@@ -129,20 +155,50 @@ function SessionHistory() {
     {history === 'loading' ? <PanelMessage>Odczytywanie historii…</PanelMessage> :
       history === 'unknown' ? <PanelMessage error>Nie można potwierdzić historii sesji.</PanelMessage> :
       history.sessions.length === 0 ? <PanelMessage>Brak zakończonych sesji.</PanelMessage> :
-      <ul className="divide-y">{history.sessions.map(row => <li key={row.run_id} className="wrap-anywhere py-3 text-sm">
+      <>
+      <div className="grid gap-2 sm:grid-cols-2">
+        <NativeSelect aria-label="Projekt w historii" value={project} onChange={e => setProject(e.target.value)}>
+          <option value="">Wszystkie projekty</option><option value="chat">Chat bez projektu</option>
+          {projects.map(p => <option key={p.project_id} value={p.project_id}>{p.name}</option>)}
+        </NativeSelect>
+        <NativeSelect aria-label="Status w historii" value={status} onChange={e => setStatus(e.target.value)}>
+          <option value="">Wszystkie stany</option>
+          {Object.entries(settlementLabels).map(([v, label]) => <option key={v} value={v}>{label}</option>)}
+        </NativeSelect>
+        {scope && <>
+          <NativeSelect aria-label="Agent w historii" value={agent} onChange={e => setAgent(e.target.value)}>
+            <option value="">Wszyscy agenci</option>
+            {scope.agents.map(a => <option key={a.id} value={a.id}>{a.name}</option>)}
+          </NativeSelect>
+          <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={current}
+            onChange={e => setCurrent(e.target.checked)} />Tylko aktywna organizacja</label>
+          <p className="text-xs text-muted-foreground sm:col-span-2">Filtry organizacji i agenta obejmują sesje dopasowane do ostatnich 100 wykonań wybranej organizacji.</p>
+        </>}
+      </div>
+      {!rows.length && <PanelMessage>Brak wyników.</PanelMessage>}
+      <ul className="divide-y">{rows.map(row => <li key={row.run_id} className="wrap-anywhere py-3 text-sm">
         <p className="font-medium">{settlementLabels[row.outcome]} · {paperclipSessionAccess(row.profile)}</p>
         <p>{row.outcome === 'recovery_required' ? 'Sprzątanie niepotwierdzone' :
           'Sprzątanie potwierdzone · ' + new Date(row.recorded_at).toLocaleString('pl-PL')}</p>
         {row.project_id === null ? <p>Paperclip Chat · bez dostępu do projektów</p> :
-          <p>Sesja projektowa</p>}
+          <p>{projects.find(p => p.project_id === row.project_id)?.name ?? 'Sesja projektowa'}</p>}
+        <p>{scope?.agents.find(a => a.id === lookup(row.run_id))?.name}</p>
+        <details><summary className="cursor-pointer py-1 text-xs">Identyfikatory</summary>
         <p>Sesja <code>{row.session_id}</code></p>
         <p>Uruchomienie <code>{row.run_id}</code></p>
-      </li>)}</ul>}
+        </details>
+      </li>)}</ul></>}
   </div>
 }
 
-export function AgentSessions({ sessions, onRequestStop }: AgentSessionsProps) {
-  const [history, setHistory] = useState(false)
+export function HistoryCard({ scope, projects }: HistoryProps) {
+  return <section aria-label="Historia" className="min-w-0"><Card>
+    <CardHeader><CardTitle aria-level={2}>Historia</CardTitle></CardHeader>
+    <CardContent><SessionHistory scope={scope} projects={projects} /></CardContent>
+  </Card></section>
+}
+
+export function AgentSessions({ sessions, onRequestStop, children, capacity }: AgentSessionsProps) {
   const titleId = useId()
   const title = useRef<HTMLHeadingElement>(null)
   const cancel = useRef<HTMLButtonElement>(null)
@@ -153,7 +209,7 @@ export function AgentSessions({ sessions, onRequestStop }: AgentSessionsProps) {
 
   useLayoutEffect(() => {
     if (selected && !target) setSelected(null)
-  }, [selected, target, sessions.state, history])
+  }, [selected, target, sessions.state])
 
   function select(session: AiSession, focus: StopFocus) {
     returnFocus.current = focus
@@ -171,18 +227,15 @@ export function AgentSessions({ sessions, onRequestStop }: AgentSessionsProps) {
 
   return <section aria-labelledby={titleId} className="min-w-0">
     <Card>
-      <CardHeader><CardTitle ref={title} id={titleId} aria-level={2} tabIndex={-1}>Sesje wykonawcze</CardTitle></CardHeader>
+      <CardHeader><CardTitle ref={title} id={titleId} aria-level={2} tabIndex={-1}>Aktywne wykonania</CardTitle></CardHeader>
       <CardContent>
-        <div className="mb-3 flex flex-wrap gap-1">
-          {['Aktywne', 'Historia'].map((label, index) => <Button key={label} type="button" size="sm"
-            aria-pressed={history === !!index} variant={history === !!index ? 'default' : 'outline'}
-            onClick={() => { setSelected(null); setHistory(!!index) }}>{label}</Button>)}
-        </div>
-        {history ? <SessionHistory /> : sessions.state !== 'ready' ? <ReadNotice read={sessions} /> : sessions.value.length === 0
+        <p className="mb-2 text-xs text-muted-foreground">Kanały · {sessions.state === 'ready' ? sessions.value.length : '—'} / {capacity ?? '—'}</p>
+        {sessions.state !== 'ready' ? <ReadNotice read={sessions} /> : sessions.value.length === 0
           ? <PanelMessage>Brak aktywnych sesji.</PanelMessage>
           : <ul className="divide-y">
             {sessions.value.map(session => <SessionRow key={sessionKey(session)} session={session} onSelect={onRequestStop && select} />)}
           </ul>}
+        {children}
       </CardContent>
     </Card>
     <AlertDialog.Root open={!!target} onOpenChange={open => { if (!open) setSelected(null) }}>

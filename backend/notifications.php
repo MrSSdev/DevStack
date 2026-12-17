@@ -62,6 +62,7 @@ final class DevStackNotices
         '/api/reveal' => 'Sensitive credential disclosure; no persistent event.',
         '/api/projects/database-owner' => 'One-time owner credential. Never journal.',
         '/api/paperclip/admin/recover-owner' => 'Sensitive local credential operation; never journal.',
+        '/api/paperclip/admin/panel' => 'Private Board administration. No provider credentials in notices.',
         '/api/paperclip/admin/add-qwen' => 'Show the hire or pending approval only in the requesting owner dialog.',
         '/api/paperclip/admin/agent-setup' => 'Keep draft selection and qualification in the owner panel.',
         '/api/paperclip/admin/organizations' => 'Keep Native organization decisions in the requesting owner panel.',

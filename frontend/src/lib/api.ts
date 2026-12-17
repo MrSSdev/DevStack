@@ -16,6 +16,7 @@ export const localPostPaths = [
   databaseOwnerPath,
   '/api/reveal',
   paperclipOwnerRecoveryPath, // Sensitive fields never enter operation notices.
+  '/api/paperclip/admin/panel', // Local only, never journal AI credentials.
   '/api/paperclip/admin/add-qwen', // The dialog distinguishes approval and unconfirmed outcomes.
   '/api/paperclip/admin/organizations', // The panel checks the exact outcome and reads the new directory.
   '/api/paperclip/admin/agent-setup', // Only explicit confirmation hires. Follow-up requests read status.
@@ -36,6 +37,7 @@ async function send<T>(method: 'GET'|'POST', path: string, csrf?: string, data?:
   const client=notificationClient
   const response = await fetch(path, {
     method, credentials: 'same-origin', cache: 'no-store', signal,
+    ...(path === '/api/paperclip/admin/panel' ? { redirect: 'error' as const } : {}),
     headers: { 'X-DevStack-Client':client, ...(data ? {'Content-Type':'application/json'} : {}), ...(method === 'POST' ? {'X-CSRF-Token':csrf ?? ''} : {}) },
     ...(data ? {body:JSON.stringify(data)} : {}),
   })

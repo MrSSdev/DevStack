@@ -9,7 +9,7 @@ import ssl
 import stat
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from hashlib import sha256
 from pathlib import Path
 
@@ -27,6 +27,7 @@ PENDING = Path('/run/devstack/paperclip-board.pending')
 ERRORS = sessions.ERRORS + (http.client.HTTPException, TypeError, AttributeError)
 RESTART_RECHECK_SECONDS = 15
 QWEN_HIRE_LOCK = threading.Lock()
+_COMPANY_CHANGE = threading.Lock()
 QWEN_CONFIG = {'command': pc.COMMAND, 'args': [*pc.ARGS, 'qwen'], 'timeoutSec': 960, 'graceSec': 10}
 
 
@@ -39,6 +40,17 @@ class Failure(ValueError):
 def require(condition, state='invalid'):
     if not condition:
         raise Failure(state)
+
+
+@contextmanager
+def company_change():
+    # Keep an archive and any new local enrollment or project mapping
+    # mutually exclusive. Never queue the daemon's Stop loop behind HTTP.
+    require(_COMPANY_CHANGE.acquire(blocking=False), 'busy')
+    try:
+        yield
+    finally:
+        _COMPANY_CHANGE.release()
 
 
 def digest(value):
@@ -67,8 +79,19 @@ class Board:
         self.context.load_verify_locations(cafile=panels.CA)
         self.token = None
 
-    def request(self, path, body=None, *, run_id=None, patch_issue=False):
-        deadline = time.monotonic() + 3
+    def request(self, path, body=None, *, run_id=None, patch_issue=False, method=None):
+        # Only the panel client supplies an explicit verb. No path or verb
+        # comes from a browser. Preserve the separate issue mutation proof.
+        if method is not None:
+            resource = r'(?:companies|agents|tool-connections)/[a-f0-9-]{36}'
+            require(not patch_issue and run_id is None and re.fullmatch(resource, path)
+                    and ((method == 'PATCH' and type(body) is dict)
+                         or (method == 'DELETE' and body is None and not path.startswith('companies/'))))
+        large = path == 'openapi.json' or path.endswith(('/tools/gallery', '/agents', '/heartbeat-runs?limit=100&summary=true'))
+        limit = 8 * 1024 * 1024 if large else pc.MAX_API_BODY
+        # Paperclip can spend up to 20s on a built-in adapter's model discovery.
+        timeout = 23 if path.endswith('/models') else 10 if large or path.endswith('/ai-connections') else 3
+        deadline = time.monotonic() + timeout
         if patch_issue:
             require(run_id is not None and body is not None and path.startswith('issues/')
                     and pc.UUID.fullmatch(path[7:]))
@@ -92,7 +115,7 @@ class Board:
                     raise Failure('not-sent') from None
                 raise
             connection.sock.deadline = deadline
-            method = 'PATCH' if patch_issue else ('GET' if body is None else 'POST')
+            method = method or ('PATCH' if patch_issue else ('GET' if body is None else 'POST'))
             connection.request(method, '/api/' + path, body, headers)
             with connection.getresponse() as reply:
                 require(reply.headers.get_all('X-DevStack-Paperclip-Route') == [self.route.witness], 'offline')
@@ -102,8 +125,8 @@ class Board:
                     require(reply.status != 409, 'conflict')
                 require(reply.status not in (404, 409, 410), 'stale')
                 require(reply.status in (200, 201) and reply.headers.get_content_type() == 'application/json', 'api')
-                raw = reply.read(pc.MAX_API_BODY + 1)
-                require(len(raw) <= pc.MAX_API_BODY, 'api')
+                raw = reply.read(limit + 1)
+                require(len(raw) <= limit, 'api')
                 return json.loads(raw, object_pairs_hook=unique)
 
     def authorize(self, path=BOARD, *, owner_of=None):
@@ -116,6 +139,7 @@ class Board:
         self.token = auth['token']
         me = self.request('cli-auth/me')
         require(me['userId'] == owner, 'denied')
+        self.identity = me
         if owner_of is not None:
             require(me['isInstanceAdmin'] is True and owner_of in me['companyIds'] and any(
                 row['companyId'] == owner_of and row['membershipRole'] == 'owner' and row['status'] == 'active'
@@ -412,6 +436,9 @@ def organizations(data):
         if data == {}:
             return _organization_directory(policy, fence)
         require(isinstance(data, dict), 'stale')
+        if data.get('action') == 'attach':
+            with company_change():
+                return _change_organization(data, policy, fence)
         return _change_organization(data, policy, fence)
     except Failure as exc:
         return {'state': exc.state if exc.state in (
@@ -674,6 +701,9 @@ def dispatch(data, *, newly_registered=False):
             return connect(data)
         if 'action' not in data:
             return catalogue(data)
+        if data['action'] == 'share':
+            with company_change():
+                return change(data, newly_registered=newly_registered)
         return change(data, newly_registered=newly_registered)
     except Failure as exc:
         return {'state': exc.state}

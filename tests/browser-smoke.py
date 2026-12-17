@@ -1282,6 +1282,8 @@ with pilot.registry_lock():
     def test_04d_ai_panel_separates_connection_execution_and_local_admission(self):
         path = '/api/paperclip/admin/state'
         maintenance = '/api/paperclip/admin/maintenance'
+        overview = '/api/paperclip/admin/panel'
+        organizations = '/api/paperclip/admin/organizations'
         result = {
             'integration': {'state': 'unknown'},
             'admission': {'mode': 'off', 'revision': 'a' * 32, 'action': None},
@@ -1296,6 +1298,9 @@ with pilot.registry_lock():
             request = route.request
             record = (request.method, urllib.parse.urlparse(request.url).path)
             seen.append(record)
+            if record == ('POST', overview):
+                self.assertEqual(request.post_data_json, {'action': 'overview'})
+                self.assertEqual(request.headers.get('x-csrf-token'), self.csrf)
             if not unavailable and record == ('POST', maintenance):
                 changes.append((request.headers.get('x-csrf-token') == self.csrf, request.post_data_json))
                 result['admission'] = {'mode': 'open', 'revision': 'e' * 32, 'action': None}
@@ -1364,7 +1369,9 @@ with pilot.registry_lock():
         expect(execution).to_contain_text('Niepotwierdzone')
         expect(panel.get_by_role('button', name='Ponów zatrzymanie sesji w DevStack')).to_have_count(0)
         self.assertEqual(seen.count(('POST', maintenance)), 1)
-        self.assertTrue(all(record in {('GET', path), ('POST', maintenance)} for record in seen))
+        self.assertIn(('POST', overview), seen)
+        self.assertTrue(all(record in {('GET', path), ('POST', maintenance), ('GET', organizations),
+                                       ('POST', overview)} for record in seen))
         self.assertEqual(queue_requests, [])
 
     def test_04e_monitor_excludes_project_configuration(self):

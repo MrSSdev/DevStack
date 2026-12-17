@@ -3334,6 +3334,12 @@ def paperclip_admin_add_qwen(data):
     return add_qwen(data)
 
 
+def paperclip_admin_panel(data):
+    from paperclip_panel import panel
+
+    return panel(data)
+
+
 def paperclip_admin_agent_setup(data):
     from paperclip_agent_setup import agent_setup
 
@@ -3348,8 +3354,15 @@ def paperclip_admin_organizations(data):
 
 def paperclip_admin_mapping(data):
     from paperclip_admin import mapping
+    from paperclip_projects import company_change, Failure
 
-    return mapping(data)
+    if data.get('paperclip_project_id') is None:
+        return mapping(data)
+    try:
+        with company_change():
+            return mapping(data)
+    except Failure as exc:
+        return {'state': exc.state}
 
 
 def paperclip_admin_maintenance(data):
@@ -3364,6 +3377,7 @@ def github_service(data):
 
 
 GITHUB_SLOTS = threading.BoundedSemaphore(3)
+PAPERCLIP_PANEL_SLOTS = threading.BoundedSemaphore(3)
 
 OPS = {'github_service': github_service,
        'paperclip_admin_state': paperclip_admin_state, 'paperclip_admin_stop': paperclip_admin_stop,
@@ -3374,6 +3388,7 @@ OPS = {'github_service': github_service,
        'paperclip_admin_mapping': paperclip_admin_mapping,
        'paperclip_admin_projects': paperclip_admin_projects,
        'paperclip_admin_add_qwen': paperclip_admin_add_qwen,
+       'paperclip_admin_panel': paperclip_admin_panel,
        'paperclip_admin_agent_setup': paperclip_admin_agent_setup,
        'paperclip_admin_organizations': paperclip_admin_organizations,
        'qwen': ai_operation('qwen'), 'ai_availability': ai_operation('availability', privileged=False), 'ai_state': ai_operation('snapshot'),
@@ -3413,7 +3428,7 @@ def database_probe_lock():
 
 
 def handle(raw: bytes, *, serialize=False, owner_recovery=None, password_change=None,
-           database_owner_change=None, github_dispatch=None) -> bytes | None:
+           database_owner_change=None, github_dispatch=None, panel_dispatch=None) -> bytes | None:
     try:
         if len(raw) > 65536:
             raise InputError('Zbyt dlugie zadanie.')
@@ -3429,6 +3444,8 @@ def handle(raw: bytes, *, serialize=False, owner_recovery=None, password_change=
             return password_change(request['data'])
         if operation == 'project_database_owner' and database_owner_change is not None:
             return database_owner_change(request['data'])
+        if operation in ('paperclip_admin_panel', 'paperclip_admin_agent_setup') and panel_dispatch is not None:
+            return panel_dispatch(OPS[operation], request['data'])
         if operation == 'github_service' and github_dispatch is not None:
             return github_dispatch(request['data'])
         lock = nullcontext()
@@ -3518,6 +3535,9 @@ def serve_client(conn, uid, recovery_slot):
                 if b'\n' in part:
                     break
             response = handle(bytes(data).split(b'\n', 1)[0], serialize=True,
+                              # The remote catalogue and hires must not hold up local Stop.
+                              panel_dispatch=lambda action, request: dispatch_credential_change(
+                                  conn, PAPERCLIP_PANEL_SLOTS, request, action=action, busy=PASSWORD_CHANGE_BUSY),
                               github_dispatch=lambda request: dispatch_credential_change(
                                   conn, GITHUB_SLOTS, request, action=github_service,
                                   busy=b'{"ok":false,"error":"GitHub busy"}\n'),
