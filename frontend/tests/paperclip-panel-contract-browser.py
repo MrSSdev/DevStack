@@ -10,6 +10,7 @@ from playwright.sync_api import expect, sync_playwright
 STATE = "/api/paperclip/admin/state"
 ACCESS = "/api/paperclip/admin/access"
 STOP = "/api/paperclip/admin/stop"
+ORGANIZATIONS = "/api/paperclip/admin/organizations"
 RECOVER_OWNER = "/api/paperclip/admin/recover-owner"
 PROJECT = "a" * 32
 SESSION = "b" * 32
@@ -28,6 +29,104 @@ def app_responses():
         "/api/extensions": [{"id": "local-ai", "menu": {"label": "Paperclip", "icon": "paperclip", "order": 90}}],
         "/api/notifications/poll": {"items": [], "unread": 0, "categories": [], "push_categories": []},
     }
+
+
+def check_organizations(browser, origin, width, theme):
+    with browser.new_context(viewport={"width": width, "height": 640}, is_mobile=True, has_touch=True,
+                             service_workers="block") as context:
+        page = context.new_page()
+        page.set_default_timeout(6000)
+        errors, reads, changes, unexpected = [], [], [], []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        shell = app_responses()
+        shell["/api/state"]["preferences"]["theme"] = theme
+        shell[STATE] = {"integration": {"state": "unknown"}, "projects": [],
+                        "active": {"state": "confirmed", "runs": []}}
+        row = {"id": RUNS[1], "name": "Firma", "prefix": "BBB", "revision": "b" * 64,
+               "active": True, "source": "none", "mapped": False}
+        directory = {"state": "ready", "revision": "c" * 64, "companies": [
+            {**row, "id": RUNS[0], "prefix": "AAA", "source": "project", "mapped": True},
+            row, {**row, "id": RUNS[2], "prefix": "CCC", "source": "default"}]}
+        outcome = "stale"
+
+        def respond(route):
+            request = route.request
+            url = urlparse(request.url)
+            if url.path == ORGANIZATIONS and not url.query and request.method == "GET":
+                reads.append(request.url)
+                result = directory
+            elif url.path == ORGANIZATIONS and not url.query and request.method == "POST":
+                changes.append((request.post_data_json, request.header_value("x-csrf-token")))
+                result = {"state": outcome}
+            else:
+                if (url.path.startswith(("/api/paperclip/", "/api/ai/")) and (request.method, url.path) != ("GET", STATE)
+                        or request.method == "POST" and not url.path.startswith("/api/notifications/")):
+                    unexpected.append((request.method, url.path))
+                result = shell.get(url.path, {})
+            route.fulfill(json={"ok": True, "result": result})
+
+        page.route("**/api/**", respond)
+        page.goto(origin.rstrip("/") + "/#/extensions/local-ai")
+        title = "Organizacje DevStack Native"
+        toggle = page.get_by_text(title, exact=True)
+        section = page.get_by_role("region", name=title, exact=True)
+        dialog = page.get_by_role("dialog")
+        attach = section.get_by_role("button", name="Podłącz Firma · BBB", exact=True)
+        refresh = section.get_by_role("button", name="Odśwież organizacje")
+        expect(toggle).to_be_visible()
+        assert not reads
+        toggle.tap()
+        expect(attach).to_be_visible()
+        expect(section.get_by_text("Przez projekt", exact=True)).to_be_visible()
+        expect(section.get_by_text("Domyślna", exact=True)).to_be_visible()
+        expect(section.get_by_role("button")).to_have_count(2)
+        attach.tap()
+        expect(dialog).to_contain_text("Firma · BBB")
+        expect(dialog).to_contain_text("nie daje dostępu do plików projektu")
+        expect(dialog).to_contain_text("nie aktywuje agenta")
+        expect(dialog).to_contain_text("nie zmienia kreatora Paperclip")
+        dialog.get_by_role("button", name="Anuluj").tap()
+        expect(dialog).to_have_count(0)
+        assert len(reads) == 1 and not changes
+
+        def recorded(action, company_revision, revision):
+            return ({"action": action, "company": RUNS[1], "company_revision": company_revision * 64,
+                     "revision": revision * 64}, "panel-fixture")
+
+        attach.tap()
+        row["revision"], directory["revision"] = "d" * 64, "e" * 64
+        dialog.get_by_role("button", name="Potwierdź podłączenie").tap()
+        expect(section.get_by_role("alert")).to_contain_text("zmieniły się")
+        expect(attach).to_be_visible()
+        assert changes == [recorded("attach", "b", "c")]
+        attach.tap()
+        outcome = "confirmed"
+        row["source"] = "manual"
+        dialog.get_by_role("button", name="Potwierdź podłączenie").tap()
+        expect(section.get_by_text("Podłączono Firma · BBB.", exact=True)).to_be_visible()
+        expect(section.get_by_role("button", name="Odłącz Firma · BBB")).to_be_visible()
+        assert changes[-1] == recorded("attach", "d", "e")
+
+        # Revocation remains possible if only the local record can be read.
+        row.update(active=False, prefix="ID-1234abcd", name="Organizacja niedostępna")
+        directory.update(localOnly=True, companies=[row], revision="f" * 64)
+        refresh.tap()
+        expect(section).to_contain_text("Widoczne są tylko lokalne połączenia.")
+        detach = section.get_by_role("button", name="Odłącz Organizacja niedostępna · ID-1234abcd")
+        detach.tap()
+        expect(dialog).to_contain_text("ID-1234abcd")
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        outcome = "busy"
+        dialog.get_by_role("button", name="Potwierdź odłączenie").tap()
+        expect(section.get_by_role("alert")).to_contain_text("Sprawdź sesje")
+        detach.tap()
+        directory["companies"] = []
+        outcome = "confirmed"
+        dialog.get_by_role("button", name="Potwierdź odłączenie").tap()
+        expect(section.get_by_text("Brak lokalnych połączeń.", exact=True)).to_be_visible()
+        assert len(changes) == 4 and changes[2:] == [recorded("detach", "d", "f")] * 2
+        assert len(reads) == 6 and not unexpected and not errors, (reads, unexpected, errors)
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
 
 def check_panel(browser, origin, width):
@@ -892,6 +991,8 @@ def main():
     args = parser.parse_args()
     with sync_playwright() as playwright, playwright.chromium.launch(executable_path=args.chromium) as browser:
         for width, theme in ((320, "dark"), (390, "light")):
+            check_organizations(browser, args.origin, width, theme)
+            print(f"PASS Native organizations, exact confirmation, conflict and local withdrawal at {width}px ({theme})")
             check_projects(browser, args.origin, width, theme)
             print(f"PASS project sharing, Tools, emergency revoke and Qwen at {width}px ({theme})")
         for width in (320, 360):

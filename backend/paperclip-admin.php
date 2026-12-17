@@ -1,6 +1,86 @@
 <?php
 declare(strict_types=1);
 
+function devstack_paperclip_company_id(mixed $value): bool
+{
+    return is_string($value) && $value !== '00000000-0000-0000-0000-000000000000' &&
+        preg_match('/\A[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\z/', $value);
+}
+
+function devstack_paperclip_organization_revision(mixed $value): bool
+{
+    return is_string($value) && preg_match('/\A[a-f0-9]{64}\z/', $value);
+}
+
+function devstack_paperclip_organization_result(array $reply, bool $writing): array
+{
+    $unknown = ['state' => 'unconfirmed'];
+    $state = $reply['state'] ?? null;
+    if (in_array($state, ['offline', 'denied', 'blocked', 'connect'], true)) {
+        return ['state' => $state];
+    }
+    if ($writing) {
+        return in_array($state, ['confirmed', 'stale', 'mapped', 'busy'], true) ? ['state' => $state] : $unknown;
+    }
+    $rows = $reply['companies'] ?? null;
+    $localOnly = array_key_exists('localOnly', $reply) ? $reply['localOnly'] : false;
+    if ($state !== 'ready' || !devstack_paperclip_organization_revision($reply['revision'] ?? null) ||
+        !is_bool($localOnly) || !is_array($rows) || !array_is_list($rows) || count($rows) > 1000) {
+        return $unknown;
+    }
+    // Keep the catalogue and its revision together. A partial list could hide
+    // an existing binding, so reject the entire read on a malformed entry.
+    $companies = [];
+    $prefixes = [];
+    foreach ($rows as $row) {
+        if (!is_array($row) || !devstack_paperclip_company_id($row['id'] ?? null) || isset($companies[$row['id']]) ||
+            !is_string($row['name'] ?? null) || trim($row['name']) === '' ||
+            !preg_match('/\A[^\x00-\x1f\x7f]{1,255}\z/u', $row['name']) ||
+            !is_string($row['prefix'] ?? null) || !preg_match('/\A[a-zA-Z0-9_-]{1,48}\z/', $row['prefix']) ||
+            !devstack_paperclip_organization_revision($row['revision'] ?? null) ||
+            !in_array($row['source'] ?? null, ['none', 'manual', 'project', 'default'], true) ||
+            !is_bool($row['active'] ?? null) || ($localOnly && $row['active']) || !is_bool($row['mapped'] ?? null) ||
+            ($row['source'] === 'none' && $row['mapped']) || ($row['source'] === 'project' && !$row['mapped']) ||
+            isset($prefixes[strtoupper($row['prefix'])])) {
+            return $unknown;
+        }
+        $prefixes[strtoupper($row['prefix'])] = true;
+        $companies[$row['id']] = [
+            'id' => $row['id'], 'name' => $row['name'], 'prefix' => $row['prefix'], 'revision' => $row['revision'],
+            'source' => $row['source'], 'active' => $row['active'], 'mapped' => $row['mapped'],
+        ];
+    }
+    $result = ['state' => 'ready', 'revision' => $reply['revision'], 'companies' => array_values($companies)];
+    if ($localOnly) $result['localOnly'] = true;
+    return $result;
+}
+
+// Only GET passes null. An empty POST must never become a catalogue request.
+function devstack_paperclip_organizations(?array $change, ?string $origin, callable $respond): never
+{
+    if (!devstack_ai_admin() || (($change !== null || $origin !== null) && !devstack_is_panel_origin($origin))) {
+        $respond(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem i żądanie z panelu DevStack.']);
+    }
+    if ($_GET || ($_SERVER['QUERY_STRING'] ?? '') !== '' ||
+        ($change === null && ((int)($_SERVER['CONTENT_LENGTH'] ?? 0) !== 0 || !empty($_SERVER['HTTP_TRANSFER_ENCODING'])))) {
+        $respond(422, ['ok' => false, 'error' => 'Pobierz pełną listę organizacji bez parametrów.']);
+    }
+    if ($change !== null && (count($change) !== 4 || !in_array($change['action'] ?? null, ['attach', 'detach'], true) ||
+        !devstack_paperclip_company_id($change['company'] ?? null) ||
+        !devstack_paperclip_organization_revision($change['company_revision'] ?? null) ||
+        !devstack_paperclip_organization_revision($change['revision'] ?? null))) {
+        $respond(422, ['ok' => false, 'error' => 'Wybierz organizację i działanie z aktualnej listy.']);
+    }
+    session_write_close();
+    try {
+        $reply = devstack_rpc('paperclip_admin_organizations', $change ?? []);
+    } catch (Throwable) {
+        // A write may have succeeded. Refresh the catalogue before retrying.
+        $reply = [];
+    }
+    $respond(200, ['ok' => true, 'result' => devstack_paperclip_organization_result($reply, $change !== null)]);
+}
+
 function devstack_paperclip_add_qwen(array $body, ?string $origin, callable $respond): never
 {
     if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {

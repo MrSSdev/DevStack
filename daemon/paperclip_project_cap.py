@@ -448,7 +448,8 @@ def project_binding(project, policy):
         # Only an enrolled native organization can use the empty Chat sandbox.
         # No project UUID, tool selection or project permit participates.
         if ('native_environment_id' not in policy or not native_workspace_policy(policy)
-                or (policy['company_id'] is None and not policy.get('project_companies'))):
+                or (policy['company_id'] is None and not policy.get('native_companies')
+                    and not policy.get('project_companies'))):
             return None
         return sha256(sessions.encoded(['paperclip-chat', policy['company_id'], policy['native_environment_id'],
                                         policy['api_cert_sha256'], policy['api_port'], policy['config_stamp']])).hexdigest()

@@ -5,6 +5,7 @@ import { createServer } from 'vite'
 const server = await createServer({ server: { middlewareMode: true, ws: false } })
 after(() => server.close())
 const { isPaperclipHistory, paperclipServiceState, selectedServiceChange, isPaperclipSnapshot, paperclipExecutionObserved, paperclipExecutionState,
+  nativeDirectory, nativeOrganizationAction, nativeOrganizationOutcome,
   confirmsCapChange, confirmedStopOutcome, paperclipMapping, confirmsMapping, nativeGrantChange, confirmsNativeGrant, paperclipOwnerRecoveryAvailable, confirmsPaperclipOwnerRecovery } =
   await server.ssrLoadModule('/src/lib/paperclip-panel.ts')
 
@@ -14,6 +15,38 @@ const browserConsentControl = (candidate, integration) => {
 }
 
 const target = { project_id: 'a'.repeat(32), session_id: 'b'.repeat(32), run_id: '40000000-0000-4000-8000-000000000001' }
+test('Native enrollment requires a consistent revisioned directory and never detaches a project or default', () => {
+  const row = { id: target.run_id, name: 'Firma', prefix: 'AAA', revision: 'a'.repeat(64), source: 'none', active: true, mapped: false }
+  const list = { state: 'ready', revision: 'b'.repeat(64), companies: [row] }
+  const read = company => nativeDirectory({ ...list, companies: [company] })
+  for (const [source, active, mapped, action] of [
+    ['none', true, false, 'attach'], ['none', false, false, undefined],
+    ['manual', true, false, 'detach'], ['manual', false, false, 'detach'], ['manual', true, true, undefined],
+    ['project', true, true, undefined], ['default', true, false, undefined], ['default', true, true, undefined],
+  ]) {
+    const result = read({ ...row, source, active, mapped })
+    assert.equal(result.state, 'ready')
+    assert.equal(nativeOrganizationAction(result.companies[0]), action)
+  }
+  const local = { ...row, active: false, source: 'manual', prefix: 'ID-1234abcd' }
+  assert.equal(nativeDirectory({ ...list, localOnly: true, companies: [local] }).localOnly, true)
+  assert.equal(nativeDirectory({ ...list, companies: [] }).state, 'ready')
+  for (const patch of [{ active: 1 }, { revision: '' }, { name: ' ' }, { prefix: '../' }, { id: '' },
+    { source: 'project' }, { mapped: true }, { mapped: null }, { source: 'unknown' }]) {
+    assert.equal(read({ ...row, ...patch }).state, 'unconfirmed')
+  }
+  for (const patch of [{ revision: 'not-a-revision' }, { companies: [row, row] }, { localOnly: true }, { localOnly: 'false' },
+    { companies: [row, { ...row, prefix: 'aaa', id: '40000000-0000-4000-8000-000000000002' }] }]) {
+    assert.equal(nativeDirectory({ ...list, ...patch }).state, 'unconfirmed')
+  }
+  for (const state of ['confirmed', 'stale', 'blocked', 'denied', 'offline', 'connect', 'mapped', 'busy']) {
+    assert.equal(nativeOrganizationOutcome({ state }), state)
+  }
+  for (const reply of [null, {}, { state: 'confirmed', company: target.run_id }, { state: 'ready' }, { state: ['confirmed'] }]) {
+    assert.equal(nativeOrganizationOutcome(reply), 'unconfirmed')
+  }
+})
+
 test('local history separates interrupted cleanup, technical settlement and unknown task results', () => {
   const receipt = { ...target, profile: 'developer', outcome: 'stopped', recorded_at: 1700000000000 }
   const recovery = { ...target, profile: 'read-only', outcome: 'recovery_required' }

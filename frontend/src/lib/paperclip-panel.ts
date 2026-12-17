@@ -288,14 +288,61 @@ export function confirmedStopOutcome(value: unknown, target: RunTarget) {
 
 export type PaperclipCompany = { id: string; name: string; prefix: string; revision: string }
 export type PaperclipDirectory = { state: string; companies?: PaperclipCompany[] }
+const directoryRevision = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
+
+function isCompanyList(rows: unknown): rows is PaperclipCompany[] {
+  return Array.isArray(rows) && rows.every(row => record(row) && isPaperclipProjectId(row.id) &&
+    nonempty(row.name) && typeof row.prefix === 'string' && /^[a-zA-Z0-9_-]{1,48}$/.test(row.prefix) &&
+    directoryRevision(row.revision)) && distinct(rows.map(row => row.id))
+}
+
 export function companyDirectory(reply: PaperclipDirectory): PaperclipCompany[] | string {
   if (reply.state === 'connect') return 'Połącz konto właściciela Paperclip w ustawieniach udostępniania projektu.'
   if (reply.state === 'denied') return 'Brak uprawnień do odczytu organizacji Paperclip.'
   const rows = reply.companies
-  if (reply.state !== 'ready' || !Array.isArray(rows) || !rows.every(row =>
-    isPaperclipProjectId(row?.id) && typeof row.name === 'string' && row.name.trim() &&
-    typeof row.prefix === 'string' && /^[a-zA-Z0-9_-]{1,48}$/.test(row.prefix) &&
-    typeof row.revision === 'string' && /^[a-f0-9]{64}$/.test(row.revision)
-  ) || new Set(rows.map(row => row.id)).size !== rows.length) return 'Nie potwierdzono listy organizacji Paperclip.'
+  if (reply.state !== 'ready' || !isCompanyList(rows)) return 'Nie potwierdzono listy organizacji Paperclip.'
   return rows.length ? rows : 'Brak dostępnych organizacji. Utwórz organizację w Paperclip.'
+}
+
+export type NativeOrganization = PaperclipCompany & {
+  source: 'none' | 'manual' | 'project' | 'default'
+  active: boolean
+  mapped: boolean
+}
+type UnavailableDirectory = 'offline' | 'denied' | 'blocked' | 'connect' | 'unconfirmed'
+export type NativeDirectory = { state: 'ready'; revision: string; companies: NativeOrganization[]; localOnly?: boolean } |
+  { state: UnavailableDirectory }
+
+function isNativeOrganization(row: PaperclipCompany & Partial<NativeOrganization>): row is NativeOrganization {
+  return typeof row.active === 'boolean' && typeof row.mapped === 'boolean' &&
+    ((row.source === 'none' && !row.mapped) || (row.source === 'project' && row.mapped) ||
+      row.source === 'manual' || row.source === 'default')
+}
+
+export function nativeDirectory(reply: unknown): NativeDirectory {
+  if (record(reply)) {
+    const { state, revision, companies, localOnly } = reply
+    if (state === 'ready' && directoryRevision(revision) && isCompanyList(companies) &&
+        companies.every(isNativeOrganization) && distinct(companies.map(row => row.prefix.toUpperCase())) &&
+        (localOnly === undefined || typeof localOnly === 'boolean') && (!localOnly || companies.every(row => !row.active))) {
+      return { state, revision, companies, localOnly }
+    }
+    if (state === 'offline' || state === 'denied' || state === 'blocked' || state === 'connect') return { state }
+  }
+  return { state: 'unconfirmed' }
+}
+
+export function nativeOrganizationAction(row: NativeOrganization) {
+  if (row.mapped) return
+  if (row.source === 'none' && row.active) return 'attach'
+  if (row.source === 'manual') return 'detach'
+}
+
+export function nativeOrganizationOutcome(reply: unknown) {
+  if (record(reply) && Object.keys(reply).length === 1) {
+    const { state } = reply
+    if (state === 'confirmed' || state === 'stale' || state === 'busy' || state === 'mapped' ||
+        state === 'offline' || state === 'denied' || state === 'blocked' || state === 'connect') return state
+  }
+  return 'unconfirmed'
 }

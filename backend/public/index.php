@@ -81,7 +81,8 @@ if ($method === 'POST') {
     if (!devstack_csrf_valid($token)) {
         devstack_json(403, ['ok' => false, 'error' => 'Nieprawidłowy token CSRF. Odśwież stronę.']);
     }
-    if ($path === '/api/paperclip/admin/recover-owner' || $path === '/api/admin/change-password' ||
+    if ($path === '/api/paperclip/admin/recover-owner' || $path === '/api/paperclip/admin/organizations' ||
+        $path === '/api/admin/change-password' ||
         $path === '/api/projects/database-owner' || str_starts_with($path, '/api/github/')) {
         if (($_SERVER['REQUEST_URI'] ?? '') !== $path || !devstack_is_panel_origin($origin)) {
             devstack_json(403, ['ok' => false, 'error' => 'Wymagane lokalne żądanie z panelu DevStack.']);
@@ -185,6 +186,12 @@ try {
     }
     if ($method === 'POST' && $path === '/api/paperclip/admin/add-qwen') {
         devstack_paperclip_add_qwen($body, $origin, $respond);
+    }
+    if ($method === 'GET' && $path === '/api/paperclip/admin/organizations') {
+        devstack_paperclip_organizations(null, $_SERVER['HTTP_ORIGIN'] ?? null, $respond);
+    }
+    if ($method === 'POST' && $path === '/api/paperclip/admin/organizations') {
+        devstack_paperclip_organizations($body, $origin, $respond);
     }
     if ($method === 'GET' && $path === '/api/paperclip/admin/projects') {
         if (!devstack_ai_admin()) $respond(403, ['ok' => false, 'error' => 'Zaloguj się hasłem administratora.']);

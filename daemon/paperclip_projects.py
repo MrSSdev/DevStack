@@ -321,6 +321,107 @@ def add_qwen(data):
         QWEN_HIRE_LOCK.release()
 
 
+def _organization_directory(policy, fence, *, attach=None):
+    """Only explicit enrollment grants projectless use independently of a mapping."""
+    manual = set(policy.get('native_companies', []))
+    mapped = {pc.project_company(policy, key) for key in policy['projects']}
+    local = manual | mapped
+    if policy['company_id']:
+        local.add(policy['company_id'])
+    def render(companies, active, local_only):
+        for key in sorted(local - companies.keys()):
+            companies[key] = {'id': key, 'name': 'Organizacja niedostępna', 'prefix': 'ID-' + digest(key)[:12],
+                              'revision': digest(['unavailable', key])}
+        prefixes = set()
+        for key, row in companies.items():
+            prefix = row['prefix'].upper()
+            require(prefix not in prefixes and re.fullmatch(r'[^\x00-\x1f\x7f]{1,255}', row['name']), 'api')
+            prefixes.add(prefix)
+            source = ('default' if key == policy['company_id'] else 'manual' if key in manual
+                      else 'project' if key in mapped else 'none')
+            row.update(source=source, active=key in active, mapped=key in mapped)
+            row['revision'] = digest(row)
+        view = {'state': 'ready', 'revision': admin.mapping_revision(policy, fence),
+                'companies': list(companies.values()), 'localOnly': local_only}
+        # Match the PHP catalogue and RPC line limits before returning a
+        # choice. A malformed remote row must not prevent local withdrawal.
+        require(len(companies) <= 1000 and len(json.dumps({'ok': True, 'result': view})) < 131071, 'api')
+        return view
+
+    try:
+        board = Board()
+        board.authorize(owner_of=attach)
+        rows = board.request('companies?scope=accessible')
+        companies = directory(rows, company=True)
+        active = {row['id'] for row in rows if row['status'] == 'active'}
+        if attach:
+            require(attach in active and attach in companies, 'stale')
+            environments = board.request('companies/' + attach + '/environments')
+            require([row['driver'] for row in environments
+                     if row['id'] == policy['native_environment_id'] and row['status'] == 'active']
+                    == ['plugin'], 'blocked')
+        return render(companies, active, False)
+    except ERRORS:
+        # A local withdrawal never requires a live Board connection.
+        if attach or not local:
+            raise
+        return render({}, set(), True)
+
+
+def _change_organization(data, policy, fence):
+    require(set(data) == {'action', 'company', 'company_revision', 'revision'}
+            and data['action'] in ('attach', 'detach'), 'stale')
+    company = pc.uuid(data['company'])
+    attach = data['action'] == 'attach'
+    require(data['revision'] == admin.mapping_revision(policy, fence), 'stale')
+    require(fence['mode'] in ('open', 'off') and (not attach or fence['mode'] == 'open'), 'blocked')
+    # Finish Board I/O before taking the shared execution registry lock.
+    view = _organization_directory(policy, fence, attach=company if attach else None)
+    row = next((item for item in view['companies'] if item['id'] == company), None)
+    require(row and row['revision'] == data['company_revision'], 'stale')
+    require(not row['mapped'], 'mapped')
+    require(row['source'] == ('none' if attach else 'manual'), 'blocked')
+    raw = {k: v for k, v in policy.items() if k != 'config_stamp'}
+    manual = set(policy.get('native_companies', []))
+    if attach:
+        manual.add(company)
+    else:
+        manual.remove(company)
+    if manual:
+        raw['native_companies'] = sorted(manual)
+    else:
+        raw.pop('native_companies')
+    # A legacy project uses the pre-edit stamp as its binding revision.
+    if policy['projects'] and 'project_revisions' not in policy:
+        raw['project_revisions'] = dict.fromkeys(policy['projects'], list(policy['config_stamp']))
+    with sessions.update_read_lock(), admission.operation_lock(time.monotonic() + 4):
+        require(admin.pilot_policy() == policy and admission.read() == fence, 'stale')
+        if attach:
+            admission.require_open(fence['revision'])
+        journal = sessions.Journal(recover=False)
+        require(not admission.inventory(journal) and admin.owner_settled(), 'busy')
+        return {'state': admin.save_native_policy(policy, fence, raw, journal)}
+
+
+def organizations(data):
+    """No company mutation, agent hire, project right or login is part of this action."""
+    try:
+        admin.require_admin_mode()
+        policy, fence = admin.pilot_policy(), admission.read()
+        require(policy and 'native_environment_id' in policy and caps.native_workspace_policy(policy), 'blocked')
+        if data == {}:
+            return _organization_directory(policy, fence)
+        require(isinstance(data, dict), 'stale')
+        return _change_organization(data, policy, fence)
+    except Failure as exc:
+        return {'state': exc.state if exc.state in (
+            'offline', 'denied', 'blocked', 'connect', 'busy', 'mapped', 'stale') else 'unconfirmed'}
+    except (OSError, http.client.HTTPException):
+        return {'state': 'unconfirmed' if data else 'offline'}
+    except ERRORS:
+        return {'state': 'unconfirmed'}
+
+
 def current(project=None, *, retry_missing_policy=False):
     policy, fence = admin.pilot_policy(), admission.read()
     if retry_missing_policy and policy is None:

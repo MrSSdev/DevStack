@@ -179,6 +179,33 @@ class PaperclipAuthority(unittest.TestCase):
                     with self.assertRaises(pilot.Refused):
                         pilot.load_policy()
 
+    def test_explicit_native_companies_are_canonical_and_native_only(self):
+        legacy = {key: value for key, value in POLICY.items() if key != 'config_stamp'}
+        native = dict(legacy, native_environment_id=OTHER, native_companies=[AGENT, RUN])
+        del native['agent_id']
+        with tempfile.TemporaryDirectory() as work, \
+                patch.object(pilot, 'CONFIG', Path(work) / 'policy.json'), \
+                patch.object(sessions, 'private_file', side_effect=lambda path, _: os.open(path, os.O_RDONLY)), \
+                patch('project_isolation_preflight.protected_parents'):
+            pilot.CONFIG.write_bytes(sessions.encoded(native))
+            policy = pilot.load_policy()
+            self.assertEqual(pilot.project_company(policy, PROJECT), COMPANY)
+            for company in (COMPANY, AGENT, RUN):
+                self.assertTrue(pilot.company_enrolled(policy, company))
+            self.assertFalse(pilot.company_enrolled(policy, ISSUE))
+            self.assertFalse(pilot.company_enrolled(policy, None))
+            for bad in (None, [], RUN, {}, [None], [[]], ['invalid'], ['00000000-0000-0000-0000-000000000000'],
+                        [COMPANY], [AGENT, AGENT], [RUN, AGENT]):
+                with self.subTest(enrollment=bad), self.assertRaises(pilot.Refused):
+                    pilot.CONFIG.write_bytes(sessions.encoded(dict(native, native_companies=bad)))
+                    pilot.load_policy()
+            for bad in (dict(legacy, native_companies=[RUN]),
+                        dict(native, codex_subscription={'issue_id': ISSUE, 'account_sha256': 'a' * 64}),
+                        dict(native, late_write_issue_ids=[ISSUE])):
+                with self.subTest(policy=bad), self.assertRaises(pilot.Refused):
+                    pilot.CONFIG.write_bytes(sessions.encoded(bad))
+                    pilot.load_policy()
+
     def test_native_without_default_enrolls_only_explicit_mapped_organizations(self):
         empty = {k: v for k, v in POLICY.items() if k not in ('agent_id', 'config_stamp')}
         empty.update(company_id=None, native_environment_id=OTHER, projects={},
