@@ -216,7 +216,14 @@ def drop_account(fd, name, entry):
         ensure(account_stamp(fd, user, host) is None)
 
 
+def datadir_identity(fd):
+    return identity(Path(sql(fd, 'SELECT @@datadir;')))
+
+
 def erase_sql(fd, name, proof, checkpoint):
+    # After DROP there may be no schema left to identify the server. An
+    # empty replacement instance must never count as completed cleanup.
+    ensure(proof.get('datadir') == datadir_identity(fd), 'Katalog danych MariaDB zmienił się.')
     if proof['phase'] == 'lock':
         ensure(proof['schema'] and schema_stamp(fd, name) == proof['schema'])
         for account in proof['accounts']:
@@ -273,7 +280,8 @@ def database_proof(fd, base, project, secret):
         if owner:
             check_scope(fd, name, owner['user'], '127.0.0.1')
             accounts.append([owner['user'], '127.0.0.1', owner['stamp']])
-    return dict(schema=schema, accounts=accounts, phase='lock', credential=digest(secret))
+    return dict(datadir=datadir_identity(fd), schema=schema, accounts=accounts,
+                phase='lock', credential=digest(secret))
 
 
 def resource_stamp(path):
@@ -352,6 +360,15 @@ def retire_pilot(key):
     sync_directory(base.parent)
 
 
+def account_verifier(user, host, password):
+    # Encode the MariaDB mysql_native_password verifier locally. No cleartext
+    # password in statements (including the server's general query log).
+    first = hashlib.sha1(password.encode()).digest()
+    verifier = '*' + hashlib.sha1(first).hexdigest().upper()
+    stamp = hashlib.sha256(f'{user}:{host}:mysql_native_password:{verifier}'.encode()).hexdigest()
+    return verifier, stamp
+
+
 def owner_access(core, fd, project, action):
     """The owner can opt into loopback TCP. Never put this login into the workspace."""
     import secrets
@@ -383,11 +400,7 @@ def owner_access(core, fd, project, action):
            'Dostęp właściciela wymaga lokalnej usługi TCP na 127.0.0.1:3306.')
     login = f"'{user}'@'{host}'"
     password = secrets.token_urlsafe(36)
-    # Encode the MariaDB mysql_native_password verifier locally. No cleartext
-    # password in statements (including the server's general query log).
-    first = hashlib.sha1(password.encode()).digest()
-    verifier = '*' + hashlib.sha1(first).hexdigest().upper()
-    planned = hashlib.sha256(f'{user}:{host}:mysql_native_password:{verifier}'.encode()).hexdigest()
+    verifier, planned = account_verifier(user, host, password)
     receipt = dict(project_id=key, name=name, user=user, stamp=planned)
     core.write_json_atomic(path, dict(receipt, previous=stamp, phase='preparing'))
     operation = 'ALTER' if stamp else 'CREATE'

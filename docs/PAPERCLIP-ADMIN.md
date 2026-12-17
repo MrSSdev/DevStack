@@ -117,7 +117,7 @@ the regression fixtures. They keep their existing admission rules.
 
 **Cofnij dostęp** keeps the link. **Usuń powiązanie** withdraws access and
 removes the local mapping. Both can run when the remote board is offline.
-If Tools disappears, the project still offers revocation in Core. A new
+If Tools disappears, Core still offers both actions in the project details. A new
 target starts with an empty service selection and requires explicit approval.
 A saved cap and a boot-local permit remain separate controller records.
 Stop never rolls back writes already committed by an application or database.

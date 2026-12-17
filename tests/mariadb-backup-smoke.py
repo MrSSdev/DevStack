@@ -86,12 +86,15 @@ def main():
         sys.exit('Use sudo python3 -ISB tests/mariadb-backup-smoke.py --disposable-schemas')
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
     import devstackd as core
+    from project_isolation_preflight import read_control_json
 
     os.umask(0o077)
     with ExitStack() as stack:
         owner = SimpleNamespace(pw_dir=stack.enter_context(tempfile.TemporaryDirectory()), pw_uid=0, pw_gid=0)
         fd, _ = stack.enter_context(core._isolated_mariadb_pin())
-        server = db.Server(fd, core.removal.check_scope)
+        private = Path(stack.enter_context(tempfile.TemporaryDirectory(dir='/run')))
+        server = db.Server(fd, core, read_control_json)
+        server.receipt = private / 'db-rehearsal.json'
         local = stack.enter_context(project(server, core, False, 'ALL PRIVILEGES'))
         isolated = stack.enter_context(project(server, core, True, ', '.join(core.ISOLATED_MARIADB_PRIVILEGES)))
         for target in local, isolated:

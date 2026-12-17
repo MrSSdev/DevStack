@@ -104,9 +104,12 @@ def no_executions(sessions, project):
 class Server:
     """Every administrative command uses the same pinned system MariaDB socket."""
 
-    def __init__(self, fd, check_scope):
+    def __init__(self, fd, core, read):
         self.fd = fd
-        self.check_scope = check_scope
+        self.core = core
+        self.read = read
+        # All verify/restore invocations already own the same registry lock.
+        self.receipt = core.STATE_FILE.with_name('db-rehearsal.json')
 
     def execute(self, sql=None, *, account=None, schema=None, source=None, dump=None):
         with ExitStack() as stack:
@@ -143,7 +146,7 @@ class Server:
             return (result.stdout or b'').decode().strip()
 
     def validate(self, schema, account):
-        self.check_scope(self.fd, schema, account.user, account.host)
+        self.core.removal.check_scope(self.fd, schema, account.user, account.host)
         identity = self.execute('SELECT CURRENT_USER(),DATABASE(),@@datadir;', account=account, schema=schema)
         require(identity == f'{account.user}@{account.host}\t{schema}\t' + self.execute('SELECT @@datadir;'),
                 'Unexpected MariaDB identity.')
@@ -154,23 +157,91 @@ class Server:
               WHERE GRANTEE={who} AND TABLE_SCHEMA='{schema}' AND PRIVILEGE_TYPE='SELECT';""")
         require(result == '1', 'Unexpected account privileges or schema ownership.')
 
+    def marked_schema(self, name, tag):
+        value = self.core.removal.sql(self.fd, f"""SELECT HEX(SCHEMA_COMMENT)
+            FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='{name}';""")
+        return value == tag.encode().hex().upper()
+
+    def cleanup_rehearsal(self):
+        removal = self.core.removal
+        record = self.read(self.receipt, confidential=True, missing_ok=True)
+        if not record:
+            require(not os.path.lexists(self.receipt), 'Invalid rehearsal receipt.')
+            return
+        require(set(record) == {'id', 'tag', 'stamp', 'sql'} and re.fullmatch('[a-f0-9]{24}', record['id'])
+                and re.fullmatch('[a-f0-9]{32}', record['tag']) and re.fullmatch('[a-f0-9]{64}', record['stamp']),
+                'Invalid rehearsal identity.')
+        name, user = 'devstackverify' + record['id'], 'vfy' + record['id']
+        proof = record['sql']
+        account = [user, 'localhost', record['stamp']]
+        require(proof['datadir'] == removal.datadir_identity(self.fd) and proof['accounts'] in ([], [account]),
+                'Rehearsal server or account changed.')
+
+        def checkpoint():
+            self.core.write_json_atomic(self.receipt, record)
+
+        schema = removal.schema_stamp(self.fd, name)
+        actual = removal.account_stamp(self.fd, user, 'localhost')
+        if proof['phase'] == 'preparing':
+            # A disconnected CREATE may have committed before we obtained an
+            # inode. Only its independently generated DDL comment can bind it.
+            if proof['schema'] is None:
+                require(not schema or self.marked_schema(name, record['tag']), 'Unconfirmed rehearsal schema.')
+                proof['schema'] = schema
+            require(proof['schema'] == schema, 'Rehearsal schema changed.')
+            require(actual is None or schema and actual == record['stamp'], 'Unconfirmed rehearsal account.')
+            proof.update(accounts=[account] if actual else [], phase='database')
+            checkpoint()
+        require((schema is None or schema == proof['schema'])
+                and (actual is None or proof['accounts'] == [[user, 'localhost', actual]]),
+                'Rehearsal resources changed.')
+        # The same scoped account lock, directory identity checks and durable
+        # DROP phases used for project removal cover interrupted cleanup too.
+        removal.erase_sql(self.fd, name, proof, checkpoint)
+        require(removal.account_stamp(self.fd, user, 'localhost') is None, 'Rehearsal account remains.')
+        self.receipt.unlink()
+        self.core.sync_parent(self.receipt)
+
+    def finish_rehearsal(self):
+        for attempt in range(2):
+            try:
+                self.cleanup_rehearsal()
+                return
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                # Re-read the on-disk checkpoint after a lost DROP reply.
+                if attempt:
+                    raise Refused('Temporary cleanup unconfirmed. Restore MariaDB availability, '
+                                  'then retry verify with a trusted backup. Keep db-rehearsal.json.') from None
+
     @contextmanager
     def rehearsal(self):
-        suffix = secrets.token_hex(12)
+        self.finish_rehearsal()
+        removal = self.core.removal
+        suffix, tag = secrets.token_hex(12), secrets.token_hex(16)
         name = 'devstackverify' + suffix
         account = Account('vfy' + suffix, secrets.token_urlsafe(36))
-        self.execute(f'CREATE DATABASE `{name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;')
+        require(removal.schema_stamp(self.fd, name) is None
+                and removal.account_stamp(self.fd, account.user, 'localhost') is None,
+                'Rehearsal identifiers already exist.')
+        # Like the owner account, record only a change detector before DDL.
+        verifier, stamp = removal.account_verifier(account.user, account.host, account.password)
+        record = dict(id=suffix, tag=tag, stamp=stamp,
+                      sql=dict(phase='preparing', schema=None, accounts=[], datadir=removal.datadir_identity(self.fd)))
+        self.core.write_json_atomic(self.receipt, record)
         try:
-            self.execute(f"CREATE USER '{account.user}'@'localhost' IDENTIFIED BY '{account.password}';")
-            try:
-                self.execute(f"GRANT ALL PRIVILEGES ON `{name}`.* TO '{account.user}'@'localhost';")
-                if self.execute('SELECT @@event_scheduler;') == 'ON':
-                    self.execute(f"REVOKE EVENT ON `{name}`.* FROM '{account.user}'@'localhost';")
-                yield name, account
-            finally:
-                self.execute(f"DROP USER '{account.user}'@'localhost';")
+            self.execute(f"CREATE DATABASE `{name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci COMMENT '{tag}';")
+            record['sql']['schema'] = removal.schema_stamp(self.fd, name)
+            require(record['sql']['schema'] and self.marked_schema(name, tag), 'Unconfirmed rehearsal schema.')
+            self.core.write_json_atomic(self.receipt, record)
+            self.execute(f"CREATE USER '{account.user}'@'localhost' IDENTIFIED VIA mysql_native_password USING '{verifier}';")
+            require(removal.account_stamp(self.fd, account.user, 'localhost') == stamp, 'Unconfirmed rehearsal account.')
+            self.execute(f"GRANT ALL PRIVILEGES ON `{name}`.* TO '{account.user}'@'localhost';")
+            if self.execute('SELECT @@event_scheduler;') == 'ON':
+                self.execute(f"REVOKE EVENT ON `{name}`.* FROM '{account.user}'@'localhost';")
+            self.validate(name, account)
+            yield name, account
         finally:
-            self.execute(f'DROP DATABASE `{name}`;')
+            self.finish_rehearsal()
 
     def inventory(self, schema):
         # Hex-encoded metadata avoids ambiguity from separators inside SQL identifiers.
@@ -421,7 +492,7 @@ def main(args):
         require(not core.engine_busy(), 'Installer is busy.')
         require(not core.managed_services.action_pending(), 'A service action is pending.')
         fd, _ = stack.enter_context(core._isolated_mariadb_pin())
-        server = Server(fd, core.removal.check_scope)
+        server = Server(fd, core, control.read_control_json)
         if args.operation == 'verify':
             objects, rows = rehearse(server, stream, args.table)
             print(f'Restore test passed. Verified {len(objects)} SQL objects and {len(rows)} tables.')

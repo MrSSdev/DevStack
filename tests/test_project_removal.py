@@ -103,8 +103,9 @@ class RemovalTests(unittest.TestCase):
         self.assertFalse(list(self.folder.iterdir()))
         self.assertTrue((other / 'keep').exists())
 
-    def test_uncertain_sql_identity_stops_before_drop(self):
-        proof = dict(schema=[1, 2], accounts=[['demo', 'localhost', 'expected']], phase='database')
+    @patch.object(api, 'datadir_identity', return_value=[8, 9])
+    def test_uncertain_sql_identity_stops_before_drop(self, _datadir):
+        proof = dict(datadir=[8, 9], schema=[1, 2], accounts=[['demo', 'localhost', 'expected']], phase='database')
         with patch.object(api, 'schema_stamp', return_value=proof['schema']), \
              patch.object(api, 'account_stamp', return_value='replacement'), patch.object(api, 'sql') as sql:
             with self.assertRaises(ValueError):
@@ -115,3 +116,14 @@ class RemovalTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 api.erase_sql(1, 'dbdemo', proof, Mock())
             sql.assert_not_called()
+
+    def test_missing_schema_on_replacement_server_cannot_finalize_deletion(self):
+        for phase in ('accounts', 'removed'):
+            proof = dict(datadir=[8, 9], accounts=[], phase=phase)
+            checkpoint = Mock()
+            with patch.object(api, 'datadir_identity', return_value=[8, 10]), \
+                 patch.object(api, 'schema_stamp', return_value=None):
+                with self.assertRaisesRegex(ValueError, 'Katalog danych MariaDB'):
+                    api.erase_sql(1, 'dbdemo', proof, checkpoint)
+            checkpoint.assert_not_called()
+            self.assertEqual(proof['phase'], phase)

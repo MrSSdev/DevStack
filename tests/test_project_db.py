@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from daemon import devstackd as core
 from scripts import project_db as db
 
 
@@ -121,7 +122,7 @@ class ProjectBackupTests(unittest.TestCase):
 
     def test_import_never_uses_root_account_or_password_argv(self):
         with tempfile.TemporaryFile() as socket, tempfile.TemporaryFile() as stream:
-            server = db.Server(socket.fileno(), Mock())
+            server = db.Server(socket.fileno(), core, Mock())
             with patch.object(db.subprocess, 'run', return_value=SimpleNamespace(returncode=0, stdout=None)) as run:
                 with self.assertRaises(db.Refused):
                     server.execute(source=stream)
@@ -136,7 +137,8 @@ class ProjectBackupTests(unittest.TestCase):
     def test_require_core_scope_and_positive_schema_privileges(self):
         project = self.target
         scope = Mock(side_effect=ValueError('Scope mismatch'))
-        server = db.Server(17, scope)
+        server = db.Server(17, core, Mock())
+        self.enterContext(patch.object(core.removal, 'check_scope', scope))
         with patch.object(server, 'execute') as execute:
             with self.assertRaisesRegex(ValueError, 'Scope mismatch'):
                 server.validate(project.schema, project.account)
@@ -183,6 +185,101 @@ class ProjectBackupTests(unittest.TestCase):
             with self.assertRaisesRegex(db.Refused, 'Live data'):
                 db.restore(server, self.target, self.owner, source, self.target.account)
         server.replace.assert_not_called()
+
+
+class RehearsalTests(unittest.TestCase):
+    """Run real receipt/erase phases against a simulated MariaDB connection."""
+
+    def setUp(self):
+        private = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(core, 'STATE_FILE', Path(private) / 'projects.json'))
+        self.server = db.Server(17, core, lambda path, **kw: core.read_json(path))
+        self.schema = self.account = self.tag = self.lost = None
+        self.datadir = [1, 2, 3, 'created']
+        self.offline = False
+        self.events = []
+        for name, response in dict(
+            datadir_identity=lambda fd: self.datadir,
+            schema_stamp=lambda fd, name: self.schema,
+            account_stamp=lambda fd, user, host: self.account,
+            check_scope=lambda *args: None,
+            sql=lambda fd, sql: self.ddl(sql),
+        ).items():
+            self.enterContext(patch.object(core.removal, name, response))
+        self.enterContext(patch.object(self.server, 'execute', self.ddl))
+        self.enterContext(patch.object(self.server, 'validate'))
+
+    def ddl(self, sql):
+        receipt = core.read_json(self.server.receipt)
+        name, user = 'devstackverify' + receipt['id'], 'vfy' + receipt['id']
+        self.assertEqual(self.server.receipt.stat().st_mode & 0o777, 0o600)
+        if self.offline:
+            raise OSError('database unreachable')
+        if sql.startswith('SELECT HEX(SCHEMA_COMMENT)'):
+            return self.tag.encode().hex().upper()
+        if sql.startswith('SELECT COUNT(*) FROM information_schema.PROCESSLIST'):
+            return '0'
+        if sql.startswith(('GRANT ', 'ALTER USER ', 'SELECT @@event_scheduler')):
+            return 'OFF'
+        operation = ' '.join(sql.split()[:2])
+        self.events.append(operation)
+        self.assertIn(name if operation.endswith('DATABASE') else user, sql)
+        if operation == 'CREATE DATABASE':
+            self.assertIn("COMMENT '" + receipt['tag'] + "'", sql)
+            self.schema, self.tag = [1, 23, 4, 'own'], receipt['tag']
+        elif operation == 'CREATE USER':
+            self.assertEqual(receipt['sql']['schema'], self.schema)
+            self.account = receipt['stamp']
+        elif operation == 'DROP DATABASE':
+            self.assertEqual(receipt['sql']['phase'], 'database')
+            self.schema = None
+        elif operation == 'DROP USER':
+            self.assertEqual(receipt['sql']['phase'], 'accounts')
+            self.account = None
+        else:
+            self.fail(operation)
+        if self.lost == operation:
+            self.lost = None
+            raise OSError('connection lost after DDL commit')
+
+    def test_lost_create_or_drop_reply_reconciles_exact_temporary_resources(self):
+        ddl = ['CREATE DATABASE', 'CREATE USER', 'DROP DATABASE', 'DROP USER']
+        for fault in ddl:
+            with self.subTest(fault=fault):
+                self.events.clear()
+                self.lost = fault
+                if fault.startswith('CREATE'):
+                    with self.assertRaisesRegex(OSError, 'connection lost'), self.server.rehearsal():
+                        self.fail('Unconfirmed CREATE must not proceed to import')
+                else:
+                    with self.server.rehearsal() as (_, account):
+                        self.assertNotIn(account.password, self.server.receipt.read_text())
+                self.assertEqual(self.events, ddl[::2] if fault == 'CREATE DATABASE' else ddl)
+                self.assertIsNone(self.schema)
+                self.assertIsNone(self.account)
+                self.assertFalse(self.server.receipt.exists())
+
+    def test_resume_requires_same_server_schema_account_and_no_second_import(self):
+        with self.assertRaisesRegex(db.Refused, 'Temporary cleanup unconfirmed'), self.server.rehearsal():
+            self.offline = True
+        self.offline = False
+        self.assertTrue(self.server.receipt.exists())
+        for field in ('datadir', 'schema', 'account'):
+            with self.subTest(field=field), patch.object(self, field, 'foreign'):
+                with self.assertRaises(db.Refused), self.server.rehearsal():
+                    self.fail('Replaced rehearsal resource must never be dropped')
+                self.assertEqual(self.events, ['CREATE DATABASE', 'CREATE USER'])
+        self.server.cleanup_rehearsal()
+        self.assertEqual(self.events[-2:], ['DROP DATABASE', 'DROP USER'])
+        self.assertFalse(self.server.receipt.exists())
+
+    def test_unconfirmed_create_with_wrong_database_comment_is_preserved(self):
+        self.lost = 'CREATE DATABASE'
+        with patch.object(self.server, 'marked_schema', return_value=False):
+            with self.assertRaisesRegex(db.Refused, 'Unconfirmed rehearsal schema'), self.server.rehearsal():
+                self.fail('unexpected import')
+        self.assertEqual(self.events, ['CREATE DATABASE'])
+        self.assertTrue(self.server.receipt.exists())
 
 
 if __name__ == '__main__':
