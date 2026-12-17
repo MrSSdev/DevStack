@@ -200,8 +200,11 @@ export function AgentForm({ admin, company: initialCompany, scope, launcher, loc
             {!models && (inventory.failed ? <><PanelMessage error>Nie udało się pobrać modeli.</PanelMessage>
               <Button variant="outline" onClick={inventory.refresh}>Pobierz ponownie</Button></> :
               <PanelMessage>Pobieranie modeli…</PanelMessage>)}
-            {models?.length === 0 && <PanelMessage error={runnerDraft}>Paperclip nie zwrócił modeli. {runnerDraft ?
-              'Runner wymaga wybrania modelu. Odśwież katalog przed zapisem.' : 'Możesz zapisać szkic bez modelu.'}</PanelMessage>}
+            {models?.length === 0 && <>
+              <PanelMessage error={runnerDraft}>Paperclip nie zwrócił modeli. {runnerDraft ?
+                'Runner wymaga wybrania modelu. Odśwież katalog przed zapisem.' : 'Możesz zapisać szkic bez modelu.'}</PanelMessage>
+              <Button variant="outline" onClick={inventory.refresh}>Odśwież katalog modeli</Button>
+            </>}
             {!!methods.length && <label className="grid min-w-0 gap-1">Metoda autoryzacji
               <NativeSelect value={authMethod} onChange={e => { setMethod(e.target.value); setConnection('') }}>
                 {methods.map(value => <option key={value} value={value}>{methodName(value)}</option>)}

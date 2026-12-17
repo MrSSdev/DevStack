@@ -29,6 +29,7 @@ anthropic_key = dict(anthropic, key='ai-api_key', method='api_key', direct=True)
 
 
 def check(browser, origin, width, theme, output=None):
+    model_requests = []
     mobile = width < 1024
     with browser.new_context(viewport={'width': width, 'height': 720 if mobile else 980}, is_mobile=mobile,
                              has_touch=True, color_scheme=theme, service_workers='block') as context:
@@ -59,12 +60,14 @@ def check(browser, origin, width, theme, output=None):
                                   version='89c6e38'+'0'*33, companies=orgs)
                 elif body['action'] == 'models':
                     assert body['company'] == ORG and body['adapter'] == 'claude_local'
-                    result = dict(state='models', company=ORG, adapter='claude_local', models=['claude-test'])
+                    model_requests.append(body)
+                    result = dict(state='models', company=ORG, adapter='claude_local',
+                                  models=['claude-test'] if len(model_requests) > 1 else [])
                 elif body['action'] == 'scope':
                     result = dict(state='scope', company=body['company'], providers=[login, api, anthropic, anthropic_key], issues=[],
                                   agents=agents if body['company'] == ORG else [], roles=['ceo','general','qa','engineer'],
                                   connections=accounts if body['company'] == ORG else [], adapters=['paperclip_runner','process','http','claude_local'],
-                                  draftAdapters=['claude_local'],
+                                  draftAdapters=['claude_local'], runnerDrafts=['claude_local'],
                                   models=['model-alpha','model-beta'], efforts=[], runs=[], native=True)
                     if width == 768 and body['company'] == ORG:
                         result['runs'] = [dict(id=ORG, agent=SECOND, status='failed', workspaceError=True)]
@@ -294,6 +297,11 @@ def check(browser, origin, width, theme, output=None):
             search.fill('beta')
             page.get_by_role('option', name='model-beta').tap()
             dialog.get_by_role('combobox', name='Adapter', exact=True).select_option('claude_local')
+            expect(dialog.get_by_text('Runner wymaga wybrania modelu.', exact=False)).to_be_visible()
+            expect(button('Dalej')).to_be_disabled()
+            button('Odśwież katalog modeli').tap()
+            expect(search).to_be_visible()
+            assert len(model_requests) == 2
             expect(search).to_have_value('')
             expect(dialog.get_by_role('combobox', name='Połączenie AI', exact=True)).to_have_value('')
             expect(dialog.get_by_label('Subskrypcja OpenAI')).to_have_count(0)

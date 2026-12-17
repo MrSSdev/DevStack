@@ -494,7 +494,7 @@ function devstack_paperclip_panel(#[SensitiveParameter] array $body, ?string $or
     }
     if ($action === 'scope' && $state === 'scope' && ($result['company'] ?? null) === $body['company']) {
         $keys = ['state', 'company', 'roles', 'connections', 'providers', 'agents', 'native', 'models', 'adapters',
-                 'draftAdapters', 'efforts', 'issues', 'runs', 'localModels'];
+                 'draftAdapters', 'runnerDrafts', 'efforts', 'issues', 'runs', 'localModels'];
         $respond(200, ['ok' => true, 'result' => array_intersect_key($result, array_flip($keys))]);
     }
     $states = ['invalid', 'offline', 'connect', 'denied', 'incompatible', 'unsupported', 'blocked',
