@@ -322,13 +322,24 @@ def receipt(base, source=None, config=None):
         _, record = baseline['read_release_record'](tree)
         require(record['source'] == 'git')
         required = release['files'](release['inventory'](tree / 'public'))
-        # The previous published inventory predates the three database helpers.
-        # Keep the protected source-tree fingerprint and exact file set checks.
+        # Match the inventory shipped by the predecessor, never a subset
+        # inferred from missing files. Keep the full source fingerprint above.
         if record['revision'] == '485b0bf9c53c415bf2eda859e2dd6f8db52f49ce':
             require(hashlib.sha256((tree / 'scripts/core-release.py').read_bytes()).hexdigest()
                     == 'dde93f08b814f1c0c32e398a58f8f711fda8a6de8281e5a16a31aed7d52e83fa')
             for name in ('daemon/project_removal.py', 'scripts/project_db.py', 'scripts/cleanup-failed-db.py'):
                 del required[name]
+            del required['daemon/paperclip_agent_setup.py']
+        elif record['revision'] in {
+            '5fd4a0035dfb2ea766bce55d51d9a416e7a8849e',
+            '9b0953535d5a2051b37b89a74fcc89c58884ef50',
+            '913bc7eb1335eaab452302b7e03467a7416a7198',
+            '6c7b4f1b143db3dc8b479172cb6da40cf27cb234',
+            'fb2f4539399b6d1fcbe3601ac019976f8a9615de',
+        }:
+            require(hashlib.sha256((tree / 'scripts/core-release.py').read_bytes()).hexdigest()
+                    == '73f2eccaf8e289bd79faaa2982401474b887ae6d9e900aa88c998bda22d3f389')
+            del required['daemon/paperclip_agent_setup.py']
         # The provider's UI varies by build. The source fingerprint above binds its exact bytes.
         optional = files.keys() & (baseline['CORE_702_OPTIONAL'].keys() | {'paperclip-native/dist/ui/index.js'})
         require(files.keys() == required.keys() | optional | {'core-release.json'})
