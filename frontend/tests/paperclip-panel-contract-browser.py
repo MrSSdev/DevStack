@@ -867,7 +867,7 @@ def check_projects(browser, origin, width, theme):
     cards = json.loads((Path(__file__).resolve().parents[2] /
                         "extensions/devstack-tools/project-cards.json").read_text())["cards"]
     shell = app_responses()
-    shell["/api/extensions"].append({"id": "qwen", "menu": {"label": "Qwen", "icon": "cpu", "order": 91}})
+    shell["/api/extensions"].append({"id": "qwen", "menu": {"label": "llama.cpp", "icon": "cpu", "order": 95}})
     local = {"slug": "demo", "name": "Demo", "path": "/projects/demo", "webroot": "public", "engine": "laravel",
              "domain": "demo.test", "https": True, "local_mail": False, "database": False, "engine_status": "ready"}
     shell["/api/services/status"] = {"mailpit": "active", "services": {}, "managed_services": [],
@@ -1113,7 +1113,7 @@ def main():
             check_agent_setup(browser, args.origin, width, theme)
             print(f"PASS agent setup, fixed subscription, lost reply and status-only checks at {width}px ({theme})")
             check_projects(browser, args.origin, width, theme)
-            print(f"PASS project sharing, Tools, emergency revoke and Qwen at {width}px ({theme})")
+            print(f"PASS project sharing, Tools, emergency revoke and llama.cpp at {width}px ({theme})")
         for width in (320, 360):
             check_panel(browser, args.origin, width)
             print(f"PASS Paperclip panel contract at {width}px, including replacement and exact Stop")

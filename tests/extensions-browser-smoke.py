@@ -643,7 +643,7 @@ def exercise(browser):
     page.goto(ORIGIN + EXTENSION)
     refresh()
     expect(menu.get_by_role('button', name='Tools', exact=True)).to_have_count(0)
-    for label in ('Paperclip', 'Qwen', 'GitHub'):
+    for label in ('Paperclip', 'llama.cpp', 'GitHub'):
         expect(menu.get_by_role('button', name=label, exact=True)).to_be_visible()
     check_menu_icons(page)
     expect(page.get_by_text('Rozszerzenie nie jest zainstalowane.')).to_be_visible(timeout=20000)
