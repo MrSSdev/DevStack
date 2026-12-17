@@ -41,17 +41,30 @@ export function LlamaView({ csrf, addAgent }: { csrf: string; addAgent: (id: str
     const controller = new AbortController()
     let timer: number
     async function read() {
+      let delay = 3000
       try {
         const value = await request<Status>('GET', path, undefined, undefined,
           AbortSignal.any([controller.signal, AbortSignal.timeout(9000)]))
+        if (value.state === 'checking' || value.state === 'loading') delay = 1000
         if (!controller.signal.aborted) setStatus(value)
       } catch {
         if (!controller.signal.aborted) setStatus({ state: 'error' })
       }
-      if (!controller.signal.aborted) timer = window.setTimeout(read, 3000)
+      if (!controller.signal.aborted) timer = window.setTimeout(read, delay)
     }
+    function resume() {
+      if (!document.hidden) refresh(n => n + 1)
+    }
+    window.addEventListener('focus', resume)
+    window.addEventListener('pageshow', resume)
+    document.addEventListener('visibilitychange', resume)
     void read()
-    return () => { controller.abort(); window.clearTimeout(timer) }
+    return () => {
+      controller.abort(); window.clearTimeout(timer)
+      window.removeEventListener('focus', resume)
+      window.removeEventListener('pageshow', resume)
+      document.removeEventListener('visibilitychange', resume)
+    }
   }, [pending, revision])
 
   const ready = status.state === 'ready' && !!status.models?.length
@@ -126,6 +139,8 @@ export function LlamaView({ csrf, addAgent }: { csrf: string; addAgent: (id: str
       </div>
       <p className="text-muted-foreground">Ostatnia dostępność · {status.last_ready ? new Date(status.last_ready * 1000).toLocaleString('pl-PL') : 'Brak odczytu'}</p>
       {status.reason === 'unconfigured' && <PanelMessage>Brak konfiguracji lokalnego serwera llama.cpp.</PanelMessage>}
+      {status.reason === 'windows_busy' && status.state === 'unknown' &&
+        <PanelMessage>Serwer nie odpowiada. W Windows nadal działa proces llama-server lub port 9931 jest zajęty. Sprawdź konsolę Windows.</PanelMessage>}
       {working && <PanelMessage>Trwa generowanie odpowiedzi. Zatrzymanie będzie dostępne po zwolnieniu slotu.</PanelMessage>}
       {ready && !working && <p className="text-muted-foreground">{status.can_stop ? 'Przed zmianą modelu zatrzymaj serwer.' :
         'DevStack zatrzymuje tylko własny proces po potwierdzeniu wolnego slotu. Ręcznie uruchomiony serwer zatrzymasz w Windows.'}</p>}

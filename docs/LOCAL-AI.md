@@ -24,7 +24,10 @@ The last confirmed availability time is local to the daemon process.
 3. **Uruchom** starts the selected launcher as the configured Windows
    developer through WSL. Only one server can run. Check its reported
    model before assigning work. If startup cannot be confirmed, check
-   the Windows console before trying again. A restart of the daemon
+   the Windows console before trying again. If you close CMD during
+   loading, the panel rechecks Windows after an unsuccessful HTTP probe.
+   Once both the process and listener are gone, Start becomes available
+   without a page reload or a second launch. A restart of the daemon
    drops process ownership. Stop an unrecognized server in Windows.
 4. **Usuń wpis** forgets the registration. It leaves files, active
    processes, agents and project access unchanged. A change to the CMD

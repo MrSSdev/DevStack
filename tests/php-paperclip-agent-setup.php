@@ -108,6 +108,10 @@ check_panel($key, 200, ['state' => 'confirmed']);
 $reply = ['state' => 'scope', 'company' => $company];
 check_panel($key, 200, $unknown);
 check_panel(['action' => 'scope', 'company' => $id], 200, $unknown);
+$scope = $reply + ['draftAdapters' => ['claude_local', 'cursor'], 'runnerDrafts' => ['claude_local'],
+                  'localModels' => [['id' => str_repeat('b', 64), 'model' => 'demo', 'name' => 'Local']]];
+$reply = $scope + ['apiKey' => 'private'];
+check_panel(['action' => 'scope', 'company' => $company], 200, $scope);
 $reply = null;
 check_panel($key, 200, $unknown);
 $draftInput = ['action'=>'agent-draft', 'company'=>$company, 'companyRevision'=>str_repeat('e',64),

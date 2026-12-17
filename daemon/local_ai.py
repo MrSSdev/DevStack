@@ -131,8 +131,8 @@ def qwen_lock():
 
 def launcher_receipt(payload):
     value = payload.strip()
-    if value == b'stopped':
-        return {'status': 'stopped'}
+    if value in (b'stopped', b'exited', b'occupied'):
+        return {'status': value.decode('ascii')}
     match = re.fullmatch(rb'started ([1-9][0-9]{0,8}) ([1-9][0-9]{16,18})', value)
     if match:
         return {'status': 'started', 'identity': tuple(int(part) for part in match.groups())}
@@ -371,21 +371,42 @@ class LocalAI:
                 self.discovery = {'state': 'checking', 'models': []}
             if not self.discovering and time.monotonic() >= self.expires:
                 self.discovering = True
-                threading.Thread(target=self.probe, args=(transport,), daemon=True).start()
+                threading.Thread(target=self.probe, args=(transport, self.windows_server), daemon=True).start()
             return self.discovery.copy()
 
-    def probe(self, transport):
+    def windows_control(self, operation):
+        import windows_widgets_version as windows
+        account = pwd.getpwnam(self.config()['dev_user'])
+        return windows.windows_action(Path('/run/devstack'), account.pw_uid, account.pw_gid,
+                                      windows.SCRIPT.with_name('qwen-launcher.ps1'), operation, launcher_receipt)
+
+    def probe(self, transport, identity):
         result = {'state': 'unknown', 'models': []}
+        exited = False
         try:
-            result = discover(transport)
-            if result['state'] == 'ready':
-                result['slots'] = slots(transport)
-        except TransportError as exc:
-            result = {'state': 'offline' if exc.code in ('unreachable', 'connect_timeout') else 'unknown',
-                      'models': [], 'reason': exc.code}
+            try:
+                result = discover(transport)
+                if result['state'] == 'ready':
+                    result['slots'] = slots(transport)
+            except TransportError as exc:
+                result = {'state': 'offline' if exc.code in ('unreachable', 'connect_timeout') else 'unknown',
+                          'models': [], 'reason': exc.code}
+            # Only check an outstanding Windows launch after a failed HTTP read.
+            # Never run Interop on the request thread or while holding the cache lock.
+            if (identity and (transport.host, transport.port) == ('127.0.0.1', 9931)
+                    and result['state'] in ('offline', 'unknown')):
+                status = self.windows_control('Test-DevStackLlamaExit')['status']
+                if status == 'exited':
+                    exited = True
+                    result = {'state': 'offline', 'models': []}
+                elif status == 'occupied' and result['state'] == 'offline':
+                    result = {'state': 'unknown', 'models': [], 'reason': 'windows_busy'}
         finally:
             with self.discovery_lock:
-                if transport == self.peer:
+                if transport == self.peer and identity == self.windows_server:
+                    if exited:
+                        self.windows_server = self.launcher_id = None
+                        self.started_at = 0
                     if result['state'] == 'ready':
                         self.last_ready = int(time.time())
                         self.started_at = 0
@@ -420,7 +441,7 @@ class LocalAI:
             supported = False
         loading = self.started_at and time.monotonic() - self.started_at < 120
         if not data:
-            if loading and status.get('state') == 'offline':
+            if loading and (status.get('state') == 'offline' or status.get('reason') == 'windows_busy'):
                 status['state'] = 'loading'
             status['models'] = [launchers.model_id(name) for name in status['models']]
             status['last_ready'] = self.last_ready
@@ -434,7 +455,6 @@ class LocalAI:
             return status
         if not supported or not admin_enabled():
             raise ValueError('Niedostępny launcher Windows.')
-        account = pwd.getpwnam(self.config()['dev_user'])
         starting = data['action'] == 'start'
         if starting:
             if loading or status['state'] != 'offline':
@@ -444,8 +464,7 @@ class LocalAI:
             if not self.windows_server or slots(peer) != {'busy': 0, 'total': 1}:
                 raise ValueError('Brak potwierdzenia wolnego slotu lub tożsamości serwera.')
             operation = 'Stop-DevStackQwen %d %d' % self.windows_server
-        result = windows.windows_action(Path('/run/devstack'), account.pw_uid, account.pw_gid,
-                                        script, operation, launcher_receipt)
+        result = self.windows_control(operation)
         if result['status'] != ('started' if starting else 'stopped'):
             raise ValueError('Nie potwierdzono zmiany stanu serwera w Windows.')
         with self.discovery_lock:
