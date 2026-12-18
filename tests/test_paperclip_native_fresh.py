@@ -12,6 +12,7 @@ from uuid import uuid4
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
 import paperclip_fresh_workspace as fresh
 import paperclip_pc01 as pc
+import project_data_views as views
 import project_executor_sessions as sessions
 import project_registered_executor as registered
 
@@ -149,10 +150,55 @@ class RetryTests(unittest.TestCase):
                 self.checkout()
         self.assertFalse((self.store / self.attempt[0] / 'ready.json').exists())
 
+    def test_checkout_mount_matches_fdinfo_without_following_symlinks(self):
+        (self.source / 'link').symlink_to('/proc/self')
+        for path in (self.source, self.source / 'work', self.source / 'link', Path('/proc')):
+            child = os.open(path, os.O_PATH | os.O_NOFOLLOW)
+            self.addCleanup(os.close, child)
+            self.assertEqual(views.checkout_mount_id(child), fresh.mount_id(child))
+        with patch.object(views, '_statx', return_value=0), self.assertRaises(views.PublicationError):
+            views.validate_shared_tree(self.root, self.mapping, fresh.mount_id(self.root), checkout=True)
+        with patch.object(views, '_statx', return_value=-1), self.assertRaises(OSError):
+            self.checkout()
+        with patch.object(fresh, 'checkout_mount_id', return_value=-1), self.assertRaises(ValueError):
+            self.checkout(native_fresh=[str(uuid4()), 'c' * 64])
+        self.assertFalse(list(self.store.glob('*/ready.json')))
+
+    def test_parent_descriptor_follows_whole_path_and_closes(self):
+        contents = {'work': b'before', 'a/work': b'one', 'a/lib/work': b'two',
+                    'b/lib/work': b'three', 'b/lib/empty': b'', 'b/lib/other': b'other',
+                    'end': b'last', 'a/large': b'x' * (fresh.SMALL_FILE + 1)}
+        for name, value in contents.items():
+            path = self.source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(value)
+            path.chmod(0o751)
+        before = len(os.listdir('/proc/self/fd'))
+        target = self.checkout()
+        self.assertEqual(len(os.listdir('/proc/self/fd')), before)
+        for name, value in contents.items():
+            self.assertEqual((target / name).read_bytes(), value)
+            self.assertEqual((target / name).stat().st_mode & 0o777, 0o751)
+            self.assertFalse((target / name).samefile(self.source / name))
+
+    def test_existing_leaf_is_never_reopened_for_writing(self):
+        outside = self.source.parent / 'outside'
+        outside.write_text('unchanged')
+        (self.source.parent / 'work').symlink_to(outside)
+        parent = os.open(self.source.parent, fresh.DIR_FLAGS)
+        self.addCleanup(os.close, parent)
+        child = os.open(self.source / 'work', os.O_PATH)
+        self.addCleanup(os.close, child)
+        with self.assertRaises(FileExistsError):
+            fresh.copy_file(child, os.fstat(child), parent, 'work', self.mapping.developer, 0o600)
+        self.assertEqual(outside.read_text(), 'unchanged')
+
     def test_short_write_on_small_file_prevents_publication(self):
+        before = len(os.listdir('/proc/self/fd'))
         with patch.object(fresh.os, 'write', return_value=1):
             with self.assertRaisesRegex(ValueError, 'Short Retry write'):
                 self.checkout()
+        self.assertEqual(len(os.listdir('/proc/self/fd')), before)
         self.assertFalse((self.store / self.attempt[0] / 'ready.json').exists())
 
     def test_no_project_no_retry_and_no_reuse_of_source_run(self):

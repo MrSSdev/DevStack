@@ -13,6 +13,7 @@ editor or administrator may change its tree or mount topology.
 """
 from __future__ import annotations
 
+import ctypes
 import os
 from pathlib import Path
 import pwd
@@ -34,6 +35,32 @@ MAX_CHECKOUT_ENTRIES = 65_536
 
 class PublicationError(RuntimeError):
     pass
+
+
+# Linux statx UAPI (linux/stat.h). Request the ordinary mount ID reported
+# by fdinfo, not STATX_MNT_ID_UNIQUE. Keep the full 256-byte result buffer.
+class _MountStat(ctypes.Structure):
+    _fields_ = [('mask', ctypes.c_uint32), ('_before', ctypes.c_byte * 140),
+                ('mount_id', ctypes.c_uint64), ('_after', ctypes.c_byte * 104)]
+
+
+_statx = ctypes.CDLL(None, use_errno=True).statx
+_statx.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_uint, ctypes.POINTER(_MountStat)]
+_statx.restype = ctypes.c_int
+_STATX_MNT_ID = 0x1000
+_AT_EMPTY_PATH = 0x1000
+_AT_SYMLINK_NOFOLLOW = 0x100
+
+
+def checkout_mount_id(fd):
+    # Avoid opening and parsing a procfs file for every dependency. Empty
+    # path addresses the pinned O_PATH descriptor, including symlinks.
+    result = _MountStat()
+    if _statx(fd, b'', _AT_EMPTY_PATH | _AT_SYMLINK_NOFOLLOW, _STATX_MNT_ID, result):
+        raise OSError(ctypes.get_errno(), 'Checkout mount identity unavailable')
+    if not result.mask & _STATX_MNT_ID:
+        raise PublicationError('Checkout mount identity missing')
+    return result.mount_id
 
 
 def reference(path):
@@ -71,12 +98,13 @@ def validate_shared_tree(fd, mapping, device, *, checkout=False):
     # every link is accounted for inside this tree. This scan does not
     # authorize concurrent hostile editors.
     limit = MAX_CHECKOUT_ENTRIES if checkout else MAX_ENTRIES
+    identify = checkout_mount_id if checkout else mount_id
     links = {}
     for index, (_, child) in enumerate(visit(fd)):
         if index >= limit:
             raise PublicationError('Source tree exceeds entry limit')
         info = os.fstat(child)
-        if (mount_id(child) != device
+        if (identify(child) != device
                 or (info.st_uid, info.st_gid) != mapping.developer
                 or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)
                         or stat.S_ISLNK(info.st_mode))):
