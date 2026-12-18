@@ -2815,14 +2815,21 @@ def launch(journal, session, nonce, resources):
                 raise SessionError('Agent permission was withdrawn')
             publish_permit(session.entry)
     if invocation_marker and 'native_fresh' in invocation_marker:
-        # Preparing a potentially large tree must never hold the registry
-        # needed by Stop. The worker is already inside its tracked cgroup.
+        from project_registered_executor import checkout_binding
+
+        # Observe the hosting lifecycle under the same registry lock as
+        # refresh(). Concurrent probes contend for a nonblocking lifecycle
+        # lock and would otherwise look like a lost project binding.
+        with checkout_binding(session, entry['binding']) as (root, _, mapping):
+            source = os.dup(root)
+            resources.callback(os.close, source)
+
+        # Only the pinned descriptor crosses the lock boundary. Stop can
+        # still drain the tracked worker throughout the potentially long copy.
         def prepare_retry():
             from paperclip_fresh_workspace import fresh_checkout
-            from project_registered_executor import checkout_binding
 
-            with checkout_binding(session, entry['binding']) as (root, _, mapping):
-                fd = resources.enter_context(fresh_checkout(root, mapping, session.request(), invocation_marker))
+            fd = resources.enter_context(fresh_checkout(source, mapping, session.request(), invocation_marker))
             with registry_lock():
                 require_current_installation()
                 current = lookup(Journal(), session.session_id)

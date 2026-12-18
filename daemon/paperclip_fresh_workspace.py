@@ -14,6 +14,7 @@ from project_runtime_identity import SESSION_STATE, sync_directory
 
 STORE = SESSION_STATE.with_name('paperclip-fresh')
 MAX_COPY_BYTES = 2 * 1024**3
+SMALL_FILE = 64 * 1024
 
 
 def require_space(store, size=0):
@@ -77,7 +78,15 @@ def copy_checkout(root, target, mapping):
             with open(descriptor_path(child), 'rb') as src, dest.open('xb') as out:
                 left = info.st_size
                 while left:
-                    count = os.copy_file_range(src.fileno(), out.fileno(), min(left, 8 * 1024**2))
+                    # Most dependency files are small. A bounded read/write
+                    # avoids the per-file copy_file_range overhead on WSL.
+                    if info.st_size <= SMALL_FILE:
+                        chunk = os.read(src.fileno(), left)
+                        count = os.write(out.fileno(), chunk)
+                        if count != len(chunk):
+                            raise ValueError('Short Retry write')
+                    else:
+                        count = os.copy_file_range(src.fileno(), out.fileno(), min(left, 8 * 1024**2))
                     if not count:
                         raise ValueError('Short Retry source')
                     left -= count

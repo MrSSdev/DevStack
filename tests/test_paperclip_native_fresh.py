@@ -1,17 +1,19 @@
 """Fresh checkout tests use only disposable, unprivileged files."""
+from contextlib import contextmanager, ExitStack, nullcontext
 import os
 from pathlib import Path
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
 import paperclip_fresh_workspace as fresh
 import paperclip_pc01 as pc
 import project_executor_sessions as sessions
+import project_registered_executor as registered
 
 
 class RetryTests(unittest.TestCase):
@@ -57,6 +59,77 @@ class RetryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.checkout(run_id=str(uuid4()), **change)
 
+    def test_retry_serializes_host_probe_and_rechecks_after_unlocked_copy(self):
+        events = []
+        locked = False
+
+        @contextmanager
+        def registry():
+            nonlocal locked
+            self.assertFalse(locked)
+            locked = True
+            try:
+                yield
+            finally:
+                locked = False
+
+        @contextmanager
+        def binding(session, expected):
+            self.assertTrue(locked)
+            events.append('probe')
+            root = os.dup(self.root)
+            try:
+                yield root, expected, self.mapping
+            finally:
+                os.close(root)
+
+        @contextmanager
+        def copy(source, mapping, request, marker):
+            self.assertFalse(locked)
+            self.assertTrue(os.path.samestat(os.fstat(source), os.fstat(self.root)))
+            self.assertFalse(os.get_inheritable(source))
+            events.append('copy')
+            yield 123
+
+        def prepare(current, **options):
+            self.assertTrue(locked)
+            self.assertEqual(options['fresh_fd'], 123)
+            events.append('recheck')
+            def start():
+                self.assertFalse(locked)
+                events.append('start')
+            return start
+
+        session = Mock(cgroup='/executor', session_id='session')
+        session.request.return_value = dict(agent_id=pc.AGENT, profile='developer')
+        session.observe.return_value = ('active', 'unit')
+        journal = Mock()
+        journal.save.side_effect = lambda sid, entry: entry
+        permitted = Mock(return_value=True)
+        self.enterContext(patch.multiple(sessions, require_backend=Mock(), paperclip_run=Mock(return_value=self.marker),
+            paperclip_cap_stop_reason=Mock(return_value=None), permitted=permitted, private_file=lambda *_: os.dup(1),
+            permit_lock=nullcontext, publish_permit=Mock(), registry_lock=registry, require_current_installation=Mock(),
+            Journal=Mock(), lookup=Mock(return_value=session), launch_registered_locked=prepare))
+        self.enterContext(patch.dict(os.environ, INVOCATION_ID='unit'))
+        self.enterContext(patch.object(Path, 'read_text', return_value='0::/executor'))
+        self.enterContext(patch.object(registered, 'checkout_binding', binding))
+        self.enterContext(patch.object(fresh, 'fresh_checkout', copy))
+        for revoke in (False, True):
+            events.clear()
+            session.entry = dict(state='starting', invocation=None, nonce='one', binding={}, paperclip_binding='bound')
+            with ExitStack() as resources:
+                with registry(), patch.object(os.path, 'samestat', return_value=True):
+                    pending = sessions.launch(journal, session, 'one', resources)
+                self.assertEqual(events, ['probe'])
+                if revoke:
+                    permitted.return_value = False
+                    with self.assertRaises(sessions.SessionError):
+                        pending()
+                    self.assertEqual(events, ['probe', 'copy'])
+                else:
+                    pending()
+                    self.assertEqual(events, ['probe', 'copy', 'recheck', 'start'])
+
     def test_reject_cross_tree_links_and_unfinished_seed(self):
         os.link(self.source / 'work', self.source.parent / 'other')
         with self.assertRaises(ValueError):
@@ -70,8 +143,15 @@ class RetryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.checkout()
         self.assertFalse(self.store.exists())
+        (self.source / 'large').write_bytes(b'x' * (fresh.SMALL_FILE + 1))
         with patch.object(fresh.os, 'copy_file_range', return_value=0):
             with self.assertRaises(ValueError):
+                self.checkout()
+        self.assertFalse((self.store / self.attempt[0] / 'ready.json').exists())
+
+    def test_short_write_on_small_file_prevents_publication(self):
+        with patch.object(fresh.os, 'write', return_value=1):
+            with self.assertRaisesRegex(ValueError, 'Short Retry write'):
                 self.checkout()
         self.assertFalse((self.store / self.attempt[0] / 'ready.json').exists())
 
