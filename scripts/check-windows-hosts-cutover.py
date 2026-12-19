@@ -9,7 +9,7 @@ import xml.etree.ElementTree as ET
 ROOT = Path(__file__).resolve().parents[1]
 SYSTEM32 = Path('/mnt/c/Windows/System32')
 KERNEL_RELEASE = Path('/proc/sys/kernel/osrelease')
-INSTALLED_BROWSER = Path('/opt/devstack/scripts/install-browser-local.sh')
+INSTALLED_BROWSER = Path('/opt/devstack/scripts/devstack-browser-local-nginx.conf')
 TASK = r'\DevStack Hosts Event Sync'
 WINDOWS_POWERSHELL = r'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
 XMLNS = '{http://schemas.microsoft.com/windows/2004/02/mit/task}'

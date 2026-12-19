@@ -84,28 +84,11 @@ saved with the project metadata. If enabled:
 
 ## Existing projects
 
-The installer and DevStack updater deliberately do not alter existing
-projects or their application secrets. For an existing Laravel project,
-edit the relevant local .env entries (back it up privately first), replacing
-the example domain:
+Open an existing project's settings and choose **Włącz pocztę** or **Wyłącz pocztę**. The first action configures the project's PHP-FPM sendmail transport and loopback SMTP in its local `.env`. Disabling restores the normal PHP pool and switches the managed SMTP configuration to Laravel's log driver. Check for configuration overrides, clear cached settings with `php artisan config:clear` and restart persistent project workers. Keep production credentials outside local test projects.
 
-```dotenv
-MAIL_MAILER=smtp
-MAIL_SCHEME=null
-MAIL_URL=null
-MAIL_HOST=127.0.0.1
-MAIL_PORT=1025
-MAIL_USERNAME=null
-MAIL_PASSWORD=null
-MAIL_ENCRYPTION=null
-MAIL_FROM_ADDRESS="hello@twoj-projekt.test"
-```
+DevStack publishes [the current CLI guide](../daemon/devstack-mail.md) as `DEVSTACK-MAIL.md` and appends a marked reference to `AGENTS.md`. **Odśwież instrukcję** refreshes a managed copy without changing SMTP settings. Disabling mail removes only the generated guide and intact reference. Existing text survives unchanged. Edited instructions and unsafe links are left alone with a warning. A signed-off user edit requires manual reconciliation.
 
-Run php artisan config:clear from that project if configuration has been
-cached, then exercise its normal mail flow. This manual setup does not change
-the DevStack metadata flag. Do not copy local-only values to production.
-For a generic existing project use SMTP explicitly; do not change the
-global sendmail path.
+Install the [Mail CLI](../extensions/devstack-tools/README.md) separately. Mailpit is a shared local inbox. Send from the project domain, generate a unique recipient per test and select the recipient, start time, expected subject and application origin. These filters prevent mixing test results. Any local user with Mailpit API access can still read the inbox.
 
 ## Maintenance
 

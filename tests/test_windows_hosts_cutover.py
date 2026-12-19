@@ -133,4 +133,4 @@ class WindowsHostsCutoverTests(unittest.TestCase):
         # exact file; check enforcement precedes lock/stage/service mutations.
         call = '"$src/scripts/check-windows-hosts-cutover.py" "$hosts_opt_in"'
         self.assertEqual(privileged.count(call), 1)
-        self.assertLess(privileged.index(call), privileged.index('executor_lock='))
+        self.assertLess(privileged.index(call), privileged.index('exec 8>'))

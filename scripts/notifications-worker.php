@@ -13,23 +13,6 @@ try {
     // Do not infer service failure from unavailable status.
 }
 try {
-    if (is_array($snapshot['instruction_results'] ?? null)) $store->observeInstructionResults($snapshot['instruction_results']);
-} catch (Throwable) {
-    // An invalid receipt does not suppress mail collection or WinRT delivery.
-}
-try {
-    if (is_array($snapshot['github_requests'] ?? null)) $store->observeGitHubRequests($snapshot['github_requests']);
-} catch (Throwable) {
-    // Keep other notification sources independent of GitHub.
-}
-try {
-    if (is_array($snapshot['native_start_refusals'] ?? null)) {
-        $store->observeNativeStartRefusals($snapshot['native_start_refusals']);
-    }
-} catch (Throwable) {
-    // Paperclip availability must not affect mail collection or local delivery.
-}
-try {
     $messages=[];
     for ($start=0;$start<200;$start+=40) {
         $page=devstack_mailpit_request('list',['start'=>(string)$start]);

@@ -45,39 +45,6 @@ class LaravelAdapterTests(unittest.TestCase):
             with self.assertRaises(AdapterError):
                 discover_starter_kits(invalid)
 
-    @patch("laravel.adapter.WORKOS_ADVISORY", "GHSA-f4x3-g53q-m249")
-    def test_workos_block_precedes_installer_and_keeps_other_choices(self):
-        from common import resolve_installer_options
-        with patch("laravel.adapter.WORKOS_ADVISORY", None):
-            stale = discover_capabilities(help_fixture())
-        kits, fields = discover_capabilities(help_fixture())
-        selected = {"auth-provider": "workos"}
-        for kit in ("vue", "livewire", "react", "svelte"):
-            with self.subTest(kit=kit):
-                with self.assertRaises(ValueError):
-                    resolve_installer_options(kit, fields, selected)
-                for provider in ("laravel", "none"):
-                    cmd = scaffold_argv("laravel", "demo", kit, choices=kits, fields=fields,
-                                        selected={"auth-provider": provider})
-                    self.assertNotIn("--workos", cmd)
-                    self.assertEqual("--no-authentication" in cmd, provider == "none")
-        with tempfile.TemporaryDirectory() as tmp:
-            home = pathlib.Path(tmp)
-            (home / "projects").mkdir()
-            adapter = LaravelAdapter(home, io.StringIO())
-            with patch.object(adapter, "installer", return_value=pathlib.Path("/fake/laravel")), \
-                 patch.object(adapter, "capabilities", return_value=stale), \
-                 patch.object(adapter, "command") as command:
-                for driver, settings in (("sqlite", {}), ("mariadb", dict(db_name="isoabc", db_user="isuabc",
-                        db_password="x" * 48, database_transport="isolated-unix"))):
-                    with self.assertRaisesRegex(AdapterError, "GHSA-f4x3-g53q-m249") as refused:
-                        adapter.scaffold("demo", "vue", driver, {**settings, "url": "https://demo.test",
-                                                                 "installer_options": selected})
-                    self.assertEqual(refused.exception.code, "workos_blocked")
-                command.assert_not_called()
-                self.assertFalse((home / "projects" / "demo").exists())
-
-    @patch("laravel.adapter.WORKOS_ADVISORY", None)
     def test_conditional_options_match_official_prompts(self):
         from common import resolve_installer_options
         kits, fields = discover_capabilities(help_fixture())
@@ -85,11 +52,12 @@ class LaravelAdapterTests(unittest.TestCase):
             return scaffold_argv("laravel", "demo", kit, choices=kits, fields=fields, selected=selected)
         self.assertEqual(resolve_installer_options("livewire", fields, {}),
                          {"auth-provider": "laravel", "livewire-components": "single-file", "teams": "no",
-                          "testing": "pest", "boost": "no", "assets": "yes"})
+                          "testing": "pest", "assets": "yes"})
         self.assertIn("--livewire-class-components", argv("livewire", {"livewire-components": "class"}))
         self.assertIn("--teams", argv("livewire", {"teams": "yes"}))
         self.assertIn("--teams", argv("react", {"teams": "yes"}))
-        self.assertIn("--workos", argv("livewire", {"auth-provider": "workos"}))
+        with self.assertRaises(AdapterError):
+            argv("livewire", {"auth-provider": "workos"})
         for kit in ("react", "svelte", "vue", "livewire"):
             with self.subTest(kit=kit):
                 command = argv(kit, {"auth-provider": "none"})
@@ -99,7 +67,7 @@ class LaravelAdapterTests(unittest.TestCase):
                 self.assertNotIn("--teams", command)
                 self.assertNotIn("--livewire-class-components", command)
                 self.assertEqual(resolve_installer_options(kit, fields, {"auth-provider": "none"}),
-                                 {"auth-provider": "none", "testing": "pest", "boost": "no", "assets": "yes"})
+                                 {"auth-provider": "none", "testing": "pest", "assets": "yes"})
                 self.assertNotIn("--no-authentication", argv(kit, {}))
                 with self.assertRaises(AdapterError):
                     argv("blank-" + kit, {})
@@ -115,7 +83,7 @@ class LaravelAdapterTests(unittest.TestCase):
             scaffold_argv("laravel", "demo", "react", choices=basic_kits,
                           fields=basic_fields, selected={"auth-provider": "workos"})
         self.assertIn("--phpunit", argv("none", {"testing": "phpunit"}))
-        self.assertIn("--boost", argv("none", {"boost": "yes"}))
+        self.assertIn("--no-boost", argv("none", {}))
         self.assertIn("--no-node", argv("none", {"assets": "no"}))
         self.assertNotIn("--npm", argv("none", {"assets": "no"}))
         for kit, selected in (
@@ -245,30 +213,6 @@ class LaravelAdapterTests(unittest.TestCase):
                 self.assertEqual(command.call_count, 2)
             self.assertFalse((home / "projects" / "demo").exists())
 
-    def test_isolated_database_uses_only_fixed_socket_and_persists_no_url_override(self):
-        settings = {"url":"https://demo.test", "db_name":"isoproj1", "db_user":"isuproj1",
-                    "db_password":"x"*48, "database_transport":"isolated-unix"}
-        values = environment_values(settings)
-        self.assertEqual((values["DB_HOST"], values["DB_SOCKET"]), ("localhost", "/run/mysqld/mysqld.sock"))
-        rewritten = rewrite_environment("DB_URL=old\nDATABASE_URL=old2\nDB_SOCKET=/ignored.sock\n", values)
-        self.assertIn("DB_URL=null\n", rewritten)
-        self.assertIn("DATABASE_URL=null\n", rewritten)
-        self.assertNotIn("/ignored.sock", rewritten)
-        self.assertEqual(rewritten.count("DB_SOCKET="), 1)
-        mail = environment_values({**settings, "local_mail":True})
-        self.assertEqual(mail["DB_SOCKET"], values["DB_SOCKET"])
-        self.assertEqual((mail["MAIL_MAILER"], mail["MAIL_HOST"], mail["MAIL_PORT"]),
-                         ("smtp", "127.0.0.1", "1025"))
-        for override in ({"db_user":"isuother"}, {"db_socket":"/tmp/alternate.sock"},
-                         {"database_transport":"tcp"}, {"local_mail":1}, {"url":"http://demo.test"},
-                         {"local_mail":True, "mail_host":"elsewhere.test"}):
-            with self.assertRaises(AdapterError):
-                environment_values({**settings, **override})
-        ordinary = environment_values({"url":"https://demo.test", "db_name":"devdemo1",
-                                       "db_user":"dsdemo1", "db_password":"x"*48})
-        self.assertEqual(ordinary["DB_HOST"], "127.0.0.1")
-        self.assertNotIn("DB_SOCKET", ordinary)
-
     def test_scaffold_passes_mariadb_settings_only_in_environment(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = pathlib.Path(tmp)
@@ -298,7 +242,7 @@ class LaravelAdapterTests(unittest.TestCase):
                 self.assertEqual(adapter.scaffold("demo", "livewire", "mariadb", settings),
                                  {"scaffolded": True, "driver": "mariadb", "webroot": "public",
                                   "installer_options": {"auth-provider": "laravel", "livewire-components": "single-file",
-                                                        "teams": "no", "testing": "pest", "boost": "no", "assets": "yes"}})
+                                                        "teams": "no", "testing": "pest", "assets": "yes"}})
             self.assertIn("--database=mariadb", calls[0][0])
             self.assertNotIn("example_token", " ".join(calls[0][0]))
             self.assertEqual(calls[0][1]["env"]["DB_PASSWORD"], "example_token")

@@ -1,4 +1,4 @@
-"""Exercise both MariaDB transports using only fresh, randomly named SQL fixtures."""
+"""Exercise system MariaDB using only fresh, randomly named SQL fixtures."""
 from contextlib import contextmanager, ExitStack
 from pathlib import Path
 import os
@@ -25,13 +25,13 @@ def grant(server, schema, user, host, privileges):
 
 
 @contextmanager
-def project(server, core, isolated, privileges):
+def project(server, core, privileges):
     slug = 'db-check-' + secrets.token_hex(10)
-    name, user = (core._isolated_db_identifiers if isolated else core.db_identifiers)(slug)
+    name, user = core.db_identifiers(slug)
     server.execute(f'CREATE DATABASE `{name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;')
     try:
-        with grant(server, name, user, 'localhost' if isolated else '127.0.0.1', privileges) as account:
-            yield db.Target(slug, secrets.token_hex(16), name, account, secrets.token_hex(16) if isolated else None)
+        with grant(server, name, user, '127.0.0.1', privileges) as account:
+            yield db.Target(slug, secrets.token_hex(16), name, account, None)
     finally:
         server.execute(f'DROP DATABASE `{name}`;')
 
@@ -86,26 +86,25 @@ def main():
         sys.exit('Use sudo python3 -ISB tests/mariadb-backup-smoke.py --disposable-schemas')
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'daemon'))
     import devstackd as core
-    from project_isolation_preflight import read_control_json
 
     os.umask(0o077)
     with ExitStack() as stack:
         owner = SimpleNamespace(pw_dir=stack.enter_context(tempfile.TemporaryDirectory()), pw_uid=0, pw_gid=0)
-        fd, _ = stack.enter_context(core._isolated_mariadb_pin())
-        private = Path(stack.enter_context(tempfile.TemporaryDirectory(dir='/run')))
-        server = db.Server(fd, core, read_control_json)
-        server.receipt = private / 'db-rehearsal.json'
-        local = stack.enter_context(project(server, core, False, 'ALL PRIVILEGES'))
-        isolated = stack.enter_context(project(server, core, True, ', '.join(core.ISOLATED_MARIADB_PRIVILEGES)))
-        for target in local, isolated:
+        server = db.Server()
+        local = stack.enter_context(project(server, core, 'ALL PRIVILEGES'))
+        other = stack.enter_context(project(server, core, 'ALL PRIVILEGES'))
+        for target in local, other:
             server.execute('CREATE TABLE sample (id INT PRIMARY KEY, payload BLOB); '
                            'INSERT INTO sample VALUES (1, 0x00FF01);', schema=target.schema, account=target.account)
+        try:
+            server.execute("SELECT * FROM sample;", schema=other.schema, account=local.account)
+        except db.Refused:
+            pass
+        else:
+            raise AssertionError('Cross-project access')
         check(server, local, owner, local.account, extended=True)
-        check(server, isolated, owner, isolated.account, extended=False, fault=True)
-        with grant(server, isolated.schema, 'own' + isolated.schema[3:], '127.0.0.1', 'ALL PRIVILEGES') as user:
-            server.validate(isolated.schema, user)
-            check(server, isolated, owner, user, extended=True)
-    print('PASS: TCP and socket, binary data, rollback, restore, owner views, triggers and routines.')
+        check(server, other, owner, other.account, extended=False, fault=True)
+        print('PASS: independent accounts, restore, checksum and rollback')
 
 
 if __name__ == '__main__':

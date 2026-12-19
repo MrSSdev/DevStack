@@ -2,28 +2,12 @@
 declare(strict_types=1);
 require_once __DIR__ . '/../security.php';
 require_once __DIR__ . '/../notifications.php';
-require_once __DIR__ . '/../paperclip-admin.php';
-require_once __DIR__ . '/../versions.php';
 
+require_once __DIR__ . '/../versions.php';
+devstack_boot();
 $path = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH);
 $path = is_string($path) ? rtrim($path, '/') ?: '/' : '/';
 $method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
-
-// A cross-site return can omit the Strict session on both the callback
-// and its redirect. Neither response should replace the panel's cookie.
-$githubCallback = $method === 'GET' && $path === DEVSTACK_GITHUB_CALLBACK;
-devstack_boot(session: str_starts_with($path, '/api/') && !$githubCallback);
-if ($githubCallback) {
-    devstack_github_cookie(null);
-    try {
-        $payload = devstack_github_callback_payload($_SERVER['REQUEST_URI'], $_COOKIE[DEVSTACK_GITHUB_COOKIE] ?? null);
-        if ($payload !== null) devstack_rpc('github_service', ['action' => 'callback', 'payload' => $payload]);
-    } catch (Throwable) {
-        // Never log a conversion code or include it in a UI response.
-    }
-    header('Location: /#/github', true, 303);
-    exit;
-}
 
 if (!str_starts_with($path, '/api/')) {
     if ($method !== 'GET' || !is_file(__DIR__ . '/index.html')) {
@@ -50,9 +34,6 @@ if (!str_starts_with($path, '/api/')) {
     $core = devstack_version_record(__DIR__ . '/../core-release.json');
     if ($core !== null && devstack_core_version($core, hash('sha256', $html))['version'] !== null) {
         header('X-DevStack-Core: ' . hash('sha256', $core));
-        if (($_SERVER['DEVSTACK_GITHUB_CALLBACK_PRIVATE'] ?? null) === '1') {
-            header('X-DevStack-GitHub-Callback: private-v1');
-        }
     }
     header('Content-Type: text/html; charset=utf-8');
     echo devstack_theme_html($html, $theme);
@@ -80,16 +61,6 @@ if ($method === 'POST') {
     }
     if (!devstack_csrf_valid($token)) {
         devstack_json(403, ['ok' => false, 'error' => 'Nieprawidłowy token CSRF. Odśwież stronę.']);
-    }
-    if ($path === '/api/paperclip/admin/recover-owner' || $path === '/api/paperclip/admin/organizations' ||
-        $path === '/api/paperclip/admin/panel' || $path === '/api/paperclip/admin/agent-setup' || $path === '/api/admin/change-password' ||
-        $path === '/api/projects/database-owner' || str_starts_with($path, '/api/github/')) {
-        if (($_SERVER['REQUEST_URI'] ?? '') !== $path || !devstack_is_panel_origin($origin)) {
-            devstack_json(403, ['ok' => false, 'error' => 'Wymagane lokalne żądanie z panelu DevStack.']);
-        }
-        if (strtolower(trim(explode(';', (string)($_SERVER['CONTENT_TYPE'] ?? ''))[0])) !== 'application/json') {
-            devstack_json(415, ['ok' => false, 'error' => 'Oczekiwano żądania JSON.']);
-        }
     }
     $body ??= devstack_body();
     if ($path === '/api/login') {
@@ -138,32 +109,10 @@ if ($method === 'POST' && DevStackNotices::postPolicy($path)===null) {
     devstack_json(404, ['ok' => false, 'error' => 'Nieznana operacja API.']);
 }
 if ($method === 'POST' && $path === '/api/admin/change-password') {
+    if (($_SERVER['REQUEST_URI'] ?? '') !== $path || !devstack_is_panel_origin($origin)) {
+        devstack_json(403, ['ok' => false, 'error' => 'Wymagany panel DevStack.']);
+    }
     devstack_change_panel_password($body);
-}
-if ($method === 'POST' && $path === '/api/projects/database-owner') {
-    // Keep both passwords out of the notification closure and error responses.
-    try {
-        devstack_project_database_owner($body, $origin);
-    } catch (Throwable) {
-        devstack_json(503, ['ok' => false, 'error' => 'Nie potwierdzono zmiany dostępu do bazy.']);
-    }
-}
-if ($method === 'POST' && $path === '/api/paperclip/admin/recover-owner') {
-    // Separate secret-bearing path: never capture the body in the ordinary
-    // notification closure or emit exception details to logs/browser.
-    try {
-        devstack_paperclip_recover_owner($body, $origin, 'devstack_json');
-    } catch (Throwable) {
-        devstack_json(503, ['ok' => false, 'error' => 'Nie potwierdzono odzyskania konta Paperclip.']);
-    }
-}
-if ($method === 'POST' && $path === '/api/paperclip/admin/panel') {
-    // An API key must never be captured by the notification closure.
-    try {
-        devstack_paperclip_panel($body, $origin, 'devstack_json');
-    } catch (Throwable) {
-        devstack_json(503, ['ok' => false, 'error' => 'Nie potwierdzono operacji Paperclip.']);
-    }
 }
 $body ??= [];
 $respond = static function(int $status, array $value, bool $executionFailed = false) use ($method,$path,$body): never {
@@ -174,123 +123,6 @@ $respond = static function(int $status, array $value, bool $executionFailed = fa
 
 // Authenticated route dispatch (guarded by notification policy).
 try {
-    if ($method === 'GET' && $path === '/api/github') {
-        devstack_github('status', [], $respond);
-    }
-    if ($method === 'GET' && preg_match('~^/api/github/project/([a-z][a-z0-9-]{1,39})$~D', $path, $match)) {
-        devstack_github('project', ['slug' => $match[1]], $respond);
-    }
-    if ($method === 'POST' && $path === '/api/github/connect') {
-        devstack_github('connect', $body, $respond);
-    }
-    if ($method === 'POST' && $path === '/api/github/disconnect') {
-        devstack_github('disconnect', $body, $respond);
-    }
-    if ($method === 'POST' && $path === '/api/github/project') {
-        devstack_github('save', $body, $respond);
-    }
-    if ($method === 'POST' && $path === '/api/github/approval') {
-        devstack_github('approval', $body, $respond);
-    }
-    if ($method === 'POST' && $path === '/api/paperclip/admin/agent-setup') {
-        devstack_paperclip_agent_setup($body, $origin, $respond);
-    }
-    if ($method === 'POST' && $path === '/api/paperclip/admin/add-qwen') {
-        devstack_paperclip_add_qwen($body, $origin, $respond);
-    }
-    if ($method === 'GET' && $path === '/api/paperclip/admin/organizations') {
-        devstack_paperclip_organizations(null, $_SERVER['HTTP_ORIGIN'] ?? null, $respond);
-    }
-    if ($method === 'POST' && $path === '/api/paperclip/admin/organizations') {
-        devstack_paperclip_organizations($body, $origin, $respond);
-    }
-    if ($method === 'GET' && $path === '/api/paperclip/admin/projects') {
-        if (!devstack_ai_admin()) $respond(403, ['ok' => false, 'error' => 'Zaloguj się hasłem administratora.']);
-        session_write_close();
-        $query = array_intersect_key($_GET, ['slug' => true, 'company' => true]);
-        $respond(200, ['ok' => true, 'result' => devstack_rpc('paperclip_admin_projects', $query)]);
-    }
-    if ($method === 'POST' && $path === '/api/paperclip/admin/projects') {
-        if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
-            $respond(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem i żądanie z panelu DevStack.']);
-        }
-        session_write_close();
-        $action = $body['action'] ?? null;
-        if (!in_array($action, ['connect', 'confirm', 'share', 'revoke', 'unlink'], true)) {
-            $respond(422, ['ok' => false, 'error' => 'Nieznana operacja Paperclip.']);
-        }
-        $result = devstack_rpc('paperclip_admin_projects', $body);
-        $state = $result['state'] ?? null;
-        if (($action === 'connect' && $state === 'approval') ||
-            ($action === 'confirm' && $state === 'confirmed') ||
-            ($state === 'confirmed' && ($result['action'] ?? null) === $action &&
-             ($result['project_id'] ?? null) === ($body['project_id'] ?? null))) {
-            $respond(200, ['ok' => true, 'result' => $result]);
-        }
-        $error = match ($state) {
-            'denied', 'connect' => 'Wymagane połączenie z kontem właściciela Paperclip.',
-            'duplicate' => 'Ten projekt Paperclip ma już inne powiązanie.',
-            'unsupported', 'ineligible' => 'Projekt lub wybrane usługi nie są gotowe.',
-            'blocked' => 'Dokończ aktywną sesję lub sprawdź lokalną blokadę.',
-            'stale' => 'Konfiguracja lub lista projektów uległa zmianie. Sprawdź aktualne dane.',
-            default => 'Nie potwierdzono operacji. Sprawdź stan projektu przed ponowieniem.',
-        };
-        $respond($state === 'stale' ? 409 : 503, ['ok' => false, 'error' => $error], true);
-    }
-    if ($method === 'GET' && $path === '/api/paperclip/admin/state') {
-        devstack_paperclip_read($respond);
-    }
-    if ($method === 'POST' && $path === '/api/paperclip/admin/stop') {
-        devstack_paperclip_stop($body, $origin, $respond);
-    }
-    if ($method === 'POST' && $path === '/api/paperclip/admin/maintenance') {
-        devstack_paperclip_maintenance($body, $origin, $respond);
-    }
-    if ($method === 'POST' && $path === '/api/paperclip/admin/mapping') {
-        devstack_paperclip_mapping($body, $origin, $respond);
-    }
-    if ($method === 'POST' && $path === '/api/paperclip/admin/access') {
-        devstack_paperclip_access($body, $origin, $respond);
-    }
-    if ($method === 'GET' && $path === '/api/qwen') {
-        if (!devstack_ai_admin()) $respond(403, ['ok' => false, 'error' => 'Zaloguj się hasłem administratora.']);
-        session_write_close();
-        $respond(200, ['ok' => true, 'result' => devstack_rpc('qwen', [])]);
-    }
-    if ($method === 'POST' && $path === '/api/qwen') {
-        if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
-            $respond(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem i żądanie z panelu DevStack.']);
-        }
-        $valid = match ($body['action'] ?? null) {
-            'stop' => count($body) === 1,
-            'start', 'remove' => count($body) === 2 && devstack_paperclip_organization_revision($body['id'] ?? null),
-            'add' => count($body) === 4 && devstack_paperclip_organization_revision($body['revision'] ?? null)
-                && is_string($body['name'] ?? null) && mb_strlen($body['name']) <= 80
-                && is_string($body['model'] ?? null) && strlen($body['model']) <= 160,
-            default => false,
-        };
-        if (!$valid) {
-            $respond(422, ['ok' => false, 'error' => 'Nieprawidłowa operacja llama.cpp.']);
-        }
-        session_write_close();
-        $respond(200, ['ok' => true, 'result' => devstack_rpc('qwen', $body)]);
-    }
-    if ($method === 'GET' && $path === '/api/ai/state') {
-        $admin = devstack_ai_admin();
-        session_write_close();
-        $state = $admin ? devstack_rpc('ai_state', []) : [
-            'agents' => [], 'admin' => false, 'sessions' => [], 'projects' => [],
-            'availability' => devstack_rpc('ai_availability', []),
-        ];
-        $respond(200, ['ok' => true, 'result' => $state]);
-    }
-    if ($method === 'POST' && in_array($path, ['/api/ai/profile', '/api/ai/stop'], true)) {
-        if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
-            $respond(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem i żądanie z panelu DevStack.']);
-        }
-        session_write_close();
-        $respond(200, ['ok' => true, 'result' => devstack_rpc('ai_' . basename($path), $body)]);
-    }
     if ($method === 'GET' && $path === '/api/versions') {
         $respond(200, ['ok' => true, 'result' => [
             'core' => devstack_core_version(devstack_version_record(__DIR__ . '/../core-release.json'),
@@ -327,53 +159,6 @@ try {
         // The fast read must not hold the PHP session lock across systemd RPC.
         session_write_close();
         $respond(200, ['ok' => true, 'result' => devstack_rpc('service_status', [])]);
-    }
-    if ($method === 'GET' && $path === '/api/extensions/project-cards') {
-        session_write_close();
-        $respond(200, ['ok' => true, 'result' => devstack_rpc('extension_project_cards', ['slot' => 'project-create'])]);
-    }
-    if ($method === 'GET' && preg_match('~^/api/extensions/project-cards/([a-z][a-z0-9-]{1,39})$~D', $path, $match)) {
-        session_write_close();
-        $respond(200, ['ok' => true, 'result' => devstack_rpc('extension_project_cards', ['slug' => $match[1]])]);
-    }
-    if ($method === 'GET' && preg_match('~^/api/extensions/project-summary/([a-z][a-z0-9-]{1,39})$~D', $path, $match)) {
-        $respond(200, ['ok' => true, 'result' => devstack_rpc('extension_summary', ['slug' => $match[1]])]);
-    }
-    if ($method === 'GET' && $path === '/api/extensions') {
-        $respond(200, ['ok' => true, 'result' => devstack_rpc('extension_navigation', [])]);
-    }
-    if ($method === 'GET' && preg_match('~^/api/extensions/([a-z][a-z0-9-]{0,39})(?:/(projects|instructions)(?:/([a-z][a-z0-9-]{0,39}))?)?$~D', $path, $match)) {
-        $data = ['extension' => $match[1]];
-        $resource = $match[2] ?? '';
-        if ($resource === 'instructions' && isset($match[3])) {
-            $data['instruction'] = $match[3];
-            if (isset($_GET['project']) || isset($_GET['card'])) {
-                $projectId = $_GET['project'] ?? '';
-                $card = $_GET['card'] ?? '';
-                if (!is_string($projectId) || !preg_match('~^[0-9a-f]{32}$~D', $projectId) ||
-                    !is_string($card) || !preg_match('~^[a-z][a-z0-9-]{0,39}$~D', $card)) {
-                    throw new InvalidArgumentException('Nieprawidłowy kontekst instrukcji.');
-                }
-                $data['project'] = $projectId;
-                $data['card'] = $card;
-            }
-            $operation = 'extension_preview';
-        } elseif ($resource === 'projects' && !isset($match[3])) {
-            $offset = $_GET['offset'] ?? '0';
-            if (!is_string($offset) || !preg_match('~^[0-9]{1,6}$~D', $offset)) {
-                throw new InvalidArgumentException('Nieprawidłowa strona projektów.');
-            }
-            $data['offset'] = (int) $offset;
-            $operation = 'extension_projects';
-        } elseif ($resource === '') {
-            $operation = 'extension_detail';
-        } else {
-            throw new InvalidArgumentException('Nieznany zasób rozszerzenia.');
-        }
-        $respond(200, ['ok' => true, 'result' => devstack_rpc($operation, $data)]);
-    }
-    if ($method === 'POST' && $path === '/api/extensions/instructions') {
-        $respond(200, ['ok' => true, 'result' => devstack_rpc('extension_operation', $body)]);
     }
     if ($method === 'GET' && $path === '/api/state') {
         $state=devstack_rpc('status', []);
@@ -506,17 +291,24 @@ try {
         ])]);
     }
     if ($method === 'GET' && preg_match('~^/api/projects/local-git/([a-z][a-z0-9-]{1,39})$~D', $path, $match)) {
-        if (!devstack_ai_admin()) $respond(403, ['ok' => false, 'error' => 'Zaloguj się hasłem administratora.']);
+        if (!devstack_credential_admin()) $respond(403, ['ok' => false, 'error' => 'Zaloguj się hasłem administratora.']);
         $respond(200, ['ok' => true, 'result' => devstack_rpc('local_git_status', ['slug' => $match[1]])]);
     }
     if ($method === 'POST' && $path === '/api/projects/local-git') {
-        if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
+        if (!devstack_credential_admin() || !devstack_is_panel_origin($origin)) {
             $respond(403, ['ok' => false, 'error' => 'Konfiguracja Git wymaga logowania hasłem z panelu DevStack.']);
         }
         if (count($body) !== 2 || !is_string($body['slug'] ?? null) || !is_string($body['revision'] ?? null)) {
             throw new InvalidArgumentException('Odśwież stan projektu.');
         }
         $respond(200, ['ok' => true, 'result' => devstack_rpc('initialize_local_git', $body)]);
+    }
+    if ($method === 'POST' && $path === '/api/projects/mail') {
+        if (!devstack_is_panel_origin($origin) || count($body) !== 2 ||
+            !is_string($body['slug'] ?? null) || !is_bool($body['enabled'] ?? null)) {
+            throw new InvalidArgumentException('Sprawdź ustawienia poczty.');
+        }
+        $respond(200, ['ok' => true, 'result' => devstack_rpc('set_project_mail', $body)]);
     }
     if ($method === 'POST' && $path === '/api/projects') {
         $engine = $body['engine'] ?? 'none';
@@ -526,56 +318,16 @@ try {
         if ($engine !== 'none' && !devstack_engine_access_allowed()) {
             $respond(403, ['ok' => false, 'error' => 'Instalatory wymagają logowania lub jednorazowej zgody administratora na pracę bez hasła.']);
         }
-        $transport = [];
-        if (array_key_exists('local_git', $body)) {
-            if (!is_bool($body['local_git'])) throw new InvalidArgumentException('Nieprawidłowy wybór Git.');
-            if ($body['local_git']) {
-                if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
-                    $respond(403, ['ok' => false, 'error' => 'Konfiguracja Git wymaga logowania hasłem z panelu DevStack.']);
-                }
-                $transport['local_git'] = true;
-            }
-        }
-        if (array_key_exists('github', $body)) {
-            $choice = $body['github'];
-            if (!isset($transport['local_git']) || !$choice instanceof stdClass ||
-                count((array)$choice) !== 2 ||
-                !devstack_github_valid_input('save', ['slug' => $body['slug'] ?? null] + (array)$choice) ||
-                empty($choice->repositories)) {
-                throw new InvalidArgumentException('Sprawdź wybór repozytoriów GitHub.');
-            }
-            $transport['github'] = $choice;
-        }
-        if (array_key_exists('paperclip', $body)) {
-            if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
-                $respond(403, ['ok' => false, 'error' => 'Udostępnianie wymaga logowania hasłem z panelu DevStack.']);
-            }
-            $transport['paperclip'] = $body['paperclip'];
-        }
-        $database = array_key_exists('database', $body) ? $body['database'] : false;
-        if (!is_bool($database) && !in_array($database, ['none', 'sqlite', 'mariadb'], true)) {
-            $respond(422, ['ok' => false, 'error' => 'Nieprawidłowy wybór bazy danych.']);
-        }
-        if (($database === 'mariadb' || $database === true) &&
-            ($engine !== 'laravel' || ($body['https'] ?? true) !== true)) {
-            $respond(422, ['ok' => false, 'error' => 'MariaDB wymaga Laravel z włączonym HTTPS i izolacją PHP.']);
-        }
-        // Old clients explicitly requested a socket. New clients only
-        // select the database and let Core determine its transport.
-        if (array_key_exists('database_transport', $body)) {
-            if ($body['database_transport'] !== 'isolated-unix' || $engine !== 'laravel' ||
-                $database !== true || ($body['https'] ?? false) !== true) {
-                $respond(422, ['ok' => false, 'error' => 'Nieprawidłowa konfiguracja bazy danych.']);
-            }
-            $transport['database_transport'] = 'isolated-unix';
+        if (($body['local_git'] ?? false) && (!devstack_credential_admin() || !devstack_is_panel_origin($origin))) {
+            $respond(403, ['ok' => false, 'error' => 'Konfiguracja Git wymaga logowania hasłem.']);
         }
         $respond(200, ['ok' => true, 'result' => devstack_rpc('create', [
-            ...$transport,
+            'local_git' => $body['local_git'] ?? false,
             'slug' => $body['slug'] ?? null,
             'name' => $body['name'] ?? null,
             'domain' => $body['domain'] ?? null,
             'webroot' => $body['webroot'] ?? null,
-            'database' => $database,
+            'database' => $body['database'] ?? false,
             'https' => $body['https'] ?? true,
             'local_mail' => $body['local_mail'] ?? false,
             'engine' => $engine,
@@ -592,20 +344,20 @@ try {
     }
     if ($method === 'POST' && $path === '/api/projects/delete') {
         $deleteFiles = ($body['delete_files'] ?? false) === true;
-        $withRevision = array_key_exists('deletion_revision', $body);
         if (array_diff(array_keys($body), ['slug', 'confirmation', 'delete_database', 'deletion_revision', 'delete_files', 'confirm_files']) ||
             !is_string($body['slug'] ?? null) ||
             !is_string($body['confirmation'] ?? null) ||
             !is_bool($body['delete_database'] ?? null) ||
-            ($withRevision && (!is_string($body['deletion_revision']) || !preg_match('~^[0-9a-f]{64}$~D', $body['deletion_revision']))) ||
+            !is_string($body['deletion_revision'] ?? null) || !preg_match('~^[0-9a-f]{64}$~D', $body['deletion_revision']) ||
             (array_key_exists('delete_files', $body) && !is_bool($body['delete_files'])) ||
-            ($deleteFiles && (!$withRevision || ($body['confirm_files'] ?? null) !== $body['slug'])) ||
+            ($deleteFiles && ($body['confirm_files'] ?? null) !== $body['slug']) ||
             (!$deleteFiles && array_key_exists('confirm_files', $body))) {
             $respond(422, ['ok' => false, 'error' => 'Nieprawidłowe dane usuwania projektu.']);
         }
-        if ($deleteFiles && (!devstack_ai_admin() || !devstack_is_panel_origin($origin))) {
+        if ($deleteFiles && (!devstack_credential_admin() || !devstack_is_panel_origin($origin))) {
             $respond(403, ['ok' => false, 'error' => 'Usunięcie plików wymaga logowania hasłem z panelu DevStack.']);
         }
+        if (!$deleteFiles) unset($body['delete_files']);
         $respond(200, ['ok' => true, 'result' => devstack_rpc('delete_project', $body)]);
     }
     if ($method === 'POST' && $path === '/api/reveal') {

@@ -11,9 +11,6 @@ import tempfile
 from typing import Any, TextIO
 
 PACKAGE = "laravel/installer"
-# The official dev-workos branches currently require ^0.6.0. The first
-# patched release is 0.7.0. Remove this guard only after upstream review.
-WORKOS_ADVISORY = "GHSA-f4x3-g53q-m249"
 SLUG = re.compile(r"[a-z][a-z0-9-]{1,39}\Z")
 VERSION = re.compile(r"v?[0-9]+\.[0-9]+\.[0-9]+\Z")
 DB_IDENT = re.compile(r"[a-z0-9_]{1,64}\Z")
@@ -137,8 +134,7 @@ def discover_capabilities(raw: str) -> tuple[dict[str, dict[str, Any]], list[dic
     auth_choices = [("laravel", "Wbudowane Laravel")]
     if available("no-authentication"):
         auth_choices.append(("none", "Bez logowania"))
-    if available("workos") and not WORKOS_ADVISORY:
-        auth_choices.append(("workos", "WorkOS (wymaga konta)"))
+    # WorkOS starter removed pending GHSA-f4x3-g53q-m249.
     if authenticated and len(auth_choices) > 1:
         field("auth-provider", "Logowanie w aplikacji", "laravel",
               auth_choices, authenticated)
@@ -154,8 +150,6 @@ def discover_capabilities(raw: str) -> tuple[dict[str, dict[str, Any]], list[dic
               [("no", "Nie"), ("yes", "Tak")], authenticated, team_when)
     if available("phpunit") and available("pest"):
         field("testing", "Framework testów", "pest", [("pest", "Pest"), ("phpunit", "PHPUnit")])
-    if available("boost") and available("no-boost"):
-        field("boost", "Laravel Boost", "no", [("no", "Nie"), ("yes", "Tak — wsparcie AI")])
     if available("no-node") and available("npm"):
         field("assets", "Instalacja i budowanie zasobów npm", "yes",
               [("yes", "Tak — przygotuj aplikację"), ("no", "Nie — zbuduję samodzielnie")])
@@ -176,10 +170,6 @@ def scaffold_argv(installer: str, slug: str, kit: str, driver: str = "sqlite",
         raise AdapterError("Starter kit is unavailable in the installed Laravel version.", "starter_kit_unavailable")
     if driver not in ("sqlite", "mariadb"):
         raise AdapterError("Unsupported Laravel database driver.")
-    if WORKOS_ADVISORY and isinstance(selected, dict) and selected.get("auth-provider") == "workos":
-        # Reject direct worker calls and stale capabilities before running
-        # the installer, even when the CLI still advertises --workos.
-        raise AdapterError(f"WorkOS starter blocked by {WORKOS_ADVISORY}.", "workos_blocked")
     try:
         options = resolve_installer_options(kit, fields or [], {} if selected is None else selected)
     except ValueError:
@@ -188,12 +178,10 @@ def scaffold_argv(installer: str, slug: str, kit: str, driver: str = "sqlite",
             "--database=" + driver,
             "--phpunit" if options.get("testing") == "phpunit" else "--pest",
             "--no-node" if options.get("assets") == "no" else "--npm",
-            "--boost" if options.get("boost") == "yes" else "--no-boost",
+            "--no-boost",
             *choices[kit]["flags"]]
     if options.get("auth-provider") == "none":
         args.append("--no-authentication")
-    elif options.get("auth-provider") == "workos":
-        args.append("--workos")
     if options.get("livewire-components") == "class":
         args.append("--livewire-class-components")
     if options.get("teams") == "yes":
@@ -233,14 +221,8 @@ def rewrite_environment(original: str, values: dict[str, str]) -> str:
 def environment_values(settings: Any) -> dict[str, str]:
     if not isinstance(settings, dict) or not isinstance(settings.get("url"), str) or not URL.fullmatch(settings["url"]):
         raise AdapterError("Invalid application URL.")
-    keys = set(settings) - {"local_mail"}
-    database_keys = {"url", "db_name", "db_user", "db_password"}
-    if keys not in ({"url"}, database_keys, database_keys | {"database_transport"}):
+    if set(settings) - {"local_mail"} not in ({"url"}, {"url", "db_name", "db_user", "db_password"}):
         raise AdapterError("Invalid application configuration.")
-    isolated_db = "database_transport" in settings
-    if isolated_db and (settings["database_transport"] != "isolated-unix"
-                        or not settings["url"].startswith("https://")):
-        raise AdapterError("Invalid isolated database configuration.")
     local_mail = settings.get("local_mail", False)
     if not isinstance(local_mail, bool):
         raise AdapterError("Invalid local mail option.")
@@ -255,16 +237,9 @@ def environment_values(settings: Any) -> dict[str, str]:
         for key, pattern in (("db_name", DB_IDENT), ("db_user", DB_IDENT), ("db_password", DB_SECRET)):
             if not isinstance(settings.get(key), str) or not pattern.fullmatch(settings[key]):
                 raise AdapterError("Invalid database configuration.")
-        values.update(DB_CONNECTION="mariadb", DB_HOST="127.0.0.1", DB_PORT="3306",
+        values.update(DB_URL="null", DATABASE_URL="null", DB_SOCKET="null", DB_CONNECTION="mariadb", DB_HOST="127.0.0.1", DB_PORT="3306",
                       DB_DATABASE=settings["db_name"], DB_USERNAME=settings["db_user"],
                       DB_PASSWORD=settings["db_password"])
-        if isolated_db:
-            if not (re.fullmatch(r"iso[a-z0-9]{1,29}", settings["db_name"])
-                    and settings["db_user"] == "isu" + settings["db_name"][3:]):
-                raise AdapterError("Invalid isolated database configuration.")
-            # Use only the verified socket. Override stale dotenv URL defaults.
-            values.update(DB_HOST="localhost", DB_SOCKET="/run/mysqld/mysqld.sock",
-                          DB_URL="null", DATABASE_URL="null")
     return values
 
 
@@ -420,10 +395,6 @@ class LaravelAdapter:
         # Composer step failed. Check requested feature dependencies without
         # re-running Composer or changing the generated application.
         expected = {"phpunit/phpunit" if "--phpunit" in argv else "pestphp/pest"}
-        if "--boost" in argv:
-            expected.add("laravel/boost")
-        if "--workos" in argv:
-            expected.add("laravel/workos")
         try:
             lock = root / "composer.lock"
             if lock.is_symlink() or lock.stat().st_size > 8 * 1024 * 1024:
@@ -455,8 +426,6 @@ class LaravelAdapter:
                   "installer_options": resolve_installer_options(kit, fields, selected)}
         if local_mail:
             result["local_mail"] = True
-        if settings.get("database_transport") == "isolated-unix":
-            result["database_transport"] = "isolated-unix"
         return result
 
     def configure(self, slug: str, settings: dict[str, Any]) -> dict[str, Any]:

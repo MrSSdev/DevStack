@@ -9,7 +9,7 @@ import ts from 'typescript'
 // Node 20/22 build or when native type stripping is disabled).
 const clientSource=readFileSync(new URL('../src/lib/notification-client.ts',import.meta.url),'utf8')
 const compiled=ts.transpileModule(clientSource,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText
-const { notificationClickId, notificationRouteHash, notificationProjectNotice, githubNoticeTarget, protocolLaunchHash, readNoticeOnClose, notificationClient, notificationDismissed } =
+const { notificationClickId, notificationRouteHash, protocolLaunchHash, readNoticeOnClose, notificationClient, notificationDismissed } =
   await import('data:text/javascript;base64,'+Buffer.from(compiled).toString('base64'))
 
 const base='https://devstack.test'
@@ -18,12 +18,12 @@ const id='mail-'+mailId
 const route='/#/mail/'+mailId
 const source=readFileSync(new URL('../public/sw.js',import.meta.url),'utf8')
 
-function worker(existing=false, origin=base){
+function worker(existing=false){
   const listeners=new Map()
   const calls=[]
-  const client={url:origin+'/#/dashboard',navigate:async url=>{calls.push(['navigate',url]);return client},focus:async()=>calls.push(['focus'])}
+  const client={url:base+'/#/dashboard',navigate:async url=>{calls.push(['navigate',url]);return client},focus:async()=>calls.push(['focus'])}
   const self={
-    location:{origin},navigator:{},
+    location:{origin:base},navigator:{},
     registration:{showNotification:async(title,options)=>calls.push(['show',title,options])},
     clients:{matchAll:async()=>existing?[client]:[],openWindow:async url=>calls.push(['open',url])},
     addEventListener:(type,handler)=>listeners.set(type,handler)
@@ -51,13 +51,6 @@ test('existing window is focused and older notifications recover the ID from the
   assert.deepEqual(w.calls,[['navigate',base+route+'?notice='+id],['focus']])
 })
 
-test('a .local PWA opens its own HTTPS origin without targeting the private legacy host',async()=>{
-  const origin='https://devstack.local'
-  const w=worker(true,origin)
-  await w.dispatch('notificationclick',{notification:{data:{route,id},close(){}}})
-  assert.deepEqual(w.calls,[['navigate',origin+route+'?notice='+id],['focus']])
-})
-
 test('invalid routes and IDs never navigate outside DevStack or create a read marker',async()=>{
   const w=worker()
   await w.dispatch('notificationclick',{notification:{tag:'devstack-invalid',data:{route:'https://evil.invalid/',id:'invalid'},close(){}}})
@@ -72,45 +65,6 @@ test('fragment parser keeps the normal route and validates the complete journal 
   assert.equal(notificationClickId('#/unknown?notice='+id),undefined)
   assert.equal(notificationClickId(hash+'&other=1'),undefined)
   assert.equal(notificationClickId('#/mail/'+mailId),undefined)
-})
-
-test('Windows project clicks resolve only the matching authenticated approval notice while the marker is current',()=>{
-  const opened='op-'+'a'.repeat(32),other='op-'+'b'.repeat(32)
-  const hash='#/projects?notice='+opened
-  const item={id:opened,category:'project',kind:'info',route:'/#/project/site-docs'}
-  const unrelated={...item,id:other,route:'/#/project/other'}
-  assert.equal(notificationProjectNotice(opened,[unrelated,item],hash),item)
-  for(const rows of [[],[unrelated],[item,item],[{...item,category:'mail'}],[{...item,kind:'success'}],
-    ...['/#/projects','/#/project/../other','/#/project/site?x=1','https://example.invalid/'].map(route=>[{...item,route}])]){
-    assert.equal(notificationProjectNotice(opened,rows,hash),undefined)
-  }
-  for(const next of ['#/projects','#/settings','#/projects?notice='+other,'#/project/other?notice='+opened,hash+'&x=1']){
-    assert.equal(notificationProjectNotice(opened,[item],next),undefined)
-  }
-})
-
-test('Windows only opens the Paperclip panel for a matching authenticated start refusal',()=>{
-  const opened='op-'+'f'.repeat(32),hash='#/projects?notice='+opened
-  const item={id:opened,section:'paperclip',category:'project',kind:'error',route:'/#/extensions/local-ai'}
-  assert.equal(notificationProjectNotice(opened,[item],hash),item)
-  assert.equal(githubNoticeTarget(item),undefined)
-  for(const change of [{kind:'info'},{section:undefined},{category:'service'},{route:'/#/extensions/github'},
-    {route:'https://example.invalid'},{id:'op-'+'e'.repeat(32)}]){
-    assert.equal(notificationProjectNotice(opened,[{...item,...change}],hash),undefined)
-  }
-  assert.equal(notificationProjectNotice(opened,[item,item],hash),undefined)
-  assert.equal(notificationProjectNotice(opened,[item],'#/settings?notice='+opened),undefined)
-})
-
-test('only the authenticated GitHub event targets the section, including Windows PWA clicks',()=>{
-  const opened='op-'+'c'.repeat(32)
-  const item={id:opened,category:'project',kind:'info',section:'github',route:'/#/project/site-docs'}
-  const hash=protocolLaunchHash('#/protocol?uri='+encodeURIComponent('web+devstack://open/projects?notice='+opened))
-  assert.deepEqual(githubNoticeTarget(notificationProjectNotice(opened,[item],hash)),{slug:'site-docs',id:opened})
-  for(const change of [{section:undefined},{section:'browser'},{category:'service'},{kind:'success'},
-    {id:'job-'+'c'.repeat(32)},{route:'/#/projects'},{route:'/#/project/other?github'},{route:'https://example.com/'}]){
-    assert.equal(githubNoticeTarget({...item,...change}),undefined)
-  }
 })
 
 test('manifest protocol launches normalize to the existing route and exact journal marker',()=>{

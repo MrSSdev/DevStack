@@ -25,7 +25,9 @@ if [[ "$DEV_HOME" != "/home/$DEV_USER" || ! -d "$DEV_HOME/projects" ]]; then
   echo 'Expected ~/projects under /home/<user>. Run scripts/preflight.sh.' >&2
   exit 1
 fi
-if [[ -e /etc/devstack/server.json || -e /etc/nginx/sites-available/devstack-manager.conf || -e /etc/systemd/system/devstackd.service ]]; then
+if [[ -e /opt/devstack || -L /opt/devstack || -e /var/lib/devstack/projects.json ||
+      -e /etc/devstack/server.json || -e /etc/nginx/sites-available/devstack-browser-local.conf ||
+      -e /etc/php/8.5/fpm/pool.d/devstack-manager.conf || -e /etc/systemd/system/devstackd.service ]]; then
   echo 'Existing DevStack installation found. Installer refuses overwrite.' >&2
   exit 1
 fi
@@ -39,7 +41,7 @@ if ! command -v systemctl >/dev/null || [[ "$(ps -p 1 -o comm=)" != systemd ]]; 
 fi
 printf '[1/8] Installing official Ubuntu prerequisites...\n'
 apt-get update
-packages=(nginx php8.5-cli php8.5-fpm php8.5-mysql php8.5-redis php8.5-xml php8.5-sqlite3 php8.5-mbstring mkcert acl python3 ca-certificates libnss3-tools)
+packages=(composer git nginx php8.5-cli php8.5-fpm php8.5-mysql php8.5-redis php8.5-xml php8.5-sqlite3 php8.5-mbstring mkcert acl python3 ca-certificates libnss3-tools)
 if [[ "$project_services" -eq 1 ]]; then
   packages+=(mariadb-server redis-server)
 fi
@@ -66,10 +68,10 @@ cat > /etc/devstack/server.json <<CONFIG
 CONFIG
 chmod 0600 /etc/devstack/server.json
 printf '[3/8] Generating a new local mkcert CA and TLS certificate...\n'
-CAROOT=/var/lib/devstack/ca mkcert -cert-file /etc/devstack/certs/devstack.pem -key-file /etc/devstack/certs/devstack-key.pem devstack.test
-chmod 0600 /etc/devstack/certs/devstack-key.pem /var/lib/devstack/ca/rootCA-key.pem
-chmod 0644 /etc/devstack/certs/devstack.pem /var/lib/devstack/ca/rootCA.pem
-printf '[4/8] Installing isolated PHP-FPM pool...\n'
+CAROOT=/var/lib/devstack/ca mkcert -cert-file /etc/devstack/certs/devstack.local.pem -key-file /etc/devstack/certs/devstack.local-key.pem devstack.local
+chmod 0600 /etc/devstack/certs/devstack.local-key.pem /var/lib/devstack/ca/rootCA-key.pem
+chmod 0644 /etc/devstack/certs/devstack.local.pem /var/lib/devstack/ca/rootCA.pem
+printf '[4/8] Installing panel PHP-FPM pool...\n'
 cat > /etc/php/8.5/fpm/pool.d/devstack-manager.conf <<'FPM'
 [devstack-manager]
 user = devstackweb
@@ -89,45 +91,8 @@ php_admin_value[display_errors] = Off
 php_admin_value[log_errors] = On
 FPM
 printf '[5/8] Creating loopback-only Nginx vhost...\n'
-cat > /etc/nginx/sites-available/devstack-manager.conf <<'NGINX'
-server {
-    listen 127.0.0.1:80;
-    server_name devstack.test;
-    return 404; # DevStack browser is devstack.local
-}
-server {
-    listen 127.0.0.1:443 ssl;
-    server_name devstack.test;
-    # DevStack private Runner transport; not a browser panel.
-    if ($ssl_server_name != devstack.test) { return 421; }
-    if ($http_host != devstack.test) { return 421; }
-    if ($uri !~ "^/api/runner/v1/connect/[0-9a-f-]{36}$") { return 404; }
-    ssl_certificate /etc/devstack/certs/devstack.pem;
-    ssl_certificate_key /etc/devstack/certs/devstack-key.pem;
-    ssl_protocols TLSv1.2 TLSv1.3;
-    server_tokens off;
-    root /opt/devstack/public;
-    index index.php;
-    client_max_body_size 32k;
-    add_header X-Content-Type-Options nosniff always;
-    add_header Referrer-Policy no-referrer always;
-    location /assets/ {
-        try_files $uri =404;
-        access_log off;
-        expires 1h;
-    }
-    location / {
-        try_files $uri /index.php$is_args$args;
-    }
-    location ~ ^/index\.php$ {
-        include snippets/fastcgi-php.conf;
-        fastcgi_pass unix:/run/php/devstack-manager.sock;
-    }
-    location ~ \.php$ { return 404; }
-    location ~ /\. { deny all; }
-}
-NGINX
-ln -s /etc/nginx/sites-available/devstack-manager.conf /etc/nginx/sites-enabled/devstack-manager.conf
+install -m 0644 /opt/devstack/scripts/devstack-browser-local-nginx.conf /etc/nginx/sites-available/devstack-browser-local.conf
+ln -s /etc/nginx/sites-available/devstack-browser-local.conf /etc/nginx/sites-enabled/devstack-browser-local.conf
 printf '[6/8] Installing restricted systemd helper...\n'
 install -m 0644 -o root -g root /opt/devstack/scripts/devstackd.service /etc/systemd/system/devstackd.service
 printf '[7/8] Select local panel authentication (password is recommended)...\n'
@@ -160,9 +125,7 @@ if [[ "$project_services" -eq 1 ]]; then
     systemctl --no-pager is-active "$service"
   done
 fi
-printf '[browser] Provisioning the default local HTTPS panel with the existing CA...\n'
-/bin/bash /opt/devstack/scripts/install-browser-local.sh
 /usr/bin/python3 -I -S /opt/devstack/scripts/core-release.py check-dashboard /opt/devstack
 printf '\nDevStack browser: https://devstack.local (after normal Windows setup).\n'
-printf 'Run windows/setup-windows.ps1 as Windows Administrator. The protected Runner retains devstack.test.\n'
+printf 'Run windows/setup-windows.ps1 as Windows Administrator.\n'
 printf 'Protect /var/lib/devstack/ca/rootCA-key.pem and all secret/state files.\n'

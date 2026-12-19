@@ -3,63 +3,45 @@ name: DevStack browser and real mailbox
 on:
   push:
     branches: [test/windows-local-notifications]
+  pull_request:
+    branches: [main]
+    paths:
+      - 'frontend/**'
+      - 'backend/**'
+      - 'daemon/**'
+      - 'scripts/install.sh'
+      - 'scripts/apply-update.sh'
+      - 'scripts/update.sh'
+      - 'scripts/devstack-notifications.service'
+      - 'scripts/devstack-notifications.timer'
+      - 'scripts/notifications-worker.php'
+      - 'scripts/install-mailpit.sh'
+      - 'tests/browser-smoke.py'
+      - 'tests/windows-notification-systemd-smoke.py'
+      - '.github/workflows/browser.yml'
   workflow_dispatch:
-  workflow_call:
-    inputs:
-      tools_only:
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: browser-${{ github.ref }}-${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/main-dot') && github.sha || 'latest' }}
+  group: browser-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  frontend:
-    name: Build browser fixture
-    runs-on: ubuntu-24.04
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-      - name: Build production UI
-        working-directory: frontend
-        run: npm ci --no-audit --no-fund && npm test && npm run build
-      - uses: actions/upload-artifact@v4
-        with:
-          name: devstack-browser-ui
-          path: |
-            backend/public/
-            backend/core-build.json
-          if-no-files-found: error
-          retention-days: 1
-
   browser:
     name: Installed stack, Chromium (${{ matrix.group }})
-    needs: frontend
-    runs-on: ${{ matrix.group == 'isolated-mariadb' && 'ubuntu-26.04' || 'ubuntu-24.04' }}
-    timeout-minutes: 18
     strategy:
       fail-fast: false
       matrix:
-        group: ${{ fromJSON(inputs.tools_only && '["tools"]' || '["tools","projects","mail","pwa","notifications","platform","isolated-mariadb"]') }}
+        group: [projects, mail, pwa, notifications, platform]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: devstack-browser-ui
-          path: backend
       - uses: shivammathur/setup-php@v2
-        if: matrix.group != 'isolated-mariadb'
         with:
           php-version: '8.5'
           coverage: none
@@ -67,33 +49,21 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+      - name: Build production UI
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund && npm test && npm run build
       - name: Install real stack in the disposable runner
         run: |
-          if [[ '${{ matrix.group }}' != isolated-mariadb ]]; then
-            sudo add-apt-repository -y ppa:ondrej/php
-          fi
-          # Hosted runner images may relax /opt for preinstalled developer SDKs.
-          # The disposable product fixture uses standard protected /opt.
-          stat -c 'Fixture /opt: uid=%u mode=%a type=%F' /opt
-          test "$(stat -c %u /opt)" = 0
-          test ! -L /opt
+          # The product targets Ubuntu 26.04. The 24.04 CI image needs the
+          # upstream PHP packaging repository for the same 8.5 FPM packages.
+          sudo add-apt-repository -y ppa:ondrej/php
+          test "$(stat -c %u /opt)" = 0 && test ! -L /opt
           sudo chmod go-w /opt
           mkdir -p "$HOME/projects"
-          if [[ '${{ matrix.group }}' == isolated-mariadb ]]; then
-            . /etc/os-release
-            [[ $ID == ubuntu && $VERSION_ID == 26.04 && $(dpkg --print-architecture) == amd64 ]]
-            # Full install provides stock PHP 8.5 CLI/FPM, MySQL, MariaDB and NSS tools.
-            printf '2\nDISABLE\n' | sudo bash scripts/install.sh
-            sudo apt-get install -y --no-install-recommends \
-              composer php8.5-bcmath php8.5-curl php8.5-intl php8.5-zip python3-venv
-          else
-            printf '2\nDISABLE\n' | sudo bash tests/noble-fixture-apt.sh bash scripts/install.sh
-          fi
+          printf '2\nDISABLE\n' | sudo bash scripts/install.sh
           sudo bash scripts/install-mailpit.sh
           composer global require laravel/installer:^5.33 --no-interaction --no-progress
-          if [[ '${{ matrix.group }}' != isolated-mariadb ]]; then
-            sudo bash tests/noble-fixture-apt.sh apt-get install -y libnss3-tools
-          fi
+          sudo apt-get install -y libnss3-tools
           echo '127.0.0.1 devstack.local' | sudo tee -a /etc/hosts
           sudo cp /var/lib/devstack/ca/rootCA.pem /usr/local/share/ca-certificates/devstack-browser.crt
           sudo update-ca-certificates
@@ -109,55 +79,7 @@ jobs:
           with open(os.environ['GITHUB_ENV'], 'a') as f:
               f.write('DEVSTACK_E2E_PASSWORD=' + password + '\n')
           PY
-      - name: Make the stock Node toolchain visible to the installed Laravel worker
-        if: matrix.group == 'isolated-mariadb'
-        run: |
-          set -euo pipefail
-          # setup-node changes Actions step PATH, not the installed systemd worker PATH.
-          # Reuse the official pair in the configured developer's normal tool directory.
-          node_bin="$(dirname "$(command -v node)")"
-          case "$node_bin" in "${RUNNER_TOOL_CACHE%/}"/node/24.*/x64/bin) ;; *) exit 1 ;; esac
-          test "$(command -v npm)" = "$node_bin/npm"
-          test -x "$node_bin/node" && test -x "$node_bin/npm"
-          mkdir -p "$HOME/.local/bin"
-          for tool in node npm; do
-            test ! -e "$HOME/.local/bin/$tool" && test ! -L "$HOME/.local/bin/$tool"
-            ln -s -- "$node_bin/$tool" "$HOME/.local/bin/$tool"
-          done
-          sudo systemd-run --quiet --wait --pipe --collect --uid="$(id -un)" \
-            --working-directory="$HOME" --setenv="HOME=$HOME" \
-            --setenv="PATH=$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin" \
-            --property=NoNewPrivileges=yes --property=ProtectSystem=strict \
-            --property="ReadWritePaths=$HOME" \
-            /usr/bin/python3 -I -c 'import re, shutil, subprocess
-          from pathlib import Path
-          for name, pattern in (("node", r"v24\.\d+\.\d+"), ("npm", r"\d+\.\d+\.\d+")):
-              tool = str(Path.home() / ".local/bin" / name)
-              assert shutil.which(name) == tool
-              version = subprocess.check_output([tool, "--version"], text=True).strip()
-              assert re.fullmatch(pattern, version), (name, version)
-              if name == "npm":
-                  assert int(version.split(".")[0]) >= 11, (name, version)
-              print(name, version)'
-      - name: Use the reviewed Bubblewrap package for the disposable isolated MariaDB site
-        if: matrix.group == 'isolated-mariadb'
-        run: |
-          set -euo pipefail
-          source tests/fixtures/paperclip-pc01/executor-ci-dependencies.sh
-          sudo apt-get -y --no-remove install --no-install-recommends \
-            ubuntu-keyring debian-keyring distro-info-data libdistro-info-perl \
-            build-essential debhelper devscripts fakeroot bash-completion docbook-xml \
-            docbook-xsl libcap-dev libcap2-bin libipc-run-perl libselinux-dev \
-            meson perl pkgconf xsltproc libseccomp2
-          work=$(mktemp -d "$RUNNER_TEMP/isolated-mariadb.XXXXXXXX")
-          build_ci_bwrap "$work"
-          sudo apt-get -y --no-remove install "$work/bubblewrap_${ci_bwrap_version}_amd64.deb"
-          test "$(stat -c '%a %u %g' /usr/bin/bwrap)" = '755 0 0'
-          test -z "$(getcap /usr/bin/bwrap)"
-          test "$(/usr/bin/bwrap --version)" = 'bubblewrap 0.13.1'
-          systemctl is-active --quiet mariadb.service
       - name: Verify legacy web-state permissions during a real update
-        if: matrix.group == 'platform'
         run: |
           sudo systemctl stop devstack-notifications.timer
           sudo systemctl stop devstack-notifications.service
@@ -188,126 +110,18 @@ jobs:
         run: |
           python3 -m venv /tmp/devstack-browser-venv
           /tmp/devstack-browser-venv/bin/pip install playwright==1.60.0
-          if [[ '${{ matrix.group }}' == isolated-mariadb ]]; then
-            chrome="$(command -v google-chrome)"
-            "$chrome" --version
-            printf 'DEVSTACK_CHROMIUM=%s\n' "$chrome" >> "$GITHUB_ENV"
-          else
-            /tmp/devstack-browser-venv/bin/python -m playwright install --with-deps chromium
-          fi
-      - name: Verify declarative Tools UI and instruction lifecycle on the installed stack
-        if: matrix.group == 'tools'
+          /tmp/devstack-browser-venv/bin/python -m playwright install --with-deps chromium
+      - name: Exercise actual HTTPS, PHP, helper, services and Mailpit
         env:
           DEVSTACK_E2E_ISOLATED: '1'
           NODE_EXTRA_CA_CERTS: /usr/local/share/ca-certificates/devstack-browser.crt
-        run: /tmp/devstack-browser-venv/bin/python tests/extensions-browser-smoke.py
-      - name: Exercise the assigned regression group on the installed stack
-        if: matrix.group != 'tools'
-        env:
           DEVSTACK_BROWSER_GROUP: ${{ matrix.group }}
-          DEVSTACK_E2E_ISOLATED: '1'
-          DEVSTACK_E2E_ISOLATED_MARIADB: ${{ matrix.group == 'isolated-mariadb' && '1' || '0' }}
-          NODE_EXTRA_CA_CERTS: /usr/local/share/ca-certificates/devstack-browser.crt
         run: /tmp/devstack-browser-venv/bin/python tests/browser-smoke.py --group "$DEVSTACK_BROWSER_GROUP"
       - name: Diagnostics on failure
-        if: failure() && matrix.group != 'isolated-mariadb'
+        if: failure()
         run: |
           sudo journalctl -u devstackd -u nginx -u php8.5-fpm -u devstack-mailpit -u devstack-notifications.service --no-pager -n 100
           sudo tail -80 /var/log/nginx/error.log
-      - name: Record the exact disposable project runtime failure stage
-        if: failure() && matrix.group == 'isolated-mariadb'
-        run: |
-          sudo /usr/bin/python3 -I -S -B - <<'PY'
-          import json, pathlib, re, subprocess
-          # A delete can fail after a successful installer job. Report only
-          # fixed Python source locations, never arguments or exception text.
-          log = subprocess.check_output(['/usr/bin/journalctl', '-b', '-u', 'devstackd.service',
-                                         '-o', 'cat', '--no-pager', '-n', '100'], timeout=5)
-          for line in log.decode('utf-8', 'replace').splitlines():
-              if re.fullmatch(r'Unexpected DevStack helper error [A-Za-z]+(?: [a-zA-Z0-9_]+\.py:[0-9]+){1,5}', line):
-                  print(line, flush=True)
-              if re.fullmatch(r"Isolated MariaDB project recovery deferred for 'browser-db-[0-9a-f]{8}': [A-Za-z]+", line):
-                  print('MariaDB recovery deferred:', line.rsplit(' ', 1)[-1], flush=True)
-          def fixture_state(name):
-              with (pathlib.Path('/var/lib/devstack') / name).open('rb') as handle:
-                  data = handle.read((1 << 20) + 1)
-              if len(data) > 1 << 20:
-                  raise ValueError('oversized fixture state')
-              return json.loads(data)
-          try:
-              job = fixture_state('engine-job.json')
-              slug = job.get('slug', '')
-              if job.get('state') not in ('failed', 'succeeded') or not re.fullmatch(r'browser-db-[0-9a-f]{8}', slug):
-                  raise ValueError
-              project = fixture_state('projects.json').get(slug, {})
-              target = project.get('project_id', '')
-              if (not re.fullmatch(r'[0-9a-f]{32}', target) or project.get('isolation_id') != target
-                      or not re.fullmatch(r'[0-9a-f]{32}', job.get('id', ''))
-                      or project.get('isolated_database_owner') != job['id']
-                      or project.get('engine') != 'laravel' or project.get('database') is not True
-                      or project.get('https') is not True):
-                  raise ValueError
-          except (OSError, ValueError, TypeError, AttributeError, RecursionError):
-              raise SystemExit('Fixture state unavailable or invalid; no project journal read') from None
-          stages = re.compile(r'Registered pilot preparation: (backend-and-registration|private-namespace|socket-and-config|pin-source|map-code-readonly|map-data-[a-z_-]{1,32}|runtime-argv|drop-groups|drop-gid|drop-uid|verify-runtime-credentials|exec-bubblewrap)')
-          reasons = ('Unsafe runtime mount source', 'Unprotected pilot installation',
-                     'Control file or directory is not root-protected', 'Invalid protected control file',
-                     'Unverified MariaDB service identity', 'Unverified MariaDB socket path',
-                     'Unverified MariaDB socket parent', 'MariaDB reservation socket changed',
-                     'Isolated MariaDB project registry changed', 'Isolated MariaDB publication no longer owns its reservation',
-                     'Isolated MariaDB publication credential does not match its reservation')
-          parser = re.compile(r'(?:Registered pilot refused: )?(ValueError|KeyError|OSError|RuntimeError|PermissionError|FileNotFoundError|ModuleNotFoundError|ImportError|CalledProcessError|TimeoutExpired):')
-          for component in ('php', 'http'):
-              unit = 'devstack-pilot-' + target + '-' + component + '.service'
-              try:
-                  result = subprocess.run(['/usr/bin/journalctl', '-u', unit, '-n', '60', '--no-pager',
-                                           '-o', 'json', '--output-fields=MESSAGE'],
-                                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10, check=False)
-              except subprocess.TimeoutExpired:
-                  print(component, 'journal_timeout')
-                  continue
-              except OSError:
-                  print(component, 'journal_unavailable')
-                  continue
-              found = []
-              origins = set()
-              for line in result.stdout.splitlines():
-                  try:
-                      message = json.loads(line).get('MESSAGE', '')
-                  except (ValueError, AttributeError, RecursionError):
-                      continue
-                  if not isinstance(message, str):
-                      continue
-                  if message.startswith('bwrap:'):
-                      kind = 'unknown'
-                      if message.startswith(('bwrap: Creating new namespace failed:',
-                                             'bwrap: Creating new namespace failed,',
-                                             'bwrap: No permissions to create a new namespace,')):
-                          kind = 'namespace'
-                      elif message.startswith("bwrap: Can't bind mount "):
-                          kind = 'bind'
-                      elif message.startswith('bwrap: execvp '):
-                          kind = 'exec'
-                      origins.add(('bubblewrap', kind))
-                  elif component == 'php' and re.fullmatch(
-                          r'(?:\[\d{2}-[A-Za-z]{3}-\d{4} \d{2}:\d{2}:\d{2}\] )?ERROR: FPM initialization failed', message):
-                      origins.add(('php-fpm', 'init'))
-                  elif match := stages.fullmatch(message):
-                      label = match[1]
-                      if label.startswith('map-data-'):
-                          label = 'map-data'
-                      found.append(('stage', label))
-                  elif match := parser.match(message):
-                      found.append(('exception', match[1]))
-                      reason = next((text for text in reasons if message.endswith(': ' + text)), None)
-                      if reason is not None:
-                          found.append(('reason', reason))
-                  elif match := re.search(r'Main process exited, code=(exited|killed|dumped), status=([0-9]{1,3})(?:/|$)', message):
-                      found.append(('exit', (match[1], int(match[2]))))
-              found.extend(sorted(origins) or [('source', 'unknown')])
-              # No messages, tracebacks, paths, identifiers or process environment.
-              print(component, 'journal_exit', result.returncode, 'sanitized', found)
-          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:

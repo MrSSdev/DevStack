@@ -2,7 +2,7 @@
 import argparse
 from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, field
-import getpass
+import fcntl
 import gzip
 import hashlib
 import json
@@ -18,7 +18,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import warnings
 
 ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C', 'HOME': '/nonexistent'}
 TABLE = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,63}')
@@ -26,7 +25,7 @@ HEADER = b'-- DevStack MariaDB 1 '
 # mariadb-dump emits plain routine headers and versioned comments for views,
 # triggers and events. Leave data rows and SQL literals in the staging copy alone.
 DEFINER = re.compile(rb'^(CREATE |(?:/\*![0-9]+ CREATE\*/ )?/\*![0-9]+ )'
-                     rb'DEFINER=`(?:ds|isu|own)[a-z0-9]+`@`(?:localhost|127\.0\.0\.1)`')
+                     rb'DEFINER=`ds[a-z0-9]+`@`(?:localhost|127\.0\.0\.1)`')
 CLIENT = ['/usr/bin/mariadb', '--batch', '--skip-column-names', '--skip-reconnect',
           '--skip-auto-rehash', '--sandbox', '--binary-mode', '--local-infile=0', '--connect-timeout=5']
 RESTORE_NOTICE = ('Stop application traffic, queue workers, schedulers and all other writers before restoring. '
@@ -66,55 +65,28 @@ class Target:
                                     self.account.host, self.reservation]).encode() + b'\n'
 
 
-def target(core, control, owner, slug):
+def target(core, owner, slug):
     slug = core.check_slug(slug)
-    registry = control.read_control_json(core.STATE_FILE)
-    spec = control.project_spec(control.read_control_json(core.CFG_FILE), registry, slug)
-    item = registry[slug]
-    require(spec['developer'] == owner.pw_name and spec['identity'] == 'registered'
-            and item.get('database') is True and item.get('engine_status', 'ready') == 'ready'
-            and 'isolation_publish_pending' not in item
-            and 'deletion' not in item
-            and not os.path.lexists(core._held_database_path(slug)),
-            'A confirmed, ready MariaDB project owned by this developer is required.')
+    item = core.read_json(core.STATE_FILE)[slug]
+    require(core.config()['dev_user'] == owner.pw_name and item.get('database') is True
+            and item.get('engine_status', 'ready') == 'ready' and 'deletion' not in item,
+            'A ready MariaDB project owned by this developer is required.')
     project = item['project_id']
-    secret = control.read_control_json(core.SECRET_FILE, confidential=True).get(slug)
-    if 'isolated_database_owner' in item:
-        proof = core._registered_isolated_database(slug, project_id=project)
-        require(secret == {**proof, 'password': secret['password']}, 'Database reservation changed.')
-        return Target(slug, project, proof['name'], Account(proof['user'], secret['password']),
-                      proof['reservation_id'])
+    require(re.fullmatch('[a-f0-9]{32}', project), 'Missing registration identity.')
+    secret = core.read_json(core.SECRET_FILE)[slug]
     name, user = core.db_identifiers(slug)
-    require('isolation_id' not in item and (item['db_name'], item['db_user']) == (name, user)
-            and isinstance(secret, dict) and set(secret) == {'password'},
-            'Database identity does not match the ordinary registration.')
+    require((item['db_name'], item['db_user']) == (name, user) and set(secret) == {'password'},
+            'Database identity does not match the registration.')
     return Target(slug, project, name, Account(user, secret['password'], '127.0.0.1'), None)
 
 
-def no_executions(sessions, project):
-    journal = sessions.Journal(recover=False)
-    sessions.require_tracked_resources(journal, project_id=project)
-    for sid, row in journal.records.items():
-        if row['request']['project_id'] == project:
-            require(row['state'] in sessions.TERMINAL and
-                    sessions.paperclip_run(sessions.DurableSession(journal.base, sid, row)) is None,
-                    'End project sessions and withdraw project access before restoring.')
-
-
 class Server:
-    """Every administrative command uses the same pinned system MariaDB socket."""
-
-    def __init__(self, fd, core, read):
-        self.fd = fd
-        self.core = core
-        self.read = read
-        # All verify/restore invocations already own the same registry lock.
-        self.receipt = core.STATE_FILE.with_name('db-rehearsal.json')
+    """System MariaDB. Only the local administrator uses socket authentication."""
 
     def execute(self, sql=None, *, account=None, schema=None, source=None, dump=None):
         with ExitStack() as stack:
             options = ['--no-defaults', '--user=root']
-            fds = [self.fd]
+            fds = []
             if account is not None:
                 # The client reads an unnamed, private descriptor. Nothing sensitive in argv or stderr.
                 conf = stack.enter_context(tempfile.TemporaryFile())
@@ -123,7 +95,7 @@ class Server:
                 options = [f'--defaults-file=/proc/self/fd/{conf.fileno()}']
                 fds.append(conf.fileno())
             if account is None or account.host == 'localhost':
-                options += ['--protocol=socket', f'--socket=/proc/self/fd/{self.fd}']
+                options += ['--protocol=socket']
             else:
                 options += ['--protocol=tcp', '--host=127.0.0.1', '--port=3306']
             if dump is not None:
@@ -146,7 +118,21 @@ class Server:
             return (result.stdout or b'').decode().strip()
 
     def validate(self, schema, account):
-        self.core.removal.check_scope(self.fd, schema, account.user, account.host)
+        require(re.fullmatch('[a-z0-9]+', schema), 'Invalid schema.')
+        name, user, host = schema, account.user, account.host
+        match = f"User='{user}' AND Host='{host}'"
+        result = self.execute(f"""
+            SELECT (SELECT COUNT(*) FROM information_schema.USER_PRIVILEGES
+                     WHERE GRANTEE=CONCAT(QUOTE('{user}'),'@',QUOTE('{host}')) AND PRIVILEGE_TYPE <> 'USAGE') +
+                   (SELECT COUNT(*) FROM mysql.db WHERE {match} AND (Db <> '{name}' OR Grant_priv='Y')) +
+                   (SELECT COUNT(*) FROM mysql.tables_priv WHERE {match} AND Db <> '{name}') +
+                   (SELECT COUNT(*) FROM mysql.columns_priv WHERE {match} AND Db <> '{name}') +
+                   (SELECT COUNT(*) FROM mysql.procs_priv WHERE {match} AND Db <> '{name}') +
+                   (SELECT COUNT(*) FROM mysql.roles_mapping WHERE {match}) +
+                   (SELECT COUNT(*) FROM mysql.proxies_priv WHERE {match});
+        """)
+        require(result == '0', 'Konto MariaDB wykracza poza schemat projektu.')
+
         identity = self.execute('SELECT CURRENT_USER(),DATABASE(),@@datadir;', account=account, schema=schema)
         require(identity == f'{account.user}@{account.host}\t{schema}\t' + self.execute('SELECT @@datadir;'),
                 'Unexpected MariaDB identity.')
@@ -157,91 +143,24 @@ class Server:
               WHERE GRANTEE={who} AND TABLE_SCHEMA='{schema}' AND PRIVILEGE_TYPE='SELECT';""")
         require(result == '1', 'Unexpected account privileges or schema ownership.')
 
-    def marked_schema(self, name, tag):
-        value = self.core.removal.sql(self.fd, f"""SELECT HEX(SCHEMA_COMMENT)
-            FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='{name}';""")
-        return value == tag.encode().hex().upper()
-
-    def cleanup_rehearsal(self):
-        removal = self.core.removal
-        record = self.read(self.receipt, confidential=True, missing_ok=True)
-        if not record:
-            require(not os.path.lexists(self.receipt), 'Invalid rehearsal receipt.')
-            return
-        require(set(record) == {'id', 'tag', 'stamp', 'sql'} and re.fullmatch('[a-f0-9]{24}', record['id'])
-                and re.fullmatch('[a-f0-9]{32}', record['tag']) and re.fullmatch('[a-f0-9]{64}', record['stamp']),
-                'Invalid rehearsal identity.')
-        name, user = 'devstackverify' + record['id'], 'vfy' + record['id']
-        proof = record['sql']
-        account = [user, 'localhost', record['stamp']]
-        require(proof['datadir'] == removal.datadir_identity(self.fd) and proof['accounts'] in ([], [account]),
-                'Rehearsal server or account changed.')
-
-        def checkpoint():
-            self.core.write_json_atomic(self.receipt, record)
-
-        schema = removal.schema_stamp(self.fd, name)
-        actual = removal.account_stamp(self.fd, user, 'localhost')
-        if proof['phase'] == 'preparing':
-            # A disconnected CREATE may have committed before we obtained an
-            # inode. Only its independently generated DDL comment can bind it.
-            if proof['schema'] is None:
-                require(not schema or self.marked_schema(name, record['tag']), 'Unconfirmed rehearsal schema.')
-                proof['schema'] = schema
-            require(proof['schema'] == schema, 'Rehearsal schema changed.')
-            require(actual is None or schema and actual == record['stamp'], 'Unconfirmed rehearsal account.')
-            proof.update(accounts=[account] if actual else [], phase='database')
-            checkpoint()
-        require((schema is None or schema == proof['schema'])
-                and (actual is None or proof['accounts'] == [[user, 'localhost', actual]]),
-                'Rehearsal resources changed.')
-        # The same scoped account lock, directory identity checks and durable
-        # DROP phases used for project removal cover interrupted cleanup too.
-        removal.erase_sql(self.fd, name, proof, checkpoint)
-        require(removal.account_stamp(self.fd, user, 'localhost') is None, 'Rehearsal account remains.')
-        self.receipt.unlink()
-        self.core.sync_parent(self.receipt)
-
-    def finish_rehearsal(self):
-        for attempt in range(2):
-            try:
-                self.cleanup_rehearsal()
-                return
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-                # Re-read the on-disk checkpoint after a lost DROP reply.
-                if attempt:
-                    raise Refused('Temporary cleanup unconfirmed. Restore MariaDB availability, '
-                                  'then retry verify with a trusted backup. Keep db-rehearsal.json.') from None
-
     @contextmanager
     def rehearsal(self):
-        self.finish_rehearsal()
-        removal = self.core.removal
-        suffix, tag = secrets.token_hex(12), secrets.token_hex(16)
+        suffix = secrets.token_hex(12)
         name = 'devstackverify' + suffix
         account = Account('vfy' + suffix, secrets.token_urlsafe(36))
-        require(removal.schema_stamp(self.fd, name) is None
-                and removal.account_stamp(self.fd, account.user, 'localhost') is None,
-                'Rehearsal identifiers already exist.')
-        # Like the owner account, record only a change detector before DDL.
-        verifier, stamp = removal.account_verifier(account.user, account.host, account.password)
-        record = dict(id=suffix, tag=tag, stamp=stamp,
-                      sql=dict(phase='preparing', schema=None, accounts=[], datadir=removal.datadir_identity(self.fd)))
-        self.core.write_json_atomic(self.receipt, record)
+        self.execute(f"CREATE DATABASE `{name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;")
         try:
-            self.execute(f"CREATE DATABASE `{name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci COMMENT '{tag}';")
-            record['sql']['schema'] = removal.schema_stamp(self.fd, name)
-            require(record['sql']['schema'] and self.marked_schema(name, tag), 'Unconfirmed rehearsal schema.')
-            self.core.write_json_atomic(self.receipt, record)
-            self.execute(f"CREATE USER '{account.user}'@'localhost' IDENTIFIED VIA mysql_native_password USING '{verifier}';")
-            require(removal.account_stamp(self.fd, account.user, 'localhost') == stamp, 'Unconfirmed rehearsal account.')
-            self.execute(f"GRANT ALL PRIVILEGES ON `{name}`.* TO '{account.user}'@'localhost';")
-            if self.execute('SELECT @@event_scheduler;') == 'ON':
-                self.execute(f"REVOKE EVENT ON `{name}`.* FROM '{account.user}'@'localhost';")
-            self.validate(name, account)
-            yield name, account
+            self.execute(f"CREATE USER '{account.user}'@'localhost' IDENTIFIED BY '{account.password}';")
+            try:
+                self.execute(f"GRANT ALL PRIVILEGES ON `{name}`.* TO '{account.user}'@'localhost';")
+                if self.execute('SELECT @@event_scheduler;') == 'ON':
+                    self.execute(f"REVOKE EVENT ON `{name}`.* FROM '{account.user}'@'localhost';")
+                self.validate(name, account)
+                yield name, account
+            finally:
+                self.execute(f"DROP USER '{account.user}'@'localhost';")
         finally:
-            self.finish_rehearsal()
+            self.execute(f"DROP DATABASE `{name}`;")
 
     def inventory(self, schema):
         # Hex-encoded metadata avoids ambiguity from separators inside SQL identifiers.
@@ -291,7 +210,7 @@ class Server:
                 UNION SELECT DEFINER FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA='{schema}'
             ) AS principals WHERE DEFINER <> '{account.user}@{account.host}';""")
         require(result == '0\n0\n0\n0',
-                'Check active clients, cross-schema keys, scheduled events and object definers (use --owner if needed).')
+                'Check active clients, cross-schema keys, scheduled events and object definers.')
 
     def replace(self, schema, account, source, expected, existing):
         # Keep the database and grants in place even across interrupted imports.
@@ -414,9 +333,6 @@ def restore(server, db, owner, source, account):
         print('Creating and checking pre-restore safety snapshot.', flush=True)
         dump(server, db, owner, previous)
         original = rehearse(server, previous)
-        if db.reservation and account == db.account:
-            require(all(kind == 'TABLE' for kind, _ in original[0] + expected[0]),
-                    'Extended SQL objects require --owner and the confirmed project owner account.')
         require(server.verify_data(db.schema, account) == original,
                 'Live data changed or safety snapshot is incomplete. Pause writers and retry.')
         server.check_schema(db.schema, account)
@@ -432,14 +348,6 @@ def restore(server, db, owner, source, account):
     print('Restored and checked project database. Keep the pre-restore snapshot until application acceptance.')
 
 
-def owner_account(core, removal, db, fd, password):
-    require(db.reservation, 'Owner recovery requires an isolated project.')
-    _, item = removal.owner_record(core.STATE_FILE.parent, db.project, db.schema)
-    require(item and item['phase'] == 'ready' and removal.account_stamp(fd, item['user'], '127.0.0.1') == item['stamp'],
-            'Confirmed project owner account required.')
-    return Account(item['user'], password, '127.0.0.1')
-
-
 def parse(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest='operation', required=True)
@@ -452,7 +360,6 @@ def parse(argv):
     replace.add_argument('archive', type=Path)
     replace.add_argument('--confirm', required=True, help='Repeat the project slug to approve replacing all SQL data.')
     replace.add_argument('--sha256', required=True, help='Trusted SHA-256 recorded at backup.')
-    replace.add_argument('--owner', action='store_true', help='Use the isolated project owner for extended SQL objects.')
     args = parser.parse_args(argv)
     if args.operation != 'verify':
         require(re.fullmatch('[a-z][a-z0-9-]{1,39}', args.slug), 'Invalid project slug.')
@@ -473,40 +380,28 @@ def main(args):
             'Run with sudo from the developer account.')
     sys.path.insert(0, '/opt/devstack/daemon')
     import devstackd as core
-    import project_executor_sessions as sessions
-    import project_isolation_preflight as control
-    from project_pilot import registry_lock
-
+    require(core.config()['dev_user'] == owner.pw_name, 'Wrong developer.')
     with ExitStack() as stack:
         if args.operation == 'restore':
             print(RESTORE_NOTICE, file=sys.stderr, flush=True)
         if args.operation != 'backup':
             stream = stack.enter_context(tempfile.TemporaryFile())
             checked_copy(args.archive, owner, stream, trusted=getattr(args, 'sha256', None))
-        if args.operation == 'restore' and args.owner:
-            require(sys.stdin.isatty(), 'Use an interactive terminal to confirm owner credentials.')
-            warnings.simplefilter('error', getpass.GetPassWarning)
-            password = getpass.getpass('Project owner MariaDB password: ')
-        stack.enter_context(sessions.update_read_lock())
-        stack.enter_context(registry_lock())
+        lock = stack.enter_context(open('/var/lib/devstack/project-operations.lock', 'a'))
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         require(not core.engine_busy(), 'Installer is busy.')
-        require(not core.managed_services.action_pending(), 'A service action is pending.')
-        fd, _ = stack.enter_context(core._isolated_mariadb_pin())
-        server = Server(fd, core, control.read_control_json)
+        core.require_mariadb_available()
+        server = Server()
         if args.operation == 'verify':
             objects, rows = rehearse(server, stream, args.table)
             print(f'Restore test passed. Verified {len(objects)} SQL objects and {len(rows)} tables.')
             return
-        db = target(core, control, owner, args.slug)
+        db = target(core, owner, args.slug)
         server.validate(db.schema, db.account)
         if args.operation == 'backup':
             dump(server, db, owner, stack.enter_context(tempfile.TemporaryFile()))
         else:
-            no_executions(sessions, db.project)
-            account = owner_account(core, core.removal, db, fd, password) if args.owner else db.account
-            if args.owner:
-                server.validate(db.schema, account)
-            restore(server, db, owner, stream, account)
+            restore(server, db, owner, stream, db.account)
 
 
 if __name__ == '__main__':

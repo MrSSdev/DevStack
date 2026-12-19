@@ -39,18 +39,6 @@ The bootstrap prepares dependencies, builds the frontend, runs checks and instal
 
 The default full installation also installs and enables MariaDB and Redis for projects. For a new installation without either server, use `bash scripts/bootstrap-ubuntu.sh --core-only` instead. This leaves any pre-existing optional services unchanged; PHP database/cache extensions remain available for applications. Add or start those servers explicitly when a project needs them.
 
-For an empty local Paperclip installation, run the following command
-before adding projects. Use the same developer account and Core checkout.
-
-```bash
-bash extensions/devstack-tools/install.sh --with-deps --with-paperclip
-```
-
-Follow the [Tools setup guide](../extensions/devstack-tools/README.md#local-paperclip-on-a-new-installation)
-to enroll the first owner privately. Complete Windows integration below.
-Open https://paperclip.local to create the first organization. DevStack
-projects also work with no organizations or models configured.
-
 Check the required services:
 
 ```bash
@@ -85,7 +73,7 @@ Get-ScheduledTaskInfo -TaskName 'DevStack Hosts Event Sync'
 
 ## 4. Start working
 
-With Ubuntu running after a fresh installation or successful hostname migration, open **https://devstack.local**. Sign in, create a project and open its generated `.test` URL. Configure the project directory, document root, local domain, HTTPS and database as required. To use the panel as an app, [install the PWA from that exact address](NOTIFICATIONS.md#install).
+With Ubuntu running, open **https://devstack.local**. Sign in, create a project and open its local URL. Configure the project directory, document root, local domain, HTTPS and database as required.
 
 For optional Windows widgets, see [installation](../windows/widgets/README.md#installation).
 

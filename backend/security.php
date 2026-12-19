@@ -32,7 +32,7 @@ function devstack_boot(bool $session = true): void
     header('Referrer-Policy: no-referrer');
     header('X-Frame-Options: DENY');
     header('Permissions-Policy: camera=(), microphone=(), geolocation=()');
-    header("Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; font-src 'self'; manifest-src 'self'; worker-src 'self'; frame-src {$panelOrigin}/api/mail/message/; form-action 'self' https://github.com/settings/apps/new; base-uri 'none'; frame-ancestors 'none'");
+    header("Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; font-src 'self'; manifest-src 'self'; worker-src 'self'; frame-src {$panelOrigin}/api/mail/message/; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
     if (!$session) return;
     ini_set('session.use_strict_mode', '1');
     ini_set('session.use_only_cookies', '1');
@@ -116,131 +116,14 @@ function devstack_login_binding(bool $explicit = false, string $dir = '/etc/devs
         ? hash('sha256', $policy . '/' . $hash) : null;
 }
 
-function devstack_ai_login_binding(): ?string
+function devstack_credential_login_binding(): ?string
 {
     return devstack_login_binding(explicit: true);
 }
 
-function devstack_ai_admin(): bool
+function devstack_credential_admin(): bool
 {
-    return devstack_password_session_matches(devstack_ai_login_binding());
-}
-
-const DEVSTACK_GITHUB_CALLBACK = '/api/github/callback';
-const DEVSTACK_GITHUB_COOKIE = '__Secure-DevStackGitHub';
-
-function devstack_github_cookie(#[\SensitiveParameter] ?string $browser): void
-{
-    setcookie(DEVSTACK_GITHUB_COOKIE, $browser ?? '', [
-        'expires' => $browser === null ? 1 : time() + 3500,
-        'path' => DEVSTACK_GITHUB_CALLBACK, 'secure' => true, 'httponly' => true, 'samesite' => 'Lax',
-    ]);
-}
-
-/** GitHub returns two opaque fields, in either order. The controller checks
- * the original challenge and consumes it before accepting a registration. */
-function devstack_github_callback_payload(#[\SensitiveParameter] string $uri, #[\SensitiveParameter] mixed $browser): ?array
-{
-    if (!is_string($browser) || !preg_match('~^[0-9a-f]{64}$~D', $browser) ||
-        !str_starts_with($uri, DEVSTACK_GITHUB_CALLBACK . '?')) return null;
-    $query = substr($uri, strlen(DEVSTACK_GITHUB_CALLBACK) + 1);
-    if (!preg_match('~^(?:code|state)=[a-zA-Z0-9_-]{8,256}&(?:code|state)=[a-zA-Z0-9_-]{8,256}$~D', $query)) return null;
-    parse_str($query, $fields);
-    if (!isset($fields['code'], $fields['state']) || !preg_match('~^[0-9a-f]{64}$~D', $fields['state'])) return null;
-    return $fields + ['browser' => $browser];
-}
-
-function devstack_github_valid_input(string $action, array $data): bool
-{
-    if ($action === 'status' || $action === 'connect') return $data === [];
-    $revision = $data['revision'] ?? null;
-    if ($action === 'disconnect') {
-        return count($data) === 1 && is_string($revision) && preg_match('~^[0-9a-f]{32}$~D', $revision);
-    }
-    if (!is_string($data['slug'] ?? null) || !preg_match('~^[a-z][a-z0-9-]{1,39}$~D', $data['slug'])) return false;
-    if ($action === 'project') return count($data) === 1;
-    if (!is_string($revision)) return false;
-    if ($action === 'approval') {
-        return count($data) === 4 && is_bool($data['allow'] ?? null) && is_string($data['id'] ?? null) &&
-            preg_match('~^[0-9a-f]{64}$~D', $revision) && $data['id'] === 'op-' . substr($revision, 0, 32);
-    }
-    $repositories = $data['repositories'] ?? null;
-    if ($action !== 'save' || count($data) !== 3 || !preg_match('~^[0-9a-f]{64}$~D', $revision) ||
-        !is_array($repositories) || !array_is_list($repositories)) return false;
-    $ids = [];
-    foreach ($repositories as $row) {
-        if (!$row instanceof stdClass || count((array)$row) !== 2 ||
-            !is_int($row->id ?? null) || $row->id < 1 || $row->id > 9007199254740991 ||
-            isset($ids[$row->id]) || !in_array($row->access ?? null, ['read', 'write', 'ask'], true)) return false;
-        $ids[$row->id] = true;
-    }
-    return true;
-}
-
-function devstack_github(string $action, array $data, callable $respond): never
-{
-    if (!devstack_ai_admin() || (isset($_SERVER['HTTP_ORIGIN']) && !devstack_is_panel_origin($_SERVER['HTTP_ORIGIN']))) {
-        $respond(403, ['ok' => false, 'error' => 'Zaloguj się hasłem administratora w panelu DevStack.']);
-    }
-    if (!devstack_github_valid_input($action, $data)) {
-        $respond(422, ['ok' => false, 'error' => 'Sprawdź dane operacji GitHub.']);
-    }
-    if ($action === 'connect' && ($_SERVER['DEVSTACK_GITHUB_CALLBACK_PRIVATE'] ?? null) !== '1') {
-        $respond(503, ['ok' => false, 'error' => 'Nie potwierdzono konfiguracji powrotu z GitHub.']);
-    }
-    session_write_close();
-    try {
-        if ($action === 'connect') $data['browser'] = bin2hex(random_bytes(32));
-        $result = devstack_rpc('github_service', ['action' => $action, 'payload' => (object)$data]);
-    } catch (Throwable) {
-        $result = [];
-    }
-    if (!is_string($result['state'] ?? null) || $result['state'] === 'error') {
-        $respond(503, ['ok' => false, 'error' => 'Nie potwierdzono operacji GitHub. Sprawdź bieżący stan i uprawnienia.'], true);
-    }
-    if ($action === 'connect') devstack_github_cookie($data['browser']);
-    if ($action === 'disconnect') devstack_github_cookie(null);
-    $respond(200, ['ok' => true, 'result' => $result]);
-}
-
-function devstack_project_database_owner(#[\SensitiveParameter] array $body, ?string $origin): never
-{
-    if (!devstack_ai_admin() || !devstack_is_panel_origin($origin)) {
-        devstack_json(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem administratora z panelu DevStack.']);
-    }
-    $action = $body['action'] ?? null;
-    $slug = $body['slug'] ?? null;
-    $revision = $body['revision'] ?? null;
-    $password = $body['password'] ?? null;
-    if (count($body) !== 4 || !in_array($action, ['enable', 'disable'], true) ||
-        !is_string($slug) || !preg_match('~^[a-z][a-z0-9-]{1,39}$~D', $slug) ||
-        !is_string($revision) || !preg_match('~^[0-9a-f]{64}$~D', $revision) ||
-        !is_string($password) || $password === '' || strlen($password) > 300) {
-        devstack_json(422, ['ok' => false, 'error' => 'Nieprawidłowe dane dostępu do bazy.']);
-    }
-    if (!devstack_login_limit(reserve: true)) {
-        devstack_json(429, ['ok' => false, 'error' => 'Zbyt wiele prób. Spróbuj za 15 minut.']);
-    }
-    if (!devstack_password_valid($password) || !devstack_ai_admin()) {
-        devstack_json(403, ['ok' => false, 'error' => 'Potwierdź aktualne hasło administratora DevStack.']);
-    }
-    devstack_login_limit(reset: true);
-    session_write_close();
-    $result = devstack_rpc('project_database_owner', compact('action', 'slug', 'revision'));
-    if ($action === 'enable' && ($result['state'] ?? null) === 'enabled' &&
-        is_string($result['user'] ?? null) && preg_match('~^own[a-z0-9]+$~D', $result['user']) &&
-        is_string($result['password'] ?? null) && preg_match('~^[A-Za-z0-9_-]{48}$~D', $result['password'])) {
-        devstack_json(200, ['ok' => true, 'result' => [
-            'state' => 'enabled', 'user' => $result['user'], 'password' => $result['password'],
-        ]]);
-    }
-    if ($action === 'disable' && $result === ['state' => 'disabled']) {
-        devstack_json(200, ['ok' => true, 'result' => $result]);
-    }
-    if ($result === ['state' => 'stale'] || $result === ['state' => 'busy']) {
-        devstack_json(409, ['ok' => false, 'error' => 'Projekt się zmienił lub trwa inna operacja. Odśwież panel.']);
-    }
-    devstack_json(503, ['ok' => false, 'error' => 'Nie potwierdzono zmiany dostępu do bazy.']);
+    return devstack_password_session_matches(devstack_credential_login_binding());
 }
 
 function devstack_password_change_input(#[\SensitiveParameter] array $body): bool
@@ -255,7 +138,7 @@ function devstack_password_change_input(#[\SensitiveParameter] array $body): boo
 
 function devstack_change_panel_password(#[\SensitiveParameter] array $body): never
 {
-    if (!devstack_ai_admin()) {
+    if (!devstack_credential_admin()) {
         devstack_json(403, ['ok' => false, 'error' => 'Wymagane logowanie hasłem administratora.']);
     }
     if (!devstack_password_change_input($body)) {
@@ -296,33 +179,22 @@ function devstack_rpc_wire(string $op, #[\SensitiveParameter] array $data): stri
     return json_encode(['op' => $op, 'data' => (object) $data], JSON_THROW_ON_ERROR);
 }
 
-function devstack_rpc(string $op, #[\SensitiveParameter] array $data, ?int $deadline = null): array
+function devstack_rpc(string $op, #[\SensitiveParameter] array $data): array
 {
-    $connect = $deadline === null ? 3.0 : min(3.0, ($deadline - hrtime(true)) / 1e9);
-    if ($connect <= 0) throw new RuntimeException('Upłynął czas oczekiwania na pomocnika.');
-    $stream = @stream_socket_client('unix:///run/devstack/control.sock', $errno, $errstr, $connect);
+    $stream = @stream_socket_client('unix:///run/devstack/control.sock', $errno, $errstr, 3.0);
     if ($stream === false) {
         throw new RuntimeException('Pomocnik systemowy DevStack jest niedostępny.');
     }
     try {
-        return devstack_rpc_exchange($stream, $op, $data, $deadline);
+        return devstack_rpc_exchange($stream, $op, $data);
     } finally {
         fclose($stream);
     }
 }
 
-function devstack_rpc_exchange($stream, string $op, #[\SensitiveParameter] array $data, ?int $deadline = null): array
+function devstack_rpc_exchange($stream, string $op, #[\SensitiveParameter] array $data): array
 {
-    // Recovery allows 4 seconds for fresh proof, 45 for the receipt and
-    // cleanup/reply time. With the 3-second connect, leave 4 for FastCGI.
-    if ($deadline === null) {
-        stream_set_timeout($stream, $op === 'paperclip_admin_recover_owner' ? 53 : 30);
-    } else {
-        $us = intdiv($deadline - hrtime(true), 1000);
-        if ($us <= 0 || !stream_set_timeout($stream, intdiv($us, 1_000_000), $us % 1_000_000)) {
-            throw new RuntimeException('Upłynął czas oczekiwania na pomocnika.');
-        }
-    }
+    stream_set_timeout($stream, 30);
     $wire = devstack_rpc_wire($op, $data);
     if (strlen($wire) > 65536) {
         throw new InvalidArgumentException('Żądanie jest zbyt długie.');
@@ -331,7 +203,7 @@ function devstack_rpc_exchange($stream, string $op, #[\SensitiveParameter] array
         throw new RuntimeException('Błąd połączenia z pomocnikiem.');
     }
     $response = fgets($stream, 131072);
-    if (($deadline !== null && hrtime(true) >= $deadline) || !is_string($response) || !str_ends_with($response, "\n")) {
+    if (!is_string($response) || !str_ends_with($response, "\n")) {
         throw new RuntimeException('Niepełna odpowiedź pomocnika.');
     }
     $decoded = json_decode($response, true, 16, JSON_THROW_ON_ERROR);

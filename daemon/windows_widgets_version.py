@@ -46,20 +46,16 @@ def stop_owned_unit(unit, identity):
 
 
 def probe(runtime, uid, gid):
-    return windows_action(runtime, uid, gid, SCRIPT, 'Read-DevStackWidgetRegistration', parse_result)
-
-
-def windows_action(runtime, uid, gid, script, operation, parse):
     if not uid or not gid or not POWERSHELL.is_file():
         return {'status': 'unavailable'}
     try:
-        command = script.read_text(encoding='ascii') + '\n' + operation + '\n'
+        command = SCRIPT.read_text(encoding='ascii') + '\nRead-DevStackWidgetRegistration\n'
         encoded = base64.b64encode(command.encode('utf-16le')).decode('ascii')
         # PID 1 opens the private, root-owned output path before applying the
         # developer identity. The Windows request receives only fixed code.
         with tempfile.TemporaryDirectory(dir=runtime, prefix='.widgets-probe-') as folder:
             output = Path(folder) / 'result'
-            purpose = 'windows-widgets-version' if script == SCRIPT else 'qwen'
+            purpose = 'windows-widgets-version'
             unit = f'devstack-{purpose}-{uuid.uuid4().hex}.service'
             # The private directory gives each invocation a marker independent
             # of the name that PID 1 uses to reject collisions.
@@ -88,7 +84,7 @@ def windows_action(runtime, uid, gid, script, operation, parse):
                     with output.open('rb') as stream:
                         payload = stream.read(128)
                     if len(payload) < 128:
-                        return parse(payload)
+                        return parse_result(payload)
             finally:
                 # PID 1 can have accepted the start before the client fails
                 # or times out. Verify ownership even on those paths.

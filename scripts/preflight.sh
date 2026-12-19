@@ -26,7 +26,9 @@ done
 printf '\n===== AVAILABLE SPACE =====\n'
 df -h "$HOME/projects" 2>&1 || true
 printf '\n===== DEPRECATED / EXISTING DEVSTACK =====\n'
-if [[ -e /etc/devstack/server.json || -e /etc/nginx/sites-available/devstack-manager.conf ]]; then
+if [[ -e /opt/devstack || -L /opt/devstack || -e /etc/devstack/server.json ||
+      -e /etc/nginx/sites-available/devstack-browser-local.conf ||
+      -e /etc/nginx/sites-available/devstack-manager.conf ]]; then
   echo 'DevStack might already be installed! Do not rerun the installer.'
 else
   echo 'No existing DevStack configuration detected.'
