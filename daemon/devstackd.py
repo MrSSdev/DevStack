@@ -99,7 +99,7 @@ def ensure_string(value: Any, *, limit: int = 100) -> str:
 
 def check_slug(value: Any) -> str:
     text = ensure_string(value, limit=40)
-    if not SLUG.fullmatch(text):
+    if not SLUG.fullmatch(text) or text in ('devstack-source', 'devstack-manager'):
         raise InputError('Id projektu: 2-40 znakow, male litery, cyfry i myslniki.')
     return text
 
@@ -864,7 +864,8 @@ def create_environment(data: dict[str, Any], *, prepared_db: tuple[str, str, str
         run(['/usr/bin/systemctl', 'reload', 'nginx'])
         # A synchronous FPM reload kills the live FastCGI request (HTTP 502).
         # Validate now, schedule the actual reload for after the API response.
-        defer_php_fpm_reload()
+        if not (data.get('engine', 'none') == 'none' and data.get('local_git') is True):
+            defer_php_fpm_reload()
         state[slug] = {
             'project_id': secrets.token_hex(16),
             'name': name, 'domain': domain, 'path': str(root), 'webroot': webroot,
@@ -1568,6 +1569,7 @@ def create(data: dict[str, Any]) -> dict[str, Any]:
         response = create_environment(data)
         if local_git:
             response['message'] += ' ' + setup_new_project_git(data['slug'])['message']
+            defer_php_fpm_reload()
         return response
     require_engine_auth()
     local_mail = require_local_mail(data)

@@ -25,7 +25,7 @@ if [[ "$DEV_HOME" != "/home/$DEV_USER" || ! -d "$DEV_HOME/projects" ]]; then
   echo 'Expected ~/projects under /home/<user>. Run scripts/preflight.sh.' >&2
   exit 1
 fi
-if [[ -e /var/lib/devstack/projects.json || -e /etc/devstack/server.json || -e /etc/nginx/sites-available/devstack-browser-local.conf || -e /etc/systemd/system/devstackd.service ]]; then
+if [[ -e /opt/devstack || -L /opt/devstack || -e /var/lib/devstack/projects.json || -e /etc/devstack/server.json || -e /etc/nginx/sites-available/devstack-browser-local.conf || -e /etc/systemd/system/devstackd.service ]]; then
   echo 'Existing DevStack installation found. Installer refuses overwrite.' >&2
   exit 1
 fi

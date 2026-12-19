@@ -91,6 +91,7 @@ rollback() {
     fi
   fi
   if [[ "$helper_stopped" == 1 ]]; then
+    flock -u 7 2>/dev/null || true
     python3 -I -S "$src/scripts/transition.py" rollback "$backup_dir" || echo 'Review legacy site rollback.' >&2
     systemctl restart devstackd && systemctl reload php8.5-fpm || echo 'Check restored services.' >&2
   fi
@@ -233,6 +234,7 @@ systemctl start devstack-notifications.service
 systemctl enable --now devstack-notifications.timer
 systemctl is-active --quiet devstack-notifications.timer
 
+sha256sum /opt/devstack/core-release.json /var/lib/devstack/projects.json > "$backup_dir/deployed.sha256"
 # Only remove the temporary previous directory after all health checks pass.
 rm -rf -- "$prior_dir"
 old_moved=0
