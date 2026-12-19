@@ -13,6 +13,11 @@ try {
     // Do not infer service failure from unavailable status.
 }
 try {
+    if (is_array($snapshot['github_requests'] ?? null)) $store->observeGitHubRequests($snapshot['github_requests']);
+} catch (Throwable) {
+    // Keep other notification sources independent of GitHub.
+}
+try {
     $messages=[];
     for ($start=0;$start<200;$start+=40) {
         $page=devstack_mailpit_request('list',['start'=>(string)$start]);

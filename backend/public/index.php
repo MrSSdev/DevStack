@@ -4,10 +4,25 @@ require_once __DIR__ . '/../security.php';
 require_once __DIR__ . '/../notifications.php';
 
 require_once __DIR__ . '/../versions.php';
-devstack_boot();
 $path = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH);
 $path = is_string($path) ? rtrim($path, '/') ?: '/' : '/';
 $method = strtoupper((string)($_SERVER['REQUEST_METHOD'] ?? 'GET'));
+
+// A cross-site return can omit the Strict session on both the callback
+// and its redirect. Neither response should replace the panel's cookie.
+$githubCallback = $method === 'GET' && $path === DEVSTACK_GITHUB_CALLBACK;
+devstack_boot(session: str_starts_with($path, '/api/') && !$githubCallback);
+if ($githubCallback) {
+    devstack_github_cookie(null);
+    try {
+        $payload = devstack_github_callback_payload($_SERVER['REQUEST_URI'], $_COOKIE[DEVSTACK_GITHUB_COOKIE] ?? null);
+        if ($payload !== null) devstack_rpc('github_service', ['action' => 'callback', 'payload' => $payload]);
+    } catch (Throwable) {
+        // Never log a conversion code or include it in a UI response.
+    }
+    header('Location: /#/extensions/github', true, 303);
+    exit;
+}
 
 if (!str_starts_with($path, '/api/')) {
     if ($method !== 'GET' || !is_file(__DIR__ . '/index.html')) {
@@ -34,6 +49,9 @@ if (!str_starts_with($path, '/api/')) {
     $core = devstack_version_record(__DIR__ . '/../core-release.json');
     if ($core !== null && devstack_core_version($core, hash('sha256', $html))['version'] !== null) {
         header('X-DevStack-Core: ' . hash('sha256', $core));
+        if (($_SERVER['DEVSTACK_GITHUB_CALLBACK_PRIVATE'] ?? null) === '1') {
+            header('X-DevStack-GitHub-Callback: private-v1');
+        }
     }
     header('Content-Type: text/html; charset=utf-8');
     echo devstack_theme_html($html, $theme);
@@ -61,6 +79,10 @@ if ($method === 'POST') {
     }
     if (!devstack_csrf_valid($token)) {
         devstack_json(403, ['ok' => false, 'error' => 'Nieprawidłowy token CSRF. Odśwież stronę.']);
+    }
+    if (str_starts_with($path, '/api/github/') &&
+        (($_SERVER['REQUEST_URI'] ?? '') !== $path || !devstack_is_panel_origin($origin))) {
+        devstack_json(403, ['ok' => false, 'error' => 'Wymagany panel DevStack.']);
     }
     $body ??= devstack_body();
     if ($path === '/api/login') {
@@ -123,6 +145,24 @@ $respond = static function(int $status, array $value, bool $executionFailed = fa
 
 // Authenticated route dispatch (guarded by notification policy).
 try {
+    if ($method === 'GET' && $path === '/api/github') {
+        devstack_github('status', [], $respond);
+    }
+    if ($method === 'GET' && preg_match('~^/api/github/project/([a-z][a-z0-9-]{1,39})$~D', $path, $match)) {
+        devstack_github('project', ['slug' => $match[1]], $respond);
+    }
+    if ($method === 'POST' && $path === '/api/github/connect') {
+        devstack_github('connect', $body, $respond);
+    }
+    if ($method === 'POST' && $path === '/api/github/disconnect') {
+        devstack_github('disconnect', $body, $respond);
+    }
+    if ($method === 'POST' && $path === '/api/github/project') {
+        devstack_github('save', $body, $respond);
+    }
+    if ($method === 'POST' && $path === '/api/github/approval') {
+        devstack_github('approval', $body, $respond);
+    }
     if ($method === 'GET' && $path === '/api/versions') {
         $respond(200, ['ok' => true, 'result' => [
             'core' => devstack_core_version(devstack_version_record(__DIR__ . '/../core-release.json'),
@@ -321,7 +361,20 @@ try {
         if (($body['local_git'] ?? false) && (!devstack_credential_admin() || !devstack_is_panel_origin($origin))) {
             $respond(403, ['ok' => false, 'error' => 'Konfiguracja Git wymaga logowania hasłem.']);
         }
-        $respond(200, ['ok' => true, 'result' => devstack_rpc('create', [
+        $transport = [];
+        if (array_key_exists('github', $body)) {
+            if (!devstack_credential_admin() || !devstack_is_panel_origin($origin)) {
+                $respond(403, ['ok' => false, 'error' => 'Konfiguracja GitHub wymaga logowania hasłem.']);
+            }
+            $choice = $body['github'];
+            if (!$choice instanceof stdClass || count((array)$choice) !== 2 ||
+                !devstack_github_valid_input('save', ['slug' => $body['slug'] ?? null] + (array)$choice) ||
+                empty($choice->repositories)) {
+                throw new InvalidArgumentException('Sprawdź wybór repozytoriów GitHub.');
+            }
+            $transport['github'] = $choice;
+        }
+        $respond(200, ['ok' => true, 'result' => devstack_rpc('create', $transport + [
             'local_git' => $body['local_git'] ?? false,
             'slug' => $body['slug'] ?? null,
             'name' => $body['name'] ?? null,

@@ -2,9 +2,9 @@ name: DevStack browser and real mailbox
 
 on:
   push:
-    branches: [test/windows-local-notifications]
+    branches: [codex/tools-github-standalone, test/windows-local-notifications]
   pull_request:
-    branches: [main]
+    branches: [main, codex/standalone-devstack]
     paths:
       - 'frontend/**'
       - 'backend/**'

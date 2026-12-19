@@ -21,6 +21,29 @@ class ValidationTests(unittest.TestCase):
         for key in ('ENGINE_JOB_FILE', 'AUTH_MODE_FILE', 'ENGINE_ACCESS_FILE', 'WINDOWS_SCHTASKS'):
             self.enterContext(patch.object(d, key, state / key))
 
+    def test_github_admin_no_internal_operations(self):
+        with patch.object(d, 'github_request') as call:
+            d.AUTH_MODE_FILE.write_text('disabled')
+            with self.assertRaises(d.InputError):
+                d.github_service(dict(action='status',payload={}))
+            d.AUTH_MODE_FILE.write_text('required')
+            for action in ('retire','assign','validate','notifications','retire-all'):
+                with self.assertRaises(d.InputError):
+                    d.github_service(dict(action=action,payload={}))
+            call.assert_not_called()
+            d.github_service(dict(action='status',payload={}))
+            call.assert_called_once_with('status',{})
+
+    def test_github_choice_is_validated_before_creating_environment(self):
+        data = dict(slug='shop', name='Shop', engine='none', github={'revision': 'x'})
+        with patch.object(d, 'github_request', side_effect=d.InputError('expired')) as call, \
+                patch.object(d, 'create_environment') as create:
+            d.AUTH_MODE_FILE.write_text('required')
+            with self.assertRaises(d.InputError):
+                d.create(data)
+            create.assert_not_called()
+            call.assert_called_once_with('validate',data['github'])
+
     def test_project_slug(self):
         for value in ('optiti', 'my-laravel-13', 'devstack2'):
             self.assertEqual(d.check_slug(value), value)

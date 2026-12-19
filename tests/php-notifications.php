@@ -276,4 +276,46 @@ $wrong=[...$restart,'id'=>str_repeat('3',32),'state'=>'inactive'];
 $svc->observeServices([['id'=>'mailpit','name'=>'Mailpit','state'=>'inactive']],[$wrong]);
 $items=array_column($svc->poll($a)['items'],null,'id');
 check_notice($items['service-'.$wrong['id']]['kind']==='error','Inconsistent successful receipt cannot report service as active');
+$github = new DevStackNotices(':memory:');
+$request = ['id'=>'op-'.str_repeat('d', 32), 'slug'=>'private-project', 'stamp'=>time()];
+$otherRequest = ['id'=>'op-'.str_repeat('e', 32)] + $request;
+$github->observeGitHubRequests([
+    ['id'=>'job-'.str_repeat('a',32)] + $request, ['slug'=>'../bad'] + $otherRequest,
+    ['stamp'=>time()+60] + $otherRequest, ['stamp'=>time()-901] + $otherRequest,
+    ['stamp'=>false] + $otherRequest, null,
+]);
+check_notice($github->poll('',false)['items']===[], 'Malformed and expired GitHub notices are ignored');
+$github->observeGitHubRequests([$request, $request]);
+$github->observeGitHubRequests([$request]);
+$native = $github->claimPush(time()-60);
+check_notice($native['payload']===['id'=>$request['id'],'category'=>'project','kind'=>'info'] &&
+    $github->claimPush(time()-60)===null, 'A pending GitHub request sends one generic project notice');
+$clicked = $github->poll($a, true, $request['id']);
+check_notice(count($clicked['items'])===1 && !$clicked['items'][0]['unread'] && !$clicked['toast'] &&
+    $clicked['items'][0]['route']==='/#/project/private-project' &&
+    ($clicked['items'][0]['section'] ?? null)==='github' && !array_key_exists('revision', $clicked['items'][0]) &&
+    !str_contains($clicked['items'][0]['description'], $request['slug']),
+    'Opening the notice marks it read and identifies the GitHub section without a decision');
+$github->mutate('delete', $request['id']);
+$github->observeGitHubRequests([$request, $otherRequest]);
+check_notice($github->claimPush(time()-60)===null, 'A live panel suppresses native delivery');
+$toasts = $github->poll($a)['toast'];
+check_notice(array_column($toasts,'id')===[$otherRequest['id']] && ($toasts[0]['section'] ?? null)==='github',
+    'A live panel receives only the new request with its GitHub section');
+$github->leave($a);
+$github->mutate('clear');
+$github->observeGitHubRequests([$request, $otherRequest]);
+check_notice($github->poll('',false)['items']===[], 'Repeated GitHub snapshots never replay cleared notices');
+$github->observeGitHubRequests([['id'=>'op-'.str_repeat('f', 32)] + $request]);
+$github->observeGitHubRequests([]);
+check_notice($github->claimPush(time()-60)===null && !$github->poll($b)['toast'], 'Resolved GitHub requests do not arrive late');
+$github->mutate('clear');
+foreach (['connect','disconnect','project','approval'] as $action) {
+    $github->operation('/api/github/'.$action, ['slug'=>'private-project','revision'=>'private-revision'],
+        ['message'=>'private-message','form'=>['url'=>'private-url']], $b);
+}
+$items = $github->poll('',false)['items'];
+check_notice(count($items)===4 && array_column($items, 'section')===[] &&
+    !str_contains(json_encode(array_column($items, 'description')), 'private-') &&
+    !str_contains(json_encode(array_column($items, 'title')), 'private-'), 'GitHub operations use fixed journal text');
 echo "Notification journal, service completion, deletion, deduplication, presence, click read and system delivery policy: OK\n";

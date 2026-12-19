@@ -1,0 +1,33 @@
+[Unit]
+Description=DevStack Tools GitHub App HTTPS relay
+After=network.target devstackd.service
+PartOf=devstackd.service
+ConditionPathExists=/etc/devstack/server.json
+ConditionPathExists=/opt/devstack-tools/current/github/server.py
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 -ISB /opt/devstack-tools/current/github/server.py serve
+Restart=on-failure
+RestartSec=3
+RuntimeDirectory=devstack-tools-github
+RuntimeDirectoryMode=0755
+UMask=0077
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/devstack/github-service
+InaccessiblePaths=-/mnt/c -/root -/etc/devstack/certs
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_READ_SEARCH
+RestrictSUIDSGID=yes
+LockPersonality=yes
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

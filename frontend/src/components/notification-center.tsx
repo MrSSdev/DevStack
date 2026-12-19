@@ -5,9 +5,9 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Switch } from '@/components/ui/switch'
 import { toast, fail as failLocal } from '@/components/ui/toast'
 import { cn } from '@/lib/utils'
-import { acknowledgeRetiredNotificationClients, consumeNotificationClick, emptyNoticeState, isNoticeRoute, leaveNotifications, notificationCategories, notificationChange, notificationClickId, notificationClient, notificationDismissed, readNoticeOnClose, renewNotificationClient, retiredNotificationClients, updateAppBadge, type Notice, type NoticeRequest, type NoticeState } from '@/lib/notification-client'
+import { acknowledgeRetiredNotificationClients, consumeNotificationClick, emptyNoticeState, isNoticeRoute, leaveNotifications, notificationCategories, notificationChange, notificationClickId, notificationClient, notificationDismissed, notificationProjectNotice, readNoticeOnClose, renewNotificationClient, retiredNotificationClients, updateAppBadge, type Notice, type NoticeRequest, type NoticeState } from '@/lib/notification-client'
 
-export function useNotificationCenter(authenticated:boolean,csrf:string,request:NoticeRequest,navigate:(route:string)=>void){
+export function useNotificationCenter(authenticated:boolean,csrf:string,request:NoticeRequest,navigate:(item:Notice)=>void){
   const [state,setState]=useState<NoticeState>(emptyNoticeState)
   const [available,setAvailable]=useState(true)
   const [working,setWorking]=useState(false)
@@ -28,7 +28,7 @@ export function useNotificationCenter(authenticated:boolean,csrf:string,request:
         // Use the same exact-event acknowledgement as a Windows click. The
         // server marks it read before returning history; never read all.
         pendingOpened.current.add(item.id)
-        navigateRef.current(item.route);toast.close(item.id);void syncRef.current()
+        navigateRef.current(item);toast.close(item.id);void syncRef.current()
       }}:undefined})
   }
   const sync=useCallback(async()=>{
@@ -46,7 +46,9 @@ export function useNotificationCenter(authenticated:boolean,csrf:string,request:
       if(!active.current||suspended.current||version!==generation.current)return
       acknowledgeRetiredNotificationClients(retired)
       if(opened){
+        const project=clicked===opened?notificationProjectNotice(opened,result.items):undefined
         consumeNotificationClick(opened)
+        if(project)navigateRef.current(project)
         toast.close(opened)
         pendingOpened.current.delete(opened)
         if(pendingOpened.current.size)queued.current=true
@@ -154,7 +156,7 @@ function NoticeIcon({item}:{item:Notice}){
     item.kind==='error'?'text-destructive':item.kind==='success'?'text-emerald-600 dark:text-emerald-400':'text-muted-foreground')}/>
 }
 
-export function NotificationCenter({model,navigate}:{model:NotificationModel;navigate:(route:string)=>void}){
+export function NotificationCenter({model,navigate}:{model:NotificationModel;navigate:(item:Notice)=>void}){
   const id=useId()
   const panel=useRef<HTMLDivElement>(null)
   const trigger=useRef<HTMLButtonElement>(null)
@@ -168,7 +170,7 @@ export function NotificationCenter({model,navigate}:{model:NotificationModel;nav
   },[])
   const close=()=>{if(panel.current?.matches(':popover-open'))panel.current.hidePopover();trigger.current?.focus()}
   const openNotice=async(item:Notice)=>{
-    if(await model.manage('read',item.id)){close();if(isNoticeRoute(item.route))navigate(item.route)}
+    if(await model.manage('read',item.id)){close();if(isNoticeRoute(item.route))navigate(item)}
   }
   return <>
     <Button ref={trigger} size="icon" variant="outline" className="relative" aria-label="Powiadomienia"

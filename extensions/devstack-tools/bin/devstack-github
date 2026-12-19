@@ -1,0 +1,14 @@
+#!/bin/bash
+set -Eeuo pipefail
+export PATH=/usr/bin:/bin
+base=/opt/devstack-tools
+unavailable() {
+    echo 'DevStack GitHub is unavailable or being updated.' >&2
+    exit 7
+}
+{ exec 9<"$base/.lock"; } 2>/dev/null || unavailable
+flock -s -w 5 9 || unavailable
+release="$(readlink -f -- "$base/current")" || unavailable
+[[ $release =~ ^/opt/devstack-tools/releases/release-[a-zA-Z0-9]{8}$ &&
+   -f $release/github/client.py ]] || unavailable
+exec /usr/bin/python3 -ISB "$release/github/client.py" "$@"
