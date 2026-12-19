@@ -69,8 +69,11 @@ def sync_docs(enabled, template):
     text = agents[0] or b''
     link = LINK
     joined = b'\n' + LINK.replace(b'devstack:mail -->', b'devstack:mail nl -->', 1)
+    empty_file = LINK.replace(b'devstack:mail -->', b'devstack:mail empty -->', 1)
     if joined in text:
         link = joined
+    elif empty_file in text or agents[0] == b'':
+        link = empty_file
     if b'devstack:mail' in text and (text.count(link) != 1 or text.count(b'devstack:mail') != 2):
         raise ValueError('User instructions')
     if enabled:
@@ -78,13 +81,13 @@ def sync_docs(enabled, template):
         if link not in text and GUIDE.encode() not in text:
             # Keep the original file byte-for-byte, including the last newline.
             prefix = b'' if not text or text.endswith(b'\n') else b'\n'
-            block = LINK if not prefix else LINK.replace(b'devstack:mail -->', b'devstack:mail nl -->', 1)
+            block = link if not prefix else LINK.replace(b'devstack:mail -->', b'devstack:mail nl -->', 1)
             replace('AGENTS.md', agents, text + prefix + block,
                     stat.S_IMODE(agents[1].st_mode) & 0o777 if agents[1] else 0o600)
     else:
         if link in text:
             remaining = text.replace(link, b'', 1)
-            replace('AGENTS.md', agents, remaining or None, stat.S_IMODE(agents[1].st_mode) & 0o777)
+            replace('AGENTS.md', agents, remaining if remaining or link == empty_file else None, stat.S_IMODE(agents[1].st_mode) & 0o777)
         replace(GUIDE, guide, None)
 
 
@@ -92,9 +95,26 @@ def signature(body):
     return b'<!-- DevStack Mail sha256=' + hashlib.sha256(body).hexdigest().encode() + b' -->'
 
 
+def protect_env():
+    previous = read('.gitignore')
+    rules = previous[0] or b''
+    if not any(line.strip() in (b'.env', b'/.env') for line in rules.splitlines()):
+        if rules and not rules.endswith(b'\n'):
+            rules += b'\n'
+        mode = stat.S_IMODE(previous[1].st_mode) if previous[1] else 0o600
+        replace('.gitignore', previous, rules + b'/.env\n', mode & 0o777)
+
+
 def environment(settings):
     previous = read('.env')
     original = (previous[0] or b'').decode('utf-8')
+    # Treat a multiline or otherwise ambiguous dotenv file as user-managed.
+    for line in original.splitlines():
+        if line.strip() and not line.lstrip().startswith('#'):
+            match = re.fullmatch(r'\s*(?:export\s+)?[\w.]+\s*=\s*(.*)', line)
+            if not match or (match[1].startswith(('"', "'")) and
+                             not re.fullmatch(r"""("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')\s*(?:#.*)?""", match[1])):
+                raise ValueError('Ambiguous environment')
     values = {}
     slug = settings['slug']
     domain = settings['domain']
@@ -109,6 +129,10 @@ def environment(settings):
                           DB_DATABASE=name, DB_USERNAME=user, DB_PASSWORD=password,
                           DB_SOCKET='null', DB_URL='null', DATABASE_URL='null')
     if settings['enabled']:
+        for field in ('MAIL_URL', 'MAIL_USERNAME', 'MAIL_PASSWORD'):
+            for value in re.findall(r'(?m)^\s*(?:export\s+)?' + field + r'\s*=([^\r\n]*)', original):
+                if value.strip() not in ('', 'null', '""', "''"):
+                    raise ValueError('Existing mail credentials')
         values.update(MAIL_MAILER='smtp', MAIL_SCHEME='null', MAIL_URL='null',
                       MAIL_HOST='127.0.0.1', MAIL_PORT='1025', MAIL_USERNAME='null',
                       MAIL_PASSWORD='null', MAIL_ENCRYPTION='null', MAIL_FROM_ADDRESS='hello@' + domain)
@@ -129,6 +153,7 @@ def environment(settings):
             if changed and not changed.endswith('\n'):
                 changed += '\n'
             changed += key + '=' + value + '\n'
+    protect_env()
     replace('.env', previous, changed.encode())
 
 
@@ -149,7 +174,8 @@ def main():
             os.fchdir(fd)
         finally:
             os.close(fd)
-    environment(settings)
+    if not settings.get('docs_only'):
+        environment(settings)
     if settings['enabled'] or not settings.get('initial'):
         try:
             sync_docs(settings['enabled'], TEMPLATE.read_bytes())

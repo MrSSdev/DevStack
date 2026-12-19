@@ -42,6 +42,16 @@ if sys.argv[1] == 'seed':
     assert not old.exists()
     rpc('create', **payload(old.name, database=False))
     rpc('set_preferences', theme='dark')
+    # A Beta installation can contain a standard TCP account inherited
+    # from an earlier release. Provision it with Beta's own helper.
+    sys.path.insert(0, '/opt/devstack/daemon')
+    import devstackd as beta
+    name, user, password = beta.create_db(old.name)
+    beta.mariadb_execute(f'CREATE TABLE `{name}`.proof AS SELECT 17 AS n;')
+    registry = beta.read_json(beta.STATE_FILE)
+    registry[old.name].update(database=True, db_name=name, db_user=user)
+    beta.write_json_atomic(beta.SECRET_FILE, {old.name: {'password': password}})
+    beta.write_json_atomic(beta.STATE_FILE, registry)
     (old / 'public/index.php').write_text('<?php echo "retained";')
     with sqlite3.connect(old / 'existing.sqlite') as db:
         db.execute('CREATE TABLE proof AS SELECT 42 AS n')
@@ -51,6 +61,9 @@ else:
     assert not Path('/opt/devstack/daemon/project_executor_sessions.py').exists()
     assert not Path('/etc/nginx/sites-enabled/devstack-manager.conf').is_symlink()
     assert rpc('status')['preferences']['theme'] == 'dark'
+    rpc('test_project_database', slug=old.name)
+    schema = json.loads((state / 'projects.json').read_text())[old.name]['db_name']
+    assert subprocess.check_output(['mariadb', '-BN', schema, '-e', 'SELECT n FROM proof']).strip() == b'17'
     with sqlite3.connect(old / 'existing.sqlite') as db:
         assert db.execute('SELECT n FROM proof').fetchone() == (42,)
     for _ in range(30):
@@ -66,7 +79,8 @@ else:
         if slug == 'import-site':
             subprocess.run(['runuser', '-u', owner, '--', 'mkdir', '-p', str(root / 'public')], check=True)
             subprocess.run(['runuser', '-u', owner, '--', 'tee', str(root / 'AGENTS.md')], input=b'own', check=True)
-        rpc('create', **payload(slug, database=True, local_mail=True))
+        result = rpc('create', **payload(slug, database=True, local_mail=True))
+        assert 'Sprawdź' not in result['message'], result['message']
         project = json.loads((state / 'projects.json').read_text())[slug]
         assert not project.keys() & {'isolation_id', 'agent_grants', 'isolated_database_owner'}
         assert 'DB_HOST=127.0.0.1' in (root / '.env').read_text()

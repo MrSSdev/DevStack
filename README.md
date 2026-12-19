@@ -19,6 +19,10 @@ Manage development projects, web servers, databases and local HTTPS from one web
 
 Windows 11, WSL2 with Ubuntu 26.04 and systemd, an Ubuntu account with sudo access, and Windows administrator access for initial integration. Frontend builds require Node.js and npm. Use the Linux filesystem for project files.
 
+## Moving from Beta 1
+
+Read the [base selection, migration limits, project import and rollback instructions](docs/TRANSITION.md) before upgrading. Windows hosts synchronization always includes `devstack.local` and `paperclip.local`. Each site owns its HTTPS configuration independently.
+
 ## Quick start
 
 For a first installation, run [**DevStack - First Installation Package**](https://github.com/MrSSdev/DevStack/actions/workflows/first-installation.yml) on `main`, download `DevStack-First-Installation-x64` and follow the included `START-HERE.md`. It contains a matching Git source bundle, Windows integration, signed optional widgets and optional local notification launcher. See [the complete guide](docs/FIRST-INSTALLATION-PACKAGE.md). The manual source-clone installation below is also supported.
@@ -42,13 +46,13 @@ bash scripts/bootstrap-ubuntu.sh
 
 Follow the authentication prompt. Review privileged installation scripts before running them.
 
-Complete the [Windows integration](docs/INSTALL-WINDOWS-WSL.md#3-windows-integration) to configure local certificate trust and domain synchronization. With Ubuntu running, open **https://devstack.test** in your browser.
+Complete the [Windows integration](docs/INSTALL-WINDOWS-WSL.md#3-windows-integration) to configure local certificate trust and domain synchronization. With Ubuntu running, open **https://devstack.local** in your browser.
 
 For existing installations, follow the [update guide](docs/UPGRADING.md).
 
 ## Optional DevStack Tools
 
-[DevStack Tools](extensions/devstack-tools/README.md) provides a shared Playwright Test and agent CLI installation with one managed Chromium browser set. Install, update or remove this extension separately; it is not required by the DevStack core and does not install agents or change project permissions.
+[DevStack Tools](extensions/devstack-tools/README.md) provides the read-only Mail CLI. Install it separately using `bash extensions/devstack-tools/install.sh`. See the [mail guide](daemon/devstack-mail.md) for precise recipient and time filters.
 
 ## Windows widgets
 
@@ -67,7 +71,7 @@ Create a project in the dashboard. The folder identifier follows the project nam
 
 ## Installable app and notifications
 
-DevStack is installable as a PWA from Edge at https://devstack.test. It uses
+DevStack is installable as a PWA from Edge at https://devstack.local. It uses
 the same authenticated panel, with its own Start/taskbar icon and window.
 The header bell opens the local event history. Read, delete individual
 entries or clear all without touching projects or Mailpit. Toasts continue

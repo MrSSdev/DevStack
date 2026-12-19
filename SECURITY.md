@@ -2,6 +2,10 @@
 
 DevStack is intended for trusted local development. Keep the dashboard on loopback, use password authentication and protect your Windows account, Ubuntu files and backups.
 
+## Local trust boundary
+
+PHP and framework installers run under the configured developer identity. Only import trusted projects. Keep `.env` untracked and check imported Git history. MariaDB authenticates a dedicated project user. Redis keys have project prefixes and the local Mailpit inbox is shared. Treat local service access as privileged and keep it on loopback. Windows exports the fixed dashboard names without probing any application or granting access to it.
+
 ## Dashboard and services
 
 The dashboard uses authenticated sessions, CSRF/origin checks and a restricted local privileged helper. Per-project PHP-FPM pools run as the developer account. Use trusted project code and keep database credentials and environment files private.

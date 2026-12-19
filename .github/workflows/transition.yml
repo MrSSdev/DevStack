@@ -61,3 +61,6 @@ jobs:
           sudo test -s /var/lib/devstack/projects.json
           for unit in nginx php8.5-fpm redis-server mariadb devstack-mailpit; do systemctl is-active "$unit"; done
           sudo curl -fsS --cacert /var/lib/devstack/ca/rootCA.pem --resolve before-update.test:443:127.0.0.1 https://before-update.test/ | grep retained
+      - name: Check worker exit codes on failure
+        if: failure()
+        run: sudo journalctl -u devstackd --no-pager -n 40

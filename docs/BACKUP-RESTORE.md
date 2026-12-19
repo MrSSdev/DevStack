@@ -20,7 +20,13 @@ sudo bash scripts/verify-project-db-backup.sh \
   ~/devstack-backups/my-project-YYYYMMDDTHHMMSSZ-XXXXXXXX.sql.gz
 ```
 
-Use the actual filename reported by the backup command. An optional second argument names a table to check for restored rows. Run verification only on trusted dumps: SQL executes with local database administrator privileges.
+Use the actual filename reported by the backup command. An optional second argument names a table to check for restored rows. Use a trusted archive and an independently recorded digest. Verification uses a disposable schema and a restricted MariaDB account. Quiesce application writes before restoring a backup to its original registration.
+
+```bash
+sudo bash scripts/restore-project-db.sh my-project "$ARCHIVE" --confirm my-project --sha256 "$TRUSTED_SHA256"
+```
+
+Restore rehearses the dump first, checks the registration and saves a verified safety copy before replacing data. Retain the safety copy until the application passes acceptance. SQLite projects require a separate consistent application backup, including their database and uploads.
 
 ## 2. Full WSL backup
 

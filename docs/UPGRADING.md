@@ -2,6 +2,8 @@
 
 Update the web application and Windows widgets separately. Save work and prepare [backups](BACKUP-RESTORE.md) before deployment.
 
+For Beta 1, start with [preflight, migration and rollback](TRANSITION.md).
+
 ## DevStack application
 
 In Ubuntu as your ordinary developer account:
@@ -25,7 +27,7 @@ sudo nginx -t
 sudo php-fpm8.5 -t
 ```
 
-Refresh https://devstack.test in the browser.
+Refresh https://devstack.local in the browser.
 
 ### Optional project database and cache services
 

@@ -16,7 +16,7 @@ wsl -d Ubuntu-26.04 -u root -- sha256sum /var/lib/devstack/ca/rootCA.pem
 
 3. Press **Win + R**, run `certmgr.msc` and open **Trusted Root Certification Authorities → Certificates**.
 4. Import the verified public certificate into that store. For machine-wide trust, use `certlm.msc` with administrator access.
-5. Reopen the browser and visit https://devstack.test.
+5. Reopen the browser and visit https://devstack.local.
 
 If you need to establish trust before opening the dashboard, run the reviewed `windows/setup-windows.ps1` procedure in the [installation guide](INSTALL-WINDOWS-WSL.md).
 

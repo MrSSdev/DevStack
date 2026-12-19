@@ -179,33 +179,22 @@ function devstack_rpc_wire(string $op, #[\SensitiveParameter] array $data): stri
     return json_encode(['op' => $op, 'data' => (object) $data], JSON_THROW_ON_ERROR);
 }
 
-function devstack_rpc(string $op, #[\SensitiveParameter] array $data, ?int $deadline = null): array
+function devstack_rpc(string $op, #[\SensitiveParameter] array $data): array
 {
-    $connect = $deadline === null ? 3.0 : min(3.0, ($deadline - hrtime(true)) / 1e9);
-    if ($connect <= 0) throw new RuntimeException('Upłynął czas oczekiwania na pomocnika.');
-    $stream = @stream_socket_client('unix:///run/devstack/control.sock', $errno, $errstr, $connect);
+    $stream = @stream_socket_client('unix:///run/devstack/control.sock', $errno, $errstr, 3.0);
     if ($stream === false) {
         throw new RuntimeException('Pomocnik systemowy DevStack jest niedostępny.');
     }
     try {
-        return devstack_rpc_exchange($stream, $op, $data, $deadline);
+        return devstack_rpc_exchange($stream, $op, $data);
     } finally {
         fclose($stream);
     }
 }
 
-function devstack_rpc_exchange($stream, string $op, #[\SensitiveParameter] array $data, ?int $deadline = null): array
+function devstack_rpc_exchange($stream, string $op, #[\SensitiveParameter] array $data): array
 {
-    // Recovery allows 4 seconds for fresh proof, 45 for the receipt and
-    // cleanup/reply time. With the 3-second connect, leave 4 for FastCGI.
-    if ($deadline === null) {
-        stream_set_timeout($stream, 30);
-    } else {
-        $us = intdiv($deadline - hrtime(true), 1000);
-        if ($us <= 0 || !stream_set_timeout($stream, intdiv($us, 1_000_000), $us % 1_000_000)) {
-            throw new RuntimeException('Upłynął czas oczekiwania na pomocnika.');
-        }
-    }
+    stream_set_timeout($stream, 30);
     $wire = devstack_rpc_wire($op, $data);
     if (strlen($wire) > 65536) {
         throw new InvalidArgumentException('Żądanie jest zbyt długie.');
@@ -214,7 +203,7 @@ function devstack_rpc_exchange($stream, string $op, #[\SensitiveParameter] array
         throw new RuntimeException('Błąd połączenia z pomocnikiem.');
     }
     $response = fgets($stream, 131072);
-    if (($deadline !== null && hrtime(true) >= $deadline) || !is_string($response) || !str_ends_with($response, "\n")) {
+    if (!is_string($response) || !str_ends_with($response, "\n")) {
         throw new RuntimeException('Niepełna odpowiedź pomocnika.');
     }
     $decoded = json_decode($response, true, 16, JSON_THROW_ON_ERROR);

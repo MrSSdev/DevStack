@@ -73,7 +73,7 @@ Get-ScheduledTaskInfo -TaskName 'DevStack Hosts Event Sync'
 
 ## 4. Start working
 
-With Ubuntu running, open **https://devstack.test**. Sign in, create a project and open its local URL. Configure the project directory, document root, local domain, HTTPS and database as required.
+With Ubuntu running, open **https://devstack.local**. Sign in, create a project and open its local URL. Configure the project directory, document root, local domain, HTTPS and database as required.
 
 For optional Windows widgets, see [installation](../windows/widgets/README.md#installation).
 

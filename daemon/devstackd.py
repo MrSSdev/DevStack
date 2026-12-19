@@ -761,7 +761,7 @@ def drop_db(name: str, user: str) -> None:
     mariadb_execute(f"DROP DATABASE IF EXISTS `{name}`; DROP USER IF EXISTS '{user}'@'127.0.0.1';")
 
 
-def sync_project_settings(slug, project, *, initial=False, database=None):
+def sync_project_settings(slug, project, *, initial=False, database=None, docs_only=False, strict=False):
     """Use only the configured developer account, including for imported projects."""
     cfg = config()
     developer = pwd.getpwnam(cfg['dev_user'])
@@ -769,21 +769,35 @@ def sync_project_settings(slug, project, *, initial=False, database=None):
             project['path'] != cfg['projects_dir'] + '/' + slug):
         raise InputError('Nieprawidłowy katalog projektu.')
     payload = {'slug': slug, 'domain': check_domain(project['domain']),
-               'enabled': project.get('local_mail', False), 'initial': initial}
+               'enabled': project.get('local_mail', False), 'initial': initial, 'docs_only': docs_only}
     if database:
         payload['database'] = database
     helper = pathlib.Path(__file__).with_name('project_settings.py')
     try:
-        result = subprocess.run(['/usr/bin/python3', '-I', '-B', '-S', str(helper)],
-                                input=json.dumps(payload).encode(), cwd='/', timeout=10,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                user=developer.pw_uid, group=developer.pw_gid, extra_groups=[],
-                                env={'PATH': '/usr/bin:/bin'}, umask=0o077)
+        # PID 1 switches to the developer before applying service protections.
+        # Database credentials travel only over stdin.
+        result = subprocess.run([
+            '/usr/bin/systemd-run', '--quiet', '--wait', '--pipe', '--collect',
+            '--service-type=exec', '--unit=devstack-settings-' + secrets.token_hex(8),
+            '--uid=' + cfg['dev_user'], '--gid=' + str(developer.pw_gid),
+            '--working-directory=/', '--setenv=PATH=/usr/bin:/bin',
+            '--property=NoNewPrivileges=yes', '--property=ProtectSystem=strict',
+            '--property=ReadWritePaths=' + cfg['projects_dir'], '--property=PrivateTmp=yes',
+            '--property=UMask=0077', '--property=RuntimeMaxSec=8s',
+            '--property=InaccessiblePaths=-/etc/devstack -/var/lib/devstack -/var/lib/devstack-web -/run/devstack',
+            '/usr/bin/python3', '-I', '-B', '-S', str(helper)],
+            input=json.dumps(payload).encode(), cwd='/', timeout=12,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
+        if strict:
+            raise InputError('Nie można zaktualizować ustawień poczty w projekcie.') from None
         return ' Sprawdź ręcznie .env i instrukcję poczty.'
     if result.returncode == 3:
         return ' Zachowano własne instrukcje. Sprawdź DEVSTACK-MAIL.md i AGENTS.md.'
     if result.returncode:
+        print('Project settings worker failed (exit ' + str(result.returncode) + ')', file=sys.stderr, flush=True)
+        if strict:
+            raise InputError('Sprawdź .env, własne dane SMTP i uprawnienia plików. Zachowano poprzednią konfigurację.')
         return ' Nie zmieniono konfiguracji projektu. Sprawdź .env i uprawnienia plików.'
     return ''
 
@@ -810,13 +824,16 @@ def set_project_mail(data):
             run(['/usr/sbin/php-fpm8.5', '-t'])
             project['local_mail'] = enabled
             write_json_atomic(STATE_FILE, registry)
+            warning = sync_project_settings(slug, project, strict=True)
             defer_php_fpm_reload()
         except Exception:
             pool.write_text(php_pool(slug, user, old))
             project['local_mail'] = old
             write_json_atomic(STATE_FILE, registry)
             raise
-    warning = sync_project_settings(slug, project)
+    else:
+        warning = sync_project_settings(slug, project, docs_only=True, strict=True)
+        return {'message': ('Odświeżono instrukcję poczty.' if not warning else warning.strip())}
     return {'message': ('Włączono pocztę lokalną.' if enabled else 'Wyłączono pocztę lokalną.') + warning}
 
 
@@ -842,6 +859,8 @@ def create_environment(data: dict[str, Any], *, prepared_db: tuple[str, str, str
     if any(p.exists() or p.is_symlink() for p in [site_file, site_link, pool_file]):
         raise InputError('Istnieja juz pliki konfiguracyjne dla tego projektu.')
     if database:
+        if prepared_db is None and os.path.lexists(root / '.env'):
+            raise InputError('Projekt ma już plik .env. Wyłącz tworzenie MariaDB lub zabezpiecz i przenieś .env przed importem.')
         require_mariadb_available()
     generated: list[pathlib.Path] = []
     db_info = None

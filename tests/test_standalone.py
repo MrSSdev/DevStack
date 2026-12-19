@@ -47,9 +47,23 @@ class Standalone(unittest.TestCase):
         settings.environment(dict(slug='shop', domain='shop.test', enabled=False))
         self.assertIn('MAIL_MAILER=log', Path('.env').read_text())
 
+    def test_existing_credentials_and_multiline_content(self):
+        for value in ('MAIL_PASSWORD=private', 'VALUE="a\nMAIL_HOST=example\nb"'):
+            Path('.env').write_text(value)
+            with self.assertRaises(ValueError):
+                settings.environment(dict(slug='shop', domain='shop.test', enabled=True))
+            self.assertEqual(Path('.env').read_text(), value)
+
+    def test_ignore_private_environment(self):
+        Path('.gitignore').write_text('keep')
+        params = dict(slug='shop', domain='shop.test', initial=True, enabled=False)
+        settings.environment(params)
+        settings.environment(params)
+        self.assertEqual(Path('.gitignore').read_text(), 'keep\n/.env\n')
+
     def test_instructions(self):
-        for original in (None, b'hello', b'hello\r\n', b'hello\n'):
-            if original:
+        for original in (None, b'', b'hello', b'hello\r\n', b'hello\n'):
+            if original is not None:
                 Path('AGENTS.md').write_bytes(original)
             settings.sync_docs(True, b'one')
             settings.sync_docs(True, b'two')

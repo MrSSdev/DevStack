@@ -53,17 +53,15 @@ dependencies, so the Laravel adapter mirrors the reviewed upstream rules
 
 - React/Svelte/Vue/Livewire: built-in Laravel authentication (default),
   no authentication (`--no-authentication`, selects the official blank kit)
-  or WorkOS (`--workos`, requires a separate account and configuration for
-  functional sign-in), according to available switches. Blade does not add
+  according to available switches. Blade does not add
   authentication scaffolding and has no authentication selector. These
   choices do not change the DevStack dashboard's login policy.
 - Livewire with built-in authentication: single-file components (default)
   or stand-alone classes (`--livewire-class-components`).
 - Built-in authenticated kits with single-file components when applicable:
   optional Teams (`--teams`). The official interactive installer does not
-  ask for Teams with WorkOS, blank kits or class-based Livewire.
+  ask for Teams with blank kits or class-based Livewire.
 - Testing: Pest (default) or PHPUnit.
-- Laravel Boost: optional, off by default.
 - Install/build npm dependencies: on by default, optional skip
   (`--no-node`); when skipped the environment is registered but the developer
   must build assets before using pages that require them. Other package
