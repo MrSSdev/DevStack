@@ -41,15 +41,15 @@ jobs:
           sudo env GITHUB_ACTIONS=true python3 tests/standalone-installed.py seed
       - name: Migrate, verify and exercise the ordinary project lifecycle
         run: |
-          (cd frontend && npm ci --no-audit --no-fund && npm run build)
-          mkdir -p "$HOME/projects/devstack-source"
-          cp -a backend daemon framework-installers scripts "$HOME/projects/devstack-source/"
+          git init -q "$HOME/projects/devstack-source"
+          git -C "$HOME/projects/devstack-source" fetch -q --depth=1 "$GITHUB_WORKSPACE" HEAD
+          git -C "$HOME/projects/devstack-source" switch --detach FETCH_HEAD
           sudo bash scripts/install-mailpit.sh
-          (cd "$HOME/projects/devstack-source" && sudo bash scripts/apply-update.sh)
+          (cd "$HOME/projects/devstack-source" && bash scripts/update.sh --expected-sha "$GITHUB_SHA")
           backup="$(sudo find /var/backups/devstack -name 'update-????????' -type d)"
           sudo bash scripts/rollback.sh "$backup"
           sudo test -e /etc/nginx/sites-enabled/devstack-manager.conf
-          (cd "$HOME/projects/devstack-source" && sudo bash scripts/apply-update.sh)
+          (cd "$HOME/projects/devstack-source" && sudo bash scripts/apply-update.sh "$GITHUB_SHA")
           sudo env GITHUB_ACTIONS=true python3 tests/standalone-installed.py check
       - name: Retain shared services and unrelated TLS material on uninstall
         run: |

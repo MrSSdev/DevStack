@@ -79,6 +79,7 @@ if [[ "$windows_local" -eq 1 ]]; then hosts_opt_in=enabled; fi
 
 echo '[2/5] Running Python and PHP unit tests and security scan...'
 python3 -m unittest discover -s tests -v
+php tests/php-versions.php
 php tests/php-security.php
 if ! php -r 'exit(class_exists(\Dom\HTMLDocument::class) ? 0 : 1);'; then
   echo 'HTML mail preview requires PHP XML/DOM. Install with: sudo apt-get install php8.5-xml' >&2
@@ -93,7 +94,7 @@ php tests/php-notifications.php
 bash scripts/security-scan.sh
 
 echo '[3/5] Checking syntax...'
-bash -n scripts/update.sh scripts/apply-update.sh scripts/install-mailpit.sh scripts/enable-windows-local-notifications.sh
+for file in scripts/*.sh; do bash -n "$file"; done
 php -l backend/public/index.php
 php -l backend/security.php
 php -l backend/mail-preview.php
