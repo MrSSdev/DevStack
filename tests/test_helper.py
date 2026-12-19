@@ -14,6 +14,13 @@ spec.loader.exec_module(d)
 
 
 class ValidationTests(unittest.TestCase):
+    def setUp(self):
+        # The updater runs these checks unprivileged on a workstation with
+        # an existing, intentionally unreadable service state directory.
+        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for key in ('ENGINE_JOB_FILE', 'AUTH_MODE_FILE', 'ENGINE_ACCESS_FILE', 'WINDOWS_SCHTASKS'):
+            self.enterContext(patch.object(d, key, state / key))
+
     def test_project_slug(self):
         for value in ('optiti', 'my-laravel-13', 'devstack2'):
             self.assertEqual(d.check_slug(value), value)

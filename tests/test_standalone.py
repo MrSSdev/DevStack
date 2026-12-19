@@ -26,6 +26,7 @@ class Standalone(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(chdir(self.home))
+        self.enterContext(patch.object(core, 'ENGINE_JOB_FILE', self.home / 'engine-job.json'))
 
     def test_domains_without_other_services(self):
         panels = ['devstack.local', 'paperclip.local']

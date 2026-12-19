@@ -14,6 +14,11 @@ spec.loader.exec_module(d)
 
 
 class EngineJobTests(unittest.TestCase):
+    def setUp(self):
+        state = pathlib.Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for key in ('ENGINE_JOB_FILE', 'AUTH_MODE_FILE', 'ENGINE_ACCESS_FILE'):
+            self.enterContext(patch.object(d, key, state / key))
+
     def test_unit_runs_official_adapter_as_developer_not_root(self):
         with patch.object(d, "config", return_value={"dev_user": "dev"}), \
              patch.object(d.pwd, "getpwnam", return_value=SimpleNamespace(pw_uid=1000, pw_dir="/home/dev")):
