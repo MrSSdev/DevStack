@@ -117,7 +117,7 @@ install -m 0644 -o root -g root "$stage/$unit" "$unitfile"
 systemctl daemon-reload
 systemctl enable --now "$unit"
 ready=0
-for attempt in {1..15}; do
+for _ in {1..15}; do
   if systemctl is-active --quiet "$unit" && curl --noproxy '*' --fail --silent --max-time 2 \
       'http://127.0.0.1:8025/api/v1/messages?limit=1' >/dev/null; then
     ready=1

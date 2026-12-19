@@ -203,7 +203,7 @@ done
 
 echo '[update] Checking the live HTTPS dashboard...'
 healthy=0
-for attempt in 1 2 3 4 5; do
+for _ in 1 2 3 4 5; do
   if python3 -I -S /opt/devstack/scripts/core-release.py check-dashboard /opt/devstack; then
     healthy=1
     break

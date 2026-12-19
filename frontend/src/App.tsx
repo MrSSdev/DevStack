@@ -1,3 +1,4 @@
+import { ProjectRemoval, type RemovalRequest } from '@/components/project-removal'
 import { AdminPasswordSettings } from '@/components/admin-password-settings'
 import { DeploymentFooter } from '@/components/deployment-footer'
 import { LocalGitChoice, LocalGitStatus } from '@/components/local-git'
@@ -6,7 +7,7 @@ import {
   Activity, ArrowLeft, ArrowRight, Check, ChevronRight,
   Copy, Database, ExternalLink, FileCode2, FolderCode, Pencil, ChevronDown, ChevronUp,
   LayoutDashboard, LockKeyhole, LogOut, Mail, Menu, Moon, Plus, RefreshCw,
-  Search, Settings2, ShieldCheck, Sun, Trash2, X,
+  Search, Settings2, ShieldCheck, Sun, X,
 } from 'lucide-react'
 import brandIcon from '@/assets/devstack.svg'
 import { Badge } from '@/components/ui/badge'
@@ -45,6 +46,7 @@ function viewFromHash(): View {
   }
 }
 type Project = {
+  deletion_revision?: string
   slug: string; name: string; domain: string; path: string; webroot: string
   database: boolean; https: boolean; local_mail?: boolean; db_name: string; db_user: string
   nginx_config: string; overrides: string; extra_locations?: string
@@ -103,6 +105,7 @@ export function App() {
   const [authenticated,setAuthenticated]=useState(false)
   const [passwordRequired,setPasswordRequired]=useState(true)
   const [initializing,setInitializing]=useState(true)
+  const [passwordChanged,setPasswordChanged]=useState(false)
   const [loginPassword,setLoginPassword]=useState('')
   // The server sets the theme class in <html> before CSS/JS load.
   // Hydrate React from that exact value to avoid a light-mode flash.
@@ -149,9 +152,6 @@ export function App() {
   const [fullPassword,setFullPassword]=useState('')
   const [revealPassword,setRevealPassword]=useState('')
   const [dbSecret,setDbSecret]=useState('')
-  const [deleteOpen,setDeleteOpen]=useState(false)
-  const [deleteConfirmation,setDeleteConfirmation]=useState('')
-  const [deleteDbConfirm,setDeleteDbConfirm]=useState(false)
   const [testingDb,setTestingDb]=useState(false)
   const [caFingerprint,setCaFingerprint]=useState('')
   const [caInfoError,setCaInfoError]=useState(false)
@@ -370,9 +370,6 @@ export function App() {
     setFullPassword('')
     setDbSecret('')
     setRevealPassword('')
-    setDeleteOpen(false)
-    setDeleteConfirmation('')
-    setDeleteDbConfirm(false)
   },[selected])
   useEffect(()=>{if(!fullEditing)setFullConfig(current?.nginx_config??'')},[current?.nginx_config,fullEditing])
   useEffect(()=>{if(!dbSecret)return;const timer=window.setTimeout(()=>setDbSecret(''),20000);return ()=>window.clearTimeout(timer)},[dbSecret])
@@ -381,7 +378,7 @@ export function App() {
     e.preventDefault();setBusy(true);toast.close('login-error')
     try {
       const info=await request<{authenticated:boolean;csrf:string}>('POST','/api/login',csrf,{password:loginPassword})
-      renewNotificationClient();closingSession.current=false;setDismissedJob(readAcknowledgedJob());setCsrf(info.csrf);setAuthenticated(true);setLoginPassword('');await refresh()
+      renewNotificationClient();closingSession.current=false;setDismissedJob(readAcknowledgedJob());setCsrf(info.csrf);setAuthenticated(true);setLoginPassword('');setPasswordChanged(false);await refresh()
     }catch(e){failLocal(e,'login-error')}finally{setBusy(false)}
   }
   async function logout(){
@@ -552,19 +549,13 @@ export function App() {
       })
     }finally{setTestingDb(false)}
   }
-  async function deleteProject(e:FormEvent<HTMLFormElement>){
-    e.preventDefault()
-    if(!current || deleteConfirmation!==current.slug || (current.database&&!deleteDbConfirm))return
+  async function deleteProject(request:RemovalRequest){
+    if(!current || busy || current.slug!==request.slug)return
     setBusy(true)
     try{
-      await runOperation<{message:string}>('/api/projects/delete',csrf,{
-        slug:current.slug,confirmation:deleteConfirmation,delete_database:current.database && deleteDbConfirm
-      },{
+      await runOperation<{message:string}>('/api/projects/delete',csrf,request,{
         title:'Usuwanie projektu…',description:current.slug,
         onResult:async()=>{
-          setDeleteOpen(false)
-          setDeleteConfirmation('')
-          setDeleteDbConfirm(false)
           setRulesDraft(null)
           setSelected('')
           setView('projects')
@@ -630,7 +621,7 @@ export function App() {
   const linkStyle=(active:boolean)=>cn('flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-sm font-medium transition-colors',active?'bg-primary text-primary-foreground':'text-muted-foreground hover:bg-secondary hover:text-foreground')
 
   if(initializing) return <div className="flex min-h-screen items-center justify-center gap-3 text-sm text-muted-foreground"><RefreshCw className="size-5 animate-spin"/>Uruchamianie DevStack…</div>
-  if(!authenticated) return <div className="flex min-h-screen items-center justify-center bg-background p-6"><div className="w-full max-w-sm space-y-6"><div className="flex justify-center"><img src={brandIcon} alt="" className="size-14"/></div><div className="text-center"><h1 className="text-3xl font-semibold tracking-tight">DevStack</h1><p className="mt-2 text-sm text-muted-foreground">Twoje lokalne środowisko programistyczne.</p></div><Card><CardHeader><CardTitle>Logowanie</CardTitle><CardDescription>Wprowadź hasło panelu ustawione podczas instalacji.</CardDescription></CardHeader><CardContent><form onSubmit={login} className="space-y-3"><Field label="Hasło administratora"><Input type="password" autoComplete="current-password" minLength={1} value={loginPassword} onChange={e=>setLoginPassword(e.target.value)} required autoFocus/></Field><Button className="w-full" type="submit" disabled={busy}>{busy?'Sprawdzanie…':'Zaloguj się'}<ArrowRight/></Button></form></CardContent></Card><p className="text-center text-xs text-muted-foreground"><LockKeyhole className="mr-1 inline size-3"/> Tylko lokalnie · HTTPS · WSL2</p></div></div>
+  if(!authenticated) return <div className="flex min-h-screen items-center justify-center bg-background p-6"><div className="w-full max-w-sm space-y-6"><div className="flex justify-center"><img src={brandIcon} alt="" className="size-14"/></div><div className="text-center"><h1 className="text-3xl font-semibold tracking-tight">DevStack</h1><p className="mt-2 text-sm text-muted-foreground">Twoje lokalne środowisko programistyczne.</p></div><Card><CardHeader><CardTitle>Logowanie</CardTitle><CardDescription>{passwordChanged?'Hasło DevStack zostało zmienione. Zaloguj się nowym hasłem.':'Wprowadź hasło panelu ustawione podczas instalacji.'}</CardDescription></CardHeader><CardContent><form onSubmit={login} className="space-y-3"><Field label="Hasło administratora"><Input type="password" autoComplete="current-password" minLength={1} value={loginPassword} onChange={e=>setLoginPassword(e.target.value)} required autoFocus/></Field><Button className="w-full" type="submit" disabled={busy}>{busy?'Sprawdzanie…':'Zaloguj się'}<ArrowRight/></Button></form></CardContent></Card><p className="text-center text-xs text-muted-foreground"><LockKeyhole className="mr-1 inline size-3"/> Tylko lokalnie · HTTPS · WSL2</p></div></div>
   return <div className="min-h-dvh bg-background">
     {navOpen&&<button type="button" aria-label="Zamknij menu" className="fixed inset-0 z-30 bg-black/40 lg:hidden" onClick={()=>setNavOpen(false)}/>}
     <aside ref={navigation} id="main-navigation" inert={!desktop&&!navOpen} role={!desktop&&navOpen?'dialog':undefined} aria-modal={!desktop&&navOpen?true:undefined} aria-label="Menu główne" className={cn('fixed inset-y-0 left-0 z-40 flex w-52 flex-col border-r bg-card px-3 py-3 transition-transform lg:translate-x-0',navOpen?'translate-x-0':'-translate-x-full')}>
@@ -698,14 +689,7 @@ export function App() {
             </div>}
           </div>
         </CardContent></Card>
-        <Card className="border-destructive/35"><CardHeader><CardTitle className="text-destructive">Usuwanie projektu</CardTitle><CardDescription>Usuwa konfigurację Nginx, pulę PHP-FPM i certyfikat projektu. Pliki w katalogu projektu pozostają na dysku.</CardDescription></CardHeader><CardContent className="space-y-3">
-          {!deleteOpen?<Button variant="destructive" disabled={busy} onClick={()=>{setDeleteConfirmation('');setDeleteDbConfirm(false);setDeleteOpen(true)}}><Trash2/>Usuń projekt z DevStack</Button>:<form className="space-y-3" onSubmit={deleteProject}>
-            <p className="text-sm">Potwierdź usunięcie projektu <strong>{current.name}</strong> (<code>{current.slug}</code>). Nie dotyczy to plików źródłowych w <code>{current.path}</code>.</p>
-            {current.database&&<label className="flex items-start gap-3 rounded-lg border border-destructive/40 bg-destructive/5 p-3 text-sm"><input type="checkbox" className="mt-1 size-4 accent-red-600" checked={deleteDbConfirm} onChange={e=>setDeleteDbConfirm(e.target.checked)}/><span><strong>Rozumiem, że baza MariaDB {current.db_name} i jej użytkownik zostaną trwale usunięci.</strong> Dane bazy nie mogą zostać odzyskane bez kopii zapasowej.</span></label>}
-            <Field label={`Wpisz dokładnie: ${current.slug}`}><Input autoComplete="off" spellCheck={false} value={deleteConfirmation} onChange={e=>setDeleteConfirmation(e.target.value)} required/></Field>
-            <div className="flex flex-wrap gap-2"><Button type="submit" variant="destructive" disabled={busy||deleteConfirmation!==current.slug||(current.database&&!deleteDbConfirm)}><Trash2/>{busy?'Usuwanie…':'Potwierdź usunięcie'}</Button><Button variant="outline" type="button" disabled={busy} onClick={()=>{setDeleteOpen(false);setDeleteConfirmation('');setDeleteDbConfirm(false)}}>Anuluj</Button></div>
-          </form>}
-        </CardContent></Card></div>}
+        <ProjectRemoval project={current} allowFiles={passwordRequired} busy={busy||engineBusy} onRemove={deleteProject}/></div>}
       {view==='mail'&&<MailInbox key={mailRoute} initialMessage={mailRoute} status={serviceStatusUnavailable?'unknown':server.mailpit} csrf={csrf} refreshStatus={()=>{void refresh()}}/>}
       {view==='settings'&&<div className="space-y-3">
         
@@ -714,7 +698,7 @@ export function App() {
         <section aria-label="Windows" hidden={settingsTab!=='windows'}><Card><CardHeader><CardTitle>Synchronizacja Windows</CardTitle></CardHeader><CardContent className="space-y-3 text-sm"><p>Zmiany domen .test są automatycznie zapisywane w zarządzanym bloku Windows hosts.</p><p className="text-muted-foreground">Pierwsza instalacja wymaga administratora Windows. Ręczna synchronizacja: <code className="break-all rounded bg-secondary px-1">windows/sync-hosts.ps1</code>.</p></CardContent></Card></section>
         <section aria-label="Widżety" hidden={settingsTab!=='widgets'}><WidgetServiceSettings services={managed} csrf={csrf} refresh={()=>refresh()}/></section>
         <section aria-label="Powiadomienia" hidden={settingsTab!=='notifications'}><NotificationSettings model={notifications}/></section>
-        <section aria-label="Bezpieczeństwo" hidden={settingsTab!=='security'}><div className="space-y-3"><Card><CardHeader><CardTitle>Dostęp do panelu</CardTitle></CardHeader><CardContent className="space-y-2"><Info label="Logowanie" value={passwordRequired?'Włączone (hasło)':'Wyłączone (tylko lokalnie)'}/><Info label="Instalatory" value={engineAllowed?(passwordRequired?'Po zalogowaniu':'Dozwolone lokalnie bez hasła'):'Wymagają zgody administratora'}/><p className="text-xs text-muted-foreground">Zmiana trybu logowania (administrator Ubuntu): <code className="break-all">sudo php /opt/devstack/scripts/configure-auth.php --setup</code></p></CardContent></Card>{passwordRequired&&<AdminPasswordSettings csrf={csrf} onChanged={()=>{setAuthenticated(false)}}/>}<Card><CardHeader><CardTitle>Certyfikat CA w Windows</CardTitle><CardDescription>Publiczny certyfikat mkcert dla Windows.</CardDescription></CardHeader>
+        <section aria-label="Bezpieczeństwo" hidden={settingsTab!=='security'}><div className="space-y-3"><Card><CardHeader><CardTitle>Dostęp do panelu</CardTitle></CardHeader><CardContent className="space-y-2"><Info label="Logowanie" value={passwordRequired?'Włączone (hasło)':'Wyłączone (tylko lokalnie)'}/><Info label="Instalatory" value={engineAllowed?(passwordRequired?'Po zalogowaniu':'Dozwolone lokalnie bez hasła'):'Wymagają zgody administratora'}/><p className="text-xs text-muted-foreground">Zmiana trybu logowania (administrator Ubuntu): <code className="break-all">sudo php /opt/devstack/scripts/configure-auth.php --setup</code></p></CardContent></Card>{passwordRequired&&<AdminPasswordSettings csrf={csrf} onChanged={()=>{setPasswordChanged(true);setDbSecret('');setFullPassword('');setRevealPassword('');setAuthenticated(false)}}/>}<Card><CardHeader><CardTitle>Certyfikat CA w Windows</CardTitle><CardDescription>Publiczny certyfikat mkcert dla Windows.</CardDescription></CardHeader>
         <CardContent className="space-y-3 text-sm">
           <p className="text-muted-foreground">Import CA wymaga ręcznego potwierdzenia w Windows.</p>
           <Button type="button" variant="outline" onClick={()=>{window.location.assign('/api/ca')}}><ShieldCheck/>Pobierz publiczny certyfikat CA (.cer)</Button>

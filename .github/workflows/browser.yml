@@ -30,7 +30,11 @@ concurrency:
 
 jobs:
   browser:
-    name: Installed stack, Chromium, themes and SMTP
+    name: Installed stack, Chromium (${{ matrix.group }})
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [projects, mail, pwa, notifications, platform]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -53,6 +57,8 @@ jobs:
           # The product targets Ubuntu 26.04. The 24.04 CI image needs the
           # upstream PHP packaging repository for the same 8.5 FPM packages.
           sudo add-apt-repository -y ppa:ondrej/php
+          test "$(stat -c %u /opt)" = 0 && test ! -L /opt
+          sudo chmod go-w /opt
           mkdir -p "$HOME/projects"
           printf '2\nDISABLE\n' | sudo bash scripts/install.sh
           sudo bash scripts/install-mailpit.sh
@@ -98,6 +104,7 @@ jobs:
           test ! -e /opt/devstack/push-helper.php
           test ! -e /opt/devstack/scripts/notification-push.py
       - name: Exercise the Windows notification RPC through real restricted systemd
+        if: matrix.group == 'platform'
         run: sudo env GITHUB_ACTIONS=true python3 tests/windows-notification-systemd-smoke.py
       - name: Install browser tooling
         run: |
@@ -108,7 +115,8 @@ jobs:
         env:
           DEVSTACK_E2E_ISOLATED: '1'
           NODE_EXTRA_CA_CERTS: /usr/local/share/ca-certificates/devstack-browser.crt
-        run: /tmp/devstack-browser-venv/bin/python tests/browser-smoke.py
+          DEVSTACK_BROWSER_GROUP: ${{ matrix.group }}
+        run: /tmp/devstack-browser-venv/bin/python tests/browser-smoke.py --group "$DEVSTACK_BROWSER_GROUP"
       - name: Diagnostics on failure
         if: failure()
         run: |
@@ -117,7 +125,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: devstack-browser-verification
+          name: devstack-browser-verification-${{ matrix.group }}
           path: browser-results/
           if-no-files-found: warn
           retention-days: 1

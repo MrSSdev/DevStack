@@ -95,6 +95,25 @@ else:
         if slug == 'import-site':
             assert (root / 'AGENTS.md').read_bytes() == b'own'
         assert 'MAIL_MAILER=log' in (root / '.env').read_text()
-        rpc('delete_project', slug=slug, confirmation=slug, delete_database=True)
-        assert root.is_dir()
+        revision = next(p['deletion_revision'] for p in rpc('status')['projects'] if p['slug'] == slug)
+        kwargs = dict(slug=slug, confirmation=slug, delete_database=True, deletion_revision=revision)
+        if slug == 'import-site':
+            rpc('delete_project', **kwargs)
+            assert root.is_dir()
+        else:
+            # Exercise password-only file removal over the daemon on the hosted runner.
+            mode = Path('/etc/devstack/auth.mode')
+            previous = mode.read_bytes()
+            try:
+                mode.write_text('required\n')
+                git = rpc('local_git_status', slug=slug)
+                assert git['state'] == 'absent'
+                assert rpc('initialize_local_git', slug=slug, revision=git['revision'])['state'] == 'created'
+                assert rpc('local_git_status', slug=slug)['state'] == 'existing'
+                assert (root / '.git/HEAD').read_text().strip() == 'ref: refs/heads/main'
+                (root / 'outside').symlink_to(old)
+                rpc('delete_project', **kwargs, delete_files=True, confirm_files=slug)
+                assert not root.exists() and (old / 'existing.sqlite').exists()
+            finally:
+                mode.write_bytes(previous)
     print('PASS: existing settings, HTTPS, SQLite, create/import, per-project MariaDB, mail switch and deletion')

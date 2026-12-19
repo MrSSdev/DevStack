@@ -47,6 +47,9 @@ resolve_installer_options = _installer_common.resolve_installer_options
 _services_spec = importlib.util.spec_from_file_location('devstack_managed_services', pathlib.Path(__file__).resolve().with_name('managed_services.py'))
 managed_services = importlib.util.module_from_spec(_services_spec)
 _services_spec.loader.exec_module(managed_services)
+_removal_spec = importlib.util.spec_from_file_location('devstack_project_removal', pathlib.Path(__file__).resolve().with_name('project_removal.py'))
+removal = importlib.util.module_from_spec(_removal_spec)
+_removal_spec.loader.exec_module(removal)
 ENGINE_RESULTS = queue.SimpleQueue()
 ENGINE_ACTIVE = {'preparing', 'scaffolding', 'configuring', 'migrating', 'checking', 'installing', 'updating'}
 ENGINE_VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+\Z')
@@ -399,6 +402,7 @@ def public_projects() -> list[dict[str, Any]]:
                 'local_mail', 'db_name', 'db_user', 'overrides', 'extra_locations', 'engine', 'starter_kit',
                 'starter_kit_label', 'installer_options', 'installer_option_labels', 'engine_status') if key in p}
         item['slug'] = slug
+        item['deletion_revision'] = removal.revision(p)
         item.pop('detected_framework', None)
         if slug in frameworks:
             item['detected_framework'] = frameworks[slug]
@@ -979,13 +983,19 @@ def test_project_database(data: dict[str, Any]) -> dict[str, str]:
 
 
 def delete_project(data: dict[str, Any]) -> dict[str, str]:
-    """Remove only managed hosting resources; NEVER delete the source tree.
+    """Keep source files unless an authenticated owner confirms them separately.
 
     A MariaDB project requires explicit acknowledgement of permanent database
     removal. Staged Nginx/PHP configs are restored if a pre-commit step fails.
     """
     ensure_engine_idle()
-    if set(data) != {'slug', 'confirmation', 'delete_database'}:
+    keys = {'slug', 'confirmation', 'delete_database'}
+    purge = data.get('delete_files') is True
+    if purge:
+        keys.update(('delete_files', 'confirm_files', 'deletion_revision'))
+    elif 'deletion_revision' in data:
+        keys.add('deletion_revision')
+    if set(data) != keys:
         raise InputError('Nieprawidlowe dane usuwania projektu.')
     slug = check_slug(data.get('slug'))
     if data.get('confirmation') != slug:
@@ -1004,6 +1014,16 @@ def delete_project(data: dict[str, Any]) -> dict[str, str]:
         raise InputError('Sciezka projektu w stanie DevStack jest nieprawidlowa.')
     check_domain(project.get('domain'))
     check_webroot(project.get('webroot'))
+    if 'deletion_revision' in data:
+        folder = removal.folder_id(project)
+        if data['deletion_revision'] != removal.digest([project, folder]):
+            raise InputError('Rejestracja lub katalog projektu uległy zmianie. Odśwież panel.')
+    if purge:
+        key = project.get('project_id')
+        if (data['confirm_files'] != slug or AUTH_MODE_FILE.read_text().strip() != 'required'
+                or not key or not folder):
+            raise InputError('Usuwanie plików wymaga potwierdzenia, aktualnego katalogu i logowania hasłem.')
+        removal.files(cfg, slug, key, folder, remove=False)
     database = project.get('database') is True
     if database != delete_database:
         if database:
@@ -1100,13 +1120,21 @@ def delete_project(data: dict[str, Any]) -> dict[str, str]:
         print('Warning: leftover generated project Nginx backup ' + slug, file=sys.stderr)
         backup_warning = ' Nie udalo sie usunac kopii poprzedniej konfiguracji Nginx.'
 
-    if project.get('local_mail'):
+    files_message = ' Pliki projektu pozostaly na dysku.'
+    if purge:
+        try:
+            removal.files(cfg, slug, key, folder, remove=True)
+            files_message = ' Usunięto katalog projektu.'
+        except (ValueError, OSError):
+            files_message = (' Hosting usunięto. Sprawdź pozostałe pliki w katalogu projektu '
+                             'lub ~/projects/.devstack-delete-' + key + '.')
+    elif project.get('local_mail'):
         backup_warning += sync_project_settings(slug, {**project, 'local_mail': False})
     # The committed state is authoritative; queue reconciliation once after deletion.
     hosts_warning = request_windows_hosts_sync()
     return {'message': 'Projekt usuniety z Nginx, PHP-FPM i DevStack' +
             (' wraz z baza MariaDB.' if database else '.') +
-            ' Pliki projektu pozostaly na dysku. Windows hosts zsynchronizuje sie automatycznie.' + backup_warning + hosts_warning}
+            files_message + ' Windows hosts zsynchronizuje sie automatycznie.' + backup_warning + hosts_warning}
 
 
 def reveal(data: dict[str, Any]) -> dict[str, str]:

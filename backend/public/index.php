@@ -343,17 +343,22 @@ try {
         $respond(200, ['ok' => true, 'result' => devstack_rpc('test_project_database', ['slug' => $body['slug']])]);
     }
     if ($method === 'POST' && $path === '/api/projects/delete') {
-        if (count($body) !== 3 ||
+        $deleteFiles = ($body['delete_files'] ?? false) === true;
+        if (array_diff(array_keys($body), ['slug', 'confirmation', 'delete_database', 'deletion_revision', 'delete_files', 'confirm_files']) ||
             !is_string($body['slug'] ?? null) ||
             !is_string($body['confirmation'] ?? null) ||
-            !is_bool($body['delete_database'] ?? null)) {
+            !is_bool($body['delete_database'] ?? null) ||
+            !is_string($body['deletion_revision'] ?? null) || !preg_match('~^[0-9a-f]{64}$~D', $body['deletion_revision']) ||
+            (array_key_exists('delete_files', $body) && !is_bool($body['delete_files'])) ||
+            ($deleteFiles && ($body['confirm_files'] ?? null) !== $body['slug']) ||
+            (!$deleteFiles && array_key_exists('confirm_files', $body))) {
             $respond(422, ['ok' => false, 'error' => 'Nieprawidłowe dane usuwania projektu.']);
         }
-        $respond(200, ['ok' => true, 'result' => devstack_rpc('delete_project', [
-            'slug' => $body['slug'],
-            'confirmation' => $body['confirmation'],
-            'delete_database' => $body['delete_database'],
-        ])]);
+        if ($deleteFiles && (!devstack_credential_admin() || !devstack_is_panel_origin($origin))) {
+            $respond(403, ['ok' => false, 'error' => 'Usunięcie plików wymaga logowania hasłem z panelu DevStack.']);
+        }
+        if (!$deleteFiles) unset($body['delete_files']);
+        $respond(200, ['ok' => true, 'result' => devstack_rpc('delete_project', $body)]);
     }
     if ($method === 'POST' && $path === '/api/reveal') {
         $pw = $body['password'] ?? null;

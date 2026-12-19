@@ -1,7 +1,6 @@
 """Contracts shared by the fresh install and Beta 1 upgrade."""
 from contextlib import chdir
 import importlib.util
-import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -60,6 +59,16 @@ class Standalone(unittest.TestCase):
         settings.environment(params)
         settings.environment(params)
         self.assertEqual(Path('.gitignore').read_text(), 'keep\n/.env\n')
+
+    def test_stale_deletion_revision(self):
+        tree = Path('demo').resolve()
+        tree.mkdir()
+        project = dict(path=str(tree), project_id='1'*32)
+        before = core.removal.revision(project)
+        self.assertNotEqual(before, core.removal.revision(dict(project, project_id='2'*32)))
+        tree.rename('renamed')
+        tree.mkdir()
+        self.assertNotEqual(before, core.removal.revision(project))
 
     def test_instructions(self):
         for original in (None, b'', b'hello', b'hello\r\n', b'hello\n'):

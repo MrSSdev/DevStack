@@ -23,7 +23,7 @@ DIGEST = re.compile(r'[a-f0-9]{64}')
 BACKEND = ('security.php', 'mail-preview.php', 'notifications.php', 'versions.php', 'public/index.php')
 DAEMON = ('devstackd.py', 'managed_services.py', 'service-catalog.json', 'wsl_ca.py',
           'project_frameworks.py', 'project_local_git.py', 'windows_widgets_version.py',
-          'project_settings.py', 'devstack-mail.md')
+          'project_settings.py', 'project_removal.py', 'devstack-mail.md')
 SCRIPTS = ('project_db.py', 'notifications-worker.php', 'devstack-notifications.service', 'devstack-notifications.timer',
            'devstackd.service', 'list-domains.py', 'watch-domains.py', 'set-password.php',
            'configure-auth.php', 'auth-store.php', 'core-release.py', 'read-windows-widgets.ps1',

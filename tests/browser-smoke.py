@@ -3,11 +3,13 @@
 The app, PHP session boundary, Unix helper, Nginx, databases, and Mailpit are
 real. The dedicated notification lifecycle scenario replays only engine_job in a state response. The context guards every external HTTP(S) request; only the two controlled image fixtures are fulfilled during explicit image opt-in. Mailbox requests and writes are real. Never use a personal inbox.
 """
+import argparse
 import base64
 import json
 import os
 import pathlib
 import re
+import secrets
 import smtplib
 import subprocess
 import time
@@ -114,8 +116,9 @@ class BrowserAcceptance(unittest.TestCase):
         login = self.post('/api/login', {'password':os.environ['DEVSTACK_E2E_PASSWORD']})
         self.assertEqual(login.status, 200, login.text())
         self.csrf = login.json()['csrf']
-        self.context.tracing.start(screenshots=True, snapshots=True)
-        self.addCleanup(lambda: self.context.tracing.stop(path=str(OUT / (self._testMethodName+'.zip'))))
+        if not self._testMethodName.startswith('test_05b_password'):
+            self.context.tracing.start(screenshots=True, snapshots=True)
+            self.addCleanup(lambda: self.context.tracing.stop(path=str(OUT / (self._testMethodName+'.zip'))))
         mailpit('DELETE', data={'IDs':[]})
         # Wait for Mailpit's search index, not a fixed delay.
         self.wait_total(0)
@@ -735,6 +738,84 @@ class BrowserAcceptance(unittest.TestCase):
         dialog.get_by_role('button',name='Potwierdź',exact=True).click()
         expect(dialog.get_by_text('Działa',exact=True)).to_be_visible(timeout=12000)
 
+    def test_05b_password_change_invalidates_two_browser_contexts(self):
+        endpoint = BASE + '/api/admin/change-password'
+        protected = BASE + '/api/services/status'
+        old = os.environ['DEVSTACK_E2E_PASSWORD']
+        new = secrets.token_hex(4)
+        too_short = new[:-1]
+        payload = {'current_password': old, 'new_password': new, 'confirmation': new}
+        other = self.browser.new_context()
+        self.addCleanup(other.close)
+
+        def login(context, password):
+            csrf = context.request.get(BASE + '/api/session').json()['csrf']
+            return context.request.post(BASE + '/api/login', data={'password': password},
+                                        headers={'Origin': BASE, 'X-CSRF-Token': csrf})
+
+        second = login(other, old)
+        self.assertEqual(second.status, 200)
+        other_csrf = second.json()['csrf']
+        headers = {'Origin': BASE, 'X-CSRF-Token': self.csrf}
+        self.assertEqual(self.context.request.post(endpoint, data=payload, headers={'Origin': BASE}).status, 403)
+        self.assertEqual(self.context.request.post(endpoint, data={**payload, 'new_password': too_short,
+                                                   'confirmation': too_short}, headers=headers).status, 422)
+        self.assertEqual(self.context.request.post(endpoint, data={**payload, 'confirmation': ''}, headers=headers).status, 422)
+        self.assertEqual(self.context.request.post(endpoint, data={**payload, 'current_password': secrets.token_urlsafe(24)},
+                                                   headers=headers).status, 401)
+
+        # Narrow the synthetic hash file permissions. Reads still work and the
+        # protected writer must refuse this unexpected store metadata.
+        hash_path = '/etc/devstack/auth.hash'
+        self.assertEqual(subprocess.check_output(['sudo', '-n', 'stat', '-c', '%a', hash_path], text=True).strip(), '640')
+        subprocess.run(['sudo', '-n', 'chmod', '0440', hash_path], check=True)
+        try:
+            self.assertEqual(self.context.request.post(endpoint, data=payload, headers=headers).status, 503)
+            self.assertEqual(self.context.request.get(protected).status, 200)
+            self.assertEqual(other.request.get(protected).status, 200)
+        finally:
+            subprocess.run(['sudo', '-n', 'chmod', '0640', hash_path], check=True)
+
+        # A separate administrator already holds the real shared write lock.
+        with subprocess.Popen(
+            ['sudo', '-n', 'flock', '-w', '3', '-x', '/etc/devstack', 'sh', '-c', 'echo locked; read -r line'],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        ) as writer:
+            try:
+                self.assertEqual(writer.stdout.readline().strip(), 'locked')
+                self.assertEqual(other.request.post(endpoint, data=payload,
+                    headers={'Origin': BASE, 'X-CSRF-Token': other_csrf}).status, 409)
+            finally:
+                writer.stdin.close()
+        self.assertEqual(self.context.request.get(protected).status, 200)
+        self.assertEqual(other.request.get(protected).status, 200)
+
+        self.goto('settings')
+        self.page.get_by_role('navigation', name='Kategorie ustawień').get_by_role('button', name='Bezpieczeństwo', exact=True).click()
+        form = self.page.get_by_role('form', name='Zmiana hasła DevStack')
+        form.get_by_label('Aktualne hasło DevStack', exact=True).fill(old)
+        form.get_by_label('Nowe hasło DevStack', exact=True).fill(too_short)
+        form.get_by_label('Powtórz nowe hasło DevStack', exact=True).fill(too_short)
+        form.get_by_role('button', name='Zmień hasło DevStack').click()
+        expect(form.get_by_role('alert')).to_contain_text('8–200 bajtów')
+        form.get_by_label('Nowe hasło DevStack', exact=True).fill(new)
+        form.get_by_label('Powtórz nowe hasło DevStack', exact=True).fill(new)
+        with self.page.expect_response(endpoint) as change:
+            form.get_by_role('button', name='Zmień hasło DevStack').click()
+        reply = change.value
+        self.assertEqual(reply.status, 200)
+        self.assertEqual(reply.json(), {'ok': True, 'result': {'state': 'confirmed'}})
+        # This suite uses this disposable installation for its later login tests.
+        os.environ['DEVSTACK_E2E_PASSWORD'] = new
+        expect(self.page.get_by_text('Hasło DevStack zostało zmienione. Zaloguj się nowym hasłem.')).to_be_visible()
+        self.assertEqual(self.context.request.get(protected).status, 401)
+        self.assertEqual(other.request.get(protected).status, 401)
+        fresh = self.browser.new_context()
+        self.addCleanup(fresh.close)
+        self.assertEqual(login(fresh, old).status, 401)
+        self.assertEqual(login(fresh, new).status, 200)
+        self.assertEqual(fresh.request.get(protected).status, 200)
+
     def test_04b_live_external_service_status(self):
         # Use real systemd, outside the panel RPC, as the Windows bridge does.
         # A successful command is not evidence that the displayed state changed.
@@ -923,6 +1004,49 @@ class BrowserAcceptance(unittest.TestCase):
         expect(installer).to_have_count(0)
         self.page.unroute('**/api/state',job_response)
 
+    def test_08a_pwa_deployed_versions_and_widget_refresh(self):
+        real = self.context.request.get(BASE + '/api/versions')
+        self.assertEqual(real.status, 200)
+        self.assertIn('no-store', real.headers['cache-control'])
+        expected = real.json()['result']['core']
+        self.assertEqual((expected['version'], expected['source']), ('0.2.0', 'git'))
+        revision = expected['revision']
+        self.assertRegex(revision, '^[a-f0-9]{40}$')
+        self.page.set_viewport_size({'width': 320, 'height': 750})
+        self.page.clock.install()
+        fixture = {'core': expected, 'widgets': {'status': 'installed', 'version': '4.12.3.8'}}
+        self.page.route('**/api/versions', lambda route: route.fulfill(json={'ok': True, 'result': fixture}))
+        self.goto('dashboard')
+        self.page.wait_for_function('navigator.serviceWorker.controller !== null')
+        footer = self.page.locator('main footer')
+        label = footer.get_by_text(f'DevStack 0.2.0 · {revision[:7]}', exact=True)
+        expect(label).to_be_visible()
+        expect(footer.get_by_text('PHP 8.5 · localhost', exact=True)).to_be_visible()
+        expect(footer.get_by_text('Widgets 4.12.3.8', exact=True)).to_be_visible()
+        label.click()
+        expect(footer.get_by_text(revision, exact=True)).to_be_visible()
+        self.assertTrue(footer.evaluate('el => el.scrollWidth <= el.clientWidth + 1'))
+
+        for widgets, text in (
+                ({'status': 'installed', 'version': '4.12.4.0'}, 'Widgets 4.12.4.0'),
+                ({'status': 'absent'}, 'Widgets · niezainstalowane'),
+                ({'status': 'unavailable'}, 'Widgets · odczyt niedostępny'),
+                ({'status': 'stale'}, 'Widgets · odczyt nieaktualny'),
+                ({'status': 'installed', 'version': 'invalid'}, 'Widgets · odczyt niedostępny')):
+            fixture['widgets'] = widgets
+            self.page.clock.fast_forward(31_000)
+            expect(footer.get_by_text(text, exact=True)).to_be_visible()
+            expect(label).to_be_visible()
+        fixture['core'] = {'version': '0.2.0', 'source': 'modified', 'revision': None}
+        self.page.reload()
+        expect(footer.get_by_text('DevStack 0.2.0 · źródła zmodyfikowane', exact=True)).to_be_visible()
+        fixture['core'] = {'version': '0.2.0', 'source': 'unknown', 'revision': None}
+        self.page.clock.fast_forward(31_000)
+        expect(footer.get_by_text('DevStack 0.2.0 · rewizja nieznana', exact=True)).to_be_visible()
+        fixture.pop('core')
+        self.page.clock.fast_forward(31_000)
+        expect(footer.get_by_text('DevStack · wersja nieznana', exact=True)).to_be_visible()
+
     def test_08_pwa_and_notification_history(self):
         manifest=self.context.request.get(BASE+'/manifest.webmanifest')
         self.assertEqual(manifest.status,200)
@@ -1011,7 +1135,7 @@ class BrowserAcceptance(unittest.TestCase):
             # click/cold-login assertions. Other toasts are untouched.
             external_subjects={'Notification fixture gamma','Notification fixture delta',
                                'Notification fixture epsilon','Notification fixture eta'}
-            def external_delivery(route):
+            def filter_external_delivery(route):
                 response=route.fetch()
                 payload=response.json()
                 if response.ok and isinstance(payload.get('result'),dict):
@@ -1019,6 +1143,7 @@ class BrowserAcceptance(unittest.TestCase):
                     state['toast']=[n for n in state.get('toast',[]) if n['description'] not in external_subjects]
                     route.fulfill(response=response,json=payload)
                 else:route.fulfill(response=response)
+            external_delivery=filter_external_delivery
             self.page.route('**/api/notifications/poll',external_delivery)
             # Simulate the exact same-origin fragment produced by the actual
             # notificationclick handler (unit tested separately). No fake
@@ -1610,11 +1735,54 @@ class BrowserAcceptance(unittest.TestCase):
         self.dismiss_visible_toasts()
 
 
-if __name__=='__main__':
-    # Rate limiting is tested last because it is deliberately shared by all sessions.
-    suite=unittest.defaultTestLoader.loadTestsFromTestCase(BrowserAcceptance)
-    tests=list(suite)
-    tests.sort(key=lambda t:t._testMethodName=='test_03_session_csrf_origin_validation_and_rate_limit')
-    result=unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(tests))
+BROWSER_GROUPS = {
+    # Installer toast navigation reuses the project created by test_01.
+    'projects': (
+        'test_01_real_project_and_all_views',
+        'test_04_navigation_forms_widgets_and_service_confirmation',
+        'test_07_global_toasts_and_job_presentation',
+    ),
+    'mail': (
+        'test_02_mail_rendering_download_search_pagination_and_deletion',
+        'test_06_mailpit_offline_and_recovery',
+    ),
+    'pwa': ('test_08_pwa_and_notification_history', 'test_08a_pwa_deployed_versions_and_widget_refresh'),
+    'notifications': (
+        'test_09_notification_presence_lifecycle',
+        'test_10_visible_toast_marks_exact_history_read',
+        'test_11_actual_service_completion_notification',
+        'test_11b_service_autostart_in_panel_only',
+        'test_11c_native_dialog_move_during_toast_exit',
+        'test_12_native_toast_stack_and_no_animation_overflow',
+    ),
+    'platform': (
+        'test_01b_wsl_ca_button_installs_only_public_ca',
+        'test_04b_live_external_service_status',
+        'test_04c_live_unexpected_service_failure',
+        'test_05_login_screen_and_form',
+        'test_05b_password_change_invalidates_two_browser_contexts',
+        # Rate limiting is deliberately shared by all sessions in this runner.
+        'test_03_session_csrf_origin_validation_and_rate_limit',
+    ),
+}
+
+
+def select_tests(group):
+    tests = unittest.defaultTestLoader.loadTestsFromTestCase(BrowserAcceptance)
+    assigned = [name for names in BROWSER_GROUPS.values() for name in names]
+    by_name = {test._testMethodName: test for test in tests}
+    if set(assigned) != set(by_name) or len(assigned) != len(by_name):
+        raise RuntimeError('Each browser regression must belong to exactly one CI group.')
+    if group is None:
+        # Preserve the original serial order for local acceptance.
+        return sorted(tests, key=lambda test: test._testMethodName == 'test_03_session_csrf_origin_validation_and_rate_limit')
+    return [by_name[name] for name in BROWSER_GROUPS[group]]
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--group', choices=BROWSER_GROUPS)
+    args = parser.parse_args()
+    result = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(select_tests(args.group)))
     (OUT / 'report.json').write_text(json.dumps({'tests':result.testsRun,'failures':[(str(t),msg) for t,msg in result.failures],'errors':[(str(t),msg) for t,msg in result.errors],'success':result.wasSuccessful()},ensure_ascii=False,indent=2))
     raise SystemExit(not result.wasSuccessful())
