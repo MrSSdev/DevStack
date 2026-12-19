@@ -54,6 +54,8 @@ Git uses smart HTTPS. The CLI starts a single-use loopback proxy with an invocat
 
 The [REST allowlist](github/github_transport.py) covers issues, comments, pull requests, reviews, merges, checks, Actions results and job logs, refs, tags, releases and assets. Use `gh api`, explicit page numbers and a specific SHA for review and merge. GitHub still applies repository rules and App permissions. Actions are read-only. General GraphQL queries, arbitrary redirects, personal credential helpers, workflow administration, arbitrary hosts and an MCP server are outside this extension. The relay limits REST request bodies to 1 MiB and Git transfers, uploads and replies to 32 MiB per exchange. Large clones may need a shallow checkout. Tooling that requires raw tokens or GraphQL-only commands needs a different authorized client.
 
+The relay uses read-only tokens for GET requests, even in a project with write access. [GitHub hides draft releases from readers without push access](https://docs.github.com/en/rest/releases/releases#list-releases). Record the ID returned when creating a draft. An empty list or a 403 does not prove deletion. After an ambiguous write response, stop and ask an authorized maintainer to check the exact draft in GitHub before retrying. Do not pass a maintainer's credentials to the client.
+
 The App is the publishing identity. Commit authorship and a tool's internal review record are separate. Two clients using the same App cannot satisfy GitHub's independent approval requirement for the App's own PR. Use another authorized GitHub reviewer when required. Never relax branch rules.
 
 ### Update, disconnect and remove
