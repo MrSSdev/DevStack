@@ -53,7 +53,7 @@ class Standalone(unittest.TestCase):
                 Path('AGENTS.md').write_bytes(original)
             settings.sync_docs(True, b'one')
             settings.sync_docs(True, b'two')
-            self.assertEqual(Path('AGENTS.md').read_bytes().count(b'DEVSTACK-MAIL.md'), 2)
+            self.assertEqual(Path('AGENTS.md').read_bytes().count(b'DEVSTACK-MAIL.md'), 1)
             self.assertTrue(Path(settings.GUIDE).read_bytes().endswith(b'two'))
             settings.sync_docs(False, b'two')
             self.assertFalse(Path(settings.GUIDE).exists())
