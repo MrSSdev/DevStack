@@ -116,7 +116,7 @@ class BrowserAcceptance(unittest.TestCase):
         login = self.post('/api/login', {'password':os.environ['DEVSTACK_E2E_PASSWORD']})
         self.assertEqual(login.status, 200, login.text())
         self.csrf = login.json()['csrf']
-        if not self._testMethodName.startswith('test_05b_password'):
+        if not self._testMethodName.startswith(('test_05b_password', 'test_01c_github')):
             self.context.tracing.start(screenshots=True, snapshots=True)
             self.addCleanup(lambda: self.context.tracing.stop(path=str(OUT / (self._testMethodName+'.zip'))))
         mailpit('DELETE', data={'IDs':[]})
@@ -419,6 +419,21 @@ class BrowserAcceptance(unittest.TestCase):
                                 self.shot(prefix+'settings-'+label)
         self.goto('dashboard');self.page.reload()
         expect(self.page.locator('html')).to_have_class(re.compile(r'\bdark\b'))
+
+    @unittest.skipUnless(os.environ.get('DEVSTACK_GITHUB_DISPOSABLE') == '1', 'Requires disposable App setup')
+    def test_01c_github_panel_and_privileged_rpc(self):
+        state = self.context.request.get(BASE + '/api/state').json()['result']
+        self.assertTrue(state['github_available'])
+        self.page.goto(BASE + '/#/extensions/github')
+        expect(self.page.get_by_role('button', name='Połącz z GitHub')).to_be_visible(timeout=15000)
+        # Exercise the local manifest challenge and cancel it. Never submit to GitHub.
+        result = self.post('/api/github/connect', {}).json()['result']
+        self.assertEqual(result['state'], 'pending')
+        self.assertTrue(result['form']['url'].startswith('https://github.com/settings/apps/new?state='))
+        self.assertEqual(json.loads(result['form']['manifest'])['redirect_url'], BASE + '/api/github/callback')
+        self.assertEqual(self.context.request.get(BASE + '/api/github').json()['result']['state'], 'pending')
+        result = self.post('/api/github/disconnect', {'revision': result['revision']}).json()['result']
+        self.assertEqual(result['state'], 'disconnected')
 
     def test_01b_wsl_ca_button_installs_only_public_ca(self):
         # The existing browser fixture already trusts the CA under another
@@ -1757,6 +1772,7 @@ BROWSER_GROUPS = {
     ),
     'platform': (
         'test_01b_wsl_ca_button_installs_only_public_ca',
+        'test_01c_github_panel_and_privileged_rpc',
         'test_04b_live_external_service_status',
         'test_04c_live_unexpected_service_failure',
         'test_05_login_screen_and_form',

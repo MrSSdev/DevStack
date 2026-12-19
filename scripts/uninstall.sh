@@ -23,6 +23,15 @@ exec 8>/var/lib/devstack/update.lock
 flock -n -x 8
 exec 7>/var/lib/devstack/project-operations.lock
 flock -n -x 7
+# Keep the separate Mail CLI. An active relay would lose its admin panel.
+if [[ -f /opt/devstack-tools/.lock ]]; then
+  exec 9</opt/devstack-tools/.lock
+  flock -n -x 9
+fi
+if [[ -e /opt/devstack-tools/current/github/server.py || -e /etc/systemd/system/devstack-tools-github.service ]]; then
+  echo 'Disable GitHub first with bash extensions/devstack-tools/update.sh --without-github.' >&2
+  exit 1
+fi
 python3 -I -S "$src/transition.py" check
 [[ ! -L /var/backups && ! -L /var/backups/devstack ]]
 install -d -o root -g root -m 0700 /var/backups/devstack

@@ -1,7 +1,9 @@
 name: Beta 1 migration and standalone uninstall
 on:
+  push:
+    branches: [codex/tools-github-standalone]
   pull_request:
-    branches: [main]
+    branches: [main, codex/standalone-devstack]
     paths:
       - '.github/workflows/transition.yml'
       - 'daemon/**'

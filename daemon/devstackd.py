@@ -490,8 +490,60 @@ def managed_service_status(data: dict[str, Any]) -> dict[str, Any]:
             'mailpit': next((r['state'] for r in rows if r['id'] == 'mailpit'), 'not-installed')}
 
 
+TOOLS = pathlib.Path('/opt/devstack-tools')
+GITHUB_SLOTS = threading.BoundedSemaphore(2)
+GITHUB_ACTIONS = {'connect', 'disconnect', 'status', 'callback', 'project', 'save', 'approval'}
+
+
+def github_available():
+    return (TOOLS / 'current/github/server.py').is_file()
+
+
+def github_request(action, payload):
+    """Call only the fixed, root-published Tools module. No code from a checkout."""
+    try:
+        with (TOOLS / '.lock').open('rb') as guard:
+            fcntl.flock(guard, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            release = (TOOLS / 'current').resolve(strict=True)
+            server = release / 'github/server.py'
+            if (release.parent != TOOLS / 'releases' or not re.fullmatch(r'release-[a-zA-Z0-9]{8}', release.name)
+                    or server.resolve(strict=True) != server or any(
+                        entry.stat().st_uid or entry.stat().st_mode & 0o022
+                        for entry in (TOOLS, release.parent, release, server.parent, server))):
+                raise ValueError()
+            request = json.dumps(dict(action=action, payload=payload)).encode()
+            result = subprocess.run(['/usr/bin/python3', '-ISB', str(server), 'admin'], cwd='/',
+                                    env={'LANG': 'C.UTF-8', 'PATH': '/usr/bin:/bin'}, input=request,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    timeout=55 if action in ('status', 'connect', 'callback') else 6,
+                                    check=True, close_fds=True)
+            response = json.loads(result.stdout)
+            if type(response) is not dict or response.get('state') == 'error':
+                raise ValueError()
+            return response
+    except (ValueError, OSError, subprocess.SubprocessError):
+        raise InputError('Nie potwierdzono operacji GitHub w DevStack Tools.') from None
+
+
+def github_service(data):
+    require_local_git_admin()
+    if (set(data) != {'action', 'payload'} or data['action'] not in GITHUB_ACTIONS
+            or not isinstance(data['payload'], dict)):
+        raise InputError('Nieprawidłowa operacja GitHub.')
+    return github_request(data['action'], data['payload'])
+
+
+def github_assigned(slug, choice):
+    try:
+        key = read_json(STATE_FILE)[slug]['project_id']
+        github_request('assign', dict(slug=slug, key=key, choice=choice))
+        return ' Przypisano repozytoria GitHub.'
+    except (InputError, KeyError, OSError, ValueError):
+        return ' Nie potwierdzono przydziału GitHub. Sprawdź ustawienia projektu.'
+
+
 def status(_: dict[str, Any]) -> dict[str, Any]:
-    return {**managed_service_status({}), 'projects': public_projects(),
+    return {**managed_service_status({}), 'projects': public_projects(), 'github_available': github_available(),
             'preferences': get_ui_preferences(), 'engine_job': public_engine_job(),
             'engines': engine_catalog(), 'engine_access_allowed': engine_access_allowed()}
 
@@ -887,7 +939,7 @@ def create_environment(data: dict[str, Any], *, prepared_db: tuple[str, str, str
         run(['/usr/bin/systemctl', 'reload', 'nginx'])
         # A synchronous FPM reload kills the live FastCGI request (HTTP 502).
         # Validate now, schedule the actual reload for after the API response.
-        if not (data.get('engine', 'none') == 'none' and data.get('local_git') is True):
+        if not (data.get('engine', 'none') == 'none' and (data.get('local_git') is True or 'github' in data)):
             defer_php_fpm_reload()
         state[slug] = {
             'project_id': secrets.token_hex(16),
@@ -1101,6 +1153,14 @@ def delete_project(data: dict[str, Any]) -> dict[str, str]:
             if db_dropped:
                 print('Critical: MariaDB was removed before metadata rollback; restore a database backup.', file=sys.stderr)
             raise
+
+    if github_available() and project.get('project_id'):
+        try:
+            github_request('retire', {'key': project['project_id']})
+        except InputError:
+            # Authorization always re-reads the registry. A deleted project
+            # cannot use old credentials, even if this cleanup is deferred.
+            print('DevStack Tools assignment cleanup deferred', file=sys.stderr)
 
     # Remove generated TLS files only AFTER the project is committed as gone.
     # On filesystem errors, leave orphaned certs rather than endangering user code.
@@ -1610,12 +1670,17 @@ def create(data: dict[str, Any]) -> dict[str, Any]:
     local_git = data.get('local_git', False)
     if type(local_git) is not bool:
         raise InputError('Nieprawidłowy wybór Git.')
-    if local_git:
+    if local_git or 'github' in data:
         require_local_git_admin()
+    if 'github' in data:
+        github_request('validate', data['github'])
     if engine == 'none':
         response = create_environment(data)
         if local_git:
             response['message'] += ' ' + setup_new_project_git(data['slug'])['message']
+        if 'github' in data:
+            response['message'] += github_assigned(data['slug'], data['github'])
+        if local_git or 'github' in data:
             defer_php_fpm_reload()
         return response
     require_engine_auth()
@@ -1667,6 +1732,8 @@ def create(data: dict[str, Any]) -> dict[str, Any]:
                'installer_options': selected, 'installer_option_labels': list(labels.values())}
     job = {'id': secrets.token_hex(16), 'action': 'create', 'engine': engine,
            'slug': slug, 'request': request, 'local_git': local_git}
+    if 'github' in data:
+        job['github'] = data['github']
     if request['database']:
         if ENGINE_DB_FILE.exists():
             raise InputError('Poprzednia rezerwacja MariaDB wymaga sprawdzenia przez administratora.')
@@ -1721,6 +1788,9 @@ def finish_engine_job(job: dict[str, Any], *, success: bool, message: str,
         message += release_engine_database(job, allow_cleanup=allow_db_cleanup)
         if job.pop('local_git', False) and success:
             message += ' ' + setup_new_project_git(slug)['message']
+        if 'github' in job and success:
+            message += github_assigned(slug, job['github'])
+    job.pop('github', None)
     job.update(state='succeeded' if success else 'failed', message=message)
     if log:
         job['log'] = log
@@ -1793,7 +1863,13 @@ def notification_snapshot(_: dict[str, Any]) -> dict[str, Any]:
         # A receipt-store fault must not suppress ordinary service monitoring.
         print('DevStack service completion receipts unavailable', file=sys.stderr)
         completions = []
-    return {'engine_job': public_engine_job(), 'services': managed_services.public_rows(),
+    requests = []
+    if github_available():
+        try:
+            requests = github_request('notifications', {})['requests']
+        except (InputError, KeyError):
+            requests = None
+    return {'github_requests': requests, 'engine_job': public_engine_job(), 'services': managed_services.public_rows(),
             'service_results': completions}
 
 
@@ -1897,7 +1973,7 @@ def show_windows_notification(data: dict[str, Any]) -> dict[str, Any]:
                           file=sys.stderr, flush=True)
 
 
-OPS = {'change_panel_password': change_panel_password,
+OPS = {'github_service': github_service, 'change_panel_password': change_panel_password,
        'local_git_status': local_git_status, 'initialize_local_git': initialize_local_git,
        'set_project_mail': set_project_mail,
        'notification_snapshot': notification_snapshot, 'show_windows_notification': show_windows_notification,
@@ -1939,6 +2015,17 @@ def handle(raw: bytes) -> bytes:
         print('Unexpected DevStack helper error', file=sys.stderr)
         response = {'ok': False, 'error': 'Nieoczekiwany blad pomocnika systemowego.'}
     return (json.dumps(response, ensure_ascii=True) + '\n').encode('utf-8')
+
+
+def serve_github(conn, raw):
+    # Remote catalogue checks must not block hosting and service operations.
+    try:
+        with conn:
+            conn.sendall(handle(raw))
+    except OSError:
+        pass
+    finally:
+        GITHUB_SLOTS.release()
 
 
 def serve() -> None:
@@ -1989,7 +2076,19 @@ def serve() -> None:
                     data += part
                     if b'\n' in part:
                         break
-                conn.sendall(handle(bytes(data).split(b'\n', 1)[0]))
+                raw = bytes(data).split(b'\n', 1)[0]
+                try:
+                    parsed = json.loads(raw.decode('utf-8'))
+                except (ValueError, RecursionError):
+                    parsed = None
+                if isinstance(parsed, dict) and parsed.get('op') == 'github_service':
+                    if GITHUB_SLOTS.acquire(blocking=False):
+                        thread = threading.Thread(target=serve_github, args=(conn.dup(), raw), daemon=True)
+                        thread.start()
+                    else:
+                        conn.sendall(b'{"ok":false,"error":"GitHub busy"}\n')
+                else:
+                    conn.sendall(handle(raw))
             except (OSError, socket.timeout):
                 continue
 

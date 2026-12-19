@@ -13,6 +13,7 @@ STATE = Path('/var/lib/devstack')
 UNITS = Path('/etc/systemd/system')
 NGINX = Path('/etc/nginx')
 OLD_PANEL = '868c8f3569ef10ab77aa0bbdf45e3bc77ce34ebc4fa387fe7b8ac4f3e1523de4'
+PREVIOUS_PANELS = {OLD_PANEL, 'dba6dbe2bf13d3fe4458f1c56e1142415bed9fb10c8d6ef20eaf169a2ccf6219'}
 PRIVATE_SITES = {
     'b74612fd9d637b1fa84c9ca90aa0ccf0a3ec614b422394ee2fe8a349d495b5c3',
     'ceda5a563b7eb3d14a456d4256b16357cbf02a42e767026dc76df143c993999f',
@@ -46,7 +47,7 @@ def check():
     require(not (STATE / 'engine-db-reservation.json').exists(), 'Pending database reservation')
     require(not PANEL.is_symlink() and PANEL.is_file(), 'Missing protected browser site')
     source = Path(__file__).with_name('devstack-browser-local-nginx.conf')
-    require(PANEL.read_bytes() == source.read_bytes() or hashlib.sha256(PANEL.read_bytes()).hexdigest() == OLD_PANEL,
+    require(PANEL.read_bytes() == source.read_bytes() or hashlib.sha256(PANEL.read_bytes()).hexdigest() in PREVIOUS_PANELS,
             'Custom browser site needs review')
     private = FILES[-1]
     if os.path.lexists(private):
@@ -79,7 +80,7 @@ def migrate(backup):
             saved = backup / str(path).lstrip('/')
             saved.parent.mkdir(parents=True, exist_ok=True)
             path.rename(saved)
-    if hashlib.sha256(PANEL.read_bytes()).hexdigest() == OLD_PANEL:
+    if hashlib.sha256(PANEL.read_bytes()).hexdigest() in PREVIOUS_PANELS:
         shutil.copy2(PANEL, backup / PANEL.name)
         shutil.copyfile(Path(__file__).with_name('devstack-browser-local-nginx.conf'), PANEL)
     ctl('daemon-reload')

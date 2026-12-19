@@ -2,9 +2,9 @@ name: DevStack browser and real mailbox
 
 on:
   push:
-    branches: [test/windows-local-notifications]
+    branches: [codex/tools-github-standalone, test/windows-local-notifications]
   pull_request:
-    branches: [main]
+    branches: [main, codex/standalone-devstack]
     paths:
       - 'frontend/**'
       - 'backend/**'
@@ -106,6 +106,12 @@ jobs:
       - name: Exercise the Windows notification RPC through real restricted systemd
         if: matrix.group == 'platform'
         run: sudo env GITHUB_ACTIONS=true python3 tests/windows-notification-systemd-smoke.py
+      - name: Enable the optional GitHub relay on the platform runner without registering an App
+        if: matrix.group == 'platform'
+        run: |
+          echo '{"owner":"example","mode":"installation"}' | sudo install -m 0600 /dev/stdin /etc/devstack/github-projects.json
+          bash extensions/devstack-tools/install.sh --github
+          echo 'DEVSTACK_GITHUB_DISPOSABLE=1' >> "$GITHUB_ENV"
       - name: Install browser tooling
         run: |
           python3 -m venv /tmp/devstack-browser-venv

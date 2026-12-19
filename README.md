@@ -52,6 +52,8 @@ For existing installations, follow the [update guide](docs/UPGRADING.md).
 
 ## Optional DevStack Tools
 
+Enable the [optional GitHub App](extensions/devstack-tools/README.md#optional-github-app) with `bash extensions/devstack-tools/install.sh --github`. The dashboard supports project-specific repository selection, read access, automatic writes and time-limited approval. The extension supports Git HTTPS and GitHub REST through `gh api`. The local Git feature works independently.
+
 [DevStack Tools](extensions/devstack-tools/README.md) provides the read-only Mail CLI. Install it separately using `bash extensions/devstack-tools/install.sh`. See the [mail guide](daemon/devstack-mail.md) for precise recipient and time filters.
 
 ## Windows widgets
