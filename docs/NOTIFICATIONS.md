@@ -2,13 +2,9 @@
 
 ## Install
 
-1. With Ubuntu running, open **https://devstack.local** in a normal Windows Edge tab. Verify that HTTPS shows no certificate warning, then sign in.
-2. Use the install-app icon in the address bar, or Edge's **Settings and more → More tools → Apps** and choose the action to install this site as an app. Pin the new DevStack app to Start or the taskbar if desired. See [Microsoft Edge app installation](https://support.microsoft.com/en-US/edge/install-manage-or-uninstall-apps-in-microsoft-edge).
-3. Open the new pin and verify that it starts the app from `https://devstack.local`.
-
-After a hostname migration, refreshing the old PWA does not move it to the new origin. DevStack does not rewrite manually pinned apps, bookmarks, shortcuts or already-delivered Windows notifications. Use the new pin for future launches; existing site data and unrelated shortcuts are not deleted.
-The app manifest uses standalone mode and self-hosted Blocks icons. Window
-reuse is browser-dependent; check it in Windows if you rely on it.
+Open the trusted HTTPS dashboard in Microsoft Edge, use the browser's
+app installation action and pin DevStack to Start or the taskbar.
+The manifest has a standalone display mode and self-hosted Blocks icons. Its `launch_handler.client_mode` is `navigate-existing` so supported browsers can reuse an existing DevStack window for a protocol launch. Existing installations must receive the updated manifest; the actual window reuse depends on the browser and is verified separately on Windows.
 The app uses the normal session boundary and the existing theme.
 Its service worker is network-only: no offline cache of authenticated
 HTML, API responses, mail, credentials or project data. A failed root
@@ -27,16 +23,7 @@ installer states and the final result use one stable job record; the
 existing non-dismissible loading toast and terminal timing are preserved.
 Service control records command acceptance separately from confirmed
 completion or failure. The collector also detects independent service
-failures and recovery. Instruction synchronization likewise records a separate
-terminal event. Its acknowledgement and result share the same operation
-receipt in history. The collector reads the bounded `instruction_results`
-snapshot without opening project directories or running synchronization.
-It deduplicates terminal receipts using the existing SQLite tombstones,
-including after deletion or a history clear. A project result links to its
-project, while a global operation produces one summary in the Tools view.
-These terminal notices use the existing Projects category and the same in-app
-and opted-in WinRT delivery rules as other project notices. Only the opaque
-event ID, category and kind are passed to the Windows launcher.
+failures and recovery.
 Routine refresh, clipboard and form validation messages remain temporary.
 
 ### Adding an operation
@@ -76,13 +63,9 @@ The existing Ubuntu collector invokes a short-lived, developer-identity
 GUI launcher in `C:\DevStack\LocalNotifications`. The launcher calls WinRT
 and exits. No additional resident Windows agent, scheduled task or automatic
 WSL startup is involved. Windows controls whether a banner is displayed.
-After the hostname migration, newly generated Windows notifications use
-the exact `https://devstack.local` address, route and event ID. They do not
-depend on the shared `web+devstack` registration, which may still belong to an
-old PWA. Already-delivered actions retain their original target. On Windows,
-check a fresh toast and widget deep link with no PWA, with only the old PWA,
-and with both old and new PWAs installed. The new actions must always open
-the intended `.local` address.
+Opening a new system notification prefers a registered DevStack PWA through
+`web+devstack`; without a suitable registration, the same local route and
+event ID open over HTTPS in the default browser.
 
 ### Delivery and presence
 

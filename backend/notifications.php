@@ -25,29 +25,17 @@ final class DevStackNotices
     // raw request bodies. Columns: category, destination, success title,
     // error title, Windows eligibility, project scope, public RPC message.
     public const POST_OPERATIONS = [
-        '/api/github/connect' => ['settings', '/#/extensions/github', 'Rozpoczęto łączenie z GitHub', 'Łączenie z GitHub', false, 'none', false],
-        '/api/github/disconnect' => ['settings', '/#/extensions/github', 'Rozłączono GitHub w DevStack', 'Rozłączanie GitHub', false, 'none', false],
-        '/api/github/project' => ['project', '/#/projects', 'Zapisano dostęp do GitHub', 'Zmiana dostępu do GitHub', false, 'project', false],
-        '/api/github/approval' => ['project', '/#/projects', 'Zapisano decyzję o zapisie w GitHub', 'Decyzja o zapisie w GitHub', false, 'project', false],
-        '/api/qwen' => ['project', '/#/extensions/qwen', 'Obsłużono żądanie llama.cpp', 'Serwer llama.cpp', false, 'none', false],
-        '/api/paperclip/admin/projects' => ['project', '/#/projects', 'Paperclip · obsłużono żądanie', 'Zmiana ustawień Paperclip', false, 'none', false],
-        '/api/paperclip/admin/maintenance' => ['project', '/#/extensions/local-ai', 'Potwierdzono zmianę blokady Paperclip', 'Zmiana blokady Paperclip', false, 'none', false],
-        '/api/paperclip/admin/mapping' => ['project', '/#/extensions/local-ai', 'Potwierdzono powiązanie projektu Paperclip', 'Zmiana powiązania projektu Paperclip', false, 'none', false],
-        '/api/paperclip/admin/access' => ['project', '/#/extensions/local-ai', 'Potwierdzono zmianę limitu Paperclip', 'Zmiana limitu Paperclip', false, 'none', false],
-        '/api/paperclip/admin/stop' => ['project', '/#/extensions/local-ai', 'Potwierdzono wynik zakończenia uruchomienia Paperclip', 'Zatrzymywanie uruchomienia Paperclip', false, 'none', false],
-        '/api/ai/profile' => ['project', '/#/extensions/local-ai', 'Potwierdzono przydział AI', 'Zmiana przydziału AI', false, 'none', false],
-        '/api/ai/stop' => ['project', '/#/extensions/local-ai', 'Zatrzymano sesję AI', 'Zatrzymywanie sesji AI', false, 'none', false],
+        '/api/projects/local-git' => ['project', '/#/projects', 'Utworzono lokalne repozytorium Git', 'Inicjalizacja Git', false, 'project', true],
+        '/api/projects/mail' => ['project', '/#/projects', 'Zapisano ustawienia poczty', 'Ustawienia poczty', false, 'project', true],
         '/api/projects' => ['project', '/#/projects', 'Projekt utworzony', 'Tworzenie projektu', true, 'project', true],
         '/api/projects/delete' => ['project', '/#/projects', 'Projekt usunięty', 'Usuwanie projektu', true, 'deleted-project', true],
         '/api/config' => ['project', '/#/projects', 'Zapisano konfigurację Nginx', 'Zapis konfiguracji Nginx', true, 'project', true],
         '/api/config/full' => ['project', '/#/projects', 'Zapisano konfigurację Nginx', 'Zapis konfiguracji Nginx', true, 'project', true],
         '/api/projects/test-db' => ['project', '/#/projects', 'Sprawdzono połączenie z bazą', 'Test połączenia z bazą', false, 'project', true],
-        '/api/projects/local-git' => ['project', '/#/projects', 'Utworzono lokalne repozytorium Git', 'Inicjalizacja Git', false, 'project', true],
         '/api/engines/:engine' => ['installer', '/#/projects', 'Operacja instalatora', 'Operacja instalatora', true, 'project', false],
         '/api/services/control' => ['service', '/#/dashboard', 'Polecenie usługi przyjęte', 'Sterowanie usługą', true, 'none', false],
         '/api/services/autostart' => ['settings', '/#/dashboard', 'Zapisano autostart usługi', 'Zapis autostartu usługi', false, 'none', false],
         '/api/ca/wsl' => ['settings', '/#/settings', 'Certyfikat CA w WSL', 'Kopiowanie certyfikatu CA do WSL', false, 'none', false],
-        '/api/extensions/instructions' => ['project', '/#/projects', 'Przyjęto synchronizację instrukcji', 'Synchronizacja instrukcji', false, 'none', false],
         '/api/preferences' => ['settings', '/#/settings', 'Zapisano ustawienia', 'Zapis ustawień', false, 'none', false],
         '/api/widget/services' => ['settings', '/#/settings', 'Zapisano ustawienia', 'Zapis ustawień', false, 'none', false],
         '/api/mail/delete' => ['mail', '/#/mail', 'Usunięto wiadomości', 'Usuwanie wiadomości', false, 'none', false],
@@ -56,16 +44,10 @@ final class DevStackNotices
     ];
     // Explicit non-journal exceptions, not a prefix-based bypass.
     public const POST_LOCAL = [
+        '/api/admin/change-password' => 'Sensitive local credential operation',
         '/api/login' => 'Session lifecycle; not a journal operation.',
         '/api/logout' => 'Session lifecycle; not a journal operation.',
-        '/api/admin/change-password' => 'Sensitive local credential operation; never journal.',
         '/api/reveal' => 'Sensitive credential disclosure; no persistent event.',
-        '/api/projects/database-owner' => 'One-time owner credential. Never journal.',
-        '/api/paperclip/admin/recover-owner' => 'Sensitive local credential operation; never journal.',
-        '/api/paperclip/admin/panel' => 'Private Board administration. No provider credentials in notices.',
-        '/api/paperclip/admin/add-qwen' => 'Show the hire or pending approval only in the requesting owner dialog.',
-        '/api/paperclip/admin/agent-setup' => 'Keep draft selection and qualification in the owner panel.',
-        '/api/paperclip/admin/organizations' => 'Keep Native organization decisions in the requesting owner panel.',
         '/api/notifications/poll' => 'Read/acknowledgement and presence; avoid recursive events.',
         '/api/notifications/leave' => 'Presence transport.',
         '/api/notifications/ack' => 'Direct-toast delivery acknowledgement.',
@@ -243,17 +225,9 @@ final class DevStackNotices
     }
     private static function publicRow(array $row): array
     {
-        $result = ['id'=>$row['id'],'category'=>$row['category'],'title'=>$row['title'],
+        return ['id'=>$row['id'],'category'=>$row['category'],'title'=>$row['title'],
             'description'=>$row['description'],'route'=>$row['route'],'kind'=>$row['kind'],
             'created'=>(int)$row['created'],'updated'=>(int)$row['updated'],'unread'=>(bool)$row['unread']];
-        if ($row['revision'] === 'github-request') {
-            $result['section'] = 'github';
-        } elseif ($row['revision'] === 'native-start-refusal') {
-            $result['section'] = 'paperclip';
-        } elseif (preg_match('~^instruction:([a-f0-9]{32})$~D', $row['revision'], $match)) {
-            $result['receipt'] = $match[1];
-        }
-        return $result;
     }
 
     // Operation results are generated at the authenticated API boundary, not
@@ -265,10 +239,9 @@ final class DevStackNotices
         if ($key===null) return null;
         [$category,$route,$successTitle,$errorTitle,$push,$scope,$publicMessage] = self::POST_OPERATIONS[$key];
         $slug = $scope==='none' ? '' : self::project($body['slug'] ?? null);
-        $description = str_starts_with($key, '/api/github/') ? '' : $slug;
+        $description = $slug;
         $title = $ok ? $successTitle : $errorTitle;
         $kind = $ok ? 'success' : 'error';
-        $receipt = '';
         if ($key === '/api/projects' || $key === '/api/engines/:engine') {
             $isEngine = self::installerOperation($path,$body);
             $job = $result['job_id'] ?? null;
@@ -300,22 +273,6 @@ final class DevStackNotices
             $enabled = $body['enabled'] ?? null;
             if (!is_string($service) || !preg_match('~^[a-z][a-z0-9-]{0,31}$~D',$service) || !is_bool($enabled)) return null;
             $description=$service . ' — ' . ($enabled?'włączenie':'wyłączenie');
-        } elseif ($key === '/api/extensions/instructions') {
-            $extension = $body['extension'] ?? null;
-            if (is_string($extension) && preg_match('~^[a-z][a-z0-9-]{0,39}$~D', $extension)) {
-                $route = '/#/extensions/' . $extension;
-            }
-            if ($ok) {
-                $kind = 'info';
-                $receipt = self::client($result['receipt'] ?? null);
-                if ($receipt !== '') {
-                    $project = self::project($result['project_slug'] ?? null);
-                    if ($project !== '') {
-                        $route = '/#/project/' . $project;
-                        $description = self::clean($result['project_name'] ?? '', 70) ?: $project;
-                    }
-                }
-            }
         } elseif ($key === '/api/ca/wsl') {
             if ($body !== []) return null;
             $description=$ok?'Potwierdzono zaufanie do lokalnego CA DevStack.':'';
@@ -328,11 +285,9 @@ final class DevStackNotices
             if ($message!=='') $description .= ($description!==''?' · ':'') . $message;
         }
         if ($slug!=='' && $scope==='project') $route='/#/project/'.$slug;
-        return $this->atomic(function () use ($category,$title,$description,$route,$kind,$owner,$push,$receipt) {
-            $id = 'op-' . ($receipt === '' ? bin2hex(random_bytes(16))
-                : substr(hash('sha256', 'instruction-accepted:' . $receipt), 0, 32));
-            $this->insert($id,$category,$title,$description,$route,$kind,$owner,true,$push,
-                $receipt === '' ? '' : 'instruction:' . $receipt);
+        return $this->atomic(function () use ($category,$title,$description,$route,$kind,$owner,$push) {
+            $id='op-'.bin2hex(random_bytes(16));
+            $this->insert($id,$category,$title,$description,$route,$kind,$owner,true,$push);
             $this->prune();
             return $id;
         });
@@ -422,147 +377,6 @@ final class DevStackNotices
         });
     }
 
-    private function insertResult(string $id, int $stamp, string $category, string $title,
-        string $description, string $route, string $kind, string $revision = ''): bool
-    {
-        // Reuse the existing receipt tombstones for all terminal outcomes.
-        // The tombstone and the notice commit in the same SQLite transaction.
-        if ($this->execute('INSERT OR IGNORE INTO service_results_seen(id,stamp) VALUES(?,?)', [$id,$stamp])->rowCount() !== 1) {
-            return false;
-        }
-        $this->insert($id,$category,$title,$description,$route,$kind,'',false,true,$revision);
-        $this->execute('UPDATE notices SET created=?,updated=? WHERE id=?', [$stamp,$stamp,$id]);
-        return true;
-    }
-
-    private function pruneResults(int $now): void
-    {
-        $this->execute('DELETE FROM service_results_seen WHERE stamp<?', [$now-31*86400]);
-        $this->db->exec('DELETE FROM service_results_seen WHERE id IN
-            (SELECT id FROM service_results_seen ORDER BY stamp DESC,id DESC LIMIT -1 OFFSET 20000)');
-    }
-
-    // The notification only routes to the project. Its opaque journal ID is
-    // neither the current revision nor an authorization to write.
-    public function observeGitHubRequests(array $requests): void
-    {
-        if (!array_is_list($requests)) return;
-        $this->atomic(function () use ($requests) {
-            $now = time();
-            $active = [];
-            foreach (array_slice($requests, 0, self::LIMIT) as $request) {
-                if (!is_array($request)) continue;
-                $id = $request['id'] ?? null;
-                $slug = self::project($request['slug'] ?? null);
-                $stamp = $request['stamp'] ?? null;
-                if (!is_string($id) || !preg_match('~^op-[a-f0-9]{32}$~D', $id) ||
-                    $slug === '' || !is_int($stamp) || $stamp < $now-3600 || $stamp > $now+5) continue;
-                $active[$id] = true;
-                $this->insertResult($id, $stamp, 'project', 'GitHub · prośba o zgodę na zapis',
-                    'Otwórz projekt i sprawdź zakres w sekcji GitHub.', '/#/project/'.$slug, 'info', 'github-request');
-            }
-            // A decision, expiry or Stop can precede the next delivery cycle.
-            foreach ($this->execute("SELECT id FROM notices WHERE revision='github-request' AND delivery='pending'")->fetchAll() as $row) {
-                if (!isset($active[$row['id']])) {
-                    $this->execute("UPDATE notices SET delivery='history' WHERE id=?", [$row['id']]);
-                }
-            }
-            $this->pruneResults($now);
-            $this->prune();
-        });
-    }
-
-    // A refused start is a terminal observation. Keep only the opaque receipt
-    // and fixed guidance, even when the source task later changes or disappears.
-    public function observeNativeStartRefusals(array $refusals): void
-    {
-        if (!$refusals || count($refusals)>32 || !array_is_list($refusals)) return;
-        $this->atomic(function () use ($refusals) {
-            $now = time();
-            foreach ($refusals as $refusal) {
-                if (!is_array($refusal) || count($refusal)!==2) continue;
-                $id = $refusal['id'] ?? null;
-                $stamp = $refusal['stamp'] ?? null;
-                if (!is_string($id) || !preg_match('~^op-[a-f0-9]{32}$~D', $id) ||
-                    !is_int($stamp) || $stamp < $now-3600 || $stamp > $now) continue;
-                $this->insertResult($id, $stamp, 'project', 'Paperclip · sprawdź przydział projektu',
-                    'Zatrzymano start zadania. Nie wybrano projektu lub brakuje aktywnego przydziału. Sprawdź dostęp w DevStack. Chat działa bez projektu.',
-                    '/#/extensions/local-ai', 'error', 'native-start-refusal');
-            }
-            $this->pruneResults($now);
-            $this->prune();
-        });
-    }
-
-    public function observeInstructionResults(array $results): void
-    {
-        $this->atomic(function () use ($results) {
-            $now = time();
-            $labels = [
-                'done'=>'Gotowe', 'manual'=>'Pozostały dowiązania ręczne', 'conflict'=>'Konflikty',
-                'error'=>'Błędy', 'inactive'=>'Zarządzanie pozostaje wyłączone',
-                'unchanged'=>'Ustawienie lub migracja bez zmian', 'superseded'=>'Zastąpione nowszym zleceniem',
-                'removed'=>'Usunięte projekty', 'unavailable'=>'Wydanie niedostępne lub zmienione',
-                'expired'=>'Przekroczony czas oczekiwania',
-            ];
-            foreach (array_slice($results, 0, 64) as $result) {
-                if (!is_array($result)) continue;
-                $key = self::client($result['id'] ?? null);
-                $extension = $result['extension'] ?? null;
-                $slug = $result['slug'] ?? null;
-                $action = $result['action'] ?? null;
-                $enabled = $result['enabled'] ?? null;
-                $counts = $result['outcomes'] ?? null;
-                $stamp = $result['stamp'] ?? null;
-                if ($key === '' || !is_string($extension) || !preg_match('~^[a-z][a-z0-9-]{0,39}$~D',$extension) ||
-                    !is_string($slug) || ($slug !== '' && self::project($slug) === '') ||
-                    !in_array($action,['sync','set_automatic','migrate'],true) ||
-                    ($action === 'set_automatic' ? !is_bool($enabled) : $enabled !== null) ||
-                    ($action === 'migrate' && $slug === '') ||
-                    !is_array($counts) || array_diff_key($counts,$labels) ||
-                    array_filter($counts,static fn($count) => !is_int($count) || $count < 1 || $count > 1000000) ||
-                    ($slug !== '' && array_sum($counts) !== 1) ||
-                    !is_int($stamp) || $stamp < $now-30*86400 || $stamp > $now+5) continue;
-                $route = '/#/extensions/' . $extension;
-                if ($slug !== '') $route = isset($counts['removed']) ? '/#/projects' : '/#/project/' . $slug;
-                $description = $slug !== '' ? (self::clean($result['name'] ?? '',70) ?: $slug) : '';
-                $details = [];
-                foreach ($labels as $outcome => $label) {
-                    if (isset($counts[$outcome]) && $outcome !== 'done') {
-                        $details[] = $slug === '' ? $label . ' ' . $counts[$outcome] : $label;
-                    }
-                }
-                if ($slug === '' && isset($counts['done'])) array_unshift($details,'Gotowe ' . $counts['done']);
-                if ($details) $description .= ($description !== '' ? ' · ' : '') . implode(' · ', $details);
-
-                $kind = 'info';
-                if (array_intersect_key($counts, array_flip(['error','conflict','unavailable','expired']))) {
-                    $kind = 'error';
-                    $title = array_keys($counts) === ['conflict']
-                        ? 'Konflikt synchronizacji instrukcji' : 'Synchronizacja instrukcji zakończona z problemami';
-                } elseif ($counts === []) {
-                    $title = 'Brak projektów do synchronizacji';
-                } elseif (isset($counts['manual'])) {
-                    $title = 'Synchronizacja zakończona z ręcznymi dowiązaniami';
-                } elseif (isset($counts['removed']) || isset($counts['superseded'])) {
-                    $title = 'Zakończono obsługę zlecenia synchronizacji';
-                } elseif (isset($counts['inactive']) || isset($counts['unchanged'])) {
-                    $title = 'Sprawdzono konfigurację instrukcji';
-                } else {
-                    $kind = 'success';
-                    $title = match ($action) {
-                        'set_automatic' => $enabled ? 'Automatyczne instrukcje włączone' : 'Automatyczne instrukcje wyłączone',
-                        'migrate' => 'Migracja instrukcji zakończona',
-                        default => 'Synchronizacja instrukcji zakończona',
-                    };
-                }
-                $this->insertResult('op-'.$key,$stamp,'project',$title,$description,$route,$kind,'instruction:'.$key);
-            }
-            $this->pruneResults($now);
-            $this->prune();
-        });
-    }
-
     public function observeServices(array $services, array $results = []): void
     {
         $this->atomic(function () use ($services,$results) {
@@ -583,16 +397,19 @@ final class DevStackNotices
                     !in_array($state,['active','inactive','failed','activating','deactivating','reloading','refreshing','unknown'],true)||
                     !is_int($stamp)||$stamp<$now-30*86400||$stamp>$now+5) continue;
                 $id='service-'.$key;
+                if ($this->execute('INSERT OR IGNORE INTO service_results_seen(id,stamp) VALUES(?,?)',[$id,$stamp])->rowCount()!==1) continue;
                 // Defense in depth: even a malformed success receipt cannot
                 // present a stopped service as a successful start/restart.
                 $success=$outcome==='success'&&$state===($action==='stop'?'inactive':'active');
                 $title=$success?['start'=>'Usługa uruchomiona','restart'=>'Usługa uruchomiona ponownie','stop'=>'Usługa zatrzymana'][$action]:
                     'Nie potwierdzono wykonania polecenia usługi';
                 $description=self::clean($result['name']??$service,60).' — '.['start'=>'uruchomienie','restart'=>'restart','stop'=>'zatrzymanie'][$action];
-                if ($this->insertResult($id,$stamp,'service',$title,$description,'/#/dashboard',$success?'success':'error') &&
-                    $stamp >= $now-120) $completed[$service] = $state;
+                $this->insert($id,'service',$title,$description,'/#/dashboard',$success?'success':'error');
+                $this->execute('UPDATE notices SET created=?,updated=? WHERE id=?',[$stamp,$stamp,$id]);
+                if ($stamp>=$now-120) $completed[$service]=$state;
             }
-            $this->pruneResults($now);
+            $this->execute('DELETE FROM service_results_seen WHERE stamp<?',[$now-31*86400]);
+            $this->db->exec('DELETE FROM service_results_seen WHERE id IN (SELECT id FROM service_results_seen ORDER BY stamp DESC,id DESC LIMIT -1 OFFSET 20000)');
             $previous=json_decode($this->meta('service_states','{}'),true);
             $next=[];
             foreach (array_slice($services,0,24) as $service) {
@@ -708,12 +525,12 @@ final class DevStackNotices
             // panel or without opt-in. Never clear categories or history.
             $this->unsubscribe();
             if ($windowsEnabledSince===null || $this->anyPresent()) return null;
-            // Mail, approval requests and start refusals have no operation toast to
+            // Automatic mail events have no initiating operation toast to
             // acknowledge. Once no client is present, dispatch in the same
             // collector cycle instead of waiting for the next timer tick.
             // Keep the existing grace period for all other events.
             foreach ($this->execute("SELECT * FROM notices WHERE delivery='pending' AND kind!='loading' AND push=1
-                AND updated>=? AND (((category='mail' OR revision IN ('github-request','native-start-refusal')) AND direct=0) OR updated<=?) ORDER BY updated,id LIMIT 200",
+                AND updated>=? AND ((category='mail' AND direct=0) OR updated<=?) ORDER BY updated,id LIMIT 200",
                 [$windowsEnabledSince,time()-2])->fetchAll() as $row) {
                 if (!in_array($row['category'],$this->categories(),true)) continue;
                 // Claim once before the network call. Unknown delivery is not

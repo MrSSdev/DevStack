@@ -4,29 +4,13 @@ DevStack is intended for trusted local development. Keep the dashboard on loopba
 
 ## Dashboard and services
 
-The dashboard uses authenticated sessions, CSRF/origin checks and a restricted local privileged helper. Ordinary PHP-FPM pools share the configured developer account. Separate pools alone do **not** isolate projects from each other. Use trusted project code and keep database credentials and environment files private.
-
-For [managed Paperclip access](docs/PAPERCLIP-ADMIN.md#share-or-change-one-project),
-Core requires an eligible isolated project, a verified binding and a current
-permit within the saved project limit. All supported agents share that limit.
-Even Read-only can expose checkout data, including the project `.env`. Keep
-unrelated secrets outside the checkout. The controls apply to managed sessions
-only. An IDE, a desktop agent running as the developer or an ordinary shell
-can have independent access. See the [isolation scope](docs/PROJECT-ISOLATION-AI.md#current-paperclip-decisions).
+The dashboard uses authenticated sessions, CSRF/origin checks and a restricted local privileged helper. Per-project PHP-FPM pools run as the developer account. Use trusted project code and keep database credentials and environment files private.
 
 Choose password authentication during installation. Passwordless mode grants administration access to local clients that can reach the dashboard. To configure it in Ubuntu:
 
 ```bash
 sudo php /opt/devstack/scripts/configure-auth.php --password
 ```
-
-In password mode, **Ustawienia → Dostęp** lets a signed-in administrator
-change the panel password by entering the current password and confirming
-the new one. The local system helper replaces the protected password hash
-under the same lock used by the terminal tools. After a successful change,
-all previous panel sessions require sign-in, including the initiating
-session. This does not change the Paperclip account. If the result cannot
-be confirmed, check sign-in before trying another change.
 
 ### Framework installers without a panel password
 
@@ -92,49 +76,6 @@ does not authorize PHP to fetch remote URLs. Such requests can disclose
 message opening to a sender or tracker. No referrer is sent. External
 stylesheets, fonts, scripts and non-HTTP(S) links remain blocked; ordinary
 attachment downloads retain their attachment disposition.
-
-### DevStack Mail CLI
-
-`devstack-mail` is for the trusted developer and their tests. It reads the
-shared mailbox through the fixed loopback API of DevStack-managed Mailpit
-v1.34.0. The adapter uses only the readiness check, the bounded message
-list, and the raw MIME endpoint for a validated message ID. In this Mailpit
-version the JSON message-detail endpoint marks a message read. Raw MIME
-retrieval preserves the read flag and leaves the panel and notification
-journal alone. The CLI has no operations for mailbox changes and uses no
-environment proxies, redirects or supplied request destinations.
-
-Text, HTML and extracted links are data. The tool neither renders HTML nor
-opens URLs, and error diagnostics exclude message content. JSON output can
-contain reset tokens and verification links. Keep command output out of
-shared logs, Playwright traces and committed artifacts. An origin filter
-does not verify the sender or make returned content trustworthy.
-
-Recipient addresses, subject lines, origins and project names are selectors
-available to the caller. They confer no authority. Keep the direct Mailpit
-API and this developer adapter outside managed agent sandboxes. The
-[private test inbox](docs/PAPERCLIP-ADMIN.md#browser-and-private-mail-for-the-native-developer)
-has a separate lifetime and mailbox for the authorized session. Local mail
-configuration and [Tools instructions](extensions/devstack-tools/README.md)
-grant no access to either inbox.
-
-### Installed extensions and project instructions
-
-Core discovers extensions only at approved locations and reads the active,
-root-owned release with bounded, non-following reads and a shared release
-lock. A manifest selects known schema components, data-only text and typed
-operations. The panel shows instruction Markdown as text and offers terminal
-commands only for copying. Authentication, CSRF, and the existing notification
-journal apply to the instruction controls. Installation and rollback stay
-with the trusted terminal publisher.
-
-Project writes use a restricted worker running as the configured developer.
-It checks descriptor-relative directories and recorded link identities.
-User-owned skills, existing manual links and AGENTS.md are outside managed
-file ownership. A user may explicitly migrate a verified legacy link.
-Declaring or installing an instruction confers no permission to use a tool.
-Do not expose the privileged socket, administrator panel session, direct
-Mailpit transport, or shared DevStack Mail command to managed isolated agents.
 
 ### Notification journal and PWA
 

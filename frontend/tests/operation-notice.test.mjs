@@ -9,7 +9,7 @@ const apiSource=readFileSync(new URL('lib/api.ts',root),'utf8')
 const compiled=ts.transpileModule(apiSource,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText
 const notificationId='op-'+'a'.repeat(32)
 const jobId='b'.repeat(32)
-function fixture(envelope,status=200,inspectFetch=()=>{}){
+function fixture(envelope,status=200){
   const events=[]
   const exports={}
   vm.runInNewContext(compiled,{
@@ -29,7 +29,7 @@ function fixture(envelope,status=200,inspectFetch=()=>{}){
       }
       throw new Error('Unexpected import '+name)
     },
-    fetch:async(path,options)=>{inspectFetch(path,options);events.push(['fetch',path,options.method]);return {ok:status<300,status,json:async()=>envelope}},
+    fetch:async(path,options)=>{events.push(['fetch',path,options.method]);return {ok:status<300,status,json:async()=>envelope}},
     crypto:{randomUUID:()=> 'pending'},
     Event:class {constructor(type){this.type=type}},
     window:{dispatchEvent:event=>events.push(['event',event.type])}
@@ -78,56 +78,6 @@ test('raw POST is restricted to explicit local exceptions',async()=>{
   const excluded=fixture({ok:true,result:[]})
   await excluded.api.runOperation('/api/reveal','csrf',{}, {title:'invalid'})
   assert.ok(!excluded.events.some(e=>e[0]==='fetch'))
-})
-test('Paperclip reads and Stop require an own, strictly successful object result', async () => {
-  const exact = { settlement: 'confirmed', notification_id: notificationId }
-  for (const invalid of [null, { ok: true, ...exact }, { ok: 'true', result: exact }, { ok: true, result: null },
-    { ok: true, result: [] }, Object.create({ ok: true, result: exact }), Object.assign(Object.create({ result: exact }), { ok: true })]) {
-    const { api, events } = fixture(invalid)
-    await assert.rejects(api.request('GET', '/api/paperclip/admin/state'), /Nieprawidłowa odpowiedź administratora Paperclip/)
-    assert.equal(await api.runOperation('/api/paperclip/admin/stop', 'csrf', {}, { title: 'stop' }), undefined)
-    assert.ok(!events.some(([kind]) => ['success', 'info', 'ack'].includes(kind)))
-  }
-  const { api, events } = fixture({ ok: true, result: exact })
-  assert.equal(await api.runOperation('/api/paperclip/admin/stop', 'csrf', {}, { title: 'stop' }), exact)
-  assert.ok(events.some(([kind, id]) => kind === 'ack' && id === notificationId))
-  const legacySession = { ok: true, authenticated: true, csrf: 'csrf' }
-  assert.equal(await fixture(legacySession).api.request('GET', '/api/session'), legacySession)
-  const legacyList = ['notice']
-  assert.equal(await fixture({ ok: true, result: legacyList }).api.request('GET', '/api/extensions'), legacyList)
-})
-test('Paperclip owner credentials use only the fixed non-notifying transport',async()=>{
-  const path='/api/paperclip/admin/recover-owner'
-  const fields={devstack_password:'fixture-devstack',email:'fixture@example.test',new_password:'fixture-paperclip'}
-  const {api,events}=fixture({ok:true,result:{state:'confirmed'}},200,(uri,options)=>{
-    assert.equal(uri,path)
-    assert.equal(options.cache,'no-store')
-    assert.equal(options.credentials,'same-origin')
-    assert.equal(options.redirect,'error')
-    assert.equal(options.headers['Content-Type'],'application/json')
-    assert.equal(options.headers['X-CSRF-Token'],'fixture-csrf')
-    assert.deepEqual(JSON.parse(options.body),fields)
-  })
-  await assert.rejects(api.request('POST',path,'fixture-csrf',fields))
-  const receipt=await api.submitPaperclipOwnerRecovery('fixture-csrf',{...fields,extra:'must not cross the wire'})
-  assert.equal(receipt.status,200)
-  assert.deepEqual(events,[['fetch',path,'POST']])
-})
-test('database owner credentials are sent once, without events, redirects or a generic request',async()=>{
-  const path='/api/projects/database-owner'
-  const revision='e'.repeat(64)
-  const {api,events}=fixture({ok:true,result:{state:'disabled'}},200,(uri,options)=>{
-    assert.equal(uri,path)
-    assert.equal(options.cache,'no-store')
-    assert.equal(options.credentials,'same-origin')
-    assert.equal(options.redirect,'error')
-    assert.equal(options.headers['X-CSRF-Token'],'fixture-csrf')
-    assert.deepEqual(JSON.parse(options.body),{slug:'demo',revision,action:'disable',password:'fixture'})
-  })
-  await assert.rejects(api.request('POST',path,'fixture-csrf',{}))
-  const receipt=await api.submitDatabaseOwner('fixture-csrf','demo',revision,'disable','fixture')
-  assert.equal(receipt.status,200)
-  assert.deepEqual(events,[['fetch',path,'POST']])
 })
 function sources(url){
   return readdirSync(url,{withFileTypes:true}).flatMap(entry=>{

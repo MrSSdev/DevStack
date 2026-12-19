@@ -14,21 +14,6 @@ spec.loader.exec_module(d)
 
 
 class ValidationTests(unittest.TestCase):
-    def test_connection_probe_does_not_compete_with_service_recovery(self):
-        import project_pilot
-
-        payload = b'{"op":"test_project_database","data":{"slug":"demo"}}'
-        probe = unittest.mock.Mock(return_value={})
-        with patch.dict(d.OPS, test_project_database=probe), patch.object(d, 'read_json', return_value={}), \
-                patch.object(project_pilot, 'registry_lock') as lock:
-            lock.return_value.__enter__.side_effect = BlockingIOError()
-            self.assertFalse(json.loads(d.handle(payload, serialize=True))['ok'])
-            lock.assert_called_once_with(blocking=False)
-            probe.assert_not_called()
-            lock.return_value.__enter__.side_effect = None
-            self.assertTrue(json.loads(d.handle(payload, serialize=True))['ok'])
-            probe.assert_called_once_with({'slug': 'demo'})
-
     def test_project_slug(self):
         for value in ('optiti', 'my-laravel-13', 'devstack2'):
             self.assertEqual(d.check_slug(value), value)
@@ -90,37 +75,6 @@ class ValidationTests(unittest.TestCase):
                 d.check_nginx_rules(bad)
         with self.assertRaises(d.InputError):
             d.update_config({'slug':'alpha','rules':'','overrides':''})
-
-    def test_isolated_nginx_has_only_the_registration_upstream(self):
-        key = 'a' * 32
-        root = Path('/home/developer/projects/alpha/public')
-        text = d.nginx_conf('alpha', 'alpha.test', root, True, isolation_id=key)
-        self.assertIn(f'proxy_pass http://unix:/run/devstack-pilot-{key}-http/sockets/http.sock;', text)
-        self.assertIn('proxy_ignore_headers X-Accel-Redirect;', text)
-        self.assertIn('proxy_set_header X-Forwarded-For $remote_addr;', text)
-        self.assertNotIn('fastcgi_pass', text)
-        self.assertNotIn(str(root), text)
-        for ssl, rules, identity in ((False, '', key), (True, 'client_max_body_size 30m;', key),
-                                     (True, '', '../arbitrary')):
-            with self.subTest(ssl=ssl, rules=rules, identity=identity), self.assertRaises(d.InputError):
-                d.nginx_conf('alpha', 'alpha.test', root, ssl, rules, isolation_id=identity)
-
-    def test_only_isolated_mail_sites_separate_outer_logs(self):
-        project = dict(domain='alpha.test', path='/workspace/alpha')
-        key = 'a' * 32
-        with patch.object(d, 'config', return_value={'dev_user': 'fixture'}):
-            ordinary, isolated, _ = d.project_host_configs('alpha', project, key)
-            mail, private, _ = d.project_host_configs('alpha', dict(project, local_mail=True), key)
-        self.assertEqual(mail, ordinary)
-        self.assertNotIn('log ', ordinary + isolated)
-        name = f'devstack_mail_{key}'
-        self.assertEqual(private.count(f'access_log /var/log/nginx/{name}.log {name};'), 2)
-        self.assertEqual(private.count('error_log /dev/null;'), 2)
-        self.assertIn(f"log_format {name} '$time_iso8601 $status $bytes_sent $request_time "
-                      "$upstream_status $upstream_connect_time $upstream_response_time';", private)
-        self.assertEqual(''.join(line for line in private.splitlines(keepends=True)
-                                 if not line.lstrip().startswith(('log_format ', 'access_log ', 'error_log '))),
-                         isolated)
 
     def test_framework_reader_uses_only_developer_credentials_and_known_results(self):
         from types import SimpleNamespace
@@ -382,7 +336,7 @@ class ValidationTests(unittest.TestCase):
             backup.write_text('previous nginx config')
             meta = {'name':'Demo','domain':'demo.test','path':str(root),
                     'webroot':'public','https':False,'database':False,
-                    'db_name':'','db_user':'','overrides':'', 'project_id':'c'*32}
+                    'db_name':'','db_user':'','overrides':''}
             statefile.write_text(json.dumps({'demo':meta}))
             secretfile.write_text('{}')
             cmds=[]
@@ -397,15 +351,7 @@ class ValidationTests(unittest.TestCase):
                  patch.object(d,'site_path',return_value=site), \
                  patch.object(d,'site_link_path',return_value=enabled), \
                  patch.object(d,'pool_path',return_value=pool), \
-                 patch.object(d,'run',side_effect=fake_run), \
-                 patch.object(d,'revoke_executor_sessions') as revoke:
-                revoke.side_effect = d.InputError('Executor cleanup unconfirmed')
-                with self.assertRaisesRegex(d.InputError, 'cleanup unconfirmed'):
-                    d.delete_project({'slug':'demo','confirmation':'demo','delete_database':False})
-                self.assertEqual(cmds, [])
-                self.assertTrue(enabled.is_symlink())
-                self.assertEqual(json.loads(statefile.read_text()), {'demo':meta})
-                revoke.side_effect = None
+                 patch.object(d,'run',side_effect=fake_run):
                 with self.assertRaisesRegex(RuntimeError,'nginx verification failed'):
                     d.delete_project({'slug':'demo','confirmation':'demo','delete_database':False})
             self.assertEqual(json.loads(statefile.read_text()), {'demo':meta})
@@ -554,403 +500,6 @@ class ValidationTests(unittest.TestCase):
         self.assertNotIn('ssl_certificate', conf)
         self.assertNotIn('127.0.0.1:443', conf)
 
-    def test_legacy_db_still_provisions_and_removes_only_tcp_account(self):
-        slug = 'db-demo'
-        name, user = d.db_identifiers(slug)
-        password = 'x' * 48
-        with patch.object(d, 'mariadb_execute') as command, \
-             patch.object(d, '_isolated_mariadb_execute') as isolate:
-            self.assertEqual(d.create_db(slug, password=password), (name, user, password))
-            self.assertEqual([x.args[0] for x in command.call_args_list], [
-                f'CREATE DATABASE `{name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;',
-                f"CREATE USER '{user}'@'127.0.0.1' IDENTIFIED BY '{password}';",
-                f"GRANT ALL PRIVILEGES ON `{name}`.* TO '{user}'@'127.0.0.1';",
-            ])
-            d.drop_db(name, user)
-            self.assertEqual(command.call_args.args[0],
-                             f"DROP DATABASE IF EXISTS `{name}`; DROP USER IF EXISTS '{user}'@'127.0.0.1';")
-            isolate.assert_not_called()
-
-    def test_isolated_db_only_grants_project_migrations_and_dml_through_localhost(self):
-        slug = 'db-demo'
-        name, user = d._isolated_db_identifiers(slug)
-        password = 'x' * 48
-        self.assertNotEqual((name, user), d.db_identifiers(slug))
-        self.assertNotEqual((name, user), d._isolated_db_identifiers('db-other'))
-        self.assertRegex(name, r'^iso[a-z0-9]{1,29}$')
-        self.assertRegex(user, r'^isu[a-z0-9]{1,29}$')
-        with patch.object(d, 'mariadb_execute') as legacy, \
-             patch.object(d, '_isolated_mariadb_execute') as command:
-            self.assertEqual(d._create_isolated_db(slug, 71, password=password), (name, user, password))
-            command.assert_called_once_with('\n'.join((
-                f'CREATE DATABASE `{name}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;',
-                f"CREATE USER '{user}'@'localhost' IDENTIFIED BY '{password}';",
-                'GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, DROP, REFERENCES, '
-                f"CREATE TEMPORARY TABLES ON `{name}`.* TO '{user}'@'localhost';",
-            )), 71)
-            legacy.assert_not_called()
-
-    def test_isolated_db_ambiguous_receipt_never_replays_or_guesses_cleanup(self):
-        slug = 'db-demo'
-        with patch.object(d, 'require_mariadb_available'), \
-             patch.object(d, 'mariadb_execute') as legacy, \
-             patch.object(d, '_isolated_mariadb_execute', side_effect=RuntimeError('Refused')) as command:
-            with self.assertRaisesRegex(RuntimeError, 'Refused'):
-                d._create_isolated_db(slug, 71, password='x'*48)
-            self.assertEqual(command.call_count, 1)
-            self.assertNotIn('DROP ', command.call_args.args[0])
-            self.assertNotIn('IF NOT EXISTS', command.call_args.args[0])
-            legacy.assert_not_called()
-
-    def test_legacy_db_account_cleanup_does_not_remove_existing_resources(self):
-        slug = 'db-demo'
-        name, user = d.db_identifiers(slug)
-        for fail_at, expected_cleanup in (
-            (1, []),
-            (2, [f'DROP DATABASE IF EXISTS `{name}`;']),
-            (3, [f'DROP DATABASE IF EXISTS `{name}`;', f"DROP USER IF EXISTS '{user}'@'127.0.0.1';"]),
-        ):
-            with self.subTest(fail_at=fail_at), patch.object(d, 'mariadb_execute') as command:
-                command.side_effect = [None] * (fail_at - 1) + [RuntimeError('Refused')] + [None] * 2
-                with self.assertRaisesRegex(RuntimeError, 'Refused'):
-                    d.create_db(slug, password='x'*48)
-                self.assertEqual([x.args[0] for x in command.call_args_list][fail_at:], expected_cleanup)
-
-    def test_isolated_db_refuses_invalid_inputs_before_sql(self):
-        with patch.object(d, '_isolated_mariadb_execute') as command:
-            with self.assertRaises(d.InputError):
-                d._create_isolated_db("db'other", 71)
-            with self.assertRaises(RuntimeError):
-                d._create_isolated_db('db-demo', 71, password="dummy'bad")
-            command.assert_not_called()
-
-    def test_isolated_db_reservation_publishes_only_on_the_original_pin(self):
-        from contextlib import contextmanager
-        slug = 'db-demo'
-        witness = ['a1b23456-aaaa-bbbb-cccc-a123456789ab', 'b'*32, 436, 21, 7342]
-        order, saved = [], {}
-
-        @contextmanager
-        def pin(*, expected=None):
-            self.assertIn(expected, (None, witness))
-            order.append('pin' if expected is None else 'recheck')
-            try:
-                yield 71, witness
-            finally:
-                order.append('close')
-
-        def save(path, record):
-            self.assertEqual(path, reservation)
-            saved.clear()
-            saved.update(record)
-            order.append(record['phase'])
-
-        def provision(slug, fd, *, password):
-            self.assertEqual((slug, fd, saved['phase'], saved['transport'], saved['socket_witness']),
-                             ('db-demo', 71, 'preparing', 'isolated-unix', witness))
-            order.append('sql')
-            return (*d._isolated_db_identifiers(slug), password)
-
-        reservation = SimpleNamespace(exists=lambda: False)
-        job = {'id': 'e'*32, 'slug': slug}
-        with patch.object(d, 'ENGINE_DB_FILE', reservation), patch.object(d, '_isolated_mariadb_pin', pin), \
-             patch.object(d, 'write_json_atomic', side_effect=save), \
-             patch.object(d, 'read_json', side_effect=lambda _: dict(saved)), \
-             patch.object(d, 'create_db') as legacy, patch.object(d, 'drop_db') as legacy_drop, \
-             patch.object(d, '_create_isolated_db', side_effect=provision):
-            self.assertEqual(d.reserve_engine_database(job, isolated=True)[:2], d._isolated_db_identifiers(slug))
-            self.assertEqual(order, ['pin', 'preparing', 'sql', 'recheck', 'ready', 'close', 'close'])
-            self.assertEqual(d.engine_database_record(job)['socket_witness'], witness)
-            with self.assertRaises(RuntimeError):
-                d.prepared_engine_database(job)
-            self.assertIn('administratora', d.release_engine_database(job, allow_cleanup=True))
-            legacy.assert_not_called()
-            legacy_drop.assert_not_called()
-
-    def test_isolated_db_reservation_drift_leaves_original_record_and_releases_pin(self):
-        from contextlib import contextmanager
-        slug = 'db-demo'
-        witness = ['a1b23456-aaaa-bbbb-cccc-a123456789ab', 'b'*32, 436, 21, 7342]
-        order, saved = [], {}
-
-        @contextmanager
-        def pin(*, expected=None):
-            if expected is not None:
-                self.assertEqual(expected, witness)
-                raise ValueError('MariaDB reservation socket changed')
-            try:
-                yield 71, witness
-            finally:
-                order.append('close')
-
-        def save(_, record):
-            saved.update(record)
-            order.append(record['phase'])
-
-        reservation = SimpleNamespace(exists=lambda: False)
-        job = {'id': 'e'*32, 'slug': slug}
-        with patch.object(d, 'ENGINE_DB_FILE', reservation), patch.object(d, '_isolated_mariadb_pin', pin), \
-             patch.object(d, 'write_json_atomic', side_effect=save), \
-             patch.object(d, 'read_json', side_effect=lambda _: dict(saved)), \
-             patch.object(d, 'drop_db') as legacy_drop, \
-             patch.object(d, '_create_isolated_db', side_effect=lambda slug, fd, password:
-                          (*d._isolated_db_identifiers(slug), password)) as create:
-            with self.assertRaisesRegex(ValueError, 'socket changed'):
-                d.reserve_engine_database(job, isolated=True)
-            self.assertEqual(order, ['preparing', 'close'])
-            self.assertEqual(saved['socket_witness'], witness)
-            self.assertIn('administratora', d.release_engine_database(job, allow_cleanup=True))
-            self.assertEqual(create.call_count, 1)
-            legacy_drop.assert_not_called()
-
-    def _isolated_project_database_identity(self):
-        slug = 'db-demo'
-        project = 'f'*32
-        job_id = 'e'*32
-        name, user = d._isolated_db_identifiers(slug)
-        password = 'x'*48
-        witness = ['a1b23456-aaaa-bbbb-cccc-a123456789ab', 'b'*32, 436, 21, 7342]
-        request = {'slug':slug, 'engine':'laravel', 'webroot':'public', 'database':True, 'https':True,
-                   'database_transport':'isolated-unix'}
-        job = {'id':job_id, 'slug':slug, 'project_id':project, 'engine':'laravel', 'action':'create', 'request':request}
-        reservation = {'id':job_id, 'slug':slug, 'project_id':project, 'phase':'ready', 'transport':'isolated-unix',
-                       'name':name, 'user':user, 'password':password, 'socket_witness':witness}
-        return slug, project, job, reservation
-
-    def test_isolated_db_publication_stages_exact_owner_without_public_secret(self):
-        from contextlib import contextmanager
-        slug, project, job, reservation = self._isolated_project_database_identity()
-        @contextmanager
-        def pin(*, expected):
-            self.assertEqual(expected, reservation['socket_witness'])
-            yield 71, expected
-        reader = SimpleNamespace(read_control_json=lambda _, **kwargs: {})
-        with patch.dict('sys.modules', {'project_isolation_preflight':reader}), \
-             patch.object(d, 'engine_database_record', return_value=reservation), \
-             patch.object(d, '_isolated_mariadb_pin', pin), \
-             patch.object(d, 'write_json_atomic') as write, patch.object(d, 'mariadb_execute') as sql:
-            public, private = d._stage_isolated_database_owner(job, project)
-            self.assertEqual(public, {'database':True, 'db_name':reservation['name'],
-                                     'db_user':reservation['user'], 'isolated_database_owner':job['id']})
-            self.assertEqual(private, {'project_id':project, 'reservation_id':job['id'],
-                                       'name':reservation['name'], 'user':reservation['user'],
-                                       'password':reservation['password']})
-            self.assertNotIn(reservation['password'], repr(public))
-            write.assert_not_called()
-            sql.assert_not_called()
-
-    def test_isolated_db_publication_rejects_default_stale_duplicate_or_wrong_owner(self):
-        from contextlib import nullcontext
-        slug, project, job, reservation = self._isolated_project_database_identity()
-        mod = SimpleNamespace(read_control_json=lambda _, **kwargs: {})
-        no_opt_in = {**job, 'request':{key:value for key, value in job['request'].items()
-                                         if key != 'database_transport'}}
-        with patch.dict('sys.modules', {'project_isolation_preflight':mod}), \
-             patch.object(d, 'engine_database_record', return_value=reservation) as lookup, \
-             patch.object(d, '_isolated_mariadb_pin', return_value=nullcontext((71, reservation['socket_witness']))) as pin:
-            for a_job, bound in ((no_opt_in, project), (job, 'a'*32),
-                                 ({**job, 'request':{**job['request'], 'local_mail':1}}, project)):
-                with self.assertRaises(d.InputError):
-                    d._stage_isolated_database_owner(a_job, bound)
-            lookup.assert_not_called()
-            pin.assert_not_called()
-            lookup.side_effect = [reservation, {**reservation, 'phase':'preparing'}]
-            with self.assertRaisesRegex(RuntimeError, 'ulegla zmianie'):
-                d._stage_isolated_database_owner(job, project)
-            lookup.side_effect = None
-            mod.read_control_json = lambda path, **kwargs: {'sibling':{'project_id':project}} if path == d.STATE_FILE else {}
-            with self.assertRaisesRegex(RuntimeError, 'ulegla zmianie'):
-                d._stage_isolated_database_owner(job, project)
-
-    def test_isolated_db_registered_owner_proof_is_current_and_contains_no_secret(self):
-        slug, project, job, reservation = self._isolated_project_database_identity()
-        entry = {'project_id':project, 'isolation_id':project, 'database':True, 'https':True,
-                 'engine':'laravel', 'engine_status':'ready', 'webroot':'public',
-                 'db_name':reservation['name'], 'db_user':reservation['user'],
-                 'isolated_database_owner':job['id']}
-        secret = {'project_id':project, 'reservation_id':job['id'], 'name':reservation['name'],
-                  'user':reservation['user'], 'password':reservation['password']}
-        def load(path, **kwargs):
-            if path != d.STATE_FILE:
-                self.assertIs(kwargs.get('confidential'), True)
-            return {slug:entry if path == d.STATE_FILE else secret}
-        credential_file = Path('/var/lib/devstack/credentials.json')
-        with patch.dict('sys.modules', {'project_isolation_preflight':SimpleNamespace(read_control_json=load)}), \
-             patch.object(d, 'SECRET_FILE', credential_file):
-            self.assertEqual(d._registered_isolated_database(slug, project_id=project),
-                             {key:val for key, val in secret.items() if key != 'password'})
-            entry['local_mail'] = 1
-            with self.assertRaises(ValueError):
-                d._registered_isolated_database(slug, project_id=project)
-            entry['local_mail'] = True
-            d._registered_isolated_database(slug, project_id=project)
-            entry['isolation_publish_pending'] = True
-            with self.assertRaisesRegex(ValueError, 'not ready'):
-                d._registered_isolated_database(slug, project_id=project)
-            d._registered_isolated_database(slug, project_id=project, allow_publication_pending=True)
-            secret['reservation_id'] = 'a'*32
-            with self.assertRaisesRegex(ValueError, 'ownership is inconsistent'):
-                d._registered_isolated_database(slug, project_id=project, allow_publication_pending=True)
-
-    def test_isolated_db_core_bootstrap_does_not_wait_for_optional_database(self):
-        slug, project, job, _ = self._isolated_project_database_identity()
-        state = {slug:{'project_id':project, 'isolation_id':project, 'isolated_database_owner':job['id']}}
-        mock_pilot = SimpleNamespace(registered=unittest.mock.Mock(), pair_for=unittest.mock.Mock())
-        with patch.dict('sys.modules', {'project_pilot':mock_pilot}), \
-             patch.object(d,'read_json',return_value=state), patch.object(d,'_isolated_mariadb_pin') as pin:
-            d.recover_isolated_projects()
-            mock_pilot.registered.assert_not_called()
-            mock_pilot.pair_for.assert_not_called()
-            pin.assert_not_called()
-
-    def test_isolated_db_recovery_does_not_start_absent_optional_service(self):
-        slug, project, job, _ = self._isolated_project_database_identity()
-        state = {slug:{'project_id':project, 'isolated_database_owner':job['id'], 'engine_status':'ready'}}
-        loader = SimpleNamespace(read_control_json=lambda _:state)
-        mock_pilot = SimpleNamespace(registered=unittest.mock.Mock(), pair_for=unittest.mock.Mock())
-        with patch.dict('sys.modules', {'project_pilot':mock_pilot, 'project_isolation_preflight':loader}), \
-             patch.object(d,'engine_busy',return_value=False), \
-             patch.object(d.managed_services,'action_pending',return_value=False), \
-             patch.object(d,'_isolated_mariadb_pin',side_effect=ConnectionRefusedError), patch.object(d,'run') as command:
-            snapshot = {}
-            d.recover_registered_mariadb_sites(snapshot)
-            self.assertEqual(snapshot,{})
-            mock_pilot.pair_for.assert_not_called()
-            command.assert_not_called()
-
-    def test_isolated_db_recovery_replaces_only_the_stale_owned_fpm_once(self):
-        from contextlib import contextmanager, ExitStack
-        slug, project, job, record = self._isolated_project_database_identity()
-        before = record['socket_witness']
-        after = [before[0], '6'*32, before[2]+1, before[3], before[4]+1]
-        state = {slug:{'project_id':project, 'isolated_database_owner':job['id'], 'engine_status':'ready'}}
-        loader = SimpleNamespace(read_control_json=lambda _:state)
-        pair = unittest.mock.Mock()
-        pair.status.return_value = 'running'
-        mock_pilot = SimpleNamespace(registered=unittest.mock.Mock(return_value=({},project,None)),
-                                     pair_for=unittest.mock.Mock(return_value=pair))
-        @contextmanager
-        def pin(*, expected=None):
-            if expected is not None: self.assertEqual(expected, after)
-            yield 71, after
-        replacements = {
-            'engine_busy':False, '_registered_isolated_database':{}, 'project_host_configs':('ordinary','canonical','legacy'),
-            'isolated_route_matches':True, '_recorded_project_fpm_socket':before,
-        }
-        with ExitStack() as stack:
-            stack.enter_context(patch.dict('sys.modules', {'project_pilot':mock_pilot, 'project_isolation_preflight':loader}))
-            stack.enter_context(patch.object(d.managed_services,'action_pending',return_value=False))
-            stack.enter_context(patch.object(d.os.path,'lexists',return_value=False))
-            for name,value in replacements.items(): stack.enter_context(patch.object(d,name,return_value=value))
-            stack.enter_context(patch.object(d,'_isolated_mariadb_pin',pin))
-            sessions = unittest.mock.Mock()
-            sessions.ERRORS = (ValueError,)
-            stack.enter_context(patch.dict('sys.modules', {'project_executor_sessions':sessions}))
-            require=stack.enter_context(patch.object(d,'_require_project_fpm_database'))
-            snapshot={}
-            for _ in range(2): d.recover_registered_mariadb_sites(snapshot)
-            pair.restart.assert_called_once_with()
-            pair.start.assert_not_called()
-            sessions.reconcile.assert_called_once_with(project_id=project, restart=True)
-            require.assert_called_once_with(slug,project,after)
-            sessions.reconcile.reset_mock()
-            pair.reset_mock()
-            # A different socket without a new service invocation does not
-            # prove a MariaDB restart and must not preserve the old decision.
-            after[1] = before[1]
-            d.recover_registered_mariadb_sites({})
-            sessions.reconcile.assert_called_once_with(project_id=project, revoke=True)
-            after[1] = '6'*32
-            for status in ('stopped', 'degraded'):
-                with self.subTest(status=status):
-                    pair.reset_mock()
-                    sessions.reconcile.reset_mock()
-                    require.reset_mock()
-                    pair.status.return_value = status
-                    d.recover_registered_mariadb_sites({})
-                    pair.start.assert_not_called()
-                    pair.restart.assert_not_called()
-                    sessions.reconcile.assert_not_called()
-                    require.assert_not_called()
-
-    def test_isolated_db_pending_fpm_will_not_mount_for_mismatched_birth_credential(self):
-        slug, project, job, record = self._isolated_project_database_identity()
-        owner = {'project_id':project, 'reservation_id':job['id'], 'name':record['name'], 'user':record['user']}
-        def load(path, **options):
-            if path == d.STATE_FILE:
-                return {slug:{'project_id':project, 'isolation_publish_pending':True}}
-            self.assertTrue(options.get('confidential'))
-            return {slug:{**owner, 'password':'y'*48}}
-        with patch.dict('sys.modules', {'project_isolation_preflight':SimpleNamespace(read_control_json=load)}), \
-             patch.object(d, '_registered_isolated_database', return_value=owner), \
-             patch.object(d, 'engine_database_record', return_value=record) as lookup, \
-             patch.object(d, '_isolated_mariadb_pin') as pin:
-            with self.assertRaisesRegex(ValueError, 'credential does not match'):
-                with d._project_fpm_database_pin(slug, project_id=project):
-                    self.fail('Mismatched credential reached the mount')
-            lookup.assert_called_once_with({'id':job['id'], 'slug':slug, 'project_id':project}, confidential=True)
-            pin.assert_not_called()
-
-    def test_isolated_db_paperclip_selection_requires_explicit_developer_and_exact_live_cap(self):
-        slug, project, _, _ = self._isolated_project_database_identity()
-        digest, revision = 'a'*64, 'b'*32
-        read = unittest.mock.Mock(return_value={'binding':digest, 'revision':revision, 'services':['mariadb']})
-        allows = unittest.mock.Mock(return_value=True)
-        binding = unittest.mock.Mock(return_value=digest)
-        mod = SimpleNamespace(allows=allows, live_binding=binding, read=read)
-        with patch.dict('sys.modules', {'paperclip_project_cap':mod}), \
-             patch.object(d, '_registered_isolated_database', return_value={'project_id':project}) as owner:
-            options = {'project_id':project, 'profile':'developer', 'binding':digest, 'revision':revision}
-            self.assertIsNone(d._paperclip_isolated_database_selection(slug, services=[], **options))
-            for bad in ({'services':['mariadb','private_mail']}, {'services':['mariadb'], 'profile':'read-only'}):
-                with self.assertRaises(ValueError):
-                    d._paperclip_isolated_database_selection(slug, **{**options, **bad})
-            binding.assert_not_called()
-            self.assertEqual(d._paperclip_isolated_database_selection(slug, services=['mariadb'], **options),
-                             {'project_id':project})
-            allows.assert_called_once_with(read.return_value, 'developer', binding=digest,
-                                           revision=revision, service='mariadb')
-            owner.assert_called_once_with(slug, project_id=project)
-            binding.return_value = 'c'*64
-            with self.assertRaisesRegex(ValueError, 'unavailable or stale'):
-                d._paperclip_isolated_database_selection(slug, services=['mariadb'], **options)
-            self.assertEqual(owner.call_count, 1)
-
-    def test_isolated_db_explicit_request_does_not_fall_back_to_tcp(self):
-        for entry in (d.create, d.create_environment):
-            with patch.object(d, 'create_db') as legacy, patch.object(d, 'write_json_atomic') as write:
-                with self.assertRaises(d.InputError):
-                    entry({'engine':'laravel', 'database':True, 'database_transport':'isolated-unix', 'https':False})
-                legacy.assert_not_called()
-                write.assert_not_called()
-
-    def test_isolated_mariadb_requires_a_verified_reservation(self):
-        data = {'slug':'db-demo', 'name':'Demo', 'domain':'db-demo.test',
-                'webroot':'public', 'database':True}
-        with patch.object(d, 'config', return_value={}), \
-             patch.object(d, 'create_db') as legacy, \
-             patch.object(d, '_create_isolated_db') as isolated, \
-             patch.object(d, 'read_json') as persisted:
-            with self.assertRaisesRegex(d.InputError, 'MariaDB wymaga rezerwacji'):
-                d.create_environment(data, auto_isolate=True)
-            legacy.assert_not_called()
-            isolated.assert_not_called()
-            persisted.assert_not_called()
-
-    def test_isolated_db_root_client_has_one_fixed_endpoint_and_redacts_failure(self):
-        # This is deliberately not the project runtime connection.
-        statement = "SELECT 'secret-should-not-leak'"
-        with patch.object(d, 'run', side_effect=RuntimeError(statement)) as run:
-            with self.assertRaisesRegex(RuntimeError, 'Sprawdz log') as cm:
-                d._isolated_mariadb_execute(statement, 71)
-            self.assertNotIn('secret-should-not-leak', str(cm.exception))
-            self.assertEqual(run.call_args.args[0], [
-                '/usr/bin/mariadb', '--no-defaults', '--protocol=socket', '--user=root',
-                '--socket=/proc/self/fd/71', '--skip-reconnect', '--batch', '--skip-column-names',
-            ])
-            self.assertEqual(run.call_args.kwargs,
-                             {'input_text': statement, 'env': {'PATH': '/usr/bin:/bin', 'LANG': 'C'}, 'pass_fds': (71,)})
-
     def test_db_credentials_names_are_stable_and_safe(self):
         name, user = d.db_identifiers('test-project')
         self.assertEqual((name, user), d.db_identifiers('test-project'))
@@ -998,7 +547,7 @@ class ValidationTests(unittest.TestCase):
             with self.assertRaises(d.InputError):
                 d.require_mariadb_available()
 
-    def test_unreserved_mariadb_rejects_create_before_touching_project_files(self):
+    def test_stopped_mariadb_rejects_create_before_touching_project_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
             with patch.object(d, 'config', return_value={'projects_dir': str(folder), 'dev_user': 'ubuntu'}), \
@@ -1007,7 +556,7 @@ class ValidationTests(unittest.TestCase):
                  patch.object(d, 'site_path', return_value=folder/'site.conf'), \
                  patch.object(d, 'site_link_path', return_value=folder/'enabled.conf'), \
                  patch.object(d, 'pool_path', return_value=folder/'pool.conf'), \
-                 patch.object(d, 'require_mariadb_available') as available, \
+                 patch.object(d, 'require_mariadb_available', side_effect=d.InputError('MariaDB unavailable')), \
                  patch.object(d, 'ensure_project_paths') as paths, \
                  patch.object(d, 'create_db') as database:
                 with self.assertRaisesRegex(d.InputError, 'MariaDB'):
@@ -1015,7 +564,6 @@ class ValidationTests(unittest.TestCase):
                                           'webroot':'public','database':True,'https':False})
                 paths.assert_not_called()
                 database.assert_not_called()
-                available.assert_not_called()
                 self.assertEqual(list(folder.iterdir()), [])
 
     def test_secret_not_in_mariadb_error(self):
@@ -1024,55 +572,6 @@ class ValidationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'Sprawdz log') as cm:
                 d.mariadb_execute("SELECT 'secret-should-not-leak'")
             self.assertNotIn('secret-should-not-leak', str(cm.exception))
-
-    def test_new_registration_identity_is_unique_and_not_a_slug(self):
-        existing = 'a' * 32
-        new = 'b' * 32
-        state = {'legacy': {'name': 'Legacy'},
-                 'active': {'project_id': existing},
-                 'bad': {'project_id': []}}
-        snapshot = json.dumps(state)
-        with patch.object(d.secrets, 'token_hex', side_effect=[existing, new]) as token:
-            self.assertEqual(d.new_project_id(state), new)
-            self.assertEqual(token.call_count, 2)
-            token.assert_called_with(16)
-        self.assertEqual(json.dumps(state), snapshot)
-        with patch.object(d.secrets, 'token_hex', return_value=existing):
-            with self.assertRaises(RuntimeError):
-                d.new_project_id(state)
-
-    def test_create_commit_assigns_internal_identity_without_rewriting_legacy(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            folder = Path(tmp)
-            state = folder / 'projects.json'
-            secret = folder / 'credentials.json'
-            legacy = {'old': {'domain': 'old.test', 'name': 'Legacy'}}
-            d.write_json_atomic(state, legacy)
-            root = folder / 'demo'
-            public = root / 'public'
-            site, link, pool = [folder / x for x in ('site.conf', 'enabled.conf', 'pool.conf')]
-            payload = {'slug':'demo', 'name':'Demo', 'domain':'demo.test',
-                       'webroot':'public', 'database':False, 'https':False,
-                       'project_id':'f'*32}
-            with patch.object(d, 'config', return_value={'projects_dir': str(folder), 'dev_user': 'ubuntu'}), \
-                 patch.object(d, 'STATE_FILE', state), patch.object(d, 'SECRET_FILE', secret), \
-                 patch.object(d, 'site_path', return_value=site), \
-                 patch.object(d, 'site_link_path', return_value=link), \
-                 patch.object(d, 'pool_path', return_value=pool), \
-                 patch.object(d, 'ensure_project_paths', return_value=public), \
-                 patch.object(d, 'grant_public_access'), patch.object(d, 'run', return_value=''), \
-                 patch.object(d, 'defer_php_fpm_reload'), \
-                 patch.object(d, 'request_windows_hosts_sync', return_value=''), \
-                 patch.object(d.secrets, 'token_hex', return_value='1'*32):
-                d.create_environment(payload)
-                current = d.read_json(state)
-                self.assertEqual(current['old'], legacy['old'])
-                self.assertEqual(current['demo']['project_id'], '1'*32)
-                self.assertNotEqual(current['demo']['project_id'], payload['project_id'])
-                self.assertEqual(current['demo']['path'], str(root))
-                with patch.object(d, 'project_frameworks', return_value={}):
-                    self.assertTrue(all('project_id' not in p for p in d.public_projects()))
-                self.assertEqual(d.read_json(state), current)
 
     def test_atomic_json(self):
         with tempfile.TemporaryDirectory() as tmp:

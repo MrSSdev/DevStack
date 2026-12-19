@@ -6,20 +6,11 @@ type Envelope<T> = { notification_id?:string; ok: boolean; result?: T; error?: s
 // This explicit exception list mirrors DevStackNotices::POST_LOCAL;
 // the contract test compares it with the server catalogue. All other
 // authenticated POSTs must use runOperation, never a naked request.
-const paperclipOwnerRecoveryPath = '/api/paperclip/admin/recover-owner'
-const adminPasswordChangePath = '/api/admin/change-password'
-const databaseOwnerPath = '/api/projects/database-owner'
 export const localPostPaths = [
+  '/api/admin/change-password',
   '/api/login',
   '/api/logout',
-  adminPasswordChangePath,
-  databaseOwnerPath,
   '/api/reveal',
-  paperclipOwnerRecoveryPath, // Sensitive fields never enter operation notices.
-  '/api/paperclip/admin/panel', // Local only, never journal AI credentials.
-  '/api/paperclip/admin/add-qwen', // The dialog distinguishes approval and unconfirmed outcomes.
-  '/api/paperclip/admin/organizations', // The panel checks the exact outcome and reads the new directory.
-  '/api/paperclip/admin/agent-setup', // Only explicit confirmation hires. Follow-up requests read status.
   '/api/notifications/poll',
   '/api/notifications/leave',
   '/api/notifications/ack',
@@ -30,25 +21,17 @@ export const localPostPaths = [
   '/api/notifications/subscribe',
 ] as const
 const localPosts=new Set<string>(localPostPaths)
-const isObject = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
 
 async function send<T>(method: 'GET'|'POST', path: string, csrf?: string, data?: unknown, operationToastId?:string, signal?:AbortSignal): Promise<T> {
   const client=notificationClient
   const response = await fetch(path, {
     method, credentials: 'same-origin', cache: 'no-store', signal,
-    ...(path === '/api/paperclip/admin/panel' ? { redirect: 'error' as const } : {}),
     headers: { 'X-DevStack-Client':client, ...(data ? {'Content-Type':'application/json'} : {}), ...(method === 'POST' ? {'X-CSRF-Token':csrf ?? ''} : {}) },
     ...(data ? {body:JSON.stringify(data)} : {}),
   })
   let body: Envelope<T>
   try { body = await response.json() as Envelope<T> }
   catch { throw new Error(`Nieprawidłowa odpowiedź serwera (HTTP ${response.status}).`) }
-  const paperclipAdmin = path.startsWith('/api/paperclip/admin/')
-  if (paperclipAdmin && (!isObject(body) || (response.ok &&
-      (!Object.hasOwn(body, 'ok') || body.ok !== true || !Object.hasOwn(body, 'result') || !isObject(body.result))))) {
-    throw new Error('Nieprawidłowa odpowiedź administratora Paperclip.')
-  }
   if(method==='POST'&&csrf&&operationToastId){
     const result=body.result as {notification_id?:string}|undefined
     const id=result?.notification_id??body.notification_id
@@ -56,39 +39,13 @@ async function send<T>(method: 'GET'|'POST', path: string, csrf?: string, data?:
     acknowledgeOperation(id,csrf,client)
     if(typeof id==='string'&&id.startsWith('job-'))window.dispatchEvent(new Event(notificationChange))
   }
-  if (!response.ok || !body.ok) throw Object.assign(new Error(body.error || `Błąd HTTP ${response.status}.`), { status: response.status })
-  if (paperclipAdmin) return body.result as T
+  if (!response.ok || !body.ok) throw new Error(body.error || `Błąd HTTP ${response.status}.`)
   return (body.result ?? body) as T
-}
-
-export type PaperclipOwnerRecoveryFields = Readonly<{ devstack_password: string; email: string; new_password: string }>
-
-// Credential-only transport: exact route/body, no redirect, notices,
-// server error text, automatic retries or ambient capture of form fields.
-export function submitPaperclipOwnerRecovery(csrf: string, fields: PaperclipOwnerRecoveryFields): Promise<Response> {
-  const { devstack_password, email, new_password } = fields
-  return submitCredentialChange(paperclipOwnerRecoveryPath, csrf, { devstack_password, email, new_password })
-}
-
-export function submitAdminPasswordChange(csrf: string, current_password: string, new_password: string, confirmation: string): Promise<Response> {
-  return submitCredentialChange(adminPasswordChangePath, csrf, { current_password, new_password, confirmation })
-}
-
-export function submitDatabaseOwner(csrf: string, slug: string, revision: string, action: 'enable' | 'disable', password: string): Promise<Response> {
-  return submitCredentialChange(databaseOwnerPath, csrf, { slug, revision, action, password })
-}
-
-function submitCredentialChange(path: string, csrf: string, fields: Record<string, string>): Promise<Response> {
-  return fetch(path, {
-    method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
-    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
-    body: JSON.stringify(fields),
-  })
 }
 
 // Reads and intentionally transient/session/notification operations only.
 export async function request<T>(method:'GET'|'POST',path:string,csrf?:string,data?:unknown,signal?:AbortSignal):Promise<T>{
-  if(path===paperclipOwnerRecoveryPath||path===adminPasswordChangePath||path===databaseOwnerPath)throw new Error('Wymagana jest chroniona operacja zmiany danych logowania.')
+  if(path==='/api/admin/change-password')throw new Error('Wymagana chroniona zmiana hasła.')
   if(method==='POST'&&!localPosts.has(path))throw new Error('Operacja wymaga wspólnego mechanizmu powiadomień.')
   return send<T>(method,path,csrf,data,undefined,signal)
 }
@@ -132,4 +89,15 @@ export async function runOperation<T=unknown>(path:string,csrf:string,data:unkno
     fail(options.formatError?options.formatError(e):e,pending,options.errorFallback)
     return undefined
   }
+}
+export function submitAdminPasswordChange(csrf: string, current_password: string, new_password: string, confirmation: string): Promise<Response> {
+  return submitCredentialChange('/api/admin/change-password', csrf, { current_password, new_password, confirmation })
+}
+
+function submitCredentialChange(path: string, csrf: string, fields: Record<string, string>): Promise<Response> {
+  return fetch(path, {
+    method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+    body: JSON.stringify(fields),
+  })
 }

@@ -102,48 +102,27 @@ def work(path, registration, initialize, expected):
         return {'state': 'created'}
 
 
-def require_idle(project):
-    """Caller holds registry_lock through publication. Leave idle grants untouched."""
-    import project_executor_sessions as sessions
-
-    journal = sessions.Journal(recover=False)
-    units = sessions.require_tracked_resources(journal, project_id=project)
-    for sid, entry in journal.records.items():
-        if entry['request']['project_id'] != project:
-            continue
-        session = sessions.DurableSession(journal.base, sid, entry)
-        if (entry['state'] not in sessions.TERMINAL and entry['state'] != 'authorized'
-                or sessions.paperclip_run(session) is not None
-                or session.unit in units or sessions.BROWSER_PREFIX + sid + '.service' in units):
-            raise ValueError('Project is in use')
-
-
 def operate(slug, *, initialize=False, expected=None):
-    from project_isolation_preflight import CONFIG, REGISTRY, project_spec, read_control_json
-
-    registry = read_control_json(REGISTRY)
-    spec = project_spec(read_control_json(CONFIG), registry, slug)
-    if spec['identity'] == 'legacy':
-        return {'state': 'legacy', 'message': MESSAGES['legacy']}
-    row = registry[slug]
-    account = pwd.getpwnam(spec['developer'])
-    if (spec['identity'] != 'registered' or row.get('isolation_publish_pending')
-            or row.get('engine_status', 'ready') != 'ready' or account.pw_uid == 0 or account.pw_gid == 0
-            or account.pw_dir != '/home/' + spec['developer']):
+    from devstackd import STATE_FILE, config, read_json
+    cfg = config()
+    row = read_json(STATE_FILE)[slug]
+    account = pwd.getpwnam(cfg['dev_user'])
+    if (row.get('engine_status', 'ready') != 'ready' or account.pw_uid == 0 or account.pw_gid == 0
+            or account.pw_dir != '/home/' + cfg['dev_user']
+            or row['path'] != cfg['projects_dir'] + '/' + slug):
         raise ValueError('Unconfirmed project')
     properties = []
     if initialize:
-        require_idle(row['project_id'])
         properties.append('--property=ReadWritePaths=' + row['path'])
     result = subprocess.run(
         ['/usr/bin/systemd-run', '--quiet', '--wait', '--pipe', '--collect', '--service-type=exec',
-         '--uid=' + spec['developer'], '--gid=' + str(account.pw_gid), '--working-directory=/',
+         '--uid=' + cfg['dev_user'], '--gid=' + str(account.pw_gid), '--working-directory=/',
          '--property=NoNewPrivileges=yes', '--property=ProtectSystem=strict', '--property=ProtectHome=read-only',
          '--property=PrivateNetwork=yes', '--property=PrivateDevices=yes', '--property=PrivateTmp=yes',
          '--property=InaccessiblePaths=-/etc/devstack -/var/lib/devstack -/var/lib/devstack-web -/run/devstack -/mnt/c',
          '--property=PartOf=devstackd.service', '--property=RuntimeMaxSec=7s', '--property=UMask=0077', *properties,
          '/usr/bin/python3', '-I', '-S', '-B', str(Path(__file__).resolve())],
-        input=json.dumps([slug, row['project_id'], initialize, expected]), capture_output=True,
+        input=json.dumps([slug, row.get('project_id', slug), initialize, expected]), capture_output=True,
         text=True, timeout=10, check=True, close_fds=True)
     view = json.loads(result.stdout)
     state = view['state']

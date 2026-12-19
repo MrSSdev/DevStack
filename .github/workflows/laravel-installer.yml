@@ -3,8 +3,13 @@ name: Official Laravel Installer smoke test
 on:
   push:
     branches: [test/windows-local-notifications]
+  pull_request:
+    branches: [main]
+    paths:
+      - 'framework-installers/**'
+      - 'daemon/devstackd.py'
+      - '.github/workflows/laravel-installer.yml'
   workflow_dispatch:
-  workflow_call:
 
 permissions:
   contents: read
@@ -16,7 +21,6 @@ jobs:
     outputs:
       matrix: ${{ steps.kits.outputs.matrix }}
       installer: ${{ steps.kits.outputs.installer }}
-      workos_advisory: ${{ steps.kits.outputs.workos_advisory }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,7 +58,6 @@ jobs:
           # really exists in this installed version before adding it.
           sys.path.insert(0, "framework-installers")
           from common import resolve_installer_options
-          from laravel.adapter import WORKOS_ADVISORY
           # Exercise no-login through the same technology ID and options
           # object the browser submits, for both supported databases.
           for kit in ids:
@@ -72,38 +75,22 @@ jobs:
               ("livewire", "sqlite", "class", {"livewire-components": "class"}),
               ("livewire", "mariadb", "teams", {"teams": "yes"}),
               ("react", "sqlite", "teams", {"teams": "yes"}),
-              ("livewire", "sqlite", "workos", {"auth-provider": "workos"}),
-              ("vue", "sqlite", "workos", {"auth-provider": "workos"}),
-              ("none", "sqlite", "phpunit-boost", {"testing": "phpunit", "boost": "yes"}),
+              ("none", "sqlite", "phpunit", {"testing": "phpunit"}),
               ("none", "sqlite", "skip-assets", {"assets": "no"}),
               ("livewire", "sqlite", "local-mail", {}),
           ):
-              if variant == "workos":
-                  # Both cases are mandatory even when the choice is blocked.
-                  assert kit in ids
-                  if WORKOS_ADVISORY:
-                      try:
-                          resolve_installer_options(kit, fields, selected)
-                      except ValueError:
-                          pass
-                      else:
-                          raise AssertionError("Blocked selection accepted before resource reservation")
-                  else:
-                      resolve_installer_options(kit, fields, selected)
-              else:
-                  if kit not in ids:
-                      continue
-                  try:
-                      resolve_installer_options(kit, fields, selected)
-                  except ValueError:
-                      continue
+              if kit not in ids:
+                  continue
+              try:
+                  resolve_installer_options(kit, fields, selected)
+              except ValueError:
+                  continue
               cases.append({"kit": kit, "driver": driver, "variant": variant,
                             "options": json.dumps(selected, separators=(",", ":"))})
           matrix = {"include": cases}
           with open(os.environ["GITHUB_OUTPUT"], "a") as out:
               print("matrix=" + json.dumps(matrix, separators=(",", ":")), file=out)
               print("installer=" + result["installed"], file=out)
-              print("workos_advisory=" + (WORKOS_ADVISORY or ""), file=out)
           PY
   install:
     needs: discover
@@ -138,7 +125,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: ${{ matrix.variant == 'workos' && needs.discover.outputs.workos_advisory != '' && 'WorkOS security refusal and official dependency conflict' || 'Standard installer with selected database' }}
+      - name: Standard installer with selected database
         shell: bash
         env:
           KIT: ${{ matrix.kit }}
@@ -146,7 +133,6 @@ jobs:
           INSTALLER_VERSION: ${{ needs.discover.outputs.installer }}
           OPTIONS_JSON: ${{ matrix.options }}
           VARIANT: ${{ matrix.variant }}
-          WORKOS_ADVISORY: ${{ needs.discover.outputs.workos_advisory }}
         run: |
           set -Eeuo pipefail
           test "$(id -u)" -ne 0
@@ -174,38 +160,6 @@ jobs:
             settings="{\"url\":\"https://$slug.test\"}"
           fi
           settings="$(SETTINGS="$settings" python3 -c 'import os,json; data=json.loads(os.environ["SETTINGS"]); data["installer_options"]=json.loads(os.environ["OPTIONS_JSON"]); data["local_mail"]=os.environ["VARIANT"]=="local-mail"; print(json.dumps(data))')"
-          if [[ "$VARIANT" == workos && -n "$WORKOS_ADVISORY" ]]; then
-            python3 -I - "$runner" "$slug" "$KIT" "$DRIVER" "$settings" <<'PY'
-          import json, os, pathlib, re, subprocess, sys, tempfile
-          runner, slug, kit, driver, settings = sys.argv[1:]
-          assert kit in ("vue", "livewire") and driver == "sqlite"
-          assert os.environ["WORKOS_ADVISORY"] == "GHSA-f4x3-g53q-m249"
-          assert json.loads(settings)["installer_options"] == {"auth-provider": "workos"}
-          attempt = subprocess.run([sys.executable, "-I", runner, "laravel", "scaffold", slug, kit, driver],
-                                   text=True, input=settings, stdout=subprocess.PIPE)
-          answer = json.loads(attempt.stdout)
-          assert attempt.returncode == 1 and answer["ok"] is False and answer["code"] == "workos_blocked"
-          assert os.environ["WORKOS_ADVISORY"] in answer["error"]
-          assert not os.path.lexists(pathlib.Path.home() / "projects" / slug)
-          with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as folder:
-              # Match Installer 5.33's reviewed branch. Never run kit code.
-              common = ["composer", "--no-plugins", "--no-scripts", "--no-interaction", "--no-ansi"]
-              subprocess.run([*common, "create-project", f"laravel/{kit}-starter-kit:dev-workos", "kit",
-                              "--stability=dev", "--no-install", "--prefer-dist", "--no-progress"],
-                             cwd=folder, check=True)
-              root = pathlib.Path(folder) / "kit"
-              manifest = json.loads((root / "composer.json").read_text())
-              assert manifest["require"]["laravel/workos"] == "^0.6.0", "Upstream changed. Recheck real installation."
-              result = subprocess.run([*common, "update", "--dry-run", "--no-progress"], cwd=root,
-                                      text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-              print(result.stdout)
-              assert result.returncode == 2 and re.findall(r"(?m)^\s*Problem (\d+)\s*$", result.stdout) == ["1"]
-              assert "Root composer.json requires laravel/workos ^0.6.0" in result.stdout
-              assert "PKSA-p6m3-bbt3-x1cd" in result.stdout
-          PY
-            echo "WorkOS ($KIT) — verified refusal before creation and upstream conflict $WORKOS_ADVISORY. No installation." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
           if ! printf '%s' "$settings" | python3 -I "$runner" laravel scaffold "$slug" "$KIT" "$DRIVER" > "$RUNNER_TEMP/scaffold.json"; then
             echo "Official installer failed; CI fixture diagnostics:"
             find "$HOME/.cache/devstack/engines" -type f -name '*.log' -exec tail -n 120 {} +
@@ -250,10 +204,7 @@ jobs:
               assert "phpunit/phpunit" in packages and "pestphp/pest" not in packages
           else:
               assert "pestphp/pest" in packages
-          if chosen.get("boost") == "yes":
-              assert "laravel/boost" in packages
-          if chosen.get("auth-provider") == "workos":
-              assert "laravel/workos" in packages
+          assert "laravel/boost" not in packages
           if chosen.get("auth-provider") == "none":
               assert not {"laravel/fortify", "laravel/workos"} & packages
               assert "teams" not in chosen and "livewire-components" not in chosen
@@ -320,11 +271,7 @@ jobs:
         env:
           KIT: ${{ matrix.kit }}
           DRIVER: ${{ matrix.driver }}
-          BLOCKED: ${{ matrix.variant == 'workos' && needs.discover.outputs.workos_advisory != '' }}
         run: |
-          # A blocked starter left no application. Use an empty, fresh
-          # directory to test the same overwrite and migration refusals.
-          if [[ "$BLOCKED" == true ]]; then mkdir "$HOME/projects/ci-$KIT"; fi
           if printf '%s' '{"url":"https://existing.test"}' | python3 -I framework-installers/runner.py laravel scaffold "ci-$KIT" "$KIT" "$DRIVER"; then
             echo 'Adapter unexpectedly accepted an existing project' >&2
             exit 1
@@ -333,8 +280,4 @@ jobs:
             echo 'Adapter unexpectedly accepted a separate migration operation' >&2
             exit 1
           fi
-          if [[ "$BLOCKED" == true ]]; then
-            rmdir "$HOME/projects/ci-$KIT"
-          else
-            test -s "$HOME/projects/ci-$KIT/artisan"
-          fi
+          test -s "$HOME/projects/ci-$KIT/artisan"
