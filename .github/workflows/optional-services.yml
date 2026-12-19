@@ -59,6 +59,8 @@ jobs:
           cp -a backend daemon framework-installers scripts "$HOME/projects/devstack-source/"
       - name: Real stopped-service upgrade, rollback and Laravel SQLite
         run: sudo env GITHUB_ACTIONS=true python3 tests/optional-services-systemd-smoke.py upgrade
+      - name: Real MariaDB ACL, backups, restore and rollback
+        run: sudo python3 -ISB tests/mariadb-backup-smoke.py --disposable-schemas
       - name: Diagnostics on failure
         if: failure()
         run: |

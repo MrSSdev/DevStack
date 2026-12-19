@@ -47,6 +47,7 @@ jobs:
       - name: Backend unit tests
         run: |
           python3 -m unittest discover -s tests -v
+          php tests/php-versions.php
           php tests/php-security.php
           php tests/php-mail-preview.php
           php tests/php-notifications.php
@@ -89,7 +90,7 @@ jobs:
         with:
           node-version: '24'
       - name: Resolve dependencies
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
       - name: Frontend regression tests (without native TypeScript loading)
         env:
           NODE_OPTIONS: --no-experimental-strip-types
@@ -129,4 +130,6 @@ jobs:
           }
       - name: Hosts transformation regression tests
         shell: powershell
-        run: ./windows/test-hosts.ps1
+        run: |
+          ./windows/test-hosts.ps1
+          ./windows/test-widget-version.ps1

@@ -24,7 +24,7 @@ BACKEND = ('security.php', 'mail-preview.php', 'notifications.php', 'versions.ph
 DAEMON = ('devstackd.py', 'managed_services.py', 'service-catalog.json', 'wsl_ca.py',
           'project_frameworks.py', 'project_local_git.py', 'windows_widgets_version.py',
           'project_settings.py', 'devstack-mail.md')
-SCRIPTS = ('notifications-worker.php', 'devstack-notifications.service', 'devstack-notifications.timer',
+SCRIPTS = ('project_db.py', 'notifications-worker.php', 'devstack-notifications.service', 'devstack-notifications.timer',
            'devstackd.service', 'list-domains.py', 'watch-domains.py', 'set-password.php',
            'configure-auth.php', 'auth-store.php', 'core-release.py', 'read-windows-widgets.ps1',
            'devstack-browser-local-nginx.conf')

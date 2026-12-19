@@ -73,6 +73,10 @@ case "$local_notification_status" in
     exit 1
     ;;
 esac
+hosts_opt_in="$local_notification_status"
+if [[ "$windows_local" -eq 1 ]]; then hosts_opt_in=enabled; fi
+/usr/bin/python3 -I -S -B scripts/check-windows-hosts-cutover.py "$hosts_opt_in"
+
 echo '[2/5] Running Python and PHP unit tests and security scan...'
 python3 -m unittest discover -s tests -v
 php tests/php-security.php

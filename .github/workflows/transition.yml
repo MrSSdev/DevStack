@@ -1,0 +1,57 @@
+name: Beta 1 migration and standalone uninstall
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/transition.yml'
+      - 'daemon/**'
+      - 'scripts/**'
+      - 'tests/standalone-installed.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: transition-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  migrate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          coverage: none
+      - name: Install exact Beta 1 and create an HTTPS project
+        run: |
+          sudo add-apt-repository -y ppa:ondrej/php
+          mkdir -p "$HOME/projects" "$RUNNER_TEMP/beta"
+          git archive ff9a35d4c2f47ee39e7eb70157420bcca8c4704b | tar -xC "$RUNNER_TEMP/beta"
+          (cd "$RUNNER_TEMP/beta/frontend" && npm ci --no-audit --no-fund && npm run build)
+          printf '2\nDISABLE\n' | sudo bash "$RUNNER_TEMP/beta/scripts/install.sh"
+          sudo env GITHUB_ACTIONS=true python3 tests/standalone-installed.py seed
+      - name: Migrate, verify and exercise the ordinary project lifecycle
+        run: |
+          (cd frontend && npm ci --no-audit --no-fund && npm run build)
+          mkdir -p "$HOME/projects/devstack-source"
+          cp -a backend daemon framework-installers scripts "$HOME/projects/devstack-source/"
+          sudo bash scripts/install-mailpit.sh
+          (cd "$HOME/projects/devstack-source" && sudo bash scripts/apply-update.sh)
+          sudo env GITHUB_ACTIONS=true python3 tests/standalone-installed.py check
+      - name: Retain shared services and unrelated TLS material on uninstall
+        run: |
+          sudo touch /etc/devstack/certs/paperclip.local.pem
+          sudo bash scripts/uninstall.sh --confirm
+          test ! -e /opt/devstack
+          sudo test -e /etc/devstack/certs/paperclip.local.pem
+          sudo test -s /var/lib/devstack/ca/rootCA.pem
+          sudo test -s /var/lib/devstack/projects.json
+          for unit in nginx php8.5-fpm redis-server mariadb devstack-mailpit; do systemctl is-active "$unit"; done
+          sudo curl -fsS --cacert /var/lib/devstack/ca/rootCA.pem --resolve before-update.test:443:127.0.0.1 https://before-update.test/ | grep retained

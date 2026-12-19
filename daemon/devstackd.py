@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import fcntl
 import importlib.util
 import json
 import os
@@ -1873,7 +1874,16 @@ def handle(raw: bytes) -> bytes:
             raise InputError('Nieobslugiwana operacja.')
         if operation in {'create', 'set_project_mail', 'initialize_local_git', 'delete_project', 'update_config', 'update_full_config', 'engine_tool_action'} and managed_services.action_pending():
             raise InputError('Poczekaj na zakonczenie operacji uslugi.')
-        response = {'ok': True, 'result': OPS[operation](request['data'])}
+        if operation in {'delete_project', 'create', 'set_project_mail', 'service_control'} and os.geteuid() == 0:
+            with (STATE_FILE.parent / 'project-operations.lock').open('a') as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise InputError('Trwa operacja na bazie projektu. Spróbuj ponownie.') from None
+                result = OPS[operation](request['data'])
+        else:
+            result = OPS[operation](request['data'])
+        response = {'ok': True, 'result': result}
     except (InputError, RuntimeError, ValueError, json.JSONDecodeError) as exc:
         response = {'ok': False, 'error': str(exc)[:1200]}
     except Exception:

@@ -1,0 +1,86 @@
+"""Destructive test on a new GitHub runner only, never on a workstation."""
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import time
+
+if os.environ.get('GITHUB_ACTIONS') != 'true' or os.geteuid() != 0 or sys.argv[1:] not in (['seed'], ['check']):
+    sys.exit('Use only on the disposable hosted runner')
+owner = os.environ['SUDO_USER']
+base = Path('/home') / owner / 'projects'
+old = base / 'before-update'
+state = Path('/var/lib/devstack')
+receipt = Path('/run/devstack-transition.json')
+assert owner == 'runner' and base.is_dir()
+
+
+def rpc(op, **payload):
+    data = subprocess.check_output(['runuser', '-u', 'devstackweb', '--', 'php', '-r',
+        'require "/opt/devstack/security.php";echo json_encode(devstack_rpc($argv[1],json_decode($argv[2],true)));',
+        op, json.dumps(payload)])
+    return json.loads(data)
+
+
+def payload(slug, **values):
+    return dict(slug=slug, name=slug, domain=slug + '.test', webroot='public', https=True,
+                engine='none', **values)
+
+
+def snapshot():
+    import hashlib
+    paths = [state / 'projects.json', state / 'ui-preferences.json', state / 'credentials.json',
+             Path('/etc/devstack/auth.mode'), Path('/etc/devstack/certs/before-update.pem'),
+             Path('/etc/devstack/certs/before-update-key.pem'), state / 'ca/rootCA.pem',
+             old / 'public/index.php', old / 'existing.sqlite']
+    return {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
+
+
+if sys.argv[1] == 'seed':
+    assert not old.exists()
+    rpc('create', **payload(old.name, database=False))
+    rpc('set_preferences', theme='dark')
+    (old / 'public/index.php').write_text('<?php echo "retained";')
+    with sqlite3.connect(old / 'existing.sqlite') as db:
+        db.execute('CREATE TABLE proof AS SELECT 42 AS n')
+    receipt.write_text(json.dumps(snapshot()))
+else:
+    assert snapshot() == json.loads(receipt.read_text())
+    assert not Path('/opt/devstack/daemon/project_executor_sessions.py').exists()
+    assert not Path('/etc/nginx/sites-enabled/devstack-manager.conf').is_symlink()
+    assert rpc('status')['preferences']['theme'] == 'dark'
+    with sqlite3.connect(old / 'existing.sqlite') as db:
+        assert db.execute('SELECT n FROM proof').fetchone() == (42,)
+    for _ in range(30):
+        result = subprocess.run(['curl', '-fsS', '--cacert', str(state / 'ca/rootCA.pem'), '--resolve',
+            'before-update.test:443:127.0.0.1', 'https://before-update.test/'], capture_output=True)
+        if result.stdout == b'retained':
+            break
+        time.sleep(1)
+    else:
+        sys.exit('Existing HTTPS project unavailable')
+    for slug in ['new-site', 'import-site']:
+        root = base / slug
+        if slug == 'import-site':
+            subprocess.run(['runuser', '-u', owner, '--', 'mkdir', '-p', str(root / 'public')], check=True)
+            subprocess.run(['runuser', '-u', owner, '--', 'tee', str(root / 'AGENTS.md')], input=b'own', check=True)
+        rpc('create', **payload(slug, database=True, local_mail=True))
+        project = json.loads((state / 'projects.json').read_text())[slug]
+        assert not project.keys() & {'isolation_id', 'agent_grants', 'isolated_database_owner'}
+        assert 'DB_HOST=127.0.0.1' in (root / '.env').read_text()
+        assert 'DB_USERNAME=' + project['db_user'] in (root / '.env').read_text()
+        assert (root / '.env').stat().st_mode & 0o777 == 0o600
+        assert 'devstack-mail wait' in (root / 'DEVSTACK-MAIL.md').read_text()
+        assert 'DEVSTACK-MAIL.md' in (root / 'AGENTS.md').read_text()
+        rpc('test_project_database', slug=slug)
+        for enabled in (False, True, True, False):
+            rpc('set_project_mail', slug=slug, enabled=enabled)
+            assert (root / 'DEVSTACK-MAIL.md').exists() == enabled
+        if slug == 'import-site':
+            assert (root / 'AGENTS.md').read_bytes() == b'own'
+        assert 'MAIL_MAILER=log' in (root / '.env').read_text()
+        rpc('delete_project', slug=slug, confirmation=slug, delete_database=True)
+        assert root.is_dir()
+    print('PASS: existing settings, HTTPS, SQLite, create/import, per-project MariaDB, mail switch and deletion')

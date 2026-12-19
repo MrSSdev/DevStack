@@ -120,9 +120,11 @@ jobs:
         run: |
           Push-Location frontend
           try {
-            npm install --no-audit --no-fund
+            npm ci --no-audit --no-fund
             if ($LASTEXITCODE -ne 0) { throw 'Frontend dependency install failed' }
-            npm run build
+            npm run typecheck
+            if ($LASTEXITCODE -ne 0) { throw "Frontend typecheck failed" }
+            npm exec -- vite build
             if ($LASTEXITCODE -ne 0) { throw 'Frontend build failed' }
           } finally { Pop-Location }
           Compress-Archive -Path backend/public/index.html, backend/public/assets -DestinationPath DevStack-Frontend.zip
@@ -219,7 +221,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: ${{ !inputs.first_install }}
         with:
-          name: DevStack-Windows-Widgets-0.5.3.0
+          name: DevStack-Windows-Widgets-0.5.5.0
           path: widgets-packages/install/
           retention-days: 14
           if-no-files-found: error

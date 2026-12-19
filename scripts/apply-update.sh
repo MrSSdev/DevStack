@@ -38,7 +38,10 @@ if cfg.get('dev_user') != sys.argv[1] or cfg.get('projects_dir') != sys.argv[2] 
     sys.exit('DevStack configured owner/project root does not match the updating user.')
 PY
 
-exec 8>/run/lock/devstack-update.lock
+hosts_opt_in=disabled
+if [[ -e /etc/devstack/windows-local-notifications ]]; then hosts_opt_in=enabled; fi
+/usr/sbin/runuser -u "$dev_user" -- /usr/bin/python3 -I -S -B "$src/scripts/check-windows-hosts-cutover.py" "$hosts_opt_in"
+exec 8>/var/lib/devstack/update.lock
 flock -n -x 8 || { echo 'Update already running.' >&2; exit 1; }
 python3 -I -S "$src/scripts/transition.py" check
 pin=()
@@ -178,12 +181,15 @@ install -d -m 0700 -o devstackweb -g devstackweb /var/lib/devstack-web
 # Create a missing session directory as the web account, not as root.
 runuser -u devstackweb -- mkdir -p -m 0700 /var/lib/devstack-web/sessions
 
+exec 7>/var/lib/devstack/project-operations.lock
+flock -n -x 7 || { echo 'Project operation in progress' >&2; false; }
 helper_stopped=1
 systemctl stop devstackd
 python3 -I -S "$src/scripts/transition.py" migrate "$backup_dir"
 old_moved=1
 mv -- /opt/devstack "$prior_dir"
 mv -- "$stage_dir" /opt/devstack
+flock -u 7
 systemctl restart devstackd
 systemctl reload php8.5-fpm
 
