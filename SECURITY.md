@@ -117,3 +117,7 @@ Protect `%LOCALAPPDATA%\DevStack\Widgets\telemetry.json` and `services.json`, as
 ## Backups and reporting
 
 Keep [verified backups](docs/BACKUP-RESTORE.md) in secure storage. Report suspected vulnerabilities privately through GitHub security reporting or contact the maintainer privately. Sanitize logs and avoid publishing credentials, private keys, project data or database exports.
+
+## Optional GitHub access
+
+Read the [credential delivery and revocation guide](extensions/devstack-tools/README.md#optional-github-app) before enabling the relay. Project credentials are bearer secrets. A trusted execution client must map an authenticated job to its allowed project, keep the credential outside untrusted commands and handle revocation. A shared developer UID is a trust boundary. Do not mount credentials or the privileged dashboard socket into application sandboxes. Approval applies to all writers for a project and repository within the displayed window. Treat repository contents, review text and CI output as untrusted input.

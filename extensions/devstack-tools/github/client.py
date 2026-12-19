@@ -39,8 +39,14 @@ def credential(path):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd, 'rb') as stream:
         info = os.fstat(fd)
+        # systemd can grant the service user read access through an ACL on
+        # a root-owned 0440 file. Only accept that mode on its read-only mount.
+        mode = stat.S_IMODE(info.st_mode)
+        systemd = (info.st_uid == 0 and mode == 0o440 and info.st_gid == 0
+                   and Path(path).resolve(strict=True).parent.parent == Path('/run/credentials')
+                   and os.fstatvfs(fd).f_flag & os.ST_RDONLY)
         require(stat.S_ISREG(info.st_mode) and info.st_uid in (0, os.geteuid())
-                and stat.S_IMODE(info.st_mode) in (0o400, 0o600)
+                and (mode in (0o400, 0o600) or systemd)
                 and info.st_nlink == 1 and info.st_size <= 1024)
         value = json.loads(stream.read(1025))
     require(isinstance(value, dict) and value.keys() == {'project', 'secret'}

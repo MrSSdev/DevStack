@@ -98,6 +98,9 @@ class ClientTest(unittest.TestCase):
             file.chmod(0o644)
             with self.assertRaises(ValueError):
                 client.credential(file)
+            file.chmod(0o440)
+            with self.assertRaises(ValueError):
+                client.credential(file)
             file.chmod(0o400)
             self.assertEqual(client.credential(file), AUTH)
             link = Path(tmp) / 'alias'
